@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleHelp,
+  GitMerge,
   Inbox,
   KeyRound,
   MessageCircleQuestion,
@@ -145,6 +146,9 @@ function RowIcon({ item }: { item: ActivityItem }) {
       return <LoadingSpinner size={size} />;
     case 'done':
       return <CheckCircle2 size={size} />;
+    case 'git-delivery':
+      return item.group === 'running' ? <LoadingSpinner size={size} />
+        : item.detail.issue === 'auth_failed' ? <KeyRound size={size} /> : <GitMerge size={size} />;
   }
 }
 
@@ -156,6 +160,7 @@ function openLabel(item: ActivityItem): string {
     case 'ask-user': return '前往拍板';
     case 'terminal': return '前往终端';
     case 'outcome-unknown': return '查看 Agent';
+    case 'git-delivery': return '打开 Worktrees';
     default:
       return item.target.kind === 'pane' ? '前往终端' : item.target.kind === 'workstream-agent' ? '查看 Agent' : '打开会话';
   }
@@ -1058,6 +1063,15 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
     case 'done':
       description = detail.interrupted ? '这一轮被中断了。' : '这一轮已完成。';
       body = detail.summary ? <p className="activity-summary">{detail.summary}</p> : null;
+      break;
+    case 'git-delivery':
+      description = detail.message;
+      body = detail.conflictFiles.length ? (
+        <ul className="activity-git-files">
+          {detail.conflictFiles.slice(0, 12).map((file) => <li key={file}><code>{file}</code></li>)}
+          {detail.conflictFiles.length > 12 && <li>…还有 {detail.conflictFiles.length - 12} 个</li>}
+        </ul>
+      ) : detail.operationId ? <p className="activity-summary">操作 {detail.operationId}</p> : null;
       break;
   }
 

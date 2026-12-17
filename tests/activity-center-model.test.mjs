@@ -22,6 +22,7 @@ function emit(name) {
 emit('git-panel-model');
 emit('agent-status-view');
 emit('agent-permissions');
+emit('git-delivery-ui-model');
 const m = await import(emit('activity-center-model'));
 
 const NOW = Date.UTC(2026, 11, 16, 10, 30);

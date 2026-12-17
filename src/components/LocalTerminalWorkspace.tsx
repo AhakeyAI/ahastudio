@@ -73,6 +73,7 @@ import {
   OPEN_WORKSTREAM_TASK_EVENT,
   workstreamClient,
 } from '../lib/workstream-client';
+import { gitDeliveryClient } from '../lib/git-delivery-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
@@ -1083,6 +1084,20 @@ export function LocalTerminalWorkspace({
     }
     if (target.kind === 'orchestrator') {
       openOrchestratorOf(target.workstreamId);
+      return;
+    }
+    if (target.kind === 'git-delivery') {
+      if (target.workstreamId) {
+        const latest = workstreamClient.getSnapshot().snapshot;
+        if (!latest?.workstreams.some((entry) => entry.id === target.workstreamId)) return handleNotify('这个 Workstream 已不存在');
+        if (latest.activeWorkstreamId !== target.workstreamId) void workstreamClient.setActive(target.workstreamId);
+      }
+      const scope = target.workstreamId
+        ? { kind: 'workstream' as const, id: target.workstreamId }
+        : target.swarmId ? { kind: 'swarm' as const, id: target.swarmId } : null;
+      if (scope) gitDeliveryClient.requestFocus(scope, target.repoRootPath);
+      changeRightTab('worktrees');
+      toggleRightPanel(true);
       return;
     }
     if (target.orchestrator && target.workstreamId) {

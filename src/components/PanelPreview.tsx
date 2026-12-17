@@ -54,7 +54,7 @@ function useCodeLanguage(filePath: string): BundledLanguage | null {
 export function previewKey(target: PanelPreviewTarget | null): string {
   if (!target) return '';
   return target.kind === 'diff'
-    ? `diff:${target.staged ? 's' : 'w'}:${target.path}`
+    ? `diff:${target.range ? `r:${target.range.base}..${target.range.head}` : target.staged ? 's' : 'w'}:${target.path}`
     : `file:${target.relativePath}`;
 }
 
@@ -109,7 +109,7 @@ export function PanelPreview({
           {dir && <small>{dir}</small>}
         </span>
         {target.kind === 'diff' && (
-          <span className="wrp-chip">{target.staged ? '已暂存' : target.group === 'untracked' ? '新文件' : '工作区'}</span>
+          <span className="wrp-chip">{target.range ? '分支成果' : target.staged ? '已暂存' : target.group === 'untracked' ? '新文件' : '工作区'}</span>
         )}
         <TipButton
           className={composerOpen ? 'is-active' : ''}
@@ -176,10 +176,12 @@ function DiffBody({
   const [result, setResult] = useState<GitDiffResult | null>(null);
   const [loading, setLoading] = useState(false);
   const { cwd, path, staged } = target;
+  const base = target.range?.base ?? null;
+  const head = target.range?.head ?? null;
 
   useEffect(() => {
     setResult(null);
-  }, [cwd, path, staged]);
+  }, [cwd, path, staged, base, head]);
 
   useEffect(() => {
     let cancelled = false;
@@ -189,8 +191,7 @@ function DiffBody({
       return;
     }
     setLoading(true);
-    api
-      .diff({ cwd, path, staged })
+    (base && head ? api.rangeDiff({ cwd, base, head, path }) : api.diff({ cwd, path, staged }))
       .then((res) => {
         if (!cancelled) setResult(res);
       })
@@ -203,7 +204,7 @@ function DiffBody({
     return () => {
       cancelled = true;
     };
-  }, [cwd, path, staged, token]);
+  }, [cwd, path, staged, base, head, token]);
 
   const rows = useMemo(() => (result?.ok ? parseUnifiedDiff(result.diff) : []), [result]);
   const shown = useMemo(() => rows.slice(0, MAX_DIFF_ROWS), [rows]);

@@ -5,7 +5,11 @@
 import type { GitChangeGroupId } from './git-panel-model';
 
 export type PanelPreviewTarget =
-  | { kind: 'diff'; cwd: string; path: string; staged: boolean; group: GitChangeGroupId }
+  | {
+    kind: 'diff'; cwd: string; path: string; staged: boolean; group: GitChangeGroupId;
+    /** A committed branch outcome (`base..head`, full OIDs) instead of the working tree. */
+    range?: { base: string; head: string };
+  }
   | { kind: 'file'; rootPath: string; relativePath: string };
 
 export interface StagePreview {
@@ -24,7 +28,7 @@ const GROUPS: readonly GitChangeGroupId[] = ['conflicts', 'staged', 'changes', '
 export function encodeStagePreview(preview: StagePreview): string | null {
   const t = preview.target;
   const body = t.kind === 'diff'
-    ? { k: 'diff', r: preview.rootPath, c: t.cwd, p: t.path, s: t.staged ? 1 : 0, g: t.group }
+    ? { k: 'diff', r: preview.rootPath, c: t.cwd, p: t.path, s: t.staged ? 1 : 0, g: t.group, ...(t.range ? { b: t.range.base, h: t.range.head } : {}) }
     : { k: 'file', r: preview.rootPath, c: t.rootPath, p: t.relativePath };
   const encoded = STAGE_PREVIEW_PREFIX + JSON.stringify(body);
   return encoded.length <= STAGE_PREVIEW_MAX_ENCODED ? encoded : null;
@@ -47,7 +51,9 @@ export function decodeStagePreview(filePath: string | undefined | null): StagePr
   if (v.k === 'file') return { rootPath: v.r, target: { kind: 'file', rootPath: v.c, relativePath: v.p } };
   if (v.k !== 'diff') return null;
   const group = GROUPS.find((g) => g === v.g) ?? 'changes';
-  return { rootPath: v.r, target: { kind: 'diff', cwd: v.c, path: v.p, staged: v.s === 1, group } };
+  const oid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(value);
+  const range = oid(v.b) && oid(v.h) ? { base: v.b, head: v.h } : undefined;
+  return { rootPath: v.r, target: { kind: 'diff', cwd: v.c, path: v.p, staged: v.s === 1, group, ...(range ? { range } : {}) } };
 }
 
 const norm = (path: string) => {
@@ -63,7 +69,7 @@ const norm = (path: string) => {
 export function stagePreviewIdentity(preview: StagePreview): string {
   const t = preview.target;
   return t.kind === 'diff'
-    ? `diff:${t.staged ? 's' : 'w'}:${norm(preview.rootPath)}:${norm(t.path)}`
+    ? `diff:${t.range ? `r:${t.range.base}..${t.range.head}` : t.staged ? 's' : 'w'}:${norm(preview.rootPath)}:${norm(t.path)}`
     : `file:${norm(t.rootPath)}:${norm(t.relativePath)}`;
 }
 
@@ -71,7 +77,7 @@ export function stagePreviewTitle(preview: StagePreview): string {
   const t = preview.target;
   const path = t.kind === 'diff' ? t.path : t.relativePath;
   const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
-  return t.kind === 'diff' ? `${name} · 差异` : name;
+  return t.kind === 'diff' ? `${name} · ${t.range ? '分支成果' : '差异'}` : name;
 }
 
 /** A main-stage window that shows a file / diff preview (never a PTY terminal). */

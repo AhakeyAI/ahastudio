@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { FULL_GIT_OID, runGitCommand, validateGitRefName } from './git-exec.js';
+import { FULL_GIT_OID, runGitCommand, validateGitRefName, validateRepoRelativePath } from './git-exec.js';
 import { inspectGitRepo } from './git-service.js';
 import { parsePorcelainV1Status, type GitStatusFileEntry } from './porcelain-parser.js';
 
@@ -214,4 +214,27 @@ export async function resolveRemoteDefaultBranch(cwd: string, remote: string): P
   const ref = res && res.exitCode === 0 ? res.stdout.trim() : '';
   const prefix = `refs/remotes/${validRemote}/`;
   return ref.startsWith(prefix) && ref.length > prefix.length ? ref.slice(prefix.length) : null;
+}
+
+const MAX_RANGE_DIFF_BYTES = 512 * 1024;
+
+/**
+ * One file's branch outcome diff between two pinned commits (`base..head`, normally
+ * `merge-base..branch`). Read-only; both sides must be full OIDs so no revision expression reaches Git.
+ */
+export async function branchOutcomeDiff(input: { cwd: string; base: string; head: string; path: string; contextLines?: number }): Promise<
+  { ok: true; diff: string; truncated: boolean; staged: false; path: string } | GitCompareError
+> {
+  const repo = await bindRepository(input.cwd);
+  if ('ok' in repo) return repo;
+  if (!FULL_GIT_OID.test(input.base) || !FULL_GIT_OID.test(input.head)) return { ok: false, code: 'invalid_oid', error: '比较需要完整的提交 OID' };
+  const rel = validateRepoRelativePath(input.path, repo.rootPath);
+  if (!rel) return { ok: false, code: 'invalid_path', error: '无效的仓库相对路径' };
+  const context = Math.max(0, Math.min(50, input.contextLines ?? 3));
+  const res = await runGitCommand(
+    ['--no-replace-objects', '--literal-pathspecs', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '-M', `-U${context}`, input.base.toLowerCase(), input.head.toLowerCase(), '--', rel],
+    { cwd: repo.rootPath, readOnly: true, maxBytes: MAX_RANGE_DIFF_BYTES },
+  ).catch(() => null);
+  if (!res || (!res.truncated && res.exitCode !== 0)) return { ok: false, code: 'unknown', error: res?.stderr.trim() || '无法读取分支成果差异' };
+  return { ok: true, diff: res.stdout, truncated: res.truncated, staged: false, path: rel };
 }

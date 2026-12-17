@@ -10,8 +10,11 @@ import {
   type ActivityCounts,
   type ActivityItem,
   type ActivityTerminalInput,
+  type GitDeliveryScopeRef,
   type TerminalStateEntry,
 } from '../lib/activity-center-model';
+import { gitDeliveryClient, gitScopeKey, type GitScopeId } from '../lib/git-delivery-client';
+import { swarmClient } from '../lib/swarm-client';
 import { agentSessionClient } from '../lib/agent-session-client';
 import { isPathInside } from '../lib/git-panel-model';
 import { inferMainRepoFromAutoWorktree } from '../lib/terminal-lineage';
@@ -24,6 +27,7 @@ const EXPANDED_TIMELINE_LIMIT = 20;
 const TIMELINE_BUMP_MS = 150;
 const DISMISS_STORAGE_KEY = 'aha.activity.dismissed';
 const DISMISS_LIMIT = 400;
+const GIT_DELIVERY_POLL_MS = 15_000;
 
 // ---- Dismissed rows (persisted; each key holds the state it hid) ----
 
@@ -135,6 +139,8 @@ export function useActivityFeed({ expanded, terminals, projects }: {
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const dismissedKeys = useSyncExternalStore(activityDismissals.subscribe, activityDismissals.getSnapshot);
+  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const gitState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
   const [timelineRev, setTimelineRev] = useState(0);
   const [marksRev, setMarksRev] = useState(0);
 
@@ -229,6 +235,51 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     return list;
   }, [wsState]);
 
+  // Managed Git delivery of every live Workstream (or, with Workstreams off, every live Swarm).
+  const deliveryScopes = useMemo(() => {
+    const list: Array<{ scope: GitScopeId; ref: GitDeliveryScopeRef; repoRootPath: string | null }> = [];
+    if (wsState.available) {
+      for (const ws of wsState.snapshot?.workstreams ?? []) {
+        if (ws.status === 'archived') continue;
+        const repo = ws.repos.find((r) => r.repoId === ws.primaryRepoId) ?? ws.repos[0] ?? null;
+        list.push({ scope: { kind: 'workstream', id: ws.id }, ref: { kind: 'workstream', workstreamId: ws.id, title: ws.title }, repoRootPath: repo?.rootPath ?? null });
+      }
+    } else {
+      for (const swarm of swarmState.swarms) {
+        if (swarm.phase === 'completed') continue;
+        list.push({ scope: { kind: 'swarm', id: swarm.id }, ref: { kind: 'swarm', swarmId: swarm.id, title: swarm.title, workstreamId: null }, repoRootPath: swarm.repoRootPath || null });
+      }
+    }
+    return list;
+  }, [wsState.available, wsState.snapshot?.workstreams, swarmState.swarms]);
+  const deliveryKey = deliveryScopes.map((d) => gitScopeKey(d.scope)).join(',');
+  useEffect(() => {
+    gitDeliveryClient.retain(new Set(deliveryKey ? deliveryKey.split(',') : []));
+    const refreshAll = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      for (const d of deliveryScopes) void gitDeliveryClient.refresh(d.scope);
+    };
+    refreshAll();
+    const timer = setInterval(refreshAll, GIT_DELIVERY_POLL_MS);
+    return () => clearInterval(timer);
+    // deliveryKey stands for deliveryScopes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveryKey]);
+  // Host pushes (agent / swarm changes) usually mean a Git step moved: re-read soon after.
+  const wsRev = wsState.snapshot;
+  useEffect(() => {
+    if (!deliveryKey) return;
+    const timer = setTimeout(() => {
+      for (const d of deliveryScopes) void gitDeliveryClient.refresh(d.scope);
+    }, 1_500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsRev, swarmState.swarms]);
+  const gitDelivery = useMemo(() => deliveryScopes.flatMap((d) => {
+    const snapshot = gitState.entries[gitScopeKey(d.scope)]?.snapshot;
+    return snapshot ? [{ scope: d.ref, snapshot, repoRootPath: snapshot.integration?.repoRootPath ?? d.repoRootPath }] : [];
+  }), [deliveryScopes, gitState.entries]);
+
   const build = useMemo(() => {
     const folders = projectsKey ? projectsKey.split('\n') : [];
     return buildActivityItems({
@@ -239,11 +290,12 @@ export function useActivityFeed({ expanded, terminals, projects }: {
       index: wsState.snapshot,
       sessionMarks: (id) => sessionMarks.get(id),
       projectOf: (cwd) => resolveProjectFolder(cwd, folders),
+      gitDelivery,
       now: Date.now(),
     });
     // timelineRev / marksRev stand for store reads the deps cannot see.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, stableTerminals, loadedWorkstreams, wsState.snapshot, projectsKey, timelineRev, marksRev]);
+  }, [sessions, stableTerminals, loadedWorkstreams, wsState.snapshot, projectsKey, timelineRev, marksRev, gitDelivery]);
 
   const visible = useMemo(() => visibleItems(build.items, dismissedKeys), [build.items, dismissedKeys]);
   const counts = useMemo(() => activityCounts(visible), [visible]);
@@ -263,6 +315,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     dismiss: (rows) => activityDismissals.dismiss(rows.filter(isDismissible).map(dismissKey)),
     refresh: () => {
       void workstreamClient.refresh();
+      for (const d of deliveryScopes) void gitDeliveryClient.refresh(d.scope);
       for (const id of wsIdsKey ? wsIdsKey.split(',') : []) void workstreamClient.refreshSpace(id);
       for (const id of trackedKey ? trackedKey.split(',') : []) {
         // Reopening re-reads the timeline; the old hold is released right after.
@@ -271,5 +324,5 @@ export function useActivityFeed({ expanded, terminals, projects }: {
         release?.();
       }
     },
-  }), [build, visible, counts, loadedWorkstreams, wsIdsKey, trackedKey]);
+  }), [build, visible, counts, loadedWorkstreams, wsIdsKey, trackedKey, deliveryScopes]);
 }

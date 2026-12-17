@@ -664,6 +664,8 @@ export async function resumeGitIntegrationByPerson(ports: GitPersonPorts): Promi
   return withGitScopeLock(ports.scopeKey, async () => {
     const record = ports.read();
     if (!record) refuse('not_found', '没有进行中的整合。');
+    // A takeover that could not confirm its writers' exit stays `stopping`; resuming would race it.
+    if (record.pauseReason === 'stopping') refuse('operation_rejected', '接管仍在停止中（写入者尚未确认退出）；请先重试接管，确认停止后再恢复。', { reason: 'takeover_stopping' });
     if (ports.writersLive()) refuse('operation_rejected', '临时整合 Agent 仍在运行；先让它停下再恢复。', { reason: 'writer_still_running' });
     let current = record;
     if (record.pendingAction) {

@@ -1,0 +1,196 @@
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { Info, ShieldCheck, TriangleAlert, X } from 'lucide-react';
+import {
+  CEILING_DESCRIPTIONS,
+  CEILING_LABELS,
+  GIT_DELIVERY_CEILINGS,
+  checkDeliveryDraft,
+  deliverySettingsView,
+  draftFromSnapshot,
+  type GitDeliveryDraft,
+} from '../lib/git-delivery-ui-model';
+import { gitDeliveryClient, gitScopeKey, type GitScopeId } from '../lib/git-delivery-client';
+import type { GitDeliveryCeiling, GitDeliverySnapshot } from '../types';
+import { IconButton } from './GitChangesPanel';
+import { LoadingSpinner } from './ui';
+
+/** Reads (and keeps fresh) the managed delivery snapshot of a Workstream / Swarm. */
+export function useGitDelivery(scope: GitScopeId | null) {
+  const state = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
+  const key = scope ? gitScopeKey(scope) : '';
+  useEffect(() => {
+    if (scope) void gitDeliveryClient.refresh(scope);
+    // key stands for scope.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return key ? state.entries[key] ?? null : null;
+}
+
+/** Header chip that opens the delivery settings; shows the effective goal. */
+export function GitDeliveryChip({ scope, open, onToggle }: { scope: GitScopeId | null; open: boolean; onToggle: () => void }) {
+  const entry = useGitDelivery(scope);
+  if (!scope) return null;
+  const view = deliverySettingsView(entry?.snapshot ?? null);
+  return (
+    <button
+      type="button"
+      className={`gds-chip ${open ? 'is-active' : ''} ${entry?.snapshot?.readOnly ? 'is-locked' : ''}`}
+      aria-expanded={open}
+      title={view.label}
+      onClick={onToggle}
+    >
+      <ShieldCheck size={12} />
+      <span>{entry?.snapshot ? view.summary : '受管交付'}</span>
+    </button>
+  );
+}
+
+const LIST_FIELDS: Array<{ key: keyof Pick<GitDeliveryDraft, 'allowedRepos' | 'allowedRemotes' | 'allowedTargetBranches' | 'protectedBranches'>; label: string; placeholder: string }> = [
+  { key: 'allowedRepos', label: '允许的仓库', placeholder: '留空 = 本任务的仓库' },
+  { key: 'allowedRemotes', label: '允许的远程', placeholder: '例如 origin' },
+  { key: 'allowedTargetBranches', label: '允许的目标分支', placeholder: '例如 main, release/1.2' },
+  { key: 'protectedBranches', label: '受保护分支', placeholder: '例如 main' },
+];
+
+export function GitDeliverySettings({
+  scope,
+  snapshot: injected,
+  onClose,
+  onNotify,
+}: {
+  scope: GitScopeId;
+  /** Harness / tests only; normally read through the client. */
+  snapshot?: GitDeliverySnapshot | null;
+  onClose: () => void;
+  onNotify?: (message: string) => void;
+}) {
+  const entry = useGitDelivery(injected === undefined ? scope : null);
+  const snapshot = injected === undefined ? entry?.snapshot ?? null : injected;
+  const loadError = injected === undefined ? entry?.error ?? null : null;
+  const [draft, setDraft] = useState<GitDeliveryDraft>(() => draftFromSnapshot(snapshot));
+  const [touched, setTouched] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!touched) setDraft(draftFromSnapshot(snapshot));
+  }, [snapshot, touched]);
+
+  const view = deliverySettingsView(snapshot, draft);
+  const check = useMemo(() => checkDeliveryDraft(draft), [draft]);
+  const disabled = view.disabled || busy;
+  const edit = (patch: Partial<GitDeliveryDraft>) => {
+    setTouched(true);
+    setError(null);
+    setDraft((current) => {
+      const next = { ...current, ...patch };
+      if (next.goal && GIT_DELIVERY_CEILINGS.indexOf(next.goal) > GIT_DELIVERY_CEILINGS.indexOf(next.ceiling)) next.goal = null;
+      return next;
+    });
+  };
+
+  const save = async () => {
+    if (!check.update || disabled) return;
+    setBusy(true);
+    setError(null);
+    const res = await gitDeliveryClient.update(scope, check.update);
+    setBusy(false);
+    if (!res.ok) return setError(res.error);
+    setTouched(false);
+    onNotify?.('已保存受管交付设置');
+    onClose();
+  };
+
+  return (
+    <form
+      className="gds-form"
+      aria-label="受管交付设置"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      <div className="gds-head">
+        <strong>{view.label}</strong>
+        <IconButton label="关闭受管交付设置" onClick={onClose}>
+          <X size={13} />
+        </IconButton>
+      </div>
+      {!snapshot && !loadError && (
+        <p className="wrp-hint">
+          <LoadingSpinner size={12} /> 正在读取…
+        </p>
+      )}
+      {loadError && <p className="wrp-inline-error">{loadError}</p>}
+      {view.notices.map((notice) => (
+        <p key={notice.text} className={`gds-notice is-${notice.tone}`}>
+          {notice.tone === 'warn' ? <TriangleAlert size={12} /> : <Info size={12} />}
+          <span>{notice.text}</span>
+        </p>
+      ))}
+      <fieldset className="gds-ceilings" disabled={disabled}>
+        <legend>交付上限</legend>
+        {GIT_DELIVERY_CEILINGS.map((value) => (
+          <label key={value} className={`gds-ceiling ${draft.ceiling === value ? 'is-on' : ''}`}>
+            <input type="radio" name="gds-ceiling" checked={draft.ceiling === value} onChange={() => edit({ ceiling: value })} />
+            <span>
+              <strong>{CEILING_LABELS[value]}</strong>
+              <small>{CEILING_DESCRIPTIONS[value]}</small>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <label className="wrp-field">
+        <span>本次任务目标（不高于上限）</span>
+        <select
+          disabled={disabled}
+          value={draft.goal ?? ''}
+          onChange={(event) => edit({ goal: (event.target.value || null) as GitDeliveryCeiling | null })}
+        >
+          {view.goalOptions.map((option) => (
+            <option key={option.value ?? ''} value={option.value ?? ''} disabled={option.disabled}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {LIST_FIELDS.map((field) => (
+        <label key={field.key} className="wrp-field">
+          <span>{field.label}</span>
+          <input
+            disabled={disabled}
+            value={draft[field.key]}
+            placeholder={field.placeholder}
+            spellCheck={false}
+            onChange={(event) => edit({ [field.key]: event.target.value } as Partial<GitDeliveryDraft>)}
+          />
+        </label>
+      ))}
+      {check.errors.map((text) => (
+        <p key={text} className="wrp-inline-error">{text}</p>
+      ))}
+      {check.warnings.map((text) => (
+        <p key={text} className="gds-notice is-warn">
+          <TriangleAlert size={12} />
+          <span>{text}</span>
+        </p>
+      ))}
+      {error && <p className="wrp-inline-error">{error}</p>}
+      <div className="wrp-form-actions">
+        <button type="button" className="wrp-btn" onClick={onClose}>
+          取消
+        </button>
+        <button type="submit" className="wrp-btn is-primary" disabled={disabled || !check.update || (!touched && !snapshot?.legacy)}>
+          {busy && <LoadingSpinner size={12} />}
+          保存
+        </button>
+      </div>
+    </form>
+  );
+}
