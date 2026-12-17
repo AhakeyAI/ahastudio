@@ -235,6 +235,46 @@ function workstreamToolNames(file, declarationName) {
   return null;
 }
 
+function staticSpecifier(node) {
+  if (!node) return;
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isParenthesizedExpression(node)) return staticSpecifier(node.expression);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticSpecifier(node.left), right = staticSpecifier(node.right);
+    if (left !== undefined && right !== undefined) return left + right;
+  }
+}
+
+function sqliteModuleArgument(node) {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return node.moduleSpecifier;
+  if (ts.isExternalModuleReference(node)) return node.expression;
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) return node.argument.literal;
+  if (!ts.isCallExpression(node)) return;
+  const callee = node.expression;
+  const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text
+    : ts.isElementAccessExpression(callee) ? staticSpecifier(callee.argumentExpression) : undefined;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword || name === 'require' || name === 'getBuiltinModule') return node.arguments[0];
+}
+
+function checkSqliteBoundary(root, path, relativePath, violations) {
+  if (/^electron\/persistence\/sqlite\/(kernel|profile|worker|files)\.ts$/.test(relativePath)) return;
+  const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  function visit(node) {
+    const value = staticSpecifier(sqliteModuleArgument(node));
+    if (value) {
+      const target = resolveRepoRelativeTarget(root, path, value);
+      const privateTarget = target && /^electron\/persistence\/sqlite\/(kernel|profile|worker|files)$/.test(target);
+      const protocolType = relativePath === 'electron/persistence/sqlite/client.ts' && ts.isImportDeclaration(node) && node.importClause?.isTypeOnly;
+      if (value === 'node:sqlite' || (privateTarget && !protocolType)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push(`${relativePath}:${line}: ${value} is private to the SQLite worker; use sqlite/client.`);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
+
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const root = repoRoot ?? join(dirname(fileURLToPath(import.meta.url)), '..');
   const violations = [];
@@ -246,7 +286,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     label,
     { allowInternalHelpers = false, forbidSwarm = false, forbidWorkstream = false } = {},
   ) => {
-    if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
+    const privateSqlite = imp.specifier === 'node:sqlite' && !rel(fullPath).startsWith('electron/persistence/sqlite/');
+    if (/^electron(?:\/|$)/.test(imp.specifier) || privateSqlite) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import ${imp.specifier}`);
       return;
     }
@@ -394,6 +435,11 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
         });
       }
     }
+  }
+
+  // P0: keep synchronous SQLite and worker implementation details off the main thread.
+  for (const tree of ['electron', 'src']) {
+    for (const path of walkSourceFiles(join(root, tree))) checkSqliteBoundary(root, path, rel(path), violations);
   }
 
   const manifest = join(root, 'package.json');

@@ -1,0 +1,215 @@
+import { randomUUID } from 'node:crypto';
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { backup, type DatabaseSync } from 'node:sqlite';
+import { writeFileDurableSync } from '../durable-file-write.js';
+import { checkIntegrity, configureWriter, connect, immediate, probe } from './kernel.js';
+import { StorageError } from './errors.js';
+import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
+  regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
+
+const version = 1;
+
+function initialize(tmp: string, meta: Manifest, kind: Kind) {
+  const db = connect(tmp, 'create');
+  try {
+    protect(tmp);
+    db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA synchronous=FULL');
+    immediate(db, () => {
+      db.exec(`CREATE TABLE schema_meta (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), profile_id TEXT NOT NULL,
+        db_kind TEXT NOT NULL, db_id TEXT NOT NULL) STRICT`);
+      db.prepare('INSERT INTO schema_meta VALUES (1,?,?,?)').run(meta.profileId, kind, meta.ids[kind]);
+      if (kind === 'runtime') db.exec(`CREATE TABLE workstreams (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+        status TEXT NOT NULL CHECK(status IN ('active','paused','archived'))) STRICT;
+        CREATE UNIQUE INDEX one_default ON workstreams(is_default) WHERE is_default=1;
+        INSERT INTO workstreams VALUES ('ws_default','未分类 Workstream',1,'active')`);
+      db.exec(`PRAGMA user_version=${version}`);
+    });
+    checkIntegrity(db);
+  } finally { db.close(); }
+}
+
+function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
+  const v = db.prepare('PRAGMA user_version').get()?.user_version;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < version) {
+    throw new StorageError('INCOMPATIBLE', 'Unsupported schema; recovery required');
+  }
+  if (v > version) return v; // Future layouts need not have schema_meta at all.
+  const identity = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
+  if (identity?.profile_id !== meta.profileId || identity.db_kind !== kind || identity.db_id !== meta.ids[kind]) {
+    throw new StorageError('INVALID_PROFILE', 'Database identity mismatch');
+  }
+  checkIntegrity(db);
+  if (kind === 'runtime' && !db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) {
+    throw new StorageError('CORRUPT', 'Default workstream missing');
+  }
+  return v;
+}
+
+// A normal read-only WAL connection may create -shm/-wal. With the profile lock held,
+// inspect a clean file as immutable, or replay crash journals on a private copy only.
+function inspect(dir: string, meta: Manifest, kind: Kind, standalone = false) {
+  const path = file(dir, kind);
+  if (!regular(path)) throw new StorageError('MISSING', 'Missing authoritative database');
+  const journals = ['-wal', '-journal'].filter(suffix => regular(path + suffix)?.size);
+  regular(`${path}-shm`);
+  if (standalone && journals.length) throw new StorageError('INVALID_SNAPSHOT', 'Unexpected journal');
+  const scratch = journals.length ? mkdtempSync(join(tmpdir(), 'aha-db-check-')) : undefined;
+  try {
+    const target = scratch ? file(scratch, kind) : path;
+    if (scratch) {
+      for (const suffix of ['', ...journals]) copyFileSync(path + suffix, target + suffix, constants.COPYFILE_FICLONE);
+    }
+    const db = connect(target, scratch ? 'write' : 'immutable');
+    try { return inspectDb(db, meta, kind); } finally { db.close(); }
+  } finally {
+    if (scratch) {
+      try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+      catch (err) { process.emitWarning(`Could not remove SQLite inspection copy ${scratch}: ${err}`); }
+    }
+  }
+}
+
+function hasFutureSchema(dir: string, meta: Manifest, present: readonly Kind[]) {
+  // A newer peer must not hide a missing or corrupt authoritative database.
+  const versions = present.map(kind => inspect(dir, meta, kind));
+  return versions.some(v => v > version);
+}
+
+async function validateSnapshot(source: string) {
+  const meta = await verifySnapshot(source);
+  for (const kind of kinds) {
+    if (inspect(source, meta, kind, true) !== version) throw new StorageError('INCOMPATIBLE', 'Incompatible snapshot');
+  }
+  return meta;
+}
+
+function hasProfileContent(dir: string) {
+  return readdirSync(dir).some(n => n !== lockName && !descriptorTemp.test(n));
+}
+
+function startBatch(dir: string, restore?: Awaited<ReturnType<typeof validateSnapshot>>): Manifest {
+  if (!hasProfileContent(dir)) {
+    const meta = restore ?? { state: 'initializing' as const, profileId: randomUUID(), ids: { 'app-state': randomUUID(), runtime: randomUUID() } };
+    publish(dir, meta);
+    return meta;
+  }
+  const meta = readManifest(dir);
+  if (restore && (meta.state !== 'restoring' || JSON.stringify(meta.hashes) !== JSON.stringify(restore.hashes))) {
+    throw new StorageError('INVALID_PROFILE', 'Restore requires an empty destination or the original snapshot');
+  }
+  if (!restore && meta.state === 'restoring') throw new StorageError('RESTORE_REQUIRED', 'Retry with the original snapshot');
+  return meta;
+}
+
+async function prepare(dir: string, meta: Manifest, source?: string) {
+  const leftovers = stagingNames(dir, meta);
+  if (meta.state === 'restoring' && source !== undefined) await restoreFiles(dir, source, meta);
+  const missing = kinds.filter(k => !regular(file(dir, k)));
+  if (missing.length && meta.state !== 'initializing') throw new StorageError('MISSING', 'Missing authoritative database');
+  if (hasFutureSchema(dir, meta, kinds.filter(k => !missing.includes(k)))) return false;
+  for (const kind of missing) {
+    await stage(dir, meta, kind, tmp => initialize(tmp, meta, kind));
+    inspect(dir, meta, kind);
+  }
+  if (meta.state !== 'ready') publish(dir, { profileId: meta.profileId, ids: meta.ids, state: 'ready' });
+  for (const name of leftovers) rmSync(join(dir, name), { force: true });
+  return true;
+}
+
+/** All calls are serialized by the worker. The OS releases the lock on process death. */
+export class Profile {
+  private lock?: DatabaseSync;
+  private readonly writers = new Map<Kind, DatabaseSync>();
+  private meta?: Manifest;
+
+  async open(directory: string, restoreFrom?: string) {
+    if (this.lock) throw new StorageError('BUSY', 'Profile already open');
+    const restore = restoreFrom === undefined ? undefined : await validateSnapshot(restoreFrom);
+    privateDir(directory);
+    const dir = realpathSync(directory);
+    const lockPath = join(dir, lockName);
+    if (regular(join(dir, 'snapshot.json'))) throw new StorageError('INVALID_PROFILE', 'Restore snapshots into a separate directory');
+    // A profile predating the in-directory lock must not gain a file on a diagnostic open.
+    // Never authorize writing on this preliminary check; repeat validation under the lock.
+    if (!regular(lockPath) && hasProfileContent(dir)) {
+      const current = readManifest(dir);
+      if (!restore && current.state === 'ready' && hasFutureSchema(dir, current, kinds)) {
+        return { profileId: current.profileId, readOnly: true };
+      }
+    }
+    // Do not open/close a separate fd on the lock: POSIX close drops process-wide locks.
+    this.lock = connect(lockPath, 'create');
+    try {
+      protect(lockPath);
+      // This empty database is never committed. Avoid even a transient rollback journal.
+      this.lock.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE');
+      const meta = startBatch(dir, restore);
+      if (!await prepare(dir, meta, restoreFrom)) {
+        this.close();
+        return { profileId: meta.profileId, readOnly: true };
+      }
+      this.meta = { profileId: meta.profileId, ids: meta.ids, state: 'ready' };
+      for (const kind of kinds) {
+        const path = file(dir, kind);
+        protect(path);
+        const db = connect(path, 'write');
+        this.writers.set(kind, db);
+        configureWriter(db);
+        for (const suffix of ['-shm', '-wal']) protect(path + suffix);
+      }
+      return { profileId: meta.profileId, readOnly: false };
+    } catch (error) {
+      try { this.close(); }
+      catch (cleanupError) { process.emitWarning(`Secondary SQLite close failure: ${cleanupError}`); }
+      throw error;
+    }
+  }
+
+  probe() {
+    const db = this.writers.get('runtime');
+    if (!db) throw new StorageError('READ_ONLY', 'No writable profile');
+    return probe(db);
+  }
+
+  async snapshot(destination: string) {
+    if (!this.meta || this.writers.size !== kinds.length) throw new StorageError('READ_ONLY', 'No writable profile');
+    mkdirSync(destination, { mode: 0o700 });
+    for (const [kind, db] of this.writers) {
+      const path = file(destination, kind);
+      await backup(db, path);
+      protect(path);
+      const copy = connect(path, 'write');
+      try {
+        if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') {
+          throw new StorageError('INVALID_SNAPSHOT', 'Cannot produce standalone database');
+        }
+      } finally { copy.close(); }
+      inspect(destination, this.meta, kind, true);
+    }
+    publish(destination, this.meta);
+    checkSnapshotFiles(destination, false);
+    const hashes = await snapshotHashes(destination);
+    writeFileDurableSync(join(destination, '.snapshot.tmp'), join(destination, 'snapshot.json'), JSON.stringify(hashes), 0o600);
+  }
+
+  close() {
+    const failures: string[] = [];
+    for (const [kind, db] of this.writers) {
+      try {
+        db.exec('PRAGMA busy_timeout=250');
+        const result = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+        if (result?.busy !== 0) failures.push(`${kind}: checkpoint busy; WAL retained`);
+      } catch (err) { failures.push(`${kind}: ${err}`); }
+      try { db.close(); } catch (err) { failures.push(`${kind}: ${err}`); }
+    }
+    this.writers.clear();
+    this.meta = undefined;
+    try { this.lock?.close(); } catch (err) { failures.push(`lock: ${err}`); }
+    this.lock = undefined;
+    if (failures.length) throw new StorageError('CLOSE_FAILED', failures.join('; '));
+  }
+}
