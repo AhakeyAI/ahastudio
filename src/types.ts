@@ -726,6 +726,22 @@ export type GitDiffResult =
 
 export type GitMutationResult = { ok: true } | { ok: false; error: string };
 
+/** Mirrors `BranchComparison` in electron/git/git-compare.ts. */
+export interface GitBranchComparison {
+  repoIdentity: string;
+  sourceRef: string;
+  sourceOid: string;
+  targetRef: string;
+  targetOid: string;
+  mergeBase: string | null;
+  uniqueCommits: Array<{ oid: string; subject: string }>;
+  uniqueCommitsTruncated: boolean;
+  outcomeFiles: Array<{ status: string; path: string; origPath: string | null }>;
+  outcomeTruncated: boolean;
+  uncommitted: GitStatusFileEntry[] | null;
+}
+export type GitBranchComparisonResult = ({ ok: true } & GitBranchComparison) | { ok: false; error: string; code?: string };
+
 export type GitDiscardResult =
   | { ok: true; restored: string[]; removed: string[] }
   | { ok: false; error: string };
@@ -800,6 +816,10 @@ export interface GitApi {
     startPoint?: string;
   }) => Promise<GitMutationResult>;
   listWorktrees: (opts: { cwd: string }) => Promise<GitWorktreeListResult>;
+  /** Read-only branch comparison (`target..source` commits, `merge-base..source` outcome files). */
+  compare: (opts: { cwd: string; sourceRef: string; targetRef: string; sourceWorktreePath?: string }) => Promise<GitBranchComparisonResult>;
+  /** One file's diff between two pinned commits (branch outcome: `merge-base..branch`). */
+  rangeDiff: (opts: { cwd: string; base: string; head: string; path: string; contextLines?: number }) => Promise<GitDiffResult>;
   worktreeSetup: (opts: { cwd: string; command?: string }) => Promise<{ ok: true; command: string } | { ok: false; error: string }>;
   addWorktree: (opts: {
     cwd: string;
@@ -1426,6 +1446,8 @@ export interface GitIntegrationRecord {
   pendingAction: GitPendingAction | null;
   createdAt: string;
   updatedAt: string;
+  /** The last startup recovery threw; kept until a resume, settle or completed reconcile. */
+  recoveryError?: { message: string; operationId: string | null; at: string } | null;
 }
 /** How the person settles a stuck pending managed Git step. */
 export type GitSettleMode = 'reconcile' | 'discard';
@@ -1452,6 +1474,29 @@ export interface GitDeliverySnapshot {
   ownedByWorkstream?: boolean;
   agents?: Array<{ agentId: string; handle: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
   members?: Array<{ memberId: string; name: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
+  /** Actionable delivery problems a host reports (auth, setup trust, recovery); older hosts omit it. */
+  issues?: GitDeliveryIssue[];
+  /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
+  recentActivity?: GitDeliveryActivity[];
+}
+export interface GitDeliveryIssue {
+  kind: 'auth_failed' | 'setup_trust' | 'recovery_failed' | string;
+  message: string;
+  operationId?: string | null;
+  at?: string;
+  agentId?: string | null;
+  memberId?: string | null;
+  integrationId?: string | null;
+}
+export interface GitDeliveryActivity {
+  kind: 'commit' | 'push';
+  label: string;
+  branch: string | null;
+  oid: string;
+  destinationRef?: string | null;
+  at: string;
+  agentId?: string | null;
+  memberId?: string | null;
 }
 export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';

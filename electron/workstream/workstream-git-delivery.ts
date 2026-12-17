@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 import {
   driverIsolationFor,
+  GitDeliveryBoard,
+  gitDeliveryIssuesFor,
   GitDeliveryEngine,
   GitDeliveryRefusal,
   gitScopeKey,
@@ -11,7 +13,9 @@ import {
   settleIntegrationPendingByPerson,
   takeoverGitIntegration,
   withGitScopeLock,
+  withoutRecoveryError,
   type GitDeliveryActor,
+  type GitDeliveryIssueSink,
   type GitPersonPorts,
   type GitSettleMode,
   type GitDeliveryPorts,
@@ -51,6 +55,8 @@ export interface WorkstreamGitHost {
   launchModeFor?(agent: WorkstreamAgent): string | null;
   /** Person terminals open in a directory (unknown to the headless host: false). */
   terminalsAt?(path: string): boolean;
+  /** Something the person sees changed without a store write (runtime issues, recent activity). */
+  changed?(workstreamId: string, reason: string): void;
   now?(): string;
 }
 
@@ -129,7 +135,17 @@ export interface WorkstreamGitConfigUpdate {
  * `workstream.json` (and makes it durable) before the Git side effect.
  */
 export class WorkstreamGitDelivery {
-  constructor(private readonly host: WorkstreamGitHost) {}
+  /** Runtime issues and recent managed steps per Workstream (nested Swarms report here too). */
+  private readonly board: GitDeliveryBoard;
+
+  constructor(private readonly host: WorkstreamGitHost) {
+    this.board = new GitDeliveryBoard((workstreamId) => this.host.changed?.(workstreamId, 'workstream:git-delivery'));
+  }
+
+  /** Issue sink of one Workstream, shared with its nested Swarms. */
+  issueSink(workstreamId: string): GitDeliveryIssueSink {
+    return this.board.sink(workstreamId);
+  }
 
   private get store(): WorkstreamStore {
     return this.host.store;
@@ -230,6 +246,7 @@ export class WorkstreamGitDelivery {
       cleanupAgent: (ref) => this.cleanupByCoordinator(workstreamId, ref),
       scopeKey: () => gitScopeKey('workstream', workstreamId),
       now: () => this.now(),
+      ...this.issueSink(workstreamId),
     };
   }
 
@@ -318,6 +335,8 @@ export class WorkstreamGitDelivery {
       goal: ws.gitDeliveryGoal ?? null,
       integration: ws.gitIntegration ?? null,
       integrationWritersLive: ws.gitIntegration ? this.integrationWritersLive(ws.id, ws.gitIntegration.id) : false,
+      issues: gitDeliveryIssuesFor(this.board, ws.id, ws.gitIntegration ?? null).map(({ actorId, ...issue }) => ({ ...issue, agentId: actorId })),
+      recentActivity: this.board.recent(ws.id).map(({ actorId, ...entry }) => ({ ...entry, agentId: actorId })),
       agents: this.store.listAgents(ws.id, { includeArchived: true })
         .filter((a) => a.gitPendingAction || a.integrationId)
         .map((a) => ({ agentId: a.id, handle: a.handle, pendingAction: a.gitPendingAction ?? null, integrationId: a.integrationId ?? null })),
@@ -337,8 +356,8 @@ export class WorkstreamGitDelivery {
     try {
       return await takeoverGitIntegration({
         ...this.personPorts(ws.id),
-        // Only an OS-confirmed exit counts: an agent that is merely idle may still hold its process.
-        writersLive: () => integrationAgents().some((a) => this.host.hasLiveWriter(a)),
+        // The snapshot's definition: a process without an OS-confirmed exit, a running turn or queued messages.
+        writersLive: () => this.integrationWritersLive(ws.id, record.id),
         stopWriters: async () => {
           for (const agent of integrationAgents()) await stopAgent(agent);
         },
@@ -354,7 +373,10 @@ export class WorkstreamGitDelivery {
     this.store.assertWritable(ws.id);
     if (!ws.gitIntegration) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
     try {
-      return await resumeGitIntegrationByPerson(this.personPorts(ws.id));
+      const next = await resumeGitIntegrationByPerson(this.personPorts(ws.id));
+      this.board.clear(ws.id, { kind: 'recovery_failed' });
+      this.board.clear(ws.id, { kind: 'auth_failed', integration: true });
+      return next;
     } catch (error) {
       throw workstreamGitError(error);
     }
@@ -371,6 +393,8 @@ export class WorkstreamGitDelivery {
       if (!input.agentId) {
         if (!ws.gitIntegration) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
         const settled = await settleIntegrationPendingByPerson(this.personPorts(ws.id), input.mode);
+        this.board.clear(ws.id, { kind: 'recovery_failed' });
+        this.board.clear(ws.id, { kind: 'auth_failed', integration: true });
         return { outcome: settled.outcome, integration: settled.integration };
       }
       const agent = this.store.getAgent(ws.id, input.agentId);
@@ -383,6 +407,8 @@ export class WorkstreamGitDelivery {
           await this.store.flushWorkstreamDurable(ws.id);
         },
       }, input.mode);
+      this.board.clear(ws.id, { kind: 'recovery_failed' });
+      this.board.clear(ws.id, { kind: 'auth_failed', actorId: agent.id });
       return { agentId: agent.id, handle: agent.handle, ...settled };
     } catch (error) {
       throw workstreamGitError(error);
@@ -402,9 +428,27 @@ export class WorkstreamGitDelivery {
         await withGitScopeLock(gitScopeKey('workstream', ws.id), () => this.recoverOne(ws, report));
       } catch (error) {
         console.warn(`[workstream] Git delivery recovery of ${ws.id} failed:`, error);
+        await this.noteRecoveryFailure(ws.id, error);
+        report.push({ workstreamId: ws.id, outcome: 'failed' });
       }
     }
     return report;
+  }
+
+  /** A throwing recovery becomes a person-facing issue, also kept on the integration record across restarts. */
+  private async noteRecoveryFailure(workstreamId: string, error: unknown): Promise<void> {
+    const record = this.store.getWorkstream(workstreamId)?.gitIntegration ?? null;
+    const message = `重启后核对 Git 交付记录失败：${error instanceof Error ? error.message : String(error)}`;
+    const operationId = record?.pendingAction?.operationId ?? null;
+    const at = this.now();
+    this.board.report(workstreamId, { kind: 'recovery_failed', message, operationId, actorId: null, integrationId: record?.id ?? null, at });
+    if (!record) return;
+    try {
+      this.store.updateWorkstreamGit(workstreamId, { gitIntegration: { ...record, recoveryError: { message, operationId, at } } });
+      await this.store.flushWorkstreamDurable(workstreamId);
+    } catch (persistError) {
+      console.warn(`[workstream] could not keep the recovery failure of ${workstreamId}:`, persistError);
+    }
   }
 
   private async recoverOne(ws: Workstream, report: Array<{ workstreamId: string; outcome: string }>): Promise<void> {
@@ -416,6 +460,12 @@ export class WorkstreamGitDelivery {
         changed = true;
       }
       report.push({ workstreamId: ws.id, outcome: reconciled.outcome });
+    }
+    const current = this.store.getWorkstream(ws.id)?.gitIntegration;
+    // Getting here means this recovery ran to the end, so an earlier failure is settled.
+    if (current?.recoveryError) {
+      this.store.updateWorkstreamGit(ws.id, { gitIntegration: withoutRecoveryError(current) });
+      changed = true;
     }
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       const pending: GitPendingAction | null | undefined = agent.gitPendingAction;
@@ -429,5 +479,6 @@ export class WorkstreamGitDelivery {
       }
     }
     if (changed) await this.store.flushWorkstreamDurable(ws.id);
+    this.board.clear(ws.id, { kind: 'recovery_failed' });
   }
 }

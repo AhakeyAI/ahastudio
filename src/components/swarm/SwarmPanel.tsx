@@ -19,6 +19,7 @@ import type {
   WorkstreamSnapshot,
 } from '../../types';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
@@ -270,6 +271,7 @@ function WorkstreamFusedPanel({
     onActiveTabChange?.(next);
   };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [requestedDoc, setRequestedDoc] = useState<RequestedDocTarget | null>(null);
   const [boardState, setBoardState] = useState<{ workstreamId: string | null; events: WorkstreamBoardEvent[] }>({
     workstreamId: null,
@@ -491,6 +493,16 @@ function WorkstreamFusedPanel({
         </div>
       )}
 
+      {tab === 'overview' && (
+        <div className="ws-context-bar ws-delivery-bar">
+          <span className="ws-context-label">Git</span>
+          <GitDeliveryChip scope={{ kind: 'workstream', id: activeWorkstream.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+        </div>
+      )}
+      {tab === 'overview' && deliveryOpen && (
+        <GitDeliverySettings key={activeWorkstream.id} scope={{ kind: 'workstream', id: activeWorkstream.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
+
       {readOnly && (
         <div className="swarm-banner">This workstream snapshot comes from a newer version or could not be read, so it is read-only and changes are disabled.</div>
       )}
@@ -600,6 +612,7 @@ function S2SwarmPanel({
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [chosen, setChosen] = useState<string | null>(null);
   const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>('overview');
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
   const current = pickSwarm(state.swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
   const swarmId = current?.id ?? null;
@@ -652,6 +665,13 @@ function S2SwarmPanel({
         <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
         <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
       </PanelSubbar>
+      <div className="ws-context-bar ws-delivery-bar">
+        <span className="ws-context-label">Git</span>
+        <GitDeliveryChip scope={{ kind: 'swarm', id: detail.session.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+      </div>
+      {deliveryOpen && (
+        <GitDeliverySettings key={detail.session.id} scope={{ kind: 'swarm', id: detail.session.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}

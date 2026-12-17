@@ -6,7 +6,7 @@ import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
 import { workstreamDeliveryTarget } from './workstream-git-delivery.js';
-import { gitScopeKey } from '../agent-runtime/git-delivery-tools.js';
+import { gitScopeKey, type GitDeliveryIssueSink } from '../agent-runtime/git-delivery-tools.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
@@ -37,6 +37,8 @@ export interface WorkstreamSwarmBridgeHost {
   orchestratorSessionId: (workstreamId: string) => string;
   /** Re-points the Orchestrator's existing credential at `swarmId` in memory (no restart, same token). */
   bindOrchestratorSwarm: (workstreamId: string, swarmId: string) => void;
+  /** The Workstream's Git issue view; nested Swarms report their delivery problems into it. */
+  gitIssueSink?: (workstreamId: string) => GitDeliveryIssueSink;
 }
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
@@ -108,6 +110,7 @@ export class WorkstreamSwarmBridge {
         return {
           config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId),
           scopeKey: gitScopeKey('workstream', ws.id),
+          ...(this.host.gitIssueSink ? { issues: this.host.gitIssueSink(ws.id) } : {}),
         };
       },
     };

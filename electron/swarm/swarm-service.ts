@@ -256,6 +256,7 @@ export class SwarmService {
         return session ? memberTier(session, member) : null;
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      changed: (swarmId, reason) => this.changed(swarmId, reason),
       now: () => this.iso(),
     });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
@@ -909,6 +910,10 @@ export class SwarmService {
   /** Person (IPC): hands a paused or taken-over integration back to the coordinator. */
   async resumeIntegration(swarmIdValue: string): Promise<GitIntegrationRecord> {
     const record = await this.git.resume(swarmIdValue);
+    // Wakes held while the integration was paused are delivered now.
+    for (const member of this.store.listMembers(swarmIdValue)) {
+      if (member.integrationId === record.id && member.pendingWakeSeqs.length > 0) this.pump(member.id);
+    }
     this.changed(swarmIdValue, 'swarm:git-resume');
     return record;
   }
@@ -1114,7 +1119,7 @@ export class SwarmService {
     const member = this.store.findMember(session.id, name);
     const rt = member ? this.runtime.get(member.id) : undefined;
     if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
-    if (rt.stopping || this.gitHeld.has(member.id) || this.disposed) return Promise.resolve('stopping');
+    if (rt.stopping || this.gitHeld.has(member.id) || this.disposed || this.git.integrationHalt(session, member)) return Promise.resolve('stopping');
     if (rt.pendingRequests > 0) return Promise.resolve('permission_paused');
     const target = resolveSteerTurn(rt, this.timelines.get(member.id)?.activeTurn);
     if ('reason' in target) return Promise.resolve(target.reason);
@@ -1299,6 +1304,8 @@ export class SwarmService {
     if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
     if (!session) return;
+    // Wakes stay pending; resuming the integration delivers them.
+    if (this.git.integrationHalt(session, member)) return;
     this.delivering.add(memberId);
     let seqs: number[] = [];
     let failed = false;

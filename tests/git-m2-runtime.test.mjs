@@ -820,6 +820,10 @@ test('takeover whose writer stop is unconfirmed stays stopping and never reports
   assert.equal(h.state.integration.paused, true);
   assert.equal(h.state.integration.pauseReason, 'stopping');
   assert.equal(h.state.integration.takenOverByPerson, false);
+  // Resume cannot race a takeover that is still stopping, even with no writer reported live.
+  await assert.rejects(resumeGitIntegrationByPerson(personPorts(h)), (e) => e instanceof GitDeliveryRefusal && e.data.reason === 'takeover_stopping');
+  assert.equal(h.state.integration.pauseReason, 'stopping', 'a refused resume leaves the record unchanged');
+  assert.equal(h.state.integration.paused, true);
   // The stop returned but a writer still holds its process: still stopping.
   h.state.writersLive = true;
   await assert.rejects(takeoverGitIntegration(personPorts(h, { stopWriters: async () => {} })), (e) => e instanceof GitDeliveryRefusal && e.data.reason === 'stop_unconfirmed');

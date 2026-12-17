@@ -3,6 +3,7 @@ import type {
   AgentSessionInfo,
   AgentSessionQuestion,
   AskUserQueueItem,
+  GitDeliverySnapshot,
   WorkerTimelineItem,
   WorkerTimelineSnapshot,
   WorkerTimelineTurn,
@@ -11,6 +12,7 @@ import type {
 } from '../types';
 import { approvalCardModel } from './agent-permissions';
 import { agentDisplayName, agentStatusLabel } from './agent-status-view';
+import { STOPPING_STUCK_MS, integrationControls, pendingKindLabel, pendingSteps } from './git-delivery-ui-model';
 
 /**
  * The global activity center: every desktop conversation, terminal agent pane and Workstream
@@ -61,7 +63,8 @@ export type ActivityTarget =
     }
   | { kind: 'pane'; ptyId: string }
   | { kind: 'workstream-agent'; workstreamId: string; agentId: string }
-  | { kind: 'orchestrator'; workstreamId: string };
+  | { kind: 'orchestrator'; workstreamId: string }
+  | { kind: 'git-delivery'; workstreamId: string | null; swarmId: string | null; repoRootPath: string | null };
 
 export type ActivityDetail =
   | { kind: 'approval'; sessionId: string; approval: ApprovalItem; more: number; queue: ApprovalItem[] }
@@ -77,7 +80,8 @@ export type ActivityDetail =
   | { kind: 'queue-paused'; queued: number }
   | { kind: 'error'; message: string | null }
   | { kind: 'running'; current: string | null }
-  | { kind: 'done'; summary: string | null; interrupted: boolean };
+  | { kind: 'done'; summary: string | null; interrupted: boolean }
+  | { kind: 'git-delivery'; issue: GitDeliveryIssueKind; message: string; operationId: string | null; conflictFiles: string[]; scopeLabel: string };
 
 export interface ActivityItem {
   /** Stable for the agent / pane / question, whatever state it moves through. */
@@ -123,6 +127,8 @@ export interface ActivityInputs {
   sessionMarks?: (sessionId: string) => { startedAt?: number; finishedAt?: number } | undefined;
   /** Project folder that owns a working directory (worktrees map to their project). */
   projectOf?: (cwd: string) => string;
+  /** Managed Git delivery snapshots of Workstreams and stand-alone Swarms. */
+  gitDelivery?: readonly GitDeliveryActivityInput[];
   now: number;
 }
 
@@ -428,6 +434,15 @@ export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
     loaded.add(snapshot.activeWorkstreamId);
     items.push(...workstreamItems(snapshot, inputs));
   }
+  const gitIds = new Set<string>();
+  for (const delivery of inputs.gitDelivery ?? []) {
+    for (const item of gitDeliveryItems(delivery, inputs.now, inputs.projectOf)) {
+      // A nested Swarm shares its Workstream's record: the same operation is listed once.
+      if (gitIds.has(item.id)) continue;
+      gitIds.add(item.id);
+      items.push(item);
+    }
+  }
   let unloadedNeeds = 0;
   for (const ws of inputs.index?.workstreams ?? []) {
     if (ws.status === 'archived' || loaded.has(ws.id)) continue;
@@ -438,6 +453,158 @@ export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
   return { items: items.filter((item) => item.group !== 'done' || item.at >= doneCutoff), unloadedNeeds };
 }
 
+// ---- Managed Git delivery (D7.1, git-workflow-2 §2.5) ----
+
+export type GitDeliveryScopeRef =
+  | { kind: 'workstream'; workstreamId: string; title: string }
+  | { kind: 'swarm'; swarmId: string; title: string; workstreamId: string | null };
+
+export interface GitDeliveryActivityInput {
+  scope: GitDeliveryScopeRef;
+  snapshot: GitDeliverySnapshot;
+  /** Repository the delivery works in, for the project filter and the jump target. */
+  repoRootPath: string | null;
+}
+
+export type GitDeliveryIssueKind =
+  | 'conflict'
+  | 'integrating'
+  | 'stopping'
+  | 'stop_unconfirmed'
+  | 'unknown_outcome'
+  | 'stuck_pending'
+  | 'auth_failed'
+  | 'setup_trust'
+  | 'recovery_failed'
+  | 'committed'
+  | 'pushed'
+  | 'other';
+
+const GIT_ISSUE_LABELS: Record<GitDeliveryIssueKind, string> = {
+  conflict: '解决冲突中',
+  integrating: '整合进行中',
+  stopping: '正在停止',
+  stop_unconfirmed: '停止未确认',
+  unknown_outcome: '结果未知',
+  stuck_pending: '待定操作卡住',
+  auth_failed: '认证失效',
+  setup_trust: '缺少初始化信任',
+  recovery_failed: '恢复失败',
+  committed: '已提交',
+  pushed: '已推送',
+  other: 'Git 交付异常',
+};
+
+const gitIssueKind = (kind: string): GitDeliveryIssueKind =>
+  kind === 'auth_failed' || kind === 'setup_trust' || kind === 'recovery_failed' ? kind : 'other';
+
+/**
+ * Rows for managed Git delivery. Normal commits and pushes stay quiet; a conflict being resolved or a
+ * live integration writer runs; only what needs the person (unconfirmed stop, unknown outcome, a stuck
+ * write-ahead step, auth / trust / recovery problems) waits. Rows are keyed by operation ID (else
+ * scope + issue) so refreshes never duplicate them and a resolved issue disappears with its cause.
+ */
+export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, projectOf?: (cwd: string) => string): ActivityItem[] {
+  const { scope, snapshot } = input;
+  const record = snapshot.integration;
+  const scopeId = scope.kind === 'workstream' ? `ws:${scope.workstreamId}` : `swarm:${scope.swarmId}`;
+  const scopeKey = record ? `integration:${record.id}` : scopeId;
+  const workstreamId = scope.workstreamId;
+  const project = input.repoRootPath
+    ? (() => { const root = projectOf?.(input.repoRootPath) ?? input.repoRootPath; return { key: projectKeyOf(root), label: folderName(root) }; })()
+    : { key: workstreamId ? `ws:${workstreamId}` : scopeId, label: scope.title };
+  const target: ActivityTarget = {
+    kind: 'git-delivery', workstreamId, swarmId: scope.kind === 'swarm' ? scope.swarmId : null, repoRootPath: input.repoRootPath,
+  };
+  const byId = new Map<string, ActivityItem>();
+  const add = (o: { id: string; group: ActivityGroup; issue: GitDeliveryIssueKind; title: string; message: string; operationId: string | null; at: number; branch?: string | null; conflictFiles?: string[] }) => {
+    if (byId.has(o.id)) return;
+    byId.set(o.id, {
+      id: o.id,
+      group: o.group,
+      statusLabel: GIT_ISSUE_LABELS[o.issue],
+      title: o.title,
+      projectKey: project.key,
+      projectLabel: project.label,
+      agentLabel: `Git 交付 · ${scope.title}`,
+      cliId: null,
+      at: o.at,
+      cwd: input.repoRootPath,
+      branch: o.branch ?? null,
+      workstreamId,
+      workstreamTitle: scope.kind === 'workstream' ? scope.title : null,
+      detail: { kind: 'git-delivery', issue: o.issue, message: o.message, operationId: o.operationId, conflictFiles: o.conflictFiles ?? [], scopeLabel: scope.title },
+      target,
+      signature: `${o.issue}:${o.operationId ?? ''}`,
+    });
+  };
+
+  // Host-reported problems first: for the same operation they say more than a generic paused / stuck row.
+  for (const issue of snapshot.issues ?? []) {
+    const kind = gitIssueKind(issue.kind);
+    const op = issue.operationId ?? null;
+    add({
+      id: op ? `git-op:${op}` : `git:${scopeKey}:${kind}:${issue.agentId ?? issue.memberId ?? ''}`,
+      group: kind === 'other' ? 'error' : 'needs', issue: kind, operationId: op, at: parseTime(issue.at, now),
+      title: GIT_ISSUE_LABELS[kind], message: issue.message,
+    });
+  }
+
+  if (record) {
+    const controls = integrationControls(snapshot);
+    const title = `整合 ${record.integrationBranch} → ${record.targetRef.replace(/^refs\/heads\//, '')}`;
+    const updated = parseTime(record.updatedAt, now);
+    const op = record.pendingAction?.operationId ?? null;
+    if (controls?.state === 'stop_unconfirmed') {
+      const stuck = snapshot.integrationWritersLive || now - updated >= STOPPING_STUCK_MS;
+      add({
+        id: `git:${scopeKey}:stopping`, group: stuck ? 'needs' : 'running', issue: stuck ? 'stop_unconfirmed' : 'stopping', title, operationId: null, at: updated,
+        branch: record.integrationBranch,
+        message: stuck ? '接管已暂停整合，但仍有写入者没有确认退出。确认残留进程已结束后在 Worktrees 里重试停止。' : '正在等待写入者和 Git 进程确认退出。',
+      });
+    } else if (controls?.state === 'unknown_outcome') {
+      add({
+        id: op ? `git-op:${op}` : `git:${scopeKey}:unknown`, group: 'needs', issue: 'unknown_outcome', title, operationId: op, at: updated,
+        branch: record.integrationBranch,
+        message: '上一步 Git 操作的结果无法确认，整合已暂停。请在 Worktrees 里重新核对或人工丢弃后再恢复。',
+      });
+    } else if (!record.paused && !record.takenOverByPerson && record.conflictFiles.length) {
+      add({
+        id: `git:${scopeKey}:active`, group: 'running', issue: 'conflict', title, operationId: op, at: updated, branch: record.integrationBranch,
+        conflictFiles: record.conflictFiles, message: `正在整合树中解决 ${record.conflictFiles.length} 个冲突文件。`,
+      });
+    } else if (!record.paused && snapshot.integrationWritersLive) {
+      add({
+        id: `git:${scopeKey}:active`, group: 'running', issue: 'integrating', title, operationId: op, at: updated, branch: record.integrationBranch,
+        message: '临时整合 Agent 正在整合树中工作。',
+      });
+    }
+  }
+
+  for (const step of pendingSteps(snapshot, now)) {
+    if (!step.stuck) continue;
+    const at = now - step.ageMs;
+    add({
+      id: `git-op:${step.action.operationId}`, group: 'needs', issue: 'stuck_pending', operationId: step.action.operationId, at,
+      branch: step.action.branch ?? null,
+      title: `${step.actorLabel} 的${pendingKindLabel(step.action.kind)}未完成`,
+      message: `${pendingKindLabel(step.action.kind)}已等待 ${formatDuration(step.ageMs)} 仍未核实。请在 Worktrees 里「重新核对」，确认无误后再「人工丢弃」。`,
+    });
+  }
+
+  // Finished managed steps are quiet records: never a needs / error row.
+  for (const entry of snapshot.recentActivity ?? []) {
+    const actor = entry.agentId ?? entry.memberId ?? '';
+    const kind = entry.kind === 'push' ? 'pushed' : 'committed';
+    const where = entry.kind === 'push' ? (entry.destinationRef ?? entry.branch ?? '').replace(/^refs\/heads\//, '') : entry.branch ?? '';
+    add({
+      id: `git-done:${scopeId}:${entry.kind}:${actor}:${entry.oid}`, group: 'done', issue: kind, operationId: null, at: parseTime(entry.at, now),
+      branch: entry.branch, title: `@${entry.label} ${GIT_ISSUE_LABELS[kind]} ${entry.oid.slice(0, 7)}`,
+      message: `受管${entry.kind === 'push' ? '推送' : '提交'}已完成${where ? `（${where}）` : ''}。`,
+    });
+  }
+  return [...byId.values()];
+}
 // ---- Dismissal, filters, grouping ----
 
 export const dismissKey = (item: Pick<ActivityItem, 'id' | 'signature'>) => `${item.id}|${item.signature}`;

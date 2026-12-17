@@ -18,6 +18,8 @@ import { buildTreeDecorations } from '../lib/git-panel-model';
 import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient } from '../lib/swarm-client';
+import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
+import { deliveryScopeFor } from '../lib/git-worktrees-outcome-model';
 import { workstreamClient } from '../lib/workstream-client';
 import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
 import {
@@ -33,7 +35,7 @@ import {
   type RightPanelToolId,
 } from '../lib/right-panel-tabs-model';
 import type { StageAgentTarget } from '../lib/workstream-stage-tabs-model';
-import type { GitStatusResult, WorkstreamAgentView, WorkstreamTask } from '../types';
+import type { GitStatusResult, SwarmMemberView, WorkstreamAgentView, WorkstreamTask } from '../types';
 import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
 import { PanelPreview, previewKey, type AgentPromptDelivery, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
@@ -438,6 +440,61 @@ export function WorkspaceRightPanel({
     onTabChange(target.tab);
   }, [onTabChange]);
 
+  // Managed Git delivery shown in the Worktrees tab: an Activity Center jump, else the active scope.
+  const gitDeliveryState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
+  const [focusedDelivery, setFocusedDelivery] = useState<GitScopeId | null>(null);
+  const lastDeliveryFocusRef = useRef<number | null>(null);
+  const deliveryFocus = gitDeliveryState.focus;
+  useEffect(() => {
+    if (!deliveryFocus || lastDeliveryFocusRef.current === deliveryFocus.nonce) return;
+    lastDeliveryFocusRef.current = deliveryFocus.nonce;
+    gitDeliveryClient.consumeFocus(deliveryFocus.nonce);
+    setFocusedDelivery(deliveryFocus.scope);
+    if (deliveryFocus.repoRootPath) {
+      const name = deliveryFocus.repoRootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? deliveryFocus.repoRootPath;
+      openGitTarget({
+        tab: 'worktrees',
+        workstreamId: deliveryFocus.scope.kind === 'workstream' ? deliveryFocus.scope.id : null,
+        taskId: null,
+        agentId: '',
+        handle: '',
+        branch: null,
+        worktreePath: deliveryFocus.repoRootPath,
+        repoRootPath: deliveryFocus.repoRootPath,
+        label: `Git 交付 · ${name}`,
+      });
+    } else {
+      setActiveDetailKey(null);
+      onTabChange('worktrees');
+    }
+  }, [deliveryFocus, openGitTarget, onTabChange]);
+  useEffect(() => {
+    if (!gitTarget) setFocusedDelivery(null);
+  }, [gitTarget]);
+  const coordinatedSwarmId = !workstreamsEnabled && activeSessionId
+    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed')?.id ?? null
+    : null;
+  const watchedDeliverySwarm = focusedDelivery?.kind === 'swarm' ? focusedDelivery.id : coordinatedSwarmId;
+  useEffect(() => (watchedDeliverySwarm && tab === 'worktrees' ? swarmClient.watch(watchedDeliverySwarm) : undefined), [watchedDeliverySwarm, tab]);
+  const swarmMembers = useMemo(() => {
+    const out: Record<string, SwarmMemberView[]> = {};
+    if (watchedDeliverySwarm) {
+      const detail = swarmState.details[watchedDeliverySwarm];
+      if (detail) out[watchedDeliverySwarm] = detail.members;
+    }
+    return out;
+  }, [watchedDeliverySwarm, swarmState.details]);
+  const deliveryScope = useMemo(() => deliveryScopeFor({
+    workstreamsEnabled,
+    workstreams: wsState.snapshot?.workstreams ?? [],
+    activeWorkstreamId: wsState.snapshot?.activeWorkstreamId ?? null,
+    agents: wsState.snapshot?.agents ?? [],
+    swarms: swarmState.swarms,
+    swarmMembers,
+    activeSessionId: activeSessionId ?? null,
+    focus: focusedDelivery,
+  }), [workstreamsEnabled, wsState.snapshot, swarmState.swarms, swarmMembers, activeSessionId, focusedDelivery]);
+
   const handleConsumePanelRequest = useCallback((nonce: number) => {
     setPanelRequest((current) => (current?.nonce === nonce ? null : current));
   }, []);
@@ -816,6 +873,9 @@ export function WorkspaceRightPanel({
           onNotify={onNotify}
           onChanged={() => scheduleRefresh(true)}
           actions={worktreeActions}
+          delivery={deliveryScope}
+          selectedKey={selectedKey}
+          onPreview={setPreview}
         />
       );
     }
@@ -876,6 +936,9 @@ export function WorkspaceRightPanel({
         onNotify={onNotify}
         onChanged={() => scheduleRefresh(true)}
         actions={worktreeActions}
+        delivery={deliveryScope}
+        selectedKey={selectedKey}
+        onPreview={setPreview}
       />
     );
   } else {

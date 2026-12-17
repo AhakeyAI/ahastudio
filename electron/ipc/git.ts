@@ -1,3 +1,4 @@
+import { branchOutcomeDiff, compareBranches } from '../git/git-compare.js';
 import { generateGitMessage } from '../git/git-commit-message.js';
 import { gitCapabilities } from '../git/git-exec.js';
 import { gitError, observeGitWrites } from '../git/git-lock.js';
@@ -27,6 +28,7 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const requestId = z.string().uuid();
 const repoPathField = z.string().min(1).max(1024);
 const gitRefField = z.string().min(1).max(256);
+const fullOid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 
 export const gitCwdSchema = z.object({ cwd: cwdField }).strict();
 
@@ -149,6 +151,17 @@ export function registerGitIpc(ctx: IpcContext): void {
   handleSecure('git:capabilities', {
     authorize, authorizeError, schema: gitCwdSchema.extend({ identity: hash }),
     handler: async input => { check(input); return { ok: true, ...await gitCapabilities(input.cwd) }; },
+  });
+
+  handleSecure('git:compare', {
+    authorize, authorizeError,
+    schema: gitCwdSchema.extend({ sourceRef: gitRefField, targetRef: gitRefField, sourceWorktreePath: cwdField.optional() }).strict(),
+    handler: (input) => compareBranches(input),
+  });
+  handleSecure('git:range-diff', {
+    authorize, authorizeError,
+    schema: gitCwdSchema.extend({ base: fullOid, head: fullOid, path: repoPathField, contextLines: z.number().int().min(0).max(50).optional() }).strict(),
+    handler: (input) => branchOutcomeDiff(input),
   });
 
   handleSecure('git:inspect', {
