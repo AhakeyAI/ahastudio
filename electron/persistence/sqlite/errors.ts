@@ -1,6 +1,6 @@
 export type StorageCode = 'CONFLICT' | 'BUSY' | 'PERMISSION' | 'DISK_FULL' | 'IO' | 'CORRUPT' | 'MISSING'
   | 'INCOMPATIBLE' | 'READ_ONLY' | 'INVALID_PROFILE' | 'INVALID_SNAPSHOT' | 'RESTORE_REQUIRED'
-  | 'CLOSE_TIMEOUT' | 'CLOSE_FAILED' | 'CLOSED' | 'INTERNAL';
+  | 'CLOSE_TIMEOUT' | 'CLOSE_FAILED' | 'CLOSED' | 'CONSTRAINT' | 'INTERNAL';
 
 export class StorageError extends Error {
   constructor(readonly code: StorageCode, message: string) { super(message); }
@@ -8,7 +8,7 @@ export class StorageError extends Error {
 
 const sqliteCodes: Record<number, StorageCode> = {
   3: 'PERMISSION', 5: 'BUSY', 6: 'BUSY', 8: 'PERMISSION', 10: 'IO', 11: 'CORRUPT',
-  13: 'DISK_FULL', 14: 'IO', 15: 'IO', 23: 'PERMISSION', 26: 'CORRUPT',
+  13: 'DISK_FULL', 14: 'IO', 15: 'IO', 19: 'CONSTRAINT', 23: 'PERMISSION', 26: 'CORRUPT',
 };
 const fsCodes: Record<string, StorageCode> = {
   EACCES: 'PERMISSION', EPERM: 'PERMISSION', EROFS: 'PERMISSION', EBUSY: 'BUSY',

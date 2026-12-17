@@ -8,6 +8,8 @@ import { checkIntegrity, configureWriter, connect, immediate, probe } from './ke
 import { StorageError } from './errors.js';
 import { appRepository, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
 import { createRuntimeTables, historyRepository, verifyRuntimeTables, type HistoryCall, type HistoryRepository } from './runtime-sessions.js';
+import { createOrchestrationTables, orchestrationRepository, verifyOrchestrationTables, type OrchestrationCall,
+  type OrchestrationRepository } from './runtime-orchestration.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
 
@@ -24,11 +26,8 @@ function initialize(tmp: string, meta: Manifest, kind: Kind) {
         db_kind TEXT NOT NULL, db_id TEXT NOT NULL) STRICT`);
       db.prepare('INSERT INTO schema_meta VALUES (1,?,?,?)').run(meta.profileId, kind, meta.ids[kind]);
       if (kind === 'app-state') createAppTables(db);
-      if (kind === 'runtime') db.exec(`CREATE TABLE workstreams (
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
-        status TEXT NOT NULL CHECK(status IN ('active','paused','archived'))) STRICT;
-        CREATE UNIQUE INDEX one_default ON workstreams(is_default) WHERE is_default=1;
-        INSERT INTO workstreams VALUES ('ws_default','未分类 Workstream',1,'active')`);
+      // Orchestration tables first: agent_sessions references workstreams.
+      if (kind === 'runtime') createOrchestrationTables(db);
       if (kind === 'runtime') createRuntimeTables(db);
       db.exec(`PRAGMA user_version=${version}`);
     });
@@ -49,6 +48,7 @@ function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
   checkIntegrity(db);
   if (kind === 'app-state') verifyAppTables(db);
   if (kind === 'runtime') {
+    verifyOrchestrationTables(db);
     verifyRuntimeTables(db);
     if (!db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) throw new StorageError('CORRUPT', 'Default workstream missing');
   }
@@ -133,6 +133,7 @@ export class Profile {
   private meta?: Manifest;
   private app?: AppRepository;
   private history?: HistoryRepository;
+  private orchestration?: OrchestrationRepository;
 
   application({ method, args }: AppCall) {
     if (!this.app) throw new StorageError('READ_ONLY', 'No writable profile');
@@ -145,6 +146,13 @@ export class Profile {
     if (!this.history) throw new StorageError('READ_ONLY', 'No writable profile');
     if (!Object.hasOwn(this.history, method)) throw new StorageError('INTERNAL', 'Unknown runtime operation');
     const run = this.history[method] as (...params: HistoryCall['args']) => unknown;
+    return run(...args);
+  }
+
+  orchestrate({ method, args }: OrchestrationCall) {
+    if (!this.orchestration) throw new StorageError('READ_ONLY', 'No writable profile');
+    if (!Object.hasOwn(this.orchestration, method)) throw new StorageError('INTERNAL', 'Unknown orchestration operation');
+    const run = this.orchestration[method] as (...params: OrchestrationCall['args']) => unknown;
     return run(...args);
   }
 
@@ -185,6 +193,7 @@ export class Profile {
       }
       this.app = appRepository(this.writers.get('app-state')!, dir);
       this.history = historyRepository(this.writers.get('runtime')!);
+      this.orchestration = orchestrationRepository(this.writers.get('runtime')!);
       return { profileId: meta.profileId, readOnly: false };
     } catch (error) {
       try { this.close(); }
@@ -232,6 +241,7 @@ export class Profile {
     }
     this.app = undefined;
     this.history = undefined;
+    this.orchestration = undefined;
     this.writers.clear();
     this.meta = undefined;
     try { this.lock?.close(); } catch (err) { failures.push(`lock: ${err}`); }

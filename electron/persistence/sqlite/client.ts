@@ -4,10 +4,16 @@ import type { Command } from './worker.js';
 import type { Profile } from './profile.js';
 import type { AppCall, AppState } from './app-state.js';
 import type { HistoryCall, HistoryState } from './runtime-sessions.js';
+import type { OrchestrationCall, OrchestrationState } from './runtime-orchestration.js';
 export type { AppState } from './app-state.js';
 export type {
   HistoryBatch, HistoryPage, HistorySessionKind, HistorySessionRow, HistorySessionWrite, HistoryState, HistoryTextWrite,
 } from './runtime-sessions.js';
+export type {
+  AgentInput, AgentPatch, AgentRecord, AskUserRecord, AutonomyRecord, BoardEventRecord, BoardInput, CreateWorkstreamInput, Mutation,
+  OrchestrationState, RepoInput, RepoRecord, SharedCommentRecord, SharedDocRecord, SharedWriteIntent, SwarmInput, SwarmPatch,
+  SwarmRecord, TaskInput, TaskPatch, TaskRecord, WorkstreamPatch, WorkstreamRecord,
+} from './runtime-orchestration.js';
 
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
@@ -83,8 +89,35 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       historyIdentities: runtimeOperation('historyIdentities'), attachmentClaims: runtimeOperation('attachmentClaims'),
       forgetAttachments: runtimeOperation('forgetAttachments'),
     };
+    const orchestrationOperation = <K extends keyof OrchestrationState>(method: K) => (...args: Parameters<OrchestrationState[K]>) =>
+      send<Awaited<ReturnType<OrchestrationState[K]>>>({ type: 'orchestration', call: { method, args } as OrchestrationCall });
+    const orchestration: OrchestrationState = {
+      createWorkstream: orchestrationOperation('createWorkstream'), updateWorkstream: orchestrationOperation('updateWorkstream'),
+      deleteWorkstream: orchestrationOperation('deleteWorkstream'), bindRepo: orchestrationOperation('bindRepo'),
+      unbindRepo: orchestrationOperation('unbindRepo'), setActiveWorkstream: orchestrationOperation('setActiveWorkstream'),
+      appMeta: orchestrationOperation('appMeta'), getWorkstream: orchestrationOperation('getWorkstream'),
+      listWorkstreams: orchestrationOperation('listWorkstreams'),
+      createAgent: orchestrationOperation('createAgent'), updateAgent: orchestrationOperation('updateAgent'),
+      markOutcomeUnknown: orchestrationOperation('markOutcomeUnknown'), issueOutcomeInspection: orchestrationOperation('issueOutcomeInspection'),
+      clearOutcomeUnknown: orchestrationOperation('clearOutcomeUnknown'), archiveAgent: orchestrationOperation('archiveAgent'),
+      restoreAgent: orchestrationOperation('restoreAgent'), getAgent: orchestrationOperation('getAgent'), listAgents: orchestrationOperation('listAgents'),
+      createSwarm: orchestrationOperation('createSwarm'), updateSwarm: orchestrationOperation('updateSwarm'),
+      getSwarm: orchestrationOperation('getSwarm'), listSwarms: orchestrationOperation('listSwarms'),
+      createTask: orchestrationOperation('createTask'), updateTask: orchestrationOperation('updateTask'),
+      deleteTask: orchestrationOperation('deleteTask'), getTask: orchestrationOperation('getTask'), listTasks: orchestrationOperation('listTasks'),
+      appendBoardEvent: orchestrationOperation('appendBoardEvent'), boardPage: orchestrationOperation('boardPage'),
+      enqueueAskUser: orchestrationOperation('enqueueAskUser'), settleAskUser: orchestrationOperation('settleAskUser'),
+      listAskUser: orchestrationOperation('listAskUser'),
+      beginSharedWrite: orchestrationOperation('beginSharedWrite'), finishSharedWrite: orchestrationOperation('finishSharedWrite'),
+      abortSharedWrite: orchestrationOperation('abortSharedWrite'), pendingSharedWrites: orchestrationOperation('pendingSharedWrites'),
+      sharedConflicts: orchestrationOperation('sharedConflicts'), getSharedDoc: orchestrationOperation('getSharedDoc'),
+      listSharedDocs: orchestrationOperation('listSharedDocs'), addSharedComment: orchestrationOperation('addSharedComment'),
+      resolveSharedComment: orchestrationOperation('resolveSharedComment'), sharedComment: orchestrationOperation('sharedComment'),
+      listSharedComments: orchestrationOperation('listSharedComments'),
+      orchestrationRevisions: orchestrationOperation('orchestrationRevisions'), receipt: orchestrationOperation('receipt'),
+    };
     return {
-      ...info, close, appState, history,
+      ...info, close, appState, history, orchestration,
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
     };
