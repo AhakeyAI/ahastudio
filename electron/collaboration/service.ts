@@ -93,6 +93,7 @@ interface ServiceOptions {
   github?: GitHubCli;
   repositoryClone?: RepositoryClone;
   bundleRoot?: string;
+  storage?: import('./storage.js').CollaborationStorage;
 }
 
 type BundleResultTarget = (peer: string, spec: BundleSpec) => Promise<{ path: string; current(): boolean; validate(): Promise<void> } | undefined>;
@@ -143,7 +144,7 @@ export class CollaborationService {
     this.state = new CollaborationState(join(options.userData, 'collaboration', 'connection.json'));
     this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
       key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
-    } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github, options.bundleRoot);
+    } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github, options.bundleRoot, options.storage);
     this.repositoryPreparer = new RepositoryPreparer(this.state, this.configuration, () =>
       this.key && this.projected ? {
         key: this.key, snapshot: this.projected, connected: this.status.connected, generation: this.status.generation,
@@ -408,11 +409,15 @@ export class CollaborationService {
     };
     if (!grant || !current()) return;
     const path = grant.mount.path;
+    if (grant.managed) this.configuration.storage?.checkManaged(spec.projectId, path);
     const entry = await lstat(path).catch(error => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
     });
-    if (!entry && grant.managed && identity.provider === 'none') return { identity, path, mounted: false, current };
+    if (!entry && grant.managed && identity.provider === 'none') {
+      const check = () => this.configuration.storage?.checkManaged(spec.projectId, path);
+      return { identity, path, mounted: false, current, validate: async () => check(), mountedNow: check };
+    }
     await this.configuration.resolveProject(spec.projectId);
     return { identity, path, mounted: true, current };
   }

@@ -1,4 +1,4 @@
-import { BrowserWindow, dialog, ipcMain, type WebContents } from 'electron';
+import { BrowserWindow, dialog, ipcMain, shell, type WebContents } from 'electron';
 import { z } from 'zod';
 import { realpath } from 'node:fs/promises';
 import { runNetworkGitCommand, validateLocalDirectoryPath } from '../git/git-exec.js';
@@ -43,6 +43,7 @@ export function registerCollaborationIpc(
     const config = service.configuration.getDeviceConfig();
     return {
       status: service.getStatus(),
+      storage: service.configuration.storage?.view(),
       configuredHubUrl: getSettings().collaboration?.hubUrl,
       acceptingTasks: config?.acceptingTasks ?? false,
       maxConcurrency: config?.maxConcurrency ?? 1,
@@ -78,6 +79,29 @@ export function registerCollaborationIpc(
   const authorizeSettings = mainWindowSenderPolicy(settingsWindowId);
   const authorizeSettingsAction: typeof authorizeMain = event => !!event.senderFrame && event.senderFrame === event.sender.mainFrame &&
     (authorizeMain(event) || authorizeSettings(event));
+  ipcMain.handle('collaboration:storage', async (event, raw: unknown) => {
+    if (!authorizeSettingsAction(event)) throw new Error('请在设置中管理协作位置。');
+    const storage = service.configuration.storage;
+    if (!storage) throw new Error('协作位置不可用。');
+    const { action, index } = z.object({
+      action: z.enum(['choose', 'default', 'open', 'usage']), index: z.number().int().nonnegative().optional(),
+    }).strict().parse(raw);
+    if (action === 'usage') return storage.usage();
+    if (action === 'open') {
+      const error = await shell.openPath(storage.open(index));
+      if (error) throw new Error(error);
+      return;
+    }
+    const path = action === 'default' ? storage.defaultRoot : (await dialog.showOpenDialog({
+      title: '选择专用空目录或原协作位置', properties: ['openDirectory', 'createDirectory'],
+    })).filePaths[0];
+    if (!path) return;
+    const answer = await dialog.showMessageBox({
+      type: 'question', message: '更改本机协作文件位置？', defaultId: 0, cancelId: 0, buttons: ['取消', '确认更改'],
+      detail: path + '\n重启后用于新数据。已有任务、仓库和成果继续使用原位置，请保留原磁盘。',
+    });
+    if (answer.response === 1) storage.select(path);
+  });
   ipcMain.handle('collaboration:get-state', event => {
     if (!authorizeSettingsAction(event)) throw new Error('Unauthorized IPC sender');
     return view();
@@ -134,7 +158,7 @@ export function registerCollaborationIpc(
     const confirmed = await dialog.showMessageBox({
       type: 'question', buttons: ['授权', '取消'], defaultId: 1, cancelId: 1,
       message: '授权本机项目用于跨设备任务',
-      detail: [project.canonicalUrl || project.name, directory ?? '在 AhaStation/repos 创建托管仓库', localBundle
+      detail: [project.canonicalUrl || project.name, directory ?? '托管仓库目录：' + service.configuration.getAutoPrepare().directory, localBundle
         ? '通过协作连接同步基线与成果' : allowRemotePush
         ? '允许使用本机 Git 凭据推送成果到 aha/remote/ 分支'
         : '成果推送已关闭', allowOriginApproval ? '允许发起设备审批' : '只允许本机审批'].join('\n'),
@@ -297,6 +321,7 @@ export function registerRemoteTerminalIpc(
   importStatus?: RemoteSwarmDispatch['importStatus'],
   recover?: RemoteSwarmDispatch['recover'],
   reviews?: Pick<RemoteSwarmDispatch, 'resolveReview' | 'reviewRoot' | 'cleanReviews'>,
+  settingsWindowId: () => number | null = () => null,
 ): void {
   const authorize = mainWindowSenderPolicy(mainWindowId);
   const id = z.string().uuid();
@@ -352,11 +377,14 @@ export function registerRemoteTerminalIpc(
   const authorizeMetrics: typeof authorize = event => authorize(event) === true &&
     !!event.senderFrame && event.senderFrame === event.sender.mainFrame;
   const dispatchId = z.string().min(1).max(160);
+  const settings = mainWindowSenderPolicy(settingsWindowId);
+  const manage: typeof authorize = event => authorizeMetrics(event) === true ||
+    (settings(event) === true && !!event.senderFrame && event.senderFrame === event.sender.mainFrame);
   handleSecure('collaboration:review-root', {
-    authorize: authorizeMetrics, handler: () => reviews?.reviewRoot,
+    authorize: authorizeMetrics, handler: () => service.configuration.storage?.reviewRoots() ?? [reviews?.reviewRoot].filter(Boolean),
   });
   handleSecure('collaboration:clean-reviews', {
-    authorize: authorizeMetrics,
+    authorize: manage,
     schema: z.object({ dispatchId, attemptId: dispatchId, oid: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
     async handler({ dispatchId, attemptId, oid }) {
       if (!reviews) throw new Error('当前无法清理审查目录。');
@@ -378,16 +406,17 @@ export function registerRemoteTerminalIpc(
     },
   });
   handleSecure('collaboration:list-remote-tasks', {
-    authorize: authorizeMetrics, handler: () => listOutgoingTasks(service, importStatus),
+    authorize: manage, handler: () => listOutgoingTasks(service, importStatus),
   });
   handleSecure('collaboration:remote-worker-control', {
-    authorize: authorizeMetrics,
+    authorize: manage,
     schema: z.discriminatedUnion('operation', [
       z.object({ dispatchId, attemptId: dispatchId, operation: z.literal('recover'), token: z.string().min(1).max(512) }).strict(),
       z.object({ dispatchId, attemptId: dispatchId, operation: z.literal('supplement'), text: z.string().trim().min(1).max(6000) }).strict(),
       z.object({ dispatchId, attemptId: dispatchId, operation: z.enum(['stop', 'release']) }).strict(),
     ]),
-    async handler(input) {
+    async handler(input, event) {
+      if (input.operation === 'supplement' && authorizeMetrics(event) !== true) throw new Error('请从主窗口发送追问。');
       const location = getProxy(input.dispatchId);
       const task = outgoingTask(service, input.dispatchId);
       if (!location || location.hubTaskId !== task?.id || location.targetDeviceId !== task?.targetDeviceId ||

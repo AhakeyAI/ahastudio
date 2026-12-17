@@ -121,6 +121,7 @@ const api = {
     getRepositorySetup: (cwd) => ipcRenderer.invoke('collaboration:repository-setup', cwd),
     createPrivateRepository: (input) => ipcRenderer.invoke('collaboration:create-private-repository', input),
     prepareLocalProject: () => ipcRenderer.invoke('collaboration:prepare-local-project'),
+    storage: (input) => ipcRenderer.invoke('collaboration:storage', input),
     reviewRoot: () => ipcRenderer.invoke('collaboration:review-root'),
     cleanReviews: input => ipcRenderer.invoke('collaboration:clean-reviews', input),
     resolveReview: input => ipcRenderer.invoke('collaboration:resolve-review', input),

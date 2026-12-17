@@ -32,10 +32,16 @@ async function run() {
   const mailboxControls = [];
   let burnedBundles = 0;
   let bundleWrites = 0;
+  const { CollaborationStorage } = await import('../../dist-electron/collaboration/storage.js');
+  const location = profile + ' 协作';
+  await require('node:fs/promises').mkdir(location, { recursive: true });
+  const initial = new CollaborationStorage(profile);
+  if (initial.active === initial.defaultRoot) initial.select(location);
+  const storage = new CollaborationStorage(profile);
   const service = new CollaborationService({
+    storage,
     userData: profile,
     allowLoopback: true,
-    bundleRoot: join(profile, 'repositories'),
     devicePeers: peers,
     workstreamWorker: true,
     github: async () => { throw new Error('GitHub CLI is disabled in the local fixture'); },
@@ -164,6 +170,8 @@ async function run() {
     metricsRequests: () => metricsRequests,
     breakBridge() { broken = true; bridge.close(); },
     restoreBridge() { broken = false; },
+    changeStorage: path => storage.select(path),
+    storage: () => storage.view(),
     configureDevice: active => service.configuration.configureDevice(active),
     supportsWorker: peer => service.supportsWorkstreamWorker(peer),
     failResult(value = true) { failTransfers = value; },

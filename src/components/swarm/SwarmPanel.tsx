@@ -59,14 +59,14 @@ export function pickSwarm(swarms: readonly SwarmSummaryView[], opts: { requested
   }
   if (opts.sessionId) {
     const bound = swarms.find((s) => s.coordinatorSessionId === opts.sessionId);
-    if (bound) return bound;
+    return bound ?? null;
   }
   if (opts.cwd) {
     const cwd = normalizePath(opts.cwd);
     const local = swarms.find((s) => cwd === normalizePath(s.repoRootPath) || cwd.startsWith(`${normalizePath(s.repoRootPath)}/`));
     if (local) return local;
   }
-  return swarms[0] ?? null;
+  return null;
 }
 
 interface SubbarTab<T extends string> {
@@ -418,7 +418,7 @@ function WorkstreamFusedPanel({
 
   const tasks = activeSpace?.tasks ?? [];
   const unreadableTasks = activeSpace?.unreadableTasks ?? [];
-  const agents = activeSpace?.agents ?? [];
+  const agents = activeSpace?.agents.filter(agent => agent.workstreamId === activeWorkstreamId) ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
   const readOnly = Boolean(activeSpace?.readOnly);
@@ -613,9 +613,11 @@ function S2SwarmPanel({
   const [legacyTab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>(requestedSwarmId ? 'members' : 'overview');
   const tab = activeTab ?? legacyTab;
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
+  const sessions = state.swarms.filter(s => activeSessionId ? s.coordinatorSessionId === activeSessionId :
+    requestedSwarmId ? s.id === requestedSwarmId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
   const current = requestedSwarmId && !chosen
-    ? state.swarms.find(s => s.id === requestedSwarmId)
-    : pickSwarm(state.swarms, { requested: chosen, sessionId: activeSessionId, cwd });
+    ? sessions.find(s => s.id === requestedSwarmId)
+    : pickSwarm(sessions, { requested: chosen, sessionId: activeSessionId, cwd });
   const swarmId = current?.id ?? null;
   useEffect(() => (swarmId ? swarmClient.watch(swarmId) : undefined), [swarmId]);
   const detail = swarmId ? state.details[swarmId] : undefined;
@@ -655,9 +657,9 @@ function S2SwarmPanel({
   const controls = (
     <>
       {onBack && <button type="button" className="swarm-link" onClick={onBack}>Workstream</button>}
-      {state.swarms.length > 1 && (
+      {sessions.length > 1 && (
         <SwarmSwitcher
-          items={state.swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+          items={sessions.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
           currentId={current.id}
           onChoose={setChosen}
           label="切换 Swarm"

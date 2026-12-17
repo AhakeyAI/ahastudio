@@ -143,7 +143,8 @@ export class RepositoryPreparer {
         return;
       }
       const path = await prepareRepositoryDirectory({
-        project, directory: settings.directory, operationId, gitHubCli: this.github, clone: this.clone, signal, current,
+        project, directory: this.configuration.storage?.repositories(projectId) ?? settings.directory,
+        operationId, gitHubCli: this.github, clone: this.clone, signal, current,
         recordStage: stageDirectory => this.state.updateDevice(key, device => {
           current(device);
           const old = device!.preparations?.[projectId];

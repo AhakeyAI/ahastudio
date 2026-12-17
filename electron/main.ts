@@ -45,6 +45,7 @@ import { CollaborationService } from './collaboration/service.js';
 import { DevicePeerManager } from './collaboration/device-peer-manager.js';
 import { WebRtcBridgeHost } from './collaboration/webrtc-bridge-host.js';
 import { initializeLocalCollaborationRepository } from './collaboration/repository-creation.js';
+import { CollaborationStorage } from './collaboration/storage.js';
 import { registerCollaborationIpc, registerPrivateRepositoryIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
 import { outgoingLocation } from './collaboration/remote-task-view.js';
 import { RemoteWorkerHost, remoteWorkerClis } from './collaboration/remote-worker-host.js';
@@ -400,7 +401,9 @@ app.whenReady().then(async () => {
   };
   let remoteWorkerHost: RemoteWorkerHost | undefined;
   const remoteClis = () => remoteWorkerClis(swarmAvailableClis());
+  const storage = new CollaborationStorage(app.getPath('userData'));
   const collaboration = new CollaborationService({
+    storage,
     userData: app.getPath('userData'),
     devicePeers: new DevicePeerManager(new WebRtcBridgeHost(), join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
     workstreamWorker: true,
@@ -436,7 +439,7 @@ app.whenReady().then(async () => {
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);
   registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
     id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id),
-    (id, attempt, token) => remoteSwarm.recover(id, attempt, token), remoteSwarm);
+    (id, attempt, token) => remoteSwarm.recover(id, attempt, token), remoteSwarm, settingsWindowSenderId);
 
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();

@@ -1347,14 +1347,14 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 .ws-act-btn.is-approve:hover:not(:disabled), .ws-act-btn.is-primary:hover:not(:disabled) { background: var(--ws-seg-active); filter: brightness(1.12); }
 .ws-act-btn.is-deny { color: var(--sw-bad); }
 .ws-agent-menu { display: inline-flex; flex: none; }
-.ws-row-more {
+.ws-agent-more {
   display: inline-grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 4px; background: none;
   color: var(--sw-muted); cursor: pointer; opacity: 0;
 }
-.ws-agent-row:hover .ws-row-more, .ws-row-more:focus-visible, .ws-row-more[data-state="open"] { opacity: 1; }
-@media (hover: none) { .ws-row-more { opacity: 1; } }
-.handheld .ws-row-more { opacity: 1; }
-.ws-row-more:hover { background: var(--ws-section); color: var(--sw-ink); }
+.ws-agent-row:hover .ws-agent-more, .ws-agent-more:focus-visible, .ws-agent-more[data-state="open"] { opacity: 1; }
+@media (hover: none) { .ws-agent-more { opacity: 1; } }
+.handheld .ws-agent-more { opacity: 1; }
+.ws-agent-more:hover { background: var(--ws-section); color: var(--sw-ink); }
 .ws-menu-check { display: inline-grid; place-items: center; width: 14px; }
 .ws-agent-time { flex: none; min-width: 28px; text-align: right; font-size: 12px; color: var(--sw-faint); font-variant-numeric: tabular-nums; }
 .ws-agent-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 8px 28px; font-size: 12px; color: var(--sw-muted); min-width: 0; }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { uptime } from 'node:os';
 import { sameProjectPath } from './local-project-access.js';
 import { join, resolve } from 'node:path';
@@ -165,7 +165,8 @@ export class RemoteWorkerHost {
       for (const task of service.getSnapshot()?.entities.task ?? []) {
         const receipt = pendingDelivery(task);
         if (receipt && task.sourceDeviceId === peer && task.targetDeviceId === service.getStatus().deviceId) {
-          this.retries.set(this.intentDirectory(task), receipt);
+          try { this.retries.set(this.intentDirectory(task), receipt); }
+          catch { continue; }
           this.schedule();
         }
       }
@@ -207,7 +208,8 @@ export class RemoteWorkerHost {
 
   private intentDirectory(task: HubEntity) {
     const status = this.service.getStatus();
-    return join(this.directory, workerIntentKey(status.account, status.deviceId, task));
+    const key = workerIntentKey(status.account, status.deviceId, task);
+    return this.service.configuration.storage?.path('workers', key) ?? join(this.directory, key);
   }
 
   private event(task: HubEntity, status: string, fields: Record<string, unknown> = {}) {
@@ -299,6 +301,12 @@ export class RemoteWorkerHost {
       if (error.code !== 'ENOENT') throw error;
       return undefined;
     });
+    if (this.service.configuration.storage) {
+      if (!repo || repo !== this.service.configuration.getProjectGrant(String(task.projectId))?.mount.path ||
+          (await readdir(directory)).some(name => !['repo', 'pending', 'retained', 'worktree', 'exit-confirmed'].includes(name))) {
+        throw new Error('执行目录有额外文件或仓库绑定变化，已保留。');
+      }
+    }
     if (await this.unsaved(directory)) throw new Error('成果尚未保存，已保留远端工作树。');
     const pending = await this.pendingResult(directory);
     if (pending !== undefined && !await this.retained(task, directory, pending)) return;
@@ -314,7 +322,12 @@ export class RemoteWorkerHost {
     else await lstat(cwd).then(() => { throw new Error('远端工作树缺少仓库记录。'); },
       (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
     const event = await this.event(task, 'released', { exitConfirmed: true });
-    if (event.status === 'sent') await rm(directory, { recursive: true, force: true });
+    if (event.status === 'sent' && this.intentDirectory(task) === directory) {
+      for (const file of ['repo', 'pending', 'retained', 'exit-confirmed']) await rm(join(directory, file), { force: true });
+      await rmdir(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
   }
 
   private pendingResult(directory: string) {
@@ -353,7 +366,13 @@ export class RemoteWorkerHost {
 
   private async reconcile(task: HubEntity) {
     const worker = this.workers.get(task.id);
-    const intent = this.intentDirectory(task);
+    if (task.status === 'released' && !worker) return;
+    let intent: string;
+    try { intent = this.intentDirectory(task); }
+    catch (error) {
+      if (worker && !this.live(worker)) await worker.driver.close(true);
+      throw error;
+    }
     if (worker && worker.directory !== intent) return;
     // A local stop may have been requested while another task was reconciling.
     const latest = this.service.getTask(task.id);
@@ -539,7 +558,13 @@ export class RemoteWorkerHost {
       if (!await hasBundleCommit(grant.mount.path, base)) return;
     }
     if (!this.hasCapacity(task)) return;
-    await mkdir(this.directory, { recursive: true });
+    const storage = this.service.configuration.storage;
+    if (storage) {
+      const { account, deviceId } = this.service.getStatus();
+      if (storage.path('workers', workerIntentKey(account, deviceId, task), true) !== directory) {
+        throw new Error('执行目录已变化。');
+      }
+    } else await mkdir(this.directory, { recursive: true });
     // The exclusive directory is a persistent execution fence. Restart never replays a claimed offer.
     await mkdir(directory);
     await writeFile(join(directory, 'repo'), grant.mount.path, { flag: 'wx', mode: 0o600 });
@@ -717,7 +742,8 @@ export class RemoteWorkerHost {
   }
 
   recoveryBranch(task: HubEntity) {
-    return 'aha/recovered/' + this.intentDirectory(task).slice(-20);
+    const { account, deviceId } = this.service.getStatus();
+    return 'aha/recovered/' + workerIntentKey(account, deviceId, task).slice(-20);
   }
 
   private async retained(task: HubEntity, directory: string, pending: string) {
@@ -830,6 +856,7 @@ export class RemoteWorkerHost {
       await worker.driver.close(true);
       const task = this.service.getTask(worker.taskId);
       if (task?.attemptId === worker.attemptId && worker.driver.processExited === true &&
+          this.intentDirectory(task) === worker.directory &&
           !['released', 'stopped', 'failed'].includes(String(task.status))) {
         await writeFile(join(worker.directory, 'exit-confirmed'), worker.attemptId, { mode: 0o600 });
         if (await this.unsaved(worker.directory)) {

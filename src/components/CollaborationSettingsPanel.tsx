@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { RemoteTaskList } from './RemoteTaskList';
 import type { FormEvent } from 'react';
 import type { CollaborationSettingsView } from '../types';
 
@@ -7,6 +8,7 @@ const devicePaths = { 'lan-direct': '局域网直连', 'p2p-direct': 'P2P 直连
 export function CollaborationSettingsPanel() {
   const api = window.vibeMeet.collaboration;
   const orchestrationSettings = window.vibeMeet.orchestrationSettings;
+  const [usage, setUsage] = useState<Awaited<ReturnType<typeof api.storage>>>();
   const [view, setView] = useState<CollaborationSettingsView>();
   const [defaultCrossDevice, setDefaultCrossDevice] = useState(false);
   const [savedBranch, setSavedBranch] = useState('');
@@ -85,10 +87,41 @@ export function CollaborationSettingsPanel() {
   }
 
   if (!view) return <p role="status">正在读取协作状态…</p>;
+  const { storage } = view;
+  const manageStorage = (action: 'choose' | 'default' | 'open' | 'usage', index?: number) => run(async () => {
+    const result = await api.storage({ action, index });
+    if (action !== 'open') setUsage(result);
+    return api.getState();
+  });
   const localProjects = view.projects.filter(project => project.provider === 'none');
   return (
     <div className="settings-panel">
       <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
+      {storage && <section className="settings-card collaboration-storage" style={{ overflowWrap: 'anywhere' }}>
+        <h3>协作文件位置</h3>
+        {storage.error && <p role="alert">{storage.error}</p>}
+        <p>{storage.selected}</p>
+        {storage.active !== storage.selected && <p>重启后生效 · 当前 {storage.active}</p>}
+        <p>新仓库、执行和审查目录在重启后使用新位置。已有数据留在原处，请勿手动移动。</p>
+        <p>{Object.entries({ repos: '托管仓库', workers: '执行', reviews: '审查' }).map(([key, label]) =>
+          key + ' ' + label + (usage?.root === storage.selected ? ' ' + (usage.sizes[key] / 1048576).toFixed(1) + ' MB' : '')
+        ).join(' · ')}</p>
+        <div className="settings-actions">
+          <button className="settings-button" type="button" disabled={busy} onClick={() => void manageStorage('open')}>打开</button>
+          <button className="settings-button" type="button" disabled={busy} onClick={() => void manageStorage('choose')}>更改位置</button>
+          <button className="settings-button" type="button" disabled={busy || storage.selected === storage.defaultRoot} onClick={() => void manageStorage('default')}>恢复默认</button>
+          <button className="settings-button" type="button" disabled={busy} onClick={() => void manageStorage('usage')}>刷新占用</button>
+        </div>
+        {!!storage.previous.length && <details><summary>以前的位置</summary>
+          {storage.previous.map((path, index) => <p key={path}>{path} <button className="settings-button" type="button" disabled={busy}
+            onClick={() => void manageStorage('open', index)}>打开</button></p>)}
+        </details>}
+      </section>}
+      {view.status.connected && <details className="settings-card outgoing-tasks">
+        <summary>本机发起 · 全部项目与旧审查目录清理</summary>
+        <p>仅可在当前成果已导入且任务尚未释放时清理旧审查目录，所有成果分支均保留。</p>
+        <RemoteTaskList global onNotify={setError} />
+      </details>}
       {orchestrationSettings && <section className="settings-card">
         <label>
           <input type="checkbox" checked={defaultCrossDevice} disabled={busy} onChange={event => {

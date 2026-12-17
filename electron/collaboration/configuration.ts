@@ -44,6 +44,7 @@ export class CollaborationConfiguration {
     private readonly onRevoked: () => void,
     private readonly github: GitHubCli = runGitHubCli,
     private readonly bundleRoot = DEFAULT_AUTO_PREPARE.directory,
+    readonly storage?: import('./storage.js').CollaborationStorage,
   ) {}
 
   getDeviceConfig(): DeviceConfig | undefined {
@@ -54,12 +55,13 @@ export class CollaborationConfiguration {
   getAutoPrepare(): AutoPrepareSettings {
     const scope = this.scope();
     const saved = scope && this.state.device(scope.key)?.autoPrepare;
-    return saved ?? { ...DEFAULT_AUTO_PREPARE };
+    const settings = saved ?? DEFAULT_AUTO_PREPARE;
+    return this.storage ? { ...settings, directory: join(this.storage.active, 'repos') } : { ...settings };
   }
 
   async configureAutoPrepare(input: Omit<AutoPrepareSettings, 'revision'>): Promise<AutoPrepareSettings> {
     const { key } = this.requireScope();
-    const directory = validateLocalDirectoryPath(input.directory);
+    const directory = validateLocalDirectoryPath(this.storage ? this.getAutoPrepare().directory : input.directory);
     if (!directory || typeof input.enabled !== 'boolean' || typeof input.allowRemotePush !== 'boolean' ||
         typeof input.allowOriginApproval !== 'boolean') throw new Error('自动准备设置无效，请使用本机绝对路径。');
     const previous = this.getAutoPrepare();
@@ -122,9 +124,8 @@ export class CollaborationConfiguration {
       // The settings switch updates both policies in one write. Older callers may still set capacity separately.
       if (maxConcurrency === undefined) {
         const previous = autoPrepare ?? DEFAULT_AUTO_PREPARE;
-        if (acceptingTasks && (!previous.enabled || !previous.allowRemotePush ||
-            !previous.allowOriginApproval || previous.directory !== DEFAULT_AUTO_PREPARE.directory)) {
-          autoPrepare = { ...DEFAULT_AUTO_PREPARE, enabled: true, revision: previous.revision + 1 };
+        if (acceptingTasks && !previous.enabled) {
+          autoPrepare = { ...previous, enabled: true, revision: previous.revision + 1 };
         } else if (!acceptingTasks && autoPrepare?.enabled) {
           autoPrepare = { ...autoPrepare, enabled: false, revision: autoPrepare.revision + 1 };
         }
@@ -147,9 +148,8 @@ export class CollaborationConfiguration {
     const needsMigration = (device?: LocalDevice): boolean => {
       if (!device?.config.acceptingTasks) return false;
       const current = device.autoPrepare;
-      if (!current?.enabled) return true;
-      return current.directory === DEFAULT_AUTO_PREPARE.directory &&
-        (!current.allowRemotePush || !current.allowOriginApproval);
+      return !current?.enabled || (!this.storage && current.directory === DEFAULT_AUTO_PREPARE.directory &&
+        (!current.allowRemotePush || !current.allowOriginApproval));
     };
     if (!needsMigration(this.state.device(targetKey))) return false;
     let updated = false;
@@ -159,7 +159,7 @@ export class CollaborationConfiguration {
       updated = true;
       return {
         ...device!,
-        autoPrepare: { ...DEFAULT_AUTO_PREPARE, enabled: true, revision: previous.revision + 1 },
+        autoPrepare: { ...(this.storage ? previous : DEFAULT_AUTO_PREPARE), enabled: true, revision: previous.revision + 1 },
       };
     });
     if (updated && this.scope()?.key === targetKey) this.onRevoked();
@@ -218,7 +218,9 @@ export class CollaborationConfiguration {
     if (!scope.link?.gitBundle || identity?.provider !== 'none' || !/^prj_[a-f0-9-]{36}$/.test(project.id)) {
       throw new Error('此项目无法创建托管 Git 仓库。');
     }
-    const path = join(this.bundleRoot, 'local-' + project.id);
+    const existingGrant = this.getProjectGrant(project.id);
+    if (existingGrant?.managed) this.storage?.checkManaged(project.id, existingGrant.mount.path);
+    const path = this.storage?.path('repos', 'local-' + project.id, true) ?? join(this.bundleRoot, 'local-' + project.id);
     const existing = await lstat(path).catch(error => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
@@ -298,6 +300,7 @@ export class CollaborationConfiguration {
     const scope = this.requireScope();
     const grant = this.state.device(scope.key)?.projects?.[projectId];
     if (!grant?.authorized) throw new Error('该项目没有当前本机授权');
+    if (grant.managed) this.storage?.checkManaged(projectId, grant.mount.path);
     const mount = await inspectProjectMount(this.project(scope, projectId), grant.mount.path);
     this.assertScope(scope.key);
     if (this.state.device(scope.key)?.projects?.[projectId]?.revision !== grant.revision ||

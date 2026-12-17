@@ -16,6 +16,7 @@ export interface VoiceLockEnrollState {
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export interface CollaborationSettingsView {
+  storage?: ReturnType<import('../electron/collaboration/storage').CollaborationStorage['view']>;
   receivedTasks?: { attempt: string; peer: boolean; protectedResult: boolean; occupied: boolean; releaseRequested: boolean; project: string;
     id: string; title: string; status: string; source: string; delivered: number; error?: string }[];
   pendingResults?: { id: string; attempt: string; name: string; recovery?: string; saved?: boolean; waitingDirect?: boolean }[];
@@ -608,7 +609,9 @@ export interface VibeMeetApi {
       { ok: true; status: 'cancelled' | 'created' | 'pushed'; url?: string } | { ok: false; error: string }
     >;
     prepareLocalProject(): Promise<CollaborationSettingsView>;
-    reviewRoot(): Promise<string | undefined>;
+    storage(input: { action: 'choose' | 'default' | 'open' | 'usage'; index?: number }):
+      Promise<{ root: string; sizes: Record<string, number> } | undefined>;
+    reviewRoot(): Promise<string[]>;
     cleanReviews(input: { dispatchId: string; attemptId: string; oid: string }):
       Promise<{ removed: number; kept: number } | { error: string } | undefined>;
     resolveReview(input: { dispatchId: string; attemptId: string; oid: string; file?: string }):

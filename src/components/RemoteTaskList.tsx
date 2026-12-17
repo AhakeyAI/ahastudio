@@ -1,4 +1,7 @@
-import { useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
+import { MoreHorizontal } from 'lucide-react';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui';
+import { isSamePath } from '../lib/git-panel-model';
 import { useRemoteTasks } from '../hooks/useStageWindows';
 import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
 import { remotePathLabels } from './RemoteTerminalStage';
@@ -44,11 +47,72 @@ export async function openRemoteMember(taskId: string, onNotify?: (message: stri
   }
 }
 
-export function RemoteTaskList({ onNotify, onReview }: {
-  cwd?: string; onNotify(message: string): void; onReview(path: string): void;
-}) {
+export const ReviewContext = createContext<((path: string) => void) | undefined>(undefined);
+
+export function finished(task: Tasks[number]) {
+  return task.ended && !task.occupied && !task.protectedResult && !task.pending && !task.result?.error &&
+    !task.canRelease && !task.releaseRequested && !task.recovery && !task.canStop && (task.released || task.status === 'failed' || task.status === 'rejected');
+}
+
+export function historyKey(taskId: string) {
+  return 'remote:' + taskId;
+}
+
+// Presentation only. A non-terminal or protected task always wins over a saved preference.
+export function useAgentHistory() {
   const [history, setHistory] = useState(false);
-  const tasks = useRemoteTasks(true);
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const update = () => refresh(n => n + 1);
+    window.addEventListener('storage', update);
+    return () => window.removeEventListener('storage', update);
+  }, []);
+  const state = (key: string) => localStorage.getItem('aha.agent-history:' + key);
+  const visible = (key: string) => state(key) === 'shown' || (history && state(key) !== 'deleted');
+  const set = (key: string, value: 'shown' | 'hidden' | 'deleted') => {
+    if (value === 'deleted' && !window.confirm('删除本机列表中的这条历史？协议记录、成果和分支均保留。')) return;
+    localStorage.setItem('aha.agent-history:' + key, value);
+    window.dispatchEvent(new Event('storage'));
+    if (value === 'hidden') setHistory(false);
+  };
+  const toggle = <label className="remote-history"><input type="checkbox" checked={history}
+    onChange={e => setHistory(e.target.checked)} /> 显示已结束记录</label>;
+  return { visible, state, set, toggle };
+}
+
+export function HistoryActions({ id, history }: { id: string; history: ReturnType<typeof useAgentHistory> }) {
+  const shown = history.state(id) === 'shown';
+  return <>
+    <DropdownMenuItem onSelect={() => history.set(id, shown ? 'hidden' : 'shown')}>
+      {shown ? '归档到历史' : '恢复显示'}
+    </DropdownMenuItem>
+    <DropdownMenuItem variant="destructive" onSelect={() => history.set(id, 'deleted')}>删除可见历史…</DropdownMenuItem>
+  </>;
+}
+
+export function RemoteTaskList({ cwd, onNotify, global = false }: {
+  cwd?: string; onNotify(message: string): void; global?: boolean;
+}) {
+  const history = useAgentHistory();
+  const tasks = useRemoteTasks(true).filter(task => global || (cwd && task.sourceRoot && isSamePath(cwd, task.sourceRoot)));
+  const visible = tasks.filter(task => !finished(task) || history.visible(historyKey(task.taskId)));
+  if (!tasks.length) return <small className="remote-location">暂无远端任务</small>;
+  return <section aria-label="远端成员" className="remote-task-list">
+    {tasks.some(finished) && history.toggle}
+    {visible.map(task => <RemoteRow key={task.taskId} task={task} global={global} onNotify={onNotify}>
+      {finished(task) && <DropdownMenu>
+        <DropdownMenuTrigger asChild><button type="button" aria-label="历史操作"><MoreHorizontal size={14} /></button></DropdownMenuTrigger>
+        <DropdownMenuContent><HistoryActions id={historyKey(task.taskId)} history={history} /></DropdownMenuContent>
+      </DropdownMenu>}
+    </RemoteRow>)}
+  </section>;
+}
+
+export function RemoteRow({ task, onNotify = () => {}, inline, global, children }: {
+  children?: React.ReactNode;
+  task: Tasks[number]; onNotify?(message: string): void; inline?: boolean; global?: boolean;
+}) {
+  const onReview = useContext(ReviewContext);
   const recover = async (task: Tasks[number]) => {
     if (!task.recovery) return;
     const { token, label } = task.recovery;
@@ -61,21 +125,16 @@ export function RemoteTaskList({ onNotify, onReview }: {
       onNotify(label + '失败，请检查连接和授权。');
     }
   };
-  const visible = tasks.filter(task => history || task.occupied || task.protectedResult || task.result?.error ||
-    (task.status === 'stopped' && (task.canRelease || task.releaseRequested)));
-  if (!tasks.length) return <small className="remote-location">暂无远端任务</small>;
-  return <section aria-label="远端成员" className="remote-task-list">
-    <label><input type="checkbox" checked={history} onChange={e => setHistory(e.target.checked)} /> 显示已结束记录</label>
-    {visible.map(task => <div key={task.taskId} className="remote-task-row">
+  return <div className="remote-task-row">
       <div className="remote-task-summary">
-        <button type="button" disabled={task.revoked} onClick={() => void openTask(task).catch(() => onNotify('无法打开远端页签。'))}>{task.title} · {task.taskId.slice(-8)} · {task.name}</button>
-        <small title={task.projectRoot}>{task.projectRoot.split(/[\\/]/).pop()} · 本机发起
-          {task.status === 'snapshot-ready' && !task.stopping && ' · 保留会话占位'}</small>
+        {!inline && <button type="button" disabled={global || task.revoked} onClick={() => void openTask(task).catch(() => onNotify('无法打开远端页签。'))}>{task.title} · {task.taskId.slice(-8)} · {task.name}</button>}
+        {inline ? <small>{task.taskId.slice(-8)}</small> : <small title={task.projectRoot}>{task.projectRoot.split(/[\\/]/).pop()} · 本机发起
+          {task.status === 'snapshot-ready' && !task.stopping && ' · 保留会话占位'}{task.occupied && ' · 占用中'}</small>}
         <RemoteLocation id={task.taskId} />
         {task.releaseRequested && <small>已申请释放，请在执行设备核对保全状态</small>}
         {task.recovery && <button type="button" onClick={() => void recover(task)}>{task.recovery.label}</button>}
         {task.result?.status === 'importing' && <small>正在导入成果</small>}
-        {task.result?.branch && task.snapshotOid && !task.revoked && !task.released &&
+        {onReview && task.result?.branch && task.snapshotOid && !task.revoked && !task.released &&
           <button type="button" title={task.result.branch} onClick={async () => {
             try {
               const result = await window.vibeMeet.collaboration.resolveReview({
@@ -97,12 +156,12 @@ export function RemoteTaskList({ onNotify, onReview }: {
         {task.error && <small title={task.error}>{task.error}</small>}
         {task.result?.error && task.result.error !== task.error && <small title={task.result.error}>{task.result.error}</small>}
       </div>
+      {children}
       {(task.canStop || task.canRelease) && <button type="button" onClick={() => {
         void window.vibeMeet.collaboration.controlRemoteWorker({
           dispatchId: task.dispatchId, attemptId: task.attemptId, operation: task.canRelease ? 'release' : 'stop',
         }).then(result => { if (!result.ok) onNotify(result.error ?? '远端操作失败'); })
           .catch(() => onNotify('远端操作失败，请检查连接。'));
       }}>{task.canRelease ? '释放' : '停止'}</button>}
-    </div>)}
-  </section>;
+    </div>;
 }

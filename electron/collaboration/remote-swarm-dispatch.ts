@@ -69,6 +69,10 @@ export class RemoteSwarmDispatch {
     this.importResults();
   }
 
+  private reviewPath(handle: string, create = false) {
+    return this.service.configuration.storage?.path('reviews', handle, create) ?? join(this.reviewRoot, handle);
+  }
+
   private resultTarget(task: HubEntity, accepts: (now: HubEntity) => boolean) {
     const account = this.service.getStatus().account;
     const projectId = String(task.projectId);
@@ -163,7 +167,7 @@ export class RemoteSwarmDispatch {
     }
     const { target, snapshot } = entry;
     await this.verifyReview(target.path, branch, snapshot, target.validate, target.commonDirectory);
-    const rootPath = join(this.reviewRoot, basename(branch));
+    const rootPath = this.reviewPath(basename(branch));
     if (this.importStatus(id)?.branch !== branch) throw new Error('当前轮成果已变化。');
     if (!file) return { rootPath };
     // Absolute paths belong to the sending worker, never to this machine.
@@ -320,7 +324,8 @@ export class RemoteSwarmDispatch {
         failed ? '本轮未确认交付，请报告状态并核对错误。禁止审查旧分支或自行重新派发。' :
           '本轮不可审查。时间线不代表交付，请等待导入回执，勿重复派发。',
       resultOid: ready ? snapshot?.snapshotOid : undefined,
-      reviewPath: result?.branch ? join(this.reviewRoot, basename(result.branch)) : undefined,
+      reviewPath: result?.branch ? this.service.configuration.storage?.knownReview(basename(result.branch)) ??
+        join(this.reviewRoot, basename(result.branch)) : undefined,
       resultBranch: result?.branch,
       receiptKey: ready && task && snapshot
         ? JSON.stringify(task.snapshotReceiptId ? [taskId, task.attemptId, 'snapshot-event', task.snapshotReceiptId]
@@ -458,8 +463,8 @@ export class RemoteSwarmDispatch {
     await validate();
     await verifyResultAncestry(root, result.baseCommit, result.snapshotOid);
     const handle = reviewHandle(root, id, result.snapshotOid);
-    const cwd = join(this.reviewRoot, handle);
-    await mkdir(this.reviewRoot, { recursive: true });
+    const cwd = this.reviewPath(handle, true);
+    if (!this.service.configuration.storage) await mkdir(this.reviewRoot, { recursive: true });
     const branch = 'aha/remote-import/' + handle;
     const before = await runGitCommand(['rev-parse', '--verify', 'refs/heads/' + branch], { cwd: root, readOnly: true });
     await validate();
@@ -496,7 +501,7 @@ export class RemoteSwarmDispatch {
       if (snapshot.attemptId !== attempt || snapshot.baseCommit !== task.baseCommit ||
           snapshot.snapshotOid === latestOid || !FULL_GIT_OID.test(snapshot.snapshotOid)) continue;
       const handle = reviewHandle(root, id, snapshot.snapshotOid);
-      const cwd = join(this.reviewRoot, handle);
+      const cwd = this.reviewPath(handle);
       const branch = 'aha/remote-import/' + handle;
       if (await lstat(cwd).then(() => false, error => error.code === 'ENOENT')) continue;
       try {
@@ -528,7 +533,7 @@ export class RemoteSwarmDispatch {
     root: string, branch: string, result: RemoteSnapshot, validate: () => Promise<void>, commonDirectory: string,
   ) {
     await validate();
-    const cwd = join(this.reviewRoot, basename(branch));
+    const cwd = this.reviewPath(basename(branch));
     const actual = await resolveLinkedWorktreeGitCommonDir(cwd);
     if (!actual || !sameProjectPath(actual, commonDirectory)) throw new Error('审查工作树与仓库不匹配。');
     const listing = await runGitCommand(['worktree', 'list', '--porcelain', '-z'], { cwd: root, readOnly: true });

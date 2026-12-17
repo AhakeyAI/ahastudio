@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { createDispatchRepositories } from './fixtures/collaboration-git.mjs';
 import test from 'node:test';
 import { publishResult } from '../dist-electron/collaboration/remote-result-git.js';
+import { CollaborationStorage } from '../dist-electron/collaboration/storage.js';
 import { CollaborationService } from '../dist-electron/collaboration/service.js';
 import { controlOutgoingTask } from '../dist-electron/collaboration/remote-task-view.js';
 import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
@@ -606,12 +607,19 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   const grant = { projectId: 'project', authorized: true, revision: 1, mount: { path: repo } };
   const project = { id: 'project', repositoryIdentity: { provider: 'none', initialCommit: oid, objectFormat: 'sha1' } };
   grant.mount = await inspectProjectMount(project, repo);
+  const control = join(root, 'control');
+  const firstRoot = join(root, '第一次 审查');
+  const secondRoot = join(root, '第二次 审查');
+  await mkdir(firstRoot);
+  await mkdir(secondRoot);
+  new CollaborationStorage(control).select(firstRoot);
+  const storage = new CollaborationStorage(control);
   const sent = [];
   const dispatch = new RemoteSwarmDispatch({
     getStatus: () => ({ connected, deviceId: 'A' }),
     getTask: id => draft.tasks[id], getPeerWorkerRuntime: () => ({ timeline }),
     getSnapshot: () => ({ entities: { task: Object.values(draft.tasks), project: [project] } }),
-    configuration: { getProjectGrant: () => ({ ...grant, authorized }) },
+    configuration: { storage, getProjectGrant: () => ({ ...grant, authorized }) },
     setBundleResultTarget: () => () => {}, subscribe: () => () => {},
     send: (...args) => { sent.push(args); },
   }, join(root, 'review'), () => true);
@@ -688,6 +696,8 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   git(repo, 'add', 'changed.txt');
   git(repo, 'commit', '-qm', 'changed');
   const changed = git(repo, 'rev-parse', 'HEAD');
+  storage.select(secondRoot);
+  dispatch.service.configuration.storage = new CollaborationStorage(control);
   const middle = { ...snapshot, snapshotOid: changed, branch: 'aha/remote/origin-request/' + changed.slice(0, 12) };
   draft.tasks.task.status = 'running';
   settle('settle-middle', 'snapshot-ready', 'Changed', middle);
@@ -720,7 +730,7 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   draft.tasks.task.status = 'snapshot-ready';
   draft.tasks.task.pendingFollowups = [];
   draft.tasks.task.snapshotRound = 0;
-  const older = join(root, 'review', secondBranch.split('/').at(-1));
+  const older = join(secondRoot, 'reviews', secondBranch.split('/').at(-1));
   const clean = () => dispatch.cleanReviews('task', 'attempt', oid);
   await assert.rejects(dispatch.cleanReviews('task', 'stale', oid));
   dispatch.reviewInUse = path => path === older;
@@ -737,7 +747,7 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   assert.deepEqual(await clean(), { removed: 1, kept: 0 });
   assert.equal(git(repo, 'rev-parse', secondBranch), changed);
   await assert.rejects(stat(older), { code: 'ENOENT' });
-  const review = join(root, 'review', branch.split('/').at(-1));
+  const review = join(firstRoot, 'reviews', branch.split('/').at(-1));
   const reimport = () => dispatch.importResult(repo, 'task', 'origin-request', snapshot, async () => {}, grant.mount.commonDirectory);
   const original = join(root, 'original');
   await rename(review, original);

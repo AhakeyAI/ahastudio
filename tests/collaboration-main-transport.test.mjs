@@ -142,6 +142,15 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   await b.call('resumeTurn');
   const first = await until(() => a.call('task', taskId), task => task?.status === 'snapshot-ready');
   assert.equal(first.attemptId, running.attemptId);
+  const workers = join(profileB + ' 协作', 'workers');
+  const [intent] = await readdir(workers);
+  const managed = (await b.call('grant', first.projectId)).mount.path;
+  assert.equal(dirname(managed), join(profileB + ' 协作', 'repos'));
+  assert.equal(await readFile(join(workers, intent, 'repo'), 'utf8'), managed);
+  const nextRoot = profileB + ' 新位置';
+  await mkdir(nextRoot);
+  await b.call('changeStorage', nextRoot);
+  assert.equal((await b.call('storage')).active, profileB + ' 协作');
   await checkHeader('待命', 'done', '02-idle');
   assert.deepEqual(await a.call('relayCounts'), directBefore);
   await Promise.all([a.call('breakBridge'), b.call('breakBridge')]);
@@ -166,7 +175,7 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   assert.equal(next.status, 'snapshot-ready');
   assert.equal(next.attemptId, first.attemptId);
   await checkHeader('待命', 'done');
-  const reviews = join(profileA, 'reviews');
+  const reviews = join(profileA + ' 协作', 'reviews');
   assert.match(first.task, /First turn/);
   const firstFile = first.task + '\n';
   await until(async () => Promise.all((await readdir(reviews).catch(() => []))
@@ -185,8 +194,12 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   b = await startDevice(t, profileB);
   await b.call('connect', hub.account, hub.token);
   await until(() => b.call('getStatus'), status => status.connected && status.deviceId === deviceId);
+  assert.equal((await b.call('storage')).active, nextRoot);
+  assert.equal((await b.call('grant', first.projectId)).mount.path, managed);
   await a.call('release', taskId, first.attemptId);
   await until(() => a.call('task', taskId), task => task?.status === 'released');
+  await until(() => readdir(workers), files => files.length === 0);
+  assert.deepEqual(await readdir(nextRoot), []);
   await checkHeader('已释放', 'dormant', '06-released');
   assert.equal(colors.size, 4, 'working, idle, waiting and stopped have distinct colors');
   const history = await a.call('readWorker');
@@ -246,7 +259,7 @@ test('a disconnected direct link uses the authorized GitHub origin route without
   await a.call('resumeResultFetch');
   assert.equal(git(aRepo, 'for-each-ref', 'refs/heads/aha/remote-import'), '');
   await a.call('connect', hub.account, hub.token);
-  const reviews = join(profileA, 'reviews');
+  const reviews = join(profileA + ' 协作', 'reviews');
   await until(async () => Promise.all((await readdir(reviews).catch(() => []))
     .map(name => readFile(join(reviews, name, 'remote.txt'), 'utf8').catch(() => ''))),
   rows => rows.includes('Origin snapshot\n'));
@@ -387,6 +400,9 @@ for (const mode of ['request', 'large-recovery', 'live-direct']) {
         assert.equal(find(await rows()).recovery, undefined);
         await Promise.all([a.call('restoreBridge'), b.call('restoreBridge')]);
       } else {
+        const nextRoot = profiles[1] + ' 重启新盘';
+        await mkdir(nextRoot);
+        await b.call('changeStorage', nextRoot);
         await Promise.all([a.close(), b.close()]);
         a = await connect(0, false);
         b = await connect(1, false);
@@ -405,9 +421,9 @@ for (const mode of ['request', 'large-recovery', 'live-direct']) {
       assert.equal(after.bundles.directSuccess, 1);
       assert.equal(after.bundles.relayBytes, 0);
     }
-    const reviews = await readdir(join(profiles[0], 'reviews'));
+    const reviews = await readdir(join(profiles[0] + ' 协作', 'reviews'));
     assert.equal(reviews.length, 1);
-    const data = await readFile(join(profiles[0], 'reviews', reviews[0], mode === 'request' ? 'remote.txt' : 'large.bin'));
+    const data = await readFile(join(profiles[0] + ' 协作', 'reviews', reviews[0], mode === 'request' ? 'remote.txt' : 'large.bin'));
     const hash = createHash('sha256').update(data).digest('hex');
     assert.equal(hash, original.originalHash);
     assert.equal(git(repo, 'rev-parse', row.result.branch), original.failedOid);

@@ -83,6 +83,7 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
     const grant = service.configuration.getProjectGrant(task.projectId);
     if (!grant) return [];
     const revoked = !grant.authorized;
+    const source = service.getDispatchSource?.(task.requestId);
     const deviceId = String(task.targetDeviceId);
     const result = !revoked && ['snapshot-ready', 'stopped'].includes(String(task.status)) ? importStatus?.(task.id) : undefined;
     const code = (task.deliveryError as { code?: string })?.code;
@@ -103,7 +104,8 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
         ? { token: JSON.stringify([task.attemptId, latest.snapshotOid]), label: '重试本机导入' } : undefined;
     return [{
       dispatchId: task.id, taskId: task.id, deviceId, name: service.getDeviceMetricsName(deviceId) ?? '远端设备',
-      title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: service.getDispatchSource?.(task.requestId)?.mount.path ?? grant.mount.path,
+      title: String(task.taskTitle ?? task.agentId ?? '远端 Worker'), projectRoot: source?.mount.path ?? grant.mount.path,
+      sourceRoot: source?.projectId === task.projectId ? source.mount.path : undefined,
       status: String(task.status), path, offline, attention, stopping: Boolean(task.stopRequested && !task.exitConfirmed),
       tooLarge: code === 'RESULT_TOO_LARGE', snapshotOid: result?.status === 'imported' ? latest?.snapshotOid : undefined,
       revoked,

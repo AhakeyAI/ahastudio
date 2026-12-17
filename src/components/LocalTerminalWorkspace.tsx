@@ -186,11 +186,11 @@ export function LocalTerminalWorkspace({
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
-  const [reviewRoot, setReviewRoot] = useState<string>();
+  const [reviewRoots, setReviewRoot] = useState<string[]>([]);
   useEffect(() => {
     void window.vibeMeet?.collaboration?.reviewRoot?.().then(setReviewRoot).catch(() => {});
   }, []);
-  const isReview = (path: string) => Boolean(reviewRoot && isSamePath(path.replace(/[\\/][a-f0-9]{20}$/i, ''), reviewRoot)
+  const isReview = (path: string) => reviewRoots.some(reviewRoot => isSamePath(path.replace(/[\\/][a-f0-9]{20}$/i, ''), reviewRoot)
     && !isSamePath(path, reviewRoot));
   const [directories, setDirectories] = useState(readDirectories);
   const [cwd, setCwd] = useState<string | undefined>(
@@ -1501,6 +1501,8 @@ export function LocalTerminalWorkspace({
       />
       <WorkspaceRightPanelHost
         open={rightPanel}
+        workstreamId={stageWorkstream?.id}
+        remoteTaskId={active?.remote?.taskId}
         resources={<RunningDeviceResources win={active} ptyId={activePtyId}
           remoteTaskId={active?.remote?.taskId} ended={active?.remote?.ended === true} />}
         swarmRequest={swarmRequest}

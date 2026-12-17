@@ -11,7 +11,7 @@ import {
 
 type BundleKind = 'git.sync.negotiate' | 'git.sync.manifest' | 'git.sync.ack';
 type Ack = { id: string; stage: 'have' | 'ready' | 'applied' | 'failed'; have?: string[]; present?: boolean };
-type Target = { path: string; mounted: boolean; identity: StableRepositoryIdentity; current(): boolean; validate?(): Promise<void> };
+type Target = { path: string; mounted: boolean; identity: StableRepositoryIdentity; current(): boolean; validate?(): Promise<void>; mountedNow?(): void };
 const WAIT_MS = 20_000;
 const DIRECT_GRACE_MS = 750;
 export const HUB_SEND_LIMIT = 4 * 1024 * 1024;
@@ -282,7 +282,9 @@ export class GitBundleTransport {
           clearInterval(timer);
         }
       }
+      if (!target.mounted) await target.validate?.();
       await receiveGitBundle(bytes, manifest, target.identity, target.path, target.mounted, target.current, target.validate);
+      target.mountedNow?.();
       if (manifest.route === 'relay') await this.wire.burn(id).catch(() => {});
       await ack('applied');
     })().catch(() => ack('failed').catch(() => {})).finally(() => { if (this.receiving.get(id) === job) this.receiving.delete(id); });
