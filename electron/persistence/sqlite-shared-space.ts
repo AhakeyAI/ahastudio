@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 import type { BoardInput, OrchestrationState, SharedDocRecord, SharedWriteIntent } from './sqlite/client.js';
 import { StorageError } from './sqlite/errors.js';
-import { publishFileWithoutOverwrite, recoverInterruptedGuardedFileOperation } from './atomic-file-publication.js';
+import { assertHardLinkPublicationSupported, publishFileWithoutOverwrite, recoverInterruptedGuardedFileOperation } from './atomic-file-publication.js';
 import { syncDirectoryDurablySync, writeTempFileDurable } from './durable-file-write.js';
 import { renameFileWithWindowsRetry } from '../shared/windows-retry-file-operations.js';
 import { sharedSpacePathProblem, sharedSpaceWorkstreamProblem } from './shared-space-paths.js';
@@ -90,12 +90,13 @@ export function sqliteSharedSpace(db: OrchestrationState, sharedSpaceRoot: strin
     return contained(op.workstreamId, op.staging.split('/'), true);
   }
 
+  /** Derived from the intent alone, so a retry or a restart finds a copy an earlier attempt already moved. */
   function conflictName(op: SharedWriteIntent) {
     const dir = posix.dirname(op.path);
     const base = posix.basename(op.path);
     const dot = base.lastIndexOf('.');
     const [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ''];
-    return `.conflicts/${dir === '.' ? '' : `${dir}/`}${stem}.conflict-${now()}-${op.id.slice(0, 8)}${ext}`;
+    return `.conflicts/${dir === '.' ? '' : `${dir}/`}${stem}.conflict-${op.createdAt}-${op.id.slice(0, 8)}${ext}`;
   }
 
   /** Swap the target only when its bytes still hash to `before`; false leaves any outside version in place. */
@@ -107,6 +108,8 @@ export function sqliteSharedSpace(db: OrchestrationState, sharedSpaceRoot: strin
       return true;
     }
     const held = `${file}.aha-guarded`;
+    // Without hard links the old bytes could not be put back after the swap; fail before moving them.
+    assertHardLinkPublicationSupported(staging, file);
     try {
       renameFileWithWindowsRetry(file, held);
     } catch (error) {
@@ -137,7 +140,8 @@ export function sqliteSharedSpace(db: OrchestrationState, sharedSpaceRoot: strin
     recoverInterruptedGuardedFileOperation(file);
     const disk = await fileInfo(file);
     const staging = stagingPath(op);
-    if (disk?.sha256 === op.after) {
+    // When the new bytes equal the old ones the disk cannot show whether we published; settle as unchanged.
+    if (disk?.sha256 === op.after && op.after !== op.before) {
       const { doc } = await db.finishSharedWrite({ id: op.id, at: now() });
       rmSync(staging, { force: true });
       return { kind: 'applied', doc };
@@ -148,11 +152,14 @@ export function sqliteSharedSpace(db: OrchestrationState, sharedSpaceRoot: strin
       return { kind: 'unchanged', currentVersion };
     }
     let conflictCopy: string | null = null;
+    const name = conflictName(op);
+    const copy = contained(op.workstreamId, name.split('/'), true);
     if ((await fileInfo(staging))?.sha256 === op.after) {
-      conflictCopy = conflictName(op);
-      const copy = contained(op.workstreamId, conflictCopy.split('/'), true);
       renameFileWithWindowsRetry(staging, copy);
       syncDirectoryDurablySync(dirname(copy));
+      conflictCopy = name;
+    } else if ((await fileInfo(copy))?.sha256 === op.after) {
+      conflictCopy = name;
     }
     const result = await db.abortSharedWrite({ id: op.id, outcome: 'conflict', disk, conflictCopy, at: now() });
     rmSync(staging, { force: true });

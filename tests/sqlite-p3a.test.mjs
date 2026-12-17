@@ -98,10 +98,24 @@ test('P3A schema: a fixed default Workstream, provisional session owners, pre-P3
   assert.equal(live.primaryRepoId, 'repo_ws_live');
   assert.equal(live.autonomy.memberCeiling.policy, 'workspace-write');
   assert.equal(f.inspect(db => db.prepare("SELECT workstream_id FROM agent_sessions WHERE id='workstream:wsa_1'").get().workstream_id), 'ws_live');
-  await assert.rejects(f.o.deleteWorkstream({ id: 'ws_live', expectedRevision: live.revision, at: AT }), code('CONFLICT', 'delete with sessions'));
   const active = await f.o.setActiveWorkstream({ workstreamId: 'ws_live', expectedRevision: 1, at: AT });
   assert.equal(active.activeWorkstreamId, 'ws_live');
   await assert.rejects(f.o.setActiveWorkstream({ workstreamId: null, expectedRevision: 1, at: AT }), code('CONFLICT', 'stale index revision'));
+
+  // Deleting a used Workstream: an open conversation blocks it; once closed, its history moves to the
+  // default Workstream and sub-agent / member timelines go with the Workstream.
+  const session = (id, kind, extra = {}) => ({ id, kind, workstreamId: 'ws_live', agentId: kind === 'direct' ? null : id, swarmId: null,
+    cliId: 'codex', providerThreadId: null, createdAt: AT, updatedAt: AT, payload: null, ...extra });
+  await f.history.writeHistory({ sessions: [session('agent-session-orch', 'direct'), session('swarm:m1', 'swarm-member', { swarmId: 'sw_x' })] });
+  await assert.rejects(f.o.deleteWorkstream({ id: 'ws_live', expectedRevision: live.revision, at: AT }), code('CONFLICT', 'delete with an open conversation'));
+  assert.equal(f.counts().workstreams, 2, 'refusal leaves the Workstream');
+  await f.history.writeHistory({ sessions: [session('agent-session-orch', 'direct', { updatedAt: AT + 1, closedAt: AT + 1 })] });
+  const removed = await f.o.deleteWorkstream({ id: 'ws_live', expectedRevision: live.revision, at: AT + 2 });
+  assert.deepEqual([removed.deleted, removed.movedConversations, removed.removedTimelines], [true, 1, 2]);
+  assert.deepEqual(f.inspect(db => db.prepare('SELECT id, workstream_id, owner_workstream FROM agent_sessions ORDER BY id').all().map(r => ({ ...r }))),
+    [{ id: 'agent-session-orch', workstream_id: 'ws_default', owner_workstream: null }]);
+  assert.equal((await f.o.appMeta()).activeWorkstreamId, null);
+  assert.deepEqual(f.counts().workstream_agents, 0);
 
   // Domain unions (persistence may not import them, so the worker keeps mirrors).
   const ws = readFileSync(join(cwd, 'electron/workstream/workstream-types.ts'), 'utf8');
@@ -460,21 +474,46 @@ test('agent records keep outcome-unknown evidence through archive and restore, a
   const forced = await f.o.archiveAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', state: 'computer-kept', force: true, error: 'interrupted', at: AT + 1 });
   assert.deepEqual([forced.agent.archived, forced.agent.status, forced.agent.lastOutcomeUnknown, forced.agent.lastOutcomeUnknownAt, forced.agent.lastError],
     ['computer-kept', 'idle', true, AT + 1, 'interrupted']);
-  const restored = await f.o.restoreAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', at: AT + 2 });
-  assert.equal(restored.agent.archived, null);
-  assert.equal(restored.agent.lastOutcomeUnknown, true, 'restoring never clears the unknown outcome');
-  await assert.rejects(f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'ack-token', token: 'guess' }, at: AT }), code('CONFLICT', 'no token'));
+  await assert.rejects(f.o.restoreAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', at: AT + 2 }), code('CONFLICT', 'revive while unknown'));
+  await assert.rejects(f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { status: 'running' }, at: AT }), code('CONFLICT', 'run while unknown'));
+  await assert.rejects(f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { status: 'pending' }, at: AT }), code('CONFLICT', 'queue while unknown'));
   await assert.rejects(f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'person-message', submittedAt: AT }, at: AT }), code('CONFLICT', 'old message'));
   await assert.rejects(f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { lastOutcomeUnknown: false }, at: AT }), code('CONSTRAINT', 'gated field'));
-  await f.o.issueOutcomeInspection({ workstreamId: 'ws_a', agentId: 'ws_a_dev', inspection: { ackToken: 'tok-1', worktreeHead: null, dirtyHash: null, timelineSeq: 3 }, at: AT + 3 });
-  await assert.rejects(f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'ack-token', token: 'tok-2' }, at: AT }), code('CONFLICT', 'wrong token'));
-  const cleared = await f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'ack-token', token: 'tok-1' }, at: AT + 4 });
-  assert.deepEqual([cleared.cleared, cleared.agent.lastOutcomeUnknown, cleared.agent.outcomeInspection], [true, false, null]);
+  const ack = (token, current) => f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'ack-token', token, current }, at: AT + 4 });
+  assert.equal((await ack('guess')).code, 'not_inspected');
+  const snapshot = { worktreeHead: 'abc', dirtyHash: null, timelineSeq: 3 };
+  const inspect = (token) => f.o.issueOutcomeInspection({ workstreamId: 'ws_a', agentId: 'ws_a_dev', inspection: { ackToken: token, ...snapshot }, at: AT + 3 });
+  // A failed token attempt commits the burn: the right token no longer works afterwards.
+  await inspect('tok-1');
+  const wrong = await ack('tok-2', snapshot);
+  assert.deepEqual([wrong.cleared, wrong.code, wrong.agent.outcomeInspection, wrong.agent.lastOutcomeUnknown], [false, 'ack_token_mismatch', null, true]);
+  assert.equal((await ack('tok-1', snapshot)).code, 'not_inspected');
+  await inspect('tok-2');
+  assert.equal((await ack('tok-2', { ...snapshot, timelineSeq: 4 })).code, 'outcome_changed');
+  assert.equal((await ack('tok-2', snapshot)).code, 'not_inspected');
+  await inspect('tok-3');
+  const cleared = await ack('tok-3', snapshot);
+  assert.deepEqual([cleared.cleared, cleared.agent.lastOutcomeUnknown, cleared.agent.outcomeInspection, cleared.agent.lastError], [true, false, null, null]);
+  assert.equal((await ack('tok-3', snapshot)).code, 'not_unknown');
   await assert.rejects(f.o.issueOutcomeInspection({ workstreamId: 'ws_a', agentId: 'ws_a_dev', inspection: { ackToken: 't' }, at: AT }), code('CONFLICT', 'not unknown'));
+  const restored = await f.o.restoreAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', at: AT + 5 });
+  assert.deepEqual([restored.agent.archived, restored.agent.lastOutcomeUnknown], [null, false]);
 
-  // A deleted workspace drops the inspection token but keeps the flag; the handle becomes free.
+  // The orchestrator's own unknown outcome is cleared only by the person.
+  const orch = await f.o.markOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_orch', error: 'crash', at: AT + 5 });
+  assert.equal(orch.agent.status, 'idle');
+  await assert.rejects(f.o.issueOutcomeInspection({ workstreamId: 'ws_a', agentId: 'ws_a_orch', inspection: { ackToken: 'o' }, at: AT }), code('CONSTRAINT', 'orchestrator token'));
+  assert.equal((await f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_orch', proof: { kind: 'ack-token', token: 'o', current: {} }, at: AT })).code, 'person_ack_required');
+  assert.equal((await f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_orch', proof: { kind: 'person-ui' }, at: AT + 6 })).cleared, true);
+
+  // Marking a running agent unknown stops it; a forced archive without a message keeps the last error.
+  await f.o.createAgent({ workstreamId: 'ws_a', agent: agentOf('ws_a', 'ops', { status: 'running', lastError: 'earlier failure' }), at: AT });
+  const ops = await f.o.archiveAgent({ workstreamId: 'ws_a', agentId: 'ws_a_ops', state: 'computer-kept', force: true, at: AT + 6 });
+  assert.deepEqual([ops.agent.lastOutcomeUnknown, ops.agent.lastError, ops.agent.status], [true, 'earlier failure', 'idle']);
+
+  // A deleted workspace drops the inspection token but keeps the flag; the handle becomes free; no revival.
   await f.o.markOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', error: 'crash', at: AT + 5 });
-  await f.o.issueOutcomeInspection({ workstreamId: 'ws_a', agentId: 'ws_a_dev', inspection: { ackToken: 'tok-3' }, at: AT + 6 });
+  await inspect('tok-4');
   await assert.rejects(f.o.createAgent({ workstreamId: 'ws_a', agent: agentOf('ws_a', 'dev2', { handle: 'dev' }), at: AT }), code('CONSTRAINT', 'live handle'));
   const deleted = await f.o.archiveAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', state: 'computer-deleted', at: AT + 7 });
   assert.deepEqual([deleted.agent.archived, deleted.agent.lastOutcomeUnknown, deleted.agent.outcomeInspection], ['computer-deleted', true, null]);
@@ -483,8 +522,10 @@ test('agent records keep outcome-unknown evidence through archive and restore, a
   await f.o.createAgent({ workstreamId: 'ws_a', agent: agentOf('ws_a', 'dev2', { handle: 'dev' }), at: AT });
   const person = await f.o.clearOutcomeUnknown({ workstreamId: 'ws_a', agentId: 'ws_a_dev', proof: { kind: 'person-message', submittedAt: AT + 8 }, at: AT + 8 });
   assert.equal(person.cleared, true);
+  await assert.rejects(f.o.restoreAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', at: AT + 9 }), code('CONFLICT', 'revive deleted workspace'));
+  await assert.rejects(f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { status: 'running' }, at: AT }), code('CONFLICT', 'run deleted'));
   assert.deepEqual((await f.o.listAgents({ workstreamId: 'ws_a' })).map(a => a.id).sort(), ['ws_a_dev2', 'ws_a_orch']);
-  assert.equal((await f.o.listAgents({ workstreamId: 'ws_a', includeArchived: true })).length, 3);
+  assert.equal((await f.o.listAgents({ workstreamId: 'ws_a', includeArchived: true })).length, 4);
 });
 
 test('AskUser cards supersede, settle once, and only the asker withdraws', async (t) => {
@@ -623,4 +664,92 @@ test('Shared Space: intent and hashes before bytes, CAS, outside-edit conflicts 
   assert.equal(readFileSync(file('drafts/e.md'), 'utf8'), 'e1');
   assert.deepEqual(await space.recover(), { applied: ['ws_a/drafts/e.md'], unchanged: [], conflict: [] });
   assert.deepEqual([(await o.getSharedDoc({ workstreamId: 'ws_a', path: 'drafts/e.md' })).version, staging().length], [1, 0]);
+});
+
+test('review regressions: unbound repos, placeholder promotion, deleted tasks by status, strict patches, no-op revisions', async (t) => {
+  const f = await fixture(t);
+  await makeWorkstream(f.o, 'ws_a');
+  await f.o.bindRepo({ workstreamId: 'ws_a', repo: { repoId: 'repo_old', label: 'old', rootPath: '/repos/old', defaultBranch: 'main', addedAt: AT }, at: AT });
+  await f.o.unbindRepo({ workstreamId: 'ws_a', repoId: 'repo_old', at: AT });
+  const { task } = await f.o.createTask({ workstreamId: 'ws_a', title: 'T', at: AT });
+  await f.o.createAgent({ workstreamId: 'ws_a', agent: agentOf('ws_a', 'dev'), at: AT });
+  const before = f.counts();
+  const wsRevision = (await f.o.getWorkstream({ id: 'ws_a' })).revision;
+  for (const [label, run] of [
+    ['agent on unbound repo', () => f.o.createAgent({ workstreamId: 'ws_a', agent: agentOf('ws_a', 'x', { repoId: 'repo_old' }), at: AT })],
+    ['agent moved to unbound repo', () => f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { repoId: 'repo_old' }, at: AT })],
+    ['task on unbound repo', () => f.o.createTask({ workstreamId: 'ws_a', title: 'x', repoId: 'repo_old', at: AT })],
+    ['task moved to unbound repo', () => f.o.updateTask({ workstreamId: 'ws_a', taskId: task.id, expectedVersion: 1, patch: { repoId: 'repo_old' }, at: AT })],
+    ['unknown workstream field', () => f.o.updateWorkstream({ id: 'ws_a', expectedRevision: wsRevision, patch: { nextTaskNumber: 1 }, at: AT })],
+    ['unknown autonomy field', () => f.o.updateWorkstream({ id: 'ws_a', expectedRevision: wsRevision, patch: { autonomy: { superUser: true } }, at: AT })],
+  ]) await assert.rejects(run(), code('CONSTRAINT', label));
+  assert.deepEqual(f.counts(), before);
+  assert.equal((await f.o.getWorkstream({ id: 'ws_a' })).revision, wsRevision);
+  assert.equal((await f.o.updateAgent({ workstreamId: 'ws_a', agentId: 'ws_a_dev', patch: { repoId: 'repo_ws_a' }, at: AT })).agent.repoId, 'repo_ws_a');
+
+  // A soft-deleted task stays visible to includeDeleted with or without a status filter.
+  await f.o.deleteTask({ workstreamId: 'ws_a', taskId: task.id, at: AT });
+  assert.equal((await f.o.listTasks({ workstreamId: 'ws_a', statuses: ['todo'] })).tasks.length, 0);
+  assert.deepEqual((await f.o.listTasks({ workstreamId: 'ws_a', statuses: ['todo'], includeDeleted: true })).tasks.map(x => x.id), [task.id]);
+
+  // A placeholder promoted later is ordered after older Workstreams and cannot claim the default.
+  await makeWorkstream(f.o, 'ws_b');
+  await f.history.writeHistory({ sessions: [{ id: 'workstream:late', kind: 'workstream-agent', workstreamId: 'ws_late', agentId: 'late',
+    swarmId: null, cliId: 'codex', providerThreadId: null, createdAt: AT, updatedAt: AT, payload: null }] });
+  await assert.rejects(f.o.createWorkstream({ id: 'ws_late', title: 'late', isDefault: true, orchestratorCwd: '/x', at: AT }), code('CONSTRAINT', 'placeholder as default'));
+  await f.o.createWorkstream({ id: 'ws_late', title: 'late', orchestratorCwd: '/x', at: AT + 1 });
+  assert.deepEqual((await f.o.listWorkstreams()).map(w => w.id), ['ws_default', 'ws_a', 'ws_b', 'ws_late']);
+
+  // Dropping an unpublished intent changes no domain data, so the revision stays.
+  const rev = (await f.o.orchestrationRevisions({ workstreamIds: ['ws_a'] })).byWorkstream.ws_a;
+  await f.o.beginSharedWrite({ id: 'op1', workstreamId: 'ws_a', path: 'a.md', mime: 'text/markdown', sizeBytes: 1, sha256: sha('a'), actor: 'x', newDocId: 'doc_op1', at: AT });
+  const dropped = await f.o.abortSharedWrite({ id: 'op1', outcome: 'unchanged', disk: null, at: AT });
+  assert.equal(dropped.revision, rev);
+  assert.equal((await f.o.orchestrationRevisions({ workstreamIds: ['ws_a'] })).byWorkstream.ws_a, rev);
+});
+
+test('Shared Space review regressions: conflict copy survives a failed abort, identical rewrite after a crash stays unchanged', async (t) => {
+  const f = await fixture(t);
+  await makeWorkstream(f.o, 'ws_a');
+  const file = (path) => join(f.space, 'ws_a', ...path.split('/'));
+  const conflictsDir = join(f.space, 'ws_a', '.conflicts', 'notes');
+  const space = sqliteSharedSpace(f.o, f.space, { now: () => AT });
+  await space.write({ workstreamId: 'ws_a', path: 'notes/spec.md', content: 'v1', mime: 'text/markdown', actor: 'x' });
+
+  // One failed abort: the retry inside the same write still finds the moved copy.
+  let failures = 1;
+  const flaky = { ...f.o, abortSharedWrite: async (...args) => {
+    if (failures-- > 0) throw Object.assign(new Error('transient'), { code: 'BUSY' });
+    return f.o.abortSharedWrite(...args);
+  } };
+  writeFileSync(file('notes/spec.md'), 'outside');
+  const once = await sqliteSharedSpace(flaky, f.space, { now: () => AT + 1 }).write({ workstreamId: 'ws_a', path: 'notes/spec.md', content: 'ours-1', mime: 'text/markdown', actor: 'x', expectedVersion: 1 });
+  assert.equal(once.code, 'conflict');
+  assert.ok(once.conflictCopy, 'conflict copy recorded');
+  assert.equal(readFileSync(join(f.space, 'ws_a', ...once.conflictCopy.split('/')), 'utf8'), 'ours-1');
+  assert.deepEqual(readdirSync(conflictsDir).length, 1, 'no orphan copy');
+
+  // Both attempts fail: the write throws, the intent stays, and restart recovery links the same copy.
+  failures = 2;
+  writeFileSync(file('notes/spec.md'), 'outside again');
+  await assert.rejects(sqliteSharedSpace(flaky, f.space, { now: () => AT + 2 }).write({ workstreamId: 'ws_a', path: 'notes/spec.md', content: 'ours-2',
+    mime: 'text/markdown', actor: 'x', expectedVersion: 2 }), /transient/);
+  assert.equal((await f.o.pendingSharedWrites()).length, 1);
+  assert.deepEqual(await space.recover(), { applied: [], unchanged: [], conflict: ['ws_a/notes/spec.md'] });
+  const second = (await f.o.sharedConflicts({ workstreamId: 'ws_a' })).find(c => c.conflictCopy !== once.conflictCopy);
+  assert.ok(second.conflictCopy, 'recovery found the moved copy');
+  assert.equal(readFileSync(join(f.space, 'ws_a', ...second.conflictCopy.split('/')), 'utf8'), 'ours-2');
+  assert.equal(readdirSync(conflictsDir).length, 2);
+  assert.equal(readFileSync(file('notes/spec.md'), 'utf8'), 'outside again');
+
+  // Crash after the intent of an identical rewrite, before staging: the disk cannot prove a publish.
+  const doc = await f.o.getSharedDoc({ workstreamId: 'ws_a', path: 'notes/spec.md' });
+  const nextSeq = (await f.o.getWorkstream({ id: 'ws_a' })).nextBoardSeq;
+  const begun = await f.o.beginSharedWrite({ id: 'same', workstreamId: 'ws_a', path: 'notes/spec.md', mime: 'text/plain', sizeBytes: doc.sizeBytes,
+    sha256: doc.sha256, actor: 'y', expectedVersion: doc.version, newDocId: 'doc_same', at: AT + 3, board: { kind: 'doc-published', from: 'y', summary: 'same' } });
+  assert.equal(begun.ok, true);
+  assert.deepEqual(await space.recover(), { applied: [], unchanged: ['ws_a/notes/spec.md'], conflict: [] });
+  const after = await f.o.getSharedDoc({ workstreamId: 'ws_a', path: 'notes/spec.md' });
+  assert.deepEqual([after.version, after.mime, after.updatedByAgentId], [doc.version, doc.mime, doc.updatedByAgentId]);
+  assert.equal((await f.o.getWorkstream({ id: 'ws_a' })).nextBoardSeq, nextSeq);
 });

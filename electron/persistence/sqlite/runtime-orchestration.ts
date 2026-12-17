@@ -158,6 +158,8 @@ export function createOrchestrationTables(db: DatabaseSync, now = Date.now()) {
       CHECK(role<>'swarm-member' OR swarm_id IS NOT NULL),
       CHECK(mesh IS NULL OR role='swarm-member'),
       CHECK(last_outcome_unknown=1 OR (outcome_inspection IS NULL AND last_outcome_unknown_at IS NULL)),
+      CHECK(last_outcome_unknown=0 OR (status='idle' AND waiting_on IS NULL)),
+      CHECK(outcome_inspection IS NULL OR role<>'orchestrator'),
       FOREIGN KEY(workstream_id, repo_id) REFERENCES workstream_repos(workstream_id, repo_id),
       FOREIGN KEY(workstream_id, swarm_id) REFERENCES swarms(workstream_id, id),
       FOREIGN KEY(workstream_id, task_id) REFERENCES tasks(workstream_id, task_id) DEFERRABLE INITIALLY DEFERRED) STRICT;
@@ -352,6 +354,10 @@ export interface SharedWriteIntent {
 // ---------------------------------------------------------------------------------------------
 // Inputs
 
+export const OUTCOME_SNAPSHOT_KEYS = ['worktreeHead', 'dirtyHash', 'timelineSeq'] as const;
+export type OutcomeSnapshot = Partial<Record<typeof OUTCOME_SNAPSHOT_KEYS[number], string | number | null>>;
+export type OutcomeRefusal = 'not_unknown' | 'person_ack_required' | 'agent_deleted' | 'not_inspected' | 'ack_token_mismatch' | 'outcome_changed';
+
 export interface RepoInput { repoId: string; label: string; rootPath: string; defaultBranch: string; hostId?: string; addedAt: number }
 export interface AgentInput {
   id: string; role: string; title: string; renamedByUser?: boolean; handle: string; status?: string; waitingOn?: string | null;
@@ -394,6 +400,9 @@ export interface TaskInput {
 }
 export type TaskPatch = Partial<Pick<TaskInput, 'title' | 'notes' | 'status' | 'stage' | 'fields' | 'executionMode' | 'repoId'
   | 'assigneeAgentId' | 'swarmSessionId' | 'deliveryTarget' | 'links'>> & { completedAt?: number | null };
+
+const WORKSTREAM_PATCH_FIELDS = new Set(['title', 'goal', 'status', 'primaryRepoId', 'orchestratorAgentId', 'orchestratorCwd', 'position',
+  'hostId', 'autonomy', 'gitDeliveryConfig', 'gitDeliveryGoal', 'gitIntegration']);
 
 /** Fields a runtime may patch directly; outcome and archive state change only through their own commands. */
 const AGENT_PATCH_COLUMNS = {
@@ -649,6 +658,7 @@ export function orchestrationRepository(db: DatabaseSync) {
   }
 
   function insertAgent(workstreamId: string, a: AgentInput, at: number) {
+    checkBoundRepo(workstreamId, a.repoId ?? null);
     const columns: Record<string, unknown> = {
       id: text(a.id, 'agent id', 128), workstream_id: workstreamId, role: a.role, title: a.title, renamed_by_user: a.renamedByUser ?? false,
       handle: a.handle, status: a.status ?? 'idle', waiting_on: a.waitingOn ?? null, cli_id: a.cliId, model: a.model ?? null,
@@ -707,6 +717,12 @@ export function orchestrationRepository(db: DatabaseSync) {
     if (!agent) invalid(`Orchestrator ${agentId} does not belong to Workstream ${workstreamId}`);
     if (agent.role !== 'orchestrator') invalid(`Agent ${agentId} is not an orchestrator`);
   }
+  /** Agents and tasks may only take a repo that is still bound (an unbound id stays on older records). */
+  function checkBoundRepo(workstreamId: string, repoId: string | null) {
+    if (repoId === null) return;
+    const repo = sql('SELECT removed_at FROM workstream_repos WHERE workstream_id=? AND repo_id=?').get(workstreamId, repoId);
+    if (!repo || repo.removed_at !== null) invalid(`Repo not bound: ${repoId}`);
+  }
   function checkPrimary(workstreamId: string, repoId: string | null) {
     if (repoId === null) return;
     const repo = sql('SELECT removed_at FROM workstream_repos WHERE workstream_id=? AND repo_id=?').get(workstreamId, repoId);
@@ -720,6 +736,9 @@ export function orchestrationRepository(db: DatabaseSync) {
   } as const;
   function autonomyAssignments(autonomy: Partial<AutonomyRecord> | undefined) {
     const out: Array<[string, unknown]> = [];
+    for (const key of Object.keys(autonomy ?? {})) {
+      if (!Object.hasOwn(AUTONOMY_COLUMNS, key)) invalid(`Autonomy field ${key} cannot be set`);
+    }
     for (const [key, column] of Object.entries(AUTONOMY_COLUMNS)) {
       const value = autonomy?.[key as keyof AutonomyRecord];
       if (value !== undefined) out.push([column, value]);
@@ -741,6 +760,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         const id = text(input.id, 'workstream id', 128);
         const existing = loadWorkstream(id);
         if (existing && existing.provisional !== 1) conflict(`Workstream already exists: ${id}`);
+        if (existing && input.isDefault) invalid('A session owner placeholder cannot become the default Workstream');
         const position = num(sql('SELECT COALESCE(MAX(position),-1)+1 AS n FROM workstreams').get()!.n);
         const values: Array<[string, unknown]> = [
           ['title', text(input.title, 'title', 200)], ['goal', input.goal ?? ''], ['status', 'active'],
@@ -750,7 +770,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         ];
         if (existing) {
           // A placeholder created by P2 for session ownership becomes the real Workstream, keeping its id.
-          updateRow('workstreams', 'id=?', [id], [...values, ['created_at', at]]);
+          updateRow('workstreams', 'id=?', [id], [...values, ['position', position], ['created_at', at]]);
         } else {
           const all: Array<[string, unknown]> = [['id', id], ['is_default', input.isDefault ? 1 : 0], ['position', position], ['created_at', at], ...values];
           sql(`INSERT INTO workstreams(${all.map(([c]) => c).join(',')}) VALUES (${all.map(() => '?').join(',')})`)
@@ -778,6 +798,9 @@ export function orchestrationRepository(db: DatabaseSync) {
         const row = requireWorkstream(input.id);
         if (num(row.revision) !== input.expectedRevision) conflict(`Workstream ${input.id} changed (revision ${row.revision})`);
         const p = input.patch ?? {};
+        for (const key of Object.keys(p)) {
+          if (!WORKSTREAM_PATCH_FIELDS.has(key)) invalid(`Field ${key} cannot be patched`);
+        }
         const assignments: Array<[string, unknown]> = [];
         if (p.title !== undefined) assignments.push(['title', text(p.title, 'title', 200)]);
         if (p.goal !== undefined) assignments.push(['goal', p.goal]);
@@ -804,17 +827,27 @@ export function orchestrationRepository(db: DatabaseSync) {
       });
     },
 
-    /** Deletes a non-default Workstream and its records; refused while conversations still belong to it. */
+    /**
+     * Deletes a non-default Workstream and its records; refused while one of its conversations is open.
+     * Closed conversations keep their history under the default Workstream; sub-agent and Swarm member
+     * timelines are deleted with it, as the Workstream folder was in the JSON store. Callers drain the
+     * timeline journal first: a later session write would recreate a provisional owner row.
+     */
     deleteWorkstream(input: { id: string; expectedRevision: number; at: number; mutation?: Mutation | null }) {
       return command('deleteWorkstream', input, () => {
         const row = loadWorkstream(input.id);
         if (!row) missing(`Workstream not found: ${input.id}`);
         if (row.is_default === 1) invalid('The default Workstream cannot be deleted');
         if (num(row.revision) !== input.expectedRevision) conflict(`Workstream ${input.id} changed (revision ${row.revision})`);
-        if (sql('SELECT 1 FROM agent_sessions WHERE workstream_id=? LIMIT 1').get(input.id)) conflict('Conversations still belong to this Workstream');
+        if (sql("SELECT 1 FROM agent_sessions WHERE workstream_id=? AND kind='direct' AND closed_at IS NULL LIMIT 1").get(input.id)) {
+          conflict('Open conversations still belong to this Workstream');
+        }
+        const movedConversations = sql(`UPDATE agent_sessions SET workstream_id=?, owner_workstream=NULL
+          WHERE workstream_id=? AND kind='direct'`).run(DEFAULT_WORKSTREAM_ID, input.id).changes;
+        const removedTimelines = sql("DELETE FROM agent_sessions WHERE workstream_id=? AND kind<>'direct'").run(input.id).changes;
         sql('DELETE FROM workstreams WHERE id=?').run(input.id);
         sql('DELETE FROM domain_revisions WHERE domain=?').run(`ws:${input.id}`);
-        return { deleted: true, revision: bump(null, true) };
+        return { deleted: true, movedConversations: Number(movedConversations), removedTimelines: Number(removedTimelines), revision: bump(null, true) };
       });
     },
 
@@ -888,6 +921,10 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         const row = requireAgent(input.workstreamId, input.agentId);
         if (input.expectedRevision !== undefined && num(row.revision) !== input.expectedRevision) conflict(`Agent ${input.agentId} changed`);
+        const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending';
+        if (wakes && row.archived === 'computer-deleted') conflict(`Agent ${input.agentId} is archived and its workspace is deleted`);
+        if (wakes && row.last_outcome_unknown === 1) conflict(`Agent ${input.agentId} has an unknown outcome; acknowledge it first`);
+        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
         const assignments: Array<[string, unknown]> = [];
         for (const [key, value] of Object.entries(input.patch ?? {})) {
           const column = AGENT_PATCH_COLUMNS[key as keyof typeof AGENT_PATCH_COLUMNS];
@@ -906,7 +943,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         requireAgent(input.workstreamId, input.agentId);
         sql(`UPDATE workstream_agents SET last_outcome_unknown=1, last_outcome_unknown_at=?, outcome_inspection=NULL,
-          last_error=COALESCE(?,last_error), revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?`)
+          status='idle', waiting_on=NULL, last_error=COALESCE(?,last_error), revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?`)
           .run(at, input.error ?? null, at, input.workstreamId, input.agentId);
         return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId) };
       });
@@ -915,6 +952,7 @@ export function orchestrationRepository(db: DatabaseSync) {
     issueOutcomeInspection(input: { workstreamId: string; agentId: string; inspection: Json & { ackToken: string }; at: number }) {
       return command('issueOutcomeInspection', input, () => {
         const row = requireAgent(input.workstreamId, input.agentId);
+        if (row.role === 'orchestrator') invalid("The orchestrator's own unknown outcome is cleared only by the person");
         if (row.last_outcome_unknown !== 1) conflict('Inspection is only issued while the outcome is unknown');
         if (row.archived === 'computer-deleted') conflict('The worktree is gone; the outcome cannot be inspected');
         text(input.inspection?.ackToken, 'ackToken', 200);
@@ -925,28 +963,42 @@ export function orchestrationRepository(db: DatabaseSync) {
     },
 
     /**
-     * Clears the sticky flag only with evidence: the one-time `ackToken`, or a person action the caller
-     * vouches for (a UI ack, or a person message submitted after the flag was set). Archiving never clears it.
+     * Clears the sticky flag only with evidence: the one-time `ackToken` with a fresh measurement equal to
+     * the inspected one (never for the orchestrator), or a person action the caller vouches for (a UI ack,
+     * or a person message submitted after the flag was set). Archiving never clears it. A failed token
+     * attempt is a committed refusal that burns the inspection, so the token cannot be retried.
      */
     clearOutcomeUnknown(input: {
       workstreamId: string; agentId: string; at: number;
-      proof: { kind: 'ack-token'; token: string } | { kind: 'person-ui' } | { kind: 'person-message'; submittedAt: number };
+      proof: { kind: 'ack-token'; token: string; current?: OutcomeSnapshot | null } | { kind: 'person-ui' } | { kind: 'person-message'; submittedAt: number };
     }) {
       return command('clearOutcomeUnknown', input, () => {
+        const at = time(input.at, 'at');
         const row = requireAgent(input.workstreamId, input.agentId);
-        if (row.last_outcome_unknown !== 1) return { agent: agentRow(row), revision: current(input.workstreamId), cleared: false };
+        const refuse = (code: OutcomeRefusal) => ({ agent: agentRow(row), revision: current(input.workstreamId), cleared: false as const, code });
+        if (row.last_outcome_unknown !== 1) return refuse('not_unknown');
         const proof = input.proof;
         if (proof?.kind === 'ack-token') {
-          const token = parseOrNull<Json>(row.outcome_inspection)?.ackToken;
-          if (!token || token !== proof.token) conflict('Inspection token does not match');
+          if (row.role === 'orchestrator') return refuse('person_ack_required');
+          if (row.archived === 'computer-deleted') return refuse('agent_deleted');
+          const inspection = parseOrNull<Json>(row.outcome_inspection);
+          if (!inspection) return refuse('not_inspected');
+          const failure: OutcomeRefusal | null = typeof proof.token !== 'string' || proof.token !== inspection.ackToken ? 'ack_token_mismatch'
+            : !proof.current || OUTCOME_SNAPSHOT_KEYS.some(k => (inspection[k] ?? null) !== (proof.current?.[k] ?? null)) ? 'outcome_changed'
+            : null;
+          if (failure) {
+            sql('UPDATE workstream_agents SET outcome_inspection=NULL, revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?')
+              .run(at, input.workstreamId, input.agentId);
+            return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId), cleared: false as const, code: failure };
+          }
         } else if (proof?.kind === 'person-message') {
           if (!(time(proof.submittedAt, 'submittedAt') > num(row.last_outcome_unknown_at ?? 0))) conflict('The person message predates the unknown outcome');
         } else if (proof?.kind !== 'person-ui') {
           invalid('Missing proof');
         }
-        sql(`UPDATE workstream_agents SET last_outcome_unknown=0, last_outcome_unknown_at=NULL, outcome_inspection=NULL,
-          revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?`).run(time(input.at, 'at'), input.workstreamId, input.agentId);
-        return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId), cleared: true };
+        sql(`UPDATE workstream_agents SET last_outcome_unknown=0, last_outcome_unknown_at=NULL, outcome_inspection=NULL, last_error=NULL,
+          revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?`).run(at, input.workstreamId, input.agentId);
+        return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId), cleared: true as const };
       });
     },
 
@@ -964,8 +1016,8 @@ export function orchestrationRepository(db: DatabaseSync) {
         sql(`UPDATE workstream_agents SET archived=?4, archived_at=?2, status='idle', waiting_on=NULL, pending_message_count=0,
           last_outcome_unknown=CASE WHEN ?1 THEN 1 ELSE last_outcome_unknown END,
           last_outcome_unknown_at=CASE WHEN ?1 THEN ?2 ELSE last_outcome_unknown_at END,
-          last_error=CASE WHEN ?1 THEN ?3 ELSE last_error END,
-          outcome_inspection=CASE WHEN ?4='computer-deleted' THEN NULL ELSE outcome_inspection END,
+          last_error=CASE WHEN ?1 THEN COALESCE(?3, last_error) ELSE last_error END,
+          outcome_inspection=CASE WHEN ?1 OR ?4='computer-deleted' THEN NULL ELSE outcome_inspection END,
           revision=revision+1, updated_at=MAX(updated_at,?2) WHERE workstream_id=?5 AND id=?6`)
           .run(interrupted ? 1 : 0, at, input.error ?? null, input.state, input.workstreamId, input.agentId);
         return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId) };
@@ -976,6 +1028,8 @@ export function orchestrationRepository(db: DatabaseSync) {
       return command('restoreAgent', input, () => {
         const row = requireAgent(input.workstreamId, input.agentId);
         if (row.archived === null) return { agent: agentRow(row), revision: current(input.workstreamId) };
+        if (row.archived === 'computer-deleted') conflict(`Agent ${input.agentId}'s workspace is deleted; it cannot be revived`);
+        if (row.last_outcome_unknown === 1) conflict(`Agent ${input.agentId} has an unknown outcome; acknowledge it before reviving`);
         sql('UPDATE workstream_agents SET archived=NULL, archived_at=NULL, revision=revision+1, updated_at=MAX(updated_at,?) WHERE workstream_id=? AND id=?')
           .run(time(input.at, 'at'), input.workstreamId, input.agentId);
         return { agent: agentRow(loadAgent(input.workstreamId, input.agentId)!), revision: bump(input.workstreamId) };
@@ -1058,6 +1112,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         requireWorkstream(input.workstreamId);
         checkTaskJson(input.links, input.fields);
+        checkBoundRepo(input.workstreamId, input.repoId ?? null);
         const allocated = sql('UPDATE workstreams SET next_task_number=next_task_number+1 WHERE id=? RETURNING next_task_number-1 AS n')
           .get(input.workstreamId)!;
         const number = num(allocated.n);
@@ -1084,6 +1139,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         if (!row || row.deleted_at !== null) missing(`Task not found: ${input.taskId}`);
         if (num(row.version) !== input.expectedVersion) conflict(`Task ${input.taskId} is at version ${row.version}`);
         checkTaskJson(input.patch?.links, input.patch?.fields);
+        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
         const map: Record<string, string> = {
           title: 'title', notes: 'notes', status: 'status', stage: 'stage', fields: 'fields', executionMode: 'execution_mode',
           repoId: 'repo_id', assigneeAgentId: 'assignee_agent_id', swarmSessionId: 'swarm_id', deliveryTarget: 'delivery_target',
@@ -1135,8 +1191,8 @@ export function orchestrationRepository(db: DatabaseSync) {
     }) {
       const size = Math.min(Math.max(1, Math.floor(limit)), LIST_PAGE_LIMIT);
       const rows = statuses?.length
-        ? sql(`SELECT * FROM tasks WHERE workstream_id=? AND status IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
-            AND number>? ORDER BY number LIMIT ?`).all(workstreamId, JSON.stringify(statuses), afterNumber, size + 1)
+        ? sql(`SELECT * FROM tasks WHERE workstream_id=? AND status IN (SELECT value FROM json_each(?)) AND (? OR deleted_at IS NULL)
+            AND number>? ORDER BY number LIMIT ?`).all(workstreamId, JSON.stringify(statuses), includeDeleted ? 1 : 0, afterNumber, size + 1)
         : sql('SELECT * FROM tasks WHERE workstream_id=? AND (? OR deleted_at IS NULL) AND number>? ORDER BY number LIMIT ?')
           .all(workstreamId, includeDeleted ? 1 : 0, afterNumber, size + 1);
       const tasks = rows.slice(0, size).map(taskRow);
@@ -1309,7 +1365,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         const op = intentRow(row);
         if (input.outcome === 'unchanged') {
           sql('DELETE FROM file_operations WHERE id=?').run(op.id);
-          return { currentVersion: op.baseVersion, doc: null, revision: bump(op.workstreamId) };
+          return { currentVersion: op.baseVersion, doc: null, revision: current(op.workstreamId) };
         }
         const doc = sql('SELECT * FROM shared_space_docs WHERE id=?').get(op.docId);
         if (input.disk && input.disk.sha256 !== (doc ? doc.sha256 : null)) {
@@ -1324,9 +1380,9 @@ export function orchestrationRepository(db: DatabaseSync) {
         }
         sql("UPDATE file_operations SET state='conflict', conflict_copy=?, disk_sha=?, settled_at=? WHERE id=?")
           .run(input.conflictCopy ?? null, input.disk?.sha256 ?? null, at, op.id);
-        const current = sql('SELECT version FROM shared_space_docs WHERE id=?').get(op.docId);
-        return { currentVersion: current ? num(current.version) : 0,
-          doc: current ? docRow(sql('SELECT * FROM shared_space_docs WHERE id=?').get(op.docId)!) : null, revision: bump(op.workstreamId) };
+        const latest = sql('SELECT version FROM shared_space_docs WHERE id=?').get(op.docId);
+        return { currentVersion: latest ? num(latest.version) : 0,
+          doc: latest ? docRow(sql('SELECT * FROM shared_space_docs WHERE id=?').get(op.docId)!) : null, revision: bump(op.workstreamId) };
       });
     },
 

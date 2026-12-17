@@ -157,7 +157,7 @@ function attemptGuardedAtomicWrite(
   }
 }
 
-function assertHardLinkPublicationSupported(sourcePath: string, targetPath: string): void {
+export function assertHardLinkPublicationSupported(sourcePath: string, targetPath: string): void {
   const probePath = `${targetPath}.${process.pid}.${randomUUID()}.link-probe`
   try {
     if (!publishFileWithoutOverwrite(sourcePath, probePath)) {

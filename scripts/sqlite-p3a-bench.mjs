@@ -118,8 +118,8 @@ const plans = {
   boardLatest: plan('SELECT * FROM board_events WHERE workstream_id=? AND seq<? ORDER BY seq DESC LIMIT ?', 'ws_bench', 1e15, 51),
   boardAfter: plan('SELECT * FROM board_events WHERE workstream_id=? AND seq>? ORDER BY seq LIMIT ?', 'ws_bench', 9000, 51),
   tasks: plan('SELECT * FROM tasks WHERE workstream_id=? AND (? OR deleted_at IS NULL) AND number>? ORDER BY number LIMIT ?', 'ws_bench', 0, 0, 51),
-  tasksByStatus: plan(`SELECT * FROM tasks WHERE workstream_id=? AND status IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
-    AND number>? ORDER BY number LIMIT ?`, 'ws_bench', '["todo"]', 0, 51),
+  tasksByStatus: plan(`SELECT * FROM tasks WHERE workstream_id=? AND status IN (SELECT value FROM json_each(?)) AND (? OR deleted_at IS NULL)
+    AND number>? ORDER BY number LIMIT ?`, 'ws_bench', '["todo"]', 0, 0, 51),
   askPending: plan('SELECT * FROM ask_user_items WHERE workstream_id=? AND status=? AND (created_at,id) > (?,?) ORDER BY created_at, id LIMIT ?', 'ws_bench', 'pending', -1, '', 51),
 };
 db.close();
