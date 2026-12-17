@@ -1,4 +1,5 @@
 import { app, safeStorage } from 'electron';
+import type { AppState } from './persistence/sqlite/client.js';
 import {
   existsSync,
   mkdirSync,
@@ -55,13 +56,41 @@ export interface Settings {
 }
 
 let cachedSettings: Settings | null = null;
+let database: AppState | undefined;
+let revision = 0;
+let pending = Promise.resolve();
+
+export async function installSettings(db: AppState): Promise<boolean> {
+  const stored = await db.readSettings();
+  const settings: Settings = { ...stored.document, ...stored.secrets, schemaVersion: 2 };
+  if (settings.orchestration) settings.orchestration = normalizeOrchestrationSettings(settings.orchestration);
+  if (settings.agentPermissions) settings.agentPermissions = normalizeAgentPermissionsSettings(settings.agentPermissions);
+  let available = true;
+  try { cachedSettings = decodeLoadedSettings(settings); }
+  catch {
+    // Preserve ciphertext when the OS key cannot be unlocked; never replace it with plaintext.
+    cachedSettings = settings;
+    available = false;
+  }
+  revision = stored.revision;
+  database = db;
+  return available;
+}
+
+export function settingsSettled() { return pending; }
 
 function settingsFilePath(): string {
   return join(app.getPath('userData'), 'settings.json');
 }
 
+function requireEncryption() {
+  if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text')) {
+    throw new Error('Settings encryption is unavailable');
+  }
+}
+
 function decryptString(b64: string): string {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Settings encryption is unavailable');
+  requireEncryption();
   try {
     return safeStorage.decryptString(Buffer.from(b64, 'base64'));
   } catch {
@@ -70,7 +99,7 @@ function decryptString(b64: string): string {
 }
 
 function encryptString(plain: string): string {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('Settings encryption is unavailable');
+  requireEncryption();
   try {
     return safeStorage.encryptString(plain).toString('base64');
   } catch {
@@ -95,19 +124,16 @@ function encodeSettingsForDisk(settings: LegacySettings): LegacySettings {
     disk.anthropicApiKeyEncrypted = encryptString(disk.anthropicApiKey);
     delete disk.anthropicApiKey;
   }
-  if (disk.voicePolishApiKey) {
+  // patchedSettings invalidates ciphertext only for credentials the caller changed.
+  if (!disk.voicePolishApiKeyEncrypted && disk.voicePolishApiKey) {
     disk.voicePolishApiKeyEncrypted = encryptString(disk.voicePolishApiKey);
-    delete disk.voicePolishApiKey;
-  } else if (!disk.voicePolishApiKeyEncrypted) {
-    delete disk.voicePolishApiKey;
   }
+  delete disk.voicePolishApiKey;
   const xfyun = disk.xfyunAsr;
-  if (xfyun && (xfyun.appId || xfyun.apiKey || xfyun.apiSecret)) {
+  if (!disk.xfyunAsrEncrypted && xfyun && (xfyun.appId || xfyun.apiKey || xfyun.apiSecret)) {
     disk.xfyunAsrEncrypted = encryptString(JSON.stringify(xfyun));
-    delete disk.xfyunAsr;
-  } else if (!disk.xfyunAsrEncrypted) {
-    delete disk.xfyunAsr;
   }
+  delete disk.xfyunAsr;
   return disk;
 }
 
@@ -117,7 +143,7 @@ function writeSettingsFile(file: string, settings: LegacySettings): void {
 }
 
 function protectLegacyBackup(file: string, original?: LegacySettings): void {
-  const backup = file + '.v1.bak';
+  const backup = `${file}.v1.bak`;
   const existing = existsSync(backup);
   let legacy: LegacySettings | undefined = original;
   if (existing) {
@@ -166,20 +192,46 @@ export function getSettings(): Settings {
   return cachedSettings;
 }
 
-export function updateSettings(patch: Partial<Settings>): Settings {
-  const next: Settings = { ...getSettings(), ...patch, schemaVersion: 2 };
+function patchedSettings(patch: Partial<Settings>): Settings {
+  const current = getSettings();
+  const next: Settings = { ...current, ...patch, schemaVersion: 2 };
   for (const key of Object.keys(patch) as (keyof Settings)[]) {
     if (patch[key] === undefined) delete next[key];
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'voicePolishApiKey')) {
+  // Explicit clears must also work when decryption failed and no plaintext is cached.
+  if (Object.hasOwn(patch, 'voicePolishApiKey') && (!next.voicePolishApiKey || next.voicePolishApiKey !== current.voicePolishApiKey)) {
     delete next.voicePolishApiKeyEncrypted;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'xfyunAsr')) {
-    delete next.xfyunAsrEncrypted;
+  if (Object.hasOwn(patch, 'xfyunAsr')) {
+    const fields = ['appId', 'apiKey', 'apiSecret'] as const;
+    if (!next.xfyunAsr || !current.xfyunAsr || fields.some(k => next.xfyunAsr?.[k] !== current.xfyunAsr?.[k])) {
+      delete next.xfyunAsrEncrypted;
+    }
   }
-  writeSettingsFile(settingsFilePath(), encodeSettingsForDisk(next));
-  cachedSettings = next;
-  return cachedSettings;
+  return next;
+}
+
+export function updateSettings(update: Partial<Settings> | ((current: Settings) => Partial<Settings>)) {
+  const nextSettings = () => patchedSettings(typeof update === 'function' ? update(getSettings()) : update);
+  const db = database;
+  if (!db) {
+    const next = nextSettings();
+    writeSettingsFile(settingsFilePath(), encodeSettingsForDisk(next));
+    cachedSettings = next;
+    return next;
+  }
+  const run = pending.then(async () => {
+    const next = nextSettings();
+    const { voicePolishApiKeyEncrypted, xfyunAsrEncrypted, ...document } = encodeSettingsForDisk(next);
+    const secrets: Record<string, string> = {};
+    if (voicePolishApiKeyEncrypted) secrets.voicePolishApiKeyEncrypted = voicePolishApiKeyEncrypted;
+    if (xfyunAsrEncrypted) secrets.xfyunAsrEncrypted = xfyunAsrEncrypted;
+    revision = await db.saveSettings({ revision, document, secrets });
+    cachedSettings = { ...next, ...secrets };
+    return cachedSettings;
+  });
+  pending = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 /** The stored agent permissions, normalized (defaults when never set). */
@@ -187,6 +239,6 @@ export function getAgentPermissions(): AgentPermissionsSettings {
   return normalizeAgentPermissionsSettings(getSettings().agentPermissions);
 }
 
-export function clearVoicePrint(): Settings {
+export function clearVoicePrint() {
   return updateSettings({ voicePrint: undefined, voiceLockEnabled: false });
 }

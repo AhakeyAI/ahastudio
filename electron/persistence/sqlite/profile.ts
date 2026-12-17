@@ -6,6 +6,7 @@ import { backup, type DatabaseSync } from 'node:sqlite';
 import { writeFileDurableSync } from '../durable-file-write.js';
 import { checkIntegrity, configureWriter, connect, immediate, probe } from './kernel.js';
 import { StorageError } from './errors.js';
+import { appRepository, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
 
@@ -21,6 +22,7 @@ function initialize(tmp: string, meta: Manifest, kind: Kind) {
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), profile_id TEXT NOT NULL,
         db_kind TEXT NOT NULL, db_id TEXT NOT NULL) STRICT`);
       db.prepare('INSERT INTO schema_meta VALUES (1,?,?,?)').run(meta.profileId, kind, meta.ids[kind]);
+      if (kind === 'app-state') createAppTables(db);
       if (kind === 'runtime') db.exec(`CREATE TABLE workstreams (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
         status TEXT NOT NULL CHECK(status IN ('active','paused','archived'))) STRICT;
@@ -43,6 +45,7 @@ function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
     throw new StorageError('INVALID_PROFILE', 'Database identity mismatch');
   }
   checkIntegrity(db);
+  if (kind === 'app-state') verifyAppTables(db);
   if (kind === 'runtime' && !db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) {
     throw new StorageError('CORRUPT', 'Default workstream missing');
   }
@@ -125,6 +128,14 @@ export class Profile {
   private lock?: DatabaseSync;
   private readonly writers = new Map<Kind, DatabaseSync>();
   private meta?: Manifest;
+  private app?: AppRepository;
+
+  application({ method, args }: AppCall) {
+    if (!this.app) throw new StorageError('READ_ONLY', 'No writable profile');
+    if (!Object.hasOwn(this.app, method)) throw new StorageError('INTERNAL', 'Unknown app operation');
+    const run = this.app[method] as (...params: AppCall['args']) => unknown;
+    return run(...args);
+  }
 
   async open(directory: string, restoreFrom?: string) {
     if (this.lock) throw new StorageError('BUSY', 'Profile already open');
@@ -161,6 +172,7 @@ export class Profile {
         configureWriter(db);
         for (const suffix of ['-shm', '-wal']) protect(path + suffix);
       }
+      this.app = appRepository(this.writers.get('app-state')!, dir);
       return { profileId: meta.profileId, readOnly: false };
     } catch (error) {
       try { this.close(); }
@@ -206,6 +218,7 @@ export class Profile {
       } catch (err) { failures.push(`${kind}: ${err}`); }
       try { db.close(); } catch (err) { failures.push(`${kind}: ${err}`); }
     }
+    this.app = undefined;
     this.writers.clear();
     this.meta = undefined;
     try { this.lock?.close(); } catch (err) { failures.push(`lock: ${err}`); }

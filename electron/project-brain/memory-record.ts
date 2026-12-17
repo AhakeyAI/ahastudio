@@ -87,7 +87,7 @@ export function createMemoryRecord(
     await run
   }
 
-  const noted = (key: string, by: MemoryAuthor, made: MemoryChange): void => { void history.append(key, by, made) }
+  const noted = (key: string, by: MemoryAuthor, made: MemoryChange) => history.append(key, by, made)
 
   /**
    * Makes the change `make` asks for on the file (`path`) as it is now and on the record, as one
@@ -123,14 +123,17 @@ export function createMemoryRecord(
         const fromFile = memoryChange(base, next)
         await beforeWrite?.(fromFile)
         signal?.throwIfAborted()
-        const wrote = current === null
-          ? isEmptyMemoryChange(fromFile) || await fs.writeText(path, next, { exclusive: true })
-          : next === current || await fs.replaceText(path, current, next)
+        const fromRecord = text === null ? NO_MEMORY_CHANGE : memoryChange(text, recorded)
+        const receipt = mergeMemoryChanges(fromFile, fromRecord)
+        const publish = history.publish && next !== base ? history.publish : null
+        let wrote: boolean
+        if (publish) wrote = await publish(key, path, current, next, by, receipt)
+        else if (current === null) wrote = isEmptyMemoryChange(fromFile) || await fs.writeText(path, next, { exclusive: true })
+        else wrote = next === current || await fs.replaceText(path, current, next)
         if (wrote) {
-          const fromRecord = text === null ? NO_MEMORY_CHANGE : memoryChange(text, recorded)
-          made = mergeMemoryChanges(fromFile, fromRecord)
+          made = receipt
           if (keys.get(key) === owner) {
-            noted(key, by, made)
+            if (!publish) await noted(key, by, made)
             const removed = [...fromFile.removed, ...fromRecord.removed]
             if (removed.length > 0) {
               // A version of its own: a turn starting after it may add the line again.
@@ -175,7 +178,10 @@ export function createMemoryRecord(
     noted,
     history: (key: string) => history.list(key),
     undoneKnown: (key: string, rowId: string) => history.undoneKnown(key, rowId),
-    historySettled: () => history.settled(),
+    historySettled: async () => {
+      await Promise.all([...keys.values()].map(entry => entry.settled))
+      await history.settled()
+    },
     /** Takes `fact` out of the file and the record; false when neither had it. */
     forget: async (key: string, path: string, fact: string, by: MemoryAuthor): Promise<boolean> => {
       const made = await change(key, path, by, (file, record) => ({
@@ -191,7 +197,7 @@ export function createMemoryRecord(
         const rows = await history.list(key)
         const index = rows.findIndex(entry => entry.id === id)
         const row = rows[index]
-        if (!row?.undoable) throw new MemoryUndoRefused()
+        if (!row?.undoable || history.undoneKnown(key, id)) throw new MemoryUndoRefused()
         const later = new Set(rows.slice(0, index)
           .filter(({ by }) => by.kind !== 'kept')
           .flatMap(({ change: { added, removed } }) => [...added, ...removed].map(memoryLineKey)))

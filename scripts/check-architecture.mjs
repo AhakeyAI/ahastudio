@@ -257,14 +257,14 @@ function sqliteModuleArgument(node) {
 }
 
 function checkSqliteBoundary(root, path, relativePath, violations) {
-  if (/^electron\/persistence\/sqlite\/(kernel|profile|worker|files)\.ts$/.test(relativePath)) return;
+  if (/^electron\/persistence\/sqlite\/(kernel|profile|worker|files|app-state)\.ts$/.test(relativePath)) return;
   const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
   function visit(node) {
     const value = staticSpecifier(sqliteModuleArgument(node));
     if (value) {
       const target = resolveRepoRelativeTarget(root, path, value);
-      const privateTarget = target && /^electron\/persistence\/sqlite\/(kernel|profile|worker|files)$/.test(target);
-      const protocolType = relativePath === 'electron/persistence/sqlite/client.ts' && ts.isImportDeclaration(node) && node.importClause?.isTypeOnly;
+      const privateTarget = target && /^electron\/persistence\/sqlite\/(kernel|profile|worker|files|app-state)$/.test(target);
+      const protocolType = relativePath === 'electron/persistence/sqlite/client.ts' && ((ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) || (ts.isExportDeclaration(node) && node.isTypeOnly));
       if (value === 'node:sqlite' || (privateTarget && !protocolType)) {
         const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
         violations.push(`${relativePath}:${line}: ${value} is private to the SQLite worker; use sqlite/client.`);

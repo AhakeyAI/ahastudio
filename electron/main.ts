@@ -1,20 +1,14 @@
 import { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  AgentHookServer,
-  formatAdditionalContextHookStdout,
-  formatPostToolContextHookStdout,
-  supportsPostToolContextInjection,
-} from './agent/agent-hook-server.js';
-import { AgentHookInstaller } from './agent/agent-hook-installer.js';
+import { AgentHookServer } from './agent/agent-hook-server.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
 import { registerActivityIpc } from './ipc/activity.js';
+import { stopStateIpc } from './ipc/validators.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
 import { registerAsrIpc } from './ipc/asr.js';
@@ -37,9 +31,13 @@ import {
 import {
   getAgentPermissions,
   getSettings,
+  installSettings,
+  settingsSettled,
   normalizeOrchestrationSettings,
 } from './store.js';
-import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
+import { installWorkspaceState } from './persistence/workspace-state-store.js';
+import { openProfile } from './persistence/sqlite/client.js';
+import { recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
@@ -64,6 +62,14 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+// P1 is an isolated preview. Unswitchable P2/P3 stores must never discover a real legacy root.
+const previewRoot = join(app.getPath('userData'), 'sqlite-preview');
+mkdirSync(previewRoot, { recursive: true, mode: 0o700 });
+app.setPath('userData', previewRoot);
+const profileRoot = join(previewRoot, 'profiles', 'default');
+let previewProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
+let platformReady = false;
+
 if (process.platform === 'linux') {
   app.disableHardwareAcceleration();
 }
@@ -82,29 +88,6 @@ try {
   });
 } catch { /* non-fatal */ }
 
-/** Only report simple user-level defaults; never expose the configuration document or place these hints in launch arguments. */
-function localWorkerDefaults(): Record<string, { model?: string; effort?: string }> {
-  const defaults: Record<string, { model?: string; effort?: string }> = {};
-  function read(path: string): string {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size <= 256 * 1024 ? readFileSync(path, 'utf8') : '';
-  }
-  const option = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9][\w./:-]{0,127}$/.test(value) ? value : undefined;
-  try {
-    const toml = read(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'));
-    const root = toml.split(/^\s*\[/m, 1)[0];
-    defaults.codex = {
-      model: option(/^model\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
-      effort: option(/^model_reasoning_effort\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
-    };
-  } catch { /* Missing or unreadable configuration leaves the CLI default unknown. */ }
-  try {
-    const config = JSON.parse(read(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')));
-    defaults.claude = { model: option(config.model), effort: option(config.effortLevel) };
-  } catch { /* The roster is still available without local settings. */ }
-  return defaults;
-}
-
 let mainWindow: BrowserWindow | null = null;
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
@@ -114,8 +97,10 @@ let disposeAgentIpc: (() => void) | null = null;
 let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
-let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
-let waitingForCodexShutdown = false;
+let stopPlatform: (() => Promise<void>) | undefined;
+let startup: Promise<void> | undefined;
+let quitting = false;
+let drained = false;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -241,13 +226,24 @@ if (!gotLock) {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-    } else if (app.isReady()) {
+    } else if (platformReady && app.isReady()) {
       createWindow();
     }
   });
 }
 
-app.whenReady().then(async () => {
+async function startPreview() {
+  const profile = await openProfile(profileRoot);
+  previewProfile = profile;
+  if (quitting) return;
+  if (profile.readOnly) throw new Error('工作区由更高版本创建，请使用新版打开。');
+  const db = profile.appState;
+  const memoryRoot = join(profileRoot, 'memory');
+  const workspace = await installWorkspaceState(db);
+  if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
+  const conflicts = await recoverMemory(db, memoryRoot);
+  if (quitting) return;
+  if (conflicts.length) dialog.showErrorBox('记忆文件有外部修改', `已保留原文件，暂停写入以下文件：\n${conflicts.join('\n')}`);
   registerAppProtocol();
 
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
@@ -296,14 +292,15 @@ app.whenReady().then(async () => {
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
 
-  installWorktreeSetup(new WorktreeSetup(join(app.getPath('userData'), 'worktree-setup'), async (message, detail, action) => {
+  const setup = new WorktreeSetup(db, async (message, detail, action) => {
     const win = ipcCtx.liveWindow();
     if (!win) return false;
     const answer = await dialog.showMessageBox(win, {
       type: 'warning', message, detail, buttons: ['取消', action], defaultId: 0, cancelId: 0,
     });
     return answer.response === 1;
-  }));
+  });
+  installWorktreeSetup(setup);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
     store: agentStatusStore,
@@ -439,12 +436,11 @@ app.whenReady().then(async () => {
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
   const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
-  const memoryRoot = join(app.getPath('userData'), 'project-brain');
   const [{ AutoMemory }, { MemoryProjects }, { MemorySessionSync }] = await Promise.all([
     import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
   ]);
-  const autoMemory = new AutoMemory(memoryRoot, { secrets: () => agentTokens.redactionSecrets() });
-  const memoryProjects = new MemoryProjects(memoryRoot);
+  const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets() });
+  const memoryProjects = await MemoryProjects.open(db);
   let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
   const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
   let notifyMemoryChanged: (key?: string) => void = () => {};
@@ -553,7 +549,7 @@ app.whenReady().then(async () => {
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
   });
   const brainDeps: import('./project-brain-host.js').BrainHostDeps = {
-    root: join(app.getPath('userData'), 'project-brain'), sessions: { list: () => agentSessions.list() },
+    root: memoryRoot, sessions: { list: () => agentSessions.list() },
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   };
   const memoryContext = (await import('./project-brain-host.js')).brainContext(brainDeps, workstreamService ?? undefined);
@@ -627,7 +623,6 @@ app.whenReady().then(async () => {
     void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
   }, 60_000);
   swarmIdleSweep.unref?.();
-  let cachedCodexModels = (): string[] => [];
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
   const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
   const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
@@ -717,6 +712,7 @@ app.whenReady().then(async () => {
     brainMcp: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && memoryEnabled(),
     // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
     // agent-sessions.json is imported read-only once and never written again.
+    modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     storageFile: () => sessionStorage.storageFile,
     ...(sessionStorage.legacyStorageFile ? { legacyStorageFile: () => sessionStorage.legacyStorageFile! } : {}),
     workstreamsEnabled: () => workstreamsEnabled,
@@ -917,12 +913,11 @@ app.whenReady().then(async () => {
   };
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
-  cachedCodexModels = () => codexCatalog.cachedModelIds();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
-    runtimeCwd: () => resolveRuntimeCwd(getDefaultWorkspaceStateStore(() => app.getPath('userData')), app.getPath('home')),
+    runtimeCwd: () => resolveRuntimeCwd(workspace, app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
       return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));
     },
@@ -978,13 +973,15 @@ app.whenReady().then(async () => {
     changed: (key) => notifyMemoryChanged(key),
     applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
   });
-  const memoryTidyTimer = setInterval(() => { void memoryTidyUp.tick(); }, 60_000);
+  const memoryTidyTimer = setInterval(() => { void memoryTidyUp.tick().catch(error => console.warn('[memory] tick failed', error)); }, 60_000);
   memoryTidyTimer.unref?.();
   let tidyWasOn = tidyUpSetting().on;
   const offMemorySettings = onOrchestrationSettingsChanged(() => {
     const on = tidyUpSetting().on;
     // Turning the schedule back on lifts the automatic stop after repeated failures.
-    if (on && !tidyWasOn) for (const { projectId } of memoryProjects.list()) void memoryTidyUp.resume(projectId);
+    if (on && !tidyWasOn) for (const { projectId } of memoryProjects.list()) {
+      void memoryTidyUp.resume(projectId).catch(error => console.warn('[memory] resume failed', error));
+    }
     tidyWasOn = on;
     notifyMemoryChanged();
   });
@@ -992,11 +989,12 @@ app.whenReady().then(async () => {
     ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
     changed: (key) => notifyMemoryChanged(key),
   });
-  stopCodexWorkersOnQuit = () => {
+  stopPlatform = () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(memoryTidyTimer);
-    void autoMemory.record.historySettled();
+    const tidyStopped = memoryTidyUp.stop();
+    const setupStopped = setup.stop();
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
@@ -1007,7 +1005,12 @@ app.whenReady().then(async () => {
       workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
       endpoint: controlPlane,
     });
-    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped]).then(async results => {
+      for (const result of results) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
+      const writes = await Promise.allSettled([workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped]);
+      for (const result of writes) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
+      await autoMemory.record.historySettled();
+    });
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
@@ -1050,37 +1053,52 @@ app.whenReady().then(async () => {
   screen.on('display-added', broadcastDisplayChanged);
   screen.on('display-removed', broadcastDisplayChanged);
 
+  if (quitting) return;
+  platformReady = true;
   createWindow();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!quitting && BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
+}
+
+void app.whenReady().then(() => {
+  if (!gotLock || quitting) return;
+  startup = startPreview().catch(error => {
+    if (quitting) return;
+    dialog.showErrorBox('无法打开 SQLite 预览工作区', error instanceof Error ? error.message : String(error));
+    app.quit();
+  });
 });
 
-app.on('before-quit', (event) => {
-  if (waitingForCodexShutdown) {
-    event.preventDefault();
-    return;
+async function shutdownPreview() {
+  // Fence admission synchronously, before waiting for startup or any producer to stop.
+  const accepted = stopStateIpc();
+  try {
+    await startup;
+    await accepted;
+    try { disposeOrchestration?.(); } catch (error) { console.warn('[shutdown]', error); }
+    await stopPlatform?.();
+  } finally {
+    // Also covers quit during openProfile, partial startup and failed initialization.
+    await previewProfile?.close();
   }
-  const close = stopCodexWorkersOnQuit?.();
-  stopCodexWorkersOnQuit = null;
-  if (close) {
+}
+
+app.on('before-quit', (event) => {
+  if (!drained) {
     event.preventDefault();
-    waitingForCodexShutdown = true;
-    void close.catch((error) => {
-      console.warn('[orchestration] Codex shutdown did not complete:', error);
-    }).finally(() => {
-      waitingForCodexShutdown = false;
+    if (quitting) return;
+    quitting = true;
+    platformReady = false;
+    void shutdownPreview().catch(error => console.warn('[shutdown]', error)).finally(() => {
+      drained = true;
       app.quit();
     });
     return;
   }
-  try {
-    disposeOrchestration?.();
-    disposeOrchestration = null;
-  } catch { /* ignore */ }
   try {
     disposeAgentHooks?.();
     disposeAgentHooks = null;
@@ -1100,11 +1118,6 @@ app.on('before-quit', (event) => {
   try {
     getPtyHost().killAll();
   } catch { /* ignore */ }
-  try {
-    getDefaultWorkspaceStateStore(() => app.getPath('userData')).flushSync();
-  } catch (error) {
-    console.error('[workspace-state] flush on quit failed:', error);
-  }
 });
 
 app.on('window-all-closed', () => {

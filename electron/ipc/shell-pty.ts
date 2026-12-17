@@ -491,6 +491,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     },
   });
   handleSecure('workspace-state:set', {
+    stateWrite: true,
     schema: workspaceStateSetSchema, authorize, authorizeError,
     handler: async (payload) => {
       if (!ctx.userDataDir) return { ok: true };

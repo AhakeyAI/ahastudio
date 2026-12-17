@@ -55,7 +55,9 @@ export type MemoryHistoryIo = {
 }
 
 export type MemoryHistory = {
-  /** Records `change` as one row behind earlier history work; nothing for no change. Never rejects. */
+  /** SQL backend journals a guarded publication together with its redacted receipt. */
+  publish?: (key: string, path: string, current: string | null, next: string, by: MemoryAuthor, change: MemoryChange) => Promise<boolean>
+  /** Records `change` as one row behind earlier history work; nothing for no change. */
   append: (key: string, by: MemoryAuthor, change: MemoryChange) => Promise<void>
   /** Newest first, including every append made before this call. */
   list: (key: string) => Promise<MemoryHistoryRow[]>
@@ -87,7 +89,7 @@ export function memoryHistoryFiles(pathOf: (key: string) => string): MemoryHisto
 }
 
 /** A row keeps nothing secret-looking: such lines are redacted, and then can't be undone. */
-function redacted(by: MemoryAuthor, change: MemoryChange, secrets: readonly string[]): Pick<MemoryHistoryRow, 'by' | 'change' | 'undoable'> {
+export function redacted(by: MemoryAuthor, change: MemoryChange, secrets: readonly string[]): Pick<MemoryHistoryRow, 'by' | 'change' | 'undoable'> {
   const clean = ({ line, after }: MemoryLine): MemoryLine => ({
     line: redactSecretLike(line, secrets),
     after: after === null ? null : redactSecretLike(after, secrets),

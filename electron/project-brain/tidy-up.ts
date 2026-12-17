@@ -96,7 +96,7 @@ export function tidyUpChangeCount(summary: TidyUpApplied): number {
     summary.moved + summary.merged
 }
 
-export const tidyUpRun = z.object({ startedAt: z.number(), endedAt: z.number().optional(), error: z.string().optional() })
+export const tidyUpRun = z.object({ seq: z.int().positive().optional(), startedAt: z.number(), endedAt: z.number().optional(), error: z.string().optional() })
 export const tidyUpState = z.object({
   /** Conversations are read from here on: when the last tidy-up that applied started. */
   through: z.number().optional(),
