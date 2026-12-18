@@ -95,7 +95,8 @@ test('the runner keeps at most two tidy-ups running across projects, and 立即�
   t.after(() => runner.close(1_000))
   await runner.tick()
   await until(() => gates.length === 2)
-  assert.deepEqual(started, KEYS.slice(0, 2))
+  // Both took a slot; which reaches chats() first depends on file I/O.
+  assert.deepEqual([...started].sort(), KEYS.slice(0, 2).sort())
   // Scheduled runs waiting for a slot are not shown as running; a 立即整理 on one is.
   assert.equal((await runner.view(KEYS[3])).running, false)
   assert.deepEqual(await runner.tidyNow(KEYS[3]), { started: true })
