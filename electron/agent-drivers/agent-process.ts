@@ -8,6 +8,12 @@ import { StreamingSecretRedactor } from './secret-redaction.js';
 
 export type AgentChild = ChildProcessWithoutNullStreams;
 
+// Both dp0 spellings (npm's `%dp0%\`, Pi's managed installer's `%~dp0`), as Orca's process-host
+// windows-cmd-shim-resolution.ts reads them.
+const DP0 = String.raw`(?:%~dp0|%dp0%)\\?`;
+const SHIM_SCRIPT = new RegExp(`"${DP0}([^"%]+\\.(?:c|m)?js)"`, 'iu');
+const SHIM_NATIVE = new RegExp(`"${DP0}(node_modules\\\\[^"%]+\\.exe)"`, 'iu');
+
 /** The JavaScript entry an npm `.cmd` shim runs, so it can be started with node and no shell. */
 export function npmShimEntry(shimPath: string, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): string | null {
   let text: string;
@@ -16,7 +22,7 @@ export function npmShimEntry(shimPath: string, read: (path: string) => string = 
   } catch {
     return null;
   }
-  const match = /"%(?:~?dp0)%\\([^"%]+\.(?:c|m)?js)"/iu.exec(text);
+  const match = SHIM_SCRIPT.exec(text);
   return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
 }
 
@@ -29,7 +35,7 @@ export function npmShimExecutable(shimPath: string, read: (path: string) => stri
     return null;
   }
   // Only a package's own binary: shims also name `%dp0%\node.exe`, the interpreter for a JS entry.
-  const match = /"%(?:~?dp0)%\\(node_modules\\[^"%]+\.exe)"/iu.exec(text);
+  const match = SHIM_NATIVE.exec(text);
   return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
 }
 

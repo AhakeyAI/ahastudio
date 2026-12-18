@@ -467,7 +467,16 @@ export interface MemoryOverview {
   project: MemoryFileView | null;
   user: MemoryFileView;
   tidyUp: MemoryTidyUpView | null;
+  /** Status lines a tidy-up moved out that read as the person's decisions, offered back. */
+  salvage?: MemorySalvageView | null;
 }
+export interface MemorySalvageView {
+  id: string;
+  at: number;
+  expiresAt: number;
+  lines: { n: number; line: string; note: string | null }[];
+}
+export interface MemorySalvageAnswer { kept: number; already: number; declined: number; unrestorable: number }
 export type MemoryAuthor =
   | { kind: 'chat'; sessionId: string; source: string | null }
   | { kind: 'kept'; sessionId: string }
@@ -497,6 +506,7 @@ export interface MemoryApi {
   open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
   tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' | 'busy' | 'closing' }>;
   command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
+  salvageAnswer: (opts: { target: BrainTarget; id: string; text: string }) => MemoryResult<{ answered: MemorySalvageAnswer }>;
   onChanged: (cb: (change: { key?: string }) => void) => () => void;
   onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
@@ -1271,7 +1281,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[] } })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';

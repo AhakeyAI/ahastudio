@@ -748,6 +748,11 @@ test('helpers: npm shims run their JS entry through node; workspace search ranks
   const shim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js" %*\r\n';
   assert.equal(npmShimEntry('C:\\npm\\pi.cmd', () => shim), 'C:\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js');
   assert.equal(npmShimEntry('C:\\npm\\x.cmd', () => 'echo hi'), null);
+  // Pi's managed installer writes `%~dp0` with no separator after it.
+  const managedPi = '@ECHO off\r\nSETLOCAL\r\nSET "node=node"\r\n"%node%" "%~dp0pi-launcher.js" %*\r\n';
+  assert.equal(npmShimEntry('C:\\Users\\me\\.pi\\agent\\bin\\pi.cmd', () => managedPi), 'C:\\Users\\me\\.pi\\agent\\bin\\pi-launcher.js');
+  assert.equal(npmShimExecutable('C:\\Users\\me\\.pi\\agent\\bin\\pi.cmd', () => managedPi), null);
+  assert.equal(npmShimExecutable('C:\\npm\\b.cmd', () => '"%~dp0node_modules\\agent-browser\\bin\\ab.exe" %*'), 'C:\\npm\\node_modules\\agent-browser\\bin\\ab.exe');
   // Claude Code's shim runs a native exe, which must start directly rather than through node.
   const claude = 'CALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n';
   assert.equal(npmShimExecutable('C:\\npm\\claude.cmd', () => claude), 'C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe');

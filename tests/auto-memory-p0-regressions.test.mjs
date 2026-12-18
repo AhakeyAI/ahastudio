@@ -15,9 +15,9 @@ const pause = ms => new Promise(r => setTimeout(r, ms))
 
 function fixture(t, lines = ['- 2026-01-01 Fact: x']) {
   const root = mkdtempSync(join(tmpdir(), 'aha-mem-p0-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   let now = Date.parse('2026-12-15T10:00:00')
   const memory = new AutoMemory(root, { now: () => now })
+  t.after(async () => { await memory.record.historySettled(); rmSync(root, { recursive: true, force: true }) })
   const file = memory.paths(PROJECT).file
   return { memory, file, now: () => now, advance: ms => { now += ms },
     seed: async () => { await memory.ensure(PROJECT); writeFileSync(file, `# MEMORY\n\n${lines.join('\n')}\n`) } }

@@ -4,7 +4,7 @@ import type { MemoryScope } from '../types';
 
 export const OPEN_BRAIN_EVENT = 'aha:open-brain';
 
-export interface OpenBrainDetail { tab?: 'facts' | 'history'; scope?: MemoryScope; review?: true }
+export interface OpenBrainDetail { tab?: 'facts' | 'history'; scope?: MemoryScope; review?: true; salvage?: true }
 
 let listeners = 0;
 

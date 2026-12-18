@@ -9,6 +9,7 @@ import { USER_MEMORY_KEY, type AutoMemory, type MemoryKey } from './auto-memory.
 import { isEmptyMemoryChange, memoryChange, type MemoryChange } from './memory-lines.js'
 import { readdGuard, turnEndKeepOut } from './memory-readd-guard.js'
 import { tagMemoryFile } from './memory-record.js'
+import { looksSecret } from './memory-secrets.js'
 
 /** The source a system turn's lines carry: words the person didn't type started it. */
 export const SYSTEM_TURN_SOURCE = 'AhaStudio 系统回合'
@@ -19,6 +20,8 @@ const ACTING_KINDS = new Set(['command', 'file_change', 'tool_call', 'approval']
 const USER_MEMORY_MARK = 'user_memory.md'
 
 export type EndedTurn = {
+  /** The turn's timeline key, for its receipt. */
+  key?: string
   origin: 'person' | 'system'
   prompt: string
   items: readonly { kind: string }[]
@@ -43,8 +46,14 @@ export interface MemoryTurnEndOptions {
   /** The conversation knows what it wrote itself, so its next turn is not told it as news. */
   selfChanged: (sessionId: string, key: MemoryKey, change: MemoryChange) => void
   changed: (key: MemoryKey) => void
+  /** The turn's receipt: what its write changed, put back and kept out; values hidden where secret. */
+  noted?: (sessionId: string, turnKey: string, note: TurnEndNote) => void
+  /** Strings that must never show in a receipt. */
+  secrets?: () => readonly string[]
   now?: () => number
 }
+
+export type TurnEndNote = { added: string[]; removed: string[]; topics: string[]; restored: string[]; keptOut: string[] }
 
 export class MemoryTurnEnd {
   constructor(private readonly options: MemoryTurnEndOptions) {}
@@ -66,6 +75,7 @@ export class MemoryTurnEnd {
     const source = turn.origin === 'person' ? null : SYSTEM_TURN_SOURCE
     const ownerWords = turn.origin === 'person' ? turn.prompt : ''
     let made: MemoryChange | null = null
+    let kept: MemoryChange | null = null
     let keptAny = false
     return record.after(key, async recorded => {
       // Before the record knew the file nothing in it is this turn's to attribute.
@@ -77,6 +87,7 @@ export class MemoryTurnEnd {
       if (!isEmptyMemoryChange(change)) record.noted(key, { kind: 'chat', sessionId, source }, change)
       record.noted(key, { kind: 'kept', sessionId }, tagged.kept)
       made = change
+      kept = tagged.kept
       keptAny = !isEmptyMemoryChange(tagged.kept)
       return tagged.text
     }, sessionId).then(() => {
@@ -85,6 +96,12 @@ export class MemoryTurnEnd {
       // Facts put back or kept out are news to it: its next turn is told them.
       if (!keptAny) this.options.selfChanged(sessionId, key, change)
       this.options.changed(key)
+      if (turn.key && this.options.noted) {
+        const shown = ({ line }: { line: string }) => looksSecret(line, this.options.secrets?.() ?? []) ? '内容已隐藏' : line
+        const back = kept as MemoryChange | null
+        this.options.noted(sessionId, turn.key, { added: change.added.map(shown), removed: change.removed.map(shown), topics: [],
+          restored: back?.added.map(shown) ?? [], keptOut: back?.removed.map(shown) ?? [] })
+      }
     }).catch(error => { console.warn('[memory] turn end failed:', error) })
   }
 }

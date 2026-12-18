@@ -10,13 +10,14 @@ import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from '../ui';
 import { MEMORY_KIND_LABELS, memoryFactHasWords, memoryShortDate } from '../../lib/memory-panel-model';
 import { toast } from '../../lib/toast';
 import { MemoryHistory } from './MemoryHistory';
+import { SalvageSection } from './SalvageSection';
 import { TidyUpSection } from './TidyUpSection';
 import type { MemoryOverviewState } from './useMemoryOverview';
 import './memory-panel.css';
 
 const pick = ({ line, date, text }: MemoryFactView) => ({ line, date, text });
 
-export interface MemoryPanelFocus { tab?: 'facts' | 'history'; scope?: MemoryScope; review?: true; nonce: number }
+export interface MemoryPanelFocus { tab?: 'facts' | 'history'; scope?: MemoryScope; review?: true; salvage?: true; nonce: number }
 
 function FactRow({ fact, onEdit, onForget }: { fact: MemoryFactView; onEdit: () => void; onForget: () => void }) {
   return (
@@ -169,11 +170,13 @@ export function MemoryPanel({ target, state, focus, onConsumeFocus }: {
   const [tab, setTab] = useState<'facts' | 'history'>('facts');
   const [scope, setScope] = useState<MemoryScope>('project');
   const [reviewing, setReviewing] = useState(false);
+  const [salvageFocus, setSalvageFocus] = useState(0);
   useEffect(() => {
     if (!focus) return;
     if (focus.tab) setTab(focus.tab);
     if (focus.scope) setScope(focus.scope);
     if (focus.review) { setScope('project'); setTab('facts'); setReviewing(true); }
+    if (focus.salvage) { setScope('project'); setTab('facts'); setSalvageFocus(focus.nonce); }
     onConsumeFocus?.(focus.nonce);
   }, [focus?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   if (error) return <div className="memory-panel"><p className="mp-empty">{error}</p></div>;
@@ -197,6 +200,9 @@ export function MemoryPanel({ target, state, focus, onConsumeFocus }: {
         </TabsList>
         <TabsContent value="facts" className="mp-scroll">
           <FactsTab key={`${shownScope}:${file.key}`} target={target} scope={shownScope} file={file} onChanged={refresh}>
+            {shownScope === 'project' && overview.salvage && (
+              <SalvageSection key={overview.salvage.id} target={target} view={overview.salvage} onChanged={refresh} focusNonce={salvageFocus} />
+            )}
             {shownScope === 'project' && overview.tidyUp && (
               <TidyUpSection target={target} view={overview.tidyUp} onChanged={refresh} reviewOpen={reviewing} onReviewOpenChange={setReviewing} />
             )}

@@ -270,6 +270,7 @@ const api = {
     open: (opts) => ipcRenderer.invoke('memory:open', opts),
     tidyNow: (opts) => ipcRenderer.invoke('memory:tidy-now', opts),
     command: (opts) => ipcRenderer.invoke('memory:command', opts),
+    salvageAnswer: (opts) => ipcRenderer.invoke('memory:salvage-answer', opts),
     onChanged: (cb) => {
       const listener = (_event, change) => cb(change ?? {});
       ipcRenderer.on('memory:changed', listener);
