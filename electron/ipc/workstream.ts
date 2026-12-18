@@ -7,7 +7,8 @@ import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
 import type { IpcContext } from './context.js';
-import { gitDeliveryConfigSchema } from './swarm.js';
+import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
+import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
 const workstreamId = z.string().regex(/^ws_[a-z0-9]{6,32}$/);
@@ -139,6 +140,17 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     writable(input.workstreamId);
     return { result: await service.settlePendingGitAction(input.workstreamId, { agentId: input.agentId ?? null, mode: input.mode }) };
+  });
+  // ASK approvals for sub-agent GitCommit / GitPush blocked only by isolation: answered here, by the person only.
+  secure('git-approval-respond', z.object({
+    workstreamId, approvalId: gitApprovalId, decision: z.enum(GIT_APPROVAL_DECISIONS),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { outcome: await service.respondGitApproval(input.workstreamId, input.approvalId, input.decision) };
+  });
+  secure('git-session-trust-revoke', z.object({ workstreamId }).strict(), (input) => {
+    writable(input.workstreamId);
+    return service.revokeGitSessionTrust(input.workstreamId);
   });
 
   // Workstreams and repositories ------------------------------------------------------------------

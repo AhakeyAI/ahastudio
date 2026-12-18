@@ -24,8 +24,12 @@ import {
   type GitIntegrationRecord,
   type GitPendingAction,
 } from '../agent-runtime/git-delivery-tools.js';
+import { GitDeliveryApprovals, type GitApprovalDecision, type GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import {
+  gitDeliveryRank,
   isGitDeliveryCeiling,
+  lowerGitDelivery,
+  LEGACY_GIT_DELIVERY_CEILING,
   readGitDeliveryConfig,
   shortBranchName,
   type DriverIsolationCapability,
@@ -57,7 +61,16 @@ export interface WorkstreamGitHost {
   terminalsAt?(path: string): boolean;
   /** Something the person sees changed without a store write (runtime issues, recent activity). */
   changed?(workstreamId: string, reason: string): void;
+  /** Delivers a host message to a sub-agent (the outcome of its Git approval request). */
+  notifyAgent?(workstreamId: string, agentId: string, text: string): void;
   now?(): string;
+}
+
+const WORKSTREAM_SCOPE_PREFIX = 'workstream:';
+
+/** The highest delivery level a config and goal allow (what pending approvals may still need). */
+export function gitDeliveryCap(config: GitDeliveryTargetConfig | null | undefined, goal: GitDeliveryCeiling | null | undefined): GitDeliveryCeiling {
+  return lowerGitDelivery(config?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING, goal ?? 'local-commit');
 }
 
 /** Engine refusals become Workstream errors (HTTP 403 / 400 / 404 / 409). */
@@ -137,9 +150,14 @@ export interface WorkstreamGitConfigUpdate {
 export class WorkstreamGitDelivery {
   /** Runtime issues and recent managed steps per Workstream (nested Swarms report here too). */
   private readonly board: GitDeliveryBoard;
+  /** Person-only ASK approvals and session trust per Workstream (in memory; nested Swarms share it). */
+  readonly approvals: GitDeliveryApprovals;
 
   constructor(private readonly host: WorkstreamGitHost) {
     this.board = new GitDeliveryBoard((workstreamId) => this.host.changed?.(workstreamId, 'workstream:git-delivery'));
+    this.approvals = new GitDeliveryApprovals((scope) => {
+      if (scope.startsWith(WORKSTREAM_SCOPE_PREFIX)) this.host.changed?.(scope.slice(WORKSTREAM_SCOPE_PREFIX.length), 'workstream:git-approval');
+    });
   }
 
   /** Issue sink of one Workstream, shared with its nested Swarms. */
@@ -247,6 +265,20 @@ export class WorkstreamGitDelivery {
       scopeKey: () => gitScopeKey('workstream', workstreamId),
       now: () => this.now(),
       ...this.issueSink(workstreamId),
+      approvals: {
+        trusted: () => this.approvals.isTrusted(gitScopeKey('workstream', workstreamId)),
+        request: (input) => this.approvals.request(gitScopeKey('workstream', workstreamId), {
+          view: { ...input.view, plane: 'workstream', swarmId: null },
+          execute: async () => {
+            const ws = this.requireWorkstream(workstreamId);
+            if (ws.status === 'archived') throw new GitDeliveryRefusal('operation_rejected', 'Workstream 已归档，不再执行托管 Git 操作。');
+            return input.execute();
+          },
+          notify: (text) => {
+            if (caller.agentId) this.host.notifyAgent?.(workstreamId, caller.agentId, text);
+          },
+        }),
+      },
     };
   }
 
@@ -313,6 +345,7 @@ export class WorkstreamGitDelivery {
   async updateConfig(workstreamId: string, update: WorkstreamGitConfigUpdate): Promise<Workstream> {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
+    const before = ws.gitDeliveryConfig ?? null;
     const patch: { gitDeliveryConfig?: GitDeliveryTargetConfig | null; gitDeliveryGoal?: GitDeliveryCeiling | null } = {};
     if (update.config !== undefined) patch.gitDeliveryConfig = update.config === null ? null : readGitDeliveryConfig({ ...(ws.gitDeliveryConfig ?? {}), ...update.config });
     if (update.goal !== undefined) {
@@ -321,7 +354,38 @@ export class WorkstreamGitDelivery {
     }
     const next = this.store.updateWorkstreamGit(ws.id, patch);
     await this.store.flushWorkstreamDurable(ws.id);
+    this.afterPolicyChange(ws.id, before, next.gitDeliveryConfig ?? null, next.gitDeliveryGoal ?? null);
     return next;
+  }
+
+  /** A lowered ceiling ends session trust; requests the new ceiling / goal no longer allow are withdrawn. */
+  private afterPolicyChange(workstreamId: string, before: GitDeliveryTargetConfig | null, after: GitDeliveryTargetConfig | null, goal: GitDeliveryCeiling | null): void {
+    const scope = gitScopeKey('workstream', workstreamId);
+    const was = before?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING;
+    const now = after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING;
+    if (gitDeliveryRank(now) < gitDeliveryRank(was)) this.approvals.revokeTrust(scope);
+    this.approvals.pruneAbove(scope, gitDeliveryCap(after, goal), '人降低了交付级别');
+  }
+
+  /** The person answers one pending Git approval (IPC only). */
+  async respondApproval(workstreamId: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    if (this.store.isWorkstreamReadOnly(ws.id)) throw new WorkstreamError('state_read_only', '这个 Workstream 的快照来自更新版本，只能查看。', { reason: 'state_read_only' });
+    const outcome = await this.approvals.respond(gitScopeKey('workstream', ws.id), approvalId, decision);
+    if (!outcome) throw new WorkstreamError('not_found', `没有编号为 ${approvalId} 的 Git 审批请求（可能已处理或已撤回）。`);
+    return outcome;
+  }
+
+  /** The person ends session trust (IPC only). */
+  revokeSessionTrust(workstreamId: string): { revoked: boolean } {
+    const ws = this.requireWorkstream(workstreamId);
+    return { revoked: this.approvals.revokeTrust(gitScopeKey('workstream', ws.id)) };
+  }
+
+  /** Archive / delete: pending approvals and trust of the Workstream disappear without running. */
+  clearApprovals(workstreamId: string): void {
+    this.approvals.clear(gitScopeKey('workstream', workstreamId));
   }
 
   /** Read-only snapshot for the person: config, integration record and every agent's pending Git step. */
@@ -337,6 +401,7 @@ export class WorkstreamGitDelivery {
       integrationWritersLive: ws.gitIntegration ? this.integrationWritersLive(ws.id, ws.gitIntegration.id) : false,
       issues: gitDeliveryIssuesFor(this.board, ws.id, ws.gitIntegration ?? null).map(({ actorId, ...issue }) => ({ ...issue, agentId: actorId })),
       recentActivity: this.board.recent(ws.id).map(({ actorId, ...entry }) => ({ ...entry, agentId: actorId })),
+      ...this.approvals.snapshot(gitScopeKey('workstream', ws.id)),
       agents: this.store.listAgents(ws.id, { includeArchived: true })
         .filter((a) => a.gitPendingAction || a.integrationId)
         .map((a) => ({ agentId: a.id, handle: a.handle, pendingAction: a.gitPendingAction ?? null, integrationId: a.integrationId ?? null })),
@@ -350,6 +415,8 @@ export class WorkstreamGitDelivery {
   async takeover(workstreamId: string, stopAgent: (agent: WorkstreamAgent) => Promise<void>): Promise<GitIntegrationRecord> {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
+    // Taking over always ends session trust, even when the takeover itself cannot finish.
+    this.approvals.revokeTrust(gitScopeKey('workstream', ws.id));
     const record = ws.gitIntegration;
     if (!record) throw new WorkstreamError('not_found', '这个 Workstream 没有进行中的整合。');
     const integrationAgents = () => this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.integrationId === record.id);

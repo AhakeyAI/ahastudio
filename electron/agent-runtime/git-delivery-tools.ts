@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { PermissionCeiling } from '../orchestration/agent-permissions.js';
 import { FULL_GIT_OID, resolveBranchRefOid, runGitCommand, validateRepoRelativePath } from '../git/git-exec.js';
 import { bindRepository, compareBranches, overlapHints, resolveCommitOid, resolveRemoteDefaultBranch } from '../git/git-compare.js';
-import { controlledGitCommit, type WorktreeBaseline } from '../git/git-controlled-commit.js';
+import {
+  commitContentFingerprint,
+  controlledGitCommit,
+  precheckControlledCommit,
+  type CommitContentFingerprint,
+  type WorktreeBaseline,
+} from '../git/git-controlled-commit.js';
 import {
   abortIntegrationMerge,
   continueIntegrationMerge,
@@ -27,6 +33,7 @@ import {
   type GitDeliveryRole,
   type GitDeliveryTargetConfig,
 } from './git-delivery-policy.js';
+import { canonicalHash, type GitDeliveryApprovalView } from './git-delivery-approvals.js';
 import type { AgentToolDef } from './tool-defs.js';
 import { cleanupAgentWorktree } from './worktree.js';
 
@@ -351,7 +358,36 @@ export interface GitDeliveryPorts {
   clearIssues?(filter: GitDeliveryIssueFilter): void;
   /** A managed commit or push finished (quiet record). */
   recordActivity?(activity: GitDeliveryActivity): void;
+  /**
+   * Person-only ASK approvals of this scope. Without it a writer whose only missing limit is driver
+   * isolation is refused as before (keep-changes).
+   */
+  approvals?: GitApprovalPort;
 }
+
+/** The scope's approval queue and session trust as the engine sees them (the plane adds who to notify). */
+export interface GitApprovalPort {
+  /** The person trusted this scope's managed commits / pushes for the running session. */
+  trusted(): boolean;
+  request(input: {
+    view: Omit<GitDeliveryApprovalView, 'id' | 'requestedAt' | 'plane' | 'swarmId'>;
+    execute: () => Promise<Record<string, unknown>>;
+  }): { approvalId: string; deduped: boolean };
+}
+
+/** The exact payload the person approved; the engine re-derives and compares it before executing. */
+export interface GitApprovedPayload {
+  payloadHash: string;
+  payload: Record<string, unknown>;
+  fingerprint: CommitContentFingerprint | null;
+}
+
+export interface GitDeliveryRunOptions {
+  approved?: GitApprovedPayload;
+}
+
+/** Verified-isolation stand-in used only to ask "would every other limit allow this?". */
+const ISOLATION_WAIVED: DriverIsolationCapability = { isolatedIndex: true, sharedRefsGuarded: true, siblingWorktreesGuarded: true };
 
 // ---------------------------------------------------------------- runtime issues and recent activity
 
@@ -558,8 +594,12 @@ async function mergeHeadOf(cwd: string): Promise<string | null | undefined> {
   return res.exitCode === 0 && FULL_GIT_OID.test(value) ? value : null;
 }
 
-/** Recomputed on every call; `projectRepoIdentity` is the identity of the host's own repository. */
-async function accessFor(scope: GitDeliveryScope, actor: GitDeliveryActor, cwd: string | null): Promise<{ access: GitDeliveryAccess; repoIdentity: string | null }> {
+/**
+ * Recomputed on every call; `projectRepoIdentity` is the identity of the host's own repository.
+ * `waived` is the same evaluation with isolation counted as verified, computed only for a writer
+ * sub-agent that isolation limits: it answers whether every non-isolation limit passes.
+ */
+async function accessFor(scope: GitDeliveryScope, actor: GitDeliveryActor, cwd: string | null): Promise<{ access: GitDeliveryAccess; repoIdentity: string | null; waived: GitDeliveryAccess | null }> {
   const [target, project] = await Promise.all([
     cwd ? bindRepository(cwd) : Promise.resolve(null),
     scope.repoRootPath ? bindRepository(scope.repoRootPath) : Promise.resolve(null),
@@ -575,7 +615,40 @@ async function accessFor(scope: GitDeliveryScope, actor: GitDeliveryActor, cwd: 
     role: actor.role,
     isolation: actor.isolation,
   });
-  return { access, repoIdentity };
+  const waived = WRITER_ROLES.has(actor.role) && access.limits.some((l) => l.source === 'isolation')
+    ? evaluateGitDeliveryAccess({
+      config: scope.config,
+      repoIdentity,
+      projectRepoIdentity,
+      requests: scope.goal ? [{ source: 'person', level: scope.goal }] : [],
+      parentCeiling: scope.parentCeiling,
+      role: actor.role,
+      isolation: ISOLATION_WAIVED,
+    })
+    : null;
+  return { access, repoIdentity, waived };
+}
+
+/** Where a re-derived payload differs from the approved one; never commits or pushes on drift. */
+function approvalDrift(approved: GitApprovedPayload, payload: Record<string, unknown>, fingerprint: CommitContentFingerprint | null): Record<string, unknown> {
+  const before = approved.fingerprint;
+  if (before && fingerprint && (before.headOid !== fingerprint.headOid || before.branch !== fingerprint.branch)) {
+    return { ok: false, code: 'head_mismatch', error: 'HEAD 或分支在审批期间变化了，已拒绝执行；没有提交未经审阅的内容。', headOid: fingerprint.headOid };
+  }
+  if (before && fingerprint) {
+    const was = new Map(before.files.map((f) => [f.path, JSON.stringify(f)]));
+    const changed = fingerprint.files.filter((f) => was.get(f.path) !== JSON.stringify(f)).map((f) => f.path);
+    if (changed.length || JSON.stringify(before.index) !== JSON.stringify(fingerprint.index)) {
+      return { ok: false, code: 'content_changed', error: '待提交文件的内容或暂存状态在审批期间变化了，已拒绝执行；没有提交未经审阅的内容。', paths: changed };
+    }
+  }
+  if (approved.payload.sourceOid !== undefined && approved.payload.sourceOid !== payload.sourceOid) {
+    return { ok: false, code: 'stale_oid', error: '要推送的提交在审批期间变化了，已拒绝执行。' };
+  }
+  if (approved.payload.remoteUrl !== undefined && approved.payload.remoteUrl !== payload.remoteUrl) {
+    return { ok: false, code: 'remote_changed', error: '远程地址在审批期间变化了，已拒绝推送。' };
+  }
+  return { ok: false, code: 'payload_changed', error: '操作内容与人批准的不一致，已拒绝执行。' };
 }
 
 function deniedBy(access: GitDeliveryAccess, what: string, actor?: GitDeliveryActor): never {
@@ -927,17 +1000,17 @@ export class GitDeliveryEngine {
     return this.ports.scopeKey?.() ?? `repo:${this.ports.scope().repoRootPath ?? ''}`;
   }
 
-  async run(tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async run(tool: string, args: Record<string, unknown>, opts: GitDeliveryRunOptions = {}): Promise<Record<string, unknown>> {
     if (!isGitDeliveryToolName(tool)) refuse('not_found', `未知的 Git 工具：${tool}`);
     // Every managed step reads its records inside the scope lock, so it always sees the result of
     // the previous step and any person pause persisted before it started.
-    return withGitScopeLock(this.scopeKey(), () => this.dispatch(tool, args));
+    return withGitScopeLock(this.scopeKey(), () => this.dispatch(tool, args, opts));
   }
 
-  private async dispatch(tool: GitDeliveryToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatch(tool: GitDeliveryToolName, args: Record<string, unknown>, opts: GitDeliveryRunOptions): Promise<Record<string, unknown>> {
     switch (tool) {
-      case 'GitCommit': return this.commit(args);
-      case 'GitPush': return this.push(args);
+      case 'GitCommit': return this.commit(args, opts);
+      case 'GitPush': return this.push(args, opts);
       case 'GitMergePreview': return this.preview(args);
       case 'GitMerge': return this.merge(args);
       case 'GitCleanup': return this.cleanup(args);
@@ -1004,9 +1077,36 @@ export class GitDeliveryEngine {
     return next;
   }
 
+  /**
+   * Decides how a writer step that the current access refuses may still proceed. Only when every
+   * non-isolation limit passes (`waived` allows it) and the scope has an approval port: an approved
+   * replay runs, session trust runs, otherwise the person is asked. Anything else is refused as before.
+   */
+  private gate(
+    access: GitDeliveryAccess,
+    waived: GitDeliveryAccess | null,
+    can: (a: GitDeliveryAccess) => boolean,
+    opts: GitDeliveryRunOptions,
+    what: string,
+    actor: GitDeliveryActor,
+  ): { access: GitDeliveryAccess; gate: 'open' | 'approved' | 'trusted' | 'ask' } {
+    if (can(access)) return { access, gate: opts.approved ? 'approved' : 'open' };
+    if (!waived || !this.ports.approvals) deniedBy(access, what, actor);
+    if (!can(waived)) deniedBy(waived, what, actor);
+    if (opts.approved) return { access: waived, gate: 'approved' };
+    return { access: waived, gate: this.ports.approvals.trusted() ? 'trusted' : 'ask' };
+  }
+
+  private approvalRequired(approvalId: string, deduped: boolean, tool: 'GitCommit' | 'GitPush'): Record<string, unknown> {
+    return {
+      ok: false, code: 'approval_required', status: 'approval_required', approvalId, deduped,
+      message: `${tool} 需要人批准：当前驱动尚未通过受管 Git 写隔离验证，已把这次操作（精确的内容）提交给人审批（${approvalId}）。不要重复调用；人在界面上处理后，宿主会发消息告诉你结果（批准时会直接执行，无需你重新调用）。`,
+    };
+  }
+
   // GitCommit ----------------------------------------------------------------------------------
 
-  private async commit(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async commit(args: Record<string, unknown>, opts: GitDeliveryRunOptions = {}): Promise<Record<string, unknown>> {
     const scope = this.ports.scope();
     let actor = this.ports.actor();
     if (!WRITER_ROLES.has(actor.role)) refuse('permission_denied', 'GitCommit 只供在自己 worktree 中工作的子 Agent 使用。');
@@ -1015,8 +1115,8 @@ export class GitDeliveryEngine {
     this.mutable(scope, 'GitCommit');
     if (!actor.worktreePath || !actor.branch || !actor.ownsBranch) refuse('operation_rejected', `@${actor.label} 没有自己的 worktree 分支，不能受控提交。`);
     if (!actor.baseline) refuse('operation_rejected', `@${actor.label} 没有分配时的工作树基线（旧记录或基线未建立），不能受控提交；改动保留给人审阅。`, { reason: 'baseline_missing' });
-    const { access } = await accessFor(scope, actor, actor.worktreePath);
-    if (!access.can.commit) deniedBy(access, 'GitCommit ', actor);
+    const evaluated = await accessFor(scope, actor, actor.worktreePath);
+    const { access, gate } = this.gate(evaluated.access, evaluated.waived, (a) => a.can.commit, opts, 'GitCommit ', actor);
     if (actor.pendingAction) {
       const settled = await settleActorPending(actor.pendingAction, actor.worktreePath);
       if (settled.pending) refuse('operation_rejected', `上一次托管 Git 操作（${settled.pending.kind}）${settled.outcome === 'diverged' ? '与仓库当前状态不一致' : '结果未知'}，请先核对，再让人在界面上核对或丢弃这条待定操作。`, { reason: 'unknown_outcome', outcome: settled.outcome, pendingAction: settled.pending });
@@ -1026,7 +1126,39 @@ export class GitDeliveryEngine {
     const paths = Array.isArray(args.paths) ? args.paths : [];
     const expectedHeadOid = requireOid(args.expectedHeadOid, 'expectedHeadOid');
     const message = typeof args.message === 'string' ? args.message : '';
-    const expectedBlobs = args.expectedBlobs && typeof args.expectedBlobs === 'object' ? args.expectedBlobs as Record<string, string | null> : undefined;
+    let expectedBlobs = args.expectedBlobs && typeof args.expectedBlobs === 'object' ? args.expectedBlobs as Record<string, string | null> : undefined;
+    if (gate === 'ask' || gate === 'approved') {
+      // Dry run first: an invalid request fails now instead of waiting for the person.
+      const pre = await precheckControlledCommit({
+        worktreePath: actor.worktreePath!, baseline: actor.baseline!, expectedBranch: actor.branch!, expectedHeadOid,
+        paths: paths as string[], message, assertWriter: () => this.ports.assertWriter(), ...(expectedBlobs ? { expectedBlobs } : {}),
+      });
+      if (!pre.ok) return { ...pre, effective: access.effective, ...(gate === 'approved' ? { approval: 'refused' } : {}) };
+      const fingerprint = await commitContentFingerprint(actor.worktreePath!, pre.paths);
+      if (!fingerprint) return { ok: false, code: 'unknown', error: '无法读取待提交文件的内容指纹，已拒绝。', effective: access.effective };
+      const payload: Record<string, unknown> = {
+        tool: 'GitCommit', actorId: actor.agentId, worktreePath: actor.worktreePath, branch: actor.branch, headOid: pre.headOid,
+        paths: [...pre.paths].sort(), message: message.trim(), expectedBlobs: expectedBlobs ?? null,
+      };
+      const payloadHash = canonicalHash({ payload, fingerprint });
+      if (gate === 'approved') {
+        if (payloadHash !== opts.approved!.payloadHash) return { ...approvalDrift(opts.approved!, payload, fingerprint), effective: access.effective };
+        // The commit itself re-verifies these exact blobs under the Git lock and after staging.
+        expectedBlobs = pre.blobs;
+      } else {
+        const approved: GitApprovedPayload = { payloadHash, payload, fingerprint };
+        const req = this.ports.approvals!.request({
+          view: {
+            tool: 'GitCommit', actorId: actor.agentId, actorLabel: actor.label, role: actor.role, worktreePath: actor.worktreePath,
+            branch: actor.branch, headOid: pre.headOid, paths: pre.paths, message: message.trim(), sourceOid: null, remote: null,
+            remoteUrl: null, targetRef: null, payloadHash, requiredLevel: 'local-commit', driver: actor.driver ?? null,
+            reason: '驱动尚未通过受管 Git 写隔离验证；其余交付限制均已满足',
+          },
+          execute: () => this.run('GitCommit', args, { approved }),
+        });
+        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitCommit'), effective: evaluated.access.effective };
+      }
+    }
     const pending: GitPendingAction = {
       operationId: this.newId(), kind: 'commit', expectedSourceOid: null, expectedTargetOid: null, headOid: expectedHeadOid,
       mergeHeadOid: null, startedAt: this.now(), branch: actor.branch, worktreePath: actor.worktreePath,
@@ -1042,12 +1174,12 @@ export class GitDeliveryEngine {
     if (result.ok) {
       this.ports.recordActivity?.({ kind: 'commit', actorId: actor.agentId, label: actor.label, branch: actor.branch, oid: result.commitOid, at: this.now() });
     }
-    return { ...result, effective: access.effective };
+    return { ...result, effective: access.effective, ...(gate === 'trusted' ? { approvedBy: 'session-trust' } : gate === 'approved' ? { approvedBy: 'person' } : {}) };
   }
 
   // GitPush ------------------------------------------------------------------------------------
 
-  private async push(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async push(args: Record<string, unknown>, opts: GitDeliveryRunOptions = {}): Promise<Record<string, unknown>> {
     const scope = this.ports.scope();
     const actor = this.ports.actor();
     if (actor.integrationId) refuse('permission_denied', '临时整合 Agent 不推送。');
@@ -1091,7 +1223,11 @@ export class GitDeliveryEngine {
     const tipBranch = mode === 'delivery' ? destination : ownBranch!;
     const tip = (await resolveBranchRefOid(cwd, tipBranch))?.toLowerCase() ?? null;
     if (tip !== sourceOid) refuse('operation_rejected', `sourceOid 不是 ${tipBranch} 的当前提交，请重新核对。`, { reason: 'stale_oid' });
-    const { access } = await accessFor(scope, actor, cwd);
+    const evaluated = await accessFor(scope, actor, cwd);
+    // Coordinators have no isolation limit; a member's push asks only when isolation alone blocks it.
+    const { access, gate } = coordinator
+      ? { access: evaluated.access, gate: 'open' as const }
+      : this.gate(evaluated.access, evaluated.waived, (a) => a.can.pushBranch, opts, 'GitPush ', actor);
     const check = validatePushDestination({
       mode, access, config: scope.config, remote, destination,
       repoDefaultBranch: await resolveRemoteDefaultBranch(cwd, remote),
@@ -1103,6 +1239,28 @@ export class GitDeliveryEngine {
     }
     const identity = await readRemoteIdentity(cwd, check.remote);
     if (!identity) refuse('operation_rejected', '远程不存在或有多个推送地址，请在终端核对。', { reason: 'remote_unconfirmed' });
+    if (gate === 'ask' || gate === 'approved') {
+      const payload: Record<string, unknown> = {
+        tool: 'GitPush', actorId: actor.agentId, worktreePath: cwd, branch: tipBranch, sourceOid, remote: check.remote,
+        remoteUrl: identity.url, destinationRef: check.destinationRef,
+      };
+      const payloadHash = canonicalHash({ payload });
+      if (gate === 'approved') {
+        if (payloadHash !== opts.approved!.payloadHash) return { ...approvalDrift(opts.approved!, payload, null), effective: access.effective };
+      } else {
+        const approved: GitApprovedPayload = { payloadHash, payload, fingerprint: null };
+        const req = this.ports.approvals!.request({
+          view: {
+            tool: 'GitPush', actorId: actor.agentId, actorLabel: actor.label, role: actor.role, worktreePath: cwd, branch: tipBranch,
+            headOid: null, paths: [], message: null, sourceOid, remote: check.remote, remoteUrl: identity.url,
+            targetRef: check.destinationRef, payloadHash, requiredLevel: 'push-branch', driver: actor.driver ?? null,
+            reason: '驱动尚未通过受管 Git 写隔离验证；其余交付限制均已满足',
+          },
+          execute: () => this.run('GitPush', args, { approved }),
+        });
+        return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitPush'), effective: evaluated.access.effective };
+      }
+    }
     const pending: GitPendingAction = {
       operationId: this.newId(), kind: 'push', expectedSourceOid: sourceOid, expectedTargetOid: null, headOid: sourceOid,
       mergeHeadOid: null, startedAt: this.now(), remote: check.remote, destinationRef: check.destinationRef, branch: tipBranch,
@@ -1142,9 +1300,11 @@ export class GitDeliveryEngine {
         message: `@${actor.label} 推送到 ${identity.name}/${shortBranchName(check.destinationRef) ?? check.destinationRef} 认证失败：${result.error}`,
       });
     }
-    return { ...result, remote: identity.name, destinationRef: check.destinationRef, sourceOid, effective: access.effective };
+    return {
+      ...result, remote: identity.name, destinationRef: check.destinationRef, sourceOid, effective: access.effective,
+      ...(gate === 'trusted' ? { approvedBy: 'session-trust' } : gate === 'approved' ? { approvedBy: 'person' } : {}),
+    };
   }
-
   // GitMergePreview ----------------------------------------------------------------------------
 
   private async preview(args: Record<string, unknown>): Promise<Record<string, unknown>> {

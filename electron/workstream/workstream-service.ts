@@ -32,6 +32,7 @@ import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './w
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
 import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
+import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
@@ -296,10 +297,18 @@ export class WorkstreamService {
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
+      notifyAgent: (workstreamId, agentId, text) => {
+        try {
+          this.runner.enqueueMessage(workstreamId, agentId, text);
+        } catch (error) {
+          console.warn('[workstream] could not deliver a Git approval notice:', error);
+        }
+      },
       now: () => new Date(now()).toISOString(),
     });
     this.bridge = new WorkstreamSwarmBridge({
       gitIssueSink: (workstreamId) => this.git.issueSink(workstreamId),
+      gitApprovals: () => this.git.approvals,
       store: this.store,
       tasks: this.tasks,
       wakeQueue: this.wakeQueue,
@@ -715,6 +724,16 @@ export class WorkstreamService {
   /** Person (IPC): updates the Workstream's Git delivery ceiling, targets and requested level. */
   updateGitDelivery(workstreamId: string, update: WorkstreamGitConfigUpdate): Promise<Workstream> {
     return this.git.updateConfig(workstreamId, update);
+  }
+
+  /** Person (IPC): answers one pending Git approval of a sub-agent (or nested Swarm member). */
+  respondGitApproval(workstreamId: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    return this.git.respondApproval(workstreamId, approvalId, decision);
+  }
+
+  /** Person (IPC): ends the Workstream's session trust for managed commits / pushes. */
+  revokeGitSessionTrust(workstreamId: string): { revoked: boolean } {
+    return this.git.revokeSessionTrust(workstreamId);
   }
 
   /** Person (IPC): the integration record and pending managed Git steps, read-only. */
@@ -1805,6 +1824,7 @@ export class WorkstreamService {
     const previous = ws.status;
     // Archived first, so nothing spawns or queues new work while the writers stop.
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
       await this.stopWorkstreamWriters(ws, '归档 Workstream');
     } catch (error) {
@@ -1878,6 +1898,7 @@ export class WorkstreamService {
     }
     const previous = ws.status;
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
       await this.stopWorkstreamWriters(ws, '删除 Workstream');
     } catch (error) {

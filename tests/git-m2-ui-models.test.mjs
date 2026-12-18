@@ -428,6 +428,76 @@ test('buildActivityItems dedupes a nested Swarm sharing the Workstream record an
   assert.equal(cleared.items.length, 0);
 });
 
+// ---- ASK approvals: Activity Center rows and display model ----
+
+const approvalView = (extra = {}) => ({
+  id: 'gap_0123456789abcdef', tool: 'GitCommit', actorId: 'wsa_dev', actorLabel: 'dev', role: 'task-agent', plane: 'workstream', swarmId: null,
+  worktreePath: 'C:\\repo-wt\\dev', branch: 'aha/dev', headOid: OID('a'), paths: ['src/a.ts', 'src/b.ts'], message: 'feat: a',
+  sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'f'.repeat(64), requiredLevel: 'local-commit',
+  driver: { cliId: 'codex', platform: 'win32', mode: 'autonomous' }, reason: 'isolation', requestedAt: iso(NOW - 30_000), ...extra,
+});
+const pushView = approvalView({
+  id: 'gap_fedcba9876543210', tool: 'GitPush', headOid: null, paths: [], message: null, sourceOid: OID('b'), remote: 'origin',
+  remoteUrl: 'https://example.com/r.git', targetRef: 'refs/heads/aha/dev', requiredLevel: 'push-branch', requestedAt: iso(NOW - 10_000),
+});
+
+test('ASK approvals become needs rows, deduped by approval id across a Workstream and its nested Swarm', () => {
+  const build = (gitDelivery) => activity.buildActivityItems({ sessions: [], timeline: () => null, terminals: [], workstreams: [], index: null, now: NOW, gitDelivery });
+  const snap = snapshot({ integration: null, approvals: [approvalView(), pushView], sessionTrusted: false, sessionTrustedAt: null });
+  const both = build([
+    { scope: wsScope, snapshot: snap, repoRootPath: 'C:\\repo' },
+    { scope: { kind: 'swarm', swarmId: 'sw1', title: 'Team', workstreamId: 'ws1' }, snapshot: snap, repoRootPath: 'C:\\repo' },
+  ]);
+  const rows = both.items.filter((i) => i.detail.kind === 'git-approval');
+  assert.equal(rows.length, 2, 'one row per approval id');
+  const commit = rows.find((r) => r.detail.approval.tool === 'GitCommit');
+  const push = rows.find((r) => r.detail.approval.tool === 'GitPush');
+  assert.equal(commit.id, 'git-approval:gap_0123456789abcdef');
+  assert.equal(commit.group, 'needs');
+  assert.equal(commit.statusLabel, '等待 Git 审批');
+  assert.equal(commit.title, '提交 aha/dev · 2 个文件');
+  assert.equal(push.title, '推送 origin → aha/dev');
+  assert.equal(commit.agentLabel, '@dev · GitCommit');
+  assert.equal(commit.cwd, 'C:\\repo-wt\\dev');
+  assert.equal(commit.branch, 'aha/dev');
+  assert.equal(commit.at, NOW - 30_000);
+  assert.deepEqual(commit.detail.scope, { kind: 'workstream', id: 'ws1' }, 'the first scope listing it answers');
+  assert.equal(commit.target.kind, 'git-delivery');
+  assert.equal(activity.isDecidable(commit), true, 'Y / N work on it');
+  assert.equal(activity.isDismissible(commit), false, 'a waiting request never hides itself');
+  assert.equal(activity.isHighRiskApproval(commit), false);
+  assert.ok(activity.attentionKeys(both.items).has(activity.dismissKey(commit)), 'it notifies');
+  assert.equal(activity.activityCounts(both.items).needs, 2);
+
+  const ro = build([{ scope: wsScope, snapshot: { ...snap, readOnly: true }, repoRootPath: 'C:\\repo' }]);
+  assert.equal(activity.isDecidable(ro.items.find((i) => i.detail.kind === 'git-approval')), false);
+  const answered = build([{ scope: wsScope, snapshot: { ...snap, approvals: [] }, repoRootPath: 'C:\\repo' }]);
+  assert.equal(answered.items.filter((i) => i.detail.kind === 'git-approval').length, 0);
+  const viaSwarm = build([{ scope: { kind: 'swarm', swarmId: 'sw1', title: 'Team', workstreamId: 'ws1' }, snapshot: snap, repoRootPath: null }]);
+  assert.deepEqual(viaSwarm.items[0].detail.scope, { kind: 'swarm', id: 'sw1' });
+});
+
+test('approval display model: exact facts, decision labels, outcome text', () => {
+  assert.deepEqual(ui.GIT_APPROVAL_DECISION_LABELS, { 'allow-once': '允许本次', 'allow-session': '本次会话信任', deny: '拒绝' });
+  assert.equal(ui.SESSION_TRUST_LABEL, '当前会话已信任受控 Git 提交/推送');
+  const commitFacts = Object.fromEntries(ui.gitApprovalFacts(approvalView()).map((f) => [f.label, f.value]));
+  assert.equal(commitFacts['请求者'], '@dev');
+  assert.equal(commitFacts.CLI, 'codex · win32 · autonomous');
+  assert.equal(commitFacts['分支'], 'aha/dev');
+  assert.equal(commitFacts.HEAD, OID('a').slice(0, 7));
+  assert.equal(commitFacts['提交说明'], 'feat: a');
+  assert.equal(commitFacts['指纹'], 'f'.repeat(12));
+  const pushFacts = Object.fromEntries(ui.gitApprovalFacts({ ...pushView, plane: 'swarm', swarmId: 'sw1' }).map((f) => [f.label, f.value]));
+  assert.equal(pushFacts['请求者'], '@dev（Swarm 成员）');
+  assert.equal(pushFacts['远端'], 'origin（https://example.com/r.git）');
+  assert.equal(pushFacts['目标'], 'aha/dev');
+  assert.equal(pushFacts['提交'], OID('b').slice(0, 7));
+  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'deny', result: null }), '已拒绝，Agent 会收到通知');
+  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-once', result: { ok: true, commitOid: OID('c') } }), `已执行 ${OID('c').slice(0, 7)}`);
+  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-session', result: { ok: true, sourceOid: OID('d') } }), `已执行 ${OID('d').slice(0, 7)}，并信任本次会话`);
+  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-once', result: { ok: false, code: 'content_changed', error: '内容变了' } }), '未执行（content_changed）：内容变了');
+});
+
 // ---- Stage diff targets for branch outcomes ----
 
 test('branch outcome diffs round-trip through stage tabs and stay distinct from working-tree diffs', () => {
