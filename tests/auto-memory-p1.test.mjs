@@ -182,9 +182,12 @@ test('the user layer is watched as one file in the memory root', async t => {
   const watcher = new MemoryWatcher({ memory, userKey: USER_MEMORY_KEY, keys: () => [USER_MEMORY_KEY], changed: key => changed.push(key), debounceMs: 20 })
   t.after(() => watcher.close())
   watcher.refresh()
+  // macOS FSEvents may still report ensure()'s write from just before the watch began.
+  await delay(250)
+  const settled = changed.length
   writeFileSync(join(memory.paths(USER_MEMORY_KEY).folder, '..', 'projects.json'), '{}')
   await delay(250)
-  assert.equal(changed.length, 0)
+  assert.equal(changed.length, settled)
   writeFileSync(memory.paths(USER_MEMORY_KEY).file, '# USER_MEMORY\n\n- Prefers: short answers\n')
   await until(() => changed.includes(USER_MEMORY_KEY))
 })
