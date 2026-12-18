@@ -598,10 +598,6 @@ async function startPreview() {
   brainPrompt.reset = brain.prompt.reset;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
   controlPlane.useReceipts(deliveryLedger.receipts());
-  // Persisted wakes never handed over before the last exit go back into the queue (callbacks re-attached).
-  systemWakes.addReviver((_key, event) => reviveCoordinatorWake(swarmService, event));
-  const restoredWakes = systemWakes.restore(await deliveryLedger.pendingWakes());
-  if (restoredWakes) console.info(`[delivery] ${restoredWakes} queued system wake(s) restored`);
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   // Plain conversations get project memory on its own plane, without any coordination tools.
@@ -852,6 +848,12 @@ async function startPreview() {
     // A Swarm nested in a Workstream wakes its Orchestrator under the Workstream's key (no double wake).
     isNested: (swarmId) => Boolean(workstreamService?.bridge.workstreamForSwarm(swarmId)),
   });
+  // Persisted wakes never handed over before the last exit go back into the queue (callbacks re-attached),
+  // only now that every wake target (Orchestrator sessions, Swarm coordinators) is wired and rebound: a
+  // restored P0 wake that found no target would wait for an idle signal that may never come.
+  systemWakes.addReviver((_key, event) => reviveCoordinatorWake(swarmService, event));
+  const restoredWakes = systemWakes.restore(await deliveryLedger.pendingWakes());
+  if (restoredWakes) console.info(`[delivery] ${restoredWakes} queued system wake(s) restored`);
   /** Creates a Swarm for a main conversation and binds the conversation as its coordinator. */
   const createBoundSwarm = async (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }, opts: { midTurn: boolean }) => {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
@@ -1051,6 +1053,8 @@ async function startPreview() {
       quiesce: async () => {
         const release = controlPlane.hold();
         try {
+          // Writes already executing finish (and commit) before the snapshot; new ones wait.
+          await controlPlane.drainWrites();
           await workstreamStore.flushDurable();
           await timelineJournal.flush();
           await autoMemory.record.historySettled();

@@ -16,7 +16,7 @@ export const WAKE_PRIORITIES = ['P0', 'P1', 'P2'] as const;
 /** queued = not sent; sending = handed to the target, no answer yet; accepted = the target took the turn;
  * confirmed = that turn ended; unknown = it may have been taken (never re-sent); dropped = never sent. */
 export const WAKE_STATES = ['queued', 'sending', 'accepted', 'confirmed', 'unknown', 'dropped'] as const;
-export const OUTBOX_KINDS = ['cli-launch', 'cli-turn', 'git-action', 'shared-space-write'] as const;
+export const OUTBOX_KINDS = ['cli-launch', 'cli-turn', 'cli-steer', 'git-action', 'shared-space-write'] as const;
 /** verify: the owner can check the effect against reality; receiver-dedupe: the receiver drops repeats by key;
  * manual: neither, so a lost acknowledgement becomes an unknown outcome for a person to review. */
 export const OUTBOX_RECOVERY = ['verify', 'receiver-dedupe', 'manual'] as const;
@@ -41,13 +41,17 @@ function gitTrigger(table: string, column: string, path: string, scope: string, 
         WHERE kind='git-action' AND state IN ('pending','sending') AND ${op('OLD')} IS NOT NULL AND dedupe_key=${key('OLD')};
       INSERT INTO outbox(id,kind,workstream_id,agent_id,target,dedupe_key,recovery,payload,state,attempts,epoch,created_at,claimed_at)
         SELECT 'git:' || ${key('NEW')}, 'git-action', (SELECT id FROM workstreams WHERE id=NEW.${table === 'workstreams' ? 'id' : 'workstream_id'}),
-          ${agent}, ${target}, ${key('NEW')}, 'verify',
+          ${agent}, substr(${target}, 1, 4096), ${key('NEW')}, 'verify',
           json_object('scope','${scope}','kind',json_extract(NEW.${column},'${path}.kind'),'startedAt',json_extract(NEW.${column},'${path}.startedAt')),
           'sending', 1, ${epochSql}, ${nowSql}, ${nowSql}
         WHERE ${op('NEW')} IS NOT NULL
         ON CONFLICT(kind, dedupe_key) DO NOTHING;
     END;`;
 }
+
+/** An empty branch must never reach `CHECK(length(target) BETWEEN 1 AND 4096)`: that would fence the Profile. */
+const integrationTarget = `COALESCE(NULLIF(CAST(json_extract(NEW.git_integration,'$.pendingAction.branch') AS TEXT),''),
+  NULLIF(CAST(json_extract(NEW.git_integration,'$.integrationBranch') AS TEXT),''), NEW.id)`;
 
 export function createDeliveryTables(db: DatabaseSync) {
   db.exec(`
@@ -96,11 +100,9 @@ export function createDeliveryTables(db: DatabaseSync) {
     CREATE INDEX outbox_settled ON outbox(settled_at) WHERE settled_at IS NOT NULL;
 
     ${gitTrigger('workstream_agents', 'git_pending_action', '$', 'agent', 'NEW.id',
-      "COALESCE(json_extract(NEW.git_pending_action,'$.branch'), NEW.branch, NEW.id)")}
-    ${gitTrigger('workstreams', 'git_integration', '$.pendingAction', 'workstream', 'NULL',
-      "COALESCE(json_extract(NEW.git_integration,'$.branch'), NEW.id)")}
-    ${gitTrigger('swarms', 'git_integration', '$.pendingAction', 'swarm', 'NULL',
-      "COALESCE(json_extract(NEW.git_integration,'$.branch'), NEW.id)")}
+      "COALESCE(NULLIF(CAST(json_extract(NEW.git_pending_action,'$.branch') AS TEXT),''), NULLIF(NEW.branch,''), NEW.id)")}
+    ${gitTrigger('workstreams', 'git_integration', '$.pendingAction', 'workstream', 'NULL', integrationTarget)}
+    ${gitTrigger('swarms', 'git_integration', '$.pendingAction', 'swarm', 'NULL', integrationTarget)}
 
     CREATE TRIGGER outbox_space_begin AFTER INSERT ON file_operations WHEN NEW.state='pending'
     BEGIN
@@ -243,7 +245,7 @@ export function deliveryRepository(host: DeliveryHost) {
   function unknownOutbox(row: Json, reason: string, at: number) {
     sql("UPDATE outbox SET state='unknown', review='open', reason=?, lease_until=NULL, settled_at=? WHERE id=?").run(reason, at, String(row.id));
     const wsId = str(row.workstream_id);
-    const agent = row.agent_id && (row.kind === 'cli-launch' || row.kind === 'cli-turn')
+    const agent = row.agent_id && (row.kind === 'cli-launch' || row.kind === 'cli-turn' || row.kind === 'cli-steer')
       ? markUnknown(String(row.agent_id), '应用在外部调用未确认时退出，结果未知；宿主不会重发，请核对后再续做。', at) : null;
     const workstreamId = agent?.workstreamId ?? wsId;
     if (workstreamId && sql('SELECT 1 FROM workstreams WHERE id=?').get(workstreamId)) {

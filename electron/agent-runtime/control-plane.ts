@@ -83,6 +83,14 @@ export class AgentControlPlaneServer {
   private guard: MutationGuard | null = null;
 
   private gate: { promise: Promise<void>; release: () => void; holds: number } | null = null;
+  private writes = 0;
+  private drained: Array<() => void> = [];
+
+  /** Resolves once no write call is executing (held calls do not count; they have not started). */
+  drainWrites(): Promise<void> {
+    if (this.writes === 0) return Promise.resolve();
+    return new Promise((resolve) => { this.drained.push(resolve); });
+  }
 
   /**
    * Holds every new write call (read-only calls still run) until each returned function is called,
@@ -177,6 +185,7 @@ export class AgentControlPlaneServer {
     res.once('close', onClose);
     const scrub = (text: string) => text.split(token).join('[redacted]');
     const tool = match[2]!;
+    let counted = false;
     const rawId = req.headers[MUTATION_ID_HEADER];
     const mutationId = typeof rawId === 'string' ? rawId : undefined;
     const scope = this.guard && mount.receiptScope ? mount.receiptScope(caller) : null;
@@ -187,7 +196,19 @@ export class AgentControlPlaneServer {
         return;
       }
       const readCall = tool === '_context' || (mount.isReadCall?.(tool, args) ?? false);
-      while (!readCall && this.gate) await this.gate.promise;
+      if (!readCall) {
+        // Held (e.g. during a backup): wait, but give up on a client that went away meanwhile.
+        while (this.gate && !abort.signal.aborted) {
+          const gate = this.gate.promise;
+          await new Promise<void>((resolve) => {
+            abort.signal.addEventListener('abort', () => resolve(), { once: true });
+            void gate.then(resolve);
+          });
+        }
+        if (abort.signal.aborted || res.writableEnded || res.destroyed) return;
+        this.writes += 1;
+        counted = true;
+      }
       if (this.guard && scope && mutationId && !readCall) {
         const outcome = await this.guard.execute(
           { scope, id: mutationId, action: `${mount.prefix}/${tool}`, args, durableClaim: mount.durableClaim?.(tool, args) ?? true, now: Date.now() },
@@ -213,6 +234,9 @@ export class AgentControlPlaneServer {
       }
     } finally {
       res.removeListener('close', onClose);
+      if (counted && --this.writes === 0) {
+        for (const resolve of this.drained.splice(0)) resolve();
+      }
     }
   }
 }

@@ -63,6 +63,8 @@ interface QueueState {
   inFlight: WakeEvent[] | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   overflowFailures: number;
+  /** An idle signal arrived while a delivery was in flight (its turn may have ended before the outcome was recorded). */
+  idleDuringDelivery: boolean;
 }
 
 /** Slices the leading UTF-8 prefix that fits within `maxBytes` without splitting code points. */
@@ -378,7 +380,7 @@ export class SystemWakeQueue {
   private state(key: string): QueueState {
     let state = this.queues.get(key);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0 };
+      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0, idleDuringDelivery: false };
       this.queues.set(key, state);
     }
     return state;
@@ -425,6 +427,9 @@ export class SystemWakeQueue {
     if (!this.closed && this.journal) {
       const target = this.target(key);
       if (target && !target.isBusy()) this.journalCall('confirm', (j) => j.confirm(key));
+      // Remembered until the next delivery starts: an outcome recorded after this signal still confirms.
+      const live = this.queues.get(key);
+      if (live) live.idleDuringDelivery = true;
     }
     const state = this.queues.get(key);
     if (this.closed || !state || state.events.length === 0 || state.inFlight || state.timer) return;
@@ -541,6 +546,7 @@ export class SystemWakeQueue {
       }
     }
     let delivery: WakeDeliveryResult;
+    state.idleDuringDelivery = false;
     try {
       delivery = await target.deliver(prompt, batch);
     } catch (error) {
@@ -580,6 +586,11 @@ export class SystemWakeQueue {
     if (journal) {
       await journal.settle({ deliveryId, outcome: delivery.status === 'accepted' ? 'accepted' : 'unknown',
         reason: delivery.status === 'accepted' ? null : delivery.reason }).catch((error) => console.warn('[wake] journal settle failed:', error));
+      // The turn may have ended before the outcome was recorded: its idle signal then confirmed nothing.
+      let idle = state.idleDuringDelivery;
+      try { idle ||= !target.isBusy(); } catch { /* keep the recorded signal */ }
+      state.idleDuringDelivery = false;
+      if (delivery.status === 'accepted' && idle && !this.closed) this.journalCall('confirm', (j) => j.confirm(key));
     }
     if (state.events.length > 0) this.schedule(key);
     return delivery.status === 'accepted'

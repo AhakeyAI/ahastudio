@@ -8,7 +8,7 @@
 | --- | --- |
 | `mutation_receipts`（改） | 主键 `(caller_scope, mutation_id)`；`state ∈ pending/completed/failed`，`pending ⇔ result IS NULL ⇔ settled_at IS NULL`；`receipts_age(state, created_at)` 供保留期清理 |
 | `system_wakes` | `id`、`queue_key`、全局 `seq`、`priority`、`kind`（镜像 `WakeEvent['kind']`，测试解析源码比对）、`text`、`dedupe_key`、`state ∈ queued/sending/accepted/confirmed/unknown/dropped`、`delivery_id`、`target_generation`、`attempts`、`lease_until`、`epoch`。`sending/accepted/confirmed/unknown ⇔ 有 delivery_id`；`sending ⇔ 有 lease_until`；同队列待发 `dedupe_key` 唯一 |
-| `outbox` | `kind ∈ cli-launch/cli-turn/git-action/shared-space-write`，`recovery ∈ verify/receiver-dedupe/manual`，`state ∈ pending/sending/acked/failed/unknown/cancelled`，`UNIQUE(kind, dedupe_key)`；`unknown ⇔ review IS NOT NULL`（`open/resolved`），`resolved ⇔ reviewed_at`；可关联 `(caller_scope, mutation_id)`；`workstream_id` 删除时置空以保留审计 |
+| `outbox` | `kind ∈ cli-launch/cli-turn/cli-steer/git-action/shared-space-write`，`recovery ∈ verify/receiver-dedupe/manual`，`state ∈ pending/sending/acked/failed/unknown/cancelled`，`UNIQUE(kind, dedupe_key)`；`unknown ⇔ review IS NOT NULL`（`open/resolved`），`resolved ⇔ reviewed_at`；可关联 `(caller_scope, mutation_id)`；`workstream_id` 删除时置空以保留审计 |
 | `outbox_git_*` 触发器 | `workstream_agents.git_pending_action`、`workstreams/swarms.git_integration.pendingAction` 的 `operationId` 变化时，在**同一语句**内登记 `git-action`（`sending`, `verify`）或把旧操作结为 `acked`（`wal_settled`）。D7.1 的 WAL 仍是 Git 的唯一事实来源 |
 | `outbox_space_*` 触发器 | `file_operations` 插入即登记 `shared-space-write`；删除时按文档是否已到新版本结为 `acked` 或 `cancelled`；转冲突结为 `failed(conflict)` |
 | `domain_revisions` 新行 | `delivery-epoch`：每次恢复递增，行记录写入时的 epoch；`restore-pending`：仅出现在备份副本中 |
@@ -45,7 +45,8 @@ queued ── stale / 目标删除 / 恢复自备份 ──> dropped
 | 副作用入口 | 意图何时落库 | 结算 |
 | --- | --- | --- |
 | 子 Agent / 成员 CLI 启动（`cli-launch`） | 启动前提交 | 打开成功 `acked`（会话 ID）；失败且进程已确认退出 `failed`；仍登记为写者 `unknown` |
-| 子 Agent / 成员回合（`cli-turn`） | 与 `running` / `working` 标记同事务 | `accepted` → `acked`（Provider turnId）；`not_accepted` → `failed`；其它 → `unknown`；标记后未发出 → `cancelled` |
+| 子 Agent / 成员回合（`cli-turn`） | 与 `running` / `working` 标记同事务 | `accepted` → `acked`（Provider turnId）；`not_accepted` → `failed`；其它 → `unknown`；标记后、调用 Provider 之前中止或抛错 → `cancelled`（消息 / 唤醒序号保留） |
+| Swarm 实时引导（`cli-steer`） | `driver.steer()` 之前与帖子、收据认领、序号预留一起提交 | 注入 → `acked`；明确拒绝 → `failed`；结果未知 → `unknown`；提交期间回合已变 → `cancelled` |
 | 托管 Git（`git-action`） | 触发器随 WAL 写入 | WAL 清除 → `acked`；由 D7.1 恢复核验 |
 | Shared Space（`shared-space-write`） | 触发器随 `file_operations` 意图 | 发布/未变/冲突（P3A 恢复按哈希判定） |
 | 系统 Wake | `system_wakes` 即其 outbox | 见上节 |
@@ -85,4 +86,21 @@ node scripts/sqlite-p4-smoke.cjs
 
 `tests/sqlite-p4.test.mjs`（11 项）：镜像、触发器与保留期；**提交前失败**（Worker 层整批回滚 + 控制面注入批次失败后重开重试恰好执行一次、同事务批次检查、异参冲突、失败重放、无 ID 不宣称去重）；**提交后回包前**（TCP 代理在宿主提交后丢弃回包，MCP 代理以同一 ID 重试并重放，任务只有一条，JSON-RPC id 不作身份）；**发送后 ACK 前**（子进程在 Wake / CLI 回合在途时 SIGKILL：重启后转 `unknown`，Orchestrator / Agent 结果未知，不重发、不重派，核查后仍为 `unknown`；进程内 Wake 状态机与去重）；**Worker 崩溃**（连续收据批次中途 SIGKILL 进程及其 Worker：任务号连续，收据、任务、意图一一对应，被打断的批次无残留；认领已提交而结果未提交的调用重启后报告结果未知且不再执行）；Git / Shared Space 镜像与清扫；整组备份、篡改拒绝、隔离恢复、原目录逐字节保留与授权清理；新版 / 不完整代拒绝、轮转与预算、损坏 Profile 保全。冒烟脚本启动三个真实 Electron 主进程：写入并在 outbox 在途时自杀 → 重启对账、重放收据并布置恢复 → 切换后核对恢复内容与清理。
 
-本地结果（Windows，提交前最后一轮）：`typecheck`（含 `check:arch`）与 `npx vite build`（2,757 modules）通过；`test:fast` 1,003 项，997 通过、6 项平台跳过、0 失败（P3B 基线 992 + P4 11）；`test:e2e` 7/7；SQLite P0–P4 加 timeline 分页模型在系统 Node 26.12.1 与 Electron 45.3.1 内置 Node 24.22.2 下各 102/102。Electron 模式下被 SIGKILL 的子进程偶尔在测试结束后数秒内仍占用临时 Git 仓库目录，清理改为重试后告警，不影响结果。冒烟：写入进程（PID 9988）自杀，恢复进程（PID 19416）重放收据并布置恢复，第三个进程（PID 9004）切换后核对通过，原目录保留为 `default.before-restore-*`。另用临时 `--user-data-dir` 启动完整桌面应用，确认启动路径执行了 `recoverDelivery`（`delivery-epoch = 1`）。
+首轮本地结果（`2817141`）：`typecheck`（含 `check:arch`）与 `npx vite build`（2,757 modules）通过；`test:fast` 1,003 项，997 通过、6 项平台跳过、0 失败（P3B 基线 992 + P4 11）；`test:e2e` 7/7；SQLite P0–P4 加 timeline 分页模型在系统 Node 26.12.1 与 Electron 45.3.1 内置 Node 24.22.2 下各 102/102。Electron 模式下被 SIGKILL 的子进程偶尔在测试结束后数秒内仍占用临时 Git 仓库目录，清理改为重试后告警，不影响结果。冒烟：写入进程（PID 9988）自杀，恢复进程（PID 19416）重放收据并布置恢复，第三个进程（PID 9004）切换后核对通过，原目录保留为 `default.before-restore-*`。另用临时 `--user-data-dir` 启动完整桌面应用，确认启动路径执行了 `recoverDelivery`（`delivery-epoch = 1`）。
+
+## 第一轮独立复核修复
+
+基于 `2817141` 修复 8 项，`tests/sqlite-p4.test.mjs` 新增 `P4 R1-1` 至 `R1-6`、`R1-8`（均在修复前的构建上确认失败，修复后通过；R1-7 为测试清理，以 Electron 内置 Node 下的耗时验证）。
+
+1. **实时引导先落盘再发出**：Swarm `post_message(steer: true)` 与 Workstream `InspectAgentOutcome`（跨 `await` 运行 Git）改为先提交认领，不再在跨 `await` 期间挂起 Store 自动提交。`steerMember` 在同步预留序号后登记 `cli-steer` 意图，`await flushDurable()` 使帖子、收据认领、预留与意图落盘，复核回合未变后才调用 `driver.steer()`，并按结果结算意图；回合已变则取消意图并归还唤醒序号。
+2. **发出前抛错不再泄漏 `sending`**：Runner 在运行标记落盘之后、调用 `startTurnClassified` 之前抛错时取消 `cli-turn` 意图、清除回合键、结束时间线回合、归还消息并恢复 `idle`；Swarm `deliver` 记录 `sent` 标记，`catch` 中未发出则取消意图并归还唤醒序号。重启后不会把成员误锁为结果未知。
+3. **Wake 恢复时机与确认竞态**：桌面端在 Orchestrator 会话、`restoreOrchestratorSession` 与 `SwarmCoordinatorWakes` 全部接线后才恢复排队 Wake（测试按源码顺序断言）。`notifySessionIdle` 记住“投递期间收到过空闲信号”，`accepted` 结果提交后若有该信号或目标已不忙，补发 `confirm`，不再永久停在 `accepted`。
+4. **备份互斥与挂起写请求**：备份与恢复准备在进程内互斥（并发时 `BackupError('BUSY')`），轮转跳过活跃的 `.staging-*`。控制面 `hold()` 等待时监听客户端断开，断开或响应已结束的写请求在放行后不再执行；新增 `drainWrites()`，桌面端 `quiesce` 在挂起后等待执行中的写请求完成再排空 Store 并拍快照。
+5. **Git 镜像触发器**：`target` 一律 `NULLIF(…,'')` 兜底并截断到 4096，空分支不再触发 `CHECK` 熔断 Profile；整合触发器取 `pendingAction.branch`，其次 `integrationBranch`，最后记录 ID。
+6. **残留隔离目录**：准备恢复时若已有恢复被布置（`restore-pending.json`）则拒绝；否则先删除没有被标记引用的 `.restore-*` 残留（上次中断、从未使用）再重新准备。
+7. **测试清理**：`after()` 先递归去掉只读位再删除临时目录；Electron 45 内置 Node 24 下单跑 `sqlite-p4.test.mjs` 约 13 s 退出，不再残留目录告警。
+8. **MCP 退避可取消**：`callTool` 的退避等待监听 `signal`，客户端 `notifications/cancelled` 后立即返回已取消。
+
+`P4: wake journal states` 用例相应调整：被接收的 Wake 会开启回合，测试替身在接收时置为忙碌，否则新逻辑会立即确认。
+
+第一轮修复后本地结果（Windows）：`typecheck`（含 `check:arch`）与 `npx vite build`（2,757 modules）通过；`test:fast` 1,010 项，1,004 通过、6 项平台跳过、0 失败；`test:e2e` 7/7；SQLite P0–P4 加 timeline 分页模型在系统 Node 26.12.1 与 Electron 45.3.1 内置 Node 24.22.2 下各 109/109（Electron 全量约 31 s，无清理告警）；冒烟三进程（PID 31480 / 13264 / 34812）通过。

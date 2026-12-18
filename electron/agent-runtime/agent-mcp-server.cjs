@@ -105,7 +105,17 @@ async function callTool(target, tool, args, signal, mutationId, state, opts = {}
       }
       return res;
     }
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    // A client cancellation (`notifications/cancelled`) ends the wait at once.
+    await new Promise((resolve) => {
+      const timer = setTimeout(done, delay);
+      function done() {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', done);
+        resolve();
+      }
+      if (signal) signal.addEventListener('abort', done, { once: true });
+    });
+    if (signal && signal.aborted) return { ok: false, code: 'aborted', error: 'Request cancelled.' };
   }
 }
 

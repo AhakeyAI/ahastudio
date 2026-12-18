@@ -144,7 +144,9 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
     isReadCall: (tool, args) => isSwarmReadCall(tool, args),
     // Members, worktrees, processes and Git are external; posts and plans live in runtime.db.
     durableClaim: (tool, args) => tool === 'start_swarm' || SWARM_GIT_TOOLS.has(tool)
-      || (tool === 'swarm' && ['add', 'kill'].includes(str(args.action) ?? '')),
+      || (tool === 'swarm' && ['add', 'kill'].includes(str(args.action) ?? ''))
+      // A live steer reaches the provider (driver.steer) mid-call.
+      || (tool === 'post_message' && args.steer === true),
     dispatch: async (caller, tool, args, signal, ctx) => {
       const settleForRead = () => (service.store.settleForRead
         ? service.store.settleForRead()

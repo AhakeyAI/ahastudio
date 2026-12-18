@@ -56,6 +56,20 @@ export class BackupError extends Error {
   constructor(readonly code: 'INVALID_BACKUP' | 'INCOMPLETE_BACKUP' | 'RESTORE_CONFLICT' | 'BUSY', message: string) { super(message); }
 }
 
+/** One backup or restore preparation at a time per process; staging directories in use are never rotated away. */
+let exclusive: string | null = null;
+const activeStaging = new Set<string>();
+
+async function withExclusive<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  if (exclusive) throw new BackupError('BUSY', `Another ${exclusive} is running`);
+  exclusive = label;
+  try {
+    return await fn();
+  } finally {
+    exclusive = null;
+  }
+}
+
 async function digest(path: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
@@ -146,7 +160,11 @@ export interface CreateBackupOptions {
  * changed or a publication was in flight), write the manifest durably and publish by renaming the
  * staging directory. Then rotates old generations.
  */
-export async function createProfileBackup(source: BackupSource, opts: CreateBackupOptions): Promise<BackupGeneration> {
+export function createProfileBackup(source: BackupSource, opts: CreateBackupOptions): Promise<BackupGeneration> {
+  return withExclusive('backup', () => backupOnce(source, opts));
+}
+
+async function backupOnce(source: BackupSource, opts: CreateBackupOptions): Promise<BackupGeneration> {
   const now = opts.now ?? Date.now;
   await mkdir(opts.backupsRoot, { recursive: true, mode: 0o700 });
   const attempts = Math.max(1, opts.attempts ?? 3);
@@ -155,6 +173,7 @@ export async function createProfileBackup(source: BackupSource, opts: CreateBack
     const id = randomUUID();
     const staging = join(opts.backupsRoot, `.staging-${id}`);
     await mkdir(staging, { mode: 0o700 });
+    activeStaging.add(staging);
     const resume = opts.quiesce ? await opts.quiesce() : () => undefined;
     let manifest: BackupManifest;
     try {
@@ -196,10 +215,12 @@ export async function createProfileBackup(source: BackupSource, opts: CreateBack
       };
       if (unstable && attempt < attempts) {
         last = null;
+        activeStaging.delete(staging);
         await rm(staging, { recursive: true, force: true, maxRetries: 5 });
         continue;
       }
     } catch (error) {
+      activeStaging.delete(staging);
       await rm(staging, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
       throw error;
     } finally {
@@ -212,7 +233,11 @@ export async function createProfileBackup(source: BackupSource, opts: CreateBack
   if (!last) throw new BackupError('INCOMPLETE_BACKUP', 'Profile kept changing during the backup');
   const stamp = new Date(last.manifest.createdAt).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const dir = join(opts.backupsRoot, `${stamp}-${last.manifest.id.slice(0, 8)}${last.manifest.complete ? '' : '-incomplete'}`);
-  await rename(last.staging, dir);
+  try {
+    await rename(last.staging, dir);
+  } finally {
+    activeStaging.delete(last.staging);
+  }
   await rotateBackups(opts.backupsRoot, { keep: opts.keep, maxBytes: opts.maxBytes });
   return { id: last.manifest.id, dir, manifest: last.manifest };
 }
@@ -260,7 +285,7 @@ export async function rotateBackups(backupsRoot: string, opts: { keep?: number; 
     }
   }
   for (const entry of await readdir(backupsRoot, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isDirectory() && entry.name.startsWith('.staging-')) {
+    if (entry.isDirectory() && entry.name.startsWith('.staging-') && !activeStaging.has(join(backupsRoot, entry.name))) {
       await rm(join(backupsRoot, entry.name), { recursive: true, force: true, maxRetries: 5 });
       removed.push(join(backupsRoot, entry.name));
     }
@@ -296,9 +321,29 @@ export interface OpenForRestore {
  * live one): the worker validates the snapshot and publishes the databases, then the assets are
  * copied and re-hashed. Returns the prepared directory; `requestRestore` arms the switch.
  */
-export async function prepareRestore(input: { generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean }) {
+export function prepareRestore(input: { generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean }) {
+  return withExclusive('restore', () => prepareOnce(input));
+}
+
+/** The isolated directory an armed restore will switch in, if any. */
+async function armedTarget(profilesRoot: string): Promise<string | null> {
+  try {
+    const marker = JSON.parse(await readFile(join(profilesRoot, PENDING_RESTORE_FILE), 'utf8')) as { target?: unknown };
+    return typeof marker.target === 'string' ? marker.target : null;
+  } catch {
+    return null;
+  }
+}
+
+async function prepareOnce(input: { generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean }) {
   const manifest = await verifyBackup(input.generationDir);
   if (!manifest.complete && !input.allowIncomplete) throw new BackupError('INCOMPLETE_BACKUP', 'This generation is incomplete; restoring it needs explicit consent');
+  const armed = await armedTarget(input.profilesRoot);
+  if (armed) throw new BackupError('RESTORE_CONFLICT', `A restore is already armed for the next start: ${armed}`);
+  // Isolated copies no marker refers to are leftovers of an interrupted preparation (never used): remove them.
+  for (const name of await readdir(input.profilesRoot).catch(() => [])) {
+    if (/^\.restore-[0-9a-f-]{36}$/.test(name)) await rm(join(input.profilesRoot, name), { recursive: true, force: true, maxRetries: 5 });
+  }
   const target = join(input.profilesRoot, `.restore-${manifest.id}`);
   if (await lstat(target).catch(() => null)) throw new BackupError('RESTORE_CONFLICT', `A prepared restore already exists: ${target}`);
   try {

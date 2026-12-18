@@ -13,7 +13,9 @@ import type { WorkstreamService } from './workstream-service.js';
 import { WorkstreamError } from './workstream-types.js';
 
 /** Tools whose effects reach outside runtime.db (processes, worktrees, files): their receipt claim commits first. */
-const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent', 'SpaceDoc', 'StartTaskSwarm']);
+// InspectAgentOutcome runs Git across awaits: claiming first keeps the store's auto commit free meanwhile.
+const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
+  'SpaceDoc', 'StartTaskSwarm', 'InspectAgentOutcome']);
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(

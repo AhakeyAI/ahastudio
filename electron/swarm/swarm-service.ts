@@ -1200,8 +1200,34 @@ export class SwarmService {
         member.updatedAt = this.iso();
       });
     };
+    const turnKey = rt.turnKey;
+    const restoreWake = () => {
+      this.store.runMutation(() => {
+        member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
+      });
+    };
     const run = (async (): Promise<SteerMemberOutcome> => {
+      // The post, the receipt claim, the reservation and the steer intent are durable before the provider sees anything.
+      const outboxId = this.deps.outbox?.begin({ kind: 'cli-steer', agentId: member.id, target: `@${member.name} (${member.cliId})`,
+        dedupeKey: `${member.id}:${turnId}:${seq}:${randomUUID().slice(0, 8)}`, payload: { swarmId: session.id, turnId, seqs: [...included] } }) ?? null;
+      const settleSteer = (outcome: OutboxOutcome) => {
+        if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
+      };
+      try {
+        await this.store.flushDurable();
+      } catch (error) {
+        try { restoreWake(); } catch { /* store fenced: the wake is gone with it */ }
+        console.warn('[swarm] live steer not sent: could not persist its intent:', error);
+        return 'stopping';
+      }
+      if (this.runtime.get(member.id) !== rt || rt.turnKey !== turnKey || rt.stopping || this.disposed) {
+        settleSteer({ state: 'cancelled', reason: 'turn_changed_before_send' });
+        try { restoreWake(); } catch (mutationError) { console.warn('[swarm] could not restore the wake after a canceled steer:', mutationError); }
+        return 'turn_not_ready';
+      }
       const sent = await deliverSteer(rt.driver, turnId, payload);
+      settleSteer(sent.outcome === 'steered' ? { state: 'acked', externalRef: turnId }
+        : { state: sent.outcome === 'unknown' ? 'unknown' : 'failed', reason: sent.error });
       if (sent.outcome === 'unknown') {
         // It may already be in the turn: never re-deliver it (the drivers' no-auto-resend rule).
         try { markSeen(); } catch (mutationError) { console.warn('[swarm] could not record an unknown steer:', mutationError); }
@@ -1210,9 +1236,7 @@ export class SwarmService {
       }
       if (sent.outcome === 'rejected') {
         try {
-          this.store.runMutation(() => {
-            member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
-          });
+          restoreWake();
         } catch (mutationError) {
           console.warn('[swarm] could not restore the wake after a refused steer:', mutationError);
         }
@@ -1391,6 +1415,8 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     let outboxId: string | null = null;
+    /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
+    let sent = false;
     const settleOutbox = (outcome: OutboxOutcome) => {
       if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
       outboxId = null;
@@ -1481,6 +1507,7 @@ export class SwarmService {
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
       const correction = freshThread ? undefined : this.deps.brainPrompt?.correction?.(member.id);
       const settle = exposure.begin?.();
+      sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
       const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
@@ -1509,9 +1536,15 @@ export class SwarmService {
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
+      // Thrown before the provider was called: the dispatch intent is canceled, never left "sending"
+      // (a restart would read it as unknown and lock the member), and the wake seqs stay pending.
+      if (!sent && outboxId) settleOutbox({ state: 'cancelled', reason: `failed_before_send: ${reason}`.slice(0, 500) });
       if (this.store.isReadOnly() || !this.store.getMember(memberId)) return;
+      const runtime = this.runtime.get(memberId);
+      if (!sent && runtime?.turnKey && seqs.length) runtime.turnKey = null;
       this.store.runMutation(() => {
         if (member.state !== 'killed') member.state = 'stopped';
+        if (!sent && seqs.length) member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
         member.lastError = reason;
       });
       this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);

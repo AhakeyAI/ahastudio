@@ -31,7 +31,7 @@ export interface MutationReceiptPort {
 }
 
 /** Side effects a sub-agent runtime starts itself. Git and Shared Space intents are recorded by their own WAL rows. */
-export type RuntimeOutboxKind = 'cli-launch' | 'cli-turn';
+export type RuntimeOutboxKind = 'cli-launch' | 'cli-turn' | 'cli-steer';
 
 export interface RuntimeOutboxIntent {
   kind: RuntimeOutboxKind;

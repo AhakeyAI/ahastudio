@@ -3,9 +3,9 @@
 // Profile backup / restore. Fault injection covers: failure before commit, a lost response after
 // commit, a lost acknowledgement after send, and the process (with its SQLite worker) killed mid-write.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { after } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { AgentControlPlaneServer } from '../dist-electron/agent-runtime/control-plane.js';
 import { MUTATION_RECEIPT_RETENTION_MS } from '../dist-electron/agent-runtime/mutation-guard.js';
 import { SystemWakeQueue } from '../dist-electron/agent-runtime/wake-queue.js';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
@@ -22,7 +23,10 @@ import {
   applyPendingRestore, createProfileBackup, listBackups, prepareRestore, requestRestore, rotateBackups, verifyBackup,
 } from '../dist-electron/persistence/profile-backup.js';
 import { RuntimeDeliveryLedger } from '../dist-electron/workstream/runtime-delivery-ledger.js';
-import { WorkstreamHttpServer } from '../dist-electron/workstream/workstream-http.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
+import { SwarmHttpServer, swarmControlMount } from '../dist-electron/swarm/swarm-http.js';
+import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { WorkstreamHttpServer, workstreamControlMount } from '../dist-electron/workstream/workstream-http.js';
 import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 
@@ -44,9 +48,21 @@ async function waitFor(predicate, label = 'condition', timeoutMs = 20_000) {
 
 // node:test runs per-test cleanup hooks FIFO: remove directories only after every handle is closed.
 const roots = [];
+/** Git writes its objects read-only; Node 24 on Windows then retries `rm` for minutes. Clear the bit first. */
+function writable(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    try {
+      if (entry.isDirectory()) writable(full);
+      else chmodSync(full, 0o666);
+    } catch { /* already gone */ }
+  }
+}
+
 // A SIGKILLed Electron-as-Node child may release its directory handles a little after it exits.
 after(async () => {
   for (const root of roots) {
+    try { writable(root); } catch { /* removed */ }
     for (let attempt = 0; ; attempt += 1) {
       try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); break; } catch (error) {
         if (attempt >= 20) { console.warn(`could not remove ${root}: ${error.message}`); break; }
@@ -293,7 +309,14 @@ test('P4: wake journal states — not sent, received, unknown, confirmed — and
   const queue = new SystemWakeQueue({ windowMs: 5, journal: rt.ledger.wakeJournal() });
   t.after(() => queue.close());
   queue.addResolver((key) => (key === 'k:1' ? { scope: 'Swarm', title: 't', isSuspended: () => false, isBusy: () => busy, generation: () => 'g7',
-    deliver: async (prompt) => { delivered.push(prompt); const r = results.shift(); if (r instanceof Error) throw r; return r; } } : null));
+    deliver: async (prompt) => {
+      delivered.push(prompt);
+      const r = results.shift();
+      if (r instanceof Error) throw r;
+      // An accepted wake starts a turn: the target is busy until it ends.
+      if (r.status === 'accepted') busy = true;
+      return r;
+    } } : null));
   assert.equal(queue.enqueue('k:1', { priority: 'P0', kind: 'notice', text: 'one', dedupeKey: 'd1' }), true);
   assert.equal(queue.enqueue('k:1', { priority: 'P0', kind: 'notice', text: 'dup', dedupeKey: 'd1' }), false);
   await waitFor(async () => (await rt.db.listWakes({ queueKey: 'k:1' }))[0]?.attempts === 1 && (await rt.db.listWakes({ queueKey: 'k:1' }))[0].state === 'queued', 'not accepted');
@@ -550,4 +573,291 @@ test('P4: restore refuses newer and incomplete generations and preserves a corru
   const restored = await openProfile(live);
   assert.equal(restored.readOnly, false);
   await restored.close();
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round-1 review regressions (P4 R1-1 … R1-8).
+
+/** A provider whose turns stay open until `finish()`; `steer` runs `onSteer` first (the test inspects storage there). */
+class OpenTurnDriver {
+  constructor(spec, registry, { onSteer } = {}) {
+    this.spec = spec; this.provider = spec.cliId; this.alive = true; this.busy = false; this.closing = false; this.sessionId = null;
+    this.capabilities = { resume: true, steer: true, policies: ['read-only', 'workspace-write', 'full-auto'] };
+    this.turns = 0; this.current = null; this.steers = []; this.processExited = false;
+    this.exitConfirmed = new Promise((resolve) => { this.confirmExit = () => { this.processExited = true; resolve(); }; });
+    this.onSteer = onSteer;
+    registry.push(this);
+  }
+  async open(input) { this.sessionId = input.resumeSessionId ?? `open-${this.spec.handle ?? this.spec.memberName}`; return this.sessionId; }
+  async startTurn({ turnKey }) {
+    this.turns += 1;
+    this.busy = true;
+    this.current = { turnKey, turnId: `prov-${this.turns}` };
+    this.spec.events.onTimeline(turnKey, { type: 'turn_started', turnId: this.current.turnId });
+    return { status: 'accepted', turnId: this.current.turnId };
+  }
+  async steer(turnId, text) {
+    if (this.onSteer) await this.onSteer(turnId, text);
+    this.steers.push({ turnId, text });
+    return { turnId };
+  }
+  finish() {
+    const turn = this.current;
+    this.current = null;
+    this.busy = false;
+    this.spec.events.onTurnCompleted(turn.turnKey, { turnId: turn.turnId, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null });
+  }
+  async interrupt() { return false; }
+  async waitForIdle() { return true; }
+  read() { return null; }
+  redactText(text) { return text; }
+  async close() { this.alive = false; this.confirmExit(); }
+}
+
+function gitRepo(root) {
+  const repo = join(root, 'repo');
+  mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, windowsHide: true });
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 'p4@test.local');
+  git('config', 'user.name', 'P4');
+  writeFileSync(join(repo, 'README.md'), '# r\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'init');
+  return repo;
+}
+
+async function swarmRuntime(t, root, driverOptions = {}) {
+  const rt = await openRuntime(t, root);
+  const mesh = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.store.getDefaultWorkstreamId() });
+  await mesh.hydrate();
+  const drivers = [];
+  let http;
+  const brainPrompt = Object.assign(async () => '', driverOptions.brain ?? {});
+  const service = new SwarmService({
+    store: mesh, outbox: rt.ledger.outbox(), brainPrompt,
+    launchDriver: (spec) => new OpenTurnDriver(spec, drivers, driverOptions),
+    endpointUrl: () => http.url, availableClis: () => ['codex'],
+  });
+  http = new SwarmHttpServer(service, { receipts: rt.ledger.receipts() });
+  await http.listen();
+  t.after(async () => { for (const d of drivers) d.confirmExit(); await service.dispose(); await http.close(); });
+  const swarm = await service.createSwarm({ title: 'r1', objective: 'r1', repoPath: gitRepo(root) });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  return { ...rt, mesh, service, http, swarm, coordinator, drivers };
+}
+
+test('P4 R1-1: post_message(steer) commits receipt, post and a cli-steer intent before driver.steer runs', async (t) => {
+  const root = tmp(t);
+  let seen = null;
+  let rt = null;
+  rt = await swarmRuntime(t, root, {
+    onSteer: async () => {
+      const scope = `swarm:${rt.swarm.id}:coordinator`;
+      seen = {
+        receipt: await rt.db.mutationReceipt({ scope, id: 'mutation-steer-0001' }),
+        posts: (await rt.db.boardPage({ workstreamId: rt.store.getDefaultWorkstreamId(), limit: 50 })).events.filter((e) => e.kind === 'swarm-post').map((e) => e.summary),
+        intents: (await rt.db.listOutbox({ kind: 'cli-steer' })).map((r) => r.state),
+      };
+    },
+  });
+  await rt.service.addMember(rt.coordinator, { name: 'worker', cli: 'codex', readOnly: true, brief: 'work' });
+  await waitFor(() => rt.drivers[0]?.current && rt.service.store.findMember(rt.swarm.id, 'worker')?.state === 'working', 'working');
+  const creds = rt.service.coordinatorCredentials(rt.swarm.id);
+  const res = await post(rt.http.url, 'post_message', creds.token, { text: '@worker pivot now', steer: true }, 'mutation-steer-0001');
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.result.steered, ['worker']);
+  assert.equal(seen?.receipt?.state, 'pending', 'the claim is durable before the external steer');
+  assert.ok(seen.posts.some((summary) => summary.includes('pivot now')), 'the post is durable before the external steer');
+  assert.deepEqual(seen.intents, ['sending'], 'the steer intent is durable before it is sent');
+  const [steer] = await rt.db.listOutbox({ kind: 'cli-steer' });
+  assert.equal(steer.state, 'acked');
+  assert.equal(steer.externalRef, 'prov-1');
+  // Calls that cross awaits outside runtime.db claim first instead of holding the store's auto commit.
+  assert.equal(swarmControlMount(rt.service).durableClaim('post_message', { steer: true }), true);
+  assert.equal(swarmControlMount(rt.service).durableClaim('post_message', {}), false);
+  assert.equal(workstreamControlMount({}).durableClaim('InspectAgentOutcome', {}), true);
+});
+
+test('P4 R1-2: a throw between the durable dispatch marker and the send cancels the cli-turn intent (runner and Swarm)', async (t) => {
+  const root = tmp(t);
+  let failNext = false;
+  const brain = { correction: () => { if (failNext) { failNext = false; throw new Error('injected before send'); } return undefined; } };
+  const drivers = [];
+  const rt = await openRuntime(t, root, {
+    service: true,
+    launchDriver: (spec) => new OpenTurnDriver(spec, drivers),
+  });
+  rt.service.runner.deps.brainPrompt = Object.assign(async () => '', brain);
+  const ws = rt.store.createWorkstream({ title: 'R1-2', repos: [{ rootPath: gitRepo(root), label: 'app' }] });
+  await rt.store.flushDurable();
+  const user = rt.service.personCaller(ws.id);
+  await rt.service.spawnAgent(user, { handle: 'w', cli: 'codex', readOnly: true, brief: 'first' });
+  await waitFor(() => drivers[0]?.current, 'first turn');
+  drivers[0].finish();
+  const agent = rt.store.listAgents(ws.id).find((a) => a.handle === 'w');
+  await waitFor(() => rt.store.getAgent(ws.id, agent.id).status === 'idle', 'idle');
+  failNext = true;
+  await rt.service.sendMessage(user, { sessionId: 'w', message: 'second' }).catch(() => undefined);
+  await waitFor(async () => (await rt.db.listOutbox({ kind: 'cli-turn' })).length === 2
+    && (await rt.db.listOutbox({ kind: 'cli-turn' })).every((r) => r.state !== 'sending'), 'runner intent settled');
+  const turns = await rt.db.listOutbox({ kind: 'cli-turn' });
+  assert.deepEqual(turns.map((r) => r.state), ['acked', 'cancelled']);
+  assert.equal(drivers[0].turns, 1, 'nothing reached the provider');
+  const live = rt.store.getAgent(ws.id, agent.id);
+  assert.equal(live.lastOutcomeUnknown, false);
+  assert.notEqual(live.status, 'running');
+
+  const root2 = tmp(t);
+  let swarmFail = false;
+  const sw = await swarmRuntime(t, root2, { brain: { correction: () => { if (swarmFail) { swarmFail = false; throw new Error('injected before send'); } return undefined; } } });
+  await sw.service.addMember(sw.coordinator, { name: 'm', cli: 'codex', readOnly: true, brief: 'one' });
+  await waitFor(() => sw.drivers[0]?.current, 'member turn');
+  sw.drivers[0].finish();
+  await waitFor(() => sw.service.store.findMember(sw.swarm.id, 'm')?.state === 'waiting', 'member waiting');
+  swarmFail = true;
+  sw.service.postMessage(sw.coordinator, { text: '@m again' });
+  await waitFor(async () => (await sw.db.listOutbox({ kind: 'cli-turn' })).length === 2
+    && (await sw.db.listOutbox({ kind: 'cli-turn' })).every((r) => r.state !== 'sending'), 'swarm intent settled');
+  assert.deepEqual((await sw.db.listOutbox({ kind: 'cli-turn' })).map((r) => r.state), ['acked', 'cancelled']);
+  await sw.close();
+  const reopened = await openRuntime(t, root2);
+  assert.deepEqual(reopened.report.outbox.unknown, [], 'a restart finds nothing to lock the member with');
+});
+
+test('P4 R1-3: desktop restores persisted wakes only after every wake target is wired; idle before settle still confirms', async (t) => {
+  const main = readFileSync(join(here, '..', 'electron', 'main.ts'), 'utf8');
+  const restoreAt = main.indexOf('systemWakes.restore(');
+  assert.ok(restoreAt > main.indexOf('agentSessionGeneration = (sessionId)'), 'after AgentSessionManager');
+  assert.ok(restoreAt > main.indexOf('swarmWakes = new SwarmCoordinatorWakes('), 'after the Swarm coordinator target');
+  assert.ok(restoreAt > main.indexOf('workstreamSessions = {'), 'after the Orchestrator sessions');
+  assert.ok(restoreAt > main.lastIndexOf('workstreamService.restoreOrchestratorSession('), 'after Orchestrators are rebound');
+
+  const root = tmp(t);
+  const rt = await openRuntime(t, root);
+  const journal = rt.ledger.wakeJournal();
+  let gate;
+  const held = new Promise((resolve) => { gate = resolve; });
+  let settling = false;
+  const slow = { ...journal, settle: async (input) => { settling = true; await held; return journal.settle(input); } };
+  let busy = false;
+  const queue = new SystemWakeQueue({ windowMs: 5, journal: slow });
+  t.after(() => queue.close());
+  queue.addResolver((key) => (key === 'k:r3' ? { scope: 'Swarm', title: 't', isSuspended: () => false, isBusy: () => busy,
+    deliver: async () => ({ status: 'accepted' }) } : null));
+  queue.enqueue('k:r3', { priority: 'P0', kind: 'notice', text: 'fast turn' });
+  await waitFor(() => settling, 'settle started');
+  // The turn the wake started already ended before the accepted outcome was committed.
+  queue.notifySessionIdle('k:r3');
+  gate();
+  await waitFor(async () => (await rt.db.listWakes({ queueKey: 'k:r3' }))[0]?.state === 'confirmed', 'confirmed', 3_000);
+  busy = false;
+});
+
+test('P4 R1-4: concurrent backups are refused, rotation spares an active staging directory, held writes honour aborts and drain', async (t) => {
+  const root = tmp(t);
+  const dir = join(root, 'profiles', 'default');
+  const profile = await openProfile(dir);
+  t.after(() => profile.close().catch(() => undefined));
+  const backupsRoot = join(dir, 'backups');
+  let second = null;
+  const gen = await createProfileBackup(profile, {
+    profileRoot: dir, backupsRoot,
+    quiesce: async () => {
+      second = createProfileBackup(profile, { profileRoot: dir, backupsRoot }).then(() => 'ran', (error) => error.code);
+      await rotateBackups(backupsRoot);
+      return () => undefined;
+    },
+  });
+  assert.equal(gen.manifest.complete, true);
+  assert.equal(await second, 'BUSY');
+  assert.equal((await listBackups(backupsRoot)).length, 1);
+
+  const server = new AgentControlPlaneServer();
+  const calls = [];
+  let finishWrite;
+  server.mount({
+    prefix: 'test', toolPattern: /^[A-Za-z]+$/, authenticate: (token) => (token === 'tok' ? { id: 'c' } : null),
+    isReadCall: (tool) => tool === 'Read',
+    dispatch: async (_c, tool) => { calls.push(tool); if (tool === 'Slow') await new Promise((resolve) => { finishWrite = resolve; }); return { tool }; },
+    failure: (error) => ({ status: 500, body: { ok: false, error: String(error) } }),
+  });
+  await server.listen();
+  t.after(() => server.close());
+  const url = server.url('test');
+  const call = (tool, signal) => fetch(`${url}/${tool}`, { method: 'POST', body: '{}', headers: { authorization: 'Bearer tok' }, signal });
+  const release = server.hold();
+  const abort = new AbortController();
+  const held = call('Write', abort.signal).catch(() => 'aborted');
+  await delay(50);
+  assert.equal((await (await call('Read')).json()).ok, true, 'reads still run while held');
+  abort.abort();
+  assert.equal(await held, 'aborted');
+  await delay(50);
+  release();
+  await delay(100);
+  assert.deepEqual(calls, ['Read'], 'a write whose client went away while held is never executed');
+  const slow = call('Slow');
+  await waitFor(() => finishWrite, 'slow write running');
+  let drained = false;
+  const drain = server.drainWrites().then(() => { drained = true; });
+  await delay(50);
+  assert.equal(drained, false, 'the drain waits for the write in flight');
+  finishWrite();
+  await drain;
+  assert.equal((await (await slow).json()).ok, true);
+});
+
+test('P4 R1-5: Git mirror triggers survive empty branches and name the integration branch', async (t) => {
+  const root = tmp(t);
+  const rt = await openRuntime(t, root);
+  const ws = rt.store.getDefaultWorkstreamId();
+  const orch = rt.store.getWorkstream(ws).orchestratorAgentId;
+  const startedAt = new Date().toISOString();
+  await rt.db.updateAgent({ workstreamId: ws, agentId: orch, at: Date.now(), patch: { gitPendingAction: {
+    operationId: 'op-empty', kind: 'commit', branch: '', expectedSourceOid: null, expectedTargetOid: null, headOid: null, mergeHeadOid: null, startedAt } } });
+  assert.equal((await rt.db.listOutbox({ kind: 'git-action' }))[0].target, orch);
+  const integration = { id: 'i1', integrationBranch: 'aha/integration/i1', worktreePath: null, paused: false, takenOverByPerson: false, pauseReason: null,
+    sources: [], conflictFiles: [], updatedAt: startedAt,
+    pendingAction: { operationId: 'op-merge', kind: 'merge', expectedSourceOid: null, expectedTargetOid: null, headOid: null, mergeHeadOid: null, startedAt } };
+  const current = await rt.db.getWorkstream({ id: ws });
+  await rt.db.updateWorkstream({ id: ws, expectedRevision: current.revision, at: Date.now(), patch: { gitIntegration: integration } });
+  const merge = (await rt.db.listOutbox({ kind: 'git-action' })).find((r) => r.dedupeKey.endsWith(':op-merge'));
+  assert.equal(merge.target, 'aha/integration/i1');
+});
+
+test('P4 R1-6: a leftover isolated restore directory does not block a new restore, an armed one does', async (t) => {
+  const root = tmp(t);
+  const profilesRoot = join(root, 'profiles');
+  const dir = join(profilesRoot, 'default');
+  const profile = await openProfile(dir);
+  const gen = await createProfileBackup(profile, { profileRoot: dir, backupsRoot: join(root, 'backups') });
+  await profile.close();
+  const leftover = join(profilesRoot, `.restore-${gen.id}`);
+  mkdirSync(leftover);
+  writeFileSync(join(leftover, 'app-state.db'), 'half copied');
+  const prepared = await prepareRestore({ generationDir: gen.dir, profilesRoot, openProfile });
+  assert.ok(existsSync(join(prepared.target, 'runtime.db')));
+  requestRestore(profilesRoot, prepared);
+  await assert.rejects(prepareRestore({ generationDir: gen.dir, profilesRoot, openProfile }), (error) => error.code === 'RESTORE_CONFLICT');
+});
+
+test('P4 R1-8: a cancelled tools/call stops waiting for its retry backoff', async (t) => {
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+  const port = closed.address().port;
+  await new Promise((resolve) => closed.close(resolve));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const done = mcp.runAgentMcpServer({ endpoint: { url: `http://127.0.0.1:${port}/workstream`, token: 't' }, input, output, retryDelaysMs: [10_000] });
+  const replies = [];
+  output.on('data', (d) => { for (const line of String(d).split('\n').filter(Boolean)) replies.push(JSON.parse(line)); });
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'CreateTask', arguments: {} } })}\n`);
+  await delay(300);
+  const started = Date.now();
+  input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } })}\n`);
+  await waitFor(() => replies.some((r) => r.id === 7), 'cancelled reply', 5_000);
+  assert.ok(Date.now() - started < 2_000, 'no 10 s backoff after cancellation');
+  input.end();
+  await done;
 });

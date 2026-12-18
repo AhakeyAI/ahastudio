@@ -736,19 +736,41 @@ export class WorkstreamAgentRunner {
         this.pump(agentId);
         return;
       }
-      const messages = queue.messages.splice(0);
-      const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
-      const handoffBrief = this.pendingBriefs.get(agentId);
-      const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
-      const prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
-      rt.turnKey = turnKey;
-      rt.activeTurnId = null;
-      rt.lastActivity = this.now();
-      this.bumpTimeline(agentId, 'turn delivered');
-      this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
+      let messages: string[] = [];
+      let handoffBrief: string | undefined;
+      let prompt: string;
+      let correction: ReturnType<NonNullable<NonNullable<WorkstreamAgentRunnerDeps['brainPrompt']>['correction']>> | undefined;
+      let settle: ((delivered: boolean) => void) | undefined;
+      try {
+        messages = queue.messages.splice(0);
+        const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
+        handoffBrief = this.pendingBriefs.get(agentId);
+        const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
+        prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
+        rt.turnKey = turnKey;
+        rt.activeTurnId = null;
+        rt.lastActivity = this.now();
+        this.bumpTimeline(agentId, 'turn delivered');
+        this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
+        correction = rt.needsPreamble ? undefined : this.deps.brainPrompt?.correction?.(agentId);
+        settle = exposure.begin?.();
+      } catch (error) {
+        // Nothing reached the provider: the intent is canceled (never "unknown") and the messages stay queued.
+        const reason = error instanceof Error ? error.message : String(error);
+        cancelOutbox(`failed_before_send: ${reason}`.slice(0, 500));
+        if (rt.turnKey === turnKey) {
+          rt.turnKey = null;
+          rt.activeTurnId = null;
+        }
+        this.workerTimelines.get(agentId)?.endActiveTurn('failed', reason);
+        queue.messages.unshift(...messages);
+        if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)) {
+          this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
+        }
+        this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, { status: 'not_accepted', reason });
+        return;
+      }
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
-      const correction = rt.needsPreamble ? undefined : this.deps.brainPrompt?.correction?.(agentId);
-      const settle = exposure.begin?.();
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
       if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
