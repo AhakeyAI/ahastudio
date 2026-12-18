@@ -495,7 +495,7 @@ export interface MemoryApi {
   forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
   undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
   open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
-  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' }>;
+  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' | 'busy' | 'closing' }>;
   command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
   onChanged: (cb: (change: { key?: string }) => void) => () => void;
   onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;

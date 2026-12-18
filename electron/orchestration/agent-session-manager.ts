@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
@@ -1607,6 +1607,8 @@ export class AgentSessionManager {
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
+      // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
+      if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
       if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
       if (!rejoin && session.generation === generation) {
         this.deps.brainPrompt?.reset?.(info.id);

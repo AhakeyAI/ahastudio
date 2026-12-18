@@ -33,6 +33,7 @@ export function TidyUpSection({ target, view, onChanged, reviewOpen, onReviewOpe
     if (!target) return;
     const result = await window.vibeMeet?.memory?.tidyNow({ target });
     if (result && !result.ok) toast.error(result.error);
+    else if (result?.refused === 'busy') toast.info('这个项目有会话正在运行，等它结束后再整理');
     else if (result?.refused) toast.info('整理正在进行中');
     onChanged();
   };

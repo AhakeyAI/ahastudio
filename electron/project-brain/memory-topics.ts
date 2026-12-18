@@ -19,6 +19,18 @@ export function memoryJournalPath(folder: string, month: string): string | null 
   return MEMORY_JOURNAL_NAME.test(month) ? join(folder, 'memory', 'journal', `${month}.md`) : null
 }
 
+export const MEMORY_JOURNAL_PREFIX = 'journal/'
+/** A name MemoryRead and the panel accept: a topic, or a month's journal as `journal/YYYY-MM`. */
+export const MEMORY_READ_NAME = /^(?:[a-z0-9][a-z0-9-]{0,39}|journal\/\d{4}-\d{2})$/
+
+/** The file a readable name lives in (topic or journal month); null for anything else. Writes use
+ *  `memoryTopicPath`, so an agent can never file a line into the journal itself. */
+export function memoryReadPath(folder: string, name: string): string | null {
+  return name.startsWith(MEMORY_JOURNAL_PREFIX)
+    ? memoryJournalPath(folder, name.slice(MEMORY_JOURNAL_PREFIX.length))
+    : memoryTopicPath(folder, name)
+}
+
 /** `text` with the `lines` it lacks appended under a heading; null when it has them all. */
 export function memoryFileText(name: string, text: string | null, lines: readonly string[]): string | null {
   const have = new Set((text ?? '').split(/\r?\n/).map(line => line.trim()))

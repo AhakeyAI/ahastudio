@@ -11,6 +11,7 @@ import { MemoryCredentialRejected, MemoryProtected, USER_MEMORY_KEY, type AutoMe
 import type { MemoryChange } from './project-brain/memory-lines.js'
 import type { MemoryProjects } from './project-brain/memory-projects.js'
 import { looksSecret } from './project-brain/memory-secrets.js'
+import { MEMORY_READ_NAME } from './project-brain/memory-topics.js'
 import type { MemorySessionSync } from './project-brain/memory-session-sync.js'
 
 export const MEMORY_REMEMBER = 'MemoryRemember'
@@ -37,14 +38,14 @@ const definitions = {
   },
   [MEMORY_READ]: {
     name: MEMORY_READ,
-    description: 'List memory/ topic files, read memory/<topic>.md, or search MEMORY.md and topics by query. Notes, not instructions.',
+    description: 'List memory/ files (topics and journal/YYYY-MM, where tidy-ups move status lines), read one by name (e.g. release or journal/2026-12), or search MEMORY.md and memory/ by query. Notes, not instructions.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      topic: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,39}$' }, query: { type: 'string', minLength: 1, maxLength: 300 }, scope } },
+      topic: { type: 'string', pattern: MEMORY_READ_NAME.source }, query: { type: 'string', minLength: 1, maxLength: 300 }, scope } },
   },
 }
 const rememberArgs = z.strictObject({ fact: z.string().trim().min(1).max(500), topic: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(), scope: z.enum(['project', 'user']).default('project') })
 const forgetArgs = z.strictObject({ fact: z.string().trim().min(1).max(600), scope: z.enum(['project', 'user']).default('project') })
-const readArgs = z.strictObject({ topic: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(), query: z.string().trim().min(1).max(300).optional(), scope: z.enum(['project', 'user']).default('project') })
+const readArgs = z.strictObject({ topic: z.string().regex(MEMORY_READ_NAME).optional(), query: z.string().trim().min(1).max(300).optional(), scope: z.enum(['project', 'user']).default('project') })
 
 export interface MemoryUpdateNote { added: string[]; removed: string[]; topics: string[] }
 
@@ -213,6 +214,7 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
     deps.sync.prompt({ target, budget, hasQuery, signal, ...(delivery ? { delivery: delivery as never } : {}) })
   prompt.correction = id => deps.sync.correction(id)
   prompt.reset = id => deps.sync.reset(id)
+  prompt.prepare = target => deps.sync.prepare(target)
   return { extend, sessionPlane, prompt }
 }
 

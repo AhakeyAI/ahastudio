@@ -42,7 +42,7 @@ import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetw
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
@@ -697,6 +697,7 @@ export class WorkstreamAgentRunner {
       }
       rt.auditStart = await readTurnGitSnapshot(agent.cwd);
       const exposure: BrainDelivery = {};
+      if (!rt.needsPreamble) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
       const memory = rt.needsPreamble && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
         text: queue.messages.join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,

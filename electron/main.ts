@@ -569,6 +569,7 @@ app.whenReady().then(async () => {
   }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
+  brainPrompt.prepare = brain.prompt.prepare;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   // Plain conversations get project memory on its own plane, without any coordination tools.
@@ -956,8 +957,21 @@ app.whenReady().then(async () => {
   notifyMemoryChanged = (key) => sendMemory('memory:changed', { ...(key ? { key } : {}) });
   // Never in a sleeping machine: a run cut short by sleep is recorded as missed and tried again.
   let machineAwake = true;
-  powerMonitor.on('suspend', () => { machineAwake = false; });
+  let lastSuspendAt = 0;
+  powerMonitor.on('suspend', () => { machineAwake = false; lastSuspendAt = Date.now(); });
   powerMonitor.on('resume', () => { machineAwake = true; });
+  // A project is busy while any conversation or Workstream agent working in one of its checkouts runs a turn.
+  const memoryProjectBusy = async (key: string) => {
+    const cwds = new Set(agentSessions.list().filter((s) => s.status === 'running' || s.status === 'starting').map((s) => s.cwd));
+    for (const ws of workstreamService?.store.listWorkstreams() ?? []) {
+      if (ws.status === 'archived') continue;
+      for (const agent of workstreamService!.store.listAgents(ws.id)) {
+        if (agent.status === 'running') cwds.add(agent.worktreePath ?? agent.cwd);
+      }
+    }
+    for (const cwd of cwds) if (await memoryProjects.bind(cwd, false).catch(() => null) === key) return true;
+    return false;
+  };
   const tidyUpSetting = () => {
     const stored = swarmSettings().memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP;
     return { on: memoryEnabled() && stored.on, every: stored.every, at: stored.at };
@@ -975,6 +989,8 @@ app.whenReady().then(async () => {
       return runToollessTurn({ cli, prompt, signal });
     },
     awake: () => machineAwake,
+    sleptSince: (at) => lastSuspendAt >= at,
+    busy: memoryProjectBusy,
     changed: (key) => notifyMemoryChanged(key),
     applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
   });
@@ -996,7 +1012,10 @@ app.whenReady().then(async () => {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(memoryTidyTimer);
-    void autoMemory.record.historySettled();
+    // The run in flight is cut off first, so its History row (if any) is among those flushed.
+    const memoryFlushed = memoryTidyUp.close().then(() => autoMemory.record.historySettled()).catch((error) => {
+      console.warn('[memory] history did not settle before quit:', error);
+    });
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
@@ -1007,7 +1026,7 @@ app.whenReady().then(async () => {
       workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
       endpoint: controlPlane,
     });
-    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.all([sessions, platform, codexCatalog.dispose(), memoryFlushed]).then(() => undefined);
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
