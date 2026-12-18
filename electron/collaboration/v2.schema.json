@@ -1,0 +1,6223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ahastation.local/contracts/collaboration/v2.schema.json",
+  "$defs": {
+    "gitBundleRelayBegin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "toDeviceId", "projectId", "bindingRevision", "purpose", "byteLength", "sha256"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+        "toDeviceId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "bindingRevision": { "type": "integer", "minimum": 1 },
+        "purpose": { "enum": ["base", "result"] },
+        "byteLength": { "type": "integer", "minimum": 1, "maximum": 16777216 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "peerEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "id", "fromDeviceId", "toDeviceId", "accountScope", "sentAt", "scope", "seq", "kind"],
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9:_-]{1,80}$" },
+        "fromDeviceId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "toDeviceId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "accountScope": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sentAt": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "scope": { "type": "string", "pattern": "^(device|project:[a-zA-Z0-9_-]{1,80}|task:[a-zA-Z0-9_-]{1,80}:[a-zA-Z0-9_-]{1,80})$" },
+        "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "kind": { "enum": [
+          "envelope.ack", "dispatch.offer", "dispatch.receipt", "dispatch.state",
+          "dispatch.control", "dispatch.message", "dispatch.approval", "device.capabilities",
+          "worker.timeline.sync", "worker.runtime.request", "worker.runtime.reply",
+          "git.sync.negotiate", "git.sync.manifest", "git.sync.ack"
+        ] },
+        "payload": { "type": "object" },
+        "encryptedPayload": { "$ref": "#/$defs/e2eeEnvelopeV1" }
+      },
+      "oneOf": [
+        { "required": ["payload"], "properties": { "payload": {} } },
+        { "required": ["encryptedPayload"], "properties": { "encryptedPayload": {} } }
+      ]
+    },
+    "mailboxSend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["envelope"],
+      "properties": { "envelope": { "$ref": "#/$defs/peerEnvelopeV1" } }
+    },
+    "mailboxAck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cursors"],
+      "properties": {
+        "cursors": { "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } }
+      }
+    },
+    "e2eeEnvelopeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "alg": {
+          "const": "chacha20-poly1305"
+        },
+        "keyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "ct": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "v",
+        "alg",
+        "keyId",
+        "nonce",
+        "ct"
+      ]
+    },
+    "streamSubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscriptionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "terminalId": {
+          "$ref": "#/$defs/dispatchTerminalId"
+        }
+      },
+      "required": [
+        "subscriptionId",
+        "taskId",
+        "attemptId",
+        "terminalId"
+      ]
+    },
+    "streamUnsubscribe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subscriptionId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "subscriptionId"
+      ]
+    },
+    "deviceMetricsFrame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "device.metrics.subscribe"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "detailActive": {
+              "type": "boolean"
+            },
+            "taskId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "required": [
+            "kind",
+            "leaseId",
+            "detailActive"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "device.metrics.unsubscribe"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "required": [
+            "kind",
+            "leaseId"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "device.metrics.snapshot"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "snapshot": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpuPct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "cpuThreads": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "memPct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "memUsedBytes": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "memTotalBytes": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "gpu": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "maxLength": 200
+                    },
+                    "utilPct": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
+                    "vramUsedMb": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "vramTotalMb": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "utilPct"
+                  ]
+                },
+                "tempC": {
+                  "type": "number",
+                  "minimum": -40,
+                  "maximum": 200
+                },
+                "batteryPct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "task": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "taskId": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80
+                    },
+                    "cpuPct": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "memoryBytes": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "taskId",
+                    "cpuPct",
+                    "memoryBytes"
+                  ]
+                }
+              },
+              "required": [
+                "cpuPct",
+                "cpuThreads",
+                "memPct",
+                "memUsedBytes",
+                "memTotalBytes"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "leaseId",
+            "snapshot"
+          ]
+        }
+      ]
+    },
+    "deviceMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "toDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "frame": {
+          "$ref": "#/$defs/deviceMetricsFrame"
+        }
+      },
+      "required": [
+        "toDeviceId",
+        "frame"
+      ]
+    },
+    "peerSignal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "pattern": "^(?:link-)?[0-9a-f]{32}$"
+        },
+        "toDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "signal": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32768,
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\\s\\S])"
+        },
+        "encryptedSignal": {
+          "$ref": "#/$defs/e2eeEnvelopeV1"
+        }
+      },
+      "required": [
+        "sessionId",
+        "toDeviceId",
+        "providerId"
+      ],
+      "oneOf": [
+        { "properties": { "signal": true }, "required": ["signal"] },
+        { "properties": { "encryptedSignal": true }, "required": ["encryptedSignal"] }
+      ]
+    },
+    "iceServers": {
+      "type": "array",
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "urls": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 256,
+              "pattern": "^stuns?:(?:\\[[0-9a-fA-F:.]+\\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?$"
+            }
+          }
+        },
+        "required": ["urls"]
+      }
+    },
+    "deviceRegister": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "config": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/deviceConfig"
+        },
+        "reactivate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "deviceId",
+        "config"
+      ]
+    },
+    "deviceUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/deviceConfig"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "config",
+        "expectedRevision"
+      ]
+    },
+    "deviceRevoke": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "deviceId"
+      ]
+    },
+    "projectCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "oneOf": [
+            {
+              "$ref": "urn:ahastation:collaboration:v1#/$defs/projectConfig"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "resourceKind": {
+                  "enum": [
+                    "text",
+                    "directory"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "resourceKind"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                },
+                "repositoryIdentity": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/repositoryIdentity"
+                    },
+                    {
+                      "properties": {
+                        "provider": {
+                          "const": "github"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                },
+                "repository": {
+                  "$ref": "urn:ahastation:collaboration:v1#/$defs/repository"
+                },
+                "repoSubdirectory": {
+                  "$ref": "urn:ahastation:collaboration:v1#/$defs/subdirectory"
+                }
+              },
+              "required": [
+                "name",
+                "repositoryIdentity",
+                "repository"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                },
+                "repositoryIdentity": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/repositoryIdentity"
+                    },
+                    {
+                      "properties": {
+                        "provider": {
+                          "const": "none"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                },
+                "resourceKind": {
+                  "const": "directory"
+                }
+              },
+              "required": [
+                "name",
+                "repositoryIdentity"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "config"
+      ]
+    },
+    "bindingReport": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/schemaVersion"
+        },
+        "projectId": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/projectId"
+        },
+        "deviceId": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/deviceId"
+        },
+        "state": {
+          "$ref": "#/$defs/wireBinding/properties/state"
+        },
+        "bindingRevision": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/bindingReport/properties/bindingRevision"
+        },
+        "reasonCode": {
+          "$ref": "#/$defs/wireBinding/properties/reasonCode"
+        },
+        "allowRemotePush": {
+          "type": "boolean"
+        },
+        "allowOriginApproval": { "type": "boolean" }
+      },
+      "required": [
+        "schemaVersion",
+        "projectId",
+        "deviceId",
+        "state",
+        "bindingRevision"
+      ],
+      "additionalProperties": false
+    },
+    "meetingCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 32
+        },
+        "autoApprovePlan": {
+          "type": "boolean"
+        },
+        "autoAssign": {
+          "type": "boolean"
+        },
+        "hostAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "participants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "deviceId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "agentId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "executionCandidate": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deviceId",
+              "agentId"
+            ]
+          },
+          "maxItems": 64
+        },
+        "mainProjectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "hostAuthority": {
+          "enum": [
+            "original-orchestrator",
+            "legacy-shared"
+          ]
+        },
+        "mainBaseCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        }
+      },
+      "required": [
+        "title",
+        "members",
+        "autoApprovePlan",
+        "autoAssign"
+      ]
+    },
+    "meetingUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 32
+        },
+        "autoApprovePlan": {
+          "type": "boolean"
+        },
+        "autoAssign": {
+          "type": "boolean"
+        },
+        "participants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "deviceId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "agentId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "executionCandidate": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deviceId",
+              "agentId"
+            ]
+          },
+          "maxItems": 64
+        },
+        "mainProjectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "hostAuthority": {
+          "enum": [
+            "original-orchestrator",
+            "legacy-shared"
+          ]
+        }
+      },
+      "required": [
+        "meetingId",
+        "expectedRevision",
+        "members",
+        "autoApprovePlan",
+        "autoAssign"
+      ]
+    },
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24000
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "replyTo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/repositoryRelativePath"
+                },
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "repository",
+              "commit",
+              "paths"
+            ]
+          },
+          "maxItems": 100
+        },
+        "targetAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "consultation": {
+          "type": "boolean"
+        },
+        "consultationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "meetingId",
+        "text"
+      ]
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/taskCreate"
+          },
+          "maxItems": 64
+        },
+        "brief": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "goal": {
+              "type": "string",
+              "maxLength": 4000
+            },
+            "approach": {
+              "type": "string",
+              "maxLength": 20000
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 20000
+                  },
+                  "taskId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                },
+                "required": [
+                  "title",
+                  "detail"
+                ]
+              },
+              "maxItems": 50
+            },
+            "risks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            },
+            "openQuestions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "goal",
+            "steps",
+            "risks",
+            "openQuestions"
+          ]
+        },
+        "expectedPlanVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedPlanDecisionVersion": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "meetingId",
+        "tasks"
+      ]
+    },
+    "planDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedPlanVersion": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "meetingId",
+        "approved"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "expectedRevision"
+          ],
+          "properties": {
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "required": [
+            "expectedPlanVersion"
+          ],
+          "properties": {
+            "expectedPlanVersion": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "taskCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24000
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "resource": {
+          "enum": [
+            "text",
+            "directory",
+            "repository",
+            "native"
+          ]
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "baseCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "permission": {
+          "enum": [
+            "read-only",
+            "workspace-write",
+            "full-access"
+          ]
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 100
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/repositoryRelativePath"
+                },
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "repository",
+              "commit",
+              "paths"
+            ]
+          },
+          "maxItems": 100
+        },
+        "parentTaskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "planTaskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "acceptanceCriteria": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "verification": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "manual"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "command"
+                      },
+                      "argv": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "maxItems": 100,
+                        "minItems": 1
+                      },
+                      "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 1000,
+                        "maximum": 600000
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "argv"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "description",
+              "verification"
+            ]
+          },
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "meetingId",
+        "title",
+        "objective",
+        "targetDeviceId",
+        "agentId",
+        "resource",
+        "permission",
+        "dependencies",
+        "inputs"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "const": "repository"
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          },
+          "then": {
+            "required": [
+              "projectId",
+              "baseCommit"
+            ],
+            "properties": {
+              "projectId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "baseCommit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "const": "directory"
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          },
+          "then": {
+            "required": [
+              "projectId"
+            ],
+            "properties": {
+              "projectId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "const": "native"
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          },
+          "then": {
+            "required": [
+              "projectId",
+              "nativeSessionId"
+            ],
+            "properties": {
+              "projectId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "nativeSessionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "resource": {
+                "enum": [
+                  "text",
+                  "directory",
+                  "repository"
+                ]
+              }
+            },
+            "required": [
+              "resource"
+            ]
+          },
+          "then": {
+            "properties": {
+              "permission": {
+                "enum": [
+                  "read-only",
+                  "workspace-write"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "dispatchCancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["requestId"]
+    },
+    "dispatchCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "encryptedPayload": { "$ref": "#/$defs/e2eeEnvelopeV1" },
+        "task": {
+          "type": "string",
+          "$ref": "#/$defs/taskCreate/properties/objective",
+          "pattern": "\\S"
+        },
+        "taskTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "\\S"
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "\\S"
+        },
+        "model": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "\\S"
+        },
+        "effort": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 16,
+          "pattern": "\\S"
+        },
+        "taskContext": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "context": {
+              "type": "string",
+              "maxLength": 16000
+            },
+            "constraints": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              }
+            },
+            "files": {
+              "type": "array",
+              "maxItems": 30,
+              "items": {
+                "$ref": "#/$defs/dispatchCreate/properties/taskContext/properties/constraints/items"
+              }
+            },
+            "acceptance": {
+              "type": "string",
+              "maxLength": 4000
+            }
+          }
+        },
+        "targetDeviceId": {
+          "$ref": "#/$defs/taskCreate/properties/targetDeviceId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/taskCreate/properties/agentId"
+        },
+        "projectId": {
+          "$ref": "#/$defs/taskCreate/properties/projectId"
+        },
+        "taskVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseCommit": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        }
+      },
+      "required": [
+        "task",
+        "taskTitle",
+        "role",
+        "model",
+        "effort",
+        "targetDeviceId",
+        "agentId",
+        "projectId",
+        "taskVersion",
+        "baseCommit"
+      ]
+    },
+    "taskControl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+        "replyTo": { "$ref": "#/$defs/dispatchMessage/properties/id" },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "operation": {
+          "enum": [
+            "stop",
+            "continue",
+            "supplement",
+            "retry-delivery",
+            "release",
+            "review",
+            "integrate",
+            "accept",
+            "advance",
+            "revise-scope"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24000
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24000
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "followups": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "action": {
+                "enum": [
+                  "include",
+                  "ignore"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 24000
+              }
+            },
+            "required": [
+              "id",
+              "action",
+              "text"
+            ]
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/repositoryRelativePath"
+                },
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "repository",
+              "commit",
+              "paths"
+            ]
+          },
+          "maxItems": 100
+        },
+        "deliveryHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "expectedScopeVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "objective": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 24000
+            },
+            "acceptanceCriteria": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "verification": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "manual"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "command"
+                          },
+                          "argv": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 2000
+                            },
+                            "maxItems": 100,
+                            "minItems": 1
+                          },
+                          "timeoutMs": {
+                            "type": "integer",
+                            "minimum": 1000,
+                            "maximum": 600000
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "argv"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "description",
+                  "verification"
+                ]
+              },
+              "maxItems": 100
+            }
+          },
+          "required": [
+            "objective",
+            "acceptanceCriteria"
+          ]
+        },
+        "supersededFollowupIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "taskId",
+        "attemptId",
+        "operation"
+      ]
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "bindingRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "taskId",
+        "attemptId",
+        "bindingRevision"
+      ]
+    },
+    "dispatchSnapshot": {
+      "type": "object",
+      "properties": {
+        "snapshotOid": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/dispatchCreate/properties/baseCommit"
+        },
+        "branch": {
+          "type": "string",
+          "pattern": "^aha/remote/.+$",
+          "maxLength": 250
+        }
+      },
+      "required": [
+        "snapshotOid",
+        "baseCommit",
+        "branch"
+      ]
+    },
+    "dispatchFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,79}$" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1000 }
+      },
+      "required": ["code", "message"]
+    },
+    "dispatchMessage": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "kind": { "enum": ["question", "report"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "options": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "maxLength": 1000 }
+        },
+        "outcome": { "enum": ["completed", "blocked", "failed", "escalated", "abandoned"] },
+        "attemptId": { "$ref": "#/$defs/taskControl/properties/attemptId" }
+      },
+      "additionalProperties": false,
+      "required": ["id", "kind", "text"]
+    },
+    "dispatchDeliveryError": {
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/dispatchFailure/properties/code" },
+        "message": { "$ref": "#/$defs/dispatchFailure/properties/message" },
+        "attempts": { "type": "integer", "minimum": 1 },
+        "lastAttemptAt": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false,
+      "required": ["code", "message", "attempts", "lastAttemptAt"]
+    },
+    "dispatchResidualBranches": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/dispatchSnapshot/properties/branch" }
+    },
+    "dispatchTerminalId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "taskEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dispatchTerminalId": { "$ref": "#/$defs/dispatchTerminalId" },
+        "dispatchInputPrompt": { "type": ["string", "null"], "minLength": 1, "maxLength": 500 },
+        "dispatchControl": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+            "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+            "takenOver": { "type": "boolean" },
+            "bindingRevision": { "$ref": "#/$defs/approvalRequest/properties/bindingRevision" }
+          },
+          "required": ["dispatchId","controlEpoch","takenOver","bindingRevision"]
+        },
+        "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "previousRemoteDispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+        "dispatchMessage": { "$ref": "#/$defs/dispatchMessage" },
+        "deliveryError": { "$ref": "#/$defs/dispatchDeliveryError" },
+        "residualBranches": { "$ref": "#/$defs/dispatchResidualBranches" },
+        "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
+        "deliveredFollowupIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          }
+        },
+        "snapshotOid": {
+          "$ref": "#/$defs/dispatchSnapshot/properties/snapshotOid"
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/dispatchSnapshot/properties/baseCommit"
+        },
+        "branch": {
+          "$ref": "#/$defs/dispatchSnapshot/properties/branch"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "enum": [
+            "waiting-slot",
+            "waiting-desktop",
+            "running",
+            "approval",
+            "stop-unconfirmed",
+            "stopped",
+            "reconcile",
+            "executed",
+            "delivery-pending",
+            "delivered",
+            "snapshot-ready",
+            "released",
+            "rejected",
+            "failed"
+          ]
+        },
+        "output": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 16000
+        },
+        "exitConfirmed": {
+          "type": "boolean"
+        },
+        "nativeThreadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "nativeTurnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "summary": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 24000
+            },
+            "tests": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 24000
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "maxItems": 100
+            },
+            "commit": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 40
+            },
+            "prUrl": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 2048
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 250
+            },
+            "repository": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "const": 1
+                },
+                "taskId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "attemptId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "summary": {
+                  "type": "string",
+                  "maxLength": 24000
+                },
+                "exitConfirmed": {
+                  "type": "boolean"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "maxItems": 100
+                },
+                "tests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "argv": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "maxItems": 100,
+                        "minItems": 1
+                      },
+                      "exitCode": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "output": {
+                        "type": "string",
+                        "maxLength": 16000
+                      },
+                      "source": {
+                        "enum": [
+                          "station-verifier"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "argv",
+                      "exitCode",
+                      "output",
+                      "source"
+                    ]
+                  },
+                  "maxItems": 100
+                },
+                "unresolved": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "maxItems": 100
+                },
+                "commit": {
+                  "type": "string",
+                  "maxLength": 40
+                }
+              },
+              "required": [
+                "version",
+                "taskId",
+                "attemptId",
+                "summary",
+                "exitConfirmed",
+                "files",
+                "tests",
+                "unresolved",
+                "commit"
+              ]
+            },
+            "textArtifact": {
+              "$ref": "#/$defs/textArtifactManifest"
+            },
+            "summaryKind": {
+              "enum": [
+                "preview"
+              ]
+            },
+            "scopeVersion": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "summary",
+            "tests",
+            "files",
+            "commit",
+            "prUrl",
+            "branch"
+          ]
+        },
+        "workspaceCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "turnOutcome": {
+          "enum": [
+            "completed",
+            "interrupted",
+            "failed",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "taskId",
+        "attemptId",
+        "status"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "snapshot-ready"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "snapshotOid",
+              "baseCommit",
+              "branch"
+            ],
+            "properties": {
+              "snapshotOid": {},
+              "baseCommit": {},
+              "branch": {}
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "snapshotOid"
+                  ],
+                  "properties": {
+                    "snapshotOid": {}
+                  }
+                },
+                {
+                  "required": [
+                    "baseCommit"
+                  ],
+                  "properties": {
+                    "baseCommit": {}
+                  }
+                },
+                {
+                  "required": [
+                    "branch"
+                  ],
+                  "properties": {
+                    "branch": {}
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "approvalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dispatchId": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" },
+        "controlEpoch": { "type": "integer", "minimum": 0 },
+        "bindingRevision": { "type": "integer", "minimum": 1 },
+        "deadlineAt": { "type": "integer", "minimum": 1 },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "approvalId",
+        "tool",
+        "description",
+        "supported"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "taskId",
+            "attemptId"
+          ],
+          "not": {
+            "required": [
+              "messageId"
+            ],
+            "properties": {
+              "messageId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
+          },
+          "properties": {
+            "taskId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          }
+        },
+        {
+          "required": [
+            "messageId"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "taskId"
+                ],
+                "properties": {
+                  "taskId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                }
+              },
+              {
+                "required": [
+                  "attemptId"
+                ],
+                "properties": {
+                  "attemptId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                }
+              }
+            ]
+          },
+          "properties": {
+            "messageId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          }
+        }
+      ]
+    },
+    "approvalDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        }
+      },
+      "required": [
+        "approvalId",
+        "decision"
+      ]
+    },
+    "nativeCatalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "sessionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "title": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 500
+              },
+              "projectId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "status": {
+                "enum": [
+                  "idle",
+                  "busy",
+                  "unknown",
+                  "unavailable"
+                ]
+              },
+              "permission": {
+                "enum": [
+                  "read-only",
+                  "workspace-write",
+                  "full-access"
+                ]
+              },
+              "nativeTurnId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "executionStatus": {
+                "type": "string",
+                "maxLength": 80
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 1000
+              }
+            },
+            "required": [
+              "sessionId",
+              "title",
+              "projectId",
+              "status",
+              "permission"
+            ]
+          },
+          "maxItems": 500
+        },
+        "catalogId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sessions"
+      ]
+    },
+    "nativeBind": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "operation": {
+          "enum": [
+            "bind",
+            "unbind"
+          ]
+        }
+      },
+      "required": [
+        "meetingId",
+        "deviceId",
+        "sessionId",
+        "operation"
+      ]
+    },
+    "nativeHistory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "source": {
+                "enum": [
+                  "desktop",
+                  "station"
+                ]
+              },
+              "role": {
+                "enum": [
+                  "user",
+                  "assistant",
+                  "system"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 16000
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "role",
+              "text"
+            ]
+          },
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "sessionId",
+        "messages"
+      ]
+    },
+    "messageReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "bindingRevision": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "messageId",
+        "nativeSessionId",
+        "bindingRevision"
+      ]
+    },
+    "messageEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "enum": [
+            "waiting-desktop",
+            "running",
+            "stopped",
+            "reconcile",
+            "completed",
+            "preparing",
+            "failed"
+          ]
+        },
+        "exitConfirmed": {
+          "type": "boolean"
+        },
+        "nativeTurnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "output": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "notStarted": {
+          "type": "boolean"
+        },
+        "turnOutcome": {
+          "enum": [
+            "completed",
+            "interrupted",
+            "failed",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "messageId",
+        "status"
+      ]
+    },
+    "nativeStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "meetingId",
+        "deviceId",
+        "sessionId",
+        "turnId"
+      ]
+    },
+    "nativeStopResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "controlId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "exitConfirmed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "controlId",
+        "exitConfirmed"
+      ]
+    },
+    "approvalObserved": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny",
+            "withdraw"
+          ]
+        }
+      },
+      "required": [
+        "approvalId",
+        "decision"
+      ]
+    },
+    "messageStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "wireDevice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "platform": {
+          "enum": [
+            "windows",
+            "linux",
+            "macos"
+          ]
+        },
+        "acceptingTasks": {
+          "type": "boolean"
+        },
+        "maxConcurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:ahastation:collaboration:v1#/$defs/agent"
+          },
+          "maxItems": 32
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "connectionGeneration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "peerControl": {
+          "type": "boolean"
+        },
+        "activeTasks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "draining": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "name",
+        "platform",
+        "acceptingTasks",
+        "maxConcurrency",
+        "agents",
+        "online",
+        "lastSeenAt",
+        "connectionGeneration",
+        "activeTasks",
+        "revoked"
+      ],
+      "additionalProperties": true
+    },
+    "wireProject": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repository": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/repository"
+        },
+        "repoSubdirectory": {
+          "$ref": "urn:ahastation:collaboration:v1#/$defs/subdirectory"
+        },
+        "resourceKind": {
+          "enum": [
+            "text",
+            "directory"
+          ]
+        },
+        "repositoryIdentity": {
+          "$ref": "#/$defs/repositoryIdentity"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "name"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "resourceKind"
+            ],
+            "properties": {
+              "resourceKind": {
+                "enum": [
+                  "text",
+                  "directory"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "repository": {}
+                  },
+                  "required": [
+                    "repository"
+                  ]
+                },
+                {
+                  "properties": {
+                    "repositoryIdentity": {}
+                  },
+                  "required": [
+                    "repositoryIdentity"
+                  ]
+                }
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 160
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 100
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "wireBinding": {
+      "type": "object",
+      "properties": {
+        "allowOriginApproval": { "type": "boolean" },
+        "allowRemotePush": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "projectId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "deviceId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "state": {
+          "enum": [
+            "ready",
+            "unbound",
+            "invalid",
+            "preparing"
+          ]
+        },
+        "bindingRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reasonCode": {
+          "enum": [
+            "NOT_BOUND",
+            "REVOKED",
+            "REPOSITORY_MISMATCH",
+            "PATH_NOT_AUTHORIZED",
+            "AGENT_UNAVAILABLE",
+            "CREDENTIAL_MISSING",
+            "REPOSITORY_NOT_OWNED",
+            "REPOSITORY_NOT_PRIVATE",
+            "TARGET_EXISTS",
+            "PREPARE_FAILED"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "schemaVersion",
+        "projectId",
+        "deviceId",
+        "state",
+        "bindingRevision"
+      ],
+      "additionalProperties": true
+    },
+    "wireMeeting": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 32
+        },
+        "autoApprovePlan": {
+          "type": "boolean"
+        },
+        "autoAssign": {
+          "type": "boolean"
+        },
+        "hostAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "coordinatorDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "planApproved": {
+          "type": "boolean"
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/taskCreate"
+          }
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "participants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "deviceId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "agentId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "executionCandidate": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deviceId",
+              "agentId"
+            ]
+          },
+          "maxItems": 64
+        },
+        "mainProjectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "hostAuthority": {
+          "enum": [
+            "original-orchestrator",
+            "legacy-shared"
+          ]
+        },
+        "mainBaseCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "planBrief": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "goal": {
+              "type": "string",
+              "maxLength": 4000
+            },
+            "approach": {
+              "type": "string",
+              "maxLength": 20000
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 20000
+                  },
+                  "taskId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                },
+                "required": [
+                  "title",
+                  "detail"
+                ]
+              },
+              "maxItems": 50
+            },
+            "risks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            },
+            "openQuestions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "goal",
+            "steps",
+            "risks",
+            "openQuestions"
+          ]
+        },
+        "previousHostAuthority": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "planVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planDecisionVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "planProtocol": {
+          "const": "stability-v1"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "title",
+        "members",
+        "autoApprovePlan",
+        "autoAssign",
+        "coordinatorDeviceId",
+        "planApproved",
+        "plan",
+        "accepted"
+      ],
+      "additionalProperties": true
+    },
+    "wireMessage": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/wireMessageMeeting"
+        },
+        {
+          "$ref": "#/$defs/wireMessageDispatch"
+        }
+      ]
+    },
+    "wireMessageDispatch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/revision"
+        },
+        "text": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/text"
+        },
+        "sourceDeviceId": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/sourceDeviceId"
+        },
+        "targetDeviceId": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/targetDeviceId"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/wireMessageMeeting/properties/createdAt"
+        },
+        "route": {
+          "const": "notice"
+        },
+        "projectId": {
+          "$ref": "#/$defs/dispatchCreate/properties/projectId"
+        },
+        "taskId": {
+          "$ref": "#/$defs/taskControl/properties/taskId"
+        },
+        "attemptId": {
+          "$ref": "#/$defs/taskControl/properties/attemptId"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "text",
+        "sourceDeviceId",
+        "targetDeviceId",
+        "createdAt",
+        "route",
+        "projectId",
+        "taskId",
+        "attemptId"
+      ],
+      "not": {
+        "required": [
+          "meetingId"
+        ],
+        "properties": {
+          "meetingId": {}
+        }
+      }
+    },
+    "wireMessageMeeting": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24000
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "replyTo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sourceDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "route": {
+          "enum": [
+            "host",
+            "native",
+            "agent",
+            "task",
+            "control",
+            "notice"
+          ]
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "executionStatus": {
+          "enum": [
+            "received",
+            "waiting-desktop",
+            "running",
+            "reconcile",
+            "stopped",
+            "completed",
+            "preparing",
+            "failed"
+          ]
+        },
+        "stopRequested": {
+          "type": "boolean"
+        },
+        "exitConfirmed": {
+          "type": "boolean"
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/repositoryRelativePath"
+                },
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "repository",
+              "commit",
+              "paths"
+            ]
+          },
+          "maxItems": 100
+        },
+        "targetAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "request": {
+          "$ref": "#/$defs/meetingRequest"
+        },
+        "consultation": {
+          "type": "boolean"
+        },
+        "consultationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "turnOutcome": {
+          "enum": [
+            "completed",
+            "interrupted",
+            "failed",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "meetingId",
+        "text",
+        "sourceDeviceId",
+        "route",
+        "createdAt"
+      ],
+      "additionalProperties": true
+    },
+    "wireTask": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/wireTaskMeeting"
+        },
+        {
+          "$ref": "#/$defs/wireTaskDispatch"
+        }
+      ]
+    },
+    "wireTaskDispatch": {
+      "type": "object",
+      "properties": {
+        "dispatchTerminalId": { "$ref": "#/$defs/dispatchTerminalId" },
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+        "takenOver": { "type": "boolean" },
+        "stopReason": { "enum": ["requested", "authorization-revoked"] },
+        "id": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/id"
+        },
+        "revision": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/revision"
+        },
+        "title": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/title"
+        },
+        "objective": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/objective"
+        },
+        "targetDeviceId": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/targetDeviceId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/agentId"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/dependencies"
+        },
+        "inputs": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/inputs"
+        },
+        "attemptId": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/attemptId"
+        },
+        "stopRequested": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/stopRequested"
+        },
+        "continueAllowed": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/continueAllowed"
+        },
+        "pendingFollowups": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/pendingFollowups"
+        },
+        "evidence": {
+          "$ref": "#/$defs/wireTaskMeeting/properties/evidence"
+        },
+        "remoteDispatchId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "remoteDispatchAncestors": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/taskEvent/properties/remoteDispatchId" }
+        },
+        "dispatchMessages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/dispatchMessage" }
+        },
+        "dispatchInputPrompt": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "deliveryError": { "$ref": "#/$defs/dispatchDeliveryError" },
+        "residualBranches": { "$ref": "#/$defs/dispatchResidualBranches" },
+        "dispatchFailure": { "$ref": "#/$defs/dispatchFailure" },
+        "sourceDeviceId": {
+          "$ref": "#/$defs/dispatchCreate/properties/targetDeviceId"
+        },
+        "projectId": {
+          "$ref": "#/$defs/dispatchCreate/properties/projectId"
+        },
+        "resource": {
+          "const": "repository"
+        },
+        "status": {
+          "enum": [
+            "offered",
+            "received",
+            "waiting-slot",
+            "waiting-desktop",
+            "running",
+            "approval",
+            "stop-unconfirmed",
+            "stopped",
+            "reconcile",
+            "executed",
+            "delivery-pending",
+            "delivered",
+            "accepted",
+            "snapshot-ready",
+            "released",
+            "rejected",
+            "failed"
+          ]
+        },
+        "task": {
+          "$ref": "#/$defs/dispatchCreate/properties/task"
+        },
+        "taskTitle": {
+          "$ref": "#/$defs/dispatchCreate/properties/taskTitle"
+        },
+        "role": {
+          "$ref": "#/$defs/dispatchCreate/properties/role"
+        },
+        "model": {
+          "$ref": "#/$defs/dispatchCreate/properties/model"
+        },
+        "effort": {
+          "$ref": "#/$defs/dispatchCreate/properties/effort"
+        },
+        "taskContext": {
+          "$ref": "#/$defs/dispatchCreate/properties/taskContext"
+        },
+        "taskVersion": {
+          "$ref": "#/$defs/dispatchCreate/properties/taskVersion"
+        },
+        "baseCommit": {
+          "$ref": "#/$defs/dispatchCreate/properties/baseCommit"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "releaseRequested": {
+          "type": "boolean"
+        },
+        "snapshots": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/dispatchSnapshot"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "title",
+        "objective",
+        "targetDeviceId",
+        "agentId",
+        "dependencies",
+        "inputs",
+        "attemptId",
+        "stopRequested",
+        "continueAllowed",
+        "pendingFollowups",
+        "evidence",
+        "sourceDeviceId",
+        "projectId",
+        "resource",
+        "status"
+      ],
+      "not": {
+        "required": [
+          "meetingId"
+        ],
+        "properties": {
+          "meetingId": {}
+        }
+      }
+    },
+    "wireTaskMeeting": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128000
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "resource": {
+          "enum": [
+            "text",
+            "directory",
+            "repository",
+            "native"
+          ]
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "baseCommit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "permission": {
+          "enum": [
+            "read-only",
+            "workspace-write",
+            "full-access"
+          ]
+        },
+        "nativeSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "maxItems": 100
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "commit": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{40}$"
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/repositoryRelativePath"
+                },
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "repository",
+              "commit",
+              "paths"
+            ]
+          },
+          "maxItems": 100
+        },
+        "parentTaskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "enum": [
+            "offered",
+            "received",
+            "waiting-slot",
+            "waiting-desktop",
+            "running",
+            "approval",
+            "stop-unconfirmed",
+            "stopped",
+            "reconcile",
+            "executed",
+            "delivery-pending",
+            "delivered",
+            "accepted"
+          ]
+        },
+        "stopRequested": {
+          "type": "boolean"
+        },
+        "continueAllowed": {
+          "type": "boolean"
+        },
+        "pendingFollowups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 24000
+              },
+              "delivered": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "text",
+              "delivered"
+            ]
+          }
+        },
+        "evidence": {
+          "type": "array"
+        },
+        "nativeThreadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "nativeTurnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "exitConfirmed": {
+          "type": "boolean"
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "summary": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 24000
+            },
+            "tests": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 24000
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "maxItems": 100
+            },
+            "commit": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 40
+            },
+            "prUrl": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 2048
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 250
+            },
+            "repository": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "const": 1
+                },
+                "taskId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "attemptId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "summary": {
+                  "type": "string",
+                  "maxLength": 24000
+                },
+                "exitConfirmed": {
+                  "type": "boolean"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 1024
+                  },
+                  "maxItems": 100
+                },
+                "tests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "argv": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "maxItems": 100,
+                        "minItems": 1
+                      },
+                      "exitCode": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "output": {
+                        "type": "string",
+                        "maxLength": 16000
+                      },
+                      "source": {
+                        "enum": [
+                          "station-verifier"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "argv",
+                      "exitCode",
+                      "output",
+                      "source"
+                    ]
+                  },
+                  "maxItems": 100
+                },
+                "unresolved": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "maxItems": 100
+                },
+                "commit": {
+                  "type": "string",
+                  "maxLength": 40
+                }
+              },
+              "required": [
+                "version",
+                "taskId",
+                "attemptId",
+                "summary",
+                "exitConfirmed",
+                "files",
+                "tests",
+                "unresolved",
+                "commit"
+              ]
+            },
+            "textArtifact": {
+              "$ref": "#/$defs/textArtifactManifest"
+            },
+            "summaryKind": {
+              "enum": [
+                "preview"
+              ]
+            },
+            "scopeVersion": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "summary",
+            "tests",
+            "files",
+            "commit",
+            "prUrl",
+            "branch"
+          ]
+        },
+        "planTaskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "acceptanceCriteria": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "verification": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "manual"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "command"
+                      },
+                      "argv": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "maxItems": 100,
+                        "minItems": 1
+                      },
+                      "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 1000,
+                        "maximum": 600000
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "argv"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "description",
+              "verification"
+            ]
+          },
+          "maxItems": 100
+        },
+        "turnOutcome": {
+          "enum": [
+            "completed",
+            "interrupted",
+            "failed",
+            "unknown"
+          ]
+        },
+        "verificationBinding": {
+          "type": "object",
+          "properties": {
+            "attemptId": {
+              "type": "string"
+            },
+            "deliveryHash": {
+              "type": "string"
+            },
+            "reviewed": {
+              "type": "boolean"
+            },
+            "evidence": {
+              "type": "string"
+            }
+          }
+        },
+        "scopeVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scopeHistory": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "scopeRevisionRequest": {
+          "type": "object"
+        },
+        "attemptInstructions": {
+          "type": "string",
+          "maxLength": 48000
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "meetingId",
+        "title",
+        "objective",
+        "targetDeviceId",
+        "agentId",
+        "resource",
+        "permission",
+        "dependencies",
+        "inputs",
+        "attemptId",
+        "status",
+        "stopRequested",
+        "continueAllowed",
+        "pendingFollowups",
+        "evidence"
+      ],
+      "additionalProperties": true
+    },
+    "wireApproval": {
+      "type": "object",
+      "properties": {
+        "dispatchId": { "$ref": "#/$defs/approvalRequest/properties/dispatchId" },
+        "controlEpoch": { "$ref": "#/$defs/approvalRequest/properties/controlEpoch" },
+        "bindingRevision": { "$ref": "#/$defs/approvalRequest/properties/bindingRevision" },
+        "deadlineAt": { "$ref": "#/$defs/approvalRequest/properties/deadlineAt" },
+        "invalidated": { "type": "boolean" },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "approvalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "effectiveDecision": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "approvalId",
+        "tool",
+        "description",
+        "supported"
+      ],
+      "additionalProperties": true,
+      "oneOf": [
+        {
+          "required": [
+            "taskId",
+            "attemptId"
+          ],
+          "not": {
+            "required": [
+              "messageId"
+            ],
+            "properties": {
+              "messageId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
+          },
+          "properties": {
+            "taskId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "attemptId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          }
+        },
+        {
+          "required": [
+            "messageId"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "taskId"
+                ],
+                "properties": {
+                  "taskId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                }
+              },
+              {
+                "required": [
+                  "attemptId"
+                ],
+                "properties": {
+                  "attemptId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                }
+              }
+            ]
+          },
+          "properties": {
+            "messageId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          }
+        }
+      ]
+    },
+    "wireNative": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "enum": [
+            "idle",
+            "busy",
+            "unknown",
+            "unavailable"
+          ]
+        },
+        "permission": {
+          "enum": [
+            "read-only",
+            "workspace-write",
+            "full-access"
+          ]
+        },
+        "nativeTurnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "executionStatus": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "sessionId",
+        "title",
+        "projectId",
+        "status",
+        "permission",
+        "deviceId"
+      ],
+      "additionalProperties": true
+    },
+    "wireHistory": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nativeMessageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "firstSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "source": {
+          "enum": [
+            "desktop",
+            "station"
+          ]
+        },
+        "role": {
+          "enum": [
+            "user",
+            "assistant",
+            "system"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 16000
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "nativeMessageId",
+        "deviceId",
+        "sessionId",
+        "meetingId",
+        "firstSeq",
+        "source",
+        "role",
+        "text"
+      ],
+      "additionalProperties": true
+    },
+    "wireNativecontrol": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "turnId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "enum": [
+            "requested",
+            "stopped",
+            "unconfirmed"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "meetingId",
+        "deviceId",
+        "sessionId",
+        "turnId",
+        "status"
+      ],
+      "additionalProperties": true
+    },
+    "wireSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "entities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "device": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireDevice"
+              }
+            },
+            "project": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireProject"
+              }
+            },
+            "binding": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireBinding"
+              }
+            },
+            "meeting": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireMeeting"
+              }
+            },
+            "message": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireMessage"
+              }
+            },
+            "task": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireTask"
+              }
+            },
+            "approval": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireApproval"
+              }
+            },
+            "native": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireNative"
+              }
+            },
+            "history": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireHistory"
+              }
+            },
+            "nativecontrol": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/wireNativecontrol"
+              }
+            }
+          },
+          "required": [
+            "device",
+            "project",
+            "binding",
+            "meeting",
+            "message",
+            "task",
+            "approval",
+            "native",
+            "history",
+            "nativecontrol"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "maxItems": 32
+        },
+        "iceServers": { "$ref": "#/$defs/iceServers" }
+      },
+      "required": [
+        "protocol",
+        "cursor",
+        "entities"
+      ]
+    },
+    "wireEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "device"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireDevice"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "project"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireProject"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "binding"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireBinding"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "meeting"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireMeeting"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "message"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireMessage"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "task"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireTask"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "approval"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireApproval"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "native"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireNative"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "history"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireHistory"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protocol": {
+              "const": 2
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "kind": {
+              "const": "nativecontrol"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "occurredAt": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "value": {
+              "$ref": "#/$defs/wireNativecontrol"
+            }
+          },
+          "required": [
+            "protocol",
+            "seq",
+            "eventId",
+            "kind",
+            "id",
+            "revision",
+            "occurredAt",
+            "value"
+          ]
+        }
+      ]
+    },
+    "meetingResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "prUrl": {
+          "type": "string",
+          "pattern": "^https://github[.]com/[^/]+/[^/]+/pull/[0-9]+$",
+          "maxLength": 2048
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        }
+      },
+      "required": [
+        "meetingId",
+        "prUrl",
+        "commit"
+      ]
+    },
+    "meetingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "operation": {
+          "enum": [
+            "configure",
+            "stop-host"
+          ]
+        },
+        "changes": {
+          "$ref": "#/$defs/meetingUpdate"
+        }
+      },
+      "required": [
+        "meetingId",
+        "operation"
+      ]
+    },
+    "planReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/taskCreate"
+          },
+          "maxItems": 64
+        },
+        "brief": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "goal": {
+              "type": "string",
+              "maxLength": 4000
+            },
+            "approach": {
+              "type": "string",
+              "maxLength": 20000
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 20000
+                  },
+                  "taskId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                },
+                "required": [
+                  "title",
+                  "detail"
+                ]
+              },
+              "maxItems": 50
+            },
+            "risks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            },
+            "openQuestions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "goal",
+            "steps",
+            "risks",
+            "openQuestions"
+          ]
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "expectedPlanVersion": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "meetingId",
+        "tasks",
+        "approved"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "expectedRevision"
+          ],
+          "properties": {
+            "expectedRevision": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "required": [
+            "expectedPlanVersion"
+          ],
+          "properties": {
+            "expectedPlanVersion": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "meetingMigrate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "meetingId",
+        "expectedRevision"
+      ]
+    },
+    "messageRetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "messageSubmissionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "found": {
+          "type": "boolean"
+        },
+        "value": {
+          "$ref": "#/$defs/wireMessage"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "found"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "found": {
+                "const": true
+              }
+            },
+            "required": [
+              "found"
+            ]
+          },
+          "then": {
+            "required": [
+              "value"
+            ],
+            "properties": {
+              "value": {
+                "$ref": "#/$defs/wireMessage"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "textArtifactManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "artifactId": {
+          "type": "string",
+          "pattern": "^[0-9a-f-]{36}$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "attemptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "mediaType": {
+          "const": "text/plain;charset=utf-8"
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777216
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "chunkSize": {
+          "const": 32768
+        },
+        "chunkCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 512
+        },
+        "contentComplete": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "uploading",
+            "complete",
+            "partial"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "artifactId",
+        "taskId",
+        "attemptId",
+        "mediaType",
+        "byteLength",
+        "sha256",
+        "chunkSize",
+        "chunkCount",
+        "contentComplete"
+      ]
+    },
+    "textArtifactChunkUpload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "type": "string",
+          "maxLength": 43692,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "data",
+        "sha256"
+      ]
+    },
+    "textArtifactChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "type": "string",
+          "maxLength": 43692,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 511
+        }
+      },
+      "required": [
+        "data",
+        "sha256",
+        "index"
+      ]
+    },
+    "textArtifactStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "manifest": {
+          "$ref": "#/$defs/textArtifactManifest"
+        },
+        "missing": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 512,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 511
+          }
+        }
+      },
+      "required": [
+        "manifest",
+        "missing"
+      ]
+    },
+    "repositoryRelativePath": {
+      "type": "string",
+      "description": "Canonical repository-relative path: no empty, dot or .git segments; no drive, colon, backslash or NUL on any platform.",
+      "pattern": "^(?!(?:[^/]+/)*(?:[.]{1,2}|[.][gG][iI][tT])(?:/|(?![\\s\\S])))[^/\\\\:\\u0000]+(?:/[^/\\\\:\\u0000]+)*(?![\\s\\S])",
+      "maxLength": 1024
+    },
+    "repositoryIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "enum": [
+            "github",
+            "none"
+          ]
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+        },
+        "initialCommit": {
+          "type": "string",
+          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "objectFormat": {
+          "enum": [
+            "sha1",
+            "sha256"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "initialCommit",
+        "objectFormat"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "provider": {
+                "const": "github"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "owner",
+              "repo"
+            ],
+            "properties": {
+              "owner": {},
+              "repo": {}
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "owner": {}
+                  },
+                  "required": [
+                    "owner"
+                  ]
+                },
+                {
+                  "properties": {
+                    "repo": {}
+                  },
+                  "required": [
+                    "repo"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "objectFormat": {
+                "const": "sha1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "initialCommit": {
+                "minLength": 40,
+                "maxLength": 40,
+                "type": "string"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "initialCommit": {
+                "minLength": 64,
+                "maxLength": 64,
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "projectAlias": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "source": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9._-]{0,63}$"
+        },
+        "legacyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\\\u0000-\\u001f]+$"
+        }
+      },
+      "required": [
+        "projectId",
+        "source",
+        "legacyId"
+      ]
+    },
+    "projectResolve": {
+      "oneOf": [
+        { "$ref": "#/$defs/projectResolveAlias" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repositoryIdentity": { "$ref": "#/$defs/repositoryIdentity" }
+          },
+          "required": ["repositoryIdentity"]
+        }
+      ]
+    },
+    "projectResolveAlias": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9._-]{0,63}$"
+        },
+        "legacyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^(?!/)(?![A-Za-z]:)[^\\\\\\u0000-\\u001f]+$"
+        }
+      },
+      "required": [
+        "source",
+        "legacyId"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "device.register"
+        },
+        "payload": {
+          "$ref": "#/$defs/deviceRegister"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "device.update"
+        },
+        "payload": {
+          "$ref": "#/$defs/deviceUpdate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "device.revoke"
+        },
+        "payload": {
+          "$ref": "#/$defs/deviceRevoke"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "project.create"
+        },
+        "payload": {
+          "$ref": "#/$defs/projectCreate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "binding.report"
+        },
+        "payload": {
+          "$ref": "#/$defs/bindingReport"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "meeting.create"
+        },
+        "payload": {
+          "$ref": "#/$defs/meetingCreate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "meeting.update"
+        },
+        "payload": {
+          "$ref": "#/$defs/meetingUpdate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "message.send"
+        },
+        "payload": {
+          "$ref": "#/$defs/message"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "plan.propose"
+        },
+        "payload": {
+          "$ref": "#/$defs/plan"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "plan.decide"
+        },
+        "payload": {
+          "$ref": "#/$defs/planDecision"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "task.create"
+        },
+        "payload": {
+          "$ref": "#/$defs/taskCreate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "dispatch.create"
+        },
+        "payload": {
+          "$ref": "#/$defs/dispatchCreate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": { "const": 2 },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "action": { "const": "dispatch.cancel" },
+        "payload": { "$ref": "#/$defs/dispatchCancel" }
+      },
+      "required": ["protocol", "requestId", "action", "payload"]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "task.control"
+        },
+        "payload": {
+          "$ref": "#/$defs/taskControl"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "task.receipt"
+        },
+        "payload": {
+          "$ref": "#/$defs/receipt"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "task.event"
+        },
+        "payload": {
+          "$ref": "#/$defs/taskEvent"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "approval.request"
+        },
+        "payload": {
+          "$ref": "#/$defs/approvalRequest"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "approval.decide"
+        },
+        "payload": {
+          "$ref": "#/$defs/approvalDecision"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "native.catalog"
+        },
+        "payload": {
+          "$ref": "#/$defs/nativeCatalog"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "native.bind"
+        },
+        "payload": {
+          "$ref": "#/$defs/nativeBind"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "native.history"
+        },
+        "payload": {
+          "$ref": "#/$defs/nativeHistory"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "message.receipt"
+        },
+        "payload": {
+          "$ref": "#/$defs/messageReceipt"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "message.event"
+        },
+        "payload": {
+          "$ref": "#/$defs/messageEvent"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "native.stop"
+        },
+        "payload": {
+          "$ref": "#/$defs/nativeStop"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "native.stop-result"
+        },
+        "payload": {
+          "$ref": "#/$defs/nativeStopResult"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "approval.observed"
+        },
+        "payload": {
+          "$ref": "#/$defs/approvalObserved"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "message.stop"
+        },
+        "payload": {
+          "$ref": "#/$defs/messageStop"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "meeting.result"
+        },
+        "payload": {
+          "$ref": "#/$defs/meetingResult"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "meeting.request"
+        },
+        "payload": {
+          "$ref": "#/$defs/meetingRequest"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "plan.review"
+        },
+        "payload": {
+          "$ref": "#/$defs/planReview"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "meeting.migrate"
+        },
+        "payload": {
+          "$ref": "#/$defs/meetingMigrate"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "message.retry"
+        },
+        "payload": {
+          "$ref": "#/$defs/messageRetry"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "project.alias"
+        },
+        "payload": {
+          "$ref": "#/$defs/projectAlias"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "project.resolve"
+        },
+        "payload": {
+          "$ref": "#/$defs/projectResolve"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "stream.subscribe"
+        },
+        "payload": {
+          "$ref": "#/$defs/streamSubscribe"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "stream.unsubscribe"
+        },
+        "payload": {
+          "$ref": "#/$defs/streamUnsubscribe"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "peer.signal"
+        },
+        "payload": {
+          "$ref": "#/$defs/peerSignal"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": 2
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "action": {
+          "const": "device.metrics"
+        },
+        "payload": {
+          "$ref": "#/$defs/deviceMetrics"
+        }
+      },
+      "required": [
+        "protocol",
+        "requestId",
+        "action",
+        "payload"
+      ]
+    }
+  ]
+}

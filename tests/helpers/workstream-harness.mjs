@@ -61,9 +61,11 @@ export class McpToolError extends Error {
 }
 
 /** A minimal MCP stdio client for `agent-mcp-server.cjs` (Workstream plane). */
-export function startMcp(credentials) {
+export function startMcp(credentials, mode = 'workstream') {
   const child = spawn(process.execPath, [WS_MCP_SERVER], {
-    env: { ...process.env, AHA_WS_URL: credentials.url, AHA_WS_TOKEN: credentials.token },
+    env: mode === 'swarm'
+      ? { ...process.env, AHA_SWARM_URL: credentials.url, AHA_SWARM_TOKEN: credentials.token }
+      : { ...process.env, AHA_WS_URL: credentials.url, AHA_WS_TOKEN: credentials.token },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -93,6 +95,7 @@ export function startMcp(credentials) {
     async call(name, args = {}) {
       const msg = await rpc('tools/call', { name, arguments: args });
       const text = msg.result.content[0].text;
+      if (msg.result.isError && mode === 'swarm') throw new Error(text);
       if (msg.result.isError) throw new McpToolError(JSON.parse(text));
       return JSON.parse(text);
     },

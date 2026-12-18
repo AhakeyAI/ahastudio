@@ -96,6 +96,32 @@ test('a Swarm is one set of Workstream records: session in swarms, members as ag
   reopened.store.close();
 });
 
+test('remote mesh identity, revoked permissions and per-turn receipts survive restart', async (t) => {
+  const env = setup(t);
+  const { store, mesh } = env.open();
+  mesh.insertSession(session('sw_remote'));
+  const remote = member('swm_remote', 'sw_remote', 'working', {
+    remoteTaskId: 'remote-task', remoteReceiptKeys: ['first'],
+  });
+  mesh.insertMember(remote);
+  mesh.runMutation(() => {
+    remote.remotePermissionRevoked = true;
+    remote.remoteReceiptKeys = [...remote.remoteReceiptKeys, 'second'];
+  });
+  assert.equal(store.getAgent(env.defId, remote.id).remotePermissionRevoked, true);
+  await store.flushDurable();
+  store.close();
+
+  const reopened = env.open();
+  const back = reopened.mesh.getMember(remote.id);
+  assert.equal(back.remoteTaskId, 'remote-task');
+  assert.equal(back.state, 'working');
+  assert.equal(back.lastOutcomeUnknown, false);
+  assert.equal(back.remotePermissionRevoked, true);
+  assert.deepEqual(back.remoteReceiptKeys, ['first', 'second']);
+  reopened.store.close();
+});
+
 test('the legacy swarm-state.json is imported read-only once; an old bridge mirror merges into the member', async (t) => {
   const env = setup(t);
   // An older build mirrored the nested member into the Feature Workstream and projected one post.

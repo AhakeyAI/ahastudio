@@ -7,6 +7,7 @@ import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 export type SwarmSessionView = Omit<SwarmSession, 'peerWakeCounts'> & { lastSeq: number };
 
 export interface SwarmMemberView {
+  remoteTaskId?: string;
   id: string;
   name: string;
   roleKind: SwarmMember['roleKind'];
@@ -72,6 +73,7 @@ export function memberView(service: SwarmService, member: SwarmMember, timelineH
     policy: session ? effectiveMemberPolicy(session, member) : member.readOnly ? 'read-only' : 'workspace-write',
     tier: session ? memberTier(session, member) : member.readOnly ? 'read-only' : 'ask',
     id: member.id, name: member.name, roleKind: member.roleKind, state: service.liveState(member), cliId: member.cliId,
+    ...(member.remoteTaskId ? { remoteTaskId: member.remoteTaskId } : {}),
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,
     pendingWakes: member.pendingWakeSeqs.length,

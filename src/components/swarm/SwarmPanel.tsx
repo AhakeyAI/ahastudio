@@ -59,14 +59,14 @@ export function pickSwarm(swarms: readonly SwarmSummaryView[], opts: { requested
   }
   if (opts.sessionId) {
     const bound = swarms.find((s) => s.coordinatorSessionId === opts.sessionId);
-    if (bound) return bound;
+    return bound ?? null;
   }
   if (opts.cwd) {
     const cwd = normalizePath(opts.cwd);
     const local = swarms.find((s) => cwd === normalizePath(s.repoRootPath) || cwd.startsWith(`${normalizePath(s.repoRootPath)}/`));
     if (local) return local;
   }
-  return swarms[0] ?? null;
+  return null;
 }
 
 interface SubbarTab<T extends string> {
@@ -164,6 +164,7 @@ export function SwarmPanel({
   cwd,
   activeSessionId,
   requestedSwarmId,
+  onBackToWorkstreams,
   activeTab,
   onActiveTabChange,
   workstreamRequest,
@@ -179,6 +180,7 @@ export function SwarmPanel({
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
+  onBackToWorkstreams?: () => void;
   activeTab?: SwarmPanelTab;
   onActiveTabChange?: (tab: SwarmPanelTab) => void;
   workstreamRequest?: WorkstreamPanelRequest | null;
@@ -193,16 +195,23 @@ export function SwarmPanel({
 }) {
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
 
-  // Preserve pure S2 4-tab view when Workstreams are disabled (`workstreamsEnabled === false`).
+  const nested = requestedSwarmId && wsState.snapshot?.workstreams.some(ws =>
+    ws.swarmSessionIds.includes(requestedSwarmId));
+  const standalone = Boolean(requestedSwarmId && !nested);
+
+  // Preserve the Swarm view for explicit stand-alone requests and when Workstreams are disabled.
   if (!wsState.loaded) {
     return <div className="swarm-panel"><div className="swarm-empty">Loading workstream…</div></div>;
   }
-  if (!wsState.available) {
+  if (!wsState.available || standalone) {
     return (
       <S2SwarmPanel
+        key={requestedSwarmId ?? 'default'}
         cwd={cwd}
         activeSessionId={activeSessionId}
         requestedSwarmId={requestedSwarmId}
+        activeTab={wsState.available ? activeTab : undefined}
+        onBack={standalone && wsState.available ? onBackToWorkstreams : undefined}
         onOpenMember={onOpenMember}
         onNotify={onNotify}
       />
@@ -409,7 +418,7 @@ function WorkstreamFusedPanel({
 
   const tasks = activeSpace?.tasks ?? [];
   const unreadableTasks = activeSpace?.unreadableTasks ?? [];
-  const agents = activeSpace?.agents ?? [];
+  const agents = activeSpace?.agents.filter(agent => agent.workstreamId === activeWorkstreamId) ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
   const readOnly = Boolean(activeSpace?.readOnly);
@@ -587,21 +596,28 @@ function WorkstreamFusedPanel({
   );
 }
 
-/** Pure S2 4-tab Swarm panel preserved verbatim for `workstreamsEnabled === false` rollback mode. */
+/** Four-tab view for a standalone Swarm. */
 function S2SwarmPanel({
-  cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
+  cwd, activeSessionId, requestedSwarmId, onBack, onOpenMember, onNotify, activeTab,
 }: {
+  activeTab?: SwarmPanelTab;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
+  onBack?: () => void;
   onOpenMember: (swarmId: string, memberId: string) => void;
   onNotify?: (message: string) => void;
 }) {
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [chosen, setChosen] = useState<string | null>(null);
-  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>('overview');
+  const [legacyTab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>(requestedSwarmId ? 'members' : 'overview');
+  const tab = activeTab === 'docs' ? 'overview' : activeTab ?? legacyTab;
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
-  const current = pickSwarm(state.swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
+  const sessions = state.swarms.filter(s => requestedSwarmId ? s.id === requestedSwarmId :
+    activeSessionId ? s.coordinatorSessionId === activeSessionId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
+  const current = requestedSwarmId && !chosen
+    ? sessions.find(s => s.id === requestedSwarmId)
+    : pickSwarm(sessions, { requested: chosen, sessionId: activeSessionId, cwd });
   const swarmId = current?.id ?? null;
   useEffect(() => (swarmId ? swarmClient.watch(swarmId) : undefined), [swarmId]);
   const detail = swarmId ? state.details[swarmId] : undefined;
@@ -638,20 +654,25 @@ function S2SwarmPanel({
     { id: 'graph', label: '图谱' },
   ];
 
+  const controls = (
+    <>
+      {onBack && <button type="button" className="swarm-link" onClick={onBack}>Workstream</button>}
+      {sessions.length > 1 && (
+        <SwarmSwitcher
+          items={sessions.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+          currentId={current.id}
+          onChoose={setChosen}
+          label="切换 Swarm"
+        />
+      )}
+      <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
+      <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
+    </>
+  );
   return (
-    <div className="swarm-panel">
-      <PanelSubbar tabs={tabs} active={tab} onSelect={setTab} label="Swarm 视图">
-        {state.swarms.length > 1 && (
-          <SwarmSwitcher
-            items={state.swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
-            currentId={current.id}
-            onChoose={setChosen}
-            label="切换 Swarm"
-          />
-        )}
-        <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
-        <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
-      </PanelSubbar>
+    <div className={activeTab ? 'swarm-panel ws-fused-panel' : 'swarm-panel'}>
+      {activeTab ? <div className="swarm-subbar">{controls}</div> :
+        <PanelSubbar tabs={tabs} active={legacyTab} onSelect={setTab} label="Swarm 视图">{controls}</PanelSubbar>}
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}

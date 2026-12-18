@@ -15,7 +15,30 @@ export interface VoiceLockEnrollState {
 }
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
+export interface CollaborationSettingsView {
+  storage?: ReturnType<import('../electron/collaboration/storage').CollaborationStorage['view']>;
+  receivedTasks?: { attempt: string; peer: boolean; protectedResult: boolean; occupied: boolean; releaseRequested: boolean; project: string;
+    id: string; title: string; status: string; source: string; delivered: number; error?: string }[];
+  pendingResults?: { id: string; attempt: string; name: string; recovery?: string; saved?: boolean; waitingDirect?: boolean }[];
+  remoteDevices: ReturnType<import('../electron/collaboration/remote-swarm-dispatch').RemoteSwarmDispatch['listDevices']>;
+  autoPrepare: import('../electron/collaboration/state').AutoPrepareSettings;
+  status: { connected: boolean; deviceId?: string; account?: { hubUrl: string; ownerId: string };
+    loginRequired?: 'sign-in' | 'register'; hubUnreachable?: boolean };
+  configuredHubUrl?: string;
+  acceptingTasks: boolean;
+  maxConcurrency: number;
+  maxLocalWorkers: number;
+  projects: {
+    projectId: string;
+    name: string;
+    canonicalUrl: string;
+    provider?: 'none' | 'github';
+    preparation?: import('../electron/collaboration/configuration').CollaborationProjectView['preparation'];
+    binding?: { path: string; authorized: boolean; allowRemotePush: boolean; allowOriginApproval: boolean; revision: number; pending: boolean };
+  }[];
+}
+
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
 
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
@@ -570,6 +593,57 @@ export interface VibeMeetApi {
 
   requestMicPermission: () => Promise<boolean>;
 
+  systemMetrics: {
+    setSubscribed: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
+    setDetailActive: (input: boolean | { enabled: boolean; targetId?: string }) => Promise<{ ok: boolean; error?: string }>;
+    onUpdate: (cb: (snapshot: import("../electron/system-metrics").SystemMetricsSnapshot) => void) => () => void;
+  };
+
+  collaboration: {
+    setRepositoryDirectory(cwd: string | null): Promise<void>;
+    getRepositorySetup(cwd: string): Promise<{
+      suggestedName: string;
+      publication?: import('../electron/collaboration/repository-creation').RepositoryPublication;
+    } | null>;
+    createPrivateRepository(input: { cwd: string } & ({ name: string } | { resume: true })): Promise<
+      { ok: true; status: 'cancelled' | 'created' | 'pushed'; url?: string } | { ok: false; error: string }
+    >;
+    prepareLocalProject(): Promise<CollaborationSettingsView>;
+    storage(input: { action: 'choose' | 'default' | 'open' | 'usage'; index?: number }):
+      Promise<{ root: string; sizes: Record<string, number> } | undefined>;
+    reviewRoot(): Promise<string[]>;
+    cleanReviews(input: { dispatchId: string; attemptId: string; oid: string }):
+      Promise<{ removed: number; kept: number } | { error: string } | undefined>;
+    resolveReview(input: { dispatchId: string; attemptId: string; oid: string; file?: string }):
+      Promise<{ rootPath: string; relativePath?: string } | { error: string }>;
+    listRemoteTasks(): Promise<ReturnType<typeof import('../electron/collaboration/remote-task-view').listOutgoingTasks>>;
+    controlRemoteWorker(input: { dispatchId: string; attemptId: string } & ({ operation: 'recover'; token: string } |
+      { operation: 'stop' | 'release' } |
+      { operation: 'supplement'; text: string })): Promise<{ ok: boolean; error?: string }>;
+    getRemoteDeviceName(dispatchId: string): Promise<string | undefined>;
+    watchDeviceMetrics(input: { dispatchId: string; attemptId: string; detailActive: boolean } | null): Promise<void>;
+    latestDeviceMetrics(deviceId: string): Promise<{ receivedAt: number; snapshot:
+      import('../electron/collaboration/protocol.js').DeviceMetricsSnapshot } | undefined>;
+    getRemoteWorkerView(dispatchId: string, synchronize?: boolean): Promise<import('../electron/collaboration/peer-worker-runtime.js').RemoteWorkerView>;
+    replyRemoteWorker(dispatchId: string, reply: import('../electron/collaboration/peer-worker-runtime.js').RuntimeReply): Promise<{ ok: boolean; error?: string }>;
+    openTerminalView(dispatchId: string, viewerId: string): Promise<{ ok: true; viewerId: string } | { ok: false; error: string }>;
+    ackTerminalView(viewerId: string, streamId: string, sequence: string): Promise<{ ok: boolean }>;
+    onTerminalView(callback: (update: { viewerId: string; page: import("../electron/collaboration/remote-terminal-view").RemoteTerminalPage }) => void): () => void;
+    closeTerminalView(viewerId: string): Promise<{ ok: boolean }>;
+    getState(): Promise<CollaborationSettingsView>;
+    signIn(payload: { hubUrl: string; login: string; password: string }): Promise<CollaborationSettingsView>;
+    registerAccount(payload: { hubUrl: string; login: string; password: string }): Promise<{
+      view?: CollaborationSettingsView; recoveryCode: string; connectionError?: string;
+    }>;
+    disconnect(): Promise<CollaborationSettingsView>;
+    configureDevice(payload: { acceptingTasks?: boolean; maxConcurrency?: number }): Promise<CollaborationSettingsView>;
+    configureAutoPrepare(payload: Omit<CollaborationSettingsView['autoPrepare'], 'revision'>): Promise<CollaborationSettingsView>;
+    authorizeProject(payload: { projectId: string; allowRemotePush: boolean; allowOriginApproval?: boolean; useExisting?: boolean }): Promise<CollaborationSettingsView>;
+    manageWorker(id: string, attempt: string, operation: 'stop' | 'verify' | 'release'): Promise<CollaborationSettingsView>;
+    retainResult(id: string, attempt: string): Promise<CollaborationSettingsView>;
+    retryDelivery(id: string, attempt: string): Promise<CollaborationSettingsView>;
+    revokeProject(projectId: string): Promise<CollaborationSettingsView>;
+  };
   settingsWindow: {
     open: (focus?: SettingsSection) => Promise<{ ok: boolean }>;
     close: () => Promise<{ ok: boolean }>;
@@ -1117,6 +1191,7 @@ export interface OrchestrationSettings {
    * auto-teaming stays on unless this is explicitly `false`.
    */
   swarmAutoTeam?: boolean;
+  defaultCrossDevice?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
   /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
@@ -1135,6 +1210,7 @@ export interface PermissionPolicySettings {
 }
 
 export interface OrchestrationSettingsPatch {
+  defaultCrossDevice?: boolean;
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
@@ -1286,6 +1362,8 @@ export interface WorkerTimelinePatch {
 
 export interface TerminalRestoreEvent {
   ptyId: string;
+  cols?: number;
+  rows?: number;
   sequence?: number;
   exitCode?: number | null;
   exited?: boolean;
@@ -1400,6 +1478,7 @@ export interface SwarmSessionView {
 }
 
 export interface SwarmMemberView {
+  remoteTaskId?: string;
   id: string;
   name: string;
   roleKind: 'member';
@@ -1476,7 +1555,7 @@ export interface SwarmApi {
   start: (opts: { sessionId: string; mode: SwarmMode; objective: string }) => SwarmResult<{ swarmId: string }>;
   unbind: (opts: { sessionId: string }) => SwarmResult;
   approvePlan: (opts: { swarmId: string; proposedAt: string }) => SwarmResult;
-  post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[] }>;
+  post: (opts: { swarmId: string; text: string; channel?: string; replyTo?: number }) => SwarmResult<{ seq: number; woke: string[]; skipped: Array<{ target: string; reason: string }> }>;
   memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   respondGrant: (opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }) => SwarmResult<{ result: { granted: string } | { declined: string } }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
@@ -1565,6 +1644,7 @@ export interface UnreadableWorkstreamTask {
 
 /** Host view of an agent: the one-time `ackToken` never reaches the renderer. */
 export interface WorkstreamAgentView {
+  remoteTaskId?: string;
   id: string;
   workstreamId: string;
   role: WorkstreamAgentRole;

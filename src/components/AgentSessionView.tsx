@@ -54,6 +54,7 @@ import {
 import { agentPermissionsClient } from '../lib/agent-permissions-client';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { SessionTurnList } from './agent-session/SessionTurnList';
+import { remotePathLabels } from './RemoteTerminalStage';
 import { AgentSessionContext } from './agent-session/session-context';
 import {
   SessionDisclosureContext,
@@ -70,13 +71,18 @@ import './agent-session-view.css';
 const DOCK_GAP = 16;
 const NO_QUESTIONS: NonNullable<AgentSessionInfo['pendingQuestions']> = [];
 
+import type { RemoteWorkerView, RuntimeReply } from '../../electron/collaboration/peer-worker-runtime';
+
 export function AgentSessionView({
   win,
+  remote,
   onNotify,
   hidden = false,
   interactive = !hidden,
 }: {
   win: StageWindow;
+  remote?: { view?: RemoteWorkerView; error?: string; ended: boolean; dispatchId: string;
+    reply(response: RuntimeReply): Promise<{ ok: boolean; error?: string }> };
   onNotify?: (message: string) => void;
   /** Retained by the workspace stage but not shown (another tab is active). */
   hidden?: boolean;
@@ -84,9 +90,11 @@ export function AgentSessionView({
   interactive?: boolean;
 }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
+  const local = useWorkerTimeline(remote ? undefined : win.workerId, reloadKey);
+  const { timeline, loading, error } = remote ? { timeline: remote.view?.timeline ?? null,
+    loading: !remote.view && !remote.error, error: remote.error } : local;
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
-  const direct = isStandaloneSession(win.workerId);
+  const direct = !remote && isStandaloneSession(win.workerId);
   const info = useSyncExternalStore(
     agentSessionClient.subscribe,
     () => (direct ? agentSessionClient.getSnapshot().find((entry) => entry.id === win.workerId) : undefined),
@@ -111,9 +119,17 @@ export function AgentSessionView({
   );
   const activeTurn = activeTimelineTurn(timeline);
   const running = Boolean(activeTurn);
-  const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
+  const alive = remote ? !remote.ended && !remote.error && remote.view?.active === true : info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
-  const approvals = useShallowStableArray(useMemo(() => pendingApprovals(timeline), [timeline]));
+  const approvals = useShallowStableArray(useMemo(() => {
+    if (!remote) return pendingApprovals(timeline);
+    if (!alive) return [];
+    return (remote.view?.approvals ?? []).map(row => ({
+      kind: 'approval' as const, id: row.approvalId, approvalId: row.approvalId, status: 'pending' as const,
+      method: row.eventName || row.toolName, tool: row.toolName, input: row.toolInput ?? '',
+      reason: row.message ?? null, resolution: null, startedAt: null, completedAt: null,
+    }));
+  }, [timeline, remote, alive]));
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
@@ -179,15 +195,17 @@ export function AgentSessionView({
   const { scrollToEnd } = scroll;
 
   const session = useMemo(() => ({
-    cwd, appearance, onNotify, fileLinkExistence,
+    cwd, appearance, onNotify, fileLinkExistence: win.remote ? null : fileLinkExistence, remote: win.remote,
     scrollElementToTop: scroll.scrollElementToTop,
-    ...(sessionId ? {
+    ...(remote && alive ? {
+      resolveApproval: (id: string, allow: boolean) => remote.reply({ kind: 'approval', id, allow }),
+    } : sessionId ? {
       resolveApproval: async (requestId: string, allow: boolean, reason?: string) =>
         (await window.vibeMeet?.agentSessions?.respond({ id: sessionId, requestId, allow, ...(reason ? { reason } : {}) }))
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote, win.remote, alive]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -238,6 +256,12 @@ export function AgentSessionView({
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
   const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => {
+    if (remote) {
+      if (!win.remote || !alive || !text.trim() || attachments.length || options?.brainQuote) return false;
+      return run('send', () => window.vibeMeet.collaboration.controlRemoteWorker({
+        dispatchId: remote.dispatchId, attemptId: win.remote!.attemptId, operation: 'supplement', text,
+      }));
+    }
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -287,17 +311,24 @@ export function AgentSessionView({
   const steer = canSteer ? steerNow : undefined;
 
   const stop = () => {
+    if (remote) {
+      if (!alive || busy || !window.confirm('停止远端任务？停止后将无法继续追问。')) return;
+      void run('stop', () => window.vibeMeet.collaboration.controlRemoteWorker({ dispatchId: remote.dispatchId, attemptId: win.remote!.attemptId, operation: 'stop' }));
+      return;
+    }
     if (sessionId) {
       void run('stop', async () => window.vibeMeet?.agentSessions?.close({ id: sessionId }));
     }
   };
 
   const answer = useStableCallback(async (requestId: string, answers: Record<string, string[]> | null) => {
+    if (remote) return run('answer', () => remote.reply({ kind: 'question', id: requestId, answers }));
     if (!sessionId) return false;
     return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
   });
 
   const interrupt = useStableCallback(() => {
+    if (remote) { stop(); return; }
     if (sessionId) {
       void run('interrupt', async () => window.vibeMeet?.agentSessions?.interrupt({ id: sessionId }));
     }
@@ -665,16 +696,13 @@ export function AgentSessionView({
   } : undefined), [direct, sessionId, info, cwd, caps, toolbarModelId, toolbarEffort, onModelChange, onNotify]);
 
   const { stageTone, stageLabel } = deriveSessionStageBadge({
-    direct,
     infoStatus: info?.status,
-    hasOpenApproval: approvals.length > 0,
-    hasTimeline: Boolean(timeline),
-    alive,
+    remote: win.remote,
   });
-  const stagePulsing = !stageTone && info?.status === 'running';
+  const stagePulsing = stageTone === 'working' || stageTone === 'starting';
   const stageDotRef = useOffscreenAnimationRef<HTMLElement>(stagePulsing);
   const startingShimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(info?.status === 'starting');
-  const emptyText = !info ? '这个会话已经结束。'
+  const emptyText = remote ? `远端 Worker · ${stageLabel}` : !info ? '这个会话已经结束。'
     : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
@@ -687,7 +715,13 @@ export function AgentSessionView({
         <header className="asv-header">
           <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
-          {(cwd || modelText) && (
+          {win.remote && <span className="asv-head-chip" title={win.remote.detail}>
+            {win.remote.deviceName}
+            {!win.remote.ended && win.remote.availability !== 'revoked' &&
+              (' · ' + (win.remote.offline || win.remote.availability ? '等待重连' :
+                win.remote.path ? remotePathLabels[win.remote.path] : '连接中'))}
+          </span>}
+          {!win.remote && (cwd || modelText) && (
             <span className="asv-head-meta">
               {cwd && <span className="asv-head-chip" title={cwd}><Folder size={12} /><span>{folderName(cwd)}</span></span>}
               {modelText && <span className="asv-head-chip is-model" title="模型 · 推理强度"><Cpu size={12} /><span>{modelText}</span></span>}
@@ -695,7 +729,7 @@ export function AgentSessionView({
           )}
           <span className="asv-spacer" />
           {stageLabel && (
-            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
+            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : ''}`}>
               <i ref={stageDotRef} className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>
@@ -734,7 +768,7 @@ export function AgentSessionView({
 
         <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
           <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: composerInset }}>
-            {loading && !timeline && <div className="asv-empty">正在加载会话…</div>}
+            {loading && !timeline && <div className="asv-empty">{remote ? emptyText : '正在加载会话…'}</div>}
             {error && (
               <div className="asv-empty">
                 {error}
@@ -765,7 +799,7 @@ export function AgentSessionView({
                 scrollerRef={scroll.scrollerRef}
                 anchoredTurnKey={scroll.anchoredTurnKey}
                 anchoredMinHeight={scroll.anchoredMinHeight}
-                stopping={busy === 'interrupt'}
+                stopping={busy === 'interrupt' || busy === 'stop'}
                 latestResponseKey={latestResponseKey}
                 following={scroll.following}
               />
@@ -807,10 +841,12 @@ export function AgentSessionView({
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}
             alive={alive}
+            endedText={remote ? emptyText : undefined}
             running={running}
             sending={busy === 'send'}
             steering={steering}
-            interrupting={busy === 'interrupt'}
+            interruptLabel={remote ? '停止远端任务' : undefined}
+            interrupting={busy === 'interrupt' || busy === 'stop'}
             approvals={approvals}
             readOnly={timeline?.readOnly}
             direct={direct}
@@ -823,6 +859,8 @@ export function AgentSessionView({
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),
               resumable,
               directQuestions: info?.pendingQuestions ?? NO_QUESTIONS, onAnswer: answer,
+            } : remote && alive ? {
+              directQuestions: remote.view?.questions ?? NO_QUESTIONS, onAnswer: answer,
             } : {})}
             {...(toolbar ? { toolbar } : {})}
             {...(slashControl ? { slash: slashControl } : {})}

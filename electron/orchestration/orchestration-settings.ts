@@ -32,6 +32,7 @@ export interface OrchestrationSettings {
    * auto-teaming (`autonomy.autoTeamForComplexTasks`) stays on unless this is explicitly `false`.
    */
   swarmAutoTeam?: boolean;
+  defaultCrossDevice?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when they are done (default on; stored only when off). */
   swarmAutoCleanup?: false;
   /** Workstreams platform (W2a); `false` rolls the desktop back to plain S2 conversations. Default on; stored only when off. */
@@ -55,6 +56,7 @@ export function normalizeOrchestrationSettings(
   }
   return {
     ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
+    ...(raw.defaultCrossDevice === true ? { defaultCrossDevice: true } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     ...(raw.workstreamsEnabled === false ? { workstreamsEnabled: false as const } : {}),
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.

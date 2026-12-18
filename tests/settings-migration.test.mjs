@@ -17,6 +17,7 @@ test('v1 settings migrate voice polish secrets and remove obsolete broadcast pre
     voicePolishEnabled: true,
     handheldMode: 'handheld',
     voiceLockEnabled: true,
+    collaboration: { hubUrl: 'https://hub.example.test', ownerId: 'saved-owner', enabled: true },
     xfyunAsr: { appId: 'xf-app', apiKey: 'xf-key', apiSecret: 'xf-secret' },
     selectedVoiceName: 'Tingting',
     voiceGuidanceDismissed: true,
@@ -35,6 +36,7 @@ test('v1 settings migrate voice polish secrets and remove obsolete broadcast pre
   assert.equal(migrated.handheldMode, 'handheld');
   assert.equal(migrated.voiceLockEnabled, true);
   assert.deepEqual(migrated.xfyunAsr, legacy.xfyunAsr);
+  assert.deepEqual(migrated.collaboration, legacy.collaboration);
   for (const removed of [
     'authMode', 'anthropicApiKeyEncrypted', 'anthropicBaseUrl', 'anthropicModel',
     'selectedVoiceName', 'voiceGuidanceDismissed', 'speechFilterMode',
@@ -45,6 +47,7 @@ test('v1 settings migrate voice polish secrets and remove obsolete broadcast pre
 
   const disk = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(disk.schemaVersion, 2);
+  assert.deepEqual(disk.collaboration, legacy.collaboration);
   assert.equal(disk.voicePolishApiKey, undefined);
   assert.equal(typeof disk.voicePolishApiKeyEncrypted, 'string');
   assert.equal(disk.xfyunAsr, undefined);
@@ -70,13 +73,15 @@ test('a corrupted legacy backup does not block loading healthy v2 settings', asy
   const loaded = freshStore.getSettings();
   assert.equal(loaded.schemaVersion, 2);
   assert.equal(loaded.voicePolishApiKey, 'legacy-secret');
+  assert.deepEqual(loaded.collaboration, { hubUrl: 'https://hub.example.test', ownerId: 'saved-owner', enabled: true });
   assert.equal(readFileSync(backup, 'utf8'), '{corrupt json');
 });
 
 test('healthy settings load when backup encryption is unavailable', async (t) => {
   const dir = app.getPath('userData');
   mkdirSync(dir, { recursive: true });
-  const settings = { schemaVersion: 2, handheldMode: 'desktop' };
+  const settings = { schemaVersion: 2, handheldMode: 'desktop',
+    collaboration: { hubUrl: 'https://hub.example.test', ownerId: 'saved-owner', enabled: false } };
   const backup = join(dir, 'settings.json.v1.bak');
   const legacy = JSON.stringify({ anthropicApiKey: 'fixture-key' });
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(settings));

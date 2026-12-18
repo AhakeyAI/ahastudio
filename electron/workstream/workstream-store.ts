@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
-import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import { isAgentPermissionChoice, workerCeilingLowered, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
 import {
@@ -176,6 +176,7 @@ export interface CreateWorkstreamInput {
 }
 
 export interface NewAgentInput {
+  remoteDeviceId?: string;
   role: Exclude<WorkstreamAgentRole, 'orchestrator'>;
   title: string;
   handle: string;
@@ -204,6 +205,8 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'renamedByUser'
   | 'status'
   | 'waitingOn'
+  | 'remoteTaskId'
+  | 'remoteReceiptKeys'
   | 'cliId'
   | 'model'
   | 'effort'
@@ -477,6 +480,12 @@ export class WorkstreamStore {
         anyChanged = true;
       }
       for (const agent of state.agents.values()) {
+        if (agent.remoteDeviceId && !agent.remoteTaskId && !agent.lastError) {
+          agent.lastError = '远端派发被中断，请核对跨设备任务。';
+          agent.status = 'idle';
+          anyChanged = true;
+        }
+        if (agent.remoteDeviceId || agent.remoteTaskId) continue;
         let changed = false;
         if (agent.status === 'running') {
           agent.lastOutcomeUnknown = true;
@@ -817,7 +826,15 @@ export class WorkstreamStore {
       const ws = state.workstream;
       if (title !== undefined) ws.title = title;
       if (patch.goal !== undefined) ws.goal = String(patch.goal).trim();
-      if (autonomy) ws.autonomy = autonomy;
+      if (autonomy) {
+        for (const agent of state.agents.values()) {
+          if (agent.role !== 'swarm-member' && (agent.remoteDeviceId || agent.remoteTaskId) &&
+              workerCeilingLowered(ws.autonomy.memberCeiling, autonomy.memberCeiling, agent)) {
+            agent.remotePermissionRevoked = true;
+          }
+        }
+        ws.autonomy = autonomy;
+      }
       if (patch.status !== undefined && patch.status !== ws.status) {
         ws.status = patch.status;
         ws.archivedAt = patch.status === 'archived' ? this.nowIso() : null;
@@ -958,6 +975,7 @@ export class WorkstreamStore {
       workstreamId,
       role: input.role,
       title: requireText(input.title, 'title', 200),
+      ...(input.remoteDeviceId ? { remoteDeviceId: input.remoteDeviceId } : {}),
       handle: input.handle,
       status: 'idle',
       waitingOn: null,

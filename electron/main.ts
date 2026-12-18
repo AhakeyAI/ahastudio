@@ -1,9 +1,9 @@
-import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
+import { app, dialog, BrowserWindow, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AgentHookServer,
@@ -41,6 +41,17 @@ import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-sto
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { CollaborationService } from './collaboration/service.js';
+import { DevicePeerManager } from './collaboration/device-peer-manager.js';
+import { WebRtcBridgeHost } from './collaboration/webrtc-bridge-host.js';
+import { initializeLocalCollaborationRepository } from './collaboration/repository-creation.js';
+import { CollaborationStorage } from './collaboration/storage.js';
+import { registerCollaborationIpc, registerPrivateRepositoryIpc, registerRemoteTerminalIpc } from './ipc/collaboration.js';
+import { outgoingLocation } from './collaboration/remote-task-view.js';
+import { RemoteWorkerHost, remoteWorkerClis } from './collaboration/remote-worker-host.js';
+import { RemoteSwarmDispatch } from './collaboration/remote-swarm-dispatch.js';
+import { workerGitEnvironment } from './git/worker-git.js';
+import { registerSystemMetricsIpc } from './ipc/system-metrics.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -388,6 +399,61 @@ app.whenReady().then(async () => {
     swarmCliCache = { at: Date.now(), clis };
     return clis;
   };
+  let remoteWorkerHost: RemoteWorkerHost | undefined;
+  const remoteClis = () => remoteWorkerClis(swarmAvailableClis());
+  const storage = new CollaborationStorage(app.getPath('userData'));
+  const bridge = new WebRtcBridgeHost();
+  const businessWindows = () => BrowserWindow.getAllWindows().filter(win => !bridge.owns(win));
+  app.on('browser-window-created', (_, win) => {
+    win.once('closed', () => {
+      if (process.platform !== 'darwin' && !bridge.owns(win) &&
+          BrowserWindow.getAllWindows().some(other => bridge.owns(other)) && !businessWindows().length) app.quit();
+    });
+  });
+  const collaboration = new CollaborationService({
+    storage,
+    userData: app.getPath('userData'),
+    devicePeers: new DevicePeerManager(bridge, join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
+    workstreamWorker: true,
+    listAgents: () => remoteClis().map(id => ({ agentId: id, backendId: id, available: true, executionModes: ['worker'] })),
+    remotePermissionRevoked: (id): boolean => swarmService.remoteRevoked(id) ||
+      !!workstreamStore?.listWorkstreams().some(ws => workstreamStore.getAgent(ws.id, id)?.remotePermissionRevoked),
+    remoteMetricsPid: (peer, task) => remoteWorkerHost?.pid(peer, task),
+  });
+  remoteWorkerHost = new RemoteWorkerHost(collaboration, join(app.getPath('userData'), 'remote-worker-intents'),
+    cli => cli === 'codex' && remoteClis().includes(cli), async (cli, cwd, _permission, events) => {
+      if (cli === 'codex') return launchCodexPilot({ cwd, events,
+        env: workerGitEnvironment(cwd, app.getPath('userData')), unattendedWorktree: {} });
+      throw new Error('此驱动无法验证外发工具隔离，远端仅支持 Codex。');
+    }, undefined, () => resolveDriverPermission('codex', getAgentPermissions()).state);
+  let refreshRemoteAgents = () => {};
+  const crossDeviceEnabled = () => getSettings().orchestration?.defaultCrossDevice === true;
+  const remoteSwarm: RemoteSwarmDispatch = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
+    crossDeviceEnabled, () => refreshRemoteAgents(), path => {
+      const uses = (cwd?: string | null) => {
+        if (!cwd) return false;
+        const child = relative(path, cwd);
+        return !child || (!isAbsolute(child) && !child.startsWith('..'));
+      };
+      return uses(currentCwd) || agentSessions.list().some(row => uses(row.cwd)) ||
+        shellPtyCtrl.tracker.listTerminals().some(row => uses(row.cwd)) ||
+        !!workstreamStore?.listWorkstreams().some(ws => ws.repos.some(repo => uses(repo.rootPath)) ||
+          workstreamStore.listAgents(ws.id, { includeArchived: true }).some(agent => uses(agent.cwd))) ||
+        swarmService.store.listSessions().some(session => uses(session.repoRootPath) ||
+          swarmService.store.listMembers(session.id).some(member => uses(member.worktreePath)));
+    }, async (path, device) => (await dialog.showMessageBox({
+      type: 'question', buttons: ['取消', '授权并派发'], defaultId: 0, cancelId: 0,
+      message: '首次共享此仓库并发送任务？',
+      detail: [path, '执行设备 ' + device, '将共享仓库历史和任务内容。普通目录会初始化 Git。',
+        '本机接单时允许在此项目执行任务。不开启发起端审批或成果推送。'].join('\n'),
+    })).response === 1);
+  registerCollaborationIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null, settingsWindowSenderId,
+    () => remoteSwarm.listDevices(), remoteWorkerHost);
+  registerPrivateRepositoryIpc(ipcCtx.liveWindow);
+  registerRemoteTerminalIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null,
+    id => outgoingLocation(collaboration, id), undefined, id => remoteSwarm.importStatus(id),
+    (id, attempt, token) => remoteSwarm.recover(id, attempt, token), remoteSwarm, settingsWindowSenderId);
+
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
@@ -408,7 +474,6 @@ app.whenReady().then(async () => {
     shutdownAgentPlatform,
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
-  const { inspectGitRepo } = await import('./git/git-service.js');
   // Late-bound: the Orchestrator conversations live in AgentSessionManager, created further down.
   let workstreamSessions: {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
@@ -450,6 +515,7 @@ app.whenReady().then(async () => {
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
     availableClis: swarmAvailableClis,
+    remote: remoteSwarm,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
@@ -532,6 +598,12 @@ app.whenReady().then(async () => {
     launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
+    remote: remoteSwarm,
+    prepareRepository: async cwd => {
+      if (!crossDeviceEnabled()) return false;
+      await initializeLocalCollaborationRepository(cwd);
+      return true;
+    },
     availableClis: swarmAvailableClis,
     ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
     startFromLobby: (sessionId, input) => {
@@ -859,10 +931,7 @@ app.whenReady().then(async () => {
       workstreamTimelineListeners.add(listener);
       return () => workstreamTimelineListeners.delete(listener);
     },
-    resolveRepo: async (path) => {
-      const repo = await inspectGitRepo(path);
-      return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
-    },
+    crossDeviceEnabled,
     defaultOrchestratorCli,
     defaultAutonomy: workstreamAutonomyDefaults,
     announceSwarmStart: async ({ sessionId, swarmId, taskId, mode, objective }) => {
@@ -918,6 +987,20 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
+
+  // Restored tasks may wake a coordinator. Bind sessions and their tools before reconnecting.
+  refreshRemoteAgents = () => {
+    workstreamService?.refreshRemoteAgents();
+    swarmService.refreshRemoteMembers();
+  };
+  const stopRemoteAgentRefresh = collaboration.subscribe(refreshRemoteAgents);
+  const savedCollaboration = getSettings().collaboration;
+  if (savedCollaboration?.enabled && savedCollaboration.ownerId) {
+    void collaboration.connect({ hubUrl: savedCollaboration.hubUrl, ownerId: savedCollaboration.ownerId }).catch(error => {
+      console.warn('[collaboration] connection restore failed', error instanceof Error ? error.name : '');
+    });
+  }
+
   const [{ registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP }] = await Promise.all([
     import('./ipc/project-brain.js'),
     import('./project-brain/tidy-up-runner.js'),
@@ -983,7 +1066,9 @@ app.whenReady().then(async () => {
       workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
       endpoint: controlPlane,
     });
-    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
+    stopRemoteAgentRefresh();
+    const remote = Promise.allSettled([remoteWorkerHost?.close(), remoteSwarm.close()]).then(() => collaboration.close());
+    return Promise.all([sessions, platform, remote, codexCatalog.dispose()]).then(() => undefined);
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
@@ -1004,6 +1089,9 @@ app.whenReady().then(async () => {
   });
   registerSettingsWindowIpc();
   registerDesktopIpc();
+  const systemMetrics = registerSystemMetricsIpc(ipcCtx.liveWindow, undefined,
+    id => agentSessions.getLivePid(id) ?? shellPtyCtrl.livePid(id));
+  app.once('will-quit', systemMetrics.dispose);
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     userDataDir: () => app.getPath('userData'),
@@ -1026,7 +1114,7 @@ app.whenReady().then(async () => {
   createWindow();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (businessWindows().length === 0) {
       createWindow();
     }
   });

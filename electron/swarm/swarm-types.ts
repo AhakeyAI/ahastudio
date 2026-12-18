@@ -80,6 +80,9 @@ export interface SwarmSession {
 }
 
 export interface SwarmMember {
+  remoteTaskId?: string;
+  remotePermissionRevoked?: boolean;
+  remoteReceiptKeys?: string[];
   id: string;
   swarmId: string;
   name: string;

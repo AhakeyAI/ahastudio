@@ -162,7 +162,7 @@ export interface HeadlessWorkerDriverLaunchOptions {
   userDataDir?: string;
   policy: AgentSessionPolicy;
   permission?: AgentPermissionState;
-  mcp: AhaMcpServerSpec;
+  mcp?: AhaMcpServerSpec;
   allowSubWorkers?: boolean;
   resumeSessionId?: string;
   /** Developer/system instructions passed at process launch where supported (Claude `--append-system-prompt`). */
