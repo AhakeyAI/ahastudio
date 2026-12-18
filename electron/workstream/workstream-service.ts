@@ -99,6 +99,7 @@ export interface WorkstreamServiceDeps {
    */
   wakeQueue?: SystemWakeQueue;
   drainTimelines?: (workstreamId: string) => Promise<void>;
+  cancelTimelineDetach?: (workstreamId: string) => void;
   assertDeletable?: (workstreamId: string) => void;
   closeOrchestrators?: (workstreamId: string) => Promise<void>;
   /** The Workstream plane of the app-wide token table (U2); a private table without one. */
@@ -241,7 +242,7 @@ export class WorkstreamService {
     this.ownsSpace = !deps.space;
     this.space = deps.space ?? new LocalSharedSpaceProvider({
       workstreamsRoot: () => join(this.store.rootDir(), 'shared-space'), assertWritable: (id) => this.store.assertWritable(id), now,
-      db: this.store.db, flush: () => this.store.flushDurable(),
+      db: this.store.db, flush: () => this.store.flushDurable(), settleForRead: () => this.store.settleForRead(),
     });
     this.askUser = new AskUserQueue(this.store, now);
     this.ownsWakeQueue = !deps.wakeQueue;
@@ -1434,9 +1435,16 @@ export class WorkstreamService {
 
   askUserQuestions(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
     if (!caller.agentId) throw new WorkstreamError('permission_denied', '只有 Orchestrator 可以向人提问。', { reason: 'permission_denied' });
+    if (args.taskId !== undefined && args.taskId !== null && (typeof args.taskId !== 'string' || !args.taskId.trim())) {
+      throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
+    }
+    const taskId = str(args.taskId) ?? null;
+    if (taskId && !this.tasks.readTask(caller.workstreamId, taskId)) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
     const { item, pending, superseded } = this.askUser.enqueue(caller.workstreamId, {
       askedByAgentId: caller.agentId,
-      taskId: str(args.taskId) ?? null,
+      taskId,
       questions: args.questions as never,
       replacePending: args.replacePending === true,
       ...(Array.isArray(args.supersedes) ? { supersedes: args.supersedes.map(String) } : {}),
@@ -1922,47 +1930,24 @@ export class WorkstreamService {
       throw error;
     }
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
+    const swarm = this.bridge.swarm;
+    const ownedSwarms = swarm ? this.ownedSwarmIds(ws) : [];
     const live = agents.filter((a) => this.hasLiveWriter(a));
-    if (live.length > 0) {
+    const liveSwarmMembers = swarm
+      ? ownedSwarms.flatMap((swarmId) => swarm.store.listMembers(swarmId).filter((m) => swarm.hasLiveWriter(m.id)))
+      : [];
+    if (live.length > 0 || liveSwarmMembers.length > 0) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      const names = [...new Set([...live.map((a) => `@${a.handle}`), ...liveSwarmMembers.map((m) => `@${m.name}`)])];
       throw new WorkstreamError(
         'operation_rejected',
-        `${live.map((a) => `@${a.handle}`).join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
+        `${names.join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
         { reason: 'writer_still_running' },
       );
     }
     this.deps.assertDeletable?.(ws.id);
     await this.deps.closeOrchestrators?.(ws.id);
     await opts.beforeRemove?.();
-    const kept = new Set(dirty);
-    for (const agent of agents) {
-      if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;
-      try {
-        await this.runner.removeWorkspace(ws, agent);
-      } catch {
-        if (existsSync(agent.worktreePath)) kept.add(agent.worktreePath);
-      }
-    }
-    const swarm = this.bridge.swarm;
-    if (swarm) {
-      for (const swarmId of this.ownedSwarmIds(ws)) {
-        if (!swarm.store.getSession(swarmId)) continue;
-        for (const member of swarm.store.listMembers(swarmId)) {
-          if (member.state === 'killed' || member.roleKind !== 'member') continue;
-          try {
-            // Clean worktrees go as on a normal kill; a dirty one makes kill throw and is kept.
-            await swarm.killMember(swarmId, member.name, { force: false });
-          } catch {
-            await swarm.retireMember(member, 'killed');
-          }
-          if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
-        }
-        // Every member is retired now; drop the Swarm so no orphan record outlives its Workstream.
-        if (!await swarm.removeSession(swarmId)) throw new WorkstreamError('operation_rejected', '团队仍有未退出的进程。');
-      }
-      // Release the protocol working set before cascading its durable records.
-      await swarm.store.forgetWorkstream(ws.id);
-    }
     this.flushTimelineHistory();
     swarm?.flushTimelineHistory();
     await this.deps.drainTimelines?.(ws.id);
@@ -1972,7 +1957,36 @@ export class WorkstreamService {
       ({ activeWorkstreamId } = await this.store.removeWorkstream(ws.id));
     } catch (error) {
       if (this.space instanceof LocalSharedSpaceProvider) this.space.cancelRemoval(ws.id);
+      this.deps.timelineHistory?.cancelDetach(ws.id);
+      this.deps.cancelTimelineDetach?.(ws.id);
       throw error;
+    }
+    this.deps.timelineHistory?.confirmDetach(ws.id);
+    const kept = new Set(dirty);
+    for (const agent of agents) {
+      if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;
+      try {
+        await this.runner.removeWorkspace(ws, agent);
+      } catch {
+        if (existsSync(agent.worktreePath)) kept.add(agent.worktreePath);
+      }
+    }
+    if (swarm) {
+      for (const swarmId of ownedSwarms) {
+        if (!swarm.store.getSession(swarmId)) continue;
+        for (const member of swarm.store.listMembers(swarmId)) {
+          if (member.roleKind !== 'member' || !member.worktreePath || member.integrationId) continue;
+          if (!kept.has(member.worktreePath)) {
+            try {
+              await swarm.cleanupDeletedMemberWorktree(swarmId, member);
+            } catch {
+              // Dirty or unproven worktrees stay on disk and are reported below.
+            }
+          }
+          if (existsSync(member.worktreePath)) kept.add(member.worktreePath);
+        }
+      }
+      await swarm.forgetWorkstream(ws.id, ownedSwarms);
     }
     for (const agent of agents) this.revokeAgentCredentials(agent.id);
     this.credentials.revokeWhere((record) => record.workstreamId === ws.id);

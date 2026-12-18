@@ -52,6 +52,13 @@ function encode(session: SwarmSession, workstreamId: string): SwarmInput {
     budget: { ...budget, startedAt: Date.parse(budget.startedAt), warnedAt: budget.warnedAt ? Date.parse(budget.warnedAt) : null } } as unknown as SwarmInput;
 }
 
+function restoreObject<T extends object>(target: T, snapshot: T): void {
+  for (const key of Object.keys(target)) {
+    if (!Object.hasOwn(snapshot, key)) delete (target as Record<string, unknown>)[key];
+  }
+  Object.assign(target, structuredClone(snapshot));
+}
+
 /** Flat protocol records, never accessor proxies. Only changed fields flow back to the owning agent.
  * In particular a member cannot overwrite a newer Workstream inspection or person acknowledgement. */
 export class RuntimeSwarms extends SwarmStore {
@@ -68,6 +75,15 @@ export class RuntimeSwarms extends SwarmStore {
   private get store(): WorkstreamStore { return this.deps.store; }
   private refreshMember(agent: WorkstreamAgent, member: SwarmMember): void {
     for (const key of AGENT_FIELDS) Object.assign(member, { [key]: structuredClone(agent[key]) });
+    if (agent.archived === 'computer-deleted') {
+      member.state = 'killed';
+      member.killedAt = agent.mesh?.killedAt ?? member.killedAt ?? agent.archivedAt ?? agent.updatedAt;
+      member.pendingWakeSeqs = [];
+      if (member.grantRequests) member.grantRequests = [];
+    } else if (agent.archived === 'computer-kept' && agent.mesh) {
+      if (agent.mesh.state === 'stopped' && member.state === 'working') member.state = 'stopped';
+      if (agent.mesh.pendingWakeSeqs.length === 0) member.pendingWakeSeqs = [];
+    }
   }
   async hydrate(): Promise<void> {
     const db = this.store.db;
@@ -97,6 +113,19 @@ export class RuntimeSwarms extends SwarmStore {
   override ownerOf(id: string): string | null { return this.owners.get(id) ?? null; }
   override sessionsOwnedBy(owner: string): SwarmSession[] { return this.listSessions().filter(s => this.ownerOf(s.id) === owner); }
   override flushDurable(): Promise<void> { return this.store.flushDurable(); }
+  override settleForRead(): Promise<void> { return this.store.settleForRead(); }
+  override async forgetWorkstream(workstreamId: string): Promise<void> {
+    for (const [swarmId, owner] of [...this.owners]) {
+      if (owner !== workstreamId) continue;
+      this.owners.delete(swarmId);
+      this.revisions.delete(swarmId);
+      this.sessions.delete(swarmId);
+      this.posts.delete(swarmId);
+      for (const [memberId, member] of [...this.members]) {
+        if (member.swarmId === swarmId) this.members.delete(memberId);
+      }
+    }
+  }
   override insertSession(session: SwarmSession, ownerId?: string): void {
     const workstreamId = ownerId ?? this.deps.ownerFor(session);
     if (!workstreamId) throw new OrchestrationError('operation_rejected', '没有可写的 Workstream 承接这个 Swarm。');
@@ -111,8 +140,8 @@ export class RuntimeSwarms extends SwarmStore {
   }
   override removeSession(id: string): boolean {
     const workstreamId = this.ownerOf(id);
-    if (!workstreamId) return false;
-    this.store.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: id, binding: 'retired', at: this.now() } });
+    if (!workstreamId || !this.sessions.has(id)) return false;
+    this.store.unlinkSwarmSession(workstreamId, id, 'retired');
     this.owners.delete(id);
     this.revisions.delete(id);
     return super.removeSession(id);
@@ -132,43 +161,87 @@ export class RuntimeSwarms extends SwarmStore {
   override runMutation<T>(fn: () => T): T {
     if (this.depth) return fn();
     if (this.isReadOnly()) throw new OrchestrationError('state_read_only', '编排存储不可写');
-    const sessions = structuredClone(this.sessions);
-    const members = structuredClone(this.members);
-    this.depth++;
+    const sessionRefs = new Map(this.sessions);
+    const sessions = new Map<string, SwarmSession>();
+    for (const [id, session] of this.sessions) sessions.set(id, structuredClone(session));
+    const memberRefs = new Map(this.members);
+    const members = new Map<string, SwarmMember>();
+    for (const [id, member] of this.members) members.set(id, structuredClone(member));
+    const rollback = () => {
+      this.sessions.clear();
+      for (const [id, ref] of sessionRefs) {
+        restoreObject(ref, sessions.get(id)!);
+        this.sessions.set(id, ref);
+      }
+      this.members.clear();
+      for (const [id, ref] of memberRefs) {
+        restoreObject(ref, members.get(id)!);
+        this.members.set(id, ref);
+      }
+    };
     let result: T;
-    try { result = fn(); } finally { this.depth--; }
-    for (const [id, session] of this.sessions) {
-      const old = sessions.get(id);
-      if (!old || isDeepStrictEqual(session, old)) continue;
-      const workstreamId = this.owners.get(id)!;
-      const expectedRevision = this.revisions.get(id)!;
-      const { id: _id, workstreamId: _owner, ...values } = encode(session, workstreamId);
-      const prior = encode(old, workstreamId);
-      const patch = Object.fromEntries(Object.entries(values).filter(([k,v]) => !isDeepStrictEqual(v, prior[k as keyof SwarmInput]))) as SwarmPatch;
-      if (Object.keys(patch).length) {
-        this.store.stage({ method: 'updateSwarm', input: { workstreamId, swarmId: id, expectedRevision, patch, at: this.now() } });
-        this.revisions.set(id, expectedRevision + 1);
+    const sessionUpdates: Array<{ workstreamId: string; swarmId: string; expectedRevision: number; patch: SwarmPatch }> = [];
+    const memberUpdates: Array<{
+      owner: string; id: string; member: SwarmMember; patch: AgentPatch;
+      markUnknownReason: string | null; archiveDeleted: boolean;
+    }> = [];
+    try {
+      this.depth++;
+      try { result = fn(); } finally { this.depth--; }
+      for (const [id, session] of this.sessions) {
+        const old = sessions.get(id);
+        if (!old || isDeepStrictEqual(session, old)) continue;
+        const workstreamId = this.owners.get(id);
+        if (!workstreamId) throw new OrchestrationError('not_found', `Swarm 不存在：${id}`);
+        this.store.assertWritable(workstreamId);
+        const expectedRevision = this.revisions.get(id)!;
+        const { id: _id, workstreamId: _owner, ...values } = encode(session, workstreamId);
+        const prior = encode(old, workstreamId);
+        const patch = Object.fromEntries(Object.entries(values).filter(([k, v]) => !isDeepStrictEqual(v, prior[k as keyof SwarmInput]))) as SwarmPatch;
+        if (Object.keys(patch).length) sessionUpdates.push({ workstreamId, swarmId: id, expectedRevision, patch });
       }
+      for (const [id, member] of this.members) {
+        const old = members.get(id);
+        if (!old || isDeepStrictEqual(member, old)) continue;
+        const owner = this.owners.get(member.swarmId);
+        const session = this.sessions.get(member.swarmId);
+        const agent = owner ? this.store.getAgent(owner, id) : undefined;
+        if (!owner || !session || !agent) throw new OrchestrationError('not_found', `成员不存在：${id}`);
+        this.store.assertWritable(owner);
+        if (old.lastOutcomeUnknown && !member.lastOutcomeUnknown) {
+          throw new OrchestrationError('operation_rejected', '请先核对并确认未知结果。');
+        }
+        const next = this.agentFor(owner, session, member);
+        if (agent.archived === 'computer-deleted' && (member.state !== 'killed' || next.status === 'running' || next.status === 'pending')) {
+          throw new OrchestrationError('operation_rejected', '成员已归档且工作区已删除，不能再唤醒或修改运行状态。');
+        }
+        if ((old.lastOutcomeUnknown || member.lastOutcomeUnknown) && (next.status === 'running' || next.status === 'pending')) {
+          throw new OrchestrationError('operation_rejected', '成员上一轮结果未知，需先核对确认才能续做。');
+        }
+        const patch: AgentPatch = { mesh: { ...next.mesh! }, status: next.status, waitingOn: next.waitingOn };
+        for (const key of AGENT_FIELDS) {
+          if (key === 'id' || key === 'createdAt' || key === 'updatedAt' || key === 'lastOutcomeUnknown') continue;
+          if (!isDeepStrictEqual(old[key], member[key])) Object.assign(patch, { [key]: member[key] ?? null });
+        }
+        memberUpdates.push({
+          owner, id, member, patch,
+          markUnknownReason: !old.lastOutcomeUnknown && member.lastOutcomeUnknown ? (member.lastError ?? '结果未知') : null,
+          archiveDeleted: member.state === 'killed' && agent.archived !== 'computer-deleted',
+        });
+      }
+    } catch (error) {
+      rollback();
+      throw error;
     }
-    for (const [id, member] of this.members) {
-      const old = members.get(id);
-      if (!old || isDeepStrictEqual(member, old)) continue;
-      const owner = this.owners.get(member.swarmId)!;
-      const agent = this.store.getAgent(owner, id)!;
-      const next = this.agentFor(owner, this.sessions.get(member.swarmId)!, member);
-      if (old.lastOutcomeUnknown && !member.lastOutcomeUnknown) {
-        member.lastOutcomeUnknown = true;
-        throw new OrchestrationError('operation_rejected', '请先核对并确认未知结果。');
-      }
-      const patch: AgentPatch = { mesh: { ...next.mesh! }, status: next.status, waitingOn: next.waitingOn };
-      for (const key of AGENT_FIELDS) {
-        if (key === 'id' || key === 'createdAt' || key === 'updatedAt' || key === 'lastOutcomeUnknown') continue;
-        if (!isDeepStrictEqual(old[key], member[key])) Object.assign(patch, { [key]: member[key] ?? null });
-      }
-      if (!old.lastOutcomeUnknown && member.lastOutcomeUnknown) this.store.markAgentOutcomeUnknown(owner, id, member.lastError ?? '结果未知');
-      this.store.applyMemberPatch(owner, id, patch);
-      this.refreshMember(this.store.getAgent(owner, id)!, member);
-      if (member.state === 'killed' && agent.archived !== 'computer-deleted') this.store.archiveAgent(owner, id, { keepWorkspace: false, force: true });
+    for (const update of sessionUpdates) {
+      this.store.stage({ method: 'updateSwarm', input: { ...update, at: this.now() } });
+      this.revisions.set(update.swarmId, update.expectedRevision + 1);
+    }
+    for (const update of memberUpdates) {
+      if (update.markUnknownReason !== null) this.store.markAgentOutcomeUnknown(update.owner, update.id, update.markUnknownReason);
+      this.store.applyMemberPatch(update.owner, update.id, update.patch);
+      this.refreshMember(this.store.getAgent(update.owner, update.id)!, update.member);
+      if (update.archiveDeleted) this.store.archiveAgent(update.owner, update.id, { keepWorkspace: false, force: true });
     }
     return result;
   }
@@ -193,6 +266,8 @@ export class RuntimeSwarms extends SwarmStore {
 
   private agentFor(owner: string, session: SwarmSession, member: SwarmMember): WorkstreamAgent {
     const task = this.deps.taskForSwarm?.(owner, session.id) ?? null;
+    const ws = this.store.getWorkstream(owner);
+    const repoId = task?.repoId && ws?.repos.some((r) => r.repoId === task.repoId) ? task.repoId : null;
     const mesh: WorkstreamMeshMemberState = {
       name: member.name, roleKind: member.roleKind, state: member.state, brief: member.brief, channels: [...member.channels],
       lastSeenSeq: member.lastSeenSeq, pendingWakeSeqs: [...member.pendingWakeSeqs], postsThisTurn: member.postsThisTurn,
@@ -213,7 +288,7 @@ export class RuntimeSwarms extends SwarmStore {
       effort: member.effort,
       ...(member.policyCap ? { policyCap: member.policyCap } : {}),
       readOnly: member.readOnly,
-      repoId: task?.repoId ?? null,
+      repoId,
       workspaceMode: member.workspaceMode,
       cwd: member.cwd,
       worktreePath: member.worktreePath,

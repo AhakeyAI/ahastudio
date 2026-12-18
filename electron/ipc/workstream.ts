@@ -26,6 +26,9 @@ const askAnswers = z.record(
 );
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
+const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
+  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc',
+]);
 
 export interface WorkstreamIpcHost {
   service: WorkstreamService;
@@ -65,14 +68,25 @@ export interface WorkstreamIpcHost {
  */
 export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost): { dispose: () => void } {
   const authorize = host.authorize ?? mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  const settleForRead = () => (typeof host.service.store.settleForRead === 'function'
+    ? host.service.store.settleForRead()
+    : host.service.store.flushDurable().catch(() => undefined));
   const secure = <T extends z.ZodTypeAny>(name: string, schema: T, handler: (input: z.infer<T>) => unknown) =>
     handleSecure(`workstream:${name}`, {
       authorize, schema,
       handler: async (input) => {
         const id = input && typeof input === 'object' && 'workstreamId' in input ? input.workstreamId : undefined;
         if (typeof id === 'string' && host.service.isDeleting(id)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
-        try { return { ok: true, ...(await handler(input) as Record<string, unknown>) }; }
-        finally { await host.service.store.flushDurable(); }
+        const readOnlyChannel = WORKSTREAM_READ_CHANNELS.has(name);
+        if (readOnlyChannel) await settleForRead();
+        try {
+          const result = await handler(input) as Record<string, unknown>;
+          if (!readOnlyChannel) await host.service.store.flushDurable();
+          return { ok: true, ...result };
+        } catch (error) {
+          await settleForRead();
+          throw error;
+        }
       },
     });
   const { service } = host;

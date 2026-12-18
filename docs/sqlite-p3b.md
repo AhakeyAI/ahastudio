@@ -25,10 +25,23 @@ Workstream 通知在提交后发布。IPC、控制面和派发路径等待持久
 
 未实现 P4 的跨请求 `mutationId`、持久化 Wake / Outbox 和整组恢复，不承诺跨崩溃恰好一次。没有改造 P2 隔离单测显式注入的旧会话文件夹具；桌面主进程只注入 SQLite history。未验证真实付费 CLI、完整桌面交互、打包安装或跨平台行为。
 
+## 第一轮独立复核修复
+
+基于 `3449c47` 完成 7 项修复并补齐回归测试（`tests/sqlite-p3b.test.mjs` 新增 `P3B R1-1` 至 `P3B R1-7`，均确认在 `3449c47` 上复现失败、修复后通过）：
+
+1. **解绑仓库后的任务更新与嵌套 Swarm 加成员**：`WorkstreamTaskStore.updateTask` 仅在 `repoId` 相对原值发生变化时才校验并提交 `repoId`（Worker `updateTask` / `updateAgent` 同步只在相对旧行变化时执行 `checkBoundRepo`）；`RuntimeSwarms.agentFor` 仅在任务 `repoId` 仍处于当前已绑定仓库列表时继承，否则置 `null`。
+2. **外键参数前置同步校验**：`AskUserQueue.enqueue`、`WorkstreamService.askUserQuestions`、`WorkstreamStore.insertAgent` / `insertAgentRecord` / `updateAgent` / `appendBoardEvent` / `linkSwarmSession`、`WorkstreamTaskStore.createTask` / `updateTask` 在修改内存与 `stage()` 之前同步校验 `repoId` / `taskId` / `swarmSessionId` 等外键归属（且拒绝通过 `updateAgent` 补丁受保护或未知字段），非法入参以 `WorkstreamError` 拒绝，不再流入 Worker 熔断 Profile。
+3. **Profile 熔断后的只读降级与错误保真**：`WorkstreamStore` 与 `SwarmRepository` 区分写路径 `flushDurable()` 与只读排空 `settleForRead()`；`workstream:*` / `swarm:*` IPC 及 `workstream-http` / `swarm-http` 控制面不再在 `finally` 无条件 `flushDurable()`，只读入口及异常路径仅排空而不重抛历史写错，写入口保留原始错误（如 `state_read_only`）；`buildWorkstreamSnapshot` 在熔断后继续返回只读快照并透出 `persistenceHealth`（`write_failed`）；`LocalSharedSpaceProvider.getDoc` 在只读/熔断状态下遇到外部编辑文档时跳过 `observe()`，直接返回磁盘内容与已提交元信息。
+4. **`archiveAgent` 与 `RuntimeSwarms` 状态同步**：强制归档运行中 Agent 时将 `error` 一并提交给 Worker 并在内存同步清空 `outcomeInspection`；归档与恢复 `swarm-member` 时同步更新 `mesh` 并回调 `memberChanged` / `RuntimeSwarms.refreshMember`，且在 `RuntimeSwarms.runMutation` 拒绝唤醒 `computer-deleted` 或未知结果成员，避免后续触发 `CONFLICT` 熔断。
+5. **`RuntimeSwarms.removeSession` 与 `forgetWorkstream`**：`WorkstreamStore` 新增同步 `unlinkSwarmSession(workstreamId, swarmId, binding)` 由 `RuntimeSwarms.removeSession` 调用，同步清理内存 `workstream.swarmSessionIds`；`RuntimeSwarms` 覆写 `forgetWorkstream(workstreamId)` 清理该 Workstream 对应的内存 `sessions` / `members` / `posts` / `owners` / `revisions`。
+6. **`RuntimeSwarms.runMutation` 抛错回滚**：在执行 `fn()` 与差异校验前保存原对象引用与克隆快照，全部校验通过后再统一 `stage()` 与递增 `revisions`；任意抛错均把原地修改的 `session` / `member` 恢复到进入前状态。
+7. **`deleteWorkstream` 失败无半销毁残留**：`DurableTimelines` 新增 `cancelDetach(workstreamId)` 与 `confirmDetach(workstreamId)`；`WorkstreamService.deleteWorkstream` 先执行 `store.removeWorkstream`（DB 删除），失败时取消 Shared Space 与 Timeline 分离且未提前写入 `swarms.retired=1` 或删除工作树；仅在 DB 删除确认成功后才清理干净工作树并释放 Swarm 内存态。
+
 ## 复验（Windows / Git Bash）
 
 ```bash
 npm run typecheck
+npx vite build
 npm run test:fast
 npm run test:e2e
 node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tests/sqlite-p*.test.mjs tests/timeline-history-model.test.mjs
@@ -36,6 +49,6 @@ ELECTRON_RUN_AS_NODE=1 ./node_modules/electron/dist/electron.exe --import ./test
 node scripts/sqlite-p3b-smoke.cjs
 ```
 
-本地结果：`typecheck`（含 `check:arch`）和 Vite 生产构建通过；快速测试 981 项，975 通过、6 项平台跳过、0 失败；E2E 7/7 通过（权限跨层 5 项、真实 Git 2 项）。SQLite P0–P3B 加 timeline 分页模型在系统 Node 26.12.1、Electron 45.3.1 内置 Node 24.22.2 各 80/80 通过。真实 Electron 冒烟写入 PID 28104、读回 PID 28624，均正常退出。
+本地结果：`typecheck`（含 `check:arch`）和 `npx vite build` 生产构建通过；快速测试 988 项，982 通过、6 项平台跳过、0 失败；E2E 7/7 通过（权限跨层 5 项、真实 Git 2 项）。SQLite P0–P3B 加 timeline 分页模型在系统 Node 26.12.1、Electron 45.3.1 内置 Node 24.22.2 各 87/87 通过。真实 Electron 冒烟写入 PID 27568、读回 PID 22804，均正常退出。
 
-两个 `npm run test:*` 均会重建 `dist-electron`，不能并行执行。`tests/sqlite-p3b.test.mjs` 覆盖真实重开、损坏旧文件不变、2,333 条 Board 与 215 张提问卡、I4 核验、两种团队归属、拒绝关闭时保留数据、CAS 整批回滚和迟到输出。冒烟脚本启动两个独立的真实 Electron 主进程，使用临时 Profile 和实际 Worker / 服务，首进程写入、退出，次进程读回 Workstream、Task、Board、AskUser、文档和评论；不启动完整产品窗口。
+两个 `npm run test:*` 均会重建 `dist-electron`，不能并行执行。`tests/sqlite-p3b.test.mjs` 共 14 项，覆盖真实重开、损坏旧文件不变、2,333 条 Board 与 215 张提问卡、I4 核验、两种团队归属、拒绝关闭时保留数据、CAS 整批回滚、迟到输出以及第一轮复核 7 项回归。冒烟脚本启动两个独立的真实 Electron 主进程，使用临时 Profile 和实际 Worker / 服务，首进程写入、退出，次进程读回 Workstream、Task、Board、AskUser、文档和评论；不启动完整产品窗口。

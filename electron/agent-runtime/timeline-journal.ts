@@ -506,6 +506,13 @@ export class DurableTimelines extends TimelineHistoryReader {
   private readonly owners = new Map<string, TimelineOwner & { providerThreadId: string | null }>();
   private readonly recorded = new Map<string, string>();
   private readonly detached = new Set<string>();
+  private readonly detachedSnapshots = new Map<string, {
+    stored: Map<string, TimelineSessionRow>;
+    owners: Map<string, TimelineOwner & { providerThreadId: string | null }>;
+    generations: Map<string, number>;
+    recorded: Map<string, string>;
+    unloaded: Set<string>;
+  }>();
   private readonly unloaded = new Set<string>();
   private readonly loading = new Map<string, Promise<void>>();
   /** Highest turn generation stored or written per owner (a timeline rebuilt later continues after it). */
@@ -564,20 +571,62 @@ export class DurableTimelines extends TimelineHistoryReader {
   /** Called after all producers stopped and their final journal writes committed. */
   detachWorkstream(workstreamId: string): void {
     this.detached.add(workstreamId);
-    for (const [id, owner] of this.stored) {
+    const snapshot = this.detachedSnapshots.get(workstreamId) ?? {
+      stored: new Map<string, TimelineSessionRow>(),
+      owners: new Map<string, TimelineOwner & { providerThreadId: string | null }>(),
+      generations: new Map<string, number>(),
+      recorded: new Map<string, string>(),
+      unloaded: new Set<string>(),
+    };
+    const saveMeta = (id: string) => {
+      const gen = this.generations.get(id);
+      if (gen !== undefined) {
+        snapshot.generations.set(id, gen);
+        this.generations.delete(id);
+      }
+      const rec = this.recorded.get(id);
+      if (rec !== undefined) {
+        snapshot.recorded.set(id, rec);
+        this.recorded.delete(id);
+      }
+      if (this.unloaded.delete(id)) snapshot.unloaded.add(id);
+    };
+    for (const [id, owner] of [...this.stored]) {
       if (owner.workstreamId !== workstreamId) continue;
+      snapshot.stored.set(id, owner);
       this.stored.delete(id);
-      this.generations.delete(id);
-      this.recorded.delete(id);
+      saveMeta(id);
     }
-    for (const [id, owner] of this.owners) {
+    for (const [id, owner] of [...this.owners]) {
       if (owner.workstreamId !== workstreamId) continue;
+      snapshot.owners.set(id, owner);
       this.owners.delete(id);
-      this.unloaded.delete(id);
-      this.stored.delete(id);
-      this.generations.delete(id);
-      this.recorded.delete(id);
+      const stored = this.stored.get(id);
+      if (stored) {
+        snapshot.stored.set(id, stored);
+        this.stored.delete(id);
+      }
+      saveMeta(id);
     }
+    this.detachedSnapshots.set(workstreamId, snapshot);
+  }
+
+  /** Reverses a tentative `detachWorkstream` when DB deletion failed so the surviving Workstream stays usable. */
+  cancelDetach(workstreamId: string): void {
+    this.detached.delete(workstreamId);
+    const snapshot = this.detachedSnapshots.get(workstreamId);
+    if (!snapshot) return;
+    this.detachedSnapshots.delete(workstreamId);
+    for (const [id, row] of snapshot.stored) this.stored.set(id, row);
+    for (const [id, owner] of snapshot.owners) this.owners.set(id, owner);
+    for (const [id, gen] of snapshot.generations) this.generations.set(id, gen);
+    for (const [id, rec] of snapshot.recorded) this.recorded.set(id, rec);
+    for (const id of snapshot.unloaded) this.unloaded.add(id);
+  }
+
+  /** Drops the rollback snapshot once the owning Workstream is permanently deleted from storage. */
+  confirmDetach(workstreamId: string): void {
+    this.detachedSnapshots.delete(workstreamId);
   }
 
   /** The owner is gone: its record stays, closed. */

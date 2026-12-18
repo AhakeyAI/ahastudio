@@ -3,6 +3,7 @@ import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
   assertWorkstreamToolAllowed,
+  isWorkstreamReadCall,
   WORKSTREAM_GIT_TOOLS,
   WORKSTREAM_SWARM_TOOLS,
   type WorkstreamCaller,
@@ -68,8 +69,20 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
     dispatch: async (caller, tool, args, signal) => {
-      try { return await dispatchWorkstreamTool(service, caller, tool, args, signal); }
-      finally { await service.store.flushDurable(); }
+      const settleForRead = () => (typeof service.store.settleForRead === 'function'
+        ? service.store.settleForRead()
+        : service.store.flushDurable().catch(() => undefined));
+      const readOnlyCall = isWorkstreamReadCall(tool, args);
+      if (readOnlyCall) await settleForRead();
+      try {
+        const result = await dispatchWorkstreamTool(service, caller, tool, args, signal);
+        if (readOnlyCall) await settleForRead();
+        else await service.store.flushDurable();
+        return result;
+      } catch (error) {
+        await settleForRead();
+        throw error;
+      }
     },
     refusal: (status, error) => ({ ok: false, code: status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'invalid_argument', error }),
     failure: (error, scrub) => {

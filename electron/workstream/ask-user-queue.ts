@@ -106,7 +106,13 @@ export class AskUserQueue {
     const questions = validateAskUserQuestions(input.questions);
     const asker = this.store.getAgent(workstreamId, input.askedByAgentId);
     if (!asker) throw new WorkstreamError('not_found', `Agent 不存在：${input.askedByAgentId}`);
-    const taskId = input.taskId ?? null;
+    if (input.taskId !== undefined && input.taskId !== null && (typeof input.taskId !== 'string' || !input.taskId.trim())) {
+      throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
+    }
+    const taskId = input.taskId ? input.taskId.trim() : null;
+    if (taskId !== null && !this.store.hasTask(workstreamId, taskId)) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
     const explicit = new Set(input.supersedes ?? []);
     const item: AskUserQueueItem = {
       id: workstreamEntityId('ask'),

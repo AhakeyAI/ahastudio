@@ -260,6 +260,13 @@ export class WorkstreamTaskStore {
     }
   }
 
+  private validateSwarm(workstreamId: string, swarmId: string | null | undefined): void {
+    if (swarmId === undefined || swarmId === null) return;
+    if (typeof swarmId !== 'string' || !this.store.hasSwarm(workstreamId, swarmId)) {
+      throw new WorkstreamError('invalid_argument', `Swarm 不存在：${String(swarmId)}`);
+    }
+  }
+
   private static validateEnum<T extends string>(set: ReadonlySet<T>, value: T | undefined, field: string): void {
     if (value !== undefined && !set.has(value)) {
       throw new WorkstreamError('invalid_argument', `无效的 ${field}：${String(value)}`);
@@ -282,6 +289,7 @@ export class WorkstreamTaskStore {
     const repoId = input.repoId === undefined ? this.store.getWorkstream(workstreamId)!.primaryRepoId : input.repoId;
     this.validateRepo(workstreamId, repoId);
     this.validateAssignee(workstreamId, input.assigneeAgentId);
+    this.validateSwarm(workstreamId, input.swarmSessionId);
 
     const number = this.store.allocateTaskNumber(workstreamId);
     const at = this.nowIso();
@@ -340,8 +348,13 @@ export class WorkstreamTaskStore {
     WorkstreamTaskStore.validateEnum(TASK_STATUSES, patch.status, 'status');
     WorkstreamTaskStore.validateEnum(EXECUTION_MODES, patch.executionMode, 'executionMode');
     WorkstreamTaskStore.validateEnum(DELIVERY_TARGETS, patch.deliveryTarget, 'deliveryTarget');
-    if (patch.repoId !== undefined) this.validateRepo(workstreamId, patch.repoId);
-    if (patch.assigneeAgentId !== undefined) this.validateAssignee(workstreamId, patch.assigneeAgentId);
+    const repoChanged = patch.repoId !== undefined && patch.repoId !== current.repoId;
+    if (repoChanged) this.validateRepo(workstreamId, patch.repoId);
+    if (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== current.assigneeAgentId) {
+      this.validateAssignee(workstreamId, patch.assigneeAgentId);
+    }
+    const swarmChanged = patch.swarmSessionId !== undefined && patch.swarmSessionId !== current.swarmSessionId;
+    if (swarmChanged) this.validateSwarm(workstreamId, patch.swarmSessionId);
 
     const next: WorkstreamTask = clone(current);
     if (patch.title !== undefined) next.title = requireText(patch.title, 'title', 200);
@@ -378,8 +391,11 @@ export class WorkstreamTaskStore {
 
     this.store.stage({ method: 'updateTask', input: { workstreamId, taskId, expectedVersion: cached.version++, at: Date.parse(at),
       patch: { title: next.title, notes: next.notes, status: next.status, stage: next.stage ?? null, fields: next.fields ?? {},
-        executionMode: next.executionMode, repoId: next.repoId, assigneeAgentId: next.assigneeAgentId,
-        swarmSessionId: next.swarmSessionId, deliveryTarget: next.deliveryTarget, links: next.links.map(link => ({ ...link })) } } });
+        executionMode: next.executionMode,
+        ...(repoChanged ? { repoId: next.repoId } : {}),
+        ...(patch.assigneeAgentId !== undefined && next.assigneeAgentId !== current.assigneeAgentId ? { assigneeAgentId: next.assigneeAgentId } : {}),
+        ...(swarmChanged ? { swarmSessionId: next.swarmSessionId } : {}),
+        deliveryTarget: next.deliveryTarget, links: next.links.map(link => ({ ...link })) } } });
     cached.task = next;
     this.store.notifyChanged(workstreamId, 'task:updated', taskId);
     if (statusChanged) {

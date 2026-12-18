@@ -314,6 +314,8 @@ function isInside(root: string, target: string): boolean {
 export interface LocalSharedSpaceOptions {
   db: OrchestrationState;
   flush?: () => Promise<void>;
+  /** Drains pending runtime commits without throwing historical write failures (read paths). */
+  settleForRead?: () => Promise<void>;
   workstreamsRoot: () => string;
   /** Optional host gate, e.g. `WorkstreamStore.assertWritable`; a throw maps to `read_only`. */
   assertWritable?: (workstreamId: string) => void;
@@ -369,15 +371,27 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     this.spaces.set(id, entry);
     return entry;
   }
+  private isWritable(id: string): boolean {
+    try { this.options.assertWritable?.(id); return true; }
+    catch { return false; }
+  }
+  private async flushForRead(): Promise<void> {
+    if (this.options.settleForRead) {
+      await this.options.settleForRead();
+    } else if (this.options.flush) {
+      await this.options.flush().catch(() => undefined);
+    }
+  }
   private openForWrite(id: string): SpaceEntry | Failure {
     try { this.options.assertWritable?.(id); } catch { return { ok: false, code: 'read_only', message: '共享空间不可写。' }; }
     try { return this.open(id); } catch { return { ok: false, code: 'invalid_path', message: '共享空间路径无效。' }; }
   }
-  private async track<T>(id: string, work: () => Promise<T>): Promise<T> {
+  private async track<T>(id: string, work: () => Promise<T>, mode: 'read' | 'write' = 'write'): Promise<T> {
     if (this.removing.has(id)) throw new WorkstreamError('state_read_only', '共享空间正在删除。');
     const active = this.active.get(id) ?? new Set<Promise<unknown>>();
     this.active.set(id, active);
-    const pending = Promise.resolve().then(this.options.flush).then(work);
+    const drain = mode === 'read' ? () => this.flushForRead() : this.options.flush;
+    const pending = Promise.resolve().then(drain).then(work);
     active.add(pending);
     try { return await pending; } finally { active.delete(pending); }
   }
@@ -498,7 +512,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   }
 
   async listDocs(workstreamId: string, prefix = ''): Promise<SharedSpaceDocument[]> {
-    await this.options.flush?.();
+    await this.flushForRead();
     const entry = this.open(workstreamId);
     const rows = await this.db.listSharedDocs({ workstreamId, prefix });
     const docs = rows.map(document);
@@ -513,12 +527,15 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
         throw error;
       });
       if (!found?.content) return null;
-      const row = found.matches ? found.doc : await this.observe(found.doc, found.content);
-      if (!row) throw new WorkstreamError('operation_rejected', '共享文档正在变更，请重试。');
+      let row: SharedDocRecord | null = found.doc;
+      if (!found.matches && this.isWritable(workstreamId)) {
+        row = await this.observe(found.doc, found.content);
+        if (!row) throw new WorkstreamError('operation_rejected', '共享文档正在变更，请重试。');
+      }
       const doc = document(row);
       this.open(workstreamId).docs.set(docKey(doc.path), doc);
       return { doc: structuredClone(doc), content: found.content };
-    });
+    }, 'read');
   }
   private observe(row: SharedDocRecord, bytes: Buffer) {
     this.options.assertWritable?.(row.workstreamId);
@@ -526,7 +543,9 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
       sha256: sha256(bytes), sizeBytes: bytes.length, at: this.now() });
   }
   writeDoc(input: Parameters<SharedSpaceProvider['writeDoc']>[0]): Promise<SharedDocWriteResult> {
-    return this.track(input.workstreamId, () => this.write(input));
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve(entry);
+    return this.track(input.workstreamId, () => this.write(input), 'write');
   }
   private async write(input: {
     workstreamId: string;
@@ -572,7 +591,9 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     return { ok: true, doc: structuredClone(doc) };
   }
   editTextDoc(input: Parameters<SharedSpaceProvider['editTextDoc']>[0]): Promise<SharedDocWriteResult> {
-    return this.track(input.workstreamId, () => this.edit(input));
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve(entry);
+    return this.track(input.workstreamId, () => this.edit(input), 'write');
   }
   private async edit(input: {
     workstreamId: string;
@@ -656,7 +677,7 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   }
 
   async listComments(workstreamId: string, docPath?: string): Promise<SharedDocComment[]> {
-    await this.options.flush?.();
+    await this.flushForRead();
     return (await this.db.listSharedComments({ workstreamId, docPath })).map(commentView);
   }
   async addComment(

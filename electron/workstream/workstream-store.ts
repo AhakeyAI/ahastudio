@@ -4,6 +4,7 @@ import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-c
 import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import type { SnapshotPersistenceHealth } from '../persistence/versioned-snapshot-repository.js';
 import type { AgentInput, AgentPatch, BoardEventRecord, BoardInput, OrchestrationState, RuntimeEdit, WorkstreamPatch } from '../persistence/sqlite/client.js';
 import { newProjectGitDeliveryConfig, type GitDeliveryCeiling, type GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
 import {
@@ -107,7 +108,14 @@ export interface WorkstreamMutableState {
   agents: Map<string, WorkstreamAgent>;
   askUserQueue: AskUserQueueItem[];
 }
-interface WorkstreamEntry { id: string; state: WorkstreamMutableState; revision: number; board: WorkstreamBoardEvent[] }
+interface WorkstreamEntry {
+  id: string;
+  state: WorkstreamMutableState;
+  revision: number;
+  board: WorkstreamBoardEvent[];
+  tasks: Map<string, { deleted: boolean }>;
+  swarms: Map<string, { retired: boolean }>;
+}
 export interface WorkstreamStoreOptions {
   rootDir: () => string;
   now?: () => number;
@@ -169,7 +177,6 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'ownsBranch'
   | 'baseCommit'
   | 'taskId'
-  | 'swarmSessionId'
   | 'swarmMemberId'
   | 'providerSessionId'
   | 'lastError'
@@ -188,7 +195,12 @@ export interface WorkstreamGitPatch {
   gitIntegration?: GitIntegrationRecord | null;
 }
 
-const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'createdAt', 'hostId']);
+const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'swarmSessionId', 'createdAt', 'hostId']);
+const ALLOWED_AGENT_PATCH_FIELDS = new Set([
+  'lastBoundaryAudit', 'title', 'renamedByUser', 'status', 'waitingOn', 'cliId', 'model', 'effort', 'policyCap', 'readOnly',
+  'repoId', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch', 'baseCommit', 'taskId', 'swarmMemberId',
+  'providerSessionId', 'lastError', 'lastTurnText', 'turnCount', 'pendingMessageCount', 'gitBaseline', 'gitPendingAction', 'integrationId',
+]);
 
 /** Why a wake is being attempted; every intent is gated the same way while the outcome is unknown. */
 export type AgentWakeIntent = 'message' | 'mention' | 'system' | 'retry' | 'revive';
@@ -245,6 +257,7 @@ export class WorkstreamStore {
   private tail = Promise.resolve();
   private scheduled = false;
   private failed: Error | null = null;
+  private failedAt: string | null = null;
   private closed = false;
   readonly db: OrchestrationState;
   readonly initialTasks = new Map<string, import('../persistence/sqlite/client.js').TaskRecord[]>();
@@ -255,8 +268,53 @@ export class WorkstreamStore {
 
   stage(edit: RuntimeEdit): void {
     this.assertIndexWritable();
+    this.trackForeignKeys(edit);
     this.edits.push(structuredClone(edit));
     this.schedule();
+  }
+
+  private trackForeignKeys(edit: RuntimeEdit): void {
+    switch (edit.method) {
+      case 'createTask': {
+        if (edit.allocated !== undefined) {
+          this.entries.get(edit.input.workstreamId)?.tasks.set(`TASK-${edit.allocated}`, { deleted: false });
+        }
+        break;
+      }
+      case 'deleteTask': {
+        const record = this.entries.get(edit.input.workstreamId)?.tasks.get(edit.input.taskId);
+        if (record) record.deleted = true;
+        break;
+      }
+      case 'createSwarm': {
+        this.entries.get(edit.input.swarm.workstreamId)?.swarms.set(edit.input.swarm.id, { retired: false });
+        break;
+      }
+      case 'setSwarmBinding': {
+        const swarms = this.entries.get(edit.input.workstreamId)?.swarms;
+        if (!swarms) break;
+        if (edit.input.binding === 'retired') {
+          const cur = swarms.get(edit.input.swarmId);
+          if (cur) cur.retired = true;
+          else swarms.set(edit.input.swarmId, { retired: true });
+        } else {
+          swarms.set(edit.input.swarmId, { retired: false });
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  hasTask(workstreamId: string, taskId: string, opts: { includeDeleted?: boolean } = {}): boolean {
+    const record = this.entries.get(workstreamId)?.tasks.get(taskId);
+    return Boolean(record && (opts.includeDeleted || !record.deleted));
+  }
+
+  hasSwarm(workstreamId: string, swarmId: string, opts: { includeRetired?: boolean } = {}): boolean {
+    const record = this.entries.get(workstreamId)?.swarms.get(swarmId);
+    return Boolean(record && (opts.includeRetired || !record.retired));
   }
 
   private schedule(): void {
@@ -277,6 +335,7 @@ export class WorkstreamStore {
     void this.tail.catch(error => {
       if (!this.failed) {
         this.failed = error instanceof Error ? error : new Error(String(error));
+        this.failedAt = this.nowIso();
         console.error('[workstream] runtime write failed; profile fenced', this.failed);
       }
     });
@@ -285,6 +344,20 @@ export class WorkstreamStore {
   async flushDurable(): Promise<void> {
     this.submit();
     await this.tail;
+  }
+  /** Waits for in-flight runtime commits to settle without rethrowing historical write failures. */
+  async settleForRead(): Promise<void> {
+    this.submit();
+    await this.tail.catch(() => undefined);
+  }
+  getPersistenceHealth(): SnapshotPersistenceHealth | null {
+    if (this.failed) {
+      return { status: 'write_failed', detail: this.failed.message, supportedVersion: 1, since: this.failedAt };
+    }
+    if (this.closed) {
+      return { status: 'read_only', detail: '编排存储已关闭。', supportedVersion: 1, since: null };
+    }
+    return null;
   }
   async flushWorkstreamDurable(workstreamId: string): Promise<void> {
     this.assertWritable(workstreamId);
@@ -359,6 +432,12 @@ export class WorkstreamStore {
         afterNumber = page.nextAfter;
       }
       this.initialTasks.set(id, tasks);
+      const taskMap = new Map(tasks.map((t) => [t.id, { deleted: t.deletedAt !== null }]));
+      const swarmMap = new Map<string, { retired: boolean }>();
+      for (const s of await db.listSwarms({ workstreamId: id })) swarmMap.set(s.id, { retired: false });
+      for (const sid of workstream.swarmSessionIds) if (!swarmMap.has(sid)) swarmMap.set(sid, { retired: false });
+      for (const a of agents.values()) if (a.swarmSessionId && !swarmMap.has(a.swarmSessionId)) swarmMap.set(a.swarmSessionId, { retired: true });
+      for (const t of tasks) if (t.swarmSessionId && !swarmMap.has(t.swarmSessionId)) swarmMap.set(t.swarmSessionId, { retired: true });
       const askUserQueue: AskUserQueueItem[] = [];
       for (let after: { createdAt: number; id: string } | null = null; ; ) {
         const page = await this.askPage(id, { after, status: 'pending', limit: 200 });
@@ -367,7 +446,7 @@ export class WorkstreamStore {
         after = page.cursor;
       }
       const board = (await db.boardPage({ workstreamId: id, limit: 100 })).events.map(domainEvent);
-      this.entries.set(id, { id, revision: row.revision, board, state: { workstream, agents, askUserQueue } });
+      this.entries.set(id, { id, revision: row.revision, board, tasks: taskMap, swarms: swarmMap, state: { workstream, agents, askUserQueue } });
     }
     if (!this.index.activeWorkstreamId) this.setActiveWorkstream(this.index.defaultWorkstreamId);
     await this.flushDurable();
@@ -407,6 +486,15 @@ export class WorkstreamStore {
     if (entry.state.agents.has(agent.id)) throw new WorkstreamError('duplicate', `Agent 已存在：${agent.id}`);
     if (!HANDLE_RE.test(agent.handle) || [...entry.state.agents.values()].some((a) => a.handle === agent.handle && a.archived !== 'computer-deleted')) {
       throw new WorkstreamError('duplicate', `@${agent.handle} 已存在或无效。`);
+    }
+    if (agent.repoId !== null && !entry.state.workstream.repos.some((r) => r.repoId === agent.repoId)) {
+      throw new WorkstreamError('invalid_argument', `仓库未绑定：${agent.repoId}`);
+    }
+    if (agent.taskId !== null && !this.hasTask(workstreamId, agent.taskId)) {
+      throw new WorkstreamError('invalid_argument', `任务不存在：${agent.taskId}`);
+    }
+    if (agent.swarmSessionId !== null && !this.hasSwarm(workstreamId, agent.swarmSessionId)) {
+      throw new WorkstreamError('invalid_argument', `Swarm 不存在：${agent.swarmSessionId}`);
     }
     // SAFETY: the worker accepts domain mesh and Git fields as JSON objects.
     this.stage({ method: 'createAgent', input: { workstreamId, agent: agent as unknown as AgentInput, at: this.now() } });
@@ -528,7 +616,10 @@ export class WorkstreamStore {
       repos: repos.map(repo => ({ ...repo, addedAt: Date.parse(repo.addedAt) })), at: Date.parse(at),
       autonomy: autonomy as unknown as WorkstreamPatch['autonomy'], orchestrator: orchestrator as unknown as AgentInput,
       gitDeliveryConfig: workstream.gitDeliveryConfig as unknown as Record<string, unknown> } });
-    this.entries.set(id, { id, revision: 1, board: [], state: { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [] } });
+    this.entries.set(id, {
+      id, revision: 1, board: [], tasks: new Map(), swarms: new Map(),
+      state: { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [] },
+    });
     this.index.workstreamIds.push(id);
     if (workstream.isDefault) this.index.defaultWorkstreamId = id;
     if (!this.index.activeWorkstreamId) this.setActiveWorkstream(id);
@@ -754,6 +845,12 @@ export class WorkstreamStore {
     if (input.repoId && !entry.state.workstream.repos.some((r) => r.repoId === input.repoId)) {
       throw new WorkstreamError('invalid_argument', `仓库未绑定：${input.repoId}`);
     }
+    if (input.taskId && !this.hasTask(workstreamId, input.taskId)) {
+      throw new WorkstreamError('invalid_argument', `任务不存在：${input.taskId}`);
+    }
+    if (input.swarmSessionId && !this.hasSwarm(workstreamId, input.swarmSessionId)) {
+      throw new WorkstreamError('invalid_argument', `Swarm 不存在：${input.swarmSessionId}`);
+    }
     if (input.role === 'swarm-member') throw new WorkstreamError('permission_denied', 'Swarm 成员必须通过所属团队创建。');
     const agent = this.buildAgent(workstreamId, workstreamEntityId('wsa'), { ...input, handle }, this.nowIso());
     this.insertAgentRecord(workstreamId, agent);
@@ -792,10 +889,15 @@ export class WorkstreamStore {
 
   /** Patches runtime fields. Crash-gate and archive fields are refused here (use the dedicated methods). */
   updateAgent(workstreamId: string, agentId: string, patch: WorkstreamAgentPatch): WorkstreamAgent {
+    const entry = this.writableEntry(workstreamId);
     const agent = this.requireAgent(workstreamId, agentId);
     const gated = Object.keys(patch).filter((k) => GATED_AGENT_FIELDS.has(k));
     if (gated.length > 0) {
       throw new WorkstreamError('invalid_argument', `不能直接修改受保护字段：${gated.join(', ')}`);
+    }
+    const unknown = Object.keys(patch).filter((k) => !ALLOWED_AGENT_PATCH_FIELDS.has(k));
+    if (unknown.length > 0) {
+      throw new WorkstreamError('invalid_argument', `未知的 Agent 字段：${unknown.join(', ')}`);
     }
     if (agent.archived === 'computer-deleted' && (patch.status === 'running' || patch.status === 'pending')) {
       throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，不能再运行。`);
@@ -803,13 +905,26 @@ export class WorkstreamStore {
     if (agent.lastOutcomeUnknown && (patch.status === 'running' || patch.status === 'pending')) {
       throw new WorkstreamError('outcome_unknown_requires_ack', `@${agent.handle} 上一轮结果未知，需先核对确认才能续做。`);
     }
+    if (patch.repoId !== undefined && patch.repoId !== agent.repoId && patch.repoId !== null) {
+      if (typeof patch.repoId !== 'string' || !entry.state.workstream.repos.some((r) => r.repoId === patch.repoId)) {
+        throw new WorkstreamError('invalid_argument', `仓库未绑定：${String(patch.repoId)}`);
+      }
+    }
+    if (patch.taskId !== undefined && patch.taskId !== agent.taskId && patch.taskId !== null) {
+      if (typeof patch.taskId !== 'string' || !this.hasTask(workstreamId, patch.taskId)) {
+        throw new WorkstreamError('invalid_argument', `任务不存在：${String(patch.taskId)}`);
+      }
+    }
     if (agent.role === 'orchestrator') {
       if ('cliId' in patch) patch = { ...patch, cliId: orchestratorCli(patch.cliId) };
-      if ('cwd' in patch && patch.cwd !== this.requireEntry(workstreamId).state.workstream.orchestratorCwd) {
+      if ('cwd' in patch && patch.cwd !== entry.state.workstream.orchestratorCwd) {
         throw new WorkstreamError('invalid_argument', 'Orchestrator 工作目录不可更改。');
       }
     }
-    this.stage({ method: 'updateAgent', input: { workstreamId, agentId, patch: patch as AgentPatch, at: this.now() } });
+    const stagedPatch: Record<string, unknown> = { ...patch };
+    if (patch.repoId !== undefined && patch.repoId === agent.repoId) delete stagedPatch.repoId;
+    if (patch.taskId !== undefined && patch.taskId === agent.taskId) delete stagedPatch.taskId;
+    this.stage({ method: 'updateAgent', input: { workstreamId, agentId, patch: stagedPatch as AgentPatch, at: this.now() } });
     const updated = this.runMutation(workstreamId, () => {
       Object.assign(agent, patch);
       agent.updatedAt = this.nowIso();
@@ -865,25 +980,52 @@ export class WorkstreamStore {
       );
     }
     const interrupted = agent.status === 'running';
+    const interruptedError = '执行中被强制归档，本轮结果未知；请先核对改动再决定续做。';
     const state: WorkstreamArchiveState = opts.keepWorkspace ? 'computer-kept' : 'computer-deleted';
     if (agent.archived === 'computer-deleted' && state === 'computer-kept') {
       throw new WorkstreamError('agent_deleted', `@${agent.handle} 的工作区已删除，不能改回保留。`);
     }
-    this.stage({ method: 'archiveAgent', input: { workstreamId, agentId, state, force: opts.force, at: this.now() } });
+    const atMs = this.now();
+    const archivedAt = new Date(atMs).toISOString();
+    let nextMesh: WorkstreamAgent['mesh'] | undefined;
+    if (agent.mesh) {
+      if (state === 'computer-deleted' && (agent.mesh.state !== 'killed' || agent.mesh.pendingWakeSeqs.length > 0 || (agent.mesh.grantRequests?.length ?? 0) > 0)) {
+        nextMesh = {
+          ...clone(agent.mesh), state: 'killed', pendingWakeSeqs: [],
+          ...(agent.mesh.grantRequests ? { grantRequests: [] } : {}),
+          killedAt: agent.mesh.killedAt ?? archivedAt,
+        };
+      } else if (state === 'computer-kept' && (agent.mesh.state === 'working' || agent.mesh.pendingWakeSeqs.length > 0)) {
+        nextMesh = {
+          ...clone(agent.mesh),
+          ...(agent.mesh.state === 'working' ? { state: 'stopped' } : {}),
+          pendingWakeSeqs: [],
+        };
+      }
+    }
+    this.stage({
+      method: 'archiveAgent',
+      input: { workstreamId, agentId, state, force: opts.force, ...(interrupted ? { error: interruptedError } : {}), at: atMs },
+    });
+    if (nextMesh) {
+      this.stage({ method: 'updateAgent', input: { workstreamId, agentId, patch: { mesh: { ...nextMesh } }, at: atMs } });
+    }
     return this.runMutation(workstreamId, () => {
       agent.archived = state;
-      agent.archivedAt = this.nowIso();
+      agent.archivedAt = archivedAt;
       if (interrupted) {
         agent.lastOutcomeUnknown = true;
-        agent.lastOutcomeUnknownAt = this.nowIso();
-        agent.lastError = '执行中被强制归档，本轮结果未知；请先核对改动再决定续做。';
+        agent.lastOutcomeUnknownAt = archivedAt;
+        agent.lastError = interruptedError;
       }
+      if (nextMesh) agent.mesh = nextMesh;
       agent.status = 'idle';
       agent.waitingOn = null;
       agent.pendingMessageCount = 0;
-      // The inspection is bound to the worktree; once it is gone the token can no longer match.
-      if (state === 'computer-deleted') agent.outcomeInspection = null;
-      agent.updatedAt = agent.archivedAt;
+      // An interrupted turn or a deleted worktree invalidates any prior inspection token.
+      if (interrupted || state === 'computer-deleted') agent.outcomeInspection = null;
+      agent.updatedAt = archivedAt;
+      if (agent.mesh) this.memberChanged?.(agent);
       return clone(agent);
     });
   }
@@ -1033,6 +1175,7 @@ export class WorkstreamStore {
       delete agent.archived;
       agent.archivedAt = null;
       agent.updatedAt = this.nowIso();
+      if (agent.mesh) this.memberChanged?.(agent);
       return { allowed: true as const, agent: clone(agent) };
     });
   }
@@ -1041,12 +1184,30 @@ export class WorkstreamStore {
 
   /** Records a nested Swarm under the Workstream (idempotent). */
   linkSwarmSession(workstreamId: string, swarmSessionId: string): void {
+    const entry = this.writableEntry(workstreamId);
     const id = requireText(swarmSessionId, 'swarmSessionId', 120);
-    if (this.requireEntry(workstreamId).state.workstream.swarmSessionIds.includes(id)) return;
+    if (entry.state.workstream.swarmSessionIds.includes(id)) return;
+    if (!this.hasSwarm(workstreamId, id)) throw new WorkstreamError('not_found', `Swarm 不存在：${id}`);
     this.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: id, binding: 'nested', at: this.now() } });
     this.runMutation(workstreamId, (state) => {
       state.workstream.swarmSessionIds.push(id);
     });
+  }
+
+  /** Synchronously unlinks (and optionally retires) a Swarm from the Workstream's nested list. */
+  unlinkSwarmSession(workstreamId: string, swarmSessionId: string, binding: 'plain' | 'retired' = 'plain'): boolean {
+    const entry = this.writableEntry(workstreamId);
+    const id = requireText(swarmSessionId, 'swarmSessionId', 120);
+    const linked = entry.state.workstream.swarmSessionIds.includes(id);
+    if (binding === 'plain' && !linked) return false;
+    if (!this.hasSwarm(workstreamId, id)) throw new WorkstreamError('not_found', `Swarm 不存在：${id}`);
+    this.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: id, binding, at: this.now() } });
+    if (linked) {
+      this.runMutation(workstreamId, (state) => {
+        state.workstream.swarmSessionIds = state.workstream.swarmSessionIds.filter((s) => s !== id);
+      });
+    }
+    return linked;
   }
 
   // AskUser queue storage (validated by ask-user-queue.ts) ---------------------------------------
@@ -1056,7 +1217,7 @@ export class WorkstreamStore {
   }
 
   async askPage(workstreamId: string, opts: { after?: { createdAt: number; id: string } | null; limit?: number; status?: string } = {}) {
-    await this.flushDurable();
+    await this.settleForRead();
     const page = await this.db.listAskUser({ workstreamId, ...opts });
     // SAFETY: the JSON questions were validated by AskUserQueue on insertion.
     return { ...page, items: page.items.map(item => ({ ...item, createdAt: new Date(item.createdAt).toISOString(),
@@ -1065,14 +1226,22 @@ export class WorkstreamStore {
   appendBoardEvent(workstreamId: string, input: BoardEventInput): WorkstreamBoardEvent {
     const entry = this.writableEntry(workstreamId);
     const summary = requireText(input.summary, 'summary', 8_000);
+    const taskId = input.taskId ?? null;
+    const swarmSessionId = input.swarmSessionId ?? null;
+    if (taskId !== null && !this.hasTask(workstreamId, taskId, { includeDeleted: true })) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
+    if (swarmSessionId !== null && !this.hasSwarm(workstreamId, swarmSessionId, { includeRetired: true })) {
+      throw new WorkstreamError('not_found', `Swarm 不存在：${swarmSessionId}`);
+    }
     const event = this.runMutation(workstreamId, (state) => {
       const record: WorkstreamBoardEvent = {
         ...input,
         seq: state.workstream.nextBoardSeq,
         workstreamId,
         channel: input.channel ?? 'workstream',
-        taskId: input.taskId ?? null,
-        swarmSessionId: input.swarmSessionId ?? null,
+        taskId,
+        swarmSessionId,
         refs: input.refs ?? [],
         summary,
         createdAt: this.nowIso(),
@@ -1093,7 +1262,7 @@ export class WorkstreamStore {
     return clone(events.slice(0, opts.limit ?? events.length));
   }
   async boardPage(workstreamId: string, opts: { after?: number; before?: number; limit?: number; channel?: string }) {
-    await this.flushDurable();
+    await this.settleForRead();
     const page = await this.db.boardPage({ workstreamId, ...opts });
     return { ...page, events: page.events.map(domainEvent) };
   }

@@ -1039,6 +1039,32 @@ export class SwarmService {
     return true;
   }
 
+  /** Removes a member's clean worktree after its owning Workstream was deleted; dirty worktrees stay on disk. */
+  async cleanupDeletedMemberWorktree(swarmIdValue: string, member: SwarmMember): Promise<void> {
+    const session = this.store.getSession(swarmIdValue);
+    if (!session || !member.worktreePath || member.integrationId) return;
+    if (this.deps.autoCleanup?.() === false) return;
+    await this.git.cleanupMember(session, member, { ignoreOtherMembers: true });
+  }
+
+  /** Releases in-memory Swarms, timelines and tokens after their owning Workstream was deleted in storage. */
+  async forgetWorkstream(workstreamId: string, swarmIds: readonly string[]): Promise<void> {
+    const ids = [...new Set([...swarmIds, ...this.store.sessionsOwnedBy(workstreamId).map((s) => s.id)])];
+    for (const id of ids) {
+      for (const member of this.store.listMembers(id)) {
+        this.timelines.delete(member.id);
+        this.deps.history?.close(swarmMemberTimelineHandle(member.id));
+      }
+      this.coordinatorTokens.delete(id);
+      this.tokens.revokeWhere((entry) => entry.kind === 'caller' && entry.caller.swarmId === id);
+    }
+    await this.store.forgetWorkstream(workstreamId);
+    for (const id of ids) {
+      if (this.store.getSession(id)) this.store.removeSession(id);
+      this.changed(id, 'swarm:removed');
+    }
+  }
+
   /** Lets a member that has been idle for `idleMs` go dormant; a later `@name` resumes its conversation. */
   async stopIdleMembers(idleMs: number): Promise<string[]> {
     const stopped: string[] = [];

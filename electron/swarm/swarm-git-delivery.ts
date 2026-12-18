@@ -298,11 +298,17 @@ export class SwarmGitDelivery {
    * Non-force cleanup of a member's own worktree through the unified proof (`cleanupAgentWorktree`):
    * kill / auto-cleanup / GitCleanup all use it. Integration members never own the integration worktree.
    */
-  async cleanupMember(session: SwarmSession, member: SwarmMember): Promise<SafeCleanupResult | { ok: false; error: string } | null> {
+  async cleanupMember(
+    session: SwarmSession,
+    member: SwarmMember,
+    opts: { ignoreOtherMembers?: boolean } = {},
+  ): Promise<SafeCleanupResult | { ok: false; error: string } | null> {
     if (!member.worktreePath || member.integrationId || member.workspaceMode !== 'worktree') return null;
     if (!existsSync(member.worktreePath)) return null;
-    const others = this.store.listMembers(session.id).some((m) => m.id !== member.id && m.state !== 'killed'
-      && (samePath(m.cwd, member.worktreePath) || samePath(m.worktreePath, member.worktreePath)));
+    const others = opts.ignoreOtherMembers
+      ? false
+      : this.store.listMembers(session.id).some((m) => m.id !== member.id && m.state !== 'killed'
+        && (samePath(m.cwd, member.worktreePath) || samePath(m.worktreePath, member.worktreePath)));
     const target = this.deliveryTarget(session);
     return cleanupAgentWorktree({
       repoPath: session.repoRootPath,

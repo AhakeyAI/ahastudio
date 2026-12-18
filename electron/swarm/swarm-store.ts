@@ -15,6 +15,7 @@ export interface SwarmRepository {
   isSessionReadOnly(swarmId: string): boolean;
   runMutation<T>(fn: () => T): T;
   flushDurable(): Promise<void>;
+  settleForRead?(): Promise<void>;
   close(): void;
   getSession(id: string): SwarmSession | undefined;
   listSessions(): SwarmSession[];
@@ -57,6 +58,7 @@ export class SwarmStore implements SwarmRepository {
 
   runMutation<T>(fn: () => T): T { return fn(); }
   async flushDurable(): Promise<void> {}
+  async settleForRead(): Promise<void> {}
   close(): void {}
   getSession(id: string): SwarmSession | undefined {
     return this.sessions.get(id);

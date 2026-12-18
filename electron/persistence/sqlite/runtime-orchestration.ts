@@ -977,7 +977,9 @@ export function orchestrationRepository(db: DatabaseSync) {
         const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending';
         if (wakes && row.archived === 'computer-deleted') conflict(`Agent ${input.agentId} is archived and its workspace is deleted`);
         if (wakes && row.last_outcome_unknown === 1) conflict(`Agent ${input.agentId} has an unknown outcome; acknowledge it first`);
-        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+        if (input.patch?.repoId !== undefined && (input.patch.repoId ?? null) !== str(row.repo_id)) {
+        checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+      }
         const assignments: Array<[string, unknown]> = [];
         for (const [key, value] of Object.entries(input.patch ?? {})) {
           const column = AGENT_PATCH_COLUMNS[key as keyof typeof AGENT_PATCH_COLUMNS];
@@ -1192,7 +1194,9 @@ export function orchestrationRepository(db: DatabaseSync) {
         if (!row || row.deleted_at !== null) missing(`Task not found: ${input.taskId}`);
         if (num(row.version) !== input.expectedVersion) conflict(`Task ${input.taskId} is at version ${row.version}`);
         checkTaskJson(input.patch?.links, input.patch?.fields);
-        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+        if (input.patch?.repoId !== undefined && (input.patch.repoId ?? null) !== str(row.repo_id)) {
+        checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+      }
         const map: Record<string, string> = {
           title: 'title', notes: 'notes', status: 'status', stage: 'stage', fields: 'fields', executionMode: 'execution_mode',
           repoId: 'repo_id', assigneeAgentId: 'assignee_agent_id', swarmSessionId: 'swarm_id', deliveryTarget: 'delivery_target',
