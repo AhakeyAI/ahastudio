@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
+import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -226,6 +227,8 @@ export interface WorkstreamAgentRunnerDeps {
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
   onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult) => void;
   onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
+  /** P4 outbox: CLI launches and turn dispatches are recorded before they start and settled with what was observed. */
+  outbox?: OutboxPort;
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
   /**
@@ -704,9 +707,17 @@ export class WorkstreamAgentRunner {
         if (!this.runtimes.has(agentId)) this.pump(agentId);
         return;
       }
+      const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
+      // The dispatch intent commits with the running marker, before anything reaches the provider.
+      const outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId, workstreamId, target: `@${latestAgent.handle} (${latestAgent.cliId})`,
+        dedupeKey: turnKey, payload: { cliId: latestAgent.cliId, messages: queue.messages.length } }) ?? null;
+      const cancelOutbox = (reason: string) => {
+        if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) this.deps.outbox!.settle(outboxId, { state: 'cancelled', reason });
+      };
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       await this.deps.store.flushWorkstreamDurable(workstreamId);
       if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
+        cancelOutbox('dispatch_aborted_before_send');
         // The marker was durable but dispatch never began. Do not strand a canceled delivery as running.
         if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)?.status === 'running') {
           const pending = this.queuedMessages(agentId);
@@ -719,6 +730,7 @@ export class WorkstreamAgentRunner {
       if (rt.policy !== driverPolicyFor(currentAgent.cliId, resolveAgentPolicy(currentWs.autonomy, currentAgent)) ||
           !samePermissionState(rt.permission, driverPermissionFor(currentWs.autonomy, currentAgent)) ||
           rt.network !== resolveAgentNetwork(currentWs.autonomy, currentAgent)) {
+        cancelOutbox('ceiling_changed_before_send');
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'pending', pendingMessageCount: queue.messages.length });
         await this.stopInstance(agentId, rt, 'ceiling changed during durable dispatch');
         this.pump(agentId);
@@ -729,7 +741,6 @@ export class WorkstreamAgentRunner {
       const handoffBrief = this.pendingBriefs.get(agentId);
       const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
       const prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
-      const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
       rt.turnKey = turnKey;
       rt.activeTurnId = null;
       rt.lastActivity = this.now();
@@ -740,6 +751,12 @@ export class WorkstreamAgentRunner {
       const settle = exposure.begin?.();
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
+      if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
+        const turnId = (delivery as { turnId?: unknown }).turnId;
+        this.deps.outbox!.settle(outboxId, delivery.status === 'accepted'
+          ? { state: 'acked', externalRef: typeof turnId === 'string' ? turnId : null }
+          : { state: delivery.status === 'unknown_acceptance' ? 'unknown' : 'failed', reason: delivery.reason });
+      }
       // Only a turn the provider never took keeps the brief for the retry.
       if (handoffBrief && delivery.status !== 'not_accepted') this.pendingBriefs.delete(agentId);
       if (delivery.status === 'accepted') {
@@ -844,23 +861,41 @@ export class WorkstreamAgentRunner {
   private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean): Promise<AgentRuntime> {
     const resumeId = agent.providerSessionId;
     const resuming = new WeakSet<AgentRuntime>();
-    const started = await startAgentProcess<AgentRuntime>({
-      resumeId,
-      launch: (resume) => {
-        const rt = this.launchRuntime(workstream, agent, policy, permission, network, resume);
-        if (resume) resuming.add(rt);
-        return rt;
-      },
-      open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume),
-      stop: (rt) => this.stopInstance(agent.id, rt, resuming.has(rt) ? 'resume failed' : 'open failed').then(() => undefined),
-      mayRetry: () => !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
-      // Recorded before the fresh start, so a fresh start that also fails never loses why the resume failed.
-      onResumeFailed: (reason) => {
-        this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(reason, 160)}); starting a new one in a fresh process`);
-        this.timelineFor(agent).setMeta({ alive: false });
-        this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(reason, 200)}），已在新进程中开启新会话。` });
-      },
-    });
+    // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
+    const launchId = this.deps.outbox?.begin({ kind: 'cli-launch', agentId: agent.id, workstreamId: workstream.id,
+      target: `@${agent.handle} (${agent.cliId})`, dedupeKey: `${agent.id}:launch:${randomUUID().slice(0, 12)}`,
+      payload: { cliId: agent.cliId, resume: Boolean(resumeId) } }) ?? null;
+    if (launchId) await this.deps.store.flushDurable();
+    const settleLaunch = (outcome: Parameters<OutboxPort['settle']>[1]) => {
+      if (launchId && !this.deps.store.isWorkstreamReadOnly(workstream.id)) this.deps.outbox!.settle(launchId, outcome);
+    };
+    let started: Awaited<ReturnType<typeof startAgentProcess<AgentRuntime>>>;
+    try {
+      started = await startAgentProcess<AgentRuntime>({
+        resumeId,
+        launch: (resume) => {
+          const rt = this.launchRuntime(workstream, agent, policy, permission, network, resume);
+          if (resume) resuming.add(rt);
+          return rt;
+        },
+        open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume),
+        stop: (rt) => this.stopInstance(agent.id, rt, resuming.has(rt) ? 'resume failed' : 'open failed').then(() => undefined),
+        mayRetry: () => !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
+        // Recorded before the fresh start, so a fresh start that also fails never loses why the resume failed.
+        onResumeFailed: (reason) => {
+          this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(reason, 160)}); starting a new one in a fresh process`);
+          this.timelineFor(agent).setMeta({ alive: false });
+          this.deps.store.updateAgent(workstream.id, agent.id, { lastError: `无法恢复原会话（${tail(reason, 200)}），已在新进程中开启新会话。` });
+        },
+      });
+    } catch (error) {
+      // Exit confirmed (or never launched): nothing runs. Still registered: the process may be alive.
+      settleLaunch(this.runtimes.has(agent.id)
+        ? { state: 'unknown', reason: error instanceof Error ? error.message : String(error) }
+        : { state: 'failed', reason: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+    settleLaunch({ state: 'acked', externalRef: started.sessionId });
     if (started.resumed) started.rt.needsPreamble = false;
     else this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });

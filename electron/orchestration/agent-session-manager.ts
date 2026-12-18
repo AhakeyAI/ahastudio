@@ -1376,6 +1376,12 @@ export class AgentSessionManager {
     return this.startTurn(session, text, {}, 'system');
   }
 
+  /** The conversation's process generation and provider thread, recorded with each persisted system wake (P4). */
+  wakeGeneration(id: string): string | null {
+    const session = this.sessions.get(id);
+    return session ? `${session.generation}:${session.info.providerSessionId ?? '-'}` : null;
+  }
+
   /** Legacy name: `wakeSession` restricted to idle Swarm coordinator sessions (never resumes a stopped one). */
   async wakeSwarm(id: string, prompt: string): Promise<TurnDelivery> {
     if (!this.swarmCoordinatorIdle(id)) return { status: 'not_accepted', reason: 'Session is not an idle Swarm coordinator' };

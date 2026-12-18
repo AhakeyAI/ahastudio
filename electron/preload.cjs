@@ -160,6 +160,14 @@ const api = {
     },
   },
 
+  profileBackup: {
+    create: () => ipcRenderer.invoke('profile-backup:create'),
+    list: () => ipcRenderer.invoke('profile-backup:list'),
+    restore: (id) => ipcRenderer.invoke('profile-backup:restore', id),
+    reviews: () => ipcRenderer.invoke('delivery:reviews'),
+    resolveReview: (id, note) => ipcRenderer.invoke('delivery:resolve-review', id, note),
+  },
+
   workspaceState: {
     get: () => ipcRenderer.invoke('workspace-state:get'),
     set: (state) => ipcRenderer.invoke('workspace-state:set', state),

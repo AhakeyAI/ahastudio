@@ -14,6 +14,7 @@ export type {
   OrchestrationState, RuntimeEdit, RepoInput, RepoRecord, SharedCommentRecord, SharedDocRecord, SharedWriteIntent, SwarmInput, SwarmPatch,
   SwarmRecord, TaskInput, TaskPatch, TaskRecord, WorkstreamPatch, WorkstreamRecord,
 } from './runtime-orchestration.js';
+export type { DeliveryRecoveryReport, OutboxIntentInput, OutboxRecord, ReceiptRecord, WakeRecord } from './runtime-delivery.js';
 
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
@@ -119,11 +120,22 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       resolveSharedComment: orchestrationOperation('resolveSharedComment'), sharedComment: orchestrationOperation('sharedComment'),
       listSharedComments: orchestrationOperation('listSharedComments'),
       orchestrationRevisions: orchestrationOperation('orchestrationRevisions'), receipt: orchestrationOperation('receipt'),
+      claimMutation: orchestrationOperation('claimMutation'), settleMutation: orchestrationOperation('settleMutation'),
+      mutationReceipt: orchestrationOperation('mutationReceipt'), pruneReceipts: orchestrationOperation('pruneReceipts'),
+      recordWake: orchestrationOperation('recordWake'), claimWakes: orchestrationOperation('claimWakes'),
+      settleWakes: orchestrationOperation('settleWakes'), confirmWakes: orchestrationOperation('confirmWakes'),
+      dropWakes: orchestrationOperation('dropWakes'), pendingWakes: orchestrationOperation('pendingWakes'),
+      listWakes: orchestrationOperation('listWakes'), beginOutbox: orchestrationOperation('beginOutbox'),
+      claimOutbox: orchestrationOperation('claimOutbox'), settleOutbox: orchestrationOperation('settleOutbox'),
+      resolveOutboxReview: orchestrationOperation('resolveOutboxReview'), getOutbox: orchestrationOperation('getOutbox'),
+      listOutbox: orchestrationOperation('listOutbox'), recoverDelivery: orchestrationOperation('recoverDelivery'),
+      sweepDelivery: orchestrationOperation('sweepDelivery'), deliveryEpoch: orchestrationOperation('deliveryEpoch'),
     };
     return {
       ...info, close, appState, history, orchestration,
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
+      snapshotReferences: (source: string) => send<ReturnType<Profile['snapshotReferences']>>({ type: 'snapshotReferences', source }),
     };
   } catch (err) {
     await close().catch(() => undefined);

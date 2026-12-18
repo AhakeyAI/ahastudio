@@ -10,6 +10,7 @@ import { appRepository, createAppTables, verifyAppTables, type AppCall, type App
 import { createRuntimeTables, historyRepository, verifyRuntimeTables, type HistoryCall, type HistoryRepository } from './runtime-sessions.js';
 import { createOrchestrationTables, orchestrationRepository, verifyOrchestrationTables, type OrchestrationCall,
   type OrchestrationRepository } from './runtime-orchestration.js';
+import { RESTORE_MARKER } from './runtime-delivery.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
 
@@ -220,6 +221,10 @@ export class Profile {
         if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') {
           throw new StorageError('INVALID_SNAPSHOT', 'Cannot produce standalone database');
         }
+        // A restored copy must not revive the old run's authorizations: the first recovery sanitizes them.
+        if (kind === 'runtime') {
+          copy.prepare(`INSERT INTO domain_revisions VALUES (?,1) ON CONFLICT(domain) DO UPDATE SET revision=1`).run(RESTORE_MARKER);
+        }
       } finally { copy.close(); }
       inspect(destination, this.meta, kind, true);
     }
@@ -227,6 +232,25 @@ export class Profile {
     checkSnapshotFiles(destination, false);
     const hashes = await snapshotHashes(destination);
     writeFileDurableSync(join(destination, '.snapshot.tmp'), join(destination, 'snapshot.json'), JSON.stringify(hashes), 0o600);
+  }
+
+  /**
+   * Business references of a finished snapshot (read from its own standalone copies), for the
+   * whole-group backup to check against the copied Profile assets before it publishes a generation.
+   */
+  snapshotReferences(source: string) {
+    if (!this.meta) throw new StorageError('READ_ONLY', 'No writable profile');
+    checkSnapshotFiles(source, true);
+    const runtime = connect(file(source, 'runtime'), 'immutable');
+    const app = connect(file(source, 'app-state'), 'immutable');
+    try {
+      const sharedDocs = runtime.prepare('SELECT workstream_id, path, sha256, size_bytes FROM shared_space_docs ORDER BY workstream_id, path_key').all()
+        .map(row => ({ workstreamId: String(row.workstream_id), path: String(row.path), sha256: String(row.sha256), sizeBytes: Number(row.size_bytes) }));
+      const attachments = runtime.prepare('SELECT DISTINCT path FROM session_attachment_claims WHERE released_at IS NULL ORDER BY path').all().map(row => String(row.path));
+      const pendingSharedWrites = Number(runtime.prepare("SELECT COUNT(*) AS n FROM file_operations WHERE state='pending'").get()!.n);
+      const pendingMemoryWrites = Number(app.prepare('SELECT COUNT(*) AS n FROM file_operations').get()!.n);
+      return { sharedDocs, attachments, pendingSharedWrites, pendingMemoryWrites };
+    } finally { runtime.close(); app.close(); }
   }
 
   close() {

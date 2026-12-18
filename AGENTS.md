@@ -216,6 +216,18 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `node scripts/sqlite-p3b-smoke.cjs` runs two real Electron processes after `npm run build:electron`.
+  - SQLite P4 delivery and recovery (`docs/sqlite-p4.md`): `runtime-delivery.ts` (worker-only) holds
+    `mutation_receipts`, `system_wakes`, `outbox` and the Git / Shared Space mirror triggers;
+    `workstream/runtime-delivery-ledger.ts` binds the ports in `agent-runtime/delivery-ports.ts` to the store.
+    MCP calls carry `x-aha-mutation-id` (generated per `tools/call` by `agent-mcp-server.cjs`, reused on
+    retries); `agent-runtime/mutation-guard.ts` replays, refuses changed arguments and reports unfinished
+    calls as unknown, never re-executing. Mounts call `ctx.beforeCommit` right before their final
+    `flushDurable()`. Startup runs `recoverDelivery` before `store.load()` and `sweepDelivery` after
+    Shared Space / Git recovery; unknown outcomes only block dispatch and wait for a person.
+    Whole-Profile backup / restore: `electron/persistence/profile-backup.ts` (IPC `profile-backup:*`,
+    `delivery:*` in `electron/ipc/profile-backup.ts`); restores switch at the next start by renames and
+    keep the old directory. Tests: `tests/sqlite-p4.test.mjs` (crash children in
+    `tests/helpers/p4-crash-child.mjs`); smoke: `node scripts/sqlite-p4-smoke.cjs`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

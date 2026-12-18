@@ -320,7 +320,24 @@ export class WorkstreamStore {
   private schedule(): void {
     if (this.scheduled) return;
     this.scheduled = true;
-    queueMicrotask(() => this.submit());
+    if (this.autoSubmitHolds === 0) queueMicrotask(() => this.submit());
+  }
+
+  private autoSubmitHolds = 0;
+  /**
+   * Defers the end-of-turn auto commit until released, so a receipted control-plane call commits its
+   * claim, business change and result in one transaction (P4). Explicit `flushDurable()` /
+   * `settleForRead()` still commit at once; releasing commits whatever is still staged.
+   */
+  holdAutoSubmit(): () => void {
+    this.autoSubmitHolds += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.autoSubmitHolds -= 1;
+      if (this.autoSubmitHolds === 0 && this.scheduled) queueMicrotask(() => this.submit());
+    };
   }
 
   private submit(): void {
