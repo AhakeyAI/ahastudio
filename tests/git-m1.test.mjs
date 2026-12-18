@@ -249,11 +249,12 @@ test('real pre-commit hook rejection keeps staged changes, masks diagnostics and
   const hooks = join(cwd, '.git', 'test-hooks');
   mkdirSync(hooks);
   git('config', 'core.hooksPath', hooks);
-  writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\\necho "pre-commit hook: token=secret1234567890" >&2\\nexit 1\\n', { mode: 0o755 });
+  writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\necho "pre-commit hook: token=secret1234567890" >&2\nexit 1\n', { mode: 0o755 });
   writeFileSync(join(cwd, 'a'), 'file');
   git('add', 'a');
   const result = await commitGitChanges({ ...await state(), message: 'blocked' });
   assert.equal(result.code, 'hook_failed', result.error);
+  assert.match(result.error, /pre-commit hook:/);
   assert.doesNotMatch(result.error, /secret1234567890/);
   assert.equal(git('diff', '--cached', '--name-only'), 'a');
   assert.equal(git('rev-list', '--count', 'HEAD'), '1');
