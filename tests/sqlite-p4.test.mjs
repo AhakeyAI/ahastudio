@@ -752,6 +752,25 @@ test('P4 R1-3: desktop restores persisted wakes only after every wake target is 
   gate();
   await waitFor(async () => (await rt.db.listWakes({ queueKey: 'k:r3' }))[0]?.state === 'confirmed', 'confirmed', 3_000);
   busy = false;
+  // A spurious idle notification while the target is still busy must not prematurely confirm.
+  let gate2;
+  const held2 = new Promise((resolve) => { gate2 = resolve; });
+  let settling2 = false;
+  const slow2 = { ...journal, settle: async (input) => { settling2 = true; await held2; return journal.settle(input); } };
+  let busy2 = true;
+  const queue2 = new SystemWakeQueue({ windowMs: 5, journal: slow2 });
+  t.after(() => queue2.close());
+  queue2.addResolver((key) => (key === 'k:r3b' ? { scope: 'Swarm', title: 't', isSuspended: () => false, isBusy: () => busy2,
+    deliver: async () => ({ status: 'accepted' }) } : null));
+  busy2 = false;
+  queue2.enqueue('k:r3b', { priority: 'P0', kind: 'notice', text: 'still running' });
+  await waitFor(() => settling2, 'settle2 started');
+  busy2 = true;
+  queue2.notifySessionIdle('k:r3b');
+  gate2();
+  await waitFor(async () => (await rt.db.listWakes({ queueKey: 'k:r3b' }))[0]?.state === 'accepted', 'accepted2', 3_000);
+  await rt.store.flushDurable();
+  assert.equal((await rt.db.listWakes({ queueKey: 'k:r3b' }))[0]?.state, 'accepted', 'still busy: must stay accepted');
 });
 
 test('P4 R1-4: concurrent backups are refused, rotation spares an active staging directory, held writes honour aborts and drain', async (t) => {
@@ -772,6 +791,12 @@ test('P4 R1-4: concurrent backups are refused, rotation spares an active staging
   assert.equal(gen.manifest.complete, true);
   assert.equal(await second, 'BUSY');
   assert.equal((await listBackups(backupsRoot)).length, 1);
+  // A quiesce failure removes its staging directory and releases activeStaging immediately.
+  await assert.rejects(createProfileBackup(profile, {
+    profileRoot: dir, backupsRoot,
+    quiesce: async () => { throw new Error('quiesce failed'); },
+  }), /quiesce failed/);
+  assert.equal(readdirSync(backupsRoot).some((name) => name.startsWith('.staging-')), false);
 
   const server = new AgentControlPlaneServer();
   const calls = [];

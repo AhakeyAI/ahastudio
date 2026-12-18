@@ -174,59 +174,62 @@ async function backupOnce(source: BackupSource, opts: CreateBackupOptions): Prom
     const staging = join(opts.backupsRoot, `.staging-${id}`);
     await mkdir(staging, { mode: 0o700 });
     activeStaging.add(staging);
-    const resume = opts.quiesce ? await opts.quiesce() : () => undefined;
+    let resume: () => void = () => undefined;
     let manifest: BackupManifest;
     try {
-      const dbDir = join(staging, 'db');
-      await source.snapshot(dbDir);
-      const refs = await source.snapshotReferences(dbDir);
-      const assets: BackupManifest['assets'] = [];
-      const missing: BackupManifest['missing'] = [];
-      let unstable = refs.pendingSharedWrites > 0 || refs.pendingMemoryWrites > 0;
-      if (refs.pendingSharedWrites) missing.push({ kind: 'pending-write', path: 'shared-space', reason: `${refs.pendingSharedWrites} pending write(s)` });
-      if (refs.pendingMemoryWrites) missing.push({ kind: 'pending-write', path: 'memory', reason: `${refs.pendingMemoryWrites} pending write(s)` });
-      for (const root of BACKUP_ASSET_ROOTS) {
-        for (const rel of await listFiles(join(opts.profileRoot, root))) {
-          const path = `${root}/${rel}`;
-          const copied = await copyStable(inside(opts.profileRoot, path), inside(join(staging, 'assets'), path)).catch(() => null);
-          if (!copied) { unstable = true; missing.push({ kind: root === 'attachments' ? 'attachment' : 'asset', path, reason: 'changed while copying' }); continue; }
-          assets.push({ path, ...copied });
+      resume = opts.quiesce ? await opts.quiesce() : () => undefined;
+      try {
+        const dbDir = join(staging, 'db');
+        await source.snapshot(dbDir);
+        const refs = await source.snapshotReferences(dbDir);
+        const assets: BackupManifest['assets'] = [];
+        const missing: BackupManifest['missing'] = [];
+        let unstable = refs.pendingSharedWrites > 0 || refs.pendingMemoryWrites > 0;
+        if (refs.pendingSharedWrites) missing.push({ kind: 'pending-write', path: 'shared-space', reason: `${refs.pendingSharedWrites} pending write(s)` });
+        if (refs.pendingMemoryWrites) missing.push({ kind: 'pending-write', path: 'memory', reason: `${refs.pendingMemoryWrites} pending write(s)` });
+        for (const root of BACKUP_ASSET_ROOTS) {
+          for (const rel of await listFiles(join(opts.profileRoot, root))) {
+            const path = `${root}/${rel}`;
+            const copied = await copyStable(inside(opts.profileRoot, path), inside(join(staging, 'assets'), path)).catch(() => null);
+            if (!copied) { unstable = true; missing.push({ kind: root === 'attachments' ? 'attachment' : 'asset', path, reason: 'changed while copying' }); continue; }
+            assets.push({ path, ...copied });
+          }
         }
-      }
-      const byPath = new Map(assets.map(a => [a.path, a]));
-      for (const doc of refs.sharedDocs) {
-        const path = sharedDocPath(doc);
-        const copied = byPath.get(path);
-        if (!copied || copied.sha256 !== doc.sha256) {
-          missing.push({ kind: 'shared-doc', path, reason: copied ? 'hash differs from the committed version (outside edit)' : 'body missing on disk' });
-          // An outside edit observed later is a real state; only a write in flight is worth a retry.
+        const byPath = new Map(assets.map(a => [a.path, a]));
+        for (const doc of refs.sharedDocs) {
+          const path = sharedDocPath(doc);
+          const copied = byPath.get(path);
+          if (!copied || copied.sha256 !== doc.sha256) {
+            missing.push({ kind: 'shared-doc', path, reason: copied ? 'hash differs from the committed version (outside edit)' : 'body missing on disk' });
+            // An outside edit observed later is a real state; only a write in flight is worth a retry.
+          }
         }
+        for (const key of refs.attachments) {
+          if (!byPath.has(`attachments/${key}`)) missing.push({ kind: 'attachment', path: `attachments/${key}`, reason: 'claimed but missing on disk' });
+        }
+        const db = {} as BackupManifest['db'];
+        for (const name of DB_FILES) db[name] = await digest(join(dbDir, name));
+        manifest = {
+          format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: 1,
+          complete: missing.length === 0, db, assets, missing,
+          checks: { quickCheck: 'ok', foreignKeyCheck: 'ok', references: missing.length === 0 ? 'ok' : 'incomplete' },
+          excludes: ['Git worktrees and repositories', 'CLI-owned conversation history', 'search.db and caches'],
+        };
+        if (unstable && attempt < attempts) {
+          last = null;
+          activeStaging.delete(staging);
+          await rm(staging, { recursive: true, force: true, maxRetries: 5 });
+          continue;
+        }
+      } finally {
+        resume();
       }
-      for (const key of refs.attachments) {
-        if (!byPath.has(`attachments/${key}`)) missing.push({ kind: 'attachment', path: `attachments/${key}`, reason: 'claimed but missing on disk' });
-      }
-      const db = {} as BackupManifest['db'];
-      for (const name of DB_FILES) db[name] = await digest(join(dbDir, name));
-      manifest = {
-        format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: 1,
-        complete: missing.length === 0, db, assets, missing,
-        checks: { quickCheck: 'ok', foreignKeyCheck: 'ok', references: missing.length === 0 ? 'ok' : 'incomplete' },
-        excludes: ['Git worktrees and repositories', 'CLI-owned conversation history', 'search.db and caches'],
-      };
-      if (unstable && attempt < attempts) {
-        last = null;
-        activeStaging.delete(staging);
-        await rm(staging, { recursive: true, force: true, maxRetries: 5 });
-        continue;
-      }
+      writeFileDurableSync(join(staging, '.manifest.tmp'), join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2), 0o600);
     } catch (error) {
       activeStaging.delete(staging);
       await rm(staging, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
       throw error;
-    } finally {
-      resume();
     }
-    writeFileDurableSync(join(staging, '.manifest.tmp'), join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2), 0o600);
     last = { staging, manifest };
     break;
   }

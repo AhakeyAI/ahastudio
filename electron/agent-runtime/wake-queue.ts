@@ -426,10 +426,12 @@ export class SystemWakeQueue {
   notifySessionIdle(key: string): void {
     if (!this.closed && this.journal) {
       const target = this.target(key);
-      if (target && !target.isBusy()) this.journalCall('confirm', (j) => j.confirm(key));
-      // Remembered until the next delivery starts: an outcome recorded after this signal still confirms.
-      const live = this.queues.get(key);
-      if (live) live.idleDuringDelivery = true;
+      if (target && !target.isBusy()) {
+        this.journalCall('confirm', (j) => j.confirm(key));
+        // Remembered until the next delivery starts: an outcome recorded after this signal still confirms.
+        const live = this.queues.get(key);
+        if (live) live.idleDuringDelivery = true;
+      }
     }
     const state = this.queues.get(key);
     if (this.closed || !state || state.events.length === 0 || state.inFlight || state.timer) return;
