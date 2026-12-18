@@ -480,8 +480,8 @@ export class WorkstreamStore {
   private nowIso(): string {
     return new Date(this.now()).toISOString();
   }
-  /** Inserts a fully formed agent record (a Swarm member keeps its own id); the handle must be free. */
-  insertAgentRecord(workstreamId: string, agent: WorkstreamAgent): void {
+  /** Validates an agent record before inserting it into memory or staging it. */
+  validateAgentRecord(workstreamId: string, agent: WorkstreamAgent, opts: { skipSwarmCheck?: boolean } = {}): void {
     const entry = this.writableEntry(workstreamId);
     if (entry.state.agents.has(agent.id)) throw new WorkstreamError('duplicate', `Agent 已存在：${agent.id}`);
     if (!HANDLE_RE.test(agent.handle) || [...entry.state.agents.values()].some((a) => a.handle === agent.handle && a.archived !== 'computer-deleted')) {
@@ -493,9 +493,14 @@ export class WorkstreamStore {
     if (agent.taskId !== null && !this.hasTask(workstreamId, agent.taskId)) {
       throw new WorkstreamError('invalid_argument', `任务不存在：${agent.taskId}`);
     }
-    if (agent.swarmSessionId !== null && !this.hasSwarm(workstreamId, agent.swarmSessionId)) {
+    if (!opts.skipSwarmCheck && agent.swarmSessionId !== null && !this.hasSwarm(workstreamId, agent.swarmSessionId)) {
       throw new WorkstreamError('invalid_argument', `Swarm 不存在：${agent.swarmSessionId}`);
     }
+  }
+
+  /** Inserts a fully formed agent record (a Swarm member keeps its own id); the handle must be free. */
+  insertAgentRecord(workstreamId: string, agent: WorkstreamAgent): void {
+    this.validateAgentRecord(workstreamId, agent);
     // SAFETY: the worker accepts domain mesh and Git fields as JSON objects.
     this.stage({ method: 'createAgent', input: { workstreamId, agent: agent as unknown as AgentInput, at: this.now() } });
     this.runMutation(workstreamId, (state) => { state.agents.set(agent.id, agent); });
@@ -899,10 +904,15 @@ export class WorkstreamStore {
     if (unknown.length > 0) {
       throw new WorkstreamError('invalid_argument', `未知的 Agent 字段：${unknown.join(', ')}`);
     }
-    if (agent.archived === 'computer-deleted' && (patch.status === 'running' || patch.status === 'pending')) {
+    if (patch.waitingOn !== undefined && patch.waitingOn !== null && patch.waitingOn !== 'permission' && patch.waitingOn !== 'ask-user') {
+      throw new WorkstreamError('invalid_argument', `无效的 waitingOn 状态：${String(patch.waitingOn)}`);
+    }
+    const activates = patch.status === 'running' || patch.status === 'pending'
+      || (patch.waitingOn !== undefined && patch.waitingOn !== null);
+    if (agent.archived === 'computer-deleted' && activates) {
       throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除，不能再运行。`);
     }
-    if (agent.lastOutcomeUnknown && (patch.status === 'running' || patch.status === 'pending')) {
+    if (agent.lastOutcomeUnknown && activates) {
       throw new WorkstreamError('outcome_unknown_requires_ack', `@${agent.handle} 上一轮结果未知，需先核对确认才能续做。`);
     }
     if (patch.repoId !== undefined && patch.repoId !== agent.repoId && patch.repoId !== null) {

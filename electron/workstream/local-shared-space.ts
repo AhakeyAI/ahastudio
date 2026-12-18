@@ -766,13 +766,13 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     this.removing.add(id);
     await Promise.allSettled(this.active.get(id) ?? []);
     this.active.delete(id);
-    this.spaces.delete(id);
   }
   cancelRemoval(id: string): void { this.removing.delete(id); }
   removeBodies(id: string): void {
     const root = this.open(id).root;
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     this.spaces.delete(id);
+    this.removing.delete(id);
   }
   async close(): Promise<void> {
     for (const id of this.active.keys()) await this.forget(id);

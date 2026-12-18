@@ -1948,17 +1948,36 @@ export class WorkstreamService {
     this.deps.assertDeletable?.(ws.id);
     await this.deps.closeOrchestrators?.(ws.id);
     await opts.beforeRemove?.();
+    // Snapshot each nested Swarm's Workstream-scoped delivery target before `removeWorkstream` drops `ws`.
+    const ownedSwarmTargets = new Map<string, string | null>(
+      swarm
+        ? ownedSwarms.map((swarmId) => {
+          const session = swarm.store.getSession(swarmId);
+          return [swarmId, session ? swarm.git.deliveryTarget(session) : null];
+        })
+        : [],
+    );
     this.flushTimelineHistory();
     swarm?.flushTimelineHistory();
-    await this.deps.drainTimelines?.(ws.id);
-    await this.space.forget?.(ws.id);
+    let timelinesDetached = false;
+    let spaceForgotten = false;
     let activeWorkstreamId: string | null;
     try {
+      await this.deps.drainTimelines?.(ws.id);
+      timelinesDetached = true;
+      await this.space.forget?.(ws.id);
+      spaceForgotten = true;
       ({ activeWorkstreamId } = await this.store.removeWorkstream(ws.id));
     } catch (error) {
-      if (this.space instanceof LocalSharedSpaceProvider) this.space.cancelRemoval(ws.id);
-      this.deps.timelineHistory?.cancelDetach(ws.id);
-      this.deps.cancelTimelineDetach?.(ws.id);
+      if (spaceForgotten && this.space instanceof LocalSharedSpaceProvider) this.space.cancelRemoval(ws.id);
+      if (timelinesDetached) {
+        this.deps.timelineHistory?.cancelDetach(ws.id);
+        this.deps.cancelTimelineDetach?.(ws.id);
+      }
+      if (previous !== 'archived' && !this.store.isWorkstreamReadOnly(ws.id) && this.store.getWorkstream(ws.id)?.status === 'archived') {
+        this.store.updateWorkstream(ws.id, { status: previous });
+        await this.store.flushDurable().catch(() => undefined);
+      }
       throw error;
     }
     this.deps.timelineHistory?.confirmDetach(ws.id);
@@ -1974,11 +1993,12 @@ export class WorkstreamService {
     if (swarm) {
       for (const swarmId of ownedSwarms) {
         if (!swarm.store.getSession(swarmId)) continue;
+        const deliveryTarget = ownedSwarmTargets.get(swarmId);
         for (const member of swarm.store.listMembers(swarmId)) {
           if (member.roleKind !== 'member' || !member.worktreePath || member.integrationId) continue;
           if (!kept.has(member.worktreePath)) {
             try {
-              await swarm.cleanupDeletedMemberWorktree(swarmId, member);
+              await swarm.cleanupDeletedMemberWorktree(swarmId, member, { deliveryTarget });
             } catch {
               // Dirty or unproven worktrees stay on disk and are reported below.
             }

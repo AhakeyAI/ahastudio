@@ -1040,11 +1040,18 @@ export class SwarmService {
   }
 
   /** Removes a member's clean worktree after its owning Workstream was deleted; dirty worktrees stay on disk. */
-  async cleanupDeletedMemberWorktree(swarmIdValue: string, member: SwarmMember): Promise<void> {
+  async cleanupDeletedMemberWorktree(
+    swarmIdValue: string,
+    member: SwarmMember,
+    opts: { deliveryTarget?: string | null } = {},
+  ): Promise<void> {
     const session = this.store.getSession(swarmIdValue);
     if (!session || !member.worktreePath || member.integrationId) return;
     if (this.deps.autoCleanup?.() === false) return;
-    await this.git.cleanupMember(session, member, { ignoreOtherMembers: true });
+    await this.git.cleanupMember(session, member, {
+      ignoreOtherMembers: true,
+      ...(opts.deliveryTarget !== undefined ? { deliveryTarget: opts.deliveryTarget } : {}),
+    });
   }
 
   /** Releases in-memory Swarms, timelines and tokens after their owning Workstream was deleted in storage. */

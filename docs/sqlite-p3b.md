@@ -37,7 +37,16 @@ Workstream 通知在提交后发布。IPC、控制面和派发路径等待持久
 6. **`RuntimeSwarms.runMutation` 抛错回滚**：在执行 `fn()` 与差异校验前保存原对象引用与克隆快照，全部校验通过后再统一 `stage()` 与递增 `revisions`；任意抛错均把原地修改的 `session` / `member` 恢复到进入前状态。
 7. **`deleteWorkstream` 失败无半销毁残留**：`DurableTimelines` 新增 `cancelDetach(workstreamId)` 与 `confirmDetach(workstreamId)`；`WorkstreamService.deleteWorkstream` 先执行 `store.removeWorkstream`（DB 删除），失败时取消 Shared Space 与 Timeline 分离且未提前写入 `swarms.retired=1` 或删除工作树；仅在 DB 删除确认成功后才清理干净工作树并释放 Swarm 内存态。
 
-## 复验（Windows / Git Bash）
+## 第二轮独立复核修复
+
+基于 `2966820` 完成 4 项修复并补齐回归测试（`tests/sqlite-p3b.test.mjs` 新增 `P3B R2-1` 至 `P3B R2-4`，均经实机探针确认修复前复现、修复后通过）：
+
+1. **`updateAgent` 的 `waitingOn` 前置守卫**：`WorkstreamStore.updateAgent` 与 Worker `runtime-orchestration.ts` 的 `updateAgent` 同步拒绝在 `lastOutcomeUnknown` 或 `computer-deleted` 状态下写入非空 `waitingOn`（并校验 `waitingOn` 合法枚举），避免运行中审批竞态（`workstream-agent-runner.ts`）撞 SQLite `CHECK` 约束熔断整个 Profile；清空 `waitingOn: null` 仍允许。
+2. **`deleteWorkstream` 失败回滚与目标分支快照**：`removeWorkstream` / `space.forget` 失败时恢复 `ws.status`（不改变 `beforeRemove` 退出未确认时保持 `archived` 的安全语义），且 `LocalSharedSpaceProvider.forget()` 保留 `spaces` 缓存直到 `removeBodies()` 才清理，避免 `cancelRemoval()` 后同步读方法（`collectSetupNotes`、`resolveReadableLocalPath`、`listDocVersions`）丢失文档缓存；成功删除路径在 `removeWorkstream` 前快照各嵌套 Swarm 的 Workstream `deliveryTarget`，透传给 `cleanupDeletedMemberWorktree` / `cleanupMember`，保证已合入 Workstream 目标分支的成员分支可正常清理。
+3. **`RuntimeSwarms.runMutation` 未知结果守卫**：修复原先因 `syncAgent` 强制 `next.status = 'idle'` 导致的死代码守卫，改为直接拒绝 `lastOutcomeUnknown` 成员转为 `member.state === 'working'`（同时保留协调者/人给未知结果成员排队 `pendingWakeSeqs` 的既有语义），并补齐 `computer-deleted` 成员的 `pendingWakeSeqs` 拒绝。
+4. **`RuntimeSwarms.runMutation` 复合写入回滚**：在 `runMutation` 内部调用 `insertSession`、`insertMember`、`appendPost` 时延迟向 `WorkstreamStore` 提交并快照 `posts` / `owners` / `revisions`；若回调或后续校验抛错，完整回滚内存且不向 SQLite 入队残留帖子或成员。
+
+## 复验（Windows / PowerShell）
 
 ```bash
 npm run typecheck
@@ -49,6 +58,6 @@ ELECTRON_RUN_AS_NODE=1 ./node_modules/electron/dist/electron.exe --import ./test
 node scripts/sqlite-p3b-smoke.cjs
 ```
 
-本地结果：`typecheck`（含 `check:arch`）和 `npx vite build` 生产构建通过；快速测试 988 项，982 通过、6 项平台跳过、0 失败；E2E 7/7 通过（权限跨层 5 项、真实 Git 2 项）。SQLite P0–P3B 加 timeline 分页模型在系统 Node 26.12.1、Electron 45.3.1 内置 Node 24.22.2 各 87/87 通过。真实 Electron 冒烟写入 PID 27568、读回 PID 22804，均正常退出。
+本地结果：`typecheck`（含 `check:arch`）和 `npx vite build` 生产构建（2,757 modules）通过；快速测试 992 项，986 通过、6 项平台跳过、0 失败；E2E 7/7 通过（权限跨层 5 项、真实 Git 2 项）。SQLite P0–P3B 加 timeline 分页模型在系统 Node 26.12.1、Electron 45.3.1 内置 Node 24.22.2 各 91/91 通过。真实 Electron 冒烟写入 PID 16656、读回 PID 2592，均正常退出。
 
-两个 `npm run test:*` 均会重建 `dist-electron`，不能并行执行。`tests/sqlite-p3b.test.mjs` 共 14 项，覆盖真实重开、损坏旧文件不变、2,333 条 Board 与 215 张提问卡、I4 核验、两种团队归属、拒绝关闭时保留数据、CAS 整批回滚、迟到输出以及第一轮复核 7 项回归。冒烟脚本启动两个独立的真实 Electron 主进程，使用临时 Profile 和实际 Worker / 服务，首进程写入、退出，次进程读回 Workstream、Task、Board、AskUser、文档和评论；不启动完整产品窗口。
+两个 `npm run test:*` 均会重建 `dist-electron`，不能并行执行。`tests/sqlite-p3b.test.mjs` 共 18 项，覆盖真实重开、损坏旧文件不变、2,333 条 Board 与 215 张提问卡、I4 核验、两种团队归属、拒绝关闭时保留数据、CAS 整批回滚、迟到输出以及第一、二轮复核共 11 项回归。冒烟脚本启动两个独立的真实 Electron 主进程，使用临时 Profile 和实际 Worker / 服务，首进程写入、退出，次进程读回 Workstream、Task、Board、AskUser、文档和评论；不启动完整产品窗口。

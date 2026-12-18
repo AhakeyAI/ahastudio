@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -583,5 +584,177 @@ test('P3B R1-7: failed removeWorkstream rolls back timeline detach and preserves
   assert.equal(await db.getWorkstream({ id: ws.id }), null);
   assert.equal(mesh.getSession(team.id), undefined);
   assert.throws(() => timelines.bind(owner, null), /removed/);
+});
+
+test('P3B R2-1: updateAgent rejects non-null waitingOn on unknown-outcome or deleted agents without fencing profile', async t => {
+  const f = fixture(t);
+  const { db, store } = await f.open();
+  const ws = store.createWorkstream({ title: 'WaitingOnGuard', orchestratorCwd: f.root });
+  const unknown = store.insertAgent(ws.id, { role: 'task-agent', title: 'u', handle: 'u', cliId: 'codex', cwd: f.root });
+  const deleted = store.insertAgent(ws.id, { role: 'task-agent', title: 'd', handle: 'd', cliId: 'codex', cwd: f.root });
+  store.markAgentOutcomeUnknown(ws.id, unknown.id, 'lost turn');
+  store.archiveAgent(ws.id, deleted.id, { keepWorkspace: false, force: true });
+  await store.flushDurable();
+
+  assert.throws(() => store.updateAgent(ws.id, unknown.id, { waitingOn: 'permission' }), err => err?.code === 'outcome_unknown_requires_ack');
+  assert.throws(() => store.updateAgent(ws.id, deleted.id, { waitingOn: 'permission' }), err => err?.code === 'agent_deleted');
+  assert.throws(() => store.updateAgent(ws.id, unknown.id, { waitingOn: 'bogus' }), err => err?.code === 'invalid_argument');
+
+  // Worker port also rejects with CONFLICT rather than raw SQLite CONSTRAINT.
+  await assert.rejects(db.updateAgent({ workstreamId: ws.id, agentId: unknown.id, patch: { waitingOn: 'permission' }, at: Date.now() }), { code: 'CONFLICT' });
+  await assert.rejects(db.updateAgent({ workstreamId: ws.id, agentId: deleted.id, patch: { waitingOn: 'permission' }, at: Date.now() }), { code: 'CONFLICT' });
+
+  // Clearing waitingOn remains valid and the profile stays healthy.
+  store.updateAgent(ws.id, unknown.id, { waitingOn: null, lastError: 'still safe' });
+  await store.flushDurable();
+  assert.equal(store.isReadOnly(), false);
+  assert.equal((await db.getAgent({ workstreamId: ws.id, agentId: unknown.id })).lastError, 'still safe');
+});
+
+test('P3B R2-2: deleteWorkstream rolls back status & Shared Space cache on DB failure and keeps Workstream deliveryTarget for member cleanup', async t => {
+  const f = fixture(t);
+  const { db, store, service, history } = await f.open();
+  const repoDir = join(f.root, 'repo');
+  const wtDir = join(f.root, 'wt-member');
+  const clearReadOnly = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) clearReadOnly(full);
+      else try { chmodSync(full, 0o666); } catch {}
+    }
+  };
+  try {
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' });
+    git(repoDir, 'config', 'user.email', 'test@example.com');
+    git(repoDir, 'config', 'user.name', 'Test');
+    writeFileSync(join(repoDir, 'README.md'), 'init\n');
+    git(repoDir, 'add', '.');
+    git(repoDir, 'commit', '-m', 'init');
+    git(repoDir, 'branch', 'release');
+    const baseCommit = git(repoDir, 'rev-parse', 'HEAD');
+    git(repoDir, 'worktree', 'add', '-b', 'aha/member-rel', wtDir, 'main');
+    writeFileSync(join(wtDir, 'done.txt'), 'ok\n');
+    git(wtDir, 'add', '.');
+    git(wtDir, 'commit', '-m', 'feature');
+    git(repoDir, 'checkout', 'release');
+    git(repoDir, 'merge', '--ff-only', 'aha/member-rel');
+    git(repoDir, 'checkout', 'main');
+
+    const mesh = new RuntimeSwarms({ store, ownerFor: () => store.getActiveWorkstreamId() });
+    await mesh.hydrate();
+    const swarm = new SwarmService({
+      store: mesh,
+      launchDriver: () => { throw new Error('no launch'); },
+      endpointUrl: () => 'http://127.0.0.1:1/swarm',
+      availableClis: () => ['codex'],
+      autoCleanup: () => true,
+      ...service.swarmHooks(),
+    });
+    t.after(() => swarm.dispose());
+    service.attachSwarm(swarm);
+
+    const ws = store.createWorkstream({ title: 'DeleteDelivery', repos: [{ rootPath: repoDir, label: 'repo', defaultBranch: 'main' }] });
+    store.updateWorkstreamGit(ws.id, {
+      gitDeliveryConfig: { ceiling: 'deliver-target', allowedTargetBranches: ['release'], allowedPushRemotes: [], allowForcePush: false },
+    });
+    const written = await service.space.writeDoc({
+      workstreamId: ws.id, path: 'setup-notes/guide.md', content: Buffer.from('# Guide\nrun tests'), mime: 'text/markdown', actor: 'user',
+    });
+    assert.equal(written.ok, true);
+    const team = makeTeamSession('sw_del_rel', repoDir);
+    team.targetBranch = 'main';
+    mesh.insertSession(team, ws.id);
+    store.linkSwarmSession(ws.id, team.id);
+    const m = {
+      ...makeTeamMember('swm_del_rel', team.id, 'worker', wtDir),
+      workspaceMode: 'worktree', worktreePath: wtDir, branch: 'aha/member-rel', ownsBranch: true, baseCommit,
+    };
+    mesh.insertMember(m);
+    await store.flushDurable();
+
+    // Failure on removeWorkstream restores status='active' and keeps Shared Space sync cache intact.
+    const now = Date.now();
+    await history.writeHistory({
+      sessions: [{ id: 'direct-r2-open', kind: 'direct', workstreamId: ws.id, agentId: null, swarmId: null, cliId: 'codex', providerThreadId: null, createdAt: now, updatedAt: now, closedAt: null, payload: null }],
+      turns: [], items: [], texts: [], claims: [],
+    });
+    await assert.rejects(service.deleteWorkstream(ws.id), /Open conversations/);
+    assert.equal(store.getWorkstream(ws.id).status, 'active');
+    assert.equal((await db.getWorkstream({ id: ws.id })).status, 'active');
+    assert.match(service.space.collectSetupNotes(ws.id), /run tests/);
+    assert.ok(service.space.resolveReadableLocalPath(ws.id, 'setup-notes/guide.md'));
+
+    // Once the open conversation closes, deleteWorkstream cleans both worktree and branch merged into 'release'.
+    await history.writeHistory({
+      sessions: [{ id: 'direct-r2-open', kind: 'direct', workstreamId: ws.id, agentId: null, swarmId: null, cliId: 'codex', providerThreadId: null, createdAt: now, updatedAt: now + 1, closedAt: now + 1, payload: null }],
+      turns: [], items: [], texts: [], claims: [],
+    });
+    const res = await service.deleteWorkstream(ws.id);
+    assert.deepEqual(res.keptWorktrees, []);
+    assert.equal(existsSync(wtDir), false);
+    assert.throws(() => git(repoDir, 'rev-parse', '--verify', 'refs/heads/aha/member-rel'));
+  } finally {
+    // Node 24 on Windows cannot rmSync read-only loose Git objects created by `git commit`.
+    clearReadOnly(join(repoDir, '.git', 'objects'));
+  }
+});
+
+test('P3B R2-3: RuntimeSwarms.runMutation rejects setting state=working on unknown-outcome member while allowing queued wakes', async t => {
+  const f = fixture(t);
+  const { db, store, mesh } = await f.open();
+  const ws = store.createWorkstream({ title: 'MeshUnknownGuard', orchestratorCwd: f.root });
+  const team = makeTeamSession('sw_u', f.root);
+  mesh.insertSession(team, ws.id);
+  const m = makeTeamMember('swm_u', team.id, 'worker', f.root);
+  mesh.insertMember(m);
+  store.markAgentOutcomeUnknown(ws.id, m.id, 'crashed');
+  await store.flushDurable();
+
+  assert.throws(() => mesh.runMutation(() => { m.state = 'working'; }), err => err?.code === 'operation_rejected');
+  assert.equal(m.state, 'waiting');
+
+  // Coordinator/user may still queue a wake seq (held by pump until ack), and agent status remains idle.
+  mesh.runMutation(() => { m.pendingWakeSeqs = [1]; });
+  await store.flushDurable();
+  const row = await db.getAgent({ workstreamId: ws.id, agentId: m.id });
+  assert.equal(row.status, 'idle');
+  assert.equal(row.mesh.state, 'waiting');
+  assert.deepEqual(row.mesh.pendingWakeSeqs, [1]);
+  assert.equal(store.isReadOnly(), false);
+});
+
+test('P3B R2-4: RuntimeSwarms.runMutation rolls back appendPost and insertMember when a later check throws', async t => {
+  const f = fixture(t);
+  const { db, store, mesh } = await f.open();
+  const ws = store.createWorkstream({ title: 'MeshPostRollback', orchestratorCwd: f.root });
+  const team = makeTeamSession('sw_prb', f.root);
+  mesh.insertSession(team, ws.id);
+  const m = makeTeamMember('swm_prb', team.id, 'worker', f.root);
+  mesh.insertMember(m);
+  store.markAgentOutcomeUnknown(ws.id, m.id, 'lost');
+  await store.flushDurable();
+
+  assert.throws(() => mesh.runMutation(() => {
+    mesh.appendPost(team, { channel: 'main', from: 'coordinator', text: 'ghost', mentions: [], channelMentions: [], refs: [], isDone: false });
+    mesh.insertMember(makeTeamMember('swm_prb_ghost', team.id, 'ghost', f.root));
+    m.lastOutcomeUnknown = false;
+  }), err => err?.code === 'operation_rejected');
+
+  assert.equal(team.nextSeq, 1);
+  assert.deepEqual(mesh.listPosts(team.id), []);
+  assert.equal(mesh.getMember('swm_prb_ghost'), undefined);
+  assert.equal(store.getAgent(ws.id, 'swm_prb_ghost'), undefined);
+  await store.flushDurable();
+  assert.equal((await db.getSwarm({ swarmId: team.id })).nextSeq, 1);
+  assert.equal((await db.boardPage({ workstreamId: ws.id, limit: 20 })).events.filter(e => e.kind === 'swarm-post').length, 0);
+  assert.equal(await db.getAgent({ workstreamId: ws.id, agentId: 'swm_prb_ghost' }), null);
+
+  // Subsequent valid post starts cleanly at seq 1.
+  const posted = mesh.runMutation(() => mesh.appendPost(team, { channel: 'main', from: 'coordinator', text: 'real', mentions: [], channelMentions: [], refs: [], isDone: false }));
+  assert.equal(posted.seq, 1);
+  await store.flushDurable();
+  assert.equal((await db.getSwarm({ swarmId: team.id })).nextSeq, 2);
 });
 

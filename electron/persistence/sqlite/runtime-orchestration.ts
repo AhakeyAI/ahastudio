@@ -974,7 +974,8 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         const row = requireAgent(input.workstreamId, input.agentId);
         if (input.expectedRevision !== undefined && num(row.revision) !== input.expectedRevision) conflict(`Agent ${input.agentId} changed`);
-        const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending';
+        const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending'
+          || (input.patch?.waitingOn !== undefined && input.patch.waitingOn !== null);
         if (wakes && row.archived === 'computer-deleted') conflict(`Agent ${input.agentId} is archived and its workspace is deleted`);
         if (wakes && row.last_outcome_unknown === 1) conflict(`Agent ${input.agentId} has an unknown outcome; acknowledge it first`);
         if (input.patch?.repoId !== undefined && (input.patch.repoId ?? null) !== str(row.repo_id)) {

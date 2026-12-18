@@ -65,6 +65,9 @@ export class RuntimeSwarms extends SwarmStore {
   private owners = new Map<string, string>();
   private revisions = new Map<string, number>();
   private depth = 0;
+  private pendingCommits: Array<() => void> = [];
+  private postSnapshots: Map<string, SwarmPost[] | undefined> | null = null;
+  private stagedSessionIds: Set<string> | null = null;
   constructor(private readonly deps: RuntimeSwarmDeps) {
     super(deps.now);
     deps.store.onAgentChange(agent => {
@@ -131,9 +134,18 @@ export class RuntimeSwarms extends SwarmStore {
     if (!workstreamId) throw new OrchestrationError('operation_rejected', '没有可写的 Workstream 承接这个 Swarm。');
     this.store.assertWritable(workstreamId);
     if (this.store.getWorkstream(workstreamId)?.status === 'archived') throw new OrchestrationError('operation_rejected', '工作流已归档。');
+    if (this.sessions.has(session.id)) throw new OrchestrationError('operation_rejected', `Swarm 已存在：${session.id}`);
     const at = Date.parse(session.createdAt);
-    this.store.stage({ method: 'createSwarm', input: { swarm: encode(session, workstreamId), at } });
-    this.store.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: session.id, binding: 'plain', at } });
+    const commit = () => {
+      this.store.stage({ method: 'createSwarm', input: { swarm: encode(session, workstreamId), at } });
+      this.store.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: session.id, binding: 'plain', at } });
+    };
+    if (this.depth > 0) {
+      this.pendingCommits.push(commit);
+      this.stagedSessionIds?.add(session.id);
+    } else {
+      commit();
+    }
     this.sessions.set(session.id, session);
     this.owners.set(session.id, workstreamId);
     this.revisions.set(session.id, 1);
@@ -151,7 +163,14 @@ export class RuntimeSwarms extends SwarmStore {
     const session = this.getSession(member.swarmId);
     if (!owner || !session) throw new OrchestrationError('not_found', 'Swarm 不存在');
     if (!this.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '工作流已归档或不可写。');
-    this.store.insertAgentRecord(owner, this.agentFor(owner, session, member));
+    if (this.members.has(member.id)) throw new OrchestrationError('operation_rejected', `成员已存在：${member.id}`);
+    const agent = this.agentFor(owner, session, member);
+    this.store.validateAgentRecord(owner, agent, { skipSwarmCheck: this.stagedSessionIds?.has(session.id) === true });
+    if (this.depth > 0) {
+      this.pendingCommits.push(() => this.store.insertAgentRecord(owner, agent));
+    } else {
+      this.store.insertAgentRecord(owner, agent);
+    }
     this.members.set(member.id, member);
   }
   override canDispatch(id: string): boolean {
@@ -167,6 +186,12 @@ export class RuntimeSwarms extends SwarmStore {
     const memberRefs = new Map(this.members);
     const members = new Map<string, SwarmMember>();
     for (const [id, member] of this.members) members.set(id, structuredClone(member));
+    const ownerSnapshots = new Map(this.owners);
+    const revisionSnapshots = new Map(this.revisions);
+    const postSnapshots = new Map<string, SwarmPost[] | undefined>();
+    this.postSnapshots = postSnapshots;
+    this.stagedSessionIds = new Set();
+    this.pendingCommits = [];
     const rollback = () => {
       this.sessions.clear();
       for (const [id, ref] of sessionRefs) {
@@ -178,6 +203,15 @@ export class RuntimeSwarms extends SwarmStore {
         restoreObject(ref, members.get(id)!);
         this.members.set(id, ref);
       }
+      this.owners = new Map(ownerSnapshots);
+      this.revisions = new Map(revisionSnapshots);
+      for (const [swarmId, list] of postSnapshots) {
+        if (list === undefined) this.posts.delete(swarmId);
+        else this.posts.set(swarmId, list);
+      }
+      this.pendingCommits = [];
+      this.postSnapshots = null;
+      this.stagedSessionIds = null;
     };
     let result: T;
     const sessionUpdates: Array<{ workstreamId: string; swarmId: string; expectedRevision: number; patch: SwarmPatch }> = [];
@@ -212,10 +246,11 @@ export class RuntimeSwarms extends SwarmStore {
           throw new OrchestrationError('operation_rejected', '请先核对并确认未知结果。');
         }
         const next = this.agentFor(owner, session, member);
-        if (agent.archived === 'computer-deleted' && (member.state !== 'killed' || next.status === 'running' || next.status === 'pending')) {
+        if (agent.archived === 'computer-deleted' && (member.state !== 'killed' || member.pendingWakeSeqs.length > 0 || next.status === 'running' || next.status === 'pending')) {
           throw new OrchestrationError('operation_rejected', '成员已归档且工作区已删除，不能再唤醒或修改运行状态。');
         }
-        if ((old.lastOutcomeUnknown || member.lastOutcomeUnknown) && (next.status === 'running' || next.status === 'pending')) {
+        // `syncAgent` forces `next.status = 'idle'` when `lastOutcomeUnknown` is set, so guard `member.state` directly.
+        if ((old.lastOutcomeUnknown || member.lastOutcomeUnknown) && member.state === 'working') {
           throw new OrchestrationError('operation_rejected', '成员上一轮结果未知，需先核对确认才能续做。');
         }
         const patch: AgentPatch = { mesh: { ...next.mesh! }, status: next.status, waitingOn: next.waitingOn };
@@ -233,6 +268,10 @@ export class RuntimeSwarms extends SwarmStore {
       rollback();
       throw error;
     }
+    const commits = this.pendingCommits.splice(0);
+    this.postSnapshots = null;
+    this.stagedSessionIds = null;
+    for (const commit of commits) commit();
     for (const update of sessionUpdates) {
       this.store.stage({ method: 'updateSwarm', input: { ...update, at: this.now() } });
       this.revisions.set(update.swarmId, update.expectedRevision + 1);
@@ -320,12 +359,17 @@ export class RuntimeSwarms extends SwarmStore {
 
 
   override appendPost(session: SwarmSession, input: Omit<SwarmPost, 'seq' | 'swarmId' | 'createdAt'>): SwarmPost {
-    const owner = this.owners.get(session.id)!;
+    const owner = this.owners.get(session.id);
+    if (!owner) throw new OrchestrationError('not_found', `Swarm 不存在：${session.id}`);
     this.store.assertWritable(owner);
+    if (this.postSnapshots && !this.postSnapshots.has(session.id)) {
+      const existing = this.posts.get(session.id);
+      this.postSnapshots.set(session.id, existing ? [...existing] : undefined);
+    }
     const post = super.appendPost(session, input);
     const task = this.deps.taskForSwarm?.(owner, session.id) ?? null;
-    this.store.appendBoardEvent(owner, {
-      kind: 'swarm-post',
+    const event = {
+      kind: 'swarm-post' as const,
       channel: post.channel,
       from: post.from,
       ...(post.mentions.length ? { to: [...post.mentions] } : {}),
@@ -339,7 +383,12 @@ export class RuntimeSwarms extends SwarmStore {
         ...(post.replyToSeq ? { replyToSeq: post.replyToSeq } : {}),
         ...(post.blindScopeMemberId ? { blindScopeMemberId: post.blindScopeMemberId } : {}),
       },
-    });
+    };
+    if (this.depth > 0) {
+      this.pendingCommits.push(() => this.store.appendBoardEvent(owner, event));
+    } else {
+      this.store.appendBoardEvent(owner, event);
+    }
     return post;
   }
 }

@@ -301,7 +301,7 @@ export class SwarmGitDelivery {
   async cleanupMember(
     session: SwarmSession,
     member: SwarmMember,
-    opts: { ignoreOtherMembers?: boolean } = {},
+    opts: { ignoreOtherMembers?: boolean; deliveryTarget?: string | null } = {},
   ): Promise<SafeCleanupResult | { ok: false; error: string } | null> {
     if (!member.worktreePath || member.integrationId || member.workspaceMode !== 'worktree') return null;
     if (!existsSync(member.worktreePath)) return null;
@@ -309,7 +309,7 @@ export class SwarmGitDelivery {
       ? false
       : this.store.listMembers(session.id).some((m) => m.id !== member.id && m.state !== 'killed'
         && (samePath(m.cwd, member.worktreePath) || samePath(m.worktreePath, member.worktreePath)));
-    const target = this.deliveryTarget(session);
+    const target = opts.deliveryTarget !== undefined ? opts.deliveryTarget : this.deliveryTarget(session);
     return cleanupAgentWorktree({
       repoPath: session.repoRootPath,
       expectedRepoIdentity: member.gitBaseline?.repoIdentity ?? null,
