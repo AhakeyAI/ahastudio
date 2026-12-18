@@ -35,15 +35,6 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           <input
             type="checkbox"
             disabled={saving}
-            checked={settings.workstreamsEnabled !== false}
-            onChange={(e) => void onSave({ workstreamsEnabled: e.target.checked })}
-          />
-          <span>启用 Workstreams（默认开启）：左栏按 Workstream 组织仓库，Orchestrator 统一派发任务 Agent 与嵌套 Swarm。关闭后重启应用回到纯 Swarm 直聊模式，已有数据保留不动</span>
-        </label>
-        <label className="settings-checkbox-row">
-          <input
-            type="checkbox"
-            disabled={saving}
             checked={settings.autoMemoryEnabled !== false}
             onChange={(e) => void onSave({ autoMemoryEnabled: e.target.checked })}
           />

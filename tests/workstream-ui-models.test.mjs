@@ -320,7 +320,7 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2', 'P2-03: stale pre-unwatch response must never overwrite newer re-subscribed snapshot');
   abaUnwatch2();
 
-  // P2-07: when host answers `{ ok: false, disabled: true }` (workstreamsEnabled === false), client cleanly disables with zero retries/errors.
+  // An obsolete rollback response is an error, not a permanent switch to a second backend.
   let disabledCalls = 0;
   const disabledTransport = {
     onEvent: () => () => {},
@@ -334,13 +334,13 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   await disabledClient.refresh();
   assert.equal(disabledClient.getSnapshot().loaded, true);
   assert.equal(disabledClient.getSnapshot().available, false);
-  assert.equal(disabledClient.getSnapshot().error, null);
+  assert.equal(disabledClient.getSnapshot().error, 'Workstreams 已关闭');
   assert.equal(disabledCalls, 1);
-  // Subsequent refresh() / watchSpace() must not invoke snapshot again.
+  // Both refresh and watch must retry the only backend.
   await disabledClient.refresh();
   const unwatchDisabled = disabledClient.watchSpace('ws_any');
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal(disabledCalls, 1, 'P2-07: no extra snapshot IPC calls after host reports disabled');
+  assert.equal(disabledCalls, 3);
   unwatchDisabled();
 });
 

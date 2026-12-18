@@ -194,7 +194,8 @@ export const swarmMemberTimelineHandle = (memberId: string) => `swarm:${memberId
 function grantKey(facts: { toolName: string; command?: string; paths?: readonly string[] }, toolInput?: string): string | null {
   const detail = (facts.command ?? (facts.paths?.length ? facts.paths.join('\n') : toolInput ?? '')).trim().replace(/\s+/g, ' ');
   if (!detail) return null;
-  return 'sha256:' + createHash('sha256').update(`${facts.toolName.toLowerCase()}\n${detail}`).digest('hex');
+  const hash = createHash('sha256').update(`${facts.toolName.toLowerCase()}\n${detail}`).digest('hex');
+  return `sha256:${hash}`;
 }
 
 function planList(value: unknown, max = MAX_PLAN_ITEMS): string[] {
@@ -266,7 +267,7 @@ export class SwarmService {
     });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
     this.runtime = new WriterFence<MemberRuntime>({
-      ...(deps.exitConfirmMs !== undefined ? { exitConfirmMs: deps.exitConfirmMs } : {}),
+      ...(deps.exitConfirmMs === undefined ? {} : { exitConfirmMs: deps.exitConfirmMs }),
       unconfirmedError: (closeError) => {
         const detail = closeError instanceof Error ? `：${closeError.message}` : '';
         return new OrchestrationError('operation_rejected', `无法确认成员进程已退出${detail}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed' });
@@ -284,6 +285,8 @@ export class SwarmService {
   }
 
   changed(swarmIdValue: string, reason: string): void {
+    // Coordinator queues must invalidate a previous binding synchronously. The desktop host
+    // defers renderer publication until commit and fences actual turn delivery separately.
     try {
       this.deps.onChanged?.(swarmIdValue, reason);
     } catch (error) {
@@ -295,7 +298,7 @@ export class SwarmService {
     return this.deps.availableClis();
   }
 
-  /** Host-side startup after a restart; members reload as stopped inside `SwarmStore.load`. */
+  /** Runtime recovery and hydration precede service startup. */
   async start(): Promise<void> {}
 
   async dispose(): Promise<void> {
@@ -440,7 +443,7 @@ export class SwarmService {
     if (memberTier(session, member) === 'read-only') {
       throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能再放行写入操作。');
     }
-    const key = request.key.startsWith('sha256:') ? request.key : 'sha256:' + createHash('sha256').update(request.key).digest('hex');
+    const key = request.key.startsWith('sha256:') ? request.key : `sha256:${createHash('sha256').update(request.key).digest('hex')}`;
     this.store.runMutation(() => {
       member.grants = [...new Set([...(member.grants ?? []), key])].slice(-10);
       member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== request.id);
@@ -513,7 +516,8 @@ export class SwarmService {
 
   // Sessions -------------------------------------------------------------------------------------
 
-  async createSwarm(input: {
+  /** Prepare without publishing so the host can stage nested ownership, task and posts together. */
+  async prepareSwarm(input: {
     title: string; objective: string; repoPath: string; targetBranch?: string; mode?: 'swarm' | 'teamwork';
     coordinatorSessionId?: string | null;
     memberCeiling?: PermissionCeiling;
@@ -550,6 +554,11 @@ export class SwarmService {
       updatedAt: at,
       hostId: 'local',
     };
+    return session;
+  }
+
+  async createSwarm(input: Parameters<SwarmService['prepareSwarm']>[0]): Promise<SwarmSession> {
+    const session = await this.prepareSwarm(input);
     this.store.insertSession(session);
     await this.store.flushDurable();
     this.changed(session.id, 'swarm:created');
@@ -714,6 +723,7 @@ export class SwarmService {
   /** `swarm(action="add")`: a persistent named member that lives until `kill`, briefed on the board. */
   async addMember(caller: SwarmCaller, input: AddMemberInput): Promise<SwarmMember> {
     const session = this.requireSession(caller.swarmId);
+    if (!this.store.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
     if (session.phase === 'scoping') {
       throw new OrchestrationError('operation_rejected', '/teamwork 仍在蓝图阶段：先用 swarm(action="plan") 提交蓝图，等人确认后再 add 成员。', { reason: 'blueprint_pending' });
     }
@@ -1335,9 +1345,9 @@ export class SwarmService {
     if (this.audits.has(memberId)) await this.audits.get(memberId);
     if (this.disposed || this.delivering.has(memberId) || this.gitHeld.has(memberId) || this.steering.has(memberId)) return;
     const member = this.store.getMember(memberId);
-    if (!member || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
+    if (!member || member.lastOutcomeUnknown || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
-    if (!session) return;
+    if (!session || !this.store.canDispatch(session.id)) return;
     // Wakes stay pending; resuming the integration delivers them.
     if (this.git.integrationHalt(session, member)) return;
     this.delivering.add(memberId);
@@ -1345,6 +1355,9 @@ export class SwarmService {
     let failed = false;
     let retry = false;
     try {
+      await this.store.flushDurable();
+      if (this.disposed || member.lastOutcomeUnknown || !this.store.canDispatch(session.id) ||
+          this.store.getMember(memberId) !== member || this.store.getMember(memberId)?.state === 'killed' || !member.pendingWakeSeqs.length) return;
       if (this.runtime.get(memberId)?.stopping || this.runtime.isStopInFlight(memberId)) {
         retry = await this.stopForRelaunch(memberId);
         return;
@@ -1370,9 +1383,11 @@ export class SwarmService {
         if (!await this.stopForRelaunch(memberId)) return;
         rt = undefined;
       }
+      if (!this.store.canDispatch(session.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
+          this.store.getMember(memberId)?.state === 'killed') return;
       rt ??= await this.startDriver(session, member);
       // A kill that began while the driver was starting owns the worktree now.
-      if (this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
+      if (this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
         retry = await this.stopForRelaunch(memberId);
@@ -1400,10 +1415,10 @@ export class SwarmService {
       const exposure: BrainDelivery = {};
       const memory = freshThread && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
-        text: member.brief + '\n' + session.objective, budget: { kind: 'first' }, hasQuery: true,
+        text: `${member.brief}\n${session.objective}`, budget: { kind: 'first' }, hasQuery: true,
       }) : '';
-      if (this.disposed || rt.turnKey !== turnKey ||
-          this.store.getMember(memberId)?.state === 'killed') return;
+      if (this.disposed || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
+          this.store.getMember(memberId)?.state !== 'working') return;
       if (this.runtimeIsStale(member, rt)) {
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1422,8 +1437,7 @@ export class SwarmService {
       settle?.(delivery.status !== 'not_accepted');
       if (delivery.status === 'accepted') {
         correction?.accepted();
-        // Only the coordinator or the person can wake an unknown-outcome member, so this turn is their decision.
-        if (member.lastOutcomeUnknown) this.store.runMutation(() => { member.lastOutcomeUnknown = false; });
+        // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
         return;
       }
       failed = true;
@@ -1443,6 +1457,7 @@ export class SwarmService {
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
+      if (this.store.isReadOnly() || !this.store.getMember(memberId)) return;
       this.store.runMutation(() => {
         if (member.state !== 'killed') member.state = 'stopped';
         member.lastError = reason;
@@ -1603,7 +1618,7 @@ export class SwarmService {
     rt.activeTurnId = null;
     this.timelines.get(memberId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
-      status: result.stopReason === 'completed' ? 'completed' : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
+      status: result.stopReason === 'completed' || result.stopReason === 'interrupted' ? result.stopReason : 'failed',
     });
     const session = this.store.getSession(member.swarmId);
     if (!session) return;
@@ -1703,7 +1718,8 @@ export class SwarmService {
         return { decision: 'decline', reason: `Not allowed for Swarm members: ${boundary}. Do it another way inside your own worktree, or ask @coordinator on the board.` };
       }
     }
-    const tier = session ? memberTier(session, member) : member.readOnly ? 'read-only' : 'ask';
+    const fallbackTier = member.readOnly ? 'read-only' : 'ask';
+    const tier = session ? memberTier(session, member) : fallbackTier;
     if (request.personOnly) {
       // Only the person answers this exact request (e.g. a tool that needs their interaction): no
       // tier, allowlist or earlier same-key grant stands in for that answer.

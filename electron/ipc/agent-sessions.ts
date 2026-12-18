@@ -394,14 +394,14 @@ export function registerAgentSessionsIpc(
       pane = await terminal.open({ cliId: handoff.cliId, args: handoff.args, cwd: handoff.cwd, notice: handoff.notice });
     } catch (error) {
       // Nothing took the conversation, so it stays here.
-      manager.reclaim(input.id, () => false);
+      manager.cancelTerminalOpen(input.id);
       throw error;
     }
     manager.bindHandoff(input.id, pane.ptyId);
     return { ptyId: pane.ptyId, cliId: handoff.cliId, cwd: pane.cwd ?? handoff.cwd };
   });
   secure('reclaim', targetSchema, (input) => {
-    const result = manager.reclaim(input.id, (ptyId) => options.terminal?.isAlive(ptyId) ?? false);
+    const result = manager.reclaim(input.id, (ptyId) => options.terminal?.isAlive(ptyId) ?? true);
     if (!result.ok) throw new Error(result.error);
     return {};
   });

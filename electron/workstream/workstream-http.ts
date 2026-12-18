@@ -16,6 +16,7 @@ export async function dispatchWorkstreamTool(
 ): Promise<unknown> {
   if (tool === '_context') return service.context(caller);
   assertWorkstreamToolAllowed(caller, tool, args);
+  if (service.isDeleting(caller.workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
   // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
   assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
@@ -66,7 +67,10 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
     prefix: 'workstream',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchWorkstreamTool(service, caller, tool, args, signal),
+    dispatch: async (caller, tool, args, signal) => {
+      try { return await dispatchWorkstreamTool(service, caller, tool, args, signal); }
+      finally { await service.store.flushDurable(); }
+    },
     refusal: (status, error) => ({ ok: false, code: status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'invalid_argument', error }),
     failure: (error, scrub) => {
       const status = workstreamHttpStatus(error);

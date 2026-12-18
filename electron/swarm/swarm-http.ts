@@ -128,7 +128,10 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
     prefix: 'swarm',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchSwarmTool(service, caller, tool, args, signal),
+    dispatch: async (caller, tool, args, signal) => {
+      try { return await dispatchSwarmTool(service, caller, tool, args, signal); }
+      finally { await service.store.flushDurable(); }
+    },
     failure: (error, scrub) => ({
       status: statusFor(error),
       body: {

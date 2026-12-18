@@ -283,6 +283,7 @@ const api = {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),
     boardSince: (opts) => ipcRenderer.invoke('workstream:board-since', opts),
+    askPage: (opts) => ipcRenderer.invoke('workstream:ask-page', opts),
     agentTimeline: (opts) => ipcRenderer.invoke('workstream:agent-timeline', opts),
     createWorkstream: (opts) => ipcRenderer.invoke('workstream:create', opts),
     renameWorkstream: (opts) => ipcRenderer.invoke('workstream:rename', opts),

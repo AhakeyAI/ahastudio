@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -173,9 +173,9 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   });
   const { service, store, ws } = rt;
 
-  // Wire a real SwarmStore + SwarmService + SwarmHttpServer for nested Swarm testing (`StartTaskSwarm`).
-  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
-  swarmStore.load();
+  const swarmStore = new RuntimeSwarms({ store, ownerFor: () => ws.id,
+    taskForSwarm: (id, swarmId) => service.tasks.listTasks(id).find(task => task.swarmSessionId === swarmId) });
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarmMemberTools = {};
   const swarm = new SwarmService({
@@ -484,8 +484,8 @@ test('M2-2 real-Git E2E: three agents, integration worktree, conflict hand-off, 
   const conflict = await orch.call('GitMerge', { action: 'merge', source: 'gamma', expectedSourceOid: previewed('gamma') });
   assert.equal(conflict.status, 'conflict');
   assert.deepEqual(conflict.conflictFiles, ['shared.txt']);
-  // The write-ahead record is in workstream.json, so a restart finds the conflict addressable.
-  const persisted = JSON.parse(readFileSync(join(root, 'workstreams', ws.id, 'workstream.json'), 'utf8'));
+  // Read the durable WAL from runtime.db, not the session working set.
+  const persisted = await store.db.getWorkstream({ id: ws.id });
   const findKey = (value, key) => {
     if (!value || typeof value !== 'object') return undefined;
     if (key in value) return value[key];

@@ -1,4 +1,3 @@
-import { ipcMain } from 'electron';
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -69,13 +68,18 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   const secure = <T extends z.ZodTypeAny>(name: string, schema: T, handler: (input: z.infer<T>) => unknown) =>
     handleSecure(`workstream:${name}`, {
       authorize, schema,
-      handler: async (input) => ({ ok: true, ...(await handler(input) as Record<string, unknown>) }),
+      handler: async (input) => {
+        const id = input && typeof input === 'object' && 'workstreamId' in input ? input.workstreamId : undefined;
+        if (typeof id === 'string' && host.service.isDeleting(id)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
+        try { return { ok: true, ...(await handler(input) as Record<string, unknown>) }; }
+        finally { await host.service.store.flushDurable(); }
+      },
     });
   const { service } = host;
   const person = (id: string) => service.personCaller(id);
-  /** I10: newer-version snapshots open read-only; side effects are refused before anything starts. */
+  /** Refuse side effects before anything starts if the runtime is fenced. */
   const writable = (id: string) => {
-    if (service.store.isWorkstreamReadOnly(id)) throw new WorkstreamError('state_read_only', '这个 Workstream 的快照来自更新版本，只能查看。', { reason: 'state_read_only' });
+    if (service.store.isWorkstreamReadOnly(id)) throw new WorkstreamError('state_read_only', '工作流存储不可写，当前只能查看。', { reason: 'state_read_only' });
     service.store.assertWritable(id);
   };
   const agentOf = (wsId: string, id: string) => {
@@ -96,13 +100,17 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }),
   }));
   secure('board-since', z.object({
-    workstreamId, since: z.number().int().min(0), limit: z.number().int().min(1).max(500), channel: z.string().max(40).optional(),
-  }).strict(), (input) => {
-    const events = service.store.listBoardEvents(input.workstreamId, { since: input.since, limit: input.limit, includeArchived: true })
-      .filter((e) => !input.channel || e.channel === input.channel);
+    workstreamId, since: z.number().int().min(0).optional(), before: z.number().int().positive().optional(),
+    limit: z.number().int().min(1).max(500), channel: z.string().max(40).optional(),
+  }).strict().refine(input => input.since === undefined || input.before === undefined), async (input) => {
+    const page = await service.store.boardPage(input.workstreamId, { after: input.since, before: input.before, limit: input.limit, channel: input.channel });
     const headSeq = (service.store.getWorkstream(input.workstreamId)?.nextBoardSeq ?? 1) - 1;
-    return { headSeq, events };
+    return { headSeq, ...page };
   });
+  secure('ask-page', z.object({ workstreamId, limit: z.number().int().min(1).max(200),
+    status: z.enum(['pending', 'answered', 'superseded', 'dismissed', 'withdrawn']).optional(),
+    after: z.object({ createdAt: z.number().int().nonnegative(), id: z.string().max(128) }).strict().nullable().optional(),
+  }).strict(), ({ workstreamId, ...options }) => service.store.askPage(workstreamId, options));
   secure('agent-timeline', z.object({ workstreamId, agentId }).strict(), async (input) => {
     const agent = agentOf(input.workstreamId, input.agentId);
     if (agent.role === 'orchestrator') {
@@ -122,7 +130,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     writable(input.workstreamId);
     const ws = await service.updateGitDelivery(input.workstreamId, {
-      ...(input.config !== undefined ? { config: input.config } : {}), ...(input.goal !== undefined ? { goal: input.goal } : {}),
+      ...(input.config === undefined ? {} : { config: input.config }), ...(input.goal === undefined ? {} : { goal: input.goal }),
     });
     return { gitDeliveryConfig: ws.gitDeliveryConfig ?? null, gitDeliveryGoal: ws.gitDeliveryGoal ?? null };
   });
@@ -284,10 +292,10 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const agent = agentOf(input.workstreamId, input.agentId);
     const result = await service.handoffAgent(person(input.workstreamId), {
       sessionId: agent.id, targetCli: input.targetCli,
-      ...(input.model !== undefined ? { model: input.model } : {}),
-      ...(input.effort !== undefined ? { effort: input.effort } : {}),
-      ...(input.reason !== undefined ? { reason: input.reason } : {}),
-      ...(input.autoStart !== undefined ? { autoStart: input.autoStart } : {}),
+      ...(input.model === undefined ? {} : { model: input.model }),
+      ...(input.effort === undefined ? {} : { effort: input.effort }),
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+      ...(input.autoStart === undefined ? {} : { autoStart: input.autoStart }),
     });
     return { agent: result.agent, fromCli: result.fromCli, toCli: result.toCli, started: result.started };
   });
@@ -329,7 +337,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   ));
   secure('write-doc', z.object({ workstreamId, path: docPath, text: z.string().max(5 * 1024 * 1024), expectedVersion: z.number().int().positive().optional() }).strict(), async (input) => (
     service.spaceDoc(person(input.workstreamId), {
-      action: 'write', path: input.path, content: input.text, ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      action: 'write', path: input.path, content: input.text, ...(input.expectedVersion === undefined ? {} : { expectedVersion: input.expectedVersion }),
     })
   ));
   secure('add-doc-comment', z.object({ workstreamId, path: docPath, body: z.string().trim().min(1).max(8_000), anchorText: z.string().max(500).optional(), dispatch: z.boolean().optional() }).strict(), async (input) => {
@@ -338,7 +346,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       docPath: input.path,
       body: input.body,
       ...(input.anchorText ? { anchorText: input.anchorText } : {}),
-      ...(input.dispatch !== undefined ? { dispatch: input.dispatch } : {}),
+      ...(input.dispatch === undefined ? {} : { dispatch: input.dispatch }),
     });
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
     return res;
@@ -418,28 +426,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       patches.dispose();
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
-    },
-  };
-}
-
-/**
- * Minimal rollback handler registered when `orchestration.workstreamsEnabled === false` (P2-07).
- * Answers the renderer's initial `workstream:snapshot` probe cleanly with `{ ok: false, disabled: true }`
- * instead of letting Electron log an unhandled "No handler registered for 'workstream:snapshot'" error.
- */
-export function registerDisabledWorkstreamIpc(
-  ctx: IpcContext,
-  opts?: { authorize?: SenderPolicy },
-): { dispose: () => void } {
-  const authorize = opts?.authorize ?? mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
-  handleSecure('workstream:snapshot', {
-    authorize,
-    schema: z.object({ workstreamId: workstreamId.optional() }).strict(),
-    handler: () => ({ ok: false, disabled: true, error: 'Workstreams 已关闭' }),
-  });
-  return {
-    dispose: () => {
-      ipcMain.removeHandler('workstream:snapshot');
     },
   };
 }

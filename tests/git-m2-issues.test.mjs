@@ -7,7 +7,7 @@ import test from 'node:test';
 import {
   GitDeliveryBoard, GitDeliveryEngine, GIT_RECENT_ACTIVITY_LIMIT, isGitAuthFailure, isSetupTrustRefusal, readGitIntegrationRecord, takeoverGitIntegration,
 } from '../dist-electron/agent-runtime/git-delivery-tools.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { runtimeStore } from './helpers/sqlite-runtime.mjs';
 import { WorkstreamAgentRunner } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { readGitDeliveryConfig } from '../dist-electron/agent-runtime/git-delivery-policy.js';
 import { captureWorktreeBaseline } from '../dist-electron/git/git-controlled-commit.js';
@@ -276,8 +276,7 @@ test('plain Swarm recovery failure is on its own snapshot and clears on resume',
 
 test('workstream runner: a paused or taken-over integration refuses messages and turns for its integration agent', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-halt-'));
-  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  store.load();
+  const store = await runtimeStore(t, root);
   const runner = new WorkstreamAgentRunner({ store, issueCredentials: () => ({ url: '', token: '' }), revokeCredentials: () => {} });
   t.after(() => { runner.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
   const ws = store.createWorkstream({ title: 'Halt', orchestratorCwd: root });

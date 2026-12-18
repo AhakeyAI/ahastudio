@@ -1,0 +1,270 @@
+import { isDeepStrictEqual } from 'node:util';
+import { OrchestrationError } from '../orchestration/orchestration-types.js';
+import { SwarmStore, MAX_POSTS_PER_SWARM } from '../swarm/swarm-store.js';
+import type { AgentPatch, SwarmInput, SwarmPatch } from '../persistence/sqlite/client.js';
+import type { SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
+import { domainEvent, type WorkstreamStore } from './workstream-store.js';
+import type { WorkstreamAgent, WorkstreamAgentStatus, WorkstreamBoardEvent, WorkstreamMeshMemberState, WorkstreamTask } from './workstream-types.js';
+const MAX_BOARD_SUMMARY = 8_000;
+interface RuntimeSwarmDeps {
+  store: WorkstreamStore;
+  ownerFor: (session: SwarmSession) => string | null;
+  taskForSwarm?: (workstreamId: string, swarmId: string) => WorkstreamTask | null;
+  now?: () => number;
+}
+
+/** Fields of a `SwarmMember` that are the agent's own fields. */
+const AGENT_FIELDS = [
+  'id', 'cliId', 'model', 'effort', 'readOnly', 'policyCap', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch',
+  'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastError', 'lastTurnText', 'turnCount',
+  'createdAt', 'updatedAt', 'gitBaseline', 'gitPendingAction', 'integrationId',
+] as const;
+function clip(text: string, max = MAX_BOARD_SUMMARY): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+/** A board event as the Swarm post it records (older summary-only projections included). */
+function postFromEvent(event: WorkstreamBoardEvent): SwarmPost | null {
+  if (event.kind !== 'swarm-post' || !event.swarmSessionId || !Number.isSafeInteger(event.swarmSeq)) return null;
+  const detail = event.post;
+  const text = detail?.text ?? event.summary;
+  return {
+    seq: event.swarmSeq!,
+    swarmId: event.swarmSessionId,
+    channel: event.channel,
+    from: event.from,
+    text,
+    mentions: detail?.mentions ?? [...(event.to ?? [])],
+    channelMentions: detail?.channelMentions ?? [],
+    refs: detail?.refs ?? event.refs.filter((r) => r.type === 'seq').map((r) => Number(r.value)).filter(Number.isSafeInteger),
+    isDone: detail?.isDone ?? /^\s*\[done\]/i.test(text),
+    ...(detail?.replyToSeq ? { replyToSeq: detail.replyToSeq } : {}),
+    ...(detail?.blindScopeMemberId ? { blindScopeMemberId: detail.blindScopeMemberId } : {}),
+    createdAt: event.createdAt,
+  };
+}
+
+function encode(session: SwarmSession, workstreamId: string): SwarmInput {
+  const { id, mode, phase, title, objective, repoRootPath, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
+    coordinatorSeenSeq, plan, memberCeiling, gitDeliveryConfig, gitDeliveryGoal, gitIntegration, budget } = session;
+  // SAFETY: the protocol's nested channel, ceiling and Git records are the worker's JSON columns.
+  return { id, workstreamId, mode, phase, title, objective, repoRootPath, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
+    coordinatorSeenSeq, plan, memberCeiling, gitDeliveryConfig, gitDeliveryGoal, gitIntegration,
+    budget: { ...budget, startedAt: Date.parse(budget.startedAt), warnedAt: budget.warnedAt ? Date.parse(budget.warnedAt) : null } } as unknown as SwarmInput;
+}
+
+/** Flat protocol records, never accessor proxies. Only changed fields flow back to the owning agent.
+ * In particular a member cannot overwrite a newer Workstream inspection or person acknowledgement. */
+export class RuntimeSwarms extends SwarmStore {
+  private owners = new Map<string, string>();
+  private revisions = new Map<string, number>();
+  private depth = 0;
+  constructor(private readonly deps: RuntimeSwarmDeps) {
+    super(deps.now);
+    deps.store.onAgentChange(agent => {
+      const member = this.members.get(agent.id);
+      if (member) this.refreshMember(agent, member);
+    });
+  }
+  private get store(): WorkstreamStore { return this.deps.store; }
+  private refreshMember(agent: WorkstreamAgent, member: SwarmMember): void {
+    for (const key of AGENT_FIELDS) Object.assign(member, { [key]: structuredClone(agent[key]) });
+  }
+  async hydrate(): Promise<void> {
+    const db = this.store.db;
+    for (const { id: workstreamId } of this.store.listWorkstreams()) {
+      for (const row of await db.listSwarms({ workstreamId })) {
+        const { revision, workstreamId: owner, ...data } = row;
+        // SAFETY: encode's inverse; the only scalar conversion is epoch milliseconds to ISO timestamps.
+        const session = { ...data, createdAt: new Date(row.createdAt).toISOString(), updatedAt: new Date(row.updatedAt).toISOString(),
+          budget: { ...data.budget, startedAt: new Date(data.budget.startedAt).toISOString(),
+            warnedAt: data.budget.warnedAt === null ? null : new Date(data.budget.warnedAt).toISOString() } } as unknown as SwarmSession;
+        this.sessions.set(row.id, session);
+        this.owners.set(row.id, owner);
+        this.revisions.set(row.id, revision);
+        const events = await db.swarmTail({ workstreamId, swarmId: row.id, limit: MAX_POSTS_PER_SWARM });
+        this.posts.set(row.id, events.map(event => postFromEvent(domainEvent(event))!));
+      }
+      for (const agent of this.store.listAgents(workstreamId, { includeArchived: true })) {
+        if (!agent.mesh || !agent.swarmSessionId || !this.sessions.has(agent.swarmSessionId)) continue;
+        const member = { ...agent.mesh, swarmId: agent.swarmSessionId } as SwarmMember;
+        this.refreshMember(agent, member);
+        this.members.set(agent.id, member);
+      }
+    }
+  }
+  override isReadOnly(): boolean { return this.store.isReadOnly(); }
+  override isSessionReadOnly(id: string): boolean { return this.store.isWorkstreamReadOnly(this.owners.get(id) ?? ''); }
+  override ownerOf(id: string): string | null { return this.owners.get(id) ?? null; }
+  override sessionsOwnedBy(owner: string): SwarmSession[] { return this.listSessions().filter(s => this.ownerOf(s.id) === owner); }
+  override flushDurable(): Promise<void> { return this.store.flushDurable(); }
+  override insertSession(session: SwarmSession, ownerId?: string): void {
+    const workstreamId = ownerId ?? this.deps.ownerFor(session);
+    if (!workstreamId) throw new OrchestrationError('operation_rejected', '没有可写的 Workstream 承接这个 Swarm。');
+    this.store.assertWritable(workstreamId);
+    if (this.store.getWorkstream(workstreamId)?.status === 'archived') throw new OrchestrationError('operation_rejected', '工作流已归档。');
+    const at = Date.parse(session.createdAt);
+    this.store.stage({ method: 'createSwarm', input: { swarm: encode(session, workstreamId), at } });
+    this.store.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: session.id, binding: 'plain', at } });
+    this.sessions.set(session.id, session);
+    this.owners.set(session.id, workstreamId);
+    this.revisions.set(session.id, 1);
+  }
+  override removeSession(id: string): boolean {
+    const workstreamId = this.ownerOf(id);
+    if (!workstreamId) return false;
+    this.store.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: id, binding: 'retired', at: this.now() } });
+    this.owners.delete(id);
+    this.revisions.delete(id);
+    return super.removeSession(id);
+  }
+  override insertMember(member: SwarmMember): void {
+    const owner = this.ownerOf(member.swarmId);
+    const session = this.getSession(member.swarmId);
+    if (!owner || !session) throw new OrchestrationError('not_found', 'Swarm 不存在');
+    if (!this.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '工作流已归档或不可写。');
+    this.store.insertAgentRecord(owner, this.agentFor(owner, session, member));
+    this.members.set(member.id, member);
+  }
+  override canDispatch(id: string): boolean {
+    const owner = this.ownerOf(id);
+    return Boolean(owner && !this.store.isWorkstreamReadOnly(owner) && this.store.getWorkstream(owner)?.status !== 'archived');
+  }
+  override runMutation<T>(fn: () => T): T {
+    if (this.depth) return fn();
+    if (this.isReadOnly()) throw new OrchestrationError('state_read_only', '编排存储不可写');
+    const sessions = structuredClone(this.sessions);
+    const members = structuredClone(this.members);
+    this.depth++;
+    let result: T;
+    try { result = fn(); } finally { this.depth--; }
+    for (const [id, session] of this.sessions) {
+      const old = sessions.get(id);
+      if (!old || isDeepStrictEqual(session, old)) continue;
+      const workstreamId = this.owners.get(id)!;
+      const expectedRevision = this.revisions.get(id)!;
+      const { id: _id, workstreamId: _owner, ...values } = encode(session, workstreamId);
+      const prior = encode(old, workstreamId);
+      const patch = Object.fromEntries(Object.entries(values).filter(([k,v]) => !isDeepStrictEqual(v, prior[k as keyof SwarmInput]))) as SwarmPatch;
+      if (Object.keys(patch).length) {
+        this.store.stage({ method: 'updateSwarm', input: { workstreamId, swarmId: id, expectedRevision, patch, at: this.now() } });
+        this.revisions.set(id, expectedRevision + 1);
+      }
+    }
+    for (const [id, member] of this.members) {
+      const old = members.get(id);
+      if (!old || isDeepStrictEqual(member, old)) continue;
+      const owner = this.owners.get(member.swarmId)!;
+      const agent = this.store.getAgent(owner, id)!;
+      const next = this.agentFor(owner, this.sessions.get(member.swarmId)!, member);
+      if (old.lastOutcomeUnknown && !member.lastOutcomeUnknown) {
+        member.lastOutcomeUnknown = true;
+        throw new OrchestrationError('operation_rejected', '请先核对并确认未知结果。');
+      }
+      const patch: AgentPatch = { mesh: { ...next.mesh! }, status: next.status, waitingOn: next.waitingOn };
+      for (const key of AGENT_FIELDS) {
+        if (key === 'id' || key === 'createdAt' || key === 'updatedAt' || key === 'lastOutcomeUnknown') continue;
+        if (!isDeepStrictEqual(old[key], member[key])) Object.assign(patch, { [key]: member[key] ?? null });
+      }
+      if (!old.lastOutcomeUnknown && member.lastOutcomeUnknown) this.store.markAgentOutcomeUnknown(owner, id, member.lastError ?? '结果未知');
+      this.store.applyMemberPatch(owner, id, patch);
+      this.refreshMember(this.store.getAgent(owner, id)!, member);
+      if (member.state === 'killed' && agent.archived !== 'computer-deleted') this.store.archiveAgent(owner, id, { keepWorkspace: false, force: true });
+    }
+    return result;
+  }
+  /** The run state the Workstream shows for a member, derived from its protocol state. */
+  private syncAgent(agent: WorkstreamAgent): void {
+    const mesh = agent.mesh!;
+    if (mesh.state === 'killed') {
+      if (agent.archived !== 'computer-deleted') {
+        agent.archived = 'computer-deleted';
+        agent.archivedAt = mesh.killedAt ?? agent.updatedAt;
+      }
+      agent.status = 'idle';
+      agent.waitingOn = null;
+      return;
+    }
+    let status: WorkstreamAgentStatus = 'idle';
+    if (mesh.state === 'working') status = 'running';
+    else if (mesh.pendingWakeSeqs.length > 0) status = 'pending';
+    // An unknown outcome keeps the member idle until the coordinator or the person resumes it (I4).
+    agent.status = agent.lastOutcomeUnknown ? 'idle' : status;
+  }
+
+  private agentFor(owner: string, session: SwarmSession, member: SwarmMember): WorkstreamAgent {
+    const task = this.deps.taskForSwarm?.(owner, session.id) ?? null;
+    const mesh: WorkstreamMeshMemberState = {
+      name: member.name, roleKind: member.roleKind, state: member.state, brief: member.brief, channels: [...member.channels],
+      lastSeenSeq: member.lastSeenSeq, pendingWakeSeqs: [...member.pendingWakeSeqs], postsThisTurn: member.postsThisTurn,
+      ...(member.grantRequests ? { grantRequests: structuredClone(member.grantRequests) } : {}),
+      ...(member.grants ? { grants: [...member.grants] } : {}),
+      killedAt: member.killedAt,
+    };
+    const agent: WorkstreamAgent = {
+      id: member.id,
+      workstreamId: owner,
+      role: 'swarm-member',
+      title: `@${member.name}（${session.title}）`,
+      handle: this.store.uniqueHandle(owner, member.name),
+      status: 'idle',
+      waitingOn: null,
+      cliId: member.cliId,
+      model: member.model,
+      effort: member.effort,
+      ...(member.policyCap ? { policyCap: member.policyCap } : {}),
+      readOnly: member.readOnly,
+      repoId: task?.repoId ?? null,
+      workspaceMode: member.workspaceMode,
+      cwd: member.cwd,
+      worktreePath: member.worktreePath,
+      branch: member.branch,
+      ownsBranch: member.ownsBranch,
+      baseCommit: member.baseCommit,
+      taskId: task?.id ?? null,
+      swarmSessionId: session.id,
+      swarmMemberId: member.id,
+      providerSessionId: member.providerSessionId,
+      lastOutcomeUnknown: member.lastOutcomeUnknown,
+      ...(member.lastOutcomeUnknown ? { lastOutcomeUnknownAt: member.updatedAt } : {}),
+      ...(member.lastBoundaryAudit ? { lastBoundaryAudit: member.lastBoundaryAudit } : {}),
+      ...(member.gitBaseline ? { gitBaseline: member.gitBaseline } : {}),
+      ...(member.gitPendingAction ? { gitPendingAction: member.gitPendingAction } : {}),
+      ...(member.integrationId ? { integrationId: member.integrationId } : {}),
+      lastError: member.lastError,
+      lastTurnText: member.lastTurnText,
+      turnCount: member.turnCount,
+      pendingMessageCount: 0,
+      hostId: 'local',
+      createdAt: member.createdAt,
+      updatedAt: member.updatedAt,
+      mesh,
+    };
+    this.syncAgent(agent);
+    return agent;
+  }
+
+
+  override appendPost(session: SwarmSession, input: Omit<SwarmPost, 'seq' | 'swarmId' | 'createdAt'>): SwarmPost {
+    const owner = this.owners.get(session.id)!;
+    this.store.assertWritable(owner);
+    const post = super.appendPost(session, input);
+    const task = this.deps.taskForSwarm?.(owner, session.id) ?? null;
+    this.store.appendBoardEvent(owner, {
+      kind: 'swarm-post',
+      channel: post.channel,
+      from: post.from,
+      ...(post.mentions.length ? { to: [...post.mentions] } : {}),
+      summary: clip(post.text || '(empty)'),
+      taskId: task?.id ?? null,
+      swarmSessionId: session.id,
+      swarmSeq: post.seq,
+      refs: post.refs.map((seq) => ({ type: 'seq' as const, value: String(seq) })),
+      post: {
+        text: post.text, mentions: [...post.mentions], channelMentions: [...post.channelMentions], refs: [...post.refs], isDone: post.isDone,
+        ...(post.replyToSeq ? { replyToSeq: post.replyToSeq } : {}),
+        ...(post.blindScopeMemberId ? { blindScopeMemberId: post.blindScopeMemberId } : {}),
+      },
+    });
+    return post;
+  }
+}

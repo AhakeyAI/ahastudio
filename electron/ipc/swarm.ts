@@ -54,7 +54,8 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
           if (typeof target?.swarmId === 'string') host.assertSwarmWritable?.(target.swarmId);
           if (typeof target?.sessionId === 'string') host.assertSessionWritable?.(target.sessionId);
         }
-        return { ok: true, ...(await handler(input) as Record<string, unknown>) };
+        try { return { ok: true, ...(await handler(input) as Record<string, unknown>) }; }
+        finally { await host.service.store.flushDurable(); }
       },
     });
   const { service } = host;

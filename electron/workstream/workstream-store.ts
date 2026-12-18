@@ -1,27 +1,11 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeSync,
-} from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
 import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
-import type { SwarmSession } from '../swarm/swarm-types.js';
-import { persistedGitDeliveryConfig, readGitIntegrationRecord, readGitPendingAction, type GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
-import { isGitDeliveryCeiling, newProjectGitDeliveryConfig, type GitDeliveryCeiling, type GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
-import {
-  VersionedSnapshotRepository,
-  type SnapshotPersistenceHealth,
-} from '../persistence/versioned-snapshot-repository.js';
+import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import type { AgentInput, AgentPatch, BoardEventRecord, BoardInput, OrchestrationState, RuntimeEdit, WorkstreamPatch } from '../persistence/sqlite/client.js';
+import { newProjectGitDeliveryConfig, type GitDeliveryCeiling, type GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
 import {
   WorkstreamError,
   type AskUserQueueItem,
@@ -31,25 +15,11 @@ import {
   type WorkstreamArchiveState,
   type WorkstreamAutonomyConfig,
   type WorkstreamBoardEvent,
-  type WorkstreamIndexState,
   type WorkstreamOutcomeInspection,
   type WorkstreamOutcomeSnapshot,
-  type WorkstreamPersistedState,
   type WorkstreamRepoBinding,
 } from './workstream-types.js';
 
-export const WORKSTREAMS_DIRNAME = 'workstreams';
-export const WORKSTREAM_INDEX_FILENAME = 'index.json';
-export const WORKSTREAM_STATE_FILENAME = 'workstream.json';
-export const WORKSTREAM_BOARD_FILENAME = 'board-events.jsonl';
-export const WORKSTREAM_BOARD_ARCHIVE_DIRNAME = 'board-archive';
-export const WORKSTREAM_INDEX_VERSION = 1;
-/** v2 (P2): Swarm sessions live in `swarms`, members are `swarm-member` agents with `mesh`, posts are board events. */
-export const WORKSTREAM_STATE_VERSION = 2;
-/** Events kept in the live `board-events.jsonl` before it rolls into `board-archive/`. */
-export const MAX_ACTIVE_BOARD_EVENTS = 2_000;
-/** Settled AskUser items kept per Workstream; pending ones are never pruned. */
-const MAX_SETTLED_ASK_USER_ITEMS = 200;
 export const DEFAULT_ORCHESTRATOR_CLI = 'codex';
 /** CLIs that may never act as the resident Orchestrator (D6). */
 export const ORCHESTRATOR_FORBIDDEN_CLIS: ReadonlySet<string> = new Set(['opencode', 'pi']);
@@ -59,7 +29,6 @@ export const ORCHESTRATOR_HANDLE = 'orchestrator';
 const WORKSTREAM_ID_RE = /^ws_[a-z0-9]{6,32}$/;
 const HANDLE_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const AGENT_POLICIES: ReadonlySet<AgentSessionPolicy> = new Set(['read-only', 'workspace-write', 'full-auto']);
-const CRASH_OUTCOME_MESSAGE = '应用在本轮进行中退出，结果未知；请先核对改动再决定续做。';
 
 export function workstreamEntityId(prefix: string): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -137,32 +106,13 @@ export interface WorkstreamMutableState {
   workstream: Workstream;
   agents: Map<string, WorkstreamAgent>;
   askUserQueue: AskUserQueueItem[];
-  /** Live Swarm sessions owned by this Workstream (mutated in place by the mesh store). */
-  swarms: SwarmSession[];
 }
-
-interface BoardLogState {
-  count: number;
-  firstSeq: number | null;
-  lastSeq: number;
-}
-
-interface WorkstreamEntry {
-  id: string;
-  dir: string;
-  repo: VersionedSnapshotRepository<WorkstreamPersistedState>;
-  state: WorkstreamMutableState | null;
-  board: BoardLogState;
-}
-
+interface WorkstreamEntry { id: string; state: WorkstreamMutableState; revision: number; board: WorkstreamBoardEvent[] }
 export interface WorkstreamStoreOptions {
-  /** Directory holding `index.json` and one folder per Workstream (`<userData>/workstreams`). */
   rootDir: () => string;
   now?: () => number;
-  /** Max events in the live board log before rolling it into the archive (default 2,000). */
-  maxActiveBoardEvents?: number;
+  db: OrchestrationState;
 }
-
 export interface CreateWorkstreamInput {
   title: string;
   goal?: string;
@@ -269,44 +219,158 @@ export type OutcomeAckResult =
 export type BoardEventInput = Omit<WorkstreamBoardEvent, 'seq' | 'workstreamId' | 'createdAt' | 'channel' | 'refs' | 'taskId' | 'swarmSessionId'> &
   Partial<Pick<WorkstreamBoardEvent, 'channel' | 'refs' | 'taskId' | 'swarmSessionId'>>;
 
-export interface WorkstreamPersistenceHealthReport {
-  index: SnapshotPersistenceHealth;
-  workstreams: Record<string, SnapshotPersistenceHealth>;
+export function domainEvent(row: BoardEventRecord): WorkstreamBoardEvent {
+  return { ...row, createdAt: new Date(row.createdAt).toISOString(), to: row.to ?? undefined,
+    post: row.post ?? undefined, swarmSeq: row.swarmSeq ?? undefined } as WorkstreamBoardEvent;
 }
 
-/**
- * Workstreams metadata on the shared crash-safe snapshot kernel (core 4): `index.json` plus one
- * `<id>/workstream.json` per Workstream, each with its own generational backups so one corrupt
- * Workstream never drags down the others. A newer-version snapshot opens read-only (I4/I10).
- */
+/** Synchronous driver callbacks stage typed edits. One JS turn is one SQLite transaction.
+ * No retries on ambiguous failure: fence all producers until the profile is reopened. */
 export class WorkstreamStore {
   private readonly entries = new Map<string, WorkstreamEntry>();
-  private readonly indexRepo: VersionedSnapshotRepository<WorkstreamIndexState>;
-  private index: Omit<WorkstreamIndexState, 'version'> = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
+  private index: { workstreamIds: string[]; activeWorkstreamId: string | null; defaultWorkstreamId: string | null } = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
   private readonly now: () => number;
-  private readonly maxActiveBoardEvents: number;
   private readonly changeListeners = new Set<(workstreamId: string, reason: string, entityId?: string) => void>();
-
+  private memberChanged?: (agent: WorkstreamAgent) => void;
+  onAgentChange(listener: (agent: WorkstreamAgent) => void): void { this.memberChanged = listener; }
+  applyMemberPatch(id: string, agentId: string, patch: AgentPatch): void {
+    const agent = this.requireAgent(id, agentId);
+    if (!agent.mesh) throw new Error('Missing member protocol record');
+    this.stage({ method: 'updateAgent', input: { workstreamId: id, agentId, patch, at: this.now() } });
+    Object.assign(agent, structuredClone(patch), { updatedAt: this.nowIso() });
+    this.notifyChanged(id, 'member', agentId);
+  }
+  private edits: RuntimeEdit[] = [];
+  private changes: Array<[string, string, string?]> = [];
+  private tail = Promise.resolve();
+  private scheduled = false;
+  private failed: Error | null = null;
+  private closed = false;
+  readonly db: OrchestrationState;
+  readonly initialTasks = new Map<string, import('../persistence/sqlite/client.js').TaskRecord[]>();
   constructor(private readonly options: WorkstreamStoreOptions) {
-    this.now = options.now ?? (() => Date.now());
-    this.maxActiveBoardEvents = Math.max(1, Math.floor(options.maxActiveBoardEvents ?? MAX_ACTIVE_BOARD_EVENTS));
-    this.indexRepo = new VersionedSnapshotRepository<WorkstreamIndexState>({
-      resolveFile: () => join(this.rootDir(), WORKSTREAM_INDEX_FILENAME),
-      version: WORKSTREAM_INDEX_VERSION,
-      exportSnapshot: () => ({ version: WORKSTREAM_INDEX_VERSION, ...this.index, workstreamIds: [...this.index.workstreamIds] }),
-      resetState: () => {
-        this.index = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
-      },
-      backupDirName: 'index-backups',
-      backupFilePrefix: 'index-',
-      logPrefix: '[workstream]',
-      migrationLabel: 'workstream index',
-      unreadableMessage: 'Workstream index and its backups are unreadable; original files preserved',
+    this.db = options.db;
+    this.now = options.now ?? Date.now;
+  }
+
+  stage(edit: RuntimeEdit): void {
+    this.assertIndexWritable();
+    this.edits.push(structuredClone(edit));
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    queueMicrotask(() => this.submit());
+  }
+
+  private submit(): void {
+    if (!this.scheduled) return;
+    this.scheduled = false;
+    const edits = this.edits.splice(0);
+    const changes = this.changes.splice(0);
+    this.tail = this.tail.then(async () => {
+      if (edits.length) await this.db.commitRuntime(edits);
+      for (const change of changes) this.publish(...change);
+    });
+    void this.tail.catch(error => {
+      if (!this.failed) {
+        this.failed = error instanceof Error ? error : new Error(String(error));
+        console.error('[workstream] runtime write failed; profile fenced', this.failed);
+      }
     });
   }
 
-  static forUserDataDir(userDataDir: () => string, options: Omit<WorkstreamStoreOptions, 'rootDir'> = {}): WorkstreamStore {
-    return new WorkstreamStore({ ...options, rootDir: () => join(userDataDir(), WORKSTREAMS_DIRNAME) });
+  async flushDurable(): Promise<void> {
+    this.submit();
+    await this.tail;
+  }
+  async flushWorkstreamDurable(workstreamId: string): Promise<void> {
+    this.assertWritable(workstreamId);
+    await this.flushDurable();
+  }
+  close(): void { this.submit(); this.closed = true; }
+  isReadOnly(): boolean { return this.closed || !!this.failed; }
+  isWorkstreamReadOnly(id: string): boolean { return this.isReadOnly() || !this.entries.has(id); }
+  private assertIndexWritable(): void {
+    if (this.isReadOnly()) throw new WorkstreamError('state_read_only', '编排存储已关闭或写入失败，请重新打开工作区。');
+  }
+  private requireEntry(id: string): WorkstreamEntry {
+    const entry = this.entries.get(id);
+    if (!entry) throw new WorkstreamError('not_found', `Workstream 不存在：${id}`);
+    return entry;
+  }
+  private writableEntry(id: string): WorkstreamEntry { this.assertIndexWritable(); return this.requireEntry(id); }
+  assertWritable(id: string): void { this.writableEntry(id); }
+  runMutation<T>(id: string, fn: (state: WorkstreamMutableState) => T): T {
+    const state = this.writableEntry(id).state;
+    const result = fn(state);
+    state.workstream.updatedAt = this.nowIso();
+    this.notifyChanged(id, 'state');
+    return result;
+  }
+  private patchWorkstream(id: string, patch: WorkstreamPatch): void {
+    const entry = this.writableEntry(id);
+    this.stage({ method: 'updateWorkstream', input: { id, patch, expectedRevision: entry.revision++, at: this.now() } });
+  }
+
+  async load(defaults = { orchestratorCwd: process.cwd(), cliId: DEFAULT_ORCHESTRATOR_CLI }): Promise<void> {
+    const db = this.db;
+    await db.recoverRuntime({ at: this.now() });
+    this.index = await db.appMeta();
+    const iso = (at: number) => new Date(at).toISOString();
+    for (const row of await db.listWorkstreams()) {
+      const { revision: _revision, provisional: _p, position: _pos, ...data } = row;
+      const id = row.id;
+      if (!isWorkstreamId(id)) throw new Error(`Invalid Workstream id: ${id}`);
+      if (row.isDefault && !data.orchestratorAgentId) {
+        const at = this.nowIso();
+        const agent = this.buildAgent(id, workstreamEntityId('wsa'), { role: 'orchestrator', title: 'Orchestrator',
+          handle: ORCHESTRATOR_HANDLE, cliId: orchestratorCli(defaults.cliId), cwd: defaults.orchestratorCwd, workspaceMode: 'inherit' }, at);
+        data.orchestratorAgentId = agent.id;
+        data.orchestratorCwd = agent.cwd;
+        data.gitDeliveryConfig = { ...newProjectGitDeliveryConfig() };
+        // SAFETY: buildAgent produced a validated agent, including the JSON-encoded policy and Git metadata.
+        await db.commitRuntime([
+          { method: 'createAgent', input: { workstreamId: id, agent: agent as unknown as AgentInput, at: Date.parse(at) } },
+          { method: 'updateWorkstream', input: { id, expectedRevision: row.revision++, at: Date.parse(at), patch: {
+            orchestratorAgentId: agent.id, orchestratorCwd: agent.cwd, gitDeliveryConfig: data.gitDeliveryConfig } } },
+        ]);
+      }
+      if (!data.orchestratorAgentId || !data.orchestratorCwd) throw new Error(`Missing Orchestrator: ${id}`);
+      // SAFETY: the worker checks enum/JSON shapes and foreign keys; optional names and timestamps are normalized here.
+      const workstream = { ...data, repos: row.repos.map(repo => ({ repoId: repo.repoId, label: repo.label, rootPath: repo.rootPath,
+        hostId: repo.hostId, defaultBranch: repo.defaultBranch, addedAt: iso(repo.addedAt) })),
+        createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), archivedAt: row.archivedAt === null ? null : iso(row.archivedAt) } as unknown as Workstream;
+      const agents = new Map<string, WorkstreamAgent>();
+      for (const { revision: _, ...a } of await db.listAgents({ workstreamId: id, includeArchived: true })) {
+        // SAFETY: agent records share the domain schema except for nullable optionals and UTC milliseconds.
+        const agent = { ...a, createdAt: iso(a.createdAt), updatedAt: iso(a.updatedAt), archived: a.archived ?? undefined,
+          archivedAt: a.archivedAt === null ? null : iso(a.archivedAt), lastOutcomeUnknownAt: a.lastOutcomeUnknownAt === null ? null : iso(a.lastOutcomeUnknownAt),
+          policyCap: a.policyCap ?? undefined, mesh: a.mesh ?? undefined } as unknown as WorkstreamAgent;
+        agents.set(a.id, agent);
+      }
+      const tasks = [];
+      for (let afterNumber = 0; ; ) {
+        const page = await db.listTasks({ workstreamId: id, includeDeleted: true, afterNumber, limit: 200 });
+        tasks.push(...page.tasks);
+        if (!page.more) break;
+        afterNumber = page.nextAfter;
+      }
+      this.initialTasks.set(id, tasks);
+      const askUserQueue: AskUserQueueItem[] = [];
+      for (let after: { createdAt: number; id: string } | null = null; ; ) {
+        const page = await this.askPage(id, { after, status: 'pending', limit: 200 });
+        askUserQueue.push(...page.items);
+        if (!page.more) break;
+        after = page.cursor;
+      }
+      const board = (await db.boardPage({ workstreamId: id, limit: 100 })).events.map(domainEvent);
+      this.entries.set(id, { id, revision: row.revision, board, state: { workstream, agents, askUserQueue } });
+    }
+    if (!this.index.activeWorkstreamId) this.setActiveWorkstream(this.index.defaultWorkstreamId);
+    await this.flushDurable();
   }
 
   rootDir(): string {
@@ -321,6 +385,10 @@ export class WorkstreamStore {
 
   /** Tells observers that something of the Workstream changed (task files and the space call this too). */
   notifyChanged(workstreamId: string, reason: string, entityId?: string): void {
+    this.changes.push([workstreamId, reason, entityId]);
+    this.schedule();
+  }
+  private publish(workstreamId: string, reason: string, entityId?: string): void {
     for (const listener of [...this.changeListeners]) {
       try {
         listener(workstreamId, reason, entityId);
@@ -330,286 +398,9 @@ export class WorkstreamStore {
     }
   }
 
-  workstreamDir(workstreamId: string): string {
-    if (!isWorkstreamId(workstreamId)) {
-      throw new WorkstreamError('invalid_argument', `无效的 Workstream id：${String(workstreamId)}`);
-    }
-    return join(this.rootDir(), workstreamId);
-  }
-
   private nowIso(): string {
     return new Date(this.now()).toISOString();
   }
-
-  // Loading & crash recovery ------------------------------------------------------------------
-
-  /**
-   * Loads the index and every Workstream. No agent process survives a restart: a `running` agent
-   * becomes `idle` with a sticky `lastOutcomeUnknown`, its inspection token is dropped, and a host
-   * board event records it (I4). Returns recovery notices (backup fallbacks, read-only snapshots).
-   */
-  load(): string[] {
-    const notices: string[] = [];
-    this.entries.clear();
-    const indexNotice = this.indexRepo.load((parsed) => {
-      this.index = {
-        workstreamIds: Array.isArray(parsed.workstreamIds) ? parsed.workstreamIds.filter(isWorkstreamId) : [],
-        activeWorkstreamId: isWorkstreamId(parsed.activeWorkstreamId) ? parsed.activeWorkstreamId : null,
-        defaultWorkstreamId: isWorkstreamId(parsed.defaultWorkstreamId) ? parsed.defaultWorkstreamId : null,
-      };
-    });
-    if (indexNotice) notices.push(indexNotice);
-
-    // Adopt Workstream folders the index missed (crash between the two writes), so none goes dark.
-    const ids = [...this.index.workstreamIds];
-    for (const name of this.listWorkstreamDirs()) {
-      if (!ids.includes(name)) ids.push(name);
-    }
-    for (const id of ids) {
-      const entry = this.openEntry(id);
-      const notice = entry.repo.load((parsed) => {
-        entry.state = this.hydrateState(id, parsed);
-      }, { readOnly: this.indexRepo.isReadOnly() });
-      if (notice) notices.push(notice);
-      if (!entry.state && !entry.repo.isReadOnly()) {
-        console.warn(`[workstream] ${id} has no readable workstream.json; skipped`);
-        continue;
-      }
-      this.entries.set(id, entry);
-      entry.board = this.scanBoardLog(entry);
-    }
-
-    const indexChanged = ids.some((id) => this.entries.has(id) && !this.index.workstreamIds.includes(id)) ||
-      this.index.workstreamIds.some((id) => !this.entries.has(id));
-    if (!this.indexRepo.isReadOnly()) {
-      if (indexChanged) {
-        this.indexRepo.runMutation(() => {
-          this.index.workstreamIds = ids.filter((id) => this.entries.has(id));
-          if (this.index.activeWorkstreamId && !this.entries.has(this.index.activeWorkstreamId)) this.index.activeWorkstreamId = null;
-          if (this.index.defaultWorkstreamId && !this.entries.has(this.index.defaultWorkstreamId)) this.index.defaultWorkstreamId = null;
-          this.indexRepo.persist();
-        });
-      }
-      for (const entry of this.entries.values()) {
-        if (entry.state && !entry.repo.isReadOnly()) this.recoverAfterRestart(entry);
-      }
-    }
-    return notices;
-  }
-
-  private listWorkstreamDirs(): string[] {
-    try {
-      return readdirSync(this.rootDir(), { withFileTypes: true })
-        .filter((d) => d.isDirectory() && isWorkstreamId(d.name) &&
-          (existsSync(join(this.rootDir(), d.name, WORKSTREAM_STATE_FILENAME)) ||
-           existsSync(join(this.rootDir(), d.name, `${WORKSTREAM_STATE_FILENAME}.bak`)) ||
-           existsSync(join(this.rootDir(), d.name, 'workstream-backups'))))
-        .map((d) => d.name)
-        .sort();
-    } catch {
-      return [];
-    }
-  }
-
-  private openEntry(id: string): WorkstreamEntry {
-    const dir = this.workstreamDir(id);
-    const entry: WorkstreamEntry = {
-      id,
-      dir,
-      state: null,
-      board: { count: 0, firstSeq: null, lastSeq: 0 },
-      repo: null as unknown as VersionedSnapshotRepository<WorkstreamPersistedState>,
-    };
-    entry.repo = new VersionedSnapshotRepository<WorkstreamPersistedState>({
-      resolveFile: () => join(dir, WORKSTREAM_STATE_FILENAME),
-      version: WORKSTREAM_STATE_VERSION,
-      // v1 → v2 only adds the optional `swarms` list (Swarm members and posts join existing records).
-      migrations: { 1: (state) => ({ ...state, swarms: Array.isArray(state.swarms) ? state.swarms : [] }) },
-      exportSnapshot: () => this.exportState(entry),
-      resetState: () => {
-        entry.state = null;
-      },
-      backupDirName: 'workstream-backups',
-      backupFilePrefix: 'workstream-',
-      logPrefix: `[workstream ${id}]`,
-      migrationLabel: 'workstream state',
-      unreadableMessage: `Workstream ${id} snapshot and its backups are unreadable; original files preserved`,
-    });
-    return entry;
-  }
-
-  private hydrateState(id: string, parsed: Partial<WorkstreamPersistedState>): WorkstreamMutableState {
-    const workstream = parsed.workstream;
-    if (!workstream || typeof workstream !== 'object' || workstream.id !== id) {
-      throw new Error(`workstream.json does not describe ${id}`);
-    }
-    const agents = new Map<string, WorkstreamAgent>();
-    for (const agent of Array.isArray(parsed.agents) ? parsed.agents : []) {
-      if (!agent || typeof agent.id !== 'string') continue;
-      // Retired field of older snapshots (v1 blind-review author tracking): dropped on load.
-      delete (agent as WorkstreamAgent & { authorCliHistory?: unknown }).authorCliHistory;
-      if (agent.gitPendingAction !== undefined) agent.gitPendingAction = readGitPendingAction(agent.gitPendingAction);
-      agents.set(agent.id, agent);
-    }
-    return {
-      workstream: {
-        ...workstream,
-        isDefault: workstream.isDefault === true,
-        repos: Array.isArray(workstream.repos) ? workstream.repos : [],
-        swarmSessionIds: Array.isArray(workstream.swarmSessionIds) ? workstream.swarmSessionIds : [],
-        autonomy: { ...defaultWorkstreamAutonomy(), ...(workstream.autonomy ?? {}) },
-        // A Workstream saved before D7.1 has no config: it stays absent (keep-changes), never upgraded.
-        ...(workstream.gitDeliveryConfig !== undefined ? { gitDeliveryConfig: persistedGitDeliveryConfig(workstream.gitDeliveryConfig) } : {}),
-        ...(workstream.gitDeliveryGoal !== undefined ? { gitDeliveryGoal: isGitDeliveryCeiling(workstream.gitDeliveryGoal) ? workstream.gitDeliveryGoal : null } : {}),
-        ...(workstream.gitIntegration !== undefined ? { gitIntegration: readGitIntegrationRecord(workstream.gitIntegration) } : {}),
-      },
-      agents,
-      // Older snapshots may carry an (always empty) W4 `automations` array; it is ignored.
-      askUserQueue: Array.isArray(parsed.askUserQueue) ? parsed.askUserQueue : [],
-      swarms: Array.isArray(parsed.swarms) ? parsed.swarms.filter((s) => s && typeof s.id === 'string') : [],
-    };
-  }
-
-  private exportState(entry: WorkstreamEntry): WorkstreamPersistedState {
-    const state = entry.state;
-    if (!state) throw new Error(`Workstream ${entry.id} has no state to export`);
-    return {
-      version: WORKSTREAM_STATE_VERSION,
-      workstream: state.workstream,
-      agents: [...state.agents.values()],
-      askUserQueue: state.askUserQueue,
-      swarms: state.swarms,
-    };
-  }
-
-  private recoverAfterRestart(entry: WorkstreamEntry): void {
-    const state = entry.state!;
-    const at = this.nowIso();
-    const crashed: WorkstreamAgent[] = [];
-    let anyChanged = false;
-    entry.repo.runMutation(() => {
-      // Seq numbers already on disk in the append-only log win over a lagging snapshot.
-      if (state.workstream.nextBoardSeq <= entry.board.lastSeq) {
-        state.workstream.nextBoardSeq = entry.board.lastSeq + 1;
-        anyChanged = true;
-      }
-      for (const agent of state.agents.values()) {
-        let changed = false;
-        if (agent.status === 'running') {
-          agent.lastOutcomeUnknown = true;
-          agent.lastOutcomeUnknownAt = at;
-          agent.lastError = CRASH_OUTCOME_MESSAGE;
-          crashed.push(agent);
-          changed = true;
-        }
-        if (agent.status !== 'idle') {
-          agent.status = 'idle';
-          changed = true;
-        }
-        if (agent.waitingOn !== null) {
-          agent.waitingOn = null;
-          changed = true;
-        }
-        if (agent.pendingMessageCount !== 0) {
-          // The in-memory delivery queue does not survive a restart.
-          agent.pendingMessageCount = 0;
-          changed = true;
-        }
-        if (agent.outcomeInspection) {
-          // Inspection tokens are bound to a live host measurement and never outlive the process.
-          agent.outcomeInspection = null;
-          changed = true;
-        }
-        if (changed) {
-          agent.updatedAt = at;
-          anyChanged = true;
-        }
-      }
-      if (anyChanged) entry.repo.persist();
-    });
-    // A clean cold start writes nothing; a recovery is durable before its board events are logged.
-    if (!anyChanged) return;
-    entry.repo.flushSync();
-    for (const agent of crashed) {
-      this.appendBoardEvent(entry.id, {
-        kind: 'agent-outcome',
-        from: 'host',
-        to: [agent.handle],
-        taskId: agent.taskId,
-        swarmSessionId: agent.swarmSessionId,
-        summary: `@${agent.handle} 在应用退出时仍在执行，本轮结果未知；需核对改动后才能续做。`,
-      });
-    }
-  }
-
-  // Persistence plumbing ------------------------------------------------------------------------
-
-  isReadOnly(): boolean {
-    return this.indexRepo.isReadOnly();
-  }
-
-  isWorkstreamReadOnly(workstreamId: string): boolean {
-    const entry = this.entries.get(workstreamId);
-    return this.isReadOnly() || !entry || entry.repo.isReadOnly();
-  }
-
-  getPersistenceHealth(): WorkstreamPersistenceHealthReport {
-    const workstreams: Record<string, SnapshotPersistenceHealth> = {};
-    for (const entry of this.entries.values()) workstreams[entry.id] = entry.repo.getPersistenceHealth();
-    return { index: this.indexRepo.getPersistenceHealth(), workstreams };
-  }
-
-  private requireEntry(workstreamId: string): WorkstreamEntry & { state: WorkstreamMutableState } {
-    const entry = this.entries.get(workstreamId);
-    if (!entry || !entry.state) {
-      throw new WorkstreamError('not_found', `Workstream 不存在：${workstreamId}`);
-    }
-    return entry as WorkstreamEntry & { state: WorkstreamMutableState };
-  }
-
-  private assertIndexWritable(): void {
-    if (this.indexRepo.isReadOnly()) {
-      throw new WorkstreamError('state_read_only', 'Workstream 索引为只读（快照来自更新版本或无法读取），不能修改。');
-    }
-  }
-
-  private writableEntry(workstreamId: string): WorkstreamEntry & { state: WorkstreamMutableState } {
-    this.assertIndexWritable();
-    const entry = this.entries.get(workstreamId);
-    if (entry && entry.repo.isReadOnly()) {
-      throw new WorkstreamError('state_read_only', `Workstream ${workstreamId} 为只读（快照来自更新版本或无法读取），不能修改。`);
-    }
-    return this.requireEntry(workstreamId);
-  }
-
-  /** Throws `state_read_only` unless the Workstream accepts writes. */
-  assertWritable(workstreamId: string): void {
-    this.writableEntry(workstreamId);
-  }
-
-  /**
-   * Runs a synchronous batch of edits to one Workstream's live state and schedules one snapshot
-   * write. Validate before mutating: there is no rollback on throw.
-   */
-  runMutation<T>(workstreamId: string, fn: (state: WorkstreamMutableState) => T): T {
-    const entry = this.writableEntry(workstreamId);
-    return entry.repo.runMutation(() => {
-      const result = fn(entry.state);
-      entry.state.workstream.updatedAt = this.nowIso();
-      entry.repo.persist();
-      this.notifyChanged(workstreamId, 'state');
-      return result;
-    });
-  }
-
-  /**
-   * The live state of one Workstream for the mesh store, which mutates Swarm records in place (only
-   * inside `runMutation`). Null for an unknown Workstream; read-only ones must not be mutated.
-   */
-  liveState(workstreamId: string): WorkstreamMutableState | null {
-    return this.entries.get(workstreamId)?.state ?? null;
-  }
-
   /** Inserts a fully formed agent record (a Swarm member keeps its own id); the handle must be free. */
   insertAgentRecord(workstreamId: string, agent: WorkstreamAgent): void {
     const entry = this.writableEntry(workstreamId);
@@ -617,6 +408,8 @@ export class WorkstreamStore {
     if (!HANDLE_RE.test(agent.handle) || [...entry.state.agents.values()].some((a) => a.handle === agent.handle && a.archived !== 'computer-deleted')) {
       throw new WorkstreamError('duplicate', `@${agent.handle} 已存在或无效。`);
     }
+    // SAFETY: the worker accepts domain mesh and Git fields as JSON objects.
+    this.stage({ method: 'createAgent', input: { workstreamId, agent: agent as unknown as AgentInput, at: this.now() } });
     this.runMutation(workstreamId, (state) => { state.agents.set(agent.id, agent); });
   }
 
@@ -631,18 +424,9 @@ export class WorkstreamStore {
     }
   }
 
-  /** Synchronously commits one Workstream snapshot (used before crash-sensitive side effects). */
-  flushWorkstreamSync(workstreamId: string): void {
-    this.writableEntry(workstreamId).repo.flushSync();
-  }
-
-  /** Durably commits one Workstream snapshot; throws when it cannot (callers refuse the side effect). */
-  async flushWorkstreamDurable(workstreamId: string): Promise<void> {
-    await this.writableEntry(workstreamId).repo.flushDurable();
-  }
-
   /** Updates the D7.1 delivery fields of a Workstream (validated by the caller). */
   updateWorkstreamGit(workstreamId: string, patch: WorkstreamGitPatch): Workstream {
+    this.patchWorkstream(workstreamId, patch as WorkstreamPatch);
     return this.runMutation(workstreamId, (state) => {
       const ws = state.workstream;
       if ('gitDeliveryConfig' in patch) ws.gitDeliveryConfig = patch.gitDeliveryConfig ? clone(patch.gitDeliveryConfig) : null;
@@ -650,20 +434,6 @@ export class WorkstreamStore {
       if ('gitIntegration' in patch) ws.gitIntegration = patch.gitIntegration ? clone(patch.gitIntegration) : null;
       return clone(ws);
     });
-  }
-
-  async flushDurable(): Promise<void> {
-    if (!this.indexRepo.isReadOnly()) await this.indexRepo.flushDurable();
-    for (const entry of this.entries.values()) {
-      if (!entry.repo.isReadOnly()) await entry.repo.flushDurable();
-    }
-  }
-
-  close(): void {
-    if (!this.indexRepo.isReadOnly()) this.indexRepo.close();
-    for (const entry of this.entries.values()) {
-      if (!entry.repo.isReadOnly() && entry.state) entry.repo.close();
-    }
   }
 
   // Workstreams ---------------------------------------------------------------------------------
@@ -688,10 +458,8 @@ export class WorkstreamStore {
   setActiveWorkstream(workstreamId: string | null): void {
     this.assertIndexWritable();
     if (workstreamId !== null) this.requireEntry(workstreamId);
-    this.indexRepo.runMutation(() => {
-      this.index.activeWorkstreamId = workstreamId;
-      this.indexRepo.persist();
-    });
+    this.index.activeWorkstreamId = workstreamId;
+    this.stage({ method: 'setActiveWorkstream', input: { workstreamId, at: this.now() } });
     if (workstreamId) this.notifyChanged(workstreamId, 'workstream:activated');
   }
 
@@ -712,15 +480,15 @@ export class WorkstreamStore {
       throw new WorkstreamError('invalid_argument', `primaryRepoId 未绑定：${primaryRepoId}`);
     }
     const primaryRoot = repos.find((r) => r.repoId === primaryRepoId)?.rootPath;
-    const orchestratorCwd = input.orchestratorCwd !== undefined
-      ? requireAbsolutePath(input.orchestratorCwd, 'orchestratorCwd')
-      : primaryRoot ?? null;
+    const orchestratorCwd = input.orchestratorCwd === undefined
+      ? primaryRoot ?? null
+      : requireAbsolutePath(input.orchestratorCwd, 'orchestratorCwd');
     if (!orchestratorCwd) {
       throw new WorkstreamError('invalid_argument', '未绑定仓库时必须提供 orchestratorCwd。');
     }
 
     let id = workstreamEntityId('ws');
-    while (this.entries.has(id) || existsSync(join(this.rootDir(), id))) id = workstreamEntityId('ws');
+    while (this.entries.has(id)) id = workstreamEntityId('ws');
     const orchestratorId = workstreamEntityId('wsa');
     const workstream: Workstream = {
       id,
@@ -755,68 +523,40 @@ export class WorkstreamStore {
       repoId: primaryRepoId,
     }, at);
 
-    const entry = this.openEntry(id);
-    entry.state = { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [], swarms: [] };
-    // Publish the Workstream file before the index entry; a crash in between is adopted on load.
-    mkdirSync(entry.dir, { recursive: true });
-    entry.repo.flushSync();
-    this.entries.set(id, entry);
-    this.indexRepo.runMutation(() => {
-      this.index.workstreamIds.push(id);
-      if (workstream.isDefault && !this.index.defaultWorkstreamId) this.index.defaultWorkstreamId = id;
-      if (!this.index.activeWorkstreamId) this.index.activeWorkstreamId = id;
-      this.indexRepo.persist();
-    });
-    this.indexRepo.flushSync();
+    // SAFETY: normalized domain objects are the JSON columns in the worker protocol.
+    this.stage({ method: 'createWorkstream', input: { id, title, goal, primaryRepoId, orchestratorCwd,
+      repos: repos.map(repo => ({ ...repo, addedAt: Date.parse(repo.addedAt) })), at: Date.parse(at),
+      autonomy: autonomy as unknown as WorkstreamPatch['autonomy'], orchestrator: orchestrator as unknown as AgentInput,
+      gitDeliveryConfig: workstream.gitDeliveryConfig as unknown as Record<string, unknown> } });
+    this.entries.set(id, { id, revision: 1, board: [], state: { workstream, agents: new Map([[orchestrator.id, orchestrator]]), askUserQueue: [] } });
+    this.index.workstreamIds.push(id);
+    if (workstream.isDefault) this.index.defaultWorkstreamId = id;
+    if (!this.index.activeWorkstreamId) this.setActiveWorkstream(id);
     this.notifyChanged(id, 'workstream:created');
     return clone(workstream);
   }
 
-  /** The first non-archived Workstream in index order other than `excludeId`, or null. */
+  /** Prefer another project over the permanent uncategorized fallback. */
   nextActiveWorkstreamId(excludeId?: string): string | null {
-    for (const id of this.index.workstreamIds) {
-      if (id === excludeId) continue;
-      const state = this.entries.get(id)?.state;
-      if (state && state.workstream.status !== 'archived') return id;
-    }
-    return null;
+    const candidates = this.index.workstreamIds.filter(id => id !== excludeId && this.entries.get(id)?.state.workstream.status === 'active');
+    return candidates.find(id => id !== this.index.defaultWorkstreamId) ?? candidates[0] ?? null;
   }
-
-  /**
-   * Removes a Workstream from the index and deletes `<root>/<id>` (its state, board, tasks and
-   * Shared File Space). The caller stops every writer first; repositories and worktrees are never
-   * touched here. The default Workstream cannot be removed.
-   */
   async removeWorkstream(workstreamId: string): Promise<{ activeWorkstreamId: string | null }> {
     const entry = this.writableEntry(workstreamId);
     if (entry.state.workstream.isDefault || this.index.defaultWorkstreamId === workstreamId) {
       throw new WorkstreamError('operation_rejected', `「${entry.state.workstream.title}」是默认 Workstream，不能删除。`, { reason: 'default_workstream' });
     }
-    await entry.repo.discard();
+    await this.flushDurable();
+    const next = this.index.activeWorkstreamId === workstreamId ? this.nextActiveWorkstreamId(workstreamId) : this.index.activeWorkstreamId;
+    await this.db.deleteWorkstream({ id: workstreamId, expectedRevision: entry.revision, at: this.now() });
     this.entries.delete(workstreamId);
-    // Rename first: load() adopts any folder named like a Workstream id, so a crash before the index
-    // write must not leave one behind. A tombstone name is never adopted and is removed right after.
-    const tombstone = `${entry.dir}.deleted-${this.now()}`;
-    let doomed = entry.dir;
-    if (existsSync(entry.dir)) {
-      try {
-        renameSync(entry.dir, tombstone);
-        doomed = tombstone;
-      } catch (error) {
-        console.warn(`[workstream] could not rename ${entry.dir} before deletion:`, error);
-      }
-    }
-    this.indexRepo.runMutation(() => {
-      this.index.workstreamIds = this.index.workstreamIds.filter((id) => id !== workstreamId);
-      if (this.index.activeWorkstreamId === workstreamId) this.index.activeWorkstreamId = this.nextActiveWorkstreamId(workstreamId);
-      this.indexRepo.persist();
-    });
-    this.indexRepo.flushSync();
-    rmSync(doomed, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    this.initialTasks.delete(workstreamId);
+    this.index.workstreamIds = this.index.workstreamIds.filter(id => id !== workstreamId);
+    if (this.index.activeWorkstreamId !== next) this.setActiveWorkstream(next);
     this.notifyChanged(workstreamId, 'workstream:deleted');
-    return { activeWorkstreamId: this.index.activeWorkstreamId };
+    await this.flushDurable();
+    return { activeWorkstreamId: next };
   }
-
   private findDefaultWorkstream(): WorkstreamMutableState | undefined {
     const indexed = this.index.defaultWorkstreamId ? this.entries.get(this.index.defaultWorkstreamId)?.state : undefined;
     return indexed ?? [...this.entries.values()].find((e) => e.state?.workstream.isDefault)?.state ?? undefined;
@@ -825,15 +565,7 @@ export class WorkstreamStore {
   /** Returns the built-in 「未分类 Workstream」, creating it once (D1 strong binding). */
   ensureUncategorizedWorkstream(input: { orchestratorCwd: string; cliId?: string }): Workstream {
     const existing = this.findDefaultWorkstream();
-    if (existing) {
-      if (this.index.defaultWorkstreamId !== existing.workstream.id && !this.indexRepo.isReadOnly()) {
-        this.indexRepo.runMutation(() => {
-          this.index.defaultWorkstreamId = existing.workstream.id;
-          this.indexRepo.persist();
-        });
-      }
-      return clone(existing.workstream);
-    }
+    if (existing) return clone(existing.workstream);
     return this.createWorkstream({
       title: UNCATEGORIZED_WORKSTREAM_TITLE,
       goal: '',
@@ -844,11 +576,12 @@ export class WorkstreamStore {
   }
 
   updateWorkstream(workstreamId: string, patch: { title?: string; goal?: string; status?: Workstream['status']; autonomy?: Partial<WorkstreamAutonomyConfig> }): Workstream {
-    const title = patch.title !== undefined ? requireText(patch.title, 'title', 200) : undefined;
+    const title = patch.title === undefined ? undefined : requireText(patch.title, 'title', 200);
     if (patch.status !== undefined && !['active', 'paused', 'archived'].includes(patch.status)) {
       throw new WorkstreamError('invalid_argument', `无效的 Workstream 状态：${String(patch.status)}`);
     }
     const autonomy = patch.autonomy ? this.normalizeAutonomy({ ...this.requireEntry(workstreamId).state.workstream.autonomy, ...patch.autonomy }) : undefined;
+    this.patchWorkstream(workstreamId, { ...patch, title, goal: patch.goal?.trim(), autonomy } as WorkstreamPatch);
     return this.runMutation(workstreamId, (state) => {
       const ws = state.workstream;
       if (title !== undefined) ws.title = title;
@@ -895,8 +628,8 @@ export class WorkstreamStore {
     if (existing.some((r) => samePath(r.rootPath, rootPath))) {
       throw new WorkstreamError('duplicate', `仓库已绑定：${rootPath}`);
     }
-    const label = input.label !== undefined ? requireText(input.label, 'label', 120) : rootPath.split(/[\\/]/).filter(Boolean).pop() ?? 'repo';
-    const defaultBranch = input.defaultBranch !== undefined ? requireText(input.defaultBranch, 'defaultBranch', 200) : 'main';
+    const label = input.label === undefined ? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? 'repo' : requireText(input.label, 'label', 120);
+    const defaultBranch = input.defaultBranch === undefined ? 'main' : requireText(input.defaultBranch, 'defaultBranch', 200);
     const base = `repo_${slugify(label)}`;
     // Initial ids may be named in CreateWorkstreamInput.primaryRepoId. Later ids must
     // never alias a historical binding, including ones removed by older builds.
@@ -912,6 +645,8 @@ export class WorkstreamStore {
   bindRepo(workstreamId: string, input: { rootPath: string; label?: string; defaultBranch?: string }): WorkstreamRepoBinding {
     const entry = this.writableEntry(workstreamId);
     const binding = this.buildRepoBinding(entry.state.workstream.repos, input, this.nowIso(), 'later');
+    this.stage({ method: 'bindRepo', input: { workstreamId, repo: { ...binding, addedAt: Date.parse(binding.addedAt) }, at: this.now() } });
+    entry.revision++;
     return this.runMutation(workstreamId, (state) => {
       state.workstream.repos.push(binding);
       state.workstream.primaryRepoId ??= binding.repoId;
@@ -921,8 +656,9 @@ export class WorkstreamStore {
 
   updateRepo(workstreamId: string, repoId: string, patch: { label?: string; defaultBranch?: string }): WorkstreamRepoBinding {
     const repo = this.requireRepo(workstreamId, repoId);
-    const label = patch.label !== undefined ? requireText(patch.label, 'label', 120) : undefined;
-    const defaultBranch = patch.defaultBranch !== undefined ? requireText(patch.defaultBranch, 'defaultBranch', 200) : undefined;
+    const label = patch.label === undefined ? undefined : requireText(patch.label, 'label', 120);
+    const defaultBranch = patch.defaultBranch === undefined ? undefined : requireText(patch.defaultBranch, 'defaultBranch', 200);
+    this.stage({ method: 'updateRepo', input: { workstreamId, repoId, label: label ?? repo.label, defaultBranch: defaultBranch ?? repo.defaultBranch, at: this.now() } });
     return this.runMutation(workstreamId, () => {
       if (label !== undefined) repo.label = label;
       if (defaultBranch !== undefined) repo.defaultBranch = defaultBranch;
@@ -933,6 +669,8 @@ export class WorkstreamStore {
   /** Unbinds a repo; the primary falls back to the first remaining repo. Agents keep their stale `repoId`. */
   unbindRepo(workstreamId: string, repoId: string): boolean {
     this.requireRepo(workstreamId, repoId);
+    this.stage({ method: 'unbindRepo', input: { workstreamId, repoId, at: this.now() } });
+    this.requireEntry(workstreamId).revision++;
     return this.runMutation(workstreamId, (state) => {
       const ws = state.workstream;
       ws.repos = ws.repos.filter((r) => r.repoId !== repoId);
@@ -942,8 +680,9 @@ export class WorkstreamStore {
   }
 
   setPrimaryRepo(workstreamId: string, repoId: string | null): void {
-    if (repoId !== null) this.requireRepo(workstreamId, repoId);
-    else this.writableEntry(workstreamId);
+    if (repoId === null) this.writableEntry(workstreamId);
+    else this.requireRepo(workstreamId, repoId);
+    this.patchWorkstream(workstreamId, { primaryRepoId: repoId });
     this.runMutation(workstreamId, (state) => {
       state.workstream.primaryRepoId = repoId;
     });
@@ -955,32 +694,7 @@ export class WorkstreamStore {
     return repo;
   }
 
-  // Monotonic counters --------------------------------------------------------------------------
-
-  /**
-   * Reserves the next task number and commits it synchronously, so a crash can never hand the same
-   * number out twice. `isTaken` lets the task store skip numbers whose folder already exists.
-   */
-  allocateTaskNumber(workstreamId: string, isTaken: (n: number) => boolean = () => false): number {
-    const number = this.runMutation(workstreamId, (state) => {
-      let n = state.workstream.nextTaskNumber;
-      while (isTaken(n)) n += 1;
-      state.workstream.nextTaskNumber = n + 1;
-      return n;
-    });
-    this.flushWorkstreamSync(workstreamId);
-    return number;
-  }
-
-  /** Raises `nextTaskNumber` to at least `minNext` (used after scanning task folders on load). */
-  ensureTaskNumberAtLeast(workstreamId: string, minNext: number): void {
-    const entry = this.requireEntry(workstreamId);
-    if (entry.state.workstream.nextTaskNumber >= minNext || this.isWorkstreamReadOnly(workstreamId)) return;
-    this.runMutation(workstreamId, (state) => {
-      state.workstream.nextTaskNumber = minNext;
-    });
-  }
-
+  allocateTaskNumber(id: string): number { return this.writableEntry(id).state.workstream.nextTaskNumber++; }
   // Agents --------------------------------------------------------------------------------------
 
   private buildAgent(
@@ -1040,11 +754,10 @@ export class WorkstreamStore {
     if (input.repoId && !entry.state.workstream.repos.some((r) => r.repoId === input.repoId)) {
       throw new WorkstreamError('invalid_argument', `仓库未绑定：${input.repoId}`);
     }
+    if (input.role === 'swarm-member') throw new WorkstreamError('permission_denied', 'Swarm 成员必须通过所属团队创建。');
     const agent = this.buildAgent(workstreamId, workstreamEntityId('wsa'), { ...input, handle }, this.nowIso());
-    return this.runMutation(workstreamId, (state) => {
-      state.agents.set(agent.id, agent);
-      return clone(agent);
-    });
+    this.insertAgentRecord(workstreamId, agent);
+    return clone(agent);
   }
 
   /**
@@ -1057,6 +770,7 @@ export class WorkstreamStore {
     if (agent.role === 'orchestrator' || agent.providerSessionId || agent.turnCount > 0) {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 已经运行过，不能删除，只能归档。`);
     }
+    this.stage({ method: 'discardUnstartedAgent', input: { workstreamId, agentId, at: this.now() } });
     return this.runMutation(workstreamId, (state) => state.agents.delete(agentId));
   }
 
@@ -1095,18 +809,20 @@ export class WorkstreamStore {
         throw new WorkstreamError('invalid_argument', 'Orchestrator 工作目录不可更改。');
       }
     }
+    this.stage({ method: 'updateAgent', input: { workstreamId, agentId, patch: patch as AgentPatch, at: this.now() } });
     const updated = this.runMutation(workstreamId, () => {
       Object.assign(agent, patch);
       agent.updatedAt = this.nowIso();
+      if (agent.mesh) this.memberChanged?.(agent);
       return clone(agent);
     });
-    if (patch.status === 'running') this.flushWorkstreamSync(workstreamId);
     return updated;
   }
 
   /** Marks a turn whose outcome is unknown (crash, or `unknown_acceptance` delivery). Sticky until acked. */
   markAgentOutcomeUnknown(workstreamId: string, agentId: string, reason: string): WorkstreamAgent {
     const agent = this.requireAgent(workstreamId, agentId);
+    this.stage({ method: 'markOutcomeUnknown', input: { workstreamId, agentId, error: reason, at: this.now() } });
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = true;
       agent.lastOutcomeUnknownAt = this.nowIso();
@@ -1115,9 +831,9 @@ export class WorkstreamStore {
       agent.waitingOn = null;
       agent.lastError = reason;
       agent.updatedAt = this.nowIso();
+      if (agent.mesh) this.memberChanged?.(agent);
       return clone(agent);
     });
-    this.flushWorkstreamSync(workstreamId);
     this.appendBoardEvent(workstreamId, {
       kind: 'agent-outcome',
       from: 'host',
@@ -1142,9 +858,10 @@ export class WorkstreamStore {
     }
     const busy = agent.status === 'running' || agent.status === 'pending' || agent.waitingOn !== null;
     if (busy && opts.force !== true) {
+      const reason = { running: '执行', pending: '排队', idle: '等待审批或答复' }[agent.status];
       throw new WorkstreamError(
         'invalid_argument',
-        `@${agent.handle} 仍在${agent.status === 'running' ? '执行' : agent.status === 'pending' ? '排队' : '等待审批或答复'}，请先停止或等它结束后再归档。`,
+        `@${agent.handle} 仍在${reason}，请先停止或等它结束后再归档。`,
       );
     }
     const interrupted = agent.status === 'running';
@@ -1152,6 +869,7 @@ export class WorkstreamStore {
     if (agent.archived === 'computer-deleted' && state === 'computer-kept') {
       throw new WorkstreamError('agent_deleted', `@${agent.handle} 的工作区已删除，不能改回保留。`);
     }
+    this.stage({ method: 'archiveAgent', input: { workstreamId, agentId, state, force: opts.force, at: this.now() } });
     return this.runMutation(workstreamId, () => {
       agent.archived = state;
       agent.archivedAt = this.nowIso();
@@ -1187,11 +905,9 @@ export class WorkstreamStore {
       };
     }
     if (agent.lastOutcomeUnknown) {
-      const how = agent.role === 'orchestrator'
-        ? '需由人在主对话发新消息或在界面确认后才能恢复。'
-        : agent.outcomeInspection
-        ? '请携带 InspectAgentOutcome 签发的 ackToken 续做，或由人在界面确认。'
-        : '请先调用 InspectAgentOutcome 核对改动并取得 ackToken，或由人在界面确认。';
+      let how = '请先调用 InspectAgentOutcome 核对改动并取得 ackToken，或由人在界面确认。';
+      if (agent.role === 'orchestrator') how = '需由人在主对话发新消息或在界面确认后才能恢复。';
+      else if (agent.outcomeInspection) how = '请携带 InspectAgentOutcome 签发的 ackToken 续做，或由人在界面确认。';
       return {
         allowed: false,
         code: 'outcome_unknown_requires_ack',
@@ -1235,6 +951,7 @@ export class WorkstreamStore {
       dirtyHash: snapshot.dirtyHash ?? null,
       timelineSeq: snapshot.timelineSeq,
     };
+    this.stage({ method: 'issueOutcomeInspection', input: { workstreamId, agentId, inspection: { ...inspection }, at: this.now() } });
     return this.runMutation(workstreamId, () => {
       agent.outcomeInspection = inspection;
       agent.updatedAt = inspection.inspectedAt;
@@ -1266,12 +983,14 @@ export class WorkstreamStore {
       if (!inspection) {
         return { ok: false, code: 'not_inspected', message: `请先调用 InspectAgentOutcome 核对 @${agent.handle}。` };
       }
-      const failure: OutcomeAckResult | null =
-        typeof ack.ackToken !== 'string' || !tokensEqual(ack.ackToken, inspection.ackToken)
-          ? { ok: false, code: 'ack_token_mismatch', message: 'ackToken 不匹配；请重新核对后再试。' }
-          : !ack.current || !sameSnapshot(inspection, ack.current)
-            ? { ok: false, code: 'outcome_changed', message: `核对之后 @${agent.handle} 的工作区或时间线又有变化；请重新核对。` }
-            : null;
+      let failure: OutcomeAckResult | null = null;
+      if (typeof ack.ackToken !== 'string' || !tokensEqual(ack.ackToken, inspection.ackToken)) {
+        failure = { ok: false, code: 'ack_token_mismatch', message: 'ackToken 不匹配；请重新核对后再试。' };
+      } else if (!ack.current || !sameSnapshot(inspection, ack.current)) {
+        failure = { ok: false, code: 'outcome_changed', message: `核对之后 @${agent.handle} 的工作区或时间线又有变化；请重新核对。` };
+      }
+      this.stage({ method: 'clearOutcomeUnknown', cleared: !failure, input: { workstreamId, agentId, at: this.now(),
+        proof: { kind: 'ack-token', token: typeof ack.ackToken === 'string' ? ack.ackToken : '', current: ack.current } } });
       if (failure) {
         this.runMutation(workstreamId, () => {
           agent.outcomeInspection = null;
@@ -1280,15 +999,16 @@ export class WorkstreamStore {
         return failure;
       }
     }
+    if (ack.via === 'person') this.stage({ method: 'clearOutcomeUnknown', cleared: true, input: { workstreamId, agentId, at: this.now(), proof: { kind: 'person-ui' } } });
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = false;
       agent.lastOutcomeUnknownAt = null;
       agent.outcomeInspection = null;
       agent.lastError = null;
       agent.updatedAt = this.nowIso();
+      if (agent.mesh) this.memberChanged?.(agent);
       return clone(agent);
     });
-    this.flushWorkstreamSync(workstreamId);
     this.appendBoardEvent(workstreamId, {
       kind: 'agent-outcome',
       from: ack.via === 'person' ? 'user' : (ack.actor ?? ORCHESTRATOR_HANDLE),
@@ -1308,6 +1028,7 @@ export class WorkstreamStore {
     if (!gate.allowed) return gate;
     const agent = this.requireAgent(workstreamId, agentId);
     if (!agent.archived) return { allowed: true, agent: clone(agent) };
+    this.stage({ method: 'restoreAgent', input: { workstreamId, agentId, at: this.now() } });
     return this.runMutation(workstreamId, () => {
       delete agent.archived;
       agent.archivedAt = null;
@@ -1322,6 +1043,7 @@ export class WorkstreamStore {
   linkSwarmSession(workstreamId: string, swarmSessionId: string): void {
     const id = requireText(swarmSessionId, 'swarmSessionId', 120);
     if (this.requireEntry(workstreamId).state.workstream.swarmSessionIds.includes(id)) return;
+    this.stage({ method: 'setSwarmBinding', input: { workstreamId, swarmId: id, binding: 'nested', at: this.now() } });
     this.runMutation(workstreamId, (state) => {
       state.workstream.swarmSessionIds.push(id);
     });
@@ -1333,77 +1055,13 @@ export class WorkstreamStore {
     return (this.entries.get(workstreamId)?.state?.askUserQueue ?? []).map(clone);
   }
 
-  /** Drops the oldest settled AskUser items beyond the retention cap; call inside `runMutation`. */
-  pruneAskUserQueue(state: WorkstreamMutableState): void {
-    const settled = state.askUserQueue.filter((i) => i.status !== 'pending');
-    const excess = settled.length - MAX_SETTLED_ASK_USER_ITEMS;
-    if (excess <= 0) return;
-    const drop = new Set(settled.slice(0, excess).map((i) => i.id));
-    state.askUserQueue = state.askUserQueue.filter((i) => !drop.has(i.id));
+  async askPage(workstreamId: string, opts: { after?: { createdAt: number; id: string } | null; limit?: number; status?: string } = {}) {
+    await this.flushDurable();
+    const page = await this.db.listAskUser({ workstreamId, ...opts });
+    // SAFETY: the JSON questions were validated by AskUserQueue on insertion.
+    return { ...page, items: page.items.map(item => ({ ...item, createdAt: new Date(item.createdAt).toISOString(),
+      answeredAt: item.answeredAt === null ? null : new Date(item.answeredAt).toISOString() } as unknown as AskUserQueueItem)) };
   }
-
-  // Board event log -----------------------------------------------------------------------------
-
-  private boardFile(entry: WorkstreamEntry): string {
-    return join(entry.dir, WORKSTREAM_BOARD_FILENAME);
-  }
-
-  private boardArchiveDir(entry: WorkstreamEntry): string {
-    return join(entry.dir, WORKSTREAM_BOARD_ARCHIVE_DIRNAME);
-  }
-
-  private static parseBoardLines(raw: string): WorkstreamBoardEvent[] {
-    const events: WorkstreamBoardEvent[] = [];
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const event = JSON.parse(line) as WorkstreamBoardEvent;
-        if (Number.isSafeInteger(event?.seq)) events.push(event);
-      } catch {
-        // A torn final line from a crash mid-append is skipped, never fatal.
-      }
-    }
-    return events;
-  }
-
-  private scanBoardLog(entry: WorkstreamEntry): BoardLogState {
-    let raw = '';
-    try {
-      raw = readFileSync(this.boardFile(entry), 'utf8');
-    } catch {
-      // No live log yet.
-    }
-    const events = WorkstreamStore.parseBoardLines(raw);
-    let lastSeq = events.reduce((max, e) => Math.max(max, e.seq), 0);
-    for (const name of this.listBoardArchives(entry)) {
-      const match = /^board-events-\d+-(\d+)\.jsonl$/.exec(name);
-      if (match) lastSeq = Math.max(lastSeq, Number(match[1]));
-    }
-    if (raw && !raw.endsWith('\n') && !entry.repo.isReadOnly() && !this.indexRepo.isReadOnly()) {
-      this.appendRaw(this.boardFile(entry), '\n');
-    }
-    return { count: events.length, firstSeq: events[0]?.seq ?? null, lastSeq };
-  }
-
-  private listBoardArchives(entry: WorkstreamEntry): string[] {
-    try {
-      return readdirSync(this.boardArchiveDir(entry)).filter((n) => n.endsWith('.jsonl')).sort();
-    } catch {
-      return [];
-    }
-  }
-
-  private appendRaw(file: string, text: string): void {
-    const fd = openSync(file, 'a');
-    try {
-      writeSync(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  }
-
-  /** Appends one event with the next board seq (durable, fsync'd); rolls the live log at the cap. */
   appendBoardEvent(workstreamId: string, input: BoardEventInput): WorkstreamBoardEvent {
     const entry = this.writableEntry(workstreamId);
     const summary = requireText(input.summary, 'summary', 8_000);
@@ -1422,43 +1080,21 @@ export class WorkstreamStore {
       state.workstream.nextBoardSeq += 1;
       return record;
     });
-    mkdirSync(entry.dir, { recursive: true });
-    if (entry.board.count >= this.maxActiveBoardEvents && entry.board.firstSeq !== null) {
-      const archiveDir = this.boardArchiveDir(entry);
-      mkdirSync(archiveDir, { recursive: true });
-      const pad = (n: number) => String(n).padStart(10, '0');
-      renameSync(this.boardFile(entry), join(archiveDir, `board-events-${pad(entry.board.firstSeq)}-${pad(entry.board.lastSeq)}.jsonl`));
-      entry.board = { count: 0, firstSeq: null, lastSeq: entry.board.lastSeq };
-    }
-    this.appendRaw(this.boardFile(entry), `${JSON.stringify(event)}\n`);
-    entry.board.count += 1;
-    entry.board.firstSeq ??= event.seq;
-    entry.board.lastSeq = event.seq;
+    // SAFETY: a typed post is stored as the worker's JSON post column.
+    this.stage({ method: 'appendBoardEvent', allocated: event.seq, input: { workstreamId, event: event as unknown as BoardInput, at: Date.parse(event.createdAt) } });
+    entry.board.push(event);
+    if (entry.board.length > 100) entry.board.shift();
     this.notifyChanged(workstreamId, 'board:event', String(event.seq));
     return clone(event);
   }
 
-  /** Events with `seq > since`, oldest first; reads archives only when the range reaches into them. */
-  listBoardEvents(workstreamId: string, opts: { since?: number; limit?: number; includeArchived?: boolean } = {}): WorkstreamBoardEvent[] {
-    const entry = this.requireEntry(workstreamId);
-    const since = opts.since ?? 0;
-    const events: WorkstreamBoardEvent[] = [];
-    const needArchives = opts.includeArchived || (entry.board.firstSeq !== null ? since + 1 < entry.board.firstSeq : true);
-    if (needArchives) {
-      for (const name of this.listBoardArchives(entry)) {
-        events.push(...WorkstreamStore.parseBoardLines(readFileSync(join(this.boardArchiveDir(entry), name), 'utf8')));
-      }
-    }
-    try {
-      events.push(...WorkstreamStore.parseBoardLines(readFileSync(this.boardFile(entry), 'utf8')));
-    } catch {
-      // No live log yet.
-    }
-    const filtered = events.filter((e) => e.seq > since).sort((a, b) => a.seq - b.seq);
-    return opts.limit !== undefined ? filtered.slice(0, Math.max(0, opts.limit)) : filtered;
+  listBoardEvents(id: string, opts: { since?: number; limit?: number; includeArchived?: boolean } = {}): WorkstreamBoardEvent[] {
+    const events = this.requireEntry(id).board.filter(e => e.seq > (opts.since ?? 0));
+    return clone(events.slice(0, opts.limit ?? events.length));
   }
-
-  boardArchiveCount(workstreamId: string): number {
-    return this.listBoardArchives(this.requireEntry(workstreamId)).length;
+  async boardPage(workstreamId: string, opts: { after?: number; before?: number; limit?: number; channel?: string }) {
+    await this.flushDurable();
+    const page = await this.db.boardPage({ workstreamId, ...opts });
+    return { ...page, events: page.events.map(domainEvent) };
   }
 }

@@ -10,13 +10,12 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-import { agentTimelineFile, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { workstreamAgentTimelineHandle, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import {
   assertWorkstreamCallWritable, isSetupNotesPath, isWorkstreamReadCall, WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller,
 } from '../dist-electron/workstream/workstream-permissions.js';
 import { headCap, paginateTranscript, tailCap, TRANSCRIPT_MAX_BYTES } from '../dist-electron/workstream/workstream-transcript.js';
 import { isInsideRoot } from '../dist-electron/workstream/workstream-service.js';
-import { WORKSTREAM_STATE_FILENAME, WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import { SETUP_NOTES_MAX_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
 import { normalizeOrchestrationSettings, plainConversationAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
 import { makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor, WS_MCP_SERVER } from './helpers/workstream-harness.mjs';
@@ -67,9 +66,9 @@ test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded af
   assert.equal(live.hasMore, false);
   assert.equal(live.hasOlder, false);
 
-  const file = agentTimelineFile(rt.store.workstreamDir(rt.ws.id), spawned.agentId);
-  assert.ok(file && existsSync(file), 'the timeline is saved at turn end');
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).agentId, spawned.agentId);
+  await rt.journal.flush();
+  const page = await rt.history.historyPage({ sessionId: workstreamAgentTimelineHandle(spawned.agentId) });
+  assert.equal(page.turns.length, 1, 'the timeline reached runtime.db');
 
   // ListAgents reports how many turns each agent ran.
   const listed = (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer');
@@ -473,48 +472,6 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   await rpc('ping');
   assert.equal(notified(), 1);
   assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
-});
-
-test('legacy snapshots: retired automations and authorCliHistory load and are dropped on the next save', async (t) => {
-  const root = tmpDir(t);
-  const rootDir = () => join(root, 'workstreams');
-  let store = new WorkstreamStore({ rootDir });
-  store.load();
-  const ws = store.createWorkstream({ title: 'Legacy', orchestratorCwd: root });
-  const agent = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: root });
-  const file = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
-  store.close();
-
-  const raw = JSON.parse(readFileSync(file, 'utf8'));
-  let patched = false;
-  const visit = (node) => {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node.agents) && node.agents.some((a) => a?.id === agent.id)) {
-      node.automations = [{ id: 'auto_1', name: 'nightly', enabled: false }];
-      for (const a of node.agents) a.authorCliHistory = ['codex', 'claude'];
-      patched = true;
-      return;
-    }
-    for (const value of Object.values(node)) visit(value);
-  };
-  visit(raw);
-  assert.ok(patched, 'found the agents array in the snapshot');
-  writeFileSync(file, JSON.stringify(raw));
-
-  store = new WorkstreamStore({ rootDir });
-  store.load();
-  t.after(() => store.close());
-  const loaded = store.getAgent(ws.id, agent.id);
-  assert.ok(loaded);
-  assert.equal('authorCliHistory' in loaded, false);
-  store.updateAgent(ws.id, agent.id, { title: 'dev 2' });
-  store.close();
-  const text = readFileSync(file, 'utf8');
-  assert.doesNotMatch(text, /authorCliHistory/);
-  assert.doesNotMatch(text, /"automations"/);
-  store = new WorkstreamStore({ rootDir });
-  store.load();
-  assert.equal(store.getAgent(ws.id, agent.id).title, 'dev 2');
 });
 
 test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitly turned on', () => {

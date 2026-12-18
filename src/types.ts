@@ -653,7 +653,7 @@ export interface VibeMeetApi {
   /** Settings > Agent permissions; absent in older preloads. */
   agentPermissions?: AgentPermissionsApi;
   swarm?: SwarmApi;
-  /** Workstreams platform (W2a); absent when disabled or in older preloads. */
+  /** Workstreams platform; absent in older preloads. */
   workstream?: WorkstreamApi;
 
   browser?: BrowserApi;
@@ -1179,8 +1179,6 @@ export interface OrchestrationSettings {
   swarmAutoTeam?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
-  /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
-  workstreamsEnabled?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
   autoMemoryEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
@@ -1197,7 +1195,6 @@ export interface PermissionPolicySettings {
 export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
-  workstreamsEnabled?: boolean;
   autoMemoryEnabled?: boolean;
   memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
 }
@@ -1828,6 +1825,7 @@ export interface WorkstreamBoardEvent {
   taskId: string | null;
   swarmSessionId: string | null;
   swarmSeq?: number;
+  post?: { text: string };
   channel: string;
   from: string;
   to?: string[];
@@ -1902,14 +1900,15 @@ export interface WorkstreamEvent {
 /** `workstream:delete`: a refusal keeps its code and data (`dirty_worktrees` lists the paths). */
 export type WorkstreamDeleteResult =
   | { ok: true; deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }
-  | { ok: false; error: string; disabled?: boolean; code?: string; data?: { reason?: string; count?: number; paths?: string[] } & Record<string, unknown> };
+  | { ok: false; error: string; code?: string; data?: { reason?: string; count?: number; paths?: string[] } & Record<string, unknown> };
 
-export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string; disabled?: boolean }>;
+export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
   setActive: (opts: { workstreamId: string }) => WorkstreamResult;
-  boardSince: (opts: { workstreamId: string; since: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>;
+  boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
+  askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
   createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string }) => WorkstreamResult<{ workstream: Workstream }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;

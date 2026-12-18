@@ -360,7 +360,7 @@ export class TimelineJournal {
     }
     // Keep turns and items in monotonic order even when `texts` pulled a later turn ahead.
     const orderedTurns = [...turns.values()].sort((a, b) =>
-      a.sessionId !== b.sessionId ? 0 : (a.ordinal ?? a.turn.generation) - (b.ordinal ?? b.turn.generation));
+      a.sessionId === b.sessionId ? (a.ordinal ?? a.turn.generation) - (b.ordinal ?? b.turn.generation) : 0);
     const orderedItems = [...items.values()].sort((a, b) =>
       a.sessionId !== b.sessionId || a.turnKey !== b.turnKey ? 0 : (a.ordinal ?? Number.MAX_SAFE_INTEGER) - (b.ordinal ?? Number.MAX_SAFE_INTEGER));
     // A text write needs its turn row, which may already be committed or arrive in this batch.
@@ -371,14 +371,14 @@ export class TimelineJournal {
         const { items: _items, ...header } = turn;
         return {
           sessionId,
-          ...(ordinal !== undefined ? { ordinal } : {}),
-          ...(identity !== undefined ? { identity } : {}),
+          ...(ordinal === undefined ? {} : { ordinal }),
+          ...(identity === undefined ? {} : { identity }),
           turn: structuredClone(header) as TimelineHistoryBatch['turns'][number]['turn'],
         };
       }),
       items: orderedItems.map(({ sessionId, turnKey, item, ordinal }) => ({
         sessionId, turnKey,
-        ...(ordinal !== undefined ? { ordinal } : {}),
+        ...(ordinal === undefined ? {} : { ordinal }),
         item: structuredClone(item) as unknown as TimelineHistoryBatch['items'][number]['item'],
       })),
       texts,
@@ -505,6 +505,7 @@ export class DurableTimelines extends TimelineHistoryReader {
   private readonly stored = new Map<string, TimelineSessionRow>();
   private readonly owners = new Map<string, TimelineOwner & { providerThreadId: string | null }>();
   private readonly recorded = new Map<string, string>();
+  private readonly detached = new Set<string>();
   private readonly unloaded = new Set<string>();
   private readonly loading = new Map<string, Promise<void>>();
   /** Highest turn generation stored or written per owner (a timeline rebuilt later continues after it). */
@@ -521,6 +522,7 @@ export class DurableTimelines extends TimelineHistoryReader {
 
   /** Options for the owner's new `WorkerTimeline`: its sink and where its stored history ends. */
   bind(owner: TimelineOwner, providerThreadId: string | null): { history: WorkerTimelineHistorySink; generationBase?: number; olderHistory?: boolean } {
+    if (owner.workstreamId && this.detached.has(owner.workstreamId)) throw new Error('Timeline owner has been removed');
     const generation = this.generations.get(owner.id);
     this.owners.set(owner.id, { ...owner, providerThreadId: providerThreadId ?? null });
     this.record(owner.id);
@@ -535,10 +537,11 @@ export class DurableTimelines extends TimelineHistoryReader {
     return {
       history: {
         ...sink,
-        turn: (turn, turnMeta) => { this.saw(owner.id, turn.generation); sink.turn(turn, turnMeta); },
-        item: (turn, item, ordinal, turnMeta) => { this.saw(owner.id, turn.generation); sink.item(turn, item, ordinal, turnMeta); },
+        text: write => { if (this.owners.has(owner.id)) sink.text?.(write); },
+        turn: (turn, turnMeta) => { if (!this.owners.has(owner.id)) return; this.saw(owner.id, turn.generation); sink.turn(turn, turnMeta); },
+        item: (turn, item, ordinal, turnMeta) => { if (!this.owners.has(owner.id)) return; this.saw(owner.id, turn.generation); sink.item(turn, item, ordinal, turnMeta); },
       },
-      ...(generation !== undefined ? { generationBase: generation, olderHistory: true } : {}),
+      ...(generation === undefined ? {} : { generationBase: generation, olderHistory: true }),
     };
   }
 
@@ -556,6 +559,25 @@ export class DurableTimelines extends TimelineHistoryReader {
     }).finally(() => this.loading.delete(id));
     this.loading.set(id, read);
     return read;
+  }
+
+  /** Called after all producers stopped and their final journal writes committed. */
+  detachWorkstream(workstreamId: string): void {
+    this.detached.add(workstreamId);
+    for (const [id, owner] of this.stored) {
+      if (owner.workstreamId !== workstreamId) continue;
+      this.stored.delete(id);
+      this.generations.delete(id);
+      this.recorded.delete(id);
+    }
+    for (const [id, owner] of this.owners) {
+      if (owner.workstreamId !== workstreamId) continue;
+      this.owners.delete(id);
+      this.unloaded.delete(id);
+      this.stored.delete(id);
+      this.generations.delete(id);
+      this.recorded.delete(id);
+    }
   }
 
   /** The owner is gone: its record stays, closed. */

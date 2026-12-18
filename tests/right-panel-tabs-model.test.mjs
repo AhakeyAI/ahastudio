@@ -103,7 +103,7 @@ test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps th
   for (const contract of ['openGitTarget', 'openDocInPanel', 'onTabChange(view)']) assert.ok(src.includes(contract), contract);
   assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab\)\)/);
   const panel = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
-  const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function S2SwarmPanel'));
+  const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function ConversationSwarmPanel'));
   assert.ok(fused.length > 0);
   assert.equal(fused.includes('<PanelSubbar'), false, 'the fused Workstream view has no nested sub-tab bar');
 });

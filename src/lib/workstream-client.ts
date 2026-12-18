@@ -39,8 +39,6 @@ export class WorkstreamClient {
   private inflight: Promise<void> | null = null;
   private again = false;
   private wanted: string | null = null;
-  /** True once the host explicitly reports `disabled: true` (workstreamsEnabled === false, P2-07). */
-  private disabledByHost = false;
   private readonly transport: () => WorkstreamTransport;
   private readonly isAvailable: () => boolean;
 
@@ -89,13 +87,12 @@ export class WorkstreamClient {
   }
 
   private connect(): void {
-    if (this.offEvent || this.disabledByHost) return;
+    if (this.offEvent) return;
     if (!this.isAvailable()) {
       this.set({ loaded: true, available: false });
       return;
     }
     this.offEvent = this.transport().onEvent((event) => {
-      if (this.disabledByHost) return;
       this.schedule();
       if (this.watched.has(event.workstreamId)) void this.refreshSpace(event.workstreamId);
     });
@@ -119,7 +116,6 @@ export class WorkstreamClient {
 
   /** Re-reads the snapshot of the active (or explicitly chosen) Workstream; overlapping calls collapse. */
   refresh(): Promise<void> {
-    if (this.disabledByHost) return Promise.resolve();
     if (this.inflight) {
       this.again = true;
       return this.inflight;
@@ -150,18 +146,12 @@ export class WorkstreamClient {
           spaces = { ...spaces, [activeId]: res.snapshot };
         }
         this.set({ loaded: true, available: true, snapshot: res.snapshot, spaces, error: null });
-      } else if (res.disabled) {
-        // Host rolled back Workstreams (workstreamsEnabled === false): cleanly disable without error or retries (P2-07).
-        this.disabledByHost = true;
-        this.again = false;
-        this.disconnect();
-        this.set({ loaded: true, available: false, snapshot: null, spaces: {}, error: null });
       } else {
         this.set({ loaded: true, available: this.state.available, error: res.error });
       }
     })().finally(() => {
       this.inflight = null;
-      if (this.again && !this.disabledByHost) {
+      if (this.again) {
         this.again = false;
         void this.refresh();
       }
@@ -173,7 +163,7 @@ export class WorkstreamClient {
   /** Keeps one Workstream's snapshot loaded while a conversation of that Workstream is open. */
   watchSpace(workstreamId: string): () => void {
     this.watched.set(workstreamId, (this.watched.get(workstreamId) ?? 0) + 1);
-    if (!this.disabledByHost) void this.refreshSpace(workstreamId);
+    void this.refreshSpace(workstreamId);
     let released = false;
     return () => {
       if (released) return;
@@ -197,17 +187,11 @@ export class WorkstreamClient {
   }
 
   async refreshSpace(workstreamId: string): Promise<void> {
-    if (this.disabledByHost || !this.isAvailable()) return;
+    if (!this.isAvailable()) return;
     const seq = ++this.nextSpaceSeq;
     this.spaceSeq.set(workstreamId, seq);
     const res = await this.transport().snapshot({ workstreamId });
-    if (this.disabledByHost || this.spaceSeq.get(workstreamId) !== seq) return;
-    if (!res.ok && res.disabled) {
-      this.disabledByHost = true;
-      this.disconnect();
-      this.set({ loaded: true, available: false, snapshot: null, spaces: {}, error: null });
-      return;
-    }
+    if (this.spaceSeq.get(workstreamId) !== seq) return;
     if (res.ok && res.snapshot.activeWorkstreamId === workstreamId) {
       const syncActive =
         this.state.snapshot?.activeWorkstreamId === workstreamId &&

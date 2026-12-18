@@ -92,7 +92,7 @@ export interface EnqueueAskUserInput {
 
 /**
  * Non-blocking AskUser decision queue (I7). Enqueueing returns at once with the queue state; the
- * asker keeps working on unrelated branches. Persisted in `workstream.json` via `WorkstreamStore`.
+ * asker keeps working on unrelated branches. Persisted in `runtime.db` via `WorkstreamStore`.
  */
 export class AskUserQueue {
   constructor(private readonly store: WorkstreamStore, private readonly now: () => number = () => Date.now()) {}
@@ -136,10 +136,10 @@ export class AskUserQueue {
         }
       }
       state.askUserQueue.push(item);
-      this.store.pruneAskUserQueue(state);
+      this.store.stage({ method: 'enqueueAskUser', input: { workstreamId, id: item.id, askedByAgentId: asker.id,
+        taskId, questions: questions.map(q => ({ ...q })), supersedes: replaced, at: Date.parse(item.createdAt) } });
       return replaced;
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: asker.handle,
@@ -185,11 +185,11 @@ export class AskUserQueue {
         withdrawn.push(clone(item));
         results.push({ askId, status: 'withdrawn' });
       }
-      if (withdrawn.length) this.store.pruneAskUserQueue(state);
+      for (const item of withdrawn) this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id,
+        byAgentId: item.askedByAgentId, status: 'withdrawn', at: Date.parse(at) } });
       return { results, withdrawn };
     });
     if (withdrawn.length) {
-      this.store.flushWorkstreamSync(workstreamId);
       const asker = this.store.getAgent(workstreamId, withdrawn[0]!.askedByAgentId);
       this.store.appendBoardEvent(workstreamId, {
         kind: 'ask-user',
@@ -221,6 +221,8 @@ export class AskUserQueue {
       }
       apply(item);
       item.answeredAt = this.nowIso();
+      this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id, at: Date.parse(item.answeredAt),
+        status: item.status as 'answered' | 'dismissed', answers: item.answers } });
       return clone(item);
     });
   }
@@ -235,12 +237,11 @@ export class AskUserQueue {
       live.status = 'answered';
       live.answers = validated;
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',
       taskId: item.taskId,
-      summary: summary.length > 8000 ? summary.slice(0, 7999) + '…' : summary,
+      summary: summary.length > 8000 ? `${summary.slice(0, 7999)}…` : summary,
       refs: item.taskId ? [{ type: 'task', value: item.taskId }] : [],
     });
     return item;
@@ -251,7 +252,6 @@ export class AskUserQueue {
     const item = this.settle(workstreamId, askId, (live) => {
       live.status = 'dismissed';
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',
