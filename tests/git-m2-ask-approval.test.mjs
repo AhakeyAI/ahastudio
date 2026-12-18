@@ -4,7 +4,7 @@
 // Swarm sharing its queue, and the person-only strict IPC channels.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -369,6 +369,109 @@ test('allow-session skips prompts but keeps every guard; revoke and deny; ceilin
   assert.equal(h.center.list(SCOPE).length, 0);
 });
 
+test('hard cases: drifted allow-session never trusts; staging, remote swap, mode / symlink changes refuse; concurrent answers run once', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  const A = await agentFor(fx, 'a');
+  h.state.actors.a = A;
+  const refusedNow = async (approvalId, label) => {
+    const before = fx.head(A.worktreePath);
+    const outcome = await h.center.respond(SCOPE, approvalId, 'allow-once');
+    assert.equal(outcome.result.ok, false, `${label}: ${JSON.stringify(outcome.result)}`);
+    assert.equal(fx.head(A.worktreePath), before, `${label}: nothing committed`);
+    return outcome.result;
+  };
+
+  // (a) allow-session on a drifted request fails and leaves the session untrusted.
+  write(A.worktreePath, 'a.txt', 'reviewed\n');
+  const drifted = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  write(A.worktreePath, 'a.txt', 'swapped\n');
+  const session = await h.center.respond(SCOPE, drifted.approvalId, 'allow-session');
+  assert.equal(session.result.ok, false);
+  assert.equal(session.result.code, 'content_changed');
+  assert.equal(h.center.isTrusted(SCOPE), false, 'a refused allow-session grants no trust');
+  assert.equal(h.center.snapshot(SCOPE).sessionTrustedAt, null);
+  // ...and trust is not granted when it is revoked while the approved operation runs.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slow = h.center.request(SCOPE, {
+    view: { tool: 'GitCommit', actorId: 'x', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'slow', requiredLevel: 'local-commit', driver: null, reason: '' },
+    execute: async () => { await gate; return { ok: true }; }, notify: () => {},
+  });
+  const running = h.center.respond(SCOPE, slow.approvalId, 'allow-session');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.center.isTrusted(SCOPE), false, 'no trust while the operation is still running');
+  h.center.revokeTrust(SCOPE);
+  release();
+  assert.equal((await running).result.ok, true);
+  assert.equal(h.center.isTrusted(SCOPE), false, 'a revoke during execution wins');
+
+  // (b) staging the approved path, or an unrelated path, after the request refuses.
+  write(A.worktreePath, 'a.txt', 'reviewed\n');
+  const staged = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  run(A.worktreePath, 'add', 'a.txt');
+  await refusedNow(staged.approvalId, 'pre-staged approved path');
+  run(A.worktreePath, 'reset', '-q');
+  const unrelated = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  write(A.worktreePath, 'z.txt', 'not reviewed\n');
+  run(A.worktreePath, 'add', 'z.txt');
+  await refusedNow(unrelated.approvalId, 'unrelated staged path');
+  run(A.worktreePath, 'reset', '-q');
+  rmSync(join(A.worktreePath, 'z.txt'));
+
+  // (d) two concurrent answers: one runs, the other finds nothing.
+  const base = fx.head(A.worktreePath);
+  const twice = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  const answers = await Promise.all([h.center.respond(SCOPE, twice.approvalId, 'allow-once'), h.center.respond(SCOPE, twice.approvalId, 'allow-once')]);
+  assert.equal(answers.filter(Boolean).length, 1, 'exactly one answer is accepted');
+  assert.equal(answers.find(Boolean).result.ok, true, JSON.stringify(answers.find(Boolean).result));
+  assert.equal(run(A.worktreePath, 'rev-list', '--count', `${base}..HEAD`), '1', 'committed exactly once');
+
+  // (e) a mode change of an approved path refuses.
+  write(A.worktreePath, 'a.txt', 'edited again\n');
+  const mode = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  run(A.worktreePath, 'update-index', '--chmod=+x', 'a.txt');
+  await refusedNow(mode.approvalId, 'mode change');
+  run(A.worktreePath, 'update-index', '--chmod=-x', 'a.txt');
+  // ...and so does replacing it with a symlink (where the OS lets us create one).
+  write(A.worktreePath, 'target.txt', 'edited again\n');
+  const link = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  rmSync(join(A.worktreePath, 'a.txt'));
+  let linked = true;
+  try {
+    symlinkSync('target.txt', join(A.worktreePath, 'a.txt'));
+  } catch (error) {
+    linked = false;
+    t.diagnostic(`symlink not permitted here (${error.code}); using a staged symlink entry instead`);
+  }
+  if (!linked) {
+    // Without symlink rights, stage a symlink entry for the path instead: the same kind change, seen in the index.
+    write(A.worktreePath, 'a.txt', 'edited again\n');
+    const blob = run(A.worktreePath, 'hash-object', '-w', '--stdin', '--path', 'target.txt');
+    run(A.worktreePath, 'update-index', '--cacheinfo', `120000,${blob},a.txt`);
+  }
+  await refusedNow(link.approvalId, linked ? 'symlink swap' : 'staged symlink entry');
+  if (!linked) run(A.worktreePath, 'reset', '-q', '--', 'a.txt');
+
+  // (c) swapping the remote URL between request and approval refuses the push.
+  rmSync(join(A.worktreePath, 'a.txt'), { force: true });
+  write(A.worktreePath, 'a.txt', 'edited again\n');
+  h.center.clear(SCOPE);
+  h.state.actors.a = { ...A, isolation: ISOLATED };
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).ok, true);
+  h.state.actors.a = A;
+  const tip = fx.head(A.worktreePath);
+  const push = await h.call('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'aha/a' });
+  assert.equal(push.code, 'approval_required');
+  const other = join(fx.base, 'other.git');
+  run(fx.base, 'init', '--bare', '-q', '-b', 'main', other);
+  fx.git('remote', 'set-url', 'origin', other);
+  const swapped = await h.center.respond(SCOPE, push.approvalId, 'allow-once');
+  assert.equal(swapped.result.ok, false, JSON.stringify(swapped.result));
+  assert.equal(swapped.result.code, 'remote_changed');
+  assert.equal(fx.remoteTip('refs/heads/aha/a'), null, 'nothing pushed to the approved remote');
+  assert.equal(tryRun(fx.base, '--git-dir', other, 'rev-parse', '-q', '--verify', 'refs/heads/aha/a'), null, 'nothing pushed to the swapped remote');
+});
 test('approval helpers: canonical hashing and URL sanitizing', () => {
   assert.equal(canonicalHash({ b: 1, a: [1, { d: 2, c: 3 }] }), canonicalHash({ a: [1, { c: 3, d: 2 }], b: 1 }));
   assert.notEqual(canonicalHash({ a: 1 }), canonicalHash({ a: 2 }));
@@ -674,6 +777,151 @@ test('Workstream: a task-agent and a nested Swarm member ask the same person que
   assert.equal(run(added.worktreePath, 'log', '-1', '--format=%s'), 'feat: s', 'nothing ran');
 });
 
+test('requester lifecycle: archive, member kill, nested Swarm removal and a keep-changes goal prune / revoke; undeliverable notices reach the board; nested views refresh', { timeout: 300_000 }, async (t) => {
+  const root = tmpDir(t, 'aha-m2-ask-life-');
+  const repo = makeRepo(root, { 'README.md': '# app\n' });
+  const rt = await makeRuntime(t, { root, repo, autonomy: { memberCeiling: AUTO_NET }, behaviors: { dev: async () => 'idle', other: async () => 'idle' } });
+  const { service, store, ws } = rt;
+  await service.updateGitDelivery(ws.id, { config: { ceiling: 'push-branch', allowedRemotes: ['origin'] }, goal: 'push-branch' });
+
+  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
+  swarmStore.load();
+  let swarmHttp;
+  const swarm = new SwarmService({
+    store: swarmStore,
+    launchDriver: (spec) => new ScriptedMember(spec, async () => 'ok'),
+    endpointUrl: () => swarmHttp.url,
+    availableClis: () => ['codex', 'claude', 'grok'],
+    ...service.swarmHooks(),
+  });
+  swarmHttp = new SwarmHttpServer(swarm);
+  await swarmHttp.listen();
+  service.attachSwarm(swarm);
+  t.after(async () => {
+    await swarm.dispose();
+    await swarmHttp.close();
+    swarmStore.close();
+  });
+  const swarmChanges = [];
+  const changed = swarm.changed.bind(swarm);
+  swarm.changed = (id, reason) => { swarmChanges.push([id, reason]); changed(id, reason); };
+
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'life', repoId: ws.primaryRepoId });
+  await orch.call('SpawnAgent', { handle: 'dev', cli: 'codex', taskId: 'TASK-1', brief: 'idle' });
+  await orch.call('SpawnAgent', { handle: 'other', cli: 'codex', taskId: 'TASK-1', brief: 'idle' });
+  const agent = (handle) => store.listAgents(ws.id, { includeArchived: true }).find((a) => a.handle === handle);
+  await waitFor(() => agent('dev')?.status === 'idle' && agent('other')?.status === 'idle', { label: 'agents idle' });
+
+  const center = service.git.approvals;
+  const scope = `workstream:${ws.id}`;
+  let n = 0;
+  const ask = (view) => center.request(scope, {
+    view: { tool: 'GitCommit', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `h${n += 1}`, requiredLevel: 'local-commit', driver: null, reason: '', ...view },
+    execute: async () => ({ ok: true, commitOid: 'c0ffee' }),
+    notify: (text) => service.git.host.notifyAgent?.(ws.id, view.actorId, text),
+  });
+  const ids = () => service.gitDeliverySnapshot(ws.id).approvals.map((v) => v.actorId).sort();
+
+  // Nested Swarm first, so its view refresh can be observed.
+  await orch.call('CreateTask', { title: 'nested', repoId: ws.primaryRepoId });
+  const started = await orch.call('StartTaskSwarm', { taskId: 'TASK-2', objective: 'nested', mode: 'swarm' });
+  await orch.call('swarm', { action: 'add', name: 'sm', cli: 'codex', brief: 'idle' });
+  const member = () => swarmStore.findMember(started.swarmId, 'sm');
+  await waitFor(() => member() && !swarm.isMemberBusy(member()), { label: 'nested member idle' });
+
+  // P2-4: a Workstream approval change refreshes its nested Swarm's view.
+  swarmChanges.length = 0;
+  ask({ actorId: agent('dev').id });
+  assert.ok(swarmChanges.some(([id, reason]) => id === started.swarmId && reason === 'swarm:git-approval'), 'nested Swarm notified');
+  assert.equal(swarm.gitDeliverySnapshot(started.swarmId).approvals.length, 1);
+
+  // P2-2: an approval outcome that cannot be queued lands on the board and wakes the Orchestrator.
+  const enqueue = service.runner.enqueueMessage;
+  service.runner.enqueueMessage = () => { throw new Error('这个 Agent 正在归档，请稍后再发消息。'); };
+  try {
+    const outcome = await service.respondGitApproval(ws.id, service.gitDeliverySnapshot(ws.id).approvals[0].id, 'allow-once');
+    assert.equal(outcome.result.ok, true);
+  } finally {
+    service.runner.enqueueMessage = enqueue;
+  }
+  const kept = store.listBoardEvents(ws.id).filter((e) => e.kind === 'agent-outcome' && e.summary.includes('未能送达 @dev'));
+  assert.equal(kept.length, 1, 'the outcome is kept on the board');
+  assert.ok(kept[0].summary.includes('c0ffee'), 'with the commit OID');
+
+  // P2-3: a goal of keep-changes ends trust and withdraws pending requests.
+  const trusted = ask({ actorId: agent('dev').id });
+  await service.respondGitApproval(ws.id, trusted.approvalId, 'allow-session');
+  assert.equal(service.gitDeliverySnapshot(ws.id).sessionTrusted, true);
+  ask({ actorId: agent('dev').id });
+  await service.updateGitDelivery(ws.id, { goal: 'keep-changes' });
+  assert.equal(service.gitDeliverySnapshot(ws.id).sessionTrusted, false, 'keep-changes goal ends trust');
+  assert.deepEqual(ids(), [], 'and withdraws requests');
+  await service.updateGitDelivery(ws.id, { goal: 'push-branch' });
+
+  // P2-1: archiving an agent withdraws only its requests.
+  await waitFor(() => agent('dev')?.status === 'idle' && rt.service.runner.queuedMessages(agent('dev').id) === 0 && !rt.service.runner.isRunning(agent('dev').id), { label: 'dev idle before archive' });
+  ask({ actorId: agent('dev').id });
+  ask({ actorId: agent('other').id });
+  await service.archiveAgent(service.authenticate(service.userCredentials(ws.id).token), { sessionId: 'dev' });
+  assert.deepEqual(ids(), [agent('other').id]);
+
+  // Killing a nested member withdraws its requests from the Workstream queue.
+  ask({ actorId: member().id, plane: 'swarm', swarmId: started.swarmId, role: 'swarm-member' });
+  assert.equal(ids().length, 2);
+  await swarm.killMember(started.swarmId, 'sm', { force: true });
+  assert.deepEqual(ids(), [agent('other').id]);
+
+  // Removing the nested Swarm withdraws whatever its members still had queued, and only that.
+  ask({ actorId: 'ghost-member', plane: 'swarm', swarmId: started.swarmId, role: 'swarm-member' });
+  assert.equal(ids().length, 2);
+  assert.equal(await swarm.removeSession(started.swarmId), true);
+  assert.deepEqual(ids(), [agent('other').id]);
+});
+
+// ---------------------------------------------------------------- plain Swarm: member kill and keep-changes goal
+
+test('plain Swarm: a killed member\'s requests are withdrawn and a keep-changes goal ends trust', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const store = new SwarmStore(() => join(fx.base, 'swarm-state.json'));
+  store.load();
+  let http;
+  const service = new SwarmService({
+    store, launchDriver: (spec) => new ScriptedMember(spec, async () => 'idle'), endpointUrl: () => http.url, availableClis: () => ['codex'],
+  });
+  http = new SwarmHttpServer(service);
+  await http.listen();
+  t.after(async () => {
+    await service.dispose();
+    await http.close();
+    store.close();
+  });
+  const swarm = await service.createSwarm({ title: 'k', objective: 'k', repoPath: fx.repo, memberCeiling: AUTO_NET });
+  await service.updateGitDelivery(swarm.id, { config: { ceiling: 'push-branch', allowedRemotes: ['origin'] }, goal: 'push-branch' });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const m = await service.addMember(coordinator, { name: 'm', cli: 'codex', brief: 'idle' });
+  await waitFor(() => !service.isMemberBusy(store.getMember(m.id)), { label: 'member idle' });
+  const approvals = service.git.approvalsFor(swarm.id);
+  const scope = service.git.scopeKey(swarm.id);
+  let n = 0;
+  const ask = (actorId) => approvals.request(scope, {
+    view: { tool: 'GitCommit', actorId, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `p${n += 1}`, requiredLevel: 'local-commit', driver: null, reason: '' },
+    execute: async () => ({ ok: true }), notify: () => {},
+  });
+
+  const trusted = ask(m.id);
+  await service.respondGitApproval(swarm.id, trusted.approvalId, 'allow-session');
+  assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, true);
+  await service.updateGitDelivery(swarm.id, { goal: 'keep-changes' });
+  assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, false, 'keep-changes goal ends trust');
+  await service.updateGitDelivery(swarm.id, { goal: 'push-branch' });
+
+  ask(m.id);
+  ask('someone-else');
+  await service.killMember(swarm.id, 'm', { force: true });
+  assert.deepEqual(service.gitDeliverySnapshot(swarm.id).approvals.map((v) => v.actorId), ['someone-else']);
+});
 // ---------------------------------------------------------------- person-only strict IPC
 
 test('IPC: git-approval-respond / git-session-trust-revoke are strict, person-only and read-only aware', async () => {

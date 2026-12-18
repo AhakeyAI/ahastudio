@@ -120,6 +120,8 @@ export function approvalNotice(view: GitDeliveryApprovalView, decision: GitAppro
 
 export class GitDeliveryApprovals {
   private readonly scopes = new Map<string, ScopeState>();
+  /** Bumped whenever trust is revoked or the scope is cleared; survives `gc`, so an in-flight allow-session can tell. */
+  private readonly trustEpochs = new Map<string, number>();
 
   constructor(private readonly onChange: (scope: string) => void = () => undefined, private readonly nowMs: () => number = Date.now) {}
 
@@ -181,14 +183,15 @@ export class GitDeliveryApprovals {
   /**
    * The person's decision. The request leaves the queue before anything runs (a second click finds
    * nothing); `allow-*` executes through `execute`, which re-verifies policy, HEAD and content under
-   * the scope lock. The agent is told the outcome either way.
+   * the scope lock. `allow-session` turns trust on only after that exact operation succeeded, and not
+   * if trust was revoked or the scope cleared meanwhile. The agent is told the outcome either way.
    */
   async respond(scope: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome | null> {
     const s = this.scopes.get(scope);
     const entry = s?.pending.get(approvalId);
     if (!s || !entry) return null;
     s.pending.delete(approvalId);
-    if (decision === 'allow-session') s.trustedAt = this.nowMs();
+    const epoch = this.trustEpochs.get(scope) ?? 0;
     this.onChange(scope);
     let result: Record<string, unknown> | null = null;
     if (decision !== 'deny') {
@@ -197,6 +200,10 @@ export class GitDeliveryApprovals {
       } catch (error) {
         result = errorResult(error);
       }
+    }
+    if (decision === 'allow-session' && result?.ok === true && (this.trustEpochs.get(scope) ?? 0) === epoch) {
+      const current = this.state(scope, true);
+      if (current.trustedAt === null) current.trustedAt = this.nowMs();
     }
     this.gc(scope);
     try {
@@ -210,6 +217,7 @@ export class GitDeliveryApprovals {
 
   /** Ends session trust (person revoke, takeover, ceiling demotion). Returns whether it was on. */
   revokeTrust(scope: string): boolean {
+    this.trustEpochs.set(scope, (this.trustEpochs.get(scope) ?? 0) + 1);
     const s = this.scopes.get(scope);
     if (!s || s.trustedAt === null) return false;
     s.trustedAt = null;
@@ -245,8 +253,19 @@ export class GitDeliveryApprovals {
     return this.prune(scope, (view) => gitDeliveryRank(view.requiredLevel) <= gitDeliveryRank(cap), why);
   }
 
+  /** The requester is gone (archived agent, killed member): its pending requests cannot be answered usefully. */
+  pruneActor(scope: string, match: { actorId: string; plane?: 'workstream' | 'swarm' }, why: string): number {
+    return this.prune(scope, (view) => !(view.actorId === match.actorId && (match.plane === undefined || view.plane === match.plane)), why);
+  }
+
+  /** A nested Swarm was removed: its members' requests leave the owning Workstream's queue. */
+  pruneSwarm(scope: string, swarmId: string, why: string): number {
+    return this.prune(scope, (view) => !(view.plane === 'swarm' && view.swarmId === swarmId), why);
+  }
+
   /** Scope archived, deleted or shut down: pending requests and trust disappear without executing. */
   clear(scope: string): void {
+    this.trustEpochs.set(scope, (this.trustEpochs.get(scope) ?? 0) + 1);
     if (!this.scopes.delete(scope)) return;
     this.onChange(scope);
   }

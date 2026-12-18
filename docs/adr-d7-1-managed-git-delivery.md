@@ -78,15 +78,22 @@ combination is added to `VERIFIED_DRIVER_ISOLATION`, the call takes the ordinary
   `*:git-session-trust-revoke`); no agent tool can answer. `allow-once` and `allow-session` re-verify
   policy, HEAD, remote and the content fingerprint under the integration scope lock and run the exact
   approved operation through the normal WAL path; any drift is refused (for example
-  `content_changed`) and nothing unreviewed is committed or pushed. `deny` drops the request. Either
-  way the requesting agent is woken with the outcome; it does not re-issue the call. Results carry
-  `approvedBy: "person"` or `"session-trust"`.
-- **Session trust.** `allow-session` also trusts the scope for later managed commits and pushes that
-  pass every non-isolation limit, without asking. Trust ends on person revoke, takeover, a ceiling or
-  goal demotion (which also prunes pending requests above the new level), archive, deletion, shutdown
-  and restart.
+  `content_changed`, `remote_changed`) and nothing unreviewed is committed or pushed. Concurrent
+  answers to one request run it at most once. `deny` drops the request. Either way the requesting
+  agent is woken with the outcome; it does not re-issue the call. A notice that cannot be queued
+  (lifecycle hold, paused integration) is kept on the board and wakes the Orchestrator; an archived
+  agent's notice is only recorded, never used to revive it. Results carry `approvedBy: "person"` or
+  `"session-trust"`.
+- **Session trust.** `allow-session` trusts the scope only after the approved operation itself
+  succeeded (a refused or drifted request grants nothing, and a revoke during execution wins). Trust
+  then covers later managed commits and pushes that pass every non-isolation limit, without asking.
+  It ends on person revoke, takeover, a lowered ceiling, a ceiling or goal of `keep-changes`, archive,
+  deletion, shutdown and restart; requests above the new level are withdrawn.
+- **Requester lifecycle.** Archiving an agent or killing a Swarm member withdraws its pending
+  requests; removing a nested Swarm withdraws its members' requests from the Workstream queue.
 - **In memory only.** Requests and trust are never persisted. Nested Swarms share the owning
-  Workstream's state (`workstream:<id>`), so a request appears once even when both planes list it.
+  Workstream's state (`workstream:<id>`), so a request appears once even when both planes list it,
+  and a change to it refreshes every nested Swarm's view.
 - **UI.** Snapshots expose `approvals`, `sessionTrusted` and `sessionTrustedAt`. The Activity Center
   lists each request as a "等待 Git 审批" row with 允许本次 / 本次会话信任 / 拒绝 (Y allows once, N denies);
   the Worktrees panel shows the same cards and, while trust is on, the pill
@@ -192,8 +199,9 @@ Codex's sandbox would also need to confine writes to the worktree.
 
 ## Validation
 
-- `tests/git-m2-ask-approval.test.mjs` covers ASK requests, dedupe, TOCTOU refusal, session trust and
-  its revocation, both planes with nested Swarms, and the strict person-only IPC.
+- `tests/git-m2-ask-approval.test.mjs` covers ASK requests, dedupe, TOCTOU refusal (content, staging,
+  mode / symlink, remote URL), concurrent answers, session trust and its revocation, requester
+  lifecycle pruning, undeliverable notices, both planes with nested Swarms, and the strict person-only IPC.
 - `tests/git-m2-runtime.test.mjs` covers both planes, role and ceiling refusals, durable WAL ordering,
   restart reconciliation, takeover/resume and unified cleanup.
 - `tests/workstream-swarm-git-e2e.test.mjs` exercises real Git worktrees, a bare remote, three

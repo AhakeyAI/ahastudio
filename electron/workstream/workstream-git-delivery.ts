@@ -63,6 +63,8 @@ export interface WorkstreamGitHost {
   changed?(workstreamId: string, reason: string): void;
   /** Delivers a host message to a sub-agent (the outcome of its Git approval request). */
   notifyAgent?(workstreamId: string, agentId: string, text: string): void;
+  /** The Workstream's approval queue or trust changed: nested Swarms that show it refresh too. */
+  approvalsChanged?(workstreamId: string): void;
   now?(): string;
 }
 
@@ -156,7 +158,15 @@ export class WorkstreamGitDelivery {
   constructor(private readonly host: WorkstreamGitHost) {
     this.board = new GitDeliveryBoard((workstreamId) => this.host.changed?.(workstreamId, 'workstream:git-delivery'));
     this.approvals = new GitDeliveryApprovals((scope) => {
-      if (scope.startsWith(WORKSTREAM_SCOPE_PREFIX)) this.host.changed?.(scope.slice(WORKSTREAM_SCOPE_PREFIX.length), 'workstream:git-approval');
+      if (!scope.startsWith(WORKSTREAM_SCOPE_PREFIX)) return;
+      const workstreamId = scope.slice(WORKSTREAM_SCOPE_PREFIX.length);
+      this.host.changed?.(workstreamId, 'workstream:git-approval');
+      // Nested Swarms show the same queue and trust; their views must not go stale.
+      try {
+        this.host.approvalsChanged?.(workstreamId);
+      } catch (error) {
+        console.warn('[workstream] nested Swarm approval refresh failed:', error);
+      }
     });
   }
 
@@ -358,13 +368,17 @@ export class WorkstreamGitDelivery {
     return next;
   }
 
-  /** A lowered ceiling ends session trust; requests the new ceiling / goal no longer allow are withdrawn. */
+  /**
+   * A lowered ceiling, or a ceiling / goal that leaves only `keep-changes`, ends session trust; requests
+   * the new ceiling / goal no longer allow are withdrawn.
+   */
   private afterPolicyChange(workstreamId: string, before: GitDeliveryTargetConfig | null, after: GitDeliveryTargetConfig | null, goal: GitDeliveryCeiling | null): void {
     const scope = gitScopeKey('workstream', workstreamId);
     const was = before?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING;
     const now = after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING;
-    if (gitDeliveryRank(now) < gitDeliveryRank(was)) this.approvals.revokeTrust(scope);
-    this.approvals.pruneAbove(scope, gitDeliveryCap(after, goal), '人降低了交付级别');
+    const cap = gitDeliveryCap(after, goal);
+    if (gitDeliveryRank(now) < gitDeliveryRank(was) || cap === 'keep-changes') this.approvals.revokeTrust(scope);
+    this.approvals.pruneAbove(scope, cap, '人降低了交付级别');
   }
 
   /** The person answers one pending Git approval (IPC only). */
@@ -381,6 +395,11 @@ export class WorkstreamGitDelivery {
   revokeSessionTrust(workstreamId: string): { revoked: boolean } {
     const ws = this.requireWorkstream(workstreamId);
     return { revoked: this.approvals.revokeTrust(gitScopeKey('workstream', ws.id)) };
+  }
+
+  /** An archived agent's pending requests are withdrawn (nobody is left to act on the outcome). */
+  pruneAgentApprovals(workstreamId: string, agentId: string, why: string): number {
+    return this.approvals.pruneActor(gitScopeKey('workstream', workstreamId), { actorId: agentId, plane: 'workstream' }, why);
   }
 
   /** Archive / delete: pending approvals and trust of the Workstream disappear without running. */

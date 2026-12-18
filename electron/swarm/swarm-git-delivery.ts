@@ -392,10 +392,12 @@ export class SwarmGitDelivery {
     const after = persistedGitDeliveryConfig(next.gitDeliveryConfig);
     const scope = this.scopeKey(swarmId);
     const center = this.approvalsFor(swarmId);
-    // A lowered ceiling ends session trust; requests the new ceiling / goal no longer allow are withdrawn.
-    if (gitDeliveryRank(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING) < gitDeliveryRank(current?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING)) center.revokeTrust(scope);
+    // A lowered ceiling, or a ceiling / goal that leaves only keep-changes, ends session trust;
+    // requests the new ceiling / goal no longer allow are withdrawn.
     const goal = isGitDeliveryCeiling(next.gitDeliveryGoal) ? next.gitDeliveryGoal : null;
-    center.pruneAbove(scope, lowerGitDelivery(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING, goal ?? 'local-commit'), '人降低了交付级别');
+    const cap = lowerGitDelivery(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING, goal ?? 'local-commit');
+    if (gitDeliveryRank(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING) < gitDeliveryRank(current?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING) || cap === 'keep-changes') center.revokeTrust(scope);
+    center.pruneAbove(scope, cap, '人降低了交付级别');
     return next;
   }
 
@@ -417,9 +419,22 @@ export class SwarmGitDelivery {
     return { revoked };
   }
 
-  /** A standalone Swarm ends: its pending approvals and trust disappear without running. */
+  /** A killed member's pending requests are withdrawn (it can no longer act on the outcome). */
+  pruneMemberApprovals(swarmId: string, memberId: string, why: string): number {
+    return this.approvalsFor(swarmId).pruneActor(this.scopeKey(swarmId), { actorId: memberId, plane: 'swarm' }, why);
+  }
+
+  /**
+   * A Swarm ends: a standalone Swarm's requests and trust disappear without running; a nested Swarm's
+   * requests leave its Workstream's queue (the Workstream's trust is not the Swarm's to end).
+   */
   clearApprovals(swarmId: string): void {
-    if (!this.owner(swarmId)) this.ownApprovals.clear(this.scopeKey(swarmId));
+    const owner = this.owner(swarmId);
+    if (!owner) {
+      this.ownApprovals.clear(this.scopeKey(swarmId));
+      return;
+    }
+    (owner.approvals ?? this.ownApprovals).pruneSwarm(this.scopeKey(swarmId), swarmId, '这个 Swarm 已移除');
   }
 
   snapshot(swarmId: string): Record<string, unknown> {

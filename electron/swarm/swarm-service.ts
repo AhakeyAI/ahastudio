@@ -854,6 +854,7 @@ export class SwarmService {
     } finally {
       this.gitHeld.delete(member.id);
     }
+    this.git.pruneMemberApprovals(swarmIdValue, member.id, `@${member.name} 已结束`);
   }
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
