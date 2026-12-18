@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { AutoMemory, MemoryKey } from './auto-memory.js'
-import { memoryFactKeys, memoryLineKey, parseMemoryFacts } from './memory-lines.js'
+import { chainedBelow, memoryFactKeys, memoryLineKey, parseMemoryFacts } from './memory-lines.js'
 import { looksSecret } from './memory-secrets.js'
 import { MEMORY_JOURNAL_PREFIX } from './memory-topics.js'
 import {
@@ -112,6 +112,11 @@ export class MemorySalvage {
     const run = (this.queues.get(key) ?? Promise.resolve()).then(step)
     this.queues.set(key, run.catch(() => {}))
     return run
+  }
+
+  /** Settles once every step queued so far is done, so a quit never cuts off an answer's write. */
+  settled(): Promise<void> {
+    return Promise.all([...this.queues.values()]).then(() => {})
   }
 
   /** Notes lines the status move took into `month`'s journal; a line already known keeps its
@@ -272,7 +277,7 @@ export class MemorySalvage {
           })
           restored.clear()
           for (const hash of added) restored.add(hash)
-          return { added: added.map(hash => ({ line: data.sources[hash]!.line, after: null })), removed: [] }
+          return { added: chainedBelow(current, added.map(hash => data.sources[hash]!.line)), removed: [] }
         })
       }
       const counts = { kept: 0, already: 0, declined: 0, unrestorable: 0 }

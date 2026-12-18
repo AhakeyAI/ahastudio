@@ -12,7 +12,7 @@ import { readLegacyBrainStatus, USER_LAYER_ID } from './memory-legacy-import.js'
 import { isProtectedMemoryFact } from './memory-line-kinds.js'
 import { lineCoverage } from './memory-line-words.js'
 import {
-  countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_SEED_INTRO, memoryChange, memoryDate,
+  chainedBelow, countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_SEED_INTRO, memoryChange, memoryDate,
   memoryFactKeys, memoryLineKey, parseMemoryFacts, type MemoryChange, type MemoryFact,
 } from './memory-lines.js'
 import { quickAddMemoryChange } from './memory-quick-add.js'
@@ -115,13 +115,11 @@ export class AutoMemory {
     if (imported.length > 0) {
       await this.record.change(key, file, { kind: 'import' }, current => {
         const present = memoryFactKeys(current)
-        const added = imported
-          .filter(line => {
-            const factKey = memoryLineKey({ line, after: null })
-            return factKey ? !present.has(factKey) : true
-          })
-          .map(line => ({ line, after: null }))
-        return { added, removed: [] }
+        const missing = imported.filter(line => {
+          const factKey = memoryLineKey({ line, after: null })
+          return factKey ? !present.has(factKey) : true
+        })
+        return { added: chainedBelow(current, missing), removed: [] }
       })
     }
     await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))

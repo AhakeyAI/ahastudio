@@ -10,6 +10,7 @@ import { isEmptyMemoryChange, memoryChange, type MemoryChange } from './memory-l
 import { readdGuard, turnEndKeepOut } from './memory-readd-guard.js'
 import { tagMemoryFile } from './memory-record.js'
 import { looksSecret } from './memory-secrets.js'
+import { isReadPermissionTool, isShellPermissionTool } from '../orchestration/permission-policy.js'
 
 /** The source a system turn's lines carry: words the person didn't type started it. */
 export const SYSTEM_TURN_SOURCE = 'AhaStudio 系统回合'
@@ -27,11 +28,57 @@ export type EndedTurn = {
   items: readonly { kind: string }[]
 }
 
-/** Whether one of the turn's acting items names any of `marks` (case and slash direction aside). */
+/** Programs that only read what they name; a command made of one of them alone writes nothing. */
+const READ_PROGRAMS = new Set([
+  'cat', 'type', 'head', 'tail', 'less', 'more', 'wc', 'nl', 'grep', 'egrep', 'fgrep', 'rg', 'findstr', 'ls', 'dir', 'stat',
+  'get-content', 'gc', 'select-string', 'sls', 'get-item', 'test-path', 'get-childitem', 'gci',
+])
+/** Redirection, pipes, chaining, substitution and in-place flags: whatever a read program is given these may write. */
+const WRITE_SYNTAX = /[<>|;&`]|\$\(|(?:^|\s)(?:-i\S*|--in-place)(?=\s|$)/
+const SHELL_NAMES = '(?:bash|sh|zsh|dash|pwsh|powershell|cmd)(?:\\.exe)?'
+/** A shell started to run one command string: `bash -lc "..."`, `pwsh -NoProfile -Command "..."`, `cmd /c ...`. */
+const SHELL_WRAPPER = new RegExp(`^(?:"(?:[^"]*[\\\\/])?${SHELL_NAMES}"|(?:\\S*[\\\\/])?${SHELL_NAMES})\\s+(?:-[A-Za-z]+\\s+)*?(?:-l?c|-Command|/c)\\s+`, 'i')
+
+function unwrapped(command: string): string {
+  let text = command.trim()
+  for (let depth = 0; depth < 3; depth += 1) {
+    const wrapper = SHELL_WRAPPER.exec(text)
+    if (!wrapper) break
+    text = text.slice(wrapper[0].length).trim()
+    const quote = text[0]
+    if ((quote === '"' || quote === "'") && text.length > 1 && text.endsWith(quote)) text = text.slice(1, -1).trim()
+  }
+  return text
+}
+
+/** Whether `command` is one read program on its own; anything else may write, so counts as acting. */
+export function readOnlyCommand(command: string): boolean {
+  const text = unwrapped(command)
+  if (text === '' || WRITE_SYNTAX.test(text)) return false
+  const program = /^(?:"([^"]+)"|(\S+))/.exec(text)
+  const name = (program?.[1] ?? program?.[2] ?? '').split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, '')
+  return READ_PROGRAMS.has(name)
+}
+
+/** Whether a timeline item only read: a read or search tool, or a read-only command. */
+function onlyReads(item: { kind: string }): boolean {
+  const fields = item as { kind: string; command?: unknown; tool?: unknown; toolType?: unknown; input?: unknown }
+  const tool = typeof fields.tool === 'string' ? fields.tool : ''
+  if (item.kind === 'command') return typeof fields.command === 'string' && readOnlyCommand(fields.command)
+  if (item.kind === 'tool_call') return fields.toolType === 'search' || isReadPermissionTool(tool)
+  if (item.kind === 'approval') {
+    return isReadPermissionTool(tool) || (isShellPermissionTool(tool) && typeof fields.input === 'string' && readOnlyCommand(fields.input))
+  }
+  return false
+}
+
+/** Whether one of the turn's acting items names any of `marks` (case and slash direction aside). An
+ *  item that only read the file (`cat`, a Read tool) does not count: the person's own outside edit
+ *  made meanwhile must not be taken for the turn's and put back. */
 export function turnReaches(items: EndedTurn['items'], marks: readonly string[]): boolean {
   const wanted = marks.map(mark => mark.toLowerCase())
   return items.some(item => {
-    if (!ACTING_KINDS.has(item.kind)) return false
+    if (!ACTING_KINDS.has(item.kind) || onlyReads(item)) return false
     const said = JSON.stringify(item).toLowerCase()
     return wanted.some(mark => said.includes(mark))
   })
@@ -59,12 +106,14 @@ export class MemoryTurnEnd {
   constructor(private readonly options: MemoryTurnEndOptions) {}
 
   /** Queues the turn end on each memory the turn reached, before anything later on that memory
-   *  (the next turn's outside-change check included); settles when done. */
-  end(sessionId: string, turn: EndedTurn): Promise<void> {
+   *  (the next turn's outside-change check included); settles when done. Null when the turn reached
+   *  none, so nothing waits on it. */
+  end(sessionId: string, turn: EndedTurn): Promise<void> | null {
     const project = this.options.keyOf(sessionId)
     const keys: MemoryKey[] = []
     if (project && turnReaches(turn.items, [project])) keys.push(project)
     if (turnReaches(turn.items, [USER_MEMORY_MARK])) keys.push(USER_MEMORY_KEY)
+    if (keys.length === 0) return null
     return Promise.all(keys.map(key => this.endOn(sessionId, key, turn))).then(() => {})
   }
 

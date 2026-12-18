@@ -174,17 +174,17 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
   `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
-  History row; 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
+  History row; ops never retire or demote protected, kept or salvage-left lines (`exempt`); 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
   Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream
   task or task-less completed Swarm to `memory/journal/YYYY-MM.md`, catching up after restart (`journal-state.json`). `memory-watcher.ts`
   watches the memory files so outside edits land in History and the panel at once; a change made during a running conversation turn
   waits for that turn's end (`AutoMemory` `turnSince`). `memory-turn-end.ts` runs at a conversation's turn end only when its tool items
-  reached the memory file (`AgentSessionManager` `onTurnEnded`): puts back lost facts, keeps out re-added lines, records `chat` / `kept` rows,
+  reached the memory file (`AgentSessionManager` `onTurnEnded`; provably read-only commands and read tools do not count, and the next turn waits up to 2s for it before reading memory): puts back lost facts, keeps out re-added lines, records `chat` / `kept` rows,
   and merges its receipt (put back / kept out) into that turn's `memory:<turnKey>` notice (`noteMemoryUpdate`). Salvage (`memory-salvage*.ts`,
   `memory-owner-names.ts`, `<projectId>/salvage.json`): the status move leaves lines that read as the person deciding (English and Chinese
   patterns, git user.name) and lines the person kept; the lines it moved are recorded, and once a week up to 20 candidates are proposed in
   the panel's `SalvageSection` (14-day expiry, answered only in its reply box: all / none / numbers, `memory:salvage-answer`), restored word
-  for word as one undoable `person` History row; `SalvageLine` points to it above the composer. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
+  for word below the heading and intro as one undoable `person` History row; `SalvageLine` points to it above the composer. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
   MEMORY.md (`memory-legacy-import.ts`, marker `legacy-brain-imported.json`) and never written. IPC `memory:*` in
   `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
   (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`, `SalvageSection`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine,SalvageLine}.tsx`,
