@@ -1,3 +1,5 @@
+import { startSearch, type SearchOptions, type SearchPort } from './search-client.js';
+export type { SearchPort, StorageUsage, SearchResult } from './search-client.js';
 import { Worker } from 'node:worker_threads';
 import { StorageError } from './errors.js';
 import type { Command } from './worker.js';
@@ -19,11 +21,15 @@ export type { DeliveryRecoveryReport, OutboxIntentInput, OutboxRecord, ReceiptRe
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
   const worker = new Worker(new URL('./worker.js', import.meta.url));
-  const pending = new Map<number, { type: Command['type']; resolve(value: unknown): void; reject(error: Error): void }>();
+  const unavailable = new Set<string>();
+  const pending = new Map<number, { type: Command['type']; method?: string; resolve(value: unknown): void; reject(error: Error): void }>();
+  let search: SearchPort | undefined;
+  let onWait: ((type: Command['type'], ms: number) => void) | undefined;
   let next = 0;
   let failure: Error | undefined;
   let closing: Promise<void> | undefined;
   function fail(err: Error) {
+    void search?.close();
     failure ??= err;
     for (const request of pending.values()) request.reject(failure);
     pending.clear();
@@ -35,24 +41,34 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     }
     resolve();
   }));
-  worker.on('message', ({ id, value, error }) => {
+  worker.on('message', ({ id, value, error, waitMs }) => {
     const request = pending.get(id);
     pending.delete(id);
+    // A successful read does not prove that a failed durable write can commit again.
+    // Suspend disposable work until the affected operation succeeds (or the Profile reopens).
+    if (request?.method && !['readModels','saveModels','clearModels'].includes(request.method)) {
+      const before = unavailable.size;
+      if (['DISK_FULL','IO','PERMISSION','CORRUPT'].includes(error?.code)) unavailable.add(request.method);
+      else if (!error) unavailable.delete(request.method);
+      if (!!before !== !!unavailable.size) void search?.pause(!!unavailable.size).catch(() => {});
+    }
+    if (request && waitMs !== undefined) onWait?.(request.type, waitMs);
     if (error) request?.reject(Object.assign(new StorageError(error.code, error.message), error));
     else request?.resolve(value);
   });
   function send<T>(cmd: Command): Promise<T> {
-    if (failure || closing) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
+    if (failure || (closing && cmd.type !== 'close')) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
     return new Promise((resolve, reject) => {
       const id = ++next;
-      pending.set(id, { type: cmd.type, resolve: value => resolve(value as T), reject });
-      try { worker.postMessage({ id, cmd }); }
+      pending.set(id, { type: cmd.type, method: 'call' in cmd ? cmd.call.method : undefined, resolve: value => resolve(value as T), reject });
+      try { worker.postMessage({ id, cmd, sent: onWait ? performance.now() : undefined }); }
       catch (err) { pending.delete(id); reject(err); }
     });
   }
   function close(timeoutMs = 10_000) {
     if (closing) return closing;
-    const drain = send<void>({ type: 'close' }).finally(() => exited);
+    // Keep the exclusive Profile lock until the last search handle has exited.
+    const drain = (search ? search.close().then(() => send<void>({ type: 'close' })) : send<void>({ type: 'close' })).finally(() => exited);
     let timer: NodeJS.Timeout;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -79,7 +95,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),
       beginFile: operation('beginFile'), finishFile: operation('finishFile'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
-      readModels: operation('readModels'), saveModels: operation('saveModels'),
+      clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),
     };
     const runtimeOperation = <K extends keyof HistoryState>(method: K) => (...args: Parameters<HistoryState[K]>) =>
       send<Awaited<ReturnType<HistoryState[K]>>>({ type: 'runtime', call: { method, args } as HistoryCall });
@@ -133,6 +149,15 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     };
     return {
       ...info, close, appState, history, orchestration,
+      observeQueue(listener?: typeof onWait) { onWait = listener; },
+      startSearch(options: Partial<Omit<SearchOptions, 'root' | 'profile'>> = {}) {
+        if (closing || failure || info.readOnly) throw new StorageError('READ_ONLY', 'Profile unavailable');
+        if (!search) {
+          search = startSearch({ secrets: [], ...options, root: directory, profile: info.profileId });
+          if (unavailable.size) void search.pause(true).catch(() => {});
+        }
+        return search;
+      },
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
       snapshotReferences: (source: string) => send<ReturnType<Profile['snapshotReferences']>>({ type: 'snapshotReferences', source }),

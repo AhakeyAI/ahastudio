@@ -67,7 +67,7 @@ export function probe(db: DatabaseSync) {
     CREATE VIRTUAL TABLE temp.grams USING fts5(text, tokenize='trigram');
     INSERT INTO grams VALUES ('修复数据库迁移失败')`);
   const trigram = !!db.prepare("SELECT rowid FROM grams WHERE grams MATCH '数据库'").get();
-  // P5 uses a bounded literal scan for short queries inside an already authorized scope.
+  // Capability probe only. Search uses a dedicated short-token index.
   const shortQuery = !!db.prepare('SELECT rowid FROM grams WHERE instr(text, ?) > 0').get('迁移');
   db.exec('DROP TABLE grams');
   if (!trigram || !shortQuery) throw new Error('FTS probe failed');

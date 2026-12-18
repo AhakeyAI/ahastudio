@@ -228,6 +228,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `delivery:*` in `electron/ipc/profile-backup.ts`); restores switch at the next start by renames and
     keep the old directory. Tests: `tests/sqlite-p4.test.mjs` (crash children in
     `tests/helpers/p4-crash-child.mjs`); smoke: `node scripts/sqlite-p4-smoke.cjs`.
+  - SQLite P5 (`docs/sqlite-p5.md`). Only `profile.startSearch()` launches the disposable FTS5
+    Worker. Keep `search_changes` transactional, source visibility checks mandatory and `search.db`
+    out of backups. Person-only `profile-search:*` IPC powers `ProfileSearchDialog`. The shared
+    `TimelineJournal` pauses CLI stdout at 8 MiB and resumes at 4 MiB. Run `tests/sqlite-p5.test.mjs`,
+    `node scripts/sqlite-p5-bench.mjs` and, after both builds, `node scripts/sqlite-p5-smoke.mjs`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

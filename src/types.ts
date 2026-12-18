@@ -632,6 +632,13 @@ export interface VibeMeetApi {
     onExit: (cb: (e: { ptyId: string; exitCode: number | null }) => void) => () => void;
   };
 
+  profileSearch?: {
+    query(text: string): Promise<IpcResult<ProfileSearchResult>>;
+    cancel(): Promise<IpcResult<boolean>>;
+    usage(): Promise<IpcResult<ProfileUsage>>;
+    maintain(action: 'rebuild' | 'clear-cache'): Promise<IpcResult<ProfileUsage>>;
+  };
+
   /** Whole-Profile backup / restore and review of unknown external outcomes (P4, person only). */
   profileBackup?: {
     create: () => Promise<IpcResult<ProfileBackupSummary>>;
@@ -1970,6 +1977,16 @@ declare global {
 }
 
 export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+export interface ProfileUsage {
+  app: number; runtime: number; wal: number; search: number; memory: number; shared: number;
+  attachments: number; caches: number; backups: number; free: number;
+  ready: boolean; rebuilding: boolean; rebuilds: number; warning: string;
+}
+
+export interface ProfileSearchResult {
+  hits: { label: string; snippet: string }[]; truncated: boolean; dbMs: number; waitMs: number;
+}
 
 export interface ProfileBackupSummary {
   id: string;
