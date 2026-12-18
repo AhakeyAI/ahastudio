@@ -256,14 +256,17 @@ function sqliteModuleArgument(node) {
   if (callee.kind === ts.SyntaxKind.ImportKeyword || name === 'require' || name === 'getBuiltinModule') return node.arguments[0];
 }
 
+const sqliteWorkerModule = /^electron\/persistence\/sqlite\/(kernel|profile|worker|files|app-state|runtime-sessions|runtime-orchestration|runtime-delivery|search-changes|search-worker|search-index|search-sources)$/;
+
 function checkSqliteBoundary(root, path, relativePath, violations) {
-  if (/^electron\/persistence\/sqlite\/(kernel|profile|worker|files|app-state|runtime-sessions|runtime-orchestration|runtime-delivery)\.ts$/.test(relativePath)) return;
+  if (sqliteWorkerModule.test(stripModuleExt(relativePath))) return;
   const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
   function visit(node) {
     const value = staticSpecifier(sqliteModuleArgument(node));
     if (value) {
       const target = resolveRepoRelativeTarget(root, path, value);
-      const privateTarget = target && /^electron\/persistence\/sqlite\/(kernel|profile|worker|files|app-state|runtime-sessions|runtime-orchestration|runtime-delivery)$/.test(target);
+      const privateTarget = target && (sqliteWorkerModule.test(target) ||
+        (target === 'electron/persistence/sqlite/search-client' && relativePath !== 'electron/persistence/sqlite/client.ts'));
       const protocolType = relativePath === 'electron/persistence/sqlite/client.ts' && ((ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) || (ts.isExportDeclaration(node) && node.isTypeOnly));
       if (value === 'node:sqlite' || (privateTarget && !protocolType)) {
         const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;

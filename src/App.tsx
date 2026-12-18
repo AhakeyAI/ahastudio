@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from 'react';
-import { Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react';
+import { Mic, MicOff, RotateCw, Search, Settings, Volume2, VolumeX } from 'lucide-react';
+import { ProfileSearchDialog } from './components/ProfileSearchDialog';
 import { LocalTerminalWorkspace } from './components/LocalTerminalWorkspace';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
@@ -37,6 +38,7 @@ export function App() {
 
   const [micEnabled, setMicEnabled] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
 
   const speakingRef = useRef(false);
@@ -177,8 +179,14 @@ export function App() {
     : asr.lastError ?? (micMuted ? '按空格恢复' : asr.listening ? `${asr.mode === 'xfyun' ? '讯飞 ASR' : asr.mode} · 写入当前终端或对话输入框` : '正在连接麦克风');
   const settingsShortcut = formatShortcut(['Mod', ',']);
 
+  const searchButton = window.vibeMeet?.profileSearch && (
+    <VoiceIconButton className="terminal-sidebar-icon-btn" label="全局搜索与存储" onClick={() => setSearchOpen(true)}>
+      <Search size={15} />
+    </VoiceIconButton>
+  );
   const sidebarFooter = (
     <>
+      {searchButton}
       <VoiceIconButton
         label={`设置 (${settingsShortcut})`}
         tooltipSide="top"
@@ -281,6 +289,7 @@ export function App() {
         {micEnabled ? <Mic size={15} /> : <MicOff size={15} />}
       </VoiceIconButton>
 
+      {searchButton}
       <VoiceIconButton
         label={`设置 (${settingsShortcut})`}
         aria-pressed={Boolean(settingsSection)}
@@ -294,6 +303,7 @@ export function App() {
   return (
     <>
       <OrchestrationPersistenceBanner />
+      {searchOpen && <ProfileSearchDialog onClose={() => setSearchOpen(false)} />}
       <LocalTerminalWorkspace
         sidebarFooter={sidebarFooter}
         toolbarExtra={toolbarExtra}

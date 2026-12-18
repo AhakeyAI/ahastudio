@@ -57,6 +57,13 @@ export interface Settings {
 
 let cachedSettings: Settings | null = null;
 let database: AppState | undefined;
+let onSecrets: ((values: string[]) => void) | undefined;
+export function searchSecrets() {
+  const settings = getSettings();
+  return [settings.voicePolishApiKey, settings.xfyunAsr?.apiKey, settings.xfyunAsr?.apiSecret]
+    .filter((s): s is string => !!s);
+}
+export function observeSearchSecrets(listener?: (values: string[]) => void) { onSecrets = listener; }
 let revision = 0;
 let pending = Promise.resolve();
 
@@ -227,7 +234,10 @@ export function updateSettings(update: Partial<Settings> | ((current: Settings) 
     if (voicePolishApiKeyEncrypted) secrets.voicePolishApiKeyEncrypted = voicePolishApiKeyEncrypted;
     if (xfyunAsrEncrypted) secrets.xfyunAsrEncrypted = xfyunAsrEncrypted;
     revision = await db.saveSettings({ revision, document, secrets });
+    const previous = searchSecrets();
     cachedSettings = { ...next, ...secrets };
+    const current = searchSecrets();
+    if (JSON.stringify(previous) !== JSON.stringify(current)) onSecrets?.(current);
     return cachedSettings;
   });
   pending = run.then(() => undefined, () => undefined);

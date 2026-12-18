@@ -160,6 +160,13 @@ const api = {
     },
   },
 
+  profileSearch: {
+    query: (text) => ipcRenderer.invoke('profile-search:query', text),
+    cancel: () => ipcRenderer.invoke('profile-search:cancel'),
+    usage: () => ipcRenderer.invoke('profile-search:usage'),
+    maintain: (action) => ipcRenderer.invoke('profile-search:maintain', action),
+  },
+
   profileBackup: {
     create: () => ipcRenderer.invoke('profile-backup:create'),
     list: () => ipcRenderer.invoke('profile-backup:list'),

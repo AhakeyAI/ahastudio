@@ -91,6 +91,8 @@ export interface TimelineJournalOptions {
   intervalMs?: number;
   maxEntries?: number;
   maxBytes?: number;
+  highWaterBytes?: number;
+  onPressure?: (paused: boolean) => void;
   /** A batch failed; it stays queued and is retried. Called again on each failure. */
   onFailure?: (failure: TimelineJournalFailure) => void;
   /** Writes succeed again after a failure. */
@@ -102,6 +104,7 @@ export interface TimelineJournalStats {
   pendingEntries: number;
   pendingBytes: number;
   peakPendingBytes: number;
+  pauses: number;
   batches: number;
   failures: number;
   lastFailure: TimelineJournalFailure | null;
@@ -146,6 +149,40 @@ export class TimelineJournal {
   private texts: TextEntry[] = [];
   private claims: TimelineAttachmentClaim[] = [];
   private textBytes = 0;
+  private readonly sizes = new Map<string, number>();
+  private rowBytes = 0;
+  private inflightBytes = 0;
+  private paused = false;
+  private readonly drained = new Set<() => void>();
+  private scheduled = false;
+
+  private measure(key: string, value: unknown) {
+    const bytes = JSON.stringify(value).length * 2;
+    this.rowBytes += bytes - (this.sizes.get(key) ?? 0);
+    this.sizes.set(key, bytes);
+  }
+
+  private pendingBytes() { return this.textBytes + this.rowBytes + this.inflightBytes; }
+
+  private pressure() {
+    const bytes = this.pendingBytes();
+    this.stat.peakPendingBytes = Math.max(this.stat.peakPendingBytes, bytes);
+    const high = this.options.highWaterBytes ?? 8 * 1024 * 1024;
+    const pause = !this.stopped && (this.paused ? bytes > high / 2 : bytes >= high);
+    if (this.paused === pause) return;
+    this.paused = pause;
+    if (pause) this.stat.pauses++;
+    else {
+      for (const resume of this.drained) resume();
+      this.drained.clear();
+    }
+    this.options.onPressure?.(pause);
+  }
+
+  /** Async producers wait here. Synchronous drivers use onPressure to pause their pipes. */
+  writable(): Promise<void> {
+    return this.paused ? new Promise(resolve => this.drained.add(resolve)) : Promise.resolve();
+  }
   private timer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private inflight: Promise<void> | null = null;
@@ -157,7 +194,7 @@ export class TimelineJournal {
   private readonly waiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
   private readonly failureListeners = new Set<(failure: TimelineJournalFailure) => void>();
   private readonly recoveredListeners = new Set<(sessionIds: string[]) => void>();
-  private readonly stat: TimelineJournalStats = { pendingEntries: 0, pendingBytes: 0, peakPendingBytes: 0, batches: 0, failures: 0, lastFailure: null };
+  private readonly stat: TimelineJournalStats = { pendingEntries: 0, pendingBytes: 0, peakPendingBytes: 0, pauses: 0, batches: 0, failures: 0, lastFailure: null };
 
   constructor(private readonly options: TimelineJournalOptions) {
     this.port = options.port;
@@ -173,12 +210,14 @@ export class TimelineJournal {
     const pending = this.sessions.get(record.id);
     const next = structuredClone(record);
     this.sessions.set(record.id, pending ? mergeSessionRecords(pending, next) : next);
+    this.measure('s' + record.id, this.sessions.get(record.id));
     this.schedule();
   }
 
   claim(claim: TimelineAttachmentClaim): void {
     if (this.closed) return;
     this.claims.push(claim);
+    this.measure('c' + this.claims.length, claim);
     this.schedule();
   }
 
@@ -188,6 +227,7 @@ export class TimelineJournal {
       turn: (turn, turnMeta?: WorkerTimelineTurnMeta) => {
         if (this.closed) return;
         const key = `${sessionId}\u0000${turn.key}`;
+        this.measure('t' + key, { ...turn, items: undefined });
         const prev = this.turns.get(key);
         this.turns.set(key, {
           sessionId, turn,
@@ -204,6 +244,8 @@ export class TimelineJournal {
         const turnIdentity = turnMeta && 'identity' in turnMeta ? turnMeta.identity : prevTurn?.identity;
         this.turns.set(tKey, { sessionId, turn, ordinal: turnOrdinal, identity: turnIdentity });
         const iKey = `${sessionId}\u0000${turn.key}\u0000${item.id}`;
+        this.measure('i' + iKey, item);
+        if (!prevTurn) this.measure('t' + tKey, { ...turn, items: undefined });
         const prevItem = this.items.get(iKey);
         this.items.set(iKey, {
           sessionId, turnKey: turn.key, item, turn,
@@ -214,8 +256,23 @@ export class TimelineJournal {
       },
       text: (write) => {
         if (this.closed) return;
-        this.texts.push({ ...write, chunks: [...write.chunks], sessionId });
-        this.textBytes += textBytes(write);
+        let start = write.start, offset = write.offset;
+        let chunks: string[] = [], chars = 0;
+        const emit = (truncate: boolean) => {
+          const part = { ...write, chunks, sessionId, start, offset, truncate };
+          this.texts.push(part);
+          this.textBytes += textBytes(part);
+          start += chunks.length;
+          offset += chars;
+          chunks = [];
+          chars = 0;
+        };
+        for (const chunk of write.chunks) {
+          if (chars && (chars + chunk.length) * 2 + 64 > this.maxBytes) emit(false);
+          chunks.push(chunk);
+          chars += chunk.length;
+        }
+        emit(write.truncate);
         this.schedule();
       },
       meta: meta ? (header) => { if (!this.closed) meta(header); } : undefined,
@@ -234,7 +291,7 @@ export class TimelineJournal {
   }
 
   stats(): TimelineJournalStats {
-    return { ...this.stat, pendingEntries: this.entryCount(), pendingBytes: this.textBytes, lastFailure: this.stat.lastFailure && { ...this.stat.lastFailure } };
+    return { ...this.stat, pendingEntries: this.entryCount(), pendingBytes: this.pendingBytes(), lastFailure: this.stat.lastFailure && { ...this.stat.lastFailure } };
   }
 
   get failure(): TimelineJournalFailure | null { return this.failing && { ...this.failing }; }
@@ -278,6 +335,7 @@ export class TimelineJournal {
       }
     }
     this.stopped = true;
+    this.pressure();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -296,8 +354,8 @@ export class TimelineJournal {
   }
 
   private schedule(urgent = false): void {
-    const bytes = this.textBytes;
-    this.stat.peakPendingBytes = Math.max(this.stat.peakPendingBytes, bytes);
+    const bytes = this.textBytes + this.rowBytes;
+    this.pressure();
     if (this.stopped || this.inflight) return;
     if (this.failing && !urgent) return;
     if (urgent || this.entryCount() >= this.maxEntries || bytes >= this.maxBytes) {
@@ -305,7 +363,10 @@ export class TimelineJournal {
       this.timer = null;
       if (this.retryTimer) clearTimeout(this.retryTimer);
       this.retryTimer = null;
-      queueMicrotask(() => this.run());
+      if (!this.scheduled) {
+        this.scheduled = true;
+        queueMicrotask(() => { this.scheduled = false; this.run(); });
+      }
       return;
     }
     if (!this.timer) {
@@ -329,6 +390,7 @@ export class TimelineJournal {
     let bytes = 0;
     // Texts keep their order; turns and items are latest-state and may go in any batch after their session.
     while (this.texts.length && (texts.length === 0 || (budget > 0 && bytes < this.maxBytes))) {
+      if (texts.length && bytes + textBytes(this.texts[0]) > this.maxBytes) break;
       const write = this.texts.shift()!;
       bytes += textBytes(write);
       this.textBytes -= textBytes(write);
@@ -342,12 +404,14 @@ export class TimelineJournal {
       }
     }
     for (const [key, entry] of this.turns) {
-      if (budget-- <= 0) break;
+      if (budget-- <= 0 || (bytes >= this.maxBytes && turns.size)) break;
+      bytes += this.sizes.get('t' + key) ?? 0;
       turns.set(key, entry);
       this.turns.delete(key);
     }
     for (const [key, entry] of this.items) {
-      if (budget-- <= 0 && items.size) break;
+      if ((budget-- <= 0 || bytes >= this.maxBytes) && (items.size || texts.length)) break;
+      bytes += this.sizes.get('i' + key) ?? 0;
       items.set(key, entry);
       this.items.delete(key);
       const turnKey = `${entry.sessionId}\u0000${entry.turnKey}`;
@@ -358,6 +422,10 @@ export class TimelineJournal {
       }
       this.turns.delete(turnKey);
     }
+    // A final status must not reach disk ahead of its still-queued text or items.
+    const unfinished = new Set<string>();
+    for (const row of [...this.texts, ...this.items.values()]) unfinished.add(row.sessionId + '\0' + row.turnKey);
+    this.recount();
     // Keep turns and items in monotonic order even when `texts` pulled a later turn ahead.
     const orderedTurns = [...turns.values()].sort((a, b) =>
       a.sessionId === b.sessionId ? (a.ordinal ?? a.turn.generation) - (b.ordinal ?? b.turn.generation) : 0);
@@ -369,6 +437,12 @@ export class TimelineJournal {
       sessions: [...sessions.values()],
       turns: orderedTurns.map(({ sessionId, turn, ordinal, identity }) => {
         const { items: _items, ...header } = turn;
+        if (unfinished.has(sessionId + '\0' + turn.key)) {
+          this.turns.set(sessionId + '\0' + turn.key, { sessionId, turn, ordinal, identity });
+          this.measure('t' + sessionId + '\0' + turn.key, header);
+          header.status = 'running';
+          header.completedAt = null;
+        }
         return {
           sessionId,
           ...(ordinal === undefined ? {} : { ordinal }),
@@ -404,6 +478,16 @@ export class TimelineJournal {
     this.texts = [...parts.texts, ...this.texts];
     for (const write of parts.texts) this.textBytes += textBytes(write);
     this.claims = [...parts.claims, ...this.claims];
+    this.recount();
+  }
+
+  private recount() {
+    this.sizes.clear();
+    this.rowBytes = 0;
+    for (const [id, row] of this.sessions) this.measure('s' + id, row);
+    for (const [key, row] of this.turns) this.measure('t' + key, { ...row.turn, items: undefined });
+    for (const [key, row] of this.items) this.measure('i' + key, row.item);
+    this.claims.forEach((claim, i) => this.measure('c' + (i + 1), claim));
   }
 
   private run(): void {
@@ -412,7 +496,9 @@ export class TimelineJournal {
       if (!this.inflight && !this.entryCount()) this.settleWaiters();
       return;
     }
+    const prior = this.pendingBytes();
     const { batch, sessionIds, parts } = this.take();
+    this.inflightBytes = Math.max(0, prior - this.pendingBytes());
     this.inflightCount = parts.sessions.size + parts.turns.size + parts.items.size + parts.texts.length + parts.claims.length;
     this.inflight = this.port.writeHistory(batch).then(() => {
       this.stat.batches++;
@@ -448,8 +534,10 @@ export class TimelineJournal {
     }).finally(() => {
       this.inflight = null;
       this.inflightCount = 0;
+      this.inflightBytes = 0;
+      this.pressure();
       if (this.stopped || this.failing) return;
-      if (this.entryCount()) this.schedule(this.waiters.length > 0 || this.entryCount() >= this.maxEntries || this.textBytes >= this.maxBytes);
+      if (this.entryCount()) this.schedule(this.waiters.length > 0 || this.entryCount() >= this.maxEntries || this.textBytes + this.rowBytes >= this.maxBytes || this.paused);
       else this.settleWaiters();
     });
   }

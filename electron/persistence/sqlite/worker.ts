@@ -28,11 +28,12 @@ function execute(cmd: Command) {
 
 // Serialize even asynchronous backup requests with respect to close and subsequent writes.
 let tail = Promise.resolve();
-port.on('message', ({ id, cmd }: { id: number; cmd: Command }) => {
+port.on('message', ({ id, cmd, sent }: { id: number; cmd: Command; sent?: number }) => {
   tail = tail.then(async () => {
     try {
+      const waitMs = sent === undefined ? undefined : performance.now() - sent;
       const value = await execute(cmd);
-      port.postMessage({ id, value });
+      port.postMessage({ id, value, waitMs });
     } catch (err) {
       port.postMessage({ id, error: describeError(err) });
     } finally {

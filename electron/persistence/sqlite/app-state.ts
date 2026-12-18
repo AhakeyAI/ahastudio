@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkIntegrity, connect, immediate } from './kernel.js';
 import { describeError, StorageError } from './errors.js';
@@ -50,6 +50,14 @@ export function verifyAppTables(db: DatabaseSync) {
   }
 }
 
+function clearModels(root: string) {
+  const dir = join(root, 'caches');
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const suffix of ['-wal', '-shm', '-journal', '']) {
+    runFileOperationWithWindowsRetry(() => rmSync(join(dir, 'model-catalog.db' + suffix), { force: true }));
+  }
+}
+
 function modelCache<T>(root: string, use: (db: DatabaseSync) => T) {
   const dir = join(root, 'caches');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -73,9 +81,7 @@ function modelCache<T>(root: string, use: (db: DatabaseSync) => T) {
   catch (error) {
     if (describeError(error).code !== 'CORRUPT' && !(error instanceof SyntaxError)) throw error;
     // Only this disposable cache may be rebuilt, after closing its only connection.
-    for (const suffix of ['-wal', '-shm', '-journal', '']) {
-      runFileOperationWithWindowsRetry(() => rmSync(path + suffix, { force: true }));
-    }
+    clearModels(root);
     return run();
   }
 }
@@ -204,6 +210,7 @@ export function appRepository(db: DatabaseSync, root: string) {
     recoverTidy({ now, message }: { now: number; message: string }) {
       db.prepare('UPDATE memory_tidy_up_runs SET ended_at=?,error=? WHERE ended_at IS NULL').run(now, message);
     },
+    clearModels() { clearModels(root); },
     readModels(): Record<string, unknown> {
       try { return modelCache(root, cache => {
         checkIntegrity(cache);
@@ -211,6 +218,8 @@ export function appRepository(db: DatabaseSync, root: string) {
       }); } catch { return {}; }
     },
     saveModels({ provider, models }: { provider: string; models: unknown[] }) {
+      const space = statfsSync(root);
+      if (space.bavail * space.bsize < 256 * 1024 * 1024) return;
       modelCache(root, cache => { cache.prepare('INSERT OR REPLACE INTO models VALUES (?,?)').run(provider, JSON.stringify(models)); });
     },
   };

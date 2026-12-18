@@ -14,6 +14,8 @@ import { RESTORE_MARKER } from './runtime-delivery.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
 
+import { createSearchChanges, verifySearchChanges } from './search-changes.js';
+
 const version = 1;
 
 function initialize(tmp: string, meta: Manifest, kind: Kind) {
@@ -30,6 +32,7 @@ function initialize(tmp: string, meta: Manifest, kind: Kind) {
       // Orchestration tables first: agent_sessions references workstreams.
       if (kind === 'runtime') createOrchestrationTables(db);
       if (kind === 'runtime') createRuntimeTables(db);
+      createSearchChanges(db, kind);
       db.exec(`PRAGMA user_version=${version}`);
     });
     checkIntegrity(db);
@@ -53,6 +56,7 @@ function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
     verifyRuntimeTables(db);
     if (!db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) throw new StorageError('CORRUPT', 'Default workstream missing');
   }
+  verifySearchChanges(db, kind);
   return v;
 }
 

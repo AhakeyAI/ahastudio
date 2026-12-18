@@ -1,3 +1,5 @@
+import { startSearch, type SearchOptions, type SearchPort } from './search-client.js';
+export type { SearchPort, StorageUsage, SearchResult } from './search-client.js';
 import { Worker } from 'node:worker_threads';
 import { StorageError } from './errors.js';
 import type { Command } from './worker.js';
@@ -16,14 +18,50 @@ export type {
 } from './runtime-orchestration.js';
 export type { DeliveryRecoveryReport, OutboxIntentInput, OutboxRecord, ReceiptRecord, WakeRecord } from './runtime-delivery.js';
 
+type Domain = 'app-state' | 'runtime';
+type Access = { domain: Domain; write: boolean };
+
+// Only an acknowledged authority write can lift a transient suspension. A model
+// cache update, a successful read or a write to the other file proves nothing.
+const appWrites = new Set<keyof AppState>([
+  'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
+  'beginFile', 'finishFile', 'saveTidy', 'recoverTidy',
+]);
+const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
+const orchestrationWrites = new Set<keyof OrchestrationState>([
+  'commitRuntime', 'recoverRuntime', 'updateRepo', 'discardUnstartedAgent', 'setSwarmBinding',
+  'createWorkstream', 'updateWorkstream', 'deleteWorkstream', 'bindRepo', 'unbindRepo', 'setActiveWorkstream',
+  'createAgent', 'updateAgent', 'markOutcomeUnknown', 'issueOutcomeInspection', 'clearOutcomeUnknown',
+  'archiveAgent', 'restoreAgent', 'createSwarm', 'updateSwarm', 'createTask', 'updateTask', 'deleteTask',
+  'appendBoardEvent', 'enqueueAskUser', 'settleAskUser', 'beginSharedWrite', 'finishSharedWrite',
+  'abortSharedWrite', 'observeSharedEdit', 'addSharedComment', 'resolveSharedComment',
+  'claimMutation', 'settleMutation', 'pruneReceipts', 'recordWake', 'claimWakes', 'settleWakes',
+  'confirmWakes', 'dropWakes', 'beginOutbox', 'claimOutbox', 'settleOutbox', 'resolveOutboxReview',
+  'recoverDelivery', 'sweepDelivery',
+]);
+
+function authorityAccess(cmd: Command): Access | undefined {
+  switch (cmd.type) {
+    case 'application':
+      if (['readModels', 'saveModels', 'clearModels'].includes(cmd.call.method)) return;
+      return { domain: 'app-state', write: appWrites.has(cmd.call.method) };
+    case 'runtime': return { domain: 'runtime', write: historyWrites.has(cmd.call.method) };
+    case 'orchestration': return { domain: 'runtime', write: orchestrationWrites.has(cmd.call.method) };
+  }
+}
+
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
   const worker = new Worker(new URL('./worker.js', import.meta.url));
-  const pending = new Map<number, { type: Command['type']; resolve(value: unknown): void; reject(error: Error): void }>();
+  const unavailable = new Map<Domain, 'transient' | 'corrupt'>();
+  const pending = new Map<number, { type: Command['type']; access?: Access; resolve(value: unknown): void; reject(error: Error): void }>();
+  let search: SearchPort | undefined;
+  let onWait: ((type: Command['type'], ms: number) => void) | undefined;
   let next = 0;
   let failure: Error | undefined;
   let closing: Promise<void> | undefined;
   function fail(err: Error) {
+    void search?.close();
     failure ??= err;
     for (const request of pending.values()) request.reject(failure);
     pending.clear();
@@ -35,24 +73,36 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     }
     resolve();
   }));
-  worker.on('message', ({ id, value, error }) => {
+  worker.on('message', ({ id, value, error, waitMs }) => {
     const request = pending.get(id);
     pending.delete(id);
+    if (request?.access) {
+      const { domain, write } = request.access;
+      const paused = unavailable.size > 0;
+      if (error?.code === 'CORRUPT') unavailable.set(domain, 'corrupt');
+      else if (write && unavailable.get(domain) !== 'corrupt') {
+        if (!error) unavailable.delete(domain);
+        else if (['DISK_FULL', 'IO', 'PERMISSION'].includes(error.code)) unavailable.set(domain, 'transient');
+      }
+      if (paused !== (unavailable.size > 0)) void search?.pause(!paused).catch(() => {});
+    }
+    if (request && waitMs !== undefined) onWait?.(request.type, waitMs);
     if (error) request?.reject(Object.assign(new StorageError(error.code, error.message), error));
     else request?.resolve(value);
   });
   function send<T>(cmd: Command): Promise<T> {
-    if (failure || closing) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
+    if (failure || (closing && cmd.type !== 'close')) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
     return new Promise((resolve, reject) => {
       const id = ++next;
-      pending.set(id, { type: cmd.type, resolve: value => resolve(value as T), reject });
-      try { worker.postMessage({ id, cmd }); }
+      pending.set(id, { type: cmd.type, access: authorityAccess(cmd), resolve: value => resolve(value as T), reject });
+      try { worker.postMessage({ id, cmd, sent: onWait ? performance.now() : undefined }); }
       catch (err) { pending.delete(id); reject(err); }
     });
   }
   function close(timeoutMs = 10_000) {
     if (closing) return closing;
-    const drain = send<void>({ type: 'close' }).finally(() => exited);
+    // Keep the exclusive Profile lock until the last search handle has exited.
+    const drain = (search ? search.close().then(() => send<void>({ type: 'close' })) : send<void>({ type: 'close' })).finally(() => exited);
     let timer: NodeJS.Timeout;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -79,7 +129,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),
       beginFile: operation('beginFile'), finishFile: operation('finishFile'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
-      readModels: operation('readModels'), saveModels: operation('saveModels'),
+      clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),
     };
     const runtimeOperation = <K extends keyof HistoryState>(method: K) => (...args: Parameters<HistoryState[K]>) =>
       send<Awaited<ReturnType<HistoryState[K]>>>({ type: 'runtime', call: { method, args } as HistoryCall });
@@ -133,6 +183,15 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     };
     return {
       ...info, close, appState, history, orchestration,
+      observeQueue(listener?: typeof onWait) { onWait = listener; },
+      startSearch(options: Partial<Omit<SearchOptions, 'root' | 'profile'>> = {}) {
+        if (closing || failure || info.readOnly) throw new StorageError('READ_ONLY', 'Profile unavailable');
+        if (!search) {
+          search = startSearch({ secrets: [], ...options, root: directory, profile: info.profileId });
+          if (unavailable.size) void search.pause(true).catch(() => {});
+        }
+        return search;
+      },
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
       snapshotReferences: (source: string) => send<ReturnType<Profile['snapshotReferences']>>({ type: 'snapshotReferences', source }),

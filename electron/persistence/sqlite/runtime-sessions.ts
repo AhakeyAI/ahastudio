@@ -71,7 +71,7 @@ export function createRuntimeTables(db: DatabaseSync) {
     CREATE TABLE agent_provider_identities(session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
       epoch INTEGER NOT NULL, provider TEXT NOT NULL, account_scope TEXT NOT NULL, thread_id TEXT NOT NULL,
       bound_at INTEGER NOT NULL, superseded_at INTEGER, PRIMARY KEY(session_id, epoch)) STRICT;
-    CREATE INDEX provider_thread ON agent_provider_identities(provider, account_scope, thread_id);
+    CREATE INDEX provider_thread ON agent_provider_identities(provider, account_scope, thread_id, bound_at);
     CREATE TABLE session_turns(session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE, turn_key TEXT NOT NULL,
       ordinal INTEGER NOT NULL, epoch INTEGER NOT NULL, dispatch_id TEXT NOT NULL, turn_id TEXT, generation INTEGER NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('running','completed','interrupted','failed')),

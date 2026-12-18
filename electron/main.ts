@@ -32,12 +32,14 @@ import {
   getAgentPermissions,
   getSettings,
   installSettings,
-  settingsSettled,
+  settingsSettled, searchSecrets, observeSearchSecrets,
   normalizeOrchestrationSettings,
 } from './store.js';
 import { installWorkspaceState } from './persistence/workspace-state-store.js';
 import { openProfile } from './persistence/sqlite/client.js';
 import { applyPendingRestore, createProfileBackup, listBackups, prepareRestore, requestRestore, type BackupGeneration } from './persistence/profile-backup.js';
+import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
+import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -459,7 +461,11 @@ async function startPreview() {
   const sessionHistory = profile.history;
   // A turn still running in storage can never finish now: it is marked interrupted before anything reads it.
   await sessionHistory.recoverHistory({ now: Date.now() });
-  const timelineJournal = new TimelineJournal({ port: sessionHistory });
+  let stoppingAgents = false;
+  const timelineJournal = new TimelineJournal({
+    port: sessionHistory,
+    onPressure: paused => { if (!stoppingAgents) setAgentOutputPaused(paused); },
+  });
   const [directSessionRows, workstreamAgentRows, swarmMemberRows] = await Promise.all([
     sessionHistory.historySessions({ kind: 'direct' }),
     sessionHistory.historySessions({ kind: 'workstream-agent', includeClosed: true }),
@@ -1045,6 +1051,17 @@ async function startPreview() {
   const backupsRoot = join(profileRoot, 'backups');
   const summary = (g: BackupGeneration) => ({ id: g.id, createdAt: g.manifest.createdAt, complete: g.manifest.complete,
     assets: g.manifest.assets.length, missing: g.manifest.missing });
+  // The optional index never participates in the startup or durability barrier.
+  let disposeSearch = () => {};
+  try {
+    const search = profile.startSearch({ secrets: searchSecrets() });
+    observeSearchSecrets(values => { void search.secrets(values).catch(() => {}); });
+    const unregister = registerProfileSearchIpc({
+      isPersonSender: id => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+      search, clearModels: db.clearModels,
+    });
+    disposeSearch = () => { observeSearchSecrets(undefined); unregister(); };
+  } catch { console.warn('[search] 搜索不可用，业务存储仍可正常使用。'); }
   const disposeProfileBackup = registerProfileBackupIpc({
     isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     create: async () => summary(await createProfileBackup(profile, {
@@ -1087,7 +1104,12 @@ async function startPreview() {
     resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
   });
   stopPlatform = () => {
+    // Interrupt acknowledgements share stdout with streamed output. Keep the pipes
+    // flowing even if final journal writes cross the high water mark again.
+    stoppingAgents = true;
+    setAgentOutputPaused(false);
     stopReceiptRetention();
+    disposeSearch();
     disposeProfileBackup();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
