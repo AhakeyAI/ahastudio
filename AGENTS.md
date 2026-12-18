@@ -174,7 +174,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
   `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
-  History row; 10 failures in a row turn the schedule off. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
+  History row; 10 failures in a row turn the schedule off; Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
+  Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream
+  task or task-less completed Swarm to `memory/journal/YYYY-MM.md`, catching up after restart (`journal-state.json`). `memory-watcher.ts`
+  watches the memory files so outside edits land in History and the panel at once; a change made during a running conversation turn
+  waits for that turn's end (`AutoMemory` `turnSince`). `memory-turn-end.ts` runs at a conversation's turn end only when its tool items
+  reached the memory file (`AgentSessionManager` `onTurnEnded`): puts back lost facts, keeps out re-added lines, records `chat` / `kept` rows. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
   MEMORY.md (`memory-legacy-import.ts`, marker `legacy-brain-imported.json`) and never written. IPC `memory:*` in
   `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
   (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine}.tsx`,

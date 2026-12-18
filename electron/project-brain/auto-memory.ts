@@ -2,6 +2,7 @@
 // at once with no approval queue. Every change runs through the record (one queue per memory, guarded
 // writes) and lands as one row in a history kept outside the memory folder, so any change can be undone.
 // Undated lines and the person's rule/preference/decision lines are never removed by an agent.
+import { statSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -42,6 +43,9 @@ export interface AutoMemoryOptions {
   fs?: MemoryFilesystem
   now?: () => number
   secrets?: () => readonly string[]
+  /** When the earliest turn still running that may write `key` started, null for none. An outside
+   *  change made since then waits for that turn's end, which attributes what the turn wrote first. */
+  turnSince?: (key: MemoryKey) => number | null
 }
 
 export class AutoMemory {
@@ -49,12 +53,14 @@ export class AutoMemory {
   readonly fs: MemoryFilesystem
   private readonly now: () => number
   private readonly secrets: () => readonly string[]
+  private readonly turnSince: (key: MemoryKey) => number | null
   private readonly ensured = new Map<string, Promise<void>>()
 
   constructor(private readonly root: string, options: AutoMemoryOptions = {}) {
     this.fs = options.fs ?? nodeMemoryFilesystem
     this.now = options.now ?? Date.now
     this.secrets = options.secrets ?? (() => [])
+    this.turnSince = options.turnSince ?? (() => null)
     const history = createMemoryHistory(memoryHistoryFiles(key => this.paths(key).history), { now: this.now, secrets: this.secrets })
     this.record = createMemoryRecord(this.fs, history)
   }
@@ -212,17 +218,28 @@ export class AutoMemory {
   }
 
   /** The file as read now, when it differs from the record: an edit made outside the host (the
-   *  person's editor), recorded as the person's change so History shows it and Undo can revert it. */
-  noteOutside(key: MemoryKey, text: string) {
+   *  person's editor), recorded as the person's change so History shows it and Undo can revert it.
+   *  True when there is nothing new, false while a running turn may have made it (ask again after
+   *  that turn ends), else settles once recorded. */
+  noteOutside(key: MemoryKey, text: string): boolean | Promise<void> {
     const known = this.record.text(key)
-    if (known === null) { this.record.started(key, text); return }
-    if (known === text) return
-    void this.record.after(key, async record => {
+    if (known === null) { this.record.started(key, text); return true }
+    if (known === text) return true
+    if (this.madeInTurn(key)) return false
+    return this.record.after(key, async record => {
       if (record === null || record === text) return undefined
       if (await this.fs.readText(this.paths(key).file) !== text) return undefined
       this.record.noted(key, { kind: 'person' }, memoryChange(record, text))
       return text
     }).catch(() => {})
+  }
+
+  /** Whether the file changed after a running turn on it began; one changed earlier (while the app
+   *  was closed, or before the turn) is no turn's and is recorded at once. */
+  private madeInTurn(key: MemoryKey): boolean {
+    const since = this.turnSince(key)
+    if (since === null) return false
+    try { return statSync(this.paths(key).file).mtimeMs >= since - 1_000 } catch { return false }
   }
 
   history(key: MemoryKey): Promise<MemoryHistoryRow[]> {

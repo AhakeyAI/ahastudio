@@ -1173,7 +1173,7 @@ export interface OrchestrationSettings {
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
   autoMemoryEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
-  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' };
+  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
 }
 
 export interface PermissionPolicySettings {
@@ -1188,7 +1188,7 @@ export interface OrchestrationSettingsPatch {
   swarmAutoCleanup?: boolean;
   workstreamsEnabled?: boolean;
   autoMemoryEnabled?: boolean;
-  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
+  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
