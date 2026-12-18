@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { waitForProcessExit } from './agent-session-driver.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   readTimelinePage, type TimelineHistoryPort, type TimelineJournal, type TimelineJournalFailure, type TimelineSessionRecord, type TimelineSessionRow,
 } from '../agent-runtime/timeline-journal.js';
 import {
-  driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
+  driverCapabilities, normalizeDriverId, supportedPermission, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
 import {
   planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
@@ -242,8 +243,8 @@ export interface AgentSessionManagerDependencies {
   onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
-  /** Whether Workstreams are on now; off ignores Workstream roles so stored sessions fall back to plain S2. */
-  workstreamsEnabled?: () => boolean;
+  /** Fence the Orchestrator running marker and policy before dispatch. */
+  flushOrchestration?: (workstreamId: string, dispatchOrchestrator?: boolean) => Promise<void>;
   /** The Workstream a new or adopted session belongs to when none is given (D1: the active one). */
   defaultWorkstreamId?: () => string | null;
   /** Pre-Workstream `agent-sessions.json`: read once, only when `storageFile` does not exist yet; never written. */
@@ -328,6 +329,7 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
  */
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
+  private readonly openingTerminal = new Set<string>();
   // Only the latest saved set retains detached archives. Session metadata is always read live.
   private archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
@@ -640,11 +642,11 @@ export class AgentSessionManager {
     if (info.queued.length >= MAX_QUEUED_MESSAGES) return { ok: false, error: `最多排队 ${MAX_QUEUED_MESSAGES} 条消息` };
     info.queued.push({
       id: `q_${randomUUID().replace(/-/g, '').slice(0, 12)}`, text, attachments: [...(input.attachments ?? [])],
-      ...(input.model !== undefined ? { model: input.model } : {}),
-      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.model === undefined ? {} : { model: input.model }),
+      ...(input.effort === undefined ? {} : { effort: input.effort }),
       ...(input.policy ? { policy: input.policy } : {}),
       ...(input.permission ? { permission: { ...input.permission } } : {}),
-      ...(input.network !== undefined ? { network: input.network } : {}),
+      ...(input.network === undefined ? {} : { network: input.network }),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.hostComposed ? { hostComposed: true } : {}),
       queuedAt: input.submittedAt ?? this.now(),
@@ -853,7 +855,8 @@ export class AgentSessionManager {
     const pending = session.brainPending;
     const briefing = rollover || Boolean(armedPrefix) || pending === 'compact';
     const firstPerson = pending === 'first' && !origin && !display?.commandKind;
-    const budget = briefing ? { kind: 'rollover' as const } : firstPerson ? { kind: 'first' as const } : null;
+    const firstBudget = firstPerson ? { kind: 'first' as const } : null;
+    const budget = briefing ? { kind: 'rollover' as const } : firstBudget;
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
@@ -865,7 +868,7 @@ export class AgentSessionManager {
       info.status = 'starting';
       this.sessionsChanged();
       const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, delivery: exposure,
+        target: { kind: 'session', id: info.id }, text: prefix ? `${text}\n${prefix}` : text, budget, delivery: exposure,
         hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
       });
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
@@ -893,8 +896,8 @@ export class AgentSessionManager {
     const proposes = Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
     const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
     if (distill) memory += BRAIN_DISTILL_NOTE;
-    const providerPrompt = rollover ? text + memory
-      : (prefix ? prefix + memory + '\n\n' : memory) + text;
+    const preamble = prefix ? `${prefix}${memory}\n\n` : memory;
+    const providerPrompt = rollover ? text + memory : preamble + text;
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
@@ -903,6 +906,7 @@ export class AgentSessionManager {
       info.permission = nextPermission;
       info.policy = toLegacySessionPolicy(nextPermission.permissionMode, nextPermission.readOnly);
     }
+    const dispatchPermission = info.permission;
     const permissionChanged = nextPermission !== null && !samePermissionState(nextPermission, previousPermission);
     const runningPermission = driver.runningPermissionMode?.() ?? info.effectivePermission ?? null;
     const needsPermissionSync = permissionChanged || (runningPermission !== null && (
@@ -923,10 +927,15 @@ export class AgentSessionManager {
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
     this.sessionsChanged();
-    const settle = exposure.begin?.();
-    const delivery = await startTurnClassified(driver, {
+    const refusal = info.workstreamId && this.deps.flushOrchestration
+      ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
+    if (this.sessions.get(info.id) !== session || session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) {
+      return { status: 'not_accepted', reason: '会话已停止' };
+    }
+    const settle = refusal ? undefined : exposure.begin?.();
+    const delivery: TurnDelivery = refusal ?? await startTurnClassified(driver, {
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
-      effort: input.effort !== undefined ? input.effort : info.effort,
+      effort: input.effort === undefined ? info.effort : input.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
@@ -944,13 +953,13 @@ export class AgentSessionManager {
       if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
       if (driver.sessionId) info.providerSessionId = driver.sessionId;
       if (driver.runningPermissionMode) info.effectivePermission = driver.runningPermissionMode();
-      if (driver.provider !== 'codex') {
+      if (driver.provider === 'codex') {
+        if (input.model) info.model = input.model;
+        if (input.effort !== undefined) info.effort = input.effort;
+      } else {
         if (input.model) info.model = driver.effectiveModel ?? input.model;
         if (driver.effectiveEffort !== undefined) info.effort = driver.effectiveEffort;
         else if (input.effort !== undefined) info.effort = input.effort;
-      } else {
-        if (input.model) info.model = input.model;
-        if (input.effort !== undefined) info.effort = input.effort;
       }
       if (input.network !== undefined) info.network = input.network;
       timeline.setMeta({
@@ -959,8 +968,11 @@ export class AgentSessionManager {
       });
     } else {
       if (budget && delivery.status === 'not_accepted') session.brainPending = pending;
-      info.policy = previousPolicy;
-      info.permission = previousPermission;
+      // A newer person selection during the commit barrier must survive a refused dispatch.
+      if (info.permission === dispatchPermission) {
+        info.policy = previousPolicy;
+        info.permission = previousPermission;
+      }
       timeline.endActiveTurn('failed', delivery.reason);
       // Unknown acceptance leaves the provider thread in an unknown state; do not send into it again.
       if (delivery.status === 'unknown_acceptance') {
@@ -976,6 +988,20 @@ export class AgentSessionManager {
     return delivery;
   }
 
+  private async dispatchRefusal(session: Session, owner: string, key: string): Promise<TurnDelivery | null> {
+    const permission = { ...session.info.permission };
+    try {
+      await this.deps.flushOrchestration!(owner, session.info.sessionRole === 'orchestrator');
+    } catch (error) {
+      return { status: 'not_accepted', reason: String(error) };
+    }
+    if (this.disposing || session.timeline.activeTurn?.dispatchId !== key || session.info.workstreamId !== owner ||
+        !samePermissionState(permission, session.info.permission)) {
+      return { status: 'not_accepted', reason: '工作流状态或权限已变化，请重试。' };
+    }
+    return null;
+  }
+
   private async startCompactTurn(session: Session, origin?: 'system'): Promise<TurnDelivery> {
     const { info, timeline } = session;
     const driver = session.driver!;
@@ -988,7 +1014,10 @@ export class AgentSessionManager {
     info.contextUsage = null;
     timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact', ...(origin ? { origin } : {}) });
     this.sessionsChanged();
-    const delivery = await driver.compactThread!(turnKey);
+    const refusal = info.workstreamId && this.deps.flushOrchestration
+      ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
+    if (session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) return { status: 'not_accepted', reason: '会话已停止' };
+    const delivery = refusal ?? await driver.compactThread!(turnKey);
     if (delivery.status !== 'accepted') {
       if (delivery.status === 'not_accepted' && info.contextUsage === null) info.contextUsage = previousUsage;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -1517,7 +1546,7 @@ export class AgentSessionManager {
     const pending = session?.requests.get(requestId);
     if (!session || !pending || pending.request.kind !== 'approval') return false;
     this.settleRequest(session, requestId, allow ? 'approved' : 'denied', reason ?? null);
-    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason !== undefined ? { reason } : {}) });
+    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason === undefined ? {} : { reason }) });
     return true;
   }
 
@@ -1541,12 +1570,18 @@ export class AgentSessionManager {
    * Ends the session and removes it from the list. Durable history keeps its record as closed
    * (its attachment claims are released); without durable history its saved state is forgotten.
    */
-  async close(id: string): Promise<void> {
+  async close(id: string, options: { requireExit?: boolean } = {}): Promise<void> {
     const session = this.sessions.get(id);
     if (!session) return;
-    this.sessions.delete(id);
+    if (this.openingTerminal.has(id) || (options.requireExit && session.info.handoff)) throw new Error('终端仍持有会话');
+    session.generation++;
     session.preparingBrain?.abort();
-    await session.driver?.close(true);
+    const driver = session.driver;
+    await driver?.close(true);
+    if (options.requireExit && driver && (!await waitForProcessExit(driver) || (session.driver && session.driver !== driver))) {
+      throw new Error('Orchestrator 进程尚未确认退出');
+    }
+    this.sessions.delete(id);
     if (this.journal) {
       session.timeline.flushHistory();
       this.recordSession(session, this.now());
@@ -1661,15 +1696,24 @@ export class AgentSessionManager {
     const args = [...resumeArgs, ...permissionLaunch.args];
     const driver = session.driver;
     session.generation++;
-    session.driver = null;
+    this.openingTerminal.add(id);
     info.handoff = { ptyId: null, at: this.now() };
     info.status = 'suspended';
     info.error = null;
     if (info.queued.length) info.queuePaused = true;
     session.timeline.setMeta({ alive: false });
     this.sessionsChanged();
-    // Wait for the process to be gone before the terminal opens the same conversation.
-    await driver?.close();
+    // Neither a closed transport nor a timed-out close is evidence of OS exit. Keep the
+    // handoff lock through terminal.open and reject reclaim until the pane has been bound.
+    try {
+      await driver?.close();
+      if (driver && !await waitForProcessExit(driver)) throw new Error('原会话进程尚未确认退出');
+      session.driver = null;
+      await this.journal?.flush();
+    } catch (error) {
+      this.openingTerminal.delete(id);
+      return { ok: false, error: String(error) };
+    }
     return { ok: true, cliId: info.provider, args, cwd: info.cwd, notice: permissionLaunch.notice };
   }
 
@@ -1677,9 +1721,15 @@ export class AgentSessionManager {
   bindHandoff(id: string, ptyId: string): boolean {
     const handoff = this.sessions.get(id)?.info.handoff;
     if (!handoff || handoff.ptyId) return false;
+    this.openingTerminal.delete(id);
     handoff.ptyId = ptyId;
     this.sessionsChanged();
     return true;
+  }
+
+  /** Only the host knows that terminal.open failed without starting a pane. */
+  cancelTerminalOpen(id: string): void {
+    if (this.openingTerminal.delete(id)) this.reclaim(id, () => false);
   }
 
   /** Takes the conversation back once the terminal stopped writing to it; the next message resumes it here. */
@@ -1688,9 +1738,13 @@ export class AgentSessionManager {
     if (!session) return { ok: false, error: '会话不存在' };
     const { handoff } = session.info;
     if (!handoff) return { ok: true };
+    if (this.openingTerminal.has(id) || (session.driver && !session.driver.processExited)) {
+      return { ok: false, error: '终端交接未完成或原会话进程尚未确认退出' };
+    }
     if (handoff.ptyId && isPtyAlive(handoff.ptyId)) {
       return { ok: false, error: '终端里的会话还在运行：请先退出该 CLI 或关闭终端，再回到这里' };
     }
+    session.driver = null;
     session.info.handoff = null;
     session.info.status = 'suspended';
     this.sessionsChanged();
@@ -1712,17 +1766,18 @@ export class AgentSessionManager {
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
     try {
+      if (info.workstreamId && this.deps.flushOrchestration) {
+        await this.deps.flushOrchestration(info.workstreamId);
+        if (this.disposing || session.generation !== generation || this.sessions.get(info.id) !== session) return;
+      }
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
-      const developerInstructions = workstreamId
-        ? this.deps.workstreamInstructions!(info.id, workstreamId)
-        : swarmId
-        ? this.deps.swarmInstructions!(info.id, swarmId)
-        : lobby
-          ? this.deps.swarmLobbyInstructions?.(info.id)
-          : undefined;
+      let developerInstructions: string | undefined;
+      if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
+      else if (swarmId) developerInstructions = this.deps.swarmInstructions!(info.id, swarmId);
+      else if (lobby) developerInstructions = this.deps.swarmLobbyInstructions?.(info.id);
       const events = this.eventsFor(session, generation);
       session.events = events;
       const driver = this.deps.launch(info.id, info.cwd, events, {
@@ -1743,7 +1798,8 @@ export class AgentSessionManager {
       const openedId = await driver.open({
         cwd: info.cwd, model: info.model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
-        ...(rejoin ? { effort: info.effort, restoreSavedEffort: !explicitEffort } : info.effort ? { effort: info.effort } : {}),
+        ...(rejoin || info.effort ? { effort: info.effort } : {}),
+        ...(rejoin ? { restoreSavedEffort: !explicitEffort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
@@ -1788,7 +1844,7 @@ export class AgentSessionManager {
   }
 
   private workstreamsOn(): boolean {
-    return Boolean(this.deps.workstreamInstructions) && this.deps.workstreamsEnabled?.() !== false;
+    return Boolean(this.deps.workstreamInstructions);
   }
 
   /** The Workstream this session orchestrates, or null (not an Orchestrator, or Workstreams are off). */
@@ -1862,9 +1918,9 @@ export class AgentSessionManager {
         }
         if (timeline.activeTurn?.commandKind === 'compact') info.contextUsage = null;
         else session.regularTurns++;
-        const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
-          ? 'interrupted'
-          : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
+        let turnStatus: 'completed' | 'interrupted' | 'failed' = 'failed';
+        if (result.stopReason === 'interrupted') turnStatus = 'interrupted';
+        else if (result.stopReason === 'completed' && !result.error) turnStatus = 'completed';
         if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
           session.brainPending = 'compact';
         }
@@ -1917,7 +1973,8 @@ export class AgentSessionManager {
         timeline.endActiveTurn(expected ? 'interrupted' : 'failed', reason);
         timeline.setMeta({ alive: false });
         if (info.status !== 'failed') {
-          info.status = this.disposing && info.providerSessionId ? 'suspended' : expected ? 'closed' : 'failed';
+          const stopped = expected ? 'closed' : 'failed';
+          info.status = this.disposing && info.providerSessionId ? 'suspended' : stopped;
           if (info.status === 'failed') info.error ??= reason;
         }
         if (info.queued.length) info.queuePaused = true;
@@ -2003,14 +2060,13 @@ export class AgentSessionManager {
   }
 
   private restoreInfo(rest: SavedInfo): AgentSessionInfo {
-    const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
-      ? rest.sessionRole
-      // Files from the first W2a build marked only Orchestrators with a workstreamId.
-      : typeof rest.workstreamId === 'string' ? 'orchestrator' : null;
+    // Ownership alone never grants Orchestrator privileges to a restored conversation.
+    const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' ? rest.sessionRole : 'standalone';
     const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
     // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
     const provider = normalizeDriverId(rest.provider);
     const capabilities = driverCapabilities(provider);
+    const supportedRole = role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role;
     const handoff = rest.handoff && typeof rest.handoff.at === 'number'
       ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
       : null;
@@ -2019,7 +2075,7 @@ export class AgentSessionManager {
       network: capabilities.network && rest.network === true,
       swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
       workstreamId: owner,
-      sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
+      sessionRole: owner ? supportedRole : null,
       status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
     };
   }
@@ -2080,7 +2136,7 @@ export class AgentSessionManager {
     const record: TimelineSessionRecord = {
       id: info.id, kind: 'direct', workstreamId: info.workstreamId ?? null, agentId: null, swarmId: info.swarmId ?? null,
       cliId: info.provider, providerThreadId: info.providerSessionId, createdAt: info.createdAt, updatedAt: this.now(),
-      ...(closedAt ? { closedAt } : {}), payload: payload as unknown as Record<string, unknown>,
+      ...(closedAt ? { closedAt } : {}), payload: { ...payload },
     };
     return { record, key: JSON.stringify([payload, closedAt ?? null]) };
   }

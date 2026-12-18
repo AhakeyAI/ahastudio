@@ -1,6 +1,5 @@
-import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
-import type { SwarmGrantRequest, SwarmMemberRoleKind, SwarmMemberState, SwarmSession } from '../swarm/swarm-types.js';
+import type { SwarmGrantRequest, SwarmMemberRoleKind, SwarmMemberState } from '../swarm/swarm-types.js';
 import type { GitIntegrationRecord, GitPendingAction } from '../agent-runtime/git-delivery-tools.js';
 import type { GitDeliveryCeiling, GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
 import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
@@ -61,7 +60,7 @@ export interface Workstream {
   orchestratorAgentId: string;
   /** Fixed Orchestrator working directory; never drifts with sidebar repo switches (D6). */
   orchestratorCwd: string;
-  /** Nested SwarmSession ids (records live in swarm-state.json). */
+  /** Nested SwarmSession ids (excludes plain conversation Swarms). */
   swarmSessionIds: string[];
   autonomy: WorkstreamAutonomyConfig;
   /** Monotonic counter for TASK-1, TASK-2, ... */
@@ -168,7 +167,7 @@ export interface WorkstreamAgent {
   updatedAt: string;
 }
 
-/** First-class task; `workstreams/<wsId>/tasks/<taskId>/task.json` is its only source of truth. */
+/** First-class task backed by a versioned runtime.db row. */
 export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
 
 export type WorkstreamTaskLink =
@@ -367,24 +366,6 @@ export interface WorkstreamBoardEvent {
   /** `swarm-post` events written since P2 carry the whole post; older projections only the summary. */
   post?: WorkstreamBoardPost;
   createdAt: string;
-}
-
-/** Persisted shape of `workstreams/index.json`. */
-export interface WorkstreamIndexState {
-  version: number;
-  workstreamIds: string[];
-  activeWorkstreamId: string | null;
-  defaultWorkstreamId: string | null;
-}
-
-/** Persisted shape of `workstreams/<id>/workstream.json`. */
-export interface WorkstreamPersistedState {
-  version: number;
-  workstream: Workstream;
-  agents: WorkstreamAgent[];
-  askUserQueue: AskUserQueueItem[];
-  /** Swarms this Workstream owns (schema v2): nested ones and those of its plain conversations. */
-  swarms?: SwarmSession[];
 }
 
 export type WorkstreamErrorCode =

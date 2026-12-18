@@ -12,8 +12,8 @@ Swarm 2.0. Plain CSS, no Tailwind. UI text is Chinese; code comments are English
 | `npm run typecheck` | Renderer (`tsconfig.json`), main process (`tsconfig.electron.json`), and `check:arch` |
 | `npm run build:electron` | Compile main process to `dist-electron/` (tests import from here) |
 | `npx vite build` | Renderer production build only |
-| `npm run test:fast` | `build:electron` + all `tests/*.test.mjs` except `tests/workstream-swarm-git-e2e.test.mjs` |
-| `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` (real-Git Workstream+Swarm E2E) |
+| `npm run test:fast` | `build:electron` + all `tests/*.test.mjs` except `LONG_E2E_TESTS` in `scripts/run-tests.mjs` |
+| `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` and `tests/permission-cross-layer-e2e.test.mjs` |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the real-Git E2E) |
 
 Run a subset after `npm run build:electron`:
@@ -86,8 +86,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   inherit the coordinator / Orchestrator conversation's policy as a ceiling.
 - **Schema forward-safety & zero-touch legacy files:** AhaStudio completely ignores any leftover
   `<userData>/orchestration-state.json` from the retired v1 runtime (never reads, writes, migrates,
-  or deletes it). Versioned snapshots (`VersionedSnapshotRepository` for Swarm and Workstreams) from
-  newer schema versions open read-only with mutations and startup recovery side effects disabled.
+  or deletes it). Never import or dual-write legacy Workstream or Swarm JSON. Incompatible SQLite
+  layouts fail before service recovery. A failed orchestration commit fences subsequent writes.
 
 ## Code map
 
@@ -101,7 +101,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
     whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
     audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
-    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`, `workstreamsEnabled`,
+    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
     `autoMemoryEnabled`, `memoryTidyUp`; the retired `brain*` switches are read and dropped),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
@@ -134,12 +134,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
-  `swarm-view.ts`). With Workstreams on, every Swarm belongs to a Workstream and IS that Workstream's
-  records (`workstream.json` v2): the session in `swarms[]`, each member a `swarm-member` agent with
-  protocol fields in `agent.mesh`, each post a `swarm-post` board event (`WorkstreamMeshStore`, a
-  `SwarmRepository` whose member objects are live views of the agent records). The legacy
-  `<userData>/swarm-state.json` is imported read-only once (marker `workstreams/swarm-legacy-import.json`)
-  and never written; with Workstreams off `SwarmStore` keeps it as the single state file. It may import only the Golden Kernel allowlist in
+  `swarm-view.ts`). All Swarms belong to Workstreams. `RuntimeSwarms` holds plain protocol records;
+  the authoritative rows in `runtime.db` are a team in `swarms`, one `swarm-member` agent per member
+  (protocol fields in `mesh`), and one `swarm-post` Board event per post. Only nested teams route
+  coordinator wakes to the Orchestrator. The Swarm kernel may import only the Golden Kernel allowlist in
   `scripts/check-architecture.mjs` (and never `electron/workstream/`). Per D7.1 there is no host
   verification, blind review, or retired v1 publish pipeline; managed Git delivery follows the five-tool
   boundary above. Clean worktrees are removed on member kill/cleanup only when the unified proof passes;
@@ -196,7 +194,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `src/lib/timeline-history-model.ts` (durable-history paging, with `src/hooks/useTimelineHistory.ts`).
 - `electron/workstream/` — Workstreams platform, headless (`workstream-store.ts`, `workstream-tasks.ts`,
   `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
-  `workstream-service.ts`, `workstream-wake-queue.ts`, `workstream-mesh-store.ts`, `ask-user-queue.ts`,
+  `workstream-service.ts`, `workstream-wake-queue.ts`, `runtime-swarms.ts`, `ask-user-queue.ts`,
   `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`, `workstream-session-sync.ts`,
   `workstream-view.ts`, `workstream-http.ts`,
   `workstream-permissions.ts`).
@@ -212,11 +210,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `timeline-text`; see `docs/sqlite-p2.md`. SQLite P3A adds the orchestration tables (Workstreams, repos, Swarms,
     agents, tasks, board, AskUser, Shared Space metadata and write intents, receipts, revisions) to `runtime.db`
     (`runtime-orchestration.ts`, port `profile.orchestration`; Shared Space bodies via `electron/persistence/sqlite-shared-space.ts`),
-    but the services still use their JSON stores until P3B; see `docs/sqlite-p3a.md`. The JSON session files (`<userData>/workstreams/agent-sessions.json`,
-    legacy `agent-sessions.json`, `sessions/<agentId>.timeline.json`) remain only for standalone tests. IPC:
+    activated by P3B (`docs/sqlite-p3a.md`, `docs/sqlite-p3b.md`). Stage typed edits synchronously,
+    await `flushDurable()` before acknowledging mutations or dispatching turns. Drain timelines and
+    confirm OS exits before deletion. Board and AskUser history use cursor pages, not snapshot tails. IPC:
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
-    `orchestration.workstreamsEnabled: false` is the rollback switch.
+    `node scripts/sqlite-p3b-smoke.cjs` runs two real Electron processes after `npm run build:electron`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

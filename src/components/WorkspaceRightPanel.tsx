@@ -228,7 +228,7 @@ export function WorkspaceRightPanel({
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null);
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
   const [panelRequest, setPanelRequest] = useState<WorkstreamPanelRequest | null>(null);
-  const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('overview');
+  const [swarmSubTab, setSwarmSubTab] = useState<SwarmPanelTab>('members');
   const [openTools, setOpenTools] = useState<RightPanelToolId[]>(() => loadOpenTools(typeof localStorage === 'undefined' ? null : localStorage));
   const [selectedTask, setSelectedTask] = useState<{ workstreamId: string; taskId: string } | null>(null);
   const panelNonceRef = useRef(0);
@@ -264,7 +264,6 @@ export function WorkspaceRightPanel({
   const previewFilesRoot = targetMode ? targetGitRoot : filesRoot;
   const previewGitRoot = targetMode ? targetGitRoot : (gitRoot ?? filesRoot);
   const previewToken = targetMode ? targetToken : token;
-  const workstreamsEnabled = wsState.available;
   const brainTarget = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : null), [activeSessionId]);
   const brainState = useMemoryOverview(brainTarget);
   const [brainFocus, setBrainFocus] = useState<BrainPanelRequest | null>(null);
@@ -330,7 +329,7 @@ export function WorkspaceRightPanel({
       scheduleRefresh(true, true);
       if (tab === 'swarm') {
         void swarmClient.refreshList();
-        if (workstreamsEnabled) void workstreamClient.refresh();
+        void workstreamClient.refresh();
       }
       if (tab === 'memory') refreshBrain();
     };
@@ -350,7 +349,7 @@ export function WorkspaceRightPanel({
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
     };
-  }, [refresh, refreshTarget, scheduleRefresh, tab, workstreamsEnabled, refreshBrain]);
+  }, [refresh, refreshTarget, scheduleRefresh, tab, refreshBrain]);
 
   useEffect(() => {
     setPreview(null);
@@ -379,23 +378,12 @@ export function WorkspaceRightPanel({
 
   const changeCount = status?.ok ? status.entries.length : 0;
 
-  // Badge on the Workstream / Swarm top tab: a scoping Swarm waits for the person's blueprint approval.
-  const swarmAttention = swarmState.swarms.filter((s) => s.phase === 'scoping').length;
-  const swarmRunning = swarmState.swarms.filter((s) => s.phase !== 'completed' && s.activeCount > 0).length;
   const wsAttention = useMemo(() => {
-    if (!workstreamsEnabled || !wsState.snapshot) return 0;
+    if (!wsState.snapshot) return 0;
     const taskAttention = overviewAttentionBadgeCount(wsState.snapshot.tasks, wsState.snapshot.agents);
-    const openAsks = wsState.snapshot.askUserQueue.filter((q) => q.status === 'pending').length;
+    const openAsks = wsState.snapshot.summaries[wsState.snapshot.activeWorkstreamId ?? '']?.pendingAsks ?? 0;
     return taskAttention + openAsks;
-  }, [workstreamsEnabled, wsState.snapshot]);
-  const wsRunning = useMemo(() => {
-    if (!workstreamsEnabled || !wsState.snapshot) return 0;
-    return wsState.snapshot.agents.filter((a) => !a.archived && a.role !== 'orchestrator' && a.status === 'running').length;
-  }, [workstreamsEnabled, wsState.snapshot]);
-  const workflowBadgeWarn = workstreamsEnabled ? wsAttention > 0 : swarmAttention > 0;
-  const workflowBadge = workstreamsEnabled
-    ? (wsAttention > 0 ? wsAttention : wsRunning)
-    : (swarmAttention > 0 ? swarmAttention : swarmRunning);
+  }, [wsState.snapshot]);
 
   const openSwarmMember = useCallback((swarmId: string, memberId: string) => {
     // A nested Swarm member belongs to the Workstream whose agent list mirrors it.
@@ -471,8 +459,9 @@ export function WorkspaceRightPanel({
   useEffect(() => {
     if (!gitTarget) setFocusedDelivery(null);
   }, [gitTarget]);
-  const coordinatedSwarmId = !workstreamsEnabled && activeSessionId
-    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed')?.id ?? null
+  const coordinatedSwarmId = activeSessionId && wsState.snapshot
+    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed' &&
+        !wsState.snapshot?.workstreams.some(ws => ws.swarmSessionIds.includes(s.id)))?.id ?? null
     : null;
   const watchedDeliverySwarm = focusedDelivery?.kind === 'swarm' ? focusedDelivery.id : coordinatedSwarmId;
   useEffect(() => (watchedDeliverySwarm && tab === 'worktrees' ? swarmClient.watch(watchedDeliverySwarm) : undefined), [watchedDeliverySwarm, tab]);
@@ -485,15 +474,14 @@ export function WorkspaceRightPanel({
     return out;
   }, [watchedDeliverySwarm, swarmState.details]);
   const deliveryScope = useMemo(() => deliveryScopeFor({
-    workstreamsEnabled,
+    coordinatedSwarmId,
     workstreams: wsState.snapshot?.workstreams ?? [],
     activeWorkstreamId: wsState.snapshot?.activeWorkstreamId ?? null,
     agents: wsState.snapshot?.agents ?? [],
     swarms: swarmState.swarms,
     swarmMembers,
-    activeSessionId: activeSessionId ?? null,
     focus: focusedDelivery,
-  }), [workstreamsEnabled, wsState.snapshot, swarmState.swarms, swarmMembers, activeSessionId, focusedDelivery]);
+  }), [coordinatedSwarmId, wsState.snapshot, swarmState.swarms, swarmMembers, focusedDelivery]);
 
   const handleConsumePanelRequest = useCallback((nonce: number) => {
     setPanelRequest((current) => (current?.nonce === nonce ? null : current));
@@ -508,7 +496,7 @@ export function WorkspaceRightPanel({
   const watchedWsKey = [...new Set(detailTabs.map((t) => t.workstreamId))].sort().join(',');
   useEffect(() => {
     const offs = watchedWsKey ? watchedWsKey.split(',').map((id) => workstreamClient.watchSpace(id)) : [];
-    return () => offs.forEach((off) => off());
+    return () => { for (const off of offs) off(); };
   }, [watchedWsKey]);
 
   useEffect(() => {
@@ -585,19 +573,11 @@ export function WorkspaceRightPanel({
     : null;
 
   // Workstream mode: one strip of tool tabs (pinned Agents / Tasks / Graph plus tools opened from [+]).
-  const activeTool: RightPanelToolId | null = workstreamsEnabled && !shownDetail ? toolForView(tab, swarmSubTab) : null;
-  // Workstreams open on Agents (Factory default) unless something already navigated to another view.
-  const workstreamDefaultApplied = useRef(false);
+  const activeTool: RightPanelToolId | null = !shownDetail ? toolForView(tab, swarmSubTab) : null;
   useEffect(() => {
-    if (!workstreamsEnabled || workstreamDefaultApplied.current) return;
-    workstreamDefaultApplied.current = true;
-    setSwarmSubTab((sub) => (sub === 'overview' ? 'members' : sub));
-  }, [workstreamsEnabled]);
-  useEffect(() => {
-    if (!workstreamsEnabled) return;
     const shown = toolForView(tab, swarmSubTab);
     setOpenTools((prev) => (prev.includes(shown) ? prev : openTool(prev, shown)));
-  }, [workstreamsEnabled, tab, swarmSubTab]);
+  }, [tab, swarmSubTab]);
   useEffect(() => {
     saveOpenTools(typeof localStorage === 'undefined' ? null : localStorage, openTools);
   }, [openTools]);
@@ -624,13 +604,11 @@ export function WorkspaceRightPanel({
   };
 
   const wsAgentCounts = useMemo(() => {
-    const agents = workstreamsEnabled ? wsState.snapshot?.agents ?? [] : [];
+    const agents = wsState.snapshot?.agents ?? [];
     const live = agents.filter((a) => !a.archived && a.role !== 'orchestrator');
     return { waiting: live.filter(isAgentWaitingOnYou).length, running: live.filter((a) => a.status === 'running').length };
-  }, [workstreamsEnabled, wsState.snapshot]);
-  const openTaskCount = workstreamsEnabled
-    ? (wsState.snapshot?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').length
-    : 0;
+  }, [wsState.snapshot]);
+  const openTaskCount = (wsState.snapshot?.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').length;
   const toolBadges: Partial<Record<RightPanelToolId, { count: number; warn?: boolean; live?: boolean }>> = {
     agents: wsAgentCounts.waiting > 0
       ? { count: wsAgentCounts.waiting, warn: true }
@@ -638,9 +616,7 @@ export function WorkspaceRightPanel({
     tasks: { count: openTaskCount, warn: wsAttention > 0 },
     changes: { count: changeCount },
   };
-  const activeWorkstream = workstreamsEnabled
-    ? wsState.snapshot?.workstreams.find((w) => w.id === wsState.snapshot?.activeWorkstreamId) ?? null
-    : null;
+  const activeWorkstream = wsState.snapshot?.workstreams.find((w) => w.id === wsState.snapshot?.activeWorkstreamId) ?? null;
   const toolTitles: Partial<Record<RightPanelToolId, string>> = {
     agents: wsAgentCounts.waiting > 0 ? `Agents · ${wsAgentCounts.waiting} waiting on you` : `Agents · ${wsAgentCounts.running} running`,
     tasks: activeWorkstream
@@ -659,7 +635,7 @@ export function WorkspaceRightPanel({
     }
   };
 
-  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const startResize = (event: ReactPointerEvent<HTMLHRElement>) => {
     event.preventDefault();
     const startX = event.clientX;
     const startWidth = width;
@@ -697,7 +673,7 @@ export function WorkspaceRightPanel({
     const handle = body?.querySelector<HTMLElement>('.wrp-split-handle');
     return body ? body.clientHeight - (handle?.offsetHeight ?? 0) : 0;
   };
-  const startSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const startSplitDrag = (event: ReactPointerEvent<HTMLHRElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
     const handle = event.currentTarget;
@@ -732,12 +708,12 @@ export function WorkspaceRightPanel({
     handle.addEventListener('pointerup', onUp);
     handle.addEventListener('pointercancel', onUp);
   };
-  const onSplitKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const step = event.key === 'ArrowUp' ? -0.04 : event.key === 'ArrowDown' ? 0.04 : 0;
+  const onSplitKey = (event: ReactKeyboardEvent<HTMLHRElement>) => {
+    const step = ({ ArrowUp: -0.04, ArrowDown: 0.04 }[event.key] ?? 0);
     if (event.key === 'Home' || event.key === 'End' || step) {
       event.preventDefault();
       const total = splitHeight();
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : splitRef.current + step;
+      const next = step ? splitRef.current + step : Number(event.key === 'End');
       commitSplit(clampPreviewSplit(next, total));
     }
   };
@@ -750,31 +726,8 @@ export function WorkspaceRightPanel({
   const showPreview = tab !== 'swarm' && tab !== 'memory' && Boolean(preview && previewFilesRoot);
   const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
-  const legacyTabs: Array<{
-    id: RightPanelTab;
-    label: string;
-    icon: ReactElement;
-    badge?: number;
-    badgeWarn?: boolean;
-    disabled?: boolean;
-  }> = [
-    { id: 'changes', label: 'Changes', icon: <GitBranch size={14} />, badge: changeCount || undefined, disabled: !isRepo && !gitTarget },
-    { id: 'files', label: 'Files', icon: <FolderTree size={14} /> },
-    { id: 'worktrees', label: 'Worktrees', icon: <GitFork size={14} />, disabled: !isRepo && !gitTarget },
-    {
-      id: 'memory',
-      label: 'Memory',
-      icon: <Brain size={14} />,
-    },
-    {
-      id: 'swarm',
-      label: 'Swarm',
-      icon: <Network size={14} />,
-      badge: workflowBadge || undefined,
-      badgeWarn: workflowBadgeWarn,
-    },
-  ];
-  const showRefresh = tab !== 'swarm' || !workstreamsEnabled;
+  const showRefresh = tab !== 'swarm' || !wsState.available;
+  const refreshingGit = targetMode ? targetLoading : loading;
   let body: ReactElement;
   if (tab === 'swarm') {
     if (shownDetail) {
@@ -952,9 +905,8 @@ export function WorkspaceRightPanel({
 
   return (
     <aside className="workspace-right-panel" aria-label="Git、文件与工作流面板">
-      <div
+      <hr
         className="wrp-resize-handle"
-        role="separator"
         aria-orientation="vertical"
         aria-label="调整面板宽度"
         onPointerDown={startResize}
@@ -962,8 +914,7 @@ export function WorkspaceRightPanel({
       />
       <header className="wrp-header">
         <div className="wrp-tabs" role="tablist" aria-label="Right panel tabs">
-          {workstreamsEnabled
-            ? openTools.map((id) => {
+          {openTools.map((id) => {
                 const meta = RIGHT_PANEL_TOOL_META[id];
                 const selected = activeTool === id;
                 const disabled = (id === 'changes' || id === 'worktrees') && !isRepo && !gitTarget;
@@ -995,32 +946,6 @@ export function WorkspaceRightPanel({
                     )}
                   </span>
                 );
-              })
-            : legacyTabs.map((item) => {
-                const selected = tab === item.id && !(item.id === 'swarm' && shownDetail);
-                return (
-                  <span key={item.id} className={`wrp-tab${selected ? ' is-active' : ''}`}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      disabled={item.disabled}
-                      title={item.disabled ? 'Not a Git repository' : item.label}
-                      onClick={() => {
-                        if (item.id === 'swarm') setActiveDetailKey(null);
-                        onTabChange(item.id);
-                      }}
-                    >
-                      {item.icon}
-                      <span className="wrp-tab-label">{item.label}</span>
-                      {item.badge !== undefined && (
-                        <span className={`wrp-tab-count${item.badgeWarn ? ' is-warn' : ''}`}>
-                          {item.badge > 999 ? '999+' : item.badge}
-                        </span>
-                      )}
-                    </button>
-                  </span>
-                );
               })}
           {resolvedDetailTabs.map((entry) => {
             const selected = shownDetail?.tab.key === entry.tab.key;
@@ -1046,7 +971,6 @@ export function WorkspaceRightPanel({
               </span>
             );
           })}
-          {workstreamsEnabled && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button type="button" className="wrp-add-tab" aria-label="Open a panel tab" title="Open a panel tab">
@@ -1071,7 +995,6 @@ export function WorkspaceRightPanel({
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
-          )}
         </div>
         {showRefresh && (
           <button
@@ -1082,7 +1005,7 @@ export function WorkspaceRightPanel({
             onClick={() => {
               if (tab === 'swarm') {
                 void swarmClient.refreshList();
-                if (workstreamsEnabled) void workstreamClient.refresh();
+                void workstreamClient.refresh();
               } else if (tab === 'memory') {
                 refreshBrain();
               } else {
@@ -1090,7 +1013,7 @@ export function WorkspaceRightPanel({
               }
             }}
           >
-            <SpinnerFrame spinning={tab === 'memory' ? brainState.loading : targetMode ? targetLoading : loading}><RefreshCw size={13} /></SpinnerFrame>
+            <SpinnerFrame spinning={tab === 'memory' ? brainState.loading : refreshingGit}><RefreshCw size={13} /></SpinnerFrame>
           </button>
         )}
         <button
@@ -1114,9 +1037,8 @@ export function WorkspaceRightPanel({
       >
         <div className="wrp-main">{body}</div>
         {showPreview && !previewMax && (
-          <div
+          <hr
             className="wrp-split-handle"
-            role="separator"
             aria-orientation="horizontal"
             aria-label="调整列表与预览高度（双击恢复默认）"
             aria-valuemin={10}

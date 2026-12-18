@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
@@ -12,7 +11,7 @@ import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claud
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { planTerminalPermissionLaunch } from '../dist-electron/orchestration/agent-permissions.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { runtimeMesh } from './helpers/sqlite-runtime.mjs';
 import { makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const COMMAND = 'curl https://example.com/person-only';
@@ -153,8 +152,7 @@ function assertWorkerApprovalReplies(replies) {
 test('raw Claude approvals cross the real Swarm adapter without sandbox grants or person-only cache reuse', async (t) => {
   const root = tmpDir(t, 'aha-permission-swarm-e2e-');
   const repo = makeRepo(root);
-  const store = new SwarmStore(() => join(root, 'swarm-state.json'));
-  store.load();
+  const { mesh: store } = await runtimeMesh(t, root);
   const scripts = [];
   const personRequests = [];
   let grantReady = false;
@@ -346,8 +344,7 @@ class WritableThenReadOnlyDriver {
 test('a running writable Swarm member resumes read-only after the coordinator ceiling drops', async (t) => {
   const root = tmpDir(t, 'aha-permission-downgrade-e2e-');
   const repo = makeRepo(root);
-  const store = new SwarmStore(() => join(root, 'swarm-state.json'));
-  store.load();
+  const { mesh: store } = await runtimeMesh(t, root);
   const drivers = [];
   const service = new SwarmService({
     store,

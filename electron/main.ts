@@ -219,9 +219,7 @@ function createWindow(): void {
 }
 
 const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+if (gotLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -230,6 +228,8 @@ if (!gotLock) {
       createWindow();
     }
   });
+} else {
+  app.quit();
 }
 
 async function startPreview() {
@@ -348,9 +348,7 @@ async function startPreview() {
       context
     )
   );
-  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
-  const { SwarmStore } = await import('./swarm/swarm-store.js');
-  const { WorkstreamMeshStore } = await import('./workstream/workstream-mesh-store.js');
+  const { RuntimeSwarms } = await import('./workstream/runtime-swarms.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { swarmControlMount } = await import('./swarm/swarm-http.js');
   const { AgentControlPlaneServer } = await import('./agent-runtime/control-plane.js');
@@ -401,9 +399,7 @@ async function startPreview() {
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
 
-  // Workstreams platform (docs/workstreams-plan-a-architecture.md, W2a): its own `<userData>/workstreams/`
-  // store, loopback endpoint and stateless MCP server. `workstreamsEnabled: false` keeps plain S2.
-  const workstreamsEnabled = swarmSettings().workstreamsEnabled !== false;
+  // One runtime.db for conversations, Workstreams and both Swarm coordination modes.
   const { WorkstreamStore } = await import('./workstream/workstream-store.js');
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
   const { workstreamControlMount } = await import('./workstream/workstream-http.js');
@@ -411,7 +407,7 @@ async function startPreview() {
   const {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
-  const { registerDisabledWorkstreamIpc, registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
   const {
     shutdownAgentPlatform,
     WorkstreamSessionSync,
@@ -425,12 +421,10 @@ async function startPreview() {
     maintenance: import('./workstream/workstream-rollover.js').RolloverSessionPort;
   } | null = null;
   const workstreamTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
-  const workstreamStore = workstreamsEnabled ? WorkstreamStore.forUserDataDir(() => app.getPath('userData')) : null;
-  try {
-    for (const notice of workstreamStore?.load() ?? []) console.warn('[workstream]', notice);
-  } catch (error) {
-    console.warn('[workstream] failed to load Workstreams:', error);
-  }
+  const workstreamStore = new WorkstreamStore({ db: profile.orchestration, rootDir: () => profileRoot });
+  const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
+    .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
+  await workstreamStore.load({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
   // Both services are constructed before their shared session resolver. Delivery starts after wiring.
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
@@ -457,7 +451,24 @@ async function startPreview() {
   ]);
   const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
   const attachmentsRoot = join(profileRoot, 'attachments');
-  const workstreamService = workstreamStore ? new WorkstreamService({
+  const workstreamService = new WorkstreamService({
+    assertDeletable: id => {
+      if (ensuringOrchestrator.has(id) || agentSessions.list().some(s => s.workstreamId === id && s.sessionRole !== 'orchestrator')) {
+        throw new Error('请先关闭工作流中的普通会话，并等待协调器启动完成。');
+      }
+    },
+    closeOrchestrators: async id => {
+      // A closed transport can leave a resident session and an unconfirmed process.
+      for (const session of agentSessions.list()) {
+        if (session.workstreamId === id && session.sessionRole === 'orchestrator') {
+          await agentSessions.close(session.id, { requireExit: true });
+        }
+      }
+    },
+    drainTimelines: async (id) => {
+      await timelineJournal.flush();
+      subAgentTimelines.detachWorkstream(id);
+    },
     brainPrompt,
     timelineHistory: subAgentTimelines,
     store: workstreamStore,
@@ -477,9 +488,8 @@ async function startPreview() {
     },
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
-  }) : null;
-  const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
-    .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
+  });
+  await workstreamService.recoverSpace();
   const orchestrationToggleDefaults = () => {
     const settings = swarmSettings();
     return { autoTeamForComplexTasks: settings.swarmAutoTeam !== false, autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
@@ -494,7 +504,6 @@ async function startPreview() {
   };
   // swarmAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
   const syncWorkstreamAutonomy = () => {
-    if (!workstreamStore) return;
     const wanted = orchestrationToggleDefaults();
     for (const ws of workstreamStore.listWorkstreams()) {
       if (workstreamStore.isWorkstreamReadOnly(ws.id)) continue;
@@ -511,26 +520,20 @@ async function startPreview() {
       // A Swarm nested in a Workstream wakes its Orchestrator only through the unified wake queue,
       // so the plain-chat coordinator bridge never gets it (no double wake).
       swarmWakes?.notify(swarmId);
-      for (const listener of swarmChangeListeners) listener(swarmId, reason);
+      // Let the current synchronous mutation stage all its edits before publishing to IPC.
+      queueMicrotask(() => {
+        void workstreamStore.flushDurable().then(() => {
+          for (const listener of swarmChangeListeners) listener(swarmId, reason);
+        }).catch(error => console.warn('[swarm] change publication failed:', error));
+      });
     },
     onMemberTimeline: (change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => {
       for (const listener of swarmTimelineListeners) listener(change);
     },
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
-  // With Workstreams on, every Swarm belongs to a Workstream: its session is a record in that Workstream,
-  // members are its agents and posts its board events (P2). The legacy `<userData>/swarm-state.json` is
-  // imported read-only once and never written again; with Workstreams off it stays the only state file.
-  const legacySwarmFile = () => join(app.getPath('userData'), 'swarm-state.json');
-  try {
-    // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations (and their Swarms).
-    if (workstreamStore && !workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
-  } catch (error) {
-    console.warn('[workstream] could not prepare the default Workstream:', error);
-  }
   let swarmOwnerSessions: ((sessionId: string) => string | null) | null = null;
-  const swarmStore: import('./swarm/swarm-store.js').SwarmRepository = workstreamStore
-    ? new WorkstreamMeshStore({
+  const swarmStore = new RuntimeSwarms({
       store: workstreamStore,
       ownerFor: (session) => {
         const nested = workstreamStore.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id));
@@ -539,15 +542,8 @@ async function startPreview() {
         return owner && workstreamStore.getWorkstream(owner) ? owner : workstreamStore.getDefaultWorkstreamId();
       },
       taskForSwarm: (workstreamId, swarmId) => workstreamService?.tasks.listTasks(workstreamId).find((t) => t.swarmSessionId === swarmId) ?? null,
-      legacyFile: legacySwarmFile,
-    })
-    : new SwarmStore(legacySwarmFile);
-  try {
-    const notice = swarmStore.load();
-    if (notice) console.warn('[swarm]', notice);
-  } catch (error) {
-    console.warn('[swarm] failed to load Swarm state:', error);
-  }
+  });
+  await swarmStore.hydrate();
   const swarmService = new SwarmService({
     brainPrompt,
     store: swarmStore,
@@ -555,7 +551,7 @@ async function startPreview() {
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
-    ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
+    ...workstreamService.swarmHooks(swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
       return swarmSessionHost.start(sessionId, input);
@@ -582,7 +578,7 @@ async function startPreview() {
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
-  if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
+  controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   // Plain conversations get project memory on its own plane, without any coordination tools.
   const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'));
   controlPlane.mount(brainPlane.mount);
@@ -594,14 +590,9 @@ async function startPreview() {
   } catch (error) {
     console.warn('[agent-runtime] failed to start the agent control-plane endpoint:', error);
   }
-  if (workstreamService && workstreamStore) {
-    workstreamService.attachSwarm(swarmService);
-    try {
-      syncWorkstreamAutonomy();
-    } catch (error) {
-      console.warn('[workstream] could not sync Workstream autonomy:', error);
-    }
-  }
+  workstreamService.attachSwarm(swarmService);
+  syncWorkstreamAutonomy();
+  await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
     const node = resolveBinaryFromPath('node');
@@ -729,8 +720,16 @@ async function startPreview() {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
       attachmentKey: (path) => attachmentKey(attachmentsRoot, path),
     },
-    workstreamsEnabled: () => workstreamsEnabled,
-    defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
+    flushOrchestration: async (id, dispatchOrchestrator) => {
+      await workstreamStore.flushWorkstreamDurable(id);
+      const ws = workstreamStore.getWorkstream(id);
+      if (!ws || workstreamService.isDeleting(id)) throw new Error('工作流正在删除。');
+      if (dispatchOrchestrator) {
+        const agent = workstreamStore.getAgent(id, ws.orchestratorAgentId);
+        if (agent?.lastOutcomeUnknown || agent?.status !== 'running') throw new Error('协调器未就绪或上轮结果未知，请先核对。');
+      }
+    },
+    defaultWorkstreamId: () => workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId(),
   });
   // A new plain-conversation Swarm belongs to the Workstream of the conversation that coordinates it.
   swarmOwnerSessions = (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
@@ -773,8 +772,8 @@ async function startPreview() {
   })();
   /** I10: a session or Swarm owned by a newer-version (read-only) Workstream takes no writes or side effects. */
   const readOnlyRefusal = (workstreamId: string | null | undefined) => {
-    if (workstreamId && workstreamService?.store.isWorkstreamReadOnly(workstreamId)) {
-      throw new Error('这个会话所属的 Workstream 快照来自更新版本，只能查看，不能发送或启动进程。');
+    if (workstreamId && (workstreamService.isDeleting(workstreamId) || workstreamStore.isWorkstreamReadOnly(workstreamId))) {
+      throw new Error('工作流正在删除或不可写，不能发送或启动进程。');
     }
   };
   const assertSessionWritable = (sessionId: string | null) => {
@@ -788,6 +787,7 @@ async function startPreview() {
   let agentSessionsIpcRef: { checkAttachments: (sessionId: string, attachments: readonly import('./orchestration/agent-session-driver.js').AgentTurnAttachment[]) => Promise<void> } | null = null;
   const ensuringOrchestrator = new Map<string, Promise<string>>();
   const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
+    readOnlyRefusal(workstreamId);
     const existing = orchestratorSessionFor(workstreamId);
     if (existing) return Promise.resolve(existing);
     const inFlight = ensuringOrchestrator.get(workstreamId);
@@ -871,13 +871,12 @@ async function startPreview() {
       return () => swarmChangeListeners.delete(listener);
     },
   });
-  if (workstreamService) ipcCtx.workstreamService = workstreamService;
-  const workstreamIpc = workstreamService ? registerWorkstreamIpc(ipcCtx, {
+  ipcCtx.workstreamService = workstreamService;
+  const workstreamIpc = registerWorkstreamIpc(ipcCtx, {
     service: workstreamService,
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
     ensureOrchestratorSession,
-    closeOrchestratorSession: (sessionId) => agentSessions.close(sessionId),
     checkAttachments: (sessionId, attachments) => {
       if (!agentSessionsIpcRef) throw new Error('附件校验尚未就绪');
       return agentSessionsIpcRef.checkAttachments(sessionId, attachments);
@@ -906,20 +905,21 @@ async function startPreview() {
       });
       if (!res.ok) console.warn('[workstream] could not tell the Orchestrator about the new Swarm:', res.error);
     },
-  }) : registerDisabledWorkstreamIpc(ipcCtx);
-  const workstreamSessionSync = workstreamService ? new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id)) : null;
+  });
+  const workstreamSessionSync = new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id));
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
-    workstreamSessionSync?.onSessionsChanged(sessions);
+    workstreamSessionSync.onSessionsChanged(sessions);
     for (const info of sessions) {
       // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
-      if (workstreamSessionSync && info.sessionRole === 'orchestrator' && info.workstreamId) continue;
+      if (info.sessionRole === 'orchestrator' && info.workstreamId) continue;
       if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
       // Members follow what the coordinator really runs; a pick that has not landed counts as ask.
       swarmService.setMemberCeiling(info.swarmId, snapshotRunningPermission(info));
     }
   });
-  workstreamSessionSync?.onSessionsChanged(agentSessions.list());
+  workstreamSessionSync.onSessionsChanged(agentSessions.list());
+  await workstreamStore.flushDurable();
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},
@@ -1018,7 +1018,7 @@ async function startPreview() {
     const platform = shutdownAgentPlatform({
       swarm: swarmService,
       swarmStore,
-      workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
+      workstream: { service: workstreamService, store: workstreamStore },
       endpoint: controlPlane,
     });
     return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped]).then(async results => {

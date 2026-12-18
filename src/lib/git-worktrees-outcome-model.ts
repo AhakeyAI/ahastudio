@@ -289,17 +289,15 @@ interface ScopeAgentInput {
 interface ScopeMemberInput { id: string; name: string; cwd: string; worktreePath: string | null; branch: string | null; state: string }
 
 /**
- * An Activity Center jump (`focus`) wins; otherwise the active Workstream when Workstreams are on, or the
- * Swarm the middle conversation coordinates when they are off. Null when nothing manages delivery here.
+ * An Activity Center jump wins, then a plain conversation's own Swarm. Nested teams use the active Workstream.
  */
 export function deliveryScopeFor(input: {
-  workstreamsEnabled: boolean;
+  coordinatedSwarmId: string | null;
   workstreams: ReadonlyArray<{ id: string; title: string }>;
   activeWorkstreamId: string | null;
   agents: readonly ScopeAgentInput[];
   swarms: ReadonlyArray<{ id: string; title: string; coordinatorSessionId: string | null; phase: string }>;
   swarmMembers: Readonly<Record<string, readonly ScopeMemberInput[] | undefined>>;
-  activeSessionId: string | null;
   focus: DeliveryScopeView['scope'] | null;
 }): DeliveryScopeView | null {
   const forWorkstream = (id: string): DeliveryScopeView | null => {
@@ -322,8 +320,6 @@ export function deliveryScopeFor(input: {
     const focused = input.focus.kind === 'workstream' ? forWorkstream(input.focus.id) : forSwarm(input.focus.id);
     if (focused) return focused;
   }
-  if (input.workstreamsEnabled) return input.activeWorkstreamId ? forWorkstream(input.activeWorkstreamId) : null;
-  if (!input.activeSessionId) return null;
-  const swarm = input.swarms.find((s) => s.coordinatorSessionId === input.activeSessionId && s.phase !== 'completed');
-  return swarm ? forSwarm(swarm.id) : null;
+  if (input.coordinatedSwarmId) return forSwarm(input.coordinatedSwarmId);
+  return input.activeWorkstreamId ? forWorkstream(input.activeWorkstreamId) : null;
 }

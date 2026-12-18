@@ -76,7 +76,6 @@ export interface RegisterSettingsIpcOptions {
 export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
-  workstreamsEnabled?: boolean;
   autoMemoryEnabled?: boolean;
   memoryTidyUp?: Partial<MemoryTidyUpSettings>;
 }
@@ -84,7 +83,6 @@ export interface OrchestrationSettingsPatch {
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'swarmAutoTeam',
   'swarmAutoCleanup',
-  'workstreamsEnabled',
   'autoMemoryEnabled',
   'memoryTidyUp',
 ]);
@@ -105,7 +103,7 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
-  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled', 'autoMemoryEnabled'] as const) {
+  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'autoMemoryEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     // swarmAutoTeam defaults off, so turning it on is what gets stored; the others default on.

@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { insertTestMember, runtimeStore } from './helpers/sqlite-runtime.mjs';
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
   formatWorkstreamWake,
@@ -45,7 +45,7 @@ async function rejects(promise, code) {
 
 // ---------------------------------------------------------------------------------------------
 
-test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
+test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', async (t) => {
   assert.equal(WORKSTREAM_TOOL_NAMES.length, 27);
   for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
@@ -56,8 +56,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
 
   const root = tmpDir(t);
-  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  store.load();
+  const store = await runtimeStore(t, root);
   t.after(() => store.close());
   const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
   const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
@@ -221,7 +220,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   const insert = (role, handle, extra = {}) => store.insertAgent(ws.id, { role, title: handle, handle, cliId: 'codex', cwd: repo, ...extra });
   const taskAgent = insert('task-agent', 'dev', { taskId: 'TASK-1' });
   const listener = insert('listener', 'watcher', { readOnly: true });
-  const member = insert('swarm-member', 'backend', { swarmSessionId: 'sw_x', swarmMemberId: 'swm_x' });
+  const member = insertTestMember(store, ws, 'backend');
   const creds = {
     orchestrator: orchCreds,
     user,
@@ -688,19 +687,15 @@ function userCaller(service, wsId) {
   return service.authenticate(service.userCredentials(wsId).token);
 }
 
-test('review: archiving in a read-only (newer-version) snapshot is refused before any process stops or worktree is deleted', async (t) => {
+test('review: archiving in a fenced runtime is refused before any process stops or worktree is deleted', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const first = await makeRuntime(t, { root, repo, behaviors: { dev: async () => 'done' } });
   const spawned = await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', brief: 'work' });
   await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
   await first.close();
-  const file = join(root, 'workstreams', first.ws.id, 'workstream.json');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
-
   const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
+  second.store.close();
   assert.equal(second.store.isWorkstreamReadOnly(first.ws.id), true);
   await assert.rejects(second.service.archiveAgent(userCaller(second.service, first.ws.id), { sessionId: 'dev', keepWorkspace: false }), (error) => error.code === 'state_read_only');
   assert.ok(existsSync(spawned.worktreePath), 'the worktree is untouched');
@@ -1095,12 +1090,7 @@ test('W2a: spawnAgent pre-checks a read-only task before any worktree, and rolls
   const { service, store, ws, repo, user } = rt;
   service.tasks.createTask(ws.id, { title: 'newer' });
   service.tasks.createTask(ws.id, { title: 'flaky' });
-  const file = service.tasks.taskFile(ws.id, 'TASK-1');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
-  writeFileSync(`${file}.bak`, JSON.stringify(parsed));
-  service.tasks.invalidate(ws.id);
+  service.tasks.isTaskReadOnly = (_id, taskId) => taskId === 'TASK-1';
   const worktrees = () => git(repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length;
   await assert.rejects(service.spawnAgent(user, { handle: 'dev1', cli: 'codex', taskId: 'TASK-1', brief: 'x' }), (error) => error.code === 'state_read_only');
   assert.equal(worktrees(), 1, 'refused before a worktree was created');
@@ -1207,24 +1197,18 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.equal(drivers.at(-1).openInput.resumeSessionId, hard.sessionId, 'the same conversation resumes');
 });
 
-test('W2a: ListTasks lists unreadable task files without blocking the rest', async (t) => {
+test('W2a: ListTasks omits soft-deleted tasks without reusing their numbers', async (t) => {
   const rt = await makePausable(t);
   const { service, ws } = rt;
   service.tasks.createTask(ws.id, { title: 'ok' });
   service.tasks.createTask(ws.id, { title: 'broken' });
-  const file = service.tasks.taskFile(ws.id, 'TASK-2');
-  writeFileSync(file, '{ not json');
-  writeFileSync(`${file}.bak`, '{ not json');
-  service.tasks.invalidate(ws.id);
+  service.tasks.deleteTask(ws.id, 'TASK-2');
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
   await orch.tools();
   const listed = await orch.call('ListTasks');
   assert.deepEqual(listed.tasks.map((task) => task.id), ['TASK-1']);
-  assert.equal(listed.unreadable.length, 1);
-  assert.equal(listed.unreadable[0].taskId, 'TASK-2');
-  assert.match(listed.unreadable[0].reason, /JSON/);
-  assert.equal(service.tasks.createTask(ws.id, { title: 'next' }).id, 'TASK-3', 'the unreadable number stays reserved');
+  assert.equal(service.tasks.createTask(ws.id, { title: 'next' }).id, 'TASK-3', 'the deleted number stays reserved');
 });
 
 test('W2a: SendMessage(taskId) hands an idle agent another open task; closed tasks and sub-agent callers are refused', async (t) => {
@@ -1274,11 +1258,8 @@ test('W2a I10: a newer-version Workstream refuses every write at the HTTP entry 
   await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', taskId: 'TASK-1', brief: 'work' });
   await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
   await first.close();
-  const file = join(root, 'workstreams', first.ws.id, 'workstream.json');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
   const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
+  second.store.close();
   const orch = second.service.orchestratorCredentials(first.ws.id);
   const dev = agentByHandle(second.store, first.ws.id, 'dev');
   const devCreds = second.service.issueAgentCredentials(first.ws.id, dev.id);

@@ -22,6 +22,11 @@ function postView(p: SwarmPost) {
   };
 }
 
+export function isSwarmReadCall(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === '_context' || tool === 'read_board' || tool === 'board_wait' || tool === 'GitMergePreview') return true;
+  return tool === 'swarm' && str(args.action) === 'status';
+}
+
 /** Posts the coordinator read itself never come back to it as a wake. */
 function markCoordinatorRead(service: SwarmService, caller: SwarmCaller, posts: readonly SwarmPost[], channel: unknown): void {
   const last = posts.at(-1);
@@ -96,7 +101,9 @@ export async function dispatchSwarmTool(
         ...(Array.isArray(args.seqs) ? { seqs: args.seqs.map(Number) } : {}),
         ...(Number.isFinite(Number(args.limit)) ? { limit: Number(args.limit) } : {}),
       });
-      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false && !service.store.isReadOnly() && !service.store.isSessionReadOnly(caller.swarmId)) {
+        markCoordinatorRead(service, caller, posts, args.channel);
+      }
       return { posts: posts.map(postView), lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'board_wait': {
@@ -106,7 +113,9 @@ export async function dispatchSwarmTool(
         mentionsOnly: args.mentions_only !== false,
         ...(Number.isFinite(Number(args.timeoutMs)) ? { timeoutMs: Number(args.timeoutMs) } : {}),
       }, signal);
-      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false && !service.store.isReadOnly() && !service.store.isSessionReadOnly(caller.swarmId)) {
+        markCoordinatorRead(service, caller, posts, args.channel);
+      }
       return { posts: posts.map(postView), timedOut: posts.length === 0, lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     default:
@@ -128,7 +137,24 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
     prefix: 'swarm',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchSwarmTool(service, caller, tool, args, signal),
+    dispatch: async (caller, tool, args, signal) => {
+      const settleForRead = () => (service.store.settleForRead
+        ? service.store.settleForRead()
+        : service.store.flushDurable().catch(() => undefined));
+      const readOnlyCall = isSwarmReadCall(tool, args);
+      if (readOnlyCall) await settleForRead();
+      try {
+        const result = await dispatchSwarmTool(service, caller, tool, args, signal, {
+          persistCursor: !service.store.isReadOnly() && (!caller.swarmId || !service.store.isSessionReadOnly(caller.swarmId)),
+        });
+        if (readOnlyCall) await settleForRead();
+        else await service.store.flushDurable();
+        return result;
+      } catch (error) {
+        await settleForRead();
+        throw error;
+      }
+    },
     failure: (error, scrub) => ({
       status: statusFor(error),
       body: {

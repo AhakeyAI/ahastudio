@@ -2,14 +2,14 @@ import type { WorkerTimelineChange } from '../orchestration/worker-timeline.js';
 import { coordinatorWakeEvents } from '../swarm/swarm-coordinator.js';
 import { dispatchSwarmTool } from '../swarm/swarm-http.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
-import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
+import type { SwarmCaller, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
 import { workstreamDeliveryTarget } from './workstream-git-delivery.js';
 import { gitScopeKey, type GitDeliveryIssueSink } from '../agent-runtime/git-delivery-tools.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
-import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
+import { WorkstreamError, type WorkstreamTask } from './workstream-types.js';
 import type { SystemWakeQueue } from '../agent-runtime/wake-queue.js';
 
 /**
@@ -60,15 +60,12 @@ function clip(text: string, max = MAX_SUMMARY): string {
  * Zero-intrusion bridge from Workstreams to the Swarm sub-engine (§5.3.2): `electron/swarm/` never
  * learns about Workstream tasks. The bridge subscribes to the existing `onChanged` / `onMemberTimeline`
  * hooks (handed to `SwarmService` at construction through `swarmHooks`) and:
- * - projects every Swarm post once into the Workstream board (`swarm-post`, keyed by `swarmSeq`);
- * - mirrors members as `swarm-member` WorkstreamAgents;
- * - writes the landing gate back to the linked task (`awaiting_confirmation` → `in_review`, `published` → `done`);
+ * - leaves member and post persistence to RuntimeSwarms;
  * - routes `@coordinator` posts into the shared system wake queue (P1) under the Workstream's key,
  *   so no plain-conversation coordinator wake competes for the same Orchestrator conversation.
  */
 export class WorkstreamSwarmBridge {
   private service: SwarmService | null = null;
-  private readonly projectedSeq = new Map<string, number>();
   private readonly syncing = new Set<string>();
   private readonly dirty = new Set<string>();
   private readonly scheduled = new Set<string>();
@@ -135,10 +132,6 @@ export class WorkstreamSwarmBridge {
 
   workstreamForSwarm(swarmId: string): string | null {
     return this.host.store.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(swarmId))?.id ?? null;
-  }
-
-  private taskForSwarm(workstreamId: string, swarmId: string): WorkstreamTask | null {
-    return this.host.tasks.listTasks(workstreamId).find((t) => t.swarmSessionId === swarmId) ?? null;
   }
 
   // Projection -----------------------------------------------------------------------------------
@@ -269,10 +262,22 @@ export class WorkstreamSwarmBridge {
     if (!repo) throw new WorkstreamError('invalid_argument', repoId ? `仓库未绑定：${repoId}` : '嵌套 Swarm 需要绑定仓库（repoId）。');
     const title = str(args.title) ?? task?.title ?? objective.slice(0, 80);
 
-    const session = await service.createSwarm({
+    const session = await service.prepareSwarm({
       title, objective, repoPath: repo.rootPath, targetBranch: str(args.targetBranch) ?? repo.defaultBranch, mode,
       coordinatorSessionId: sessionId, memberCeiling: structuredClone(workstream.autonomy.memberCeiling),
     });
+    // Git inspection yielded. Revalidate the owner, task and policy before staging a single transaction.
+    const latest = this.host.store.getWorkstream(workstreamId);
+    if (!latest || latest.status === 'archived' || (!explicit && !latest.autonomy.autoTeamForComplexTasks) ||
+        !latest.repos.some(r => r.repoId === repo.repoId && r.rootPath === repo.rootPath)) {
+      throw new WorkstreamError('operation_rejected', '工作流状态已变化，请重新发起组队。');
+    }
+    if (task) {
+      task = this.host.tasks.readTask(workstreamId, task.id);
+      if (!task || CLOSED_TASK.has(task.status)) throw new WorkstreamError('operation_rejected', '任务已关闭。');
+    }
+    session.memberCeiling = structuredClone(latest.autonomy.memberCeiling);
+    service.store.insertSession(session, workstreamId);
     this.host.store.linkSwarmSession(workstreamId, session.id);
     const link = { kind: 'swarm' as const, swarmSessionId: session.id, label: session.title };
     task = task
@@ -292,6 +297,7 @@ export class WorkstreamSwarmBridge {
       summary: `${task.id} 升级为嵌套 Swarm ${session.id}（${mode}）${reason ? `：${clip(reason, 400)}` : ''}`,
       refs: [{ type: 'task', value: task.id }],
     });
+    await this.host.store.flushWorkstreamDurable(workstreamId);
     this.host.bindOrchestratorSwarm(workstreamId, session.id);
     this.sync(session.id);
     return this.startResult(session, task, false);

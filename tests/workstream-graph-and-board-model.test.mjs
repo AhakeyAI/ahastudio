@@ -640,7 +640,7 @@ test('P1-06 & D7: SwarmPanel scopes board events strictly by activeWorkstreamId 
   assert.match(swarmPanelSrc, /boardState\.workstreamId === activeWorkstreamId \? boardState\.events : \[\]/, 'P1-06: rendered board events are strictly gated by activeWorkstreamId');
   assert.match(swarmPanelSrc, /setBoardState\(\{\s*workstreamId:\s*activeWorkstreamId,\s*events:\s*\[\]\s*\}\)/, 'P1-06: switching Workstreams clears boardState synchronously before async load');
 
-  const fusedSrc = swarmPanelSrc.slice(0, swarmPanelSrc.indexOf('function S2SwarmPanel'));
+  const fusedSrc = swarmPanelSrc.slice(0, swarmPanelSrc.indexOf('function ConversationSwarmPanel'));
   assert.doesNotMatch(fusedSrc, /<SwarmLandingGate/, 'D7: the Workstream fused view has no bottom landing gate');
 });
 

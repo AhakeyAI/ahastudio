@@ -279,7 +279,7 @@ test('outcome view without an integration lists worktrees only, and a takeover i
 
 test('delivery scope: activity focus, active Workstream, else the coordinated Swarm', () => {
   const base = {
-    workstreamsEnabled: true,
+    coordinatedSwarmId: null,
     workstreams: [{ id: 'ws1', title: 'Checkout' }, { id: 'ws2', title: 'Search' }],
     activeWorkstreamId: 'ws1',
     agents: [
@@ -290,17 +290,16 @@ test('delivery scope: activity focus, active Workstream, else the coordinated Sw
     ],
     swarms: [{ id: 'sw1', title: 'Team', coordinatorSessionId: 'sess-1', phase: 'executing' }],
     swarmMembers: { sw1: [{ id: 'm1', name: 'ui', cwd: '/w/ui', worktreePath: '/w/ui', branch: 'aha/ui', state: 'working' }, { id: 'm2', name: 'x', cwd: '/w/x', worktreePath: null, branch: null, state: 'killed' }] },
-    activeSessionId: 'sess-1',
     focus: null,
   };
   const ws = outcome.deliveryScopeFor(base);
   assert.deepEqual(ws.scope, { kind: 'workstream', id: 'ws1' });
   assert.deepEqual(ws.agents.map((a) => a.label), ['@dev']);
   assert.deepEqual(outcome.deliveryScopeFor({ ...base, focus: { kind: 'workstream', id: 'ws2' } }).agents.map((a) => a.label), ['@qa']);
-  const swarm = outcome.deliveryScopeFor({ ...base, workstreamsEnabled: false });
+  const swarm = outcome.deliveryScopeFor({ ...base, coordinatedSwarmId: 'sw1' });
   assert.deepEqual(swarm.scope, { kind: 'swarm', id: 'sw1' });
   assert.deepEqual(swarm.agents.map((a) => a.label), ['@ui']);
-  assert.equal(outcome.deliveryScopeFor({ ...base, workstreamsEnabled: false, activeSessionId: 'other' }), null);
+  assert.equal(outcome.deliveryScopeFor({ ...base, coordinatedSwarmId: 'other' }), null);
   assert.equal(outcome.deliveryScopeFor({ ...base, activeWorkstreamId: null }), null);
 });
 

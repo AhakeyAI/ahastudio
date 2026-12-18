@@ -21,7 +21,7 @@ import { assertSwarmToolAllowed, swarmToolsForRole } from '../dist-electron/swar
 import { workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { runtimeMesh } from './helpers/sqlite-runtime.mjs';
 import { waitFor } from './helpers/workstream-harness.mjs';
 
 /**
@@ -263,7 +263,7 @@ test('three agents deliver through the integration worktree with WAL before ever
   assert.equal(cleanedIntegration.worktreeRemoved, true, JSON.stringify(cleanedIntegration));
   assert.equal(h.state.integration, null);
   assert.equal(existsSync(iwt), false);
-  assert.equal(tryRun(fx.repo, 'rev-parse', '-q', '--verify', 'refs/heads/' + prepared.branch), null);
+  assert.equal(tryRun(fx.repo, 'rev-parse', '-q', '--verify', `refs/heads/${prepared.branch}`), null);
 });
 
 test('refusals: legacy keep-changes, unverified isolation, read-only, roles, persistence and pauses', { timeout: 300_000 }, async (t) => {
@@ -622,9 +622,7 @@ class ScriptedMember {
 
 test('plain Swarm plane: members commit through MCP, the coordinator integrates with an integration member, state persists', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
-  const storeFile = join(fx.base, 'swarm-state.json');
-  const store = new SwarmStore(() => storeFile);
-  store.load();
+  const { mesh: store, store: owner } = await runtimeMesh(t, fx.base);
   const results = {};
   const memberTurn = (file, content) => async ({ cwd, call, tools, turn }) => {
     if (turn > 1) return 'idle';
@@ -693,11 +691,8 @@ test('plain Swarm plane: members commit through MCP, the coordinator integrates 
   const conflict = await git('GitMerge', { action: 'merge', source: 'c', expectedSourceOid: previewed('c') });
   assert.equal(conflict.status, 'conflict');
 
-  // Durable before return: a fresh store over the same file sees the conflicted merge.
-  const reopened = new SwarmStore(() => storeFile);
-  reopened.load();
-  assert.equal(reopened.getSession(swarm.id).gitIntegration.pendingAction.kind, 'merge');
-  reopened.close();
+  // Durable before return: check the database, not the live projection.
+  assert.equal((await owner.db.getSwarm({ swarmId: swarm.id })).gitIntegration.pendingAction.kind, 'merge');
 
   const fixer = await service.addMember(coordinator, { name: 'fixer', cli: 'codex', workspace: 'integration', brief: 'resolve shared.txt' });
   assert.equal(fixer.worktreePath ?? fixer.cwd, prepared.worktreePath);

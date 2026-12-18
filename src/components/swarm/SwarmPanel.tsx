@@ -18,6 +18,7 @@ import type {
   WorkstreamBoardEvent,
   WorkstreamSnapshot,
 } from '../../types';
+import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
 import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { SwarmBoard } from './SwarmBoard';
@@ -194,13 +195,15 @@ export function SwarmPanel({
 }) {
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
 
-  // Preserve pure S2 4-tab view when Workstreams are disabled (`workstreamsEnabled === false`).
-  if (!wsState.loaded) {
-    return <div className="swarm-panel"><div className="swarm-empty">Loading workstream…</div></div>;
+  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  if (!wsState.loaded || !wsState.available) {
+    return <div className="swarm-panel"><div className="swarm-empty">{wsState.error ?? '正在加载工作流…'}</div></div>;
   }
-  if (!wsState.available) {
+  const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
+  const selected = swarmState.swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
+  if (selected && !nested.has(selected.id)) {
     return (
-      <S2SwarmPanel
+      <ConversationSwarmPanel
         cwd={cwd}
         activeSessionId={activeSessionId}
         requestedSwarmId={requestedSwarmId}
@@ -509,6 +512,7 @@ function WorkstreamFusedPanel({
       {!readOnly && activeWorkstream.status === 'archived' && (
         <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
       )}
+      {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
           <SwarmOverview
@@ -599,8 +603,8 @@ function WorkstreamFusedPanel({
   );
 }
 
-/** Pure S2 4-tab Swarm panel preserved verbatim for `workstreamsEnabled === false` rollback mode. */
-function S2SwarmPanel({
+/** Plain conversation Swarms use the same runtime, but their coordinator owns their Git scope. */
+function ConversationSwarmPanel({
   cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
 }: {
   cwd?: string;

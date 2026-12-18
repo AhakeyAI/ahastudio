@@ -61,9 +61,9 @@ export interface WorkstreamGitHost {
 }
 
 /** Engine refusals become Workstream errors (HTTP 403 / 400 / 404 / 409). */
-export function workstreamGitError(error: unknown): unknown {
+export function workstreamGitError(error: unknown): Error {
   if (error instanceof GitDeliveryRefusal) return new WorkstreamError(error.code, error.message, error.data);
-  return error;
+  return error instanceof Error ? error : new Error(String(error));
 }
 
 function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -132,7 +132,7 @@ export interface WorkstreamGitConfigUpdate {
 /**
  * The Workstream side of the D7.1 managed Git tools: resolves identity from the caller's token and
  * the agent records, recomputes access on every call, and persists every write-ahead record into
- * `workstream.json` (and makes it durable) before the Git side effect.
+ * `runtime.db` (and makes it durable) before the Git side effect.
  */
 export class WorkstreamGitDelivery {
   /** Runtime issues and recent managed steps per Workstream (nested Swarms report here too). */

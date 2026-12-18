@@ -33,7 +33,6 @@ import {
   totalTokenUsage,
 } from '../lib/worker-timeline-model';
 import type {
-  AgentDriverId,
   AgentPermissionState,
   AgentSessionInfo,
   AgentSessionPolicy,
@@ -555,9 +554,9 @@ export function AgentSessionView({
     );
   }, [sessionId, onNotify]);
 
-  // Workstream role only while the host serves Workstreams (`workstreamsEnabled`); otherwise plain S2.
+  // Session ownership does not depend on snapshot availability.
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const orchestratorOf = workstreamState.available && info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
+  const orchestratorOf = info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   const scopeWorkstreamId = workstreamState.available ? info?.workstreamId ?? null : null;
   useEffect(() => (scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [scopeWorkstreamId]);
   // A nested /teamwork blueprint is confirmed in chat through the existing dock (actions stay gated by the host).

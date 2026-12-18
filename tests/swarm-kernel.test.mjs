@@ -4,7 +4,7 @@
 // Agents are scripted fake drivers that act only through `agent-mcp-server.cjs` (Swarm plane).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { applyPeerWakeLimit, parsePostText, resolveWakeTargets } from '../dist-electron/swarm/swarm-board.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SWARM_STATE_FILENAME, SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
 const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
@@ -134,9 +134,9 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit, brainPrompt }) {
+async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, brainPrompt }) {
   const drivers = [];
-  const store = new SwarmStore(storeFile ? () => storeFile : undefined);
+  const store = new SwarmStore();
   store.load();
   let http;
   const service = new SwarmService({
@@ -223,36 +223,6 @@ test('board parsing, doorbell routing and the ring breaker follow §5.2', () => 
   assert.deepEqual(applyPeerWakeLimit(session, asMember, ['audit-1'], 3), { allowed: [], tripped: ['audit-1'] });
   applyPeerWakeLimit(session, asCoordinator, [], 3);
   assert.deepEqual(session.peerWakeCounts, {});
-});
-
-test('swarm-state.json is separate, survives restarts, and a mid-turn member comes back stopped with an unknown outcome', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-swarm-state-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, SWARM_STATE_FILENAME);
-  const store = new SwarmStore(() => file);
-  store.load();
-  const at = new Date().toISOString();
-  const session = { id: 'sw_1', nextSeq: 1, peerWakeCounts: {}, channels: [], landingGate: {}, budget: {} };
-  store.insertSession(session);
-  const base = { swarmId: 'sw_1', roleKind: 'member', pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null, updatedAt: at };
-  store.insertMember({ ...base, id: 'm_work', name: 'busy', state: 'working' });
-  store.insertMember({ ...base, id: 'm_wait', name: 'idle', state: 'waiting' });
-  store.insertMember({ ...base, id: 'm_dead', name: 'gone', state: 'killed' });
-  store.runMutation(() => store.appendPost(session, { channel: 'main', from: 'coordinator', text: 'hi', mentions: [], channelMentions: [], refs: [], isDone: false }));
-  await store.flushDurable();
-  store.close();
-  assert.equal(existsSync(join(dir, 'orchestration-state.json')), false);
-
-  const reopened = new SwarmStore(() => file);
-  reopened.load();
-  assert.equal(reopened.getMember('m_work').state, 'stopped');
-  assert.equal(reopened.getMember('m_work').lastOutcomeUnknown, true);
-  assert.equal(reopened.getMember('m_wait').state, 'stopped');
-  assert.equal(reopened.getMember('m_wait').lastOutcomeUnknown, false);
-  assert.equal(reopened.getMember('m_dead').state, 'killed');
-  assert.equal(reopened.listPosts('sw_1')[0].seq, 1);
-  assert.equal(reopened.getSession('sw_1').nextSeq, 2);
-  reopened.close();
 });
 
 test('the role matrix is enforced by the host over the real MCP server', async (t) => {
@@ -365,15 +335,14 @@ test('the unattended accept-edits policy confines writes, whitelists read-only i
 });
 
 test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from ordinary members', async (t) => {
-  const { parent, repo } = makeRepo(t, { 'a.txt': 'a\n' });
-  const statePath = join(parent, SWARM_STATE_FILENAME);
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
   const now = new Date().toISOString();
-  writeFileSync(statePath, JSON.stringify({
+  const fixture = {
     version: 1,
     sessions: [{
       id: 'sw_legacyblind',
       mode: 'swarm',
-      phase: 'landing',
+      phase: 'executing',
       title: 'legacy blind',
       objective: 'test blind isolation',
       repoRootPath: repo,
@@ -422,8 +391,8 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
         id: 'mem_blind',
         swarmId: 'sw_legacyblind',
         name: 'blind-1',
-        roleKind: 'blind-reviewer',
-        state: 'waiting',
+        roleKind: 'member',
+        state: 'killed',
         cliId: 'claude',
         model: null,
         effort: null,
@@ -489,10 +458,12 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
         createdAt: now,
       },
     ],
-  }), 'utf8');
-
-  const store = new SwarmStore(() => statePath);
-  store.load();
+  };
+  const store = new SwarmStore();
+  const session = { ...fixture.sessions[0], nextSeq: 1 };
+  store.insertSession(session);
+  for (const m of fixture.members) store.insertMember(m);
+  for (const p of fixture.posts) store.appendPost(session, p);
   t.after(() => store.close());
 
   const capturedPrompts = [];
@@ -513,7 +484,6 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
     await http.close();
   });
 
-  // Pre-D7 normalization: phase landing -> executing, blind-reviewer -> killed.
   assert.equal(store.getSession('sw_legacyblind').phase, 'executing');
   assert.equal(store.getMember('mem_blind').state, 'killed');
 

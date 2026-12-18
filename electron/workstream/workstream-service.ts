@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
@@ -98,6 +98,10 @@ export interface WorkstreamServiceDeps {
    * owns a private queue built from the wake options above.
    */
   wakeQueue?: SystemWakeQueue;
+  drainTimelines?: (workstreamId: string) => Promise<void>;
+  cancelTimelineDetach?: (workstreamId: string) => void;
+  assertDeletable?: (workstreamId: string) => void;
+  closeOrchestrators?: (workstreamId: string) => Promise<void>;
   /** The Workstream plane of the app-wide token table (U2); a private table without one. */
   tokens?: TokenScope<CredentialRecord>;
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
@@ -226,6 +230,8 @@ export class WorkstreamService {
   /** Token of each Workstream's Orchestrator and person adapter (stable for the process life). */
   private readonly orchestratorKeys = new Map<string, string>();
   private readonly userKeys = new Map<string, string>();
+  private readonly deleting = new Set<string>();
+  isDeleting(id: string): boolean { return this.deleting.has(id); }
   private closed = false;
 
   constructor(private readonly deps: WorkstreamServiceDeps) {
@@ -235,7 +241,8 @@ export class WorkstreamService {
     this.tasks = deps.tasks ?? new WorkstreamTaskStore(this.store, now);
     this.ownsSpace = !deps.space;
     this.space = deps.space ?? new LocalSharedSpaceProvider({
-      workstreamsRoot: () => this.store.rootDir(), assertWritable: (id) => this.store.assertWritable(id), now,
+      workstreamsRoot: () => join(this.store.rootDir(), 'shared-space'), assertWritable: (id) => this.store.assertWritable(id), now,
+      db: this.store.db, flush: () => this.store.flushDurable(), settleForRead: () => this.store.settleForRead(),
     });
     this.askUser = new AskUserQueue(this.store, now);
     this.ownsWakeQueue = !deps.wakeQueue;
@@ -347,6 +354,10 @@ export class WorkstreamService {
   }
 
   /** Hands buffered sub-agent output tails to durable history (before the host drains it on exit). */
+  async recoverSpace(): Promise<void> {
+    if (this.space instanceof LocalSharedSpaceProvider) await this.space.recover();
+  }
+
   flushTimelineHistory(): void {
     this.runner.flushHistory();
   }
@@ -613,6 +624,8 @@ export class WorkstreamService {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
     if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, cliId, taskId, args });
+    await this.store.flushWorkstreamDurable(ws.id);
+    this.assertNotArchived(this.requireWorkstream(ws.id));
     const prepared = await this.runner.prepareAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
@@ -622,13 +635,13 @@ export class WorkstreamService {
     });
     let agent: WorkstreamAgent | null = null;
     try {
-      // The worktree took time: the task may have been closed, deleted or become read-only meanwhile.
+      // Complete asynchronous placement before staging agent, baseline, task and board as one unit.
+      const baseline = prepared.workspaceMode === 'worktree' && prepared.worktreePath
+        ? await captureAgentBaseline(prepared.worktreePath) : null;
+      this.assertNotArchived(this.requireWorkstream(ws.id));
       if (task) this.requireAssignableTask(ws.id, task.id, '派发');
       agent = this.store.insertAgent(ws.id, prepared);
-      // The baseline is taken before the agent's first turn, so GitCommit can tell its edits from setup.
-      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
-        agent = this.store.updateAgent(ws.id, agent.id, { gitBaseline: await captureAgentBaseline(prepared.worktreePath) });
-      }
+      if (baseline) agent = this.store.updateAgent(ws.id, agent.id, { gitBaseline: baseline });
       if (task) {
         this.tasks.updateTask(ws.id, task.id, {
           assigneeAgentId: agent.id,
@@ -672,6 +685,7 @@ export class WorkstreamService {
       });
     }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
+    await this.store.flushWorkstreamDurable(ws.id);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
@@ -790,10 +804,6 @@ export class WorkstreamService {
     } else {
       snapshot = this.runner.agentTimeline(agent.id);
       if (snapshot) source = 'live';
-      else {
-        snapshot = this.runner.persistedTimeline(caller.workstreamId, agent.id);
-        if (snapshot) source = 'saved';
-      }
     }
     const page = paginateTranscript(snapshot, args);
     return {
@@ -1425,9 +1435,16 @@ export class WorkstreamService {
 
   askUserQuestions(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
     if (!caller.agentId) throw new WorkstreamError('permission_denied', '只有 Orchestrator 可以向人提问。', { reason: 'permission_denied' });
+    if (args.taskId !== undefined && args.taskId !== null && (typeof args.taskId !== 'string' || !args.taskId.trim())) {
+      throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
+    }
+    const taskId = str(args.taskId) ?? null;
+    if (taskId && !this.tasks.readTask(caller.workstreamId, taskId)) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
     const { item, pending, superseded } = this.askUser.enqueue(caller.workstreamId, {
       askedByAgentId: caller.agentId,
-      taskId: str(args.taskId) ?? null,
+      taskId,
       questions: args.questions as never,
       replacePending: args.replacePending === true,
       ...(Array.isArray(args.supersedes) ? { supersedes: args.supersedes.map(String) } : {}),
@@ -1840,6 +1857,7 @@ export class WorkstreamService {
   restoreWorkstream(workstreamId: string): { workstream: Workstream; activeWorkstreamId: string | null } {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
+    if (this.isDeleting(ws.id)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
     if (ws.status === 'archived') this.store.updateWorkstream(ws.id, { status: 'active' });
     this.store.setActiveWorkstream(ws.id);
     this.wakeQueue.notifySessionIdle(ws.id);
@@ -1876,9 +1894,17 @@ export class WorkstreamService {
     workstreamId: string,
     opts: { force?: boolean; beforeRemove?: () => Promise<void> } = {},
   ): Promise<{ deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }> {
+    if (this.isDeleting(workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
+    this.deleting.add(workstreamId);
+    try { return await this.deleteHeld(workstreamId, opts); }
+    finally { this.deleting.delete(workstreamId); }
+  }
+
+  private async deleteHeld(workstreamId: string, opts: { force?: boolean; beforeRemove?: () => Promise<void> }) {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
     this.refuseDefaultLifecycle(ws, '删除');
+    this.deps.assertDeletable?.(ws.id);
     const dirty: string[] = [];
     for (const path of this.ownedWorktrees(ws)) {
       try {
@@ -1897,21 +1923,64 @@ export class WorkstreamService {
     const previous = ws.status;
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
     try {
+      await this.store.flushWorkstreamDurable(ws.id);
       await this.stopWorkstreamWriters(ws, '删除 Workstream');
     } catch (error) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw error;
     }
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
+    const swarm = this.bridge.swarm;
+    const ownedSwarms = swarm ? this.ownedSwarmIds(ws) : [];
     const live = agents.filter((a) => this.hasLiveWriter(a));
-    if (live.length > 0) {
+    const liveSwarmMembers = swarm
+      ? ownedSwarms.flatMap((swarmId) => swarm.store.listMembers(swarmId).filter((m) => swarm.hasLiveWriter(m.id)))
+      : [];
+    if (live.length > 0 || liveSwarmMembers.length > 0) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      const names = [...new Set([...live.map((a) => `@${a.handle}`), ...liveSwarmMembers.map((m) => `@${m.name}`)])];
       throw new WorkstreamError(
         'operation_rejected',
-        `${live.map((a) => `@${a.handle}`).join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
+        `${names.join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
         { reason: 'writer_still_running' },
       );
     }
+    this.deps.assertDeletable?.(ws.id);
+    await this.deps.closeOrchestrators?.(ws.id);
+    await opts.beforeRemove?.();
+    // Snapshot each nested Swarm's Workstream-scoped delivery target before `removeWorkstream` drops `ws`.
+    const ownedSwarmTargets = new Map<string, string | null>(
+      swarm
+        ? ownedSwarms.map((swarmId) => {
+          const session = swarm.store.getSession(swarmId);
+          return [swarmId, session ? swarm.git.deliveryTarget(session) : null];
+        })
+        : [],
+    );
+    this.flushTimelineHistory();
+    swarm?.flushTimelineHistory();
+    let timelinesDetached = false;
+    let spaceForgotten = false;
+    let activeWorkstreamId: string | null;
+    try {
+      await this.deps.drainTimelines?.(ws.id);
+      timelinesDetached = true;
+      await this.space.forget?.(ws.id);
+      spaceForgotten = true;
+      ({ activeWorkstreamId } = await this.store.removeWorkstream(ws.id));
+    } catch (error) {
+      if (spaceForgotten && this.space instanceof LocalSharedSpaceProvider) this.space.cancelRemoval(ws.id);
+      if (timelinesDetached) {
+        this.deps.timelineHistory?.cancelDetach(ws.id);
+        this.deps.cancelTimelineDetach?.(ws.id);
+      }
+      if (previous !== 'archived' && !this.store.isWorkstreamReadOnly(ws.id) && this.store.getWorkstream(ws.id)?.status === 'archived') {
+        this.store.updateWorkstream(ws.id, { status: previous });
+        await this.store.flushDurable().catch(() => undefined);
+      }
+      throw error;
+    }
+    this.deps.timelineHistory?.confirmDetach(ws.id);
     const kept = new Set(dirty);
     for (const agent of agents) {
       if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;
@@ -1921,27 +1990,24 @@ export class WorkstreamService {
         if (existsSync(agent.worktreePath)) kept.add(agent.worktreePath);
       }
     }
-    const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of this.ownedSwarmIds(ws)) {
+      for (const swarmId of ownedSwarms) {
         if (!swarm.store.getSession(swarmId)) continue;
+        const deliveryTarget = ownedSwarmTargets.get(swarmId);
         for (const member of swarm.store.listMembers(swarmId)) {
-          if (member.state === 'killed' || member.roleKind !== 'member') continue;
-          try {
-            // Clean worktrees go as on a normal kill; a dirty one makes kill throw and is kept.
-            await swarm.killMember(swarmId, member.name, { force: false });
-          } catch {
-            await swarm.retireMember(member, 'killed');
+          if (member.roleKind !== 'member' || !member.worktreePath || member.integrationId) continue;
+          if (!kept.has(member.worktreePath)) {
+            try {
+              await swarm.cleanupDeletedMemberWorktree(swarmId, member, { deliveryTarget });
+            } catch {
+              // Dirty or unproven worktrees stay on disk and are reported below.
+            }
           }
-          if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
+          if (existsSync(member.worktreePath)) kept.add(member.worktreePath);
         }
-        // Every member is retired now; drop the Swarm so no orphan record outlives its Workstream.
-        await swarm.removeSession(swarmId);
       }
-      // Its `swarms.json` lives in the Workstream folder that is removed below: stop writing it first.
-      await swarm.store.forgetWorkstream(ws.id);
+      await swarm.forgetWorkstream(ws.id, ownedSwarms);
     }
-    await opts.beforeRemove?.();
     for (const agent of agents) this.revokeAgentCredentials(agent.id);
     this.credentials.revokeWhere((record) => record.workstreamId === ws.id);
     this.orchestratorKeys.delete(ws.id);
@@ -1949,9 +2015,8 @@ export class WorkstreamService {
     this.wakeQueue.forget(ws.id);
     this.rollover.forget(ws.id);
     this.tasks.invalidate(ws.id);
-    await this.space.forget?.(ws.id);
-    const { activeWorkstreamId } = await this.store.removeWorkstream(ws.id);
-    return { deleted: true, activeWorkstreamId, keptWorktrees: [...kept] };
+    if (this.space instanceof LocalSharedSpaceProvider) this.space.removeBodies(ws.id);
+    return { deleted: true as const, activeWorkstreamId, keptWorktrees: [...kept] };
   }
   async close(): Promise<void> {
     if (this.closed) return;
@@ -1966,7 +2031,8 @@ export class WorkstreamService {
     try {
       await this.runner.close();
     } finally {
-      if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) this.space.close();
+      if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) await this.space.close();
+      await this.store.flushDurable();
     }
   }
 }

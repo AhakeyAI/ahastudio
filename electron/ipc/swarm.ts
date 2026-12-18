@@ -45,16 +45,29 @@ const person = (id: string): SwarmCaller => ({ swarmId: id, role: 'user', name: 
  */
 export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose: () => void } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  const settleForRead = () => (host.service.store.settleForRead
+    ? host.service.store.settleForRead()
+    : host.service.store.flushDurable().catch(() => undefined));
   const secure = <T extends z.ZodTypeAny>(name: string, schema: T, handler: (input: z.infer<T>) => unknown) =>
     handleSecure(`swarm:${name}`, {
       authorize, schema,
       handler: async (input) => {
         const target = input as { swarmId?: unknown; sessionId?: unknown } | null;
-        if (SWARM_WRITE_CHANNELS.has(name)) {
+        const isWrite = SWARM_WRITE_CHANNELS.has(name);
+        if (isWrite) {
           if (typeof target?.swarmId === 'string') host.assertSwarmWritable?.(target.swarmId);
           if (typeof target?.sessionId === 'string') host.assertSessionWritable?.(target.sessionId);
+        } else {
+          await settleForRead();
         }
-        return { ok: true, ...(await handler(input) as Record<string, unknown>) };
+        try {
+          const result = await handler(input) as Record<string, unknown>;
+          if (isWrite) await host.service.store.flushDurable();
+          return { ok: true, ...result };
+        } catch (error) {
+          await settleForRead();
+          throw error;
+        }
       },
     });
   const { service } = host;

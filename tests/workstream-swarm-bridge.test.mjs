@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { WorkstreamMeshStore } from '../dist-electron/workstream/workstream-mesh-store.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
 import { delay, git, makeRepo, makeRuntime, McpToolError, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -109,12 +109,12 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   const repo = makeRepo(root, CALC);
   const rt = await makeRuntime(t, { root, repo, autonomy });
   // P2: the nested Swarm lives in the Workstream's own records (members are its agents).
-  const swarmStore = new WorkstreamMeshStore({
+  const swarmStore = new RuntimeSwarms({
     store: rt.store,
     ownerFor: (session) => rt.store.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id))?.id ?? rt.ws.id,
     taskForSwarm: (wsId, swarmId) => rt.service.tasks.listTasks(wsId).find((task) => task.swarmSessionId === swarmId) ?? null,
   });
-  swarmStore.load();
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarm = new SwarmService({
     store: swarmStore,
@@ -127,9 +127,10 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   await swarmHttp.listen();
   rt.service.attachSwarm(swarm);
   t.after(async () => {
-    await swarm.dispose();
-    await swarmHttp.close();
-    swarmStore.close();
+    try { await swarm.dispose(); } finally {
+      await swarmHttp.close();
+      swarmStore.close();
+    }
   });
   const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
   t.after(() => orch.close());
@@ -449,12 +450,11 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);
   assert.ok((swarm.store.getMember(member.id).grants ?? [])[0]?.startsWith('sha256:'));
 
-  // An agent of another Workstream pointing at the same member is refused.
+  // A foreign projection must fail authorization even before SQLite's composite FK guard.
   const other = store.createWorkstream({ title: 'Other', orchestratorCwd: rt.root });
-  const foreign = store.insertAgent(other.id, {
-    role: 'swarm-member', title: 'foreign', handle: 'foreign', cliId: 'codex', cwd: member.cwd,
-    swarmMemberId: member.id, swarmSessionId: swarmId,
-  });
+  const foreign = { ...agent, id: 'foreign', workstreamId: other.id };
+  const lookup = store.getAgent.bind(store);
+  store.getAgent = (owner, id) => owner === other.id && id === foreign.id ? foreign : lookup(owner, id);
   assert.throws(() => service.respondSwarmGrantRequest(other.id, foreign.id, request.id, true), (error) => {
     assert.equal(error.code, 'permission_denied');
     return true;

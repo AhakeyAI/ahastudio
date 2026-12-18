@@ -651,7 +651,7 @@ function fakeDriverLaunch(log) {
       },
       async interrupt() { return false; }, async waitForIdle() { return true; }, read() { return null; },
       redactText: (text) => text,
-      async close() { driver.alive = false; driver.closing = true; },
+      async close() { driver.alive = false; driver.closing = true; driver.processExited = true; },
     };
     return driver;
   };
@@ -718,12 +718,32 @@ test('manager: terminal handoff keeps a single writer until the terminal has exi
   assert.equal((await manager.send(grok.id, { text: 'from here' })).status, 'not_accepted', 'the native side sends nothing meanwhile');
   assert.equal((await manager.enqueue(grok.id, { text: 'queued from here' })).ok, false, 'enqueue is also blocked while handed off');
   assert.equal((await manager.runGoal(grok.id, { type: 'show' })).ok, false, 'goal actions are blocked while handed off');
+  assert.equal(manager.reclaim(grok.id, () => false).ok, false, 'a pane still opening cannot be reclaimed');
   assert.equal(manager.bindHandoff(grok.id, 'local-handoff-1'), true);
   assert.equal(manager.reclaim(grok.id, () => true).ok, false, 'a running terminal keeps the conversation');
   assert.deepEqual(manager.reclaim(grok.id, () => false), { ok: true });
   assert.equal((await manager.send(grok.id, { text: 'back' })).status, 'accepted');
   assert.equal(log.at(-1).resumeSessionId, 'prov-1', 'taking it back rejoins the same conversation');
   await manager.dispose();
+});
+
+test('manager: a resolved close without OS confirmation allows neither terminal handoff nor reclaim', async t => {
+  let driver;
+  const launch = fakeDriverLaunch([]);
+  const manager = new AgentSessionManager({ launch(...args) {
+    driver = launch(...args);
+    driver.close = async () => { driver.alive = false; };
+    return driver;
+  } });
+  t.after(() => manager.dispose());
+  const { id } = await manager.create({ cwd: tmpdir(), policy: 'workspace-write', provider: 'grok' });
+  await manager.send(id, { text: 'hello' });
+  await until(() => manager.list()[0].status === 'idle');
+  assert.equal((await manager.handoffToTerminal(id)).ok, false);
+  assert.equal(manager.reclaim(id, () => false).ok, false);
+  assert.equal((await manager.send(id, { text: 'blocked' })).status, 'not_accepted');
+  driver.processExited = true;
+  assert.equal(manager.reclaim(id, () => false).ok, true);
 });
 
 test('manager: handoff permission flags yield to hand-written custom arguments', async () => {

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AGENT_DRIVER_CAPABILITIES,
   AGENT_DRIVER_IDS,
@@ -28,7 +28,6 @@ import {
   type PermissionPolicySettings,
   type PermissionRequestFacts,
 } from '../orchestration/permission-policy.js';
-import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import {
   WorkerTimeline,
   type WorkerTimelineChange,
@@ -231,7 +230,6 @@ export interface WorkstreamAgentRunnerDeps {
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
   /**
    * Durable sub-agent history (runtime.db): every turn kept in full, read back a page at a time.
-   * Replaces the per-agent `sessions/<agentId>.timeline.json` files, which are then never read or written.
    */
   history?: DurableTimelines;
   /** Interval for the idle-dormancy sweep (0/undefined: no timer; call `stopIdleAgents` yourself). */
@@ -329,32 +327,6 @@ export function workstreamAgentTimelineHandle(agentId: string): string {
   return `workstream:${agentId}`;
 }
 
-/** Folder under `<workstreamDir>` holding each sub-agent's last saved timeline. */
-export const AGENT_TIMELINE_DIRNAME = 'sessions';
-/** Upper bound of one saved timeline (oldest turns are trimmed first). */
-export const AGENT_TIMELINE_PERSIST_MAX_BYTES = 1024 * 1024;
-const PERSISTED_TIMELINE_VERSION = 1;
-const SAFE_AGENT_FILE_ID = /^[A-Za-z0-9_-]{1,96}$/;
-
-/** `<workstreamDir>/sessions/<agentId>.timeline.json`, or null for an id that is not a safe file name. */
-export function agentTimelineFile(workstreamDir: string, agentId: string): string | null {
-  return SAFE_AGENT_FILE_ID.test(agentId) ? join(workstreamDir, AGENT_TIMELINE_DIRNAME, `${agentId}.timeline.json`) : null;
-}
-
-/** Reads a saved timeline without creating anything; a missing, torn or foreign file reads as null. */
-export function readPersistedAgentTimeline(workstreamDir: string, agentId: string): WorkerTimelineSnapshot | null {
-  const file = agentTimelineFile(workstreamDir, agentId);
-  if (!file || !existsSync(file)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown; agentId?: unknown; timeline?: WorkerTimelineSnapshot };
-    const timeline = parsed?.timeline;
-    if (parsed.agentId !== agentId || !timeline || typeof timeline !== 'object' || !Array.isArray(timeline.turns)) return null;
-    return timeline;
-  } catch {
-    return null;
-  }
-}
-
 const STREAM_HASH_BYTES = 8 * 1024 * 1024;
 export { EXIT_CONFIRM_MS };
 
@@ -377,7 +349,7 @@ function describeTimeline(event: WorkerTimelineEvent): string | null {
     case 'turn_started': return 'turn started';
     case 'notice': return `${event.level}: ${tail(event.text, 200)}`;
     case 'item': {
-      const item = event.item as unknown as Record<string, unknown>;
+      const item: Record<string, unknown> = { ...event.item };
       const label = [item.kind, item.title ?? item.command ?? item.status].filter((v) => typeof v === 'string' && v).join(' ');
       return label ? tail(label, 200) : null;
     }
@@ -625,7 +597,9 @@ export class WorkstreamAgentRunner {
 
   pump(agentId: string): void {
     if (this.closed) return;
-    setImmediate(() => { void this.deliver(agentId); });
+    setImmediate(() => {
+      void this.deliver(agentId).catch(error => console.error('[workstream] dispatch stopped:', error));
+    });
   }
 
   /**
@@ -644,7 +618,7 @@ export class WorkstreamAgentRunner {
   /** Whether a queued turn may start now: not closed, not held, and the agent is live and gate-free. */
   private mayStart(agentId: string): boolean {
     const queue = this.queues.get(agentId);
-    if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0) return false;
+    if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0 || this.deps.store.isWorkstreamReadOnly(queue.workstreamId)) return false;
     const agent = this.deps.store.getAgent(queue.workstreamId, agentId);
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
     // turn; the service gates before queueing, this is the last chokepoint.
@@ -675,6 +649,8 @@ export class WorkstreamAgentRunner {
       if (!this.mayStart(agentId)) return;
       const queue = this.queues.get(agentId)!;
       const { workstreamId } = queue;
+      await this.deps.store.flushWorkstreamDurable(workstreamId);
+      if (!this.mayStart(agentId)) return;
       const workstream = this.deps.store.getWorkstream(workstreamId)!;
       const agent = this.deps.store.getAgent(workstreamId, agentId)!;
       let rt: AgentRuntime;
@@ -728,13 +704,32 @@ export class WorkstreamAgentRunner {
         if (!this.runtimes.has(agentId)) this.pump(agentId);
         return;
       }
+      this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
+      await this.deps.store.flushWorkstreamDurable(workstreamId);
+      if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
+        // The marker was durable but dispatch never began. Do not strand a canceled delivery as running.
+        if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)?.status === 'running') {
+          const pending = this.queuedMessages(agentId);
+          this.deps.store.updateAgent(workstreamId, agentId, { status: pending ? 'pending' : 'idle', pendingMessageCount: pending });
+        }
+        return;
+      }
+      const currentWs = this.deps.store.getWorkstream(workstreamId)!;
+      const currentAgent = this.deps.store.getAgent(workstreamId, agentId)!;
+      if (rt.policy !== driverPolicyFor(currentAgent.cliId, resolveAgentPolicy(currentWs.autonomy, currentAgent)) ||
+          !samePermissionState(rt.permission, driverPermissionFor(currentWs.autonomy, currentAgent)) ||
+          rt.network !== resolveAgentNetwork(currentWs.autonomy, currentAgent)) {
+        this.deps.store.updateAgent(workstreamId, agentId, { status: 'pending', pendingMessageCount: queue.messages.length });
+        await this.stopInstance(agentId, rt, 'ceiling changed during durable dispatch');
+        this.pump(agentId);
+        return;
+      }
       const messages = queue.messages.splice(0);
       const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
       const handoffBrief = this.pendingBriefs.get(agentId);
       const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
       const prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
-      this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       rt.turnKey = turnKey;
       rt.activeTurnId = null;
       rt.lastActivity = this.now();
@@ -759,7 +754,6 @@ export class WorkstreamAgentRunner {
         rt.activeTurnId = null;
       }
       this.workerTimelines.get(agentId)?.endActiveTurn('failed', delivery.reason);
-      this.persistTimeline(workstreamId, agentId);
       if (delivery.status === 'unknown_acceptance') {
         // It may be running already: the messages are consumed and never re-sent (I4). The old
         // writer is stopped and its exit awaited before anyone may inspect or acknowledge it.
@@ -882,9 +876,8 @@ export class WorkstreamAgentRunner {
     this.bumpTimeline(agentId, `turn ${result.stopReason}${result.error ? `: ${tail(result.error, 160)}` : ''}`);
     this.workerTimelines.get(agentId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
-      status: result.stopReason === 'completed' ? 'completed' : result.stopReason === 'interrupted' ? 'interrupted' : 'failed',
+      status: result.stopReason === 'completed' || result.stopReason === 'interrupted' ? result.stopReason : 'failed',
     });
-    this.persistTimeline(rt.workstreamId, agentId);
     this.release(this.turnWaiters, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
@@ -942,7 +935,6 @@ export class WorkstreamAgentRunner {
     const timeline = this.workerTimelines.get(agentId);
     if (midTurn) timeline?.endActiveTurn('failed', reason);
     timeline?.setMeta({ alive: false });
-    this.persistTimeline(rt.workstreamId, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || agent.archived === 'computer-deleted' || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
     if (midTurn) this.deps.store.markAgentOutcomeUnknown(rt.workstreamId, agentId, `${agent.cliId} 进程在本轮中退出：${reason}`);
@@ -968,18 +960,16 @@ export class WorkstreamAgentRunner {
     });
   }
 
-  // Live timeline (durable history when `deps.history` is set, else saved to `sessions/<agentId>.timeline.json`) --
+  // Live timeline and runtime.db history -------------------------------------------------------------
 
   private timelineFor(agent: Pick<WorkstreamAgent, 'id' | 'workstreamId' | 'cliId' | 'model' | 'readOnly' | 'providerSessionId'>): WorkerTimeline {
     let timeline = this.workerTimelines.get(agent.id);
     if (!timeline) {
       // Continue the saved history after a restart, so the next save never drops earlier turns.
-      const initial = this.deps.history ? null : this.persistedTimeline(agent.workstreamId, agent.id);
       const handle = workstreamAgentTimelineHandle(agent.id);
       timeline = new WorkerTimeline({
         workerHandle: handle, cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly,
         policy: agent.readOnly ? 'read-only' : 'workspace-write',
-        ...(initial ? { initial } : {}),
         ...(this.deps.history?.bind({
           id: handle, kind: 'workstream-agent', workstreamId: agent.workstreamId, agentId: agent.id, swarmId: null, cliId: agent.cliId,
         }, agent.providerSessionId ?? null) ?? {}),
@@ -1022,36 +1012,6 @@ export class WorkstreamAgentRunner {
   /** Hands every buffered output tail to durable history (before the app drains it on exit). */
   flushHistory(): void {
     for (const timeline of this.workerTimelines.values()) timeline.flushHistory();
-  }
-
-  /** The timeline saved by an earlier turn end or exit (survives restarts); never creates files. */
-  persistedTimeline(workstreamId: string, agentId: string): WorkerTimelineSnapshot | null {
-    if (this.deps.history) return null;
-    try {
-      return readPersistedAgentTimeline(this.deps.store.workstreamDir(workstreamId), agentId);
-    } catch {
-      return null;
-    }
-  }
-
-  /** Atomically saves the live timeline; skipped on read-only Workstreams. Best effort: never fails a turn. */
-  private persistTimeline(workstreamId: string, agentId: string): void {
-    const timeline = this.workerTimelines.get(agentId);
-    // Durable history already holds every change.
-    if (this.deps.history) return;
-    if (!timeline || this.deps.store.isWorkstreamReadOnly(workstreamId) || !this.deps.store.getAgent(workstreamId, agentId)) return;
-    try {
-      const file = agentTimelineFile(this.deps.store.workstreamDir(workstreamId), agentId);
-      if (!file) return;
-      const body = JSON.stringify({
-        version: PERSISTED_TIMELINE_VERSION, agentId, savedAt: this.iso(),
-        timeline: { ...timeline.snapshot(AGENT_TIMELINE_PERSIST_MAX_BYTES), alive: false },
-      });
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileDurableSync(durableWriteTempPath(file), file, body);
-    } catch (error) {
-      console.warn('[workstream] could not save the agent timeline:', error);
-    }
   }
 
   // Timeline bookkeeping (in memory; the inspection token is bound to it) -------------------------
@@ -1102,7 +1062,10 @@ export class WorkstreamAgentRunner {
     const git = (args: string[], maxBytes = 4 * 1024 * 1024) => runGitCommand(args, { cwd, readOnly: true, timeoutMs: 30_000, maxBytes });
     const status = await git(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all', '-z'], 16 * 1024 * 1024).catch(() => null);
     if (!status || status.exitCode !== 0 || status.truncated) {
-      if (strict) throw unmeasurable(!status ? 'git status 无法运行' : status.truncated ? 'git status 输出被截断' : `git status 退出码 ${status.exitCode}`);
+      if (strict) {
+        if (!status) throw unmeasurable('git status 无法运行');
+        throw unmeasurable(status.truncated ? 'git status 输出被截断' : `git status 退出码 ${status.exitCode}`);
+      }
       return empty;
     }
     const headRes = await git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
@@ -1370,7 +1333,6 @@ export class WorkstreamAgentRunner {
       const timeline = this.workerTimelines.get(agentId);
       if (midTurn) timeline?.endActiveTurn('interrupted', reason);
       timeline?.setMeta({ alive: false });
-      this.persistTimeline(rt.workstreamId, agentId);
     } finally {
       // Waiters learn the outcome now, also when the stop is refused as `stop_unconfirmed`.
       this.release(this.turnWaiters, agentId);
@@ -1480,9 +1442,7 @@ export class WorkstreamAgentRunner {
       const carried = [...(queue?.messages ?? [])];
       const earlierBrief = this.pendingBriefs.get(agentId);
       if (earlierBrief) carried.unshift(earlierBrief);
-      const timelineSnapshot = this.deps.history
-        ? await this.loadedAgentTimeline(workstreamId, agentId)
-        : this.agentTimeline(agentId) ?? this.persistedTimeline(workstreamId, agentId);
+      const timelineSnapshot = await this.loadedAgentTimeline(workstreamId, agentId);
       const brief = await plan.buildBrief(current, { fromCli, carried, timeline: timelineSnapshot });
       // Commit: the brief already carries the queued messages, so the queue is replaced, never lost.
       this.queues.delete(agentId);
@@ -1505,7 +1465,6 @@ export class WorkstreamAgentRunner {
         text: `CLI 热接力：${fromCli} → ${plan.targetCli}；同一 worktree${current.branch ? `（${current.branch}）` : ''}，新 CLI 开启新会话${carried.length ? `，携带 ${carried.length} 条排队消息` : ''}。`,
       });
       timeline.completeTurn({ status: 'completed', stopReason: 'handoff' });
-      this.persistTimeline(workstreamId, agentId);
       this.bumpTimeline(agentId, `handoff ${fromCli} → ${plan.targetCli}${stoppedProcess ? ' (old process exit confirmed)' : ''}`);
       // Starts after the hold is released (pump defers to the next macrotask).
       if (plan.autoStart) this.pump(agentId);
@@ -1623,10 +1582,11 @@ export function buildTaskAgentPreamble(
   workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string,
 ): string {
   const listener = agent.role === 'listener';
+  const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : '';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
     ...(task ?? agent.taskId ? [`Your task: ${task ? `${task.id} — ${task.title}` : agent.taskId}. Read it with ReadTask; keep its notes current with UpdateTask.`] : []),
-    `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : ''}`,
+    `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : isolation}`,
     '',
     'How to work:',
     '- Work silently. Report to @orchestrator with SendMessage only when you are done, blocked, or produced something others depend on; include evidence (what changed, how you checked it).',

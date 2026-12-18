@@ -110,6 +110,7 @@ export function createOrchestrationTables(db: DatabaseSync, now = Date.now()) {
     CREATE UNIQUE INDEX repos_active_root ON workstream_repos(workstream_id, root_key) WHERE removed_at IS NULL;
 
     CREATE TABLE swarms(${SAFE_ID('id')} PRIMARY KEY, workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+      nested INTEGER NOT NULL DEFAULT 1 CHECK(nested IN (0,1)), retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
       mode TEXT NOT NULL CHECK(mode IN (${list(SWARM_MODES)})), phase TEXT NOT NULL CHECK(phase IN (${list(SWARM_PHASES)})),
       title TEXT NOT NULL, objective TEXT NOT NULL, repo_root_path TEXT NOT NULL, target_branch TEXT NOT NULL,
       ${jsonOf('channels', 'array')}, ${jsonOf('peer_wake_counts', 'object')},
@@ -279,6 +280,9 @@ export function verifyOrchestrationTables(db: DatabaseSync) {
   const found = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
   for (const table of ORCHESTRATION_TABLES) {
     if (!found.has(table)) throw new StorageError('CORRUPT', `Missing runtime table: ${table}`);
+  }
+  if (db.prepare("SELECT name FROM pragma_table_info('swarms') WHERE name IN ('nested','retired')").all().length !== 2) {
+    throw new StorageError('INCOMPATIBLE', 'Pre-release runtime layout; create a new test profile');
   }
   if (!db.prepare('SELECT 1 FROM workstream_app_meta WHERE singleton=1').get()) throw new StorageError('CORRUPT', 'Workstream metadata missing');
 }
@@ -484,6 +488,8 @@ export function orchestrationRepository(db: DatabaseSync) {
    * `at` is the time the caller first produced the intent and is excluded from the digest.
    */
   function command<T extends object>(action: string, input: { mutation?: Mutation | null; at?: number }, body: () => T): T & { replayed?: true } {
+    // Only commitRuntime composes these private command bodies under a single outer transaction.
+    if (composing) return body();
     return immediate(db, () => {
       const mutation = input.mutation ?? null;
       let digest = '';
@@ -522,7 +528,7 @@ export function orchestrationRepository(db: DatabaseSync) {
       repos: sql(`SELECT * FROM workstream_repos WHERE workstream_id=? AND (? OR removed_at IS NULL) ORDER BY position, added_at`)
         .all(id, includeRemovedRepos ? 1 : 0).map(repoRow),
       primaryRepoId: str(row.primary_repo_id), orchestratorAgentId: str(row.orchestrator_agent_id), orchestratorCwd: str(row.orchestrator_cwd),
-      swarmSessionIds: sql('SELECT id FROM swarms WHERE workstream_id=? ORDER BY created_at, id').all(id).map(r => String(r.id)),
+      swarmSessionIds: sql('SELECT id FROM swarms WHERE workstream_id=? AND nested=1 AND retired=0 ORDER BY created_at, id').all(id).map(r => String(r.id)),
       autonomy: {
         isolateWritableTasks: row.isolate_writable_tasks === 1, memberCeiling: parse<Json>(row.member_ceiling),
         autoTeamForComplexTasks: row.auto_team === 1, autoCleanupAfterPublish: row.auto_cleanup === 1,
@@ -752,7 +758,54 @@ export function orchestrationRepository(db: DatabaseSync) {
       .run(...assignments.map(([c, v]) => toDb(c, v)), ...(whereArgs as Array<string | number>));
   }
 
-  return {
+  let composing = false;
+  const api = {
+    updateRepo(input: { workstreamId: string; repoId: string; label: string; defaultBranch: string; at: number }) {
+      return command('updateRepo', input, () => {
+        checkBoundRepo(input.workstreamId, input.repoId);
+        sql('UPDATE workstream_repos SET label=?,default_branch=? WHERE workstream_id=? AND repo_id=?')
+          .run(text(input.label, 'label', 200), text(input.defaultBranch, 'defaultBranch', 200), input.workstreamId, input.repoId);
+        touch(input.workstreamId, input.at);
+        return { revision: bump(input.workstreamId, true) };
+      });
+    },
+    discardUnstartedAgent(input: { workstreamId: string; agentId: string; at: number }) {
+      return command('discardUnstartedAgent', input, () => {
+        if (!sql(`DELETE FROM workstream_agents WHERE workstream_id=? AND id=? AND role<>'orchestrator'
+          AND provider_session_id IS NULL AND turn_count=0 AND last_outcome_unknown=0`).run(input.workstreamId, input.agentId).changes) conflict('Cannot discard agent');
+        return { revision: bump(input.workstreamId) };
+      });
+    },
+    setSwarmBinding(input: { workstreamId: string; swarmId: string; binding: 'plain' | 'nested' | 'retired'; at: number }) {
+      return command('setSwarmBinding', input, () => {
+        if (!sql('UPDATE swarms SET nested=?,retired=? WHERE workstream_id=? AND id=? AND retired=0')
+          .run(Number(input.binding === 'nested'), Number(input.binding === 'retired'), input.workstreamId, input.swarmId).changes) conflict('Invalid Swarm owner');
+        return { revision: bump(input.workstreamId, true) };
+      });
+    },
+    swarmTail({ workstreamId, swarmId, limit }: { workstreamId: string; swarmId: string; limit: number }) {
+      return sql(`SELECT * FROM board_events WHERE workstream_id=? AND swarm_id=? AND swarm_seq IS NOT NULL ORDER BY swarm_seq DESC LIMIT ?`)
+        .all(workstreamId, swarmId, Math.min(2000, Math.max(1, limit))).map(boardRow).reverse();
+    },
+    recoverRuntime({ at }: { at: number }) {
+      return immediate(db, () => {
+        const rows = sql(`SELECT * FROM workstream_agents WHERE status<>'idle' OR waiting_on IS NOT NULL OR pending_message_count<>0
+          OR outcome_inspection IS NOT NULL OR json_extract(mesh,'$.state') IN ('working','waiting')`).all();
+        for (const row of rows) {
+          const a = agentRow(row);
+          const crashed = a.status === 'running' || a.mesh?.state === 'working';
+          if (a.mesh && (a.mesh.state === 'working' || a.mesh.state === 'waiting')) a.mesh.state = 'stopped';
+          sql(`UPDATE workstream_agents SET status='idle',waiting_on=NULL,pending_message_count=0,outcome_inspection=NULL,
+            mesh=?,last_outcome_unknown=?,last_outcome_unknown_at=?,last_error=?,revision=revision+1,updated_at=MAX(updated_at,?) WHERE id=?`)
+            .run(toDb('mesh', a.mesh), Number(crashed || a.lastOutcomeUnknown), crashed ? at : a.lastOutcomeUnknownAt,
+              crashed ? '应用在本轮进行中退出，结果未知；请先核对改动再决定续做。' : a.lastError, at, a.id);
+          if (crashed) appendBoard(a.workstreamId, { kind: 'agent-outcome', from: 'host', to: [a.handle], taskId: a.taskId,
+            swarmSessionId: a.swarmSessionId, summary: `@${a.handle} 在应用退出时仍在执行，本轮结果未知；需核对改动后才能续做。` }, at);
+          bump(a.workstreamId);
+        }
+        return rows.length;
+      });
+    },
     // Workstreams ---------------------------------------------------------------------------------
     createWorkstream(input: CreateWorkstreamInput) {
       return command('createWorkstream', input, () => {
@@ -921,10 +974,13 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         const row = requireAgent(input.workstreamId, input.agentId);
         if (input.expectedRevision !== undefined && num(row.revision) !== input.expectedRevision) conflict(`Agent ${input.agentId} changed`);
-        const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending';
+        const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending'
+          || (input.patch?.waitingOn !== undefined && input.patch.waitingOn !== null);
         if (wakes && row.archived === 'computer-deleted') conflict(`Agent ${input.agentId} is archived and its workspace is deleted`);
         if (wakes && row.last_outcome_unknown === 1) conflict(`Agent ${input.agentId} has an unknown outcome; acknowledge it first`);
-        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+        if (input.patch?.repoId !== undefined && (input.patch.repoId ?? null) !== str(row.repo_id)) {
+        checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+      }
         const assignments: Array<[string, unknown]> = [];
         for (const [key, value] of Object.entries(input.patch ?? {})) {
           const column = AGENT_PATCH_COLUMNS[key as keyof typeof AGENT_PATCH_COLUMNS];
@@ -1103,7 +1159,7 @@ export function orchestrationRepository(db: DatabaseSync) {
     },
 
     listSwarms({ workstreamId }: { workstreamId: string }): SwarmRecord[] {
-      return sql('SELECT * FROM swarms WHERE workstream_id=? ORDER BY created_at, id').all(workstreamId).map(swarmRow);
+      return sql('SELECT * FROM swarms WHERE workstream_id=? AND retired=0 ORDER BY created_at, id').all(workstreamId).map(swarmRow);
     },
 
     // Tasks ---------------------------------------------------------------------------------------
@@ -1139,7 +1195,9 @@ export function orchestrationRepository(db: DatabaseSync) {
         if (!row || row.deleted_at !== null) missing(`Task not found: ${input.taskId}`);
         if (num(row.version) !== input.expectedVersion) conflict(`Task ${input.taskId} is at version ${row.version}`);
         checkTaskJson(input.patch?.links, input.patch?.fields);
-        if (input.patch?.repoId !== undefined) checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+        if (input.patch?.repoId !== undefined && (input.patch.repoId ?? null) !== str(row.repo_id)) {
+        checkBoundRepo(input.workstreamId, input.patch.repoId ?? null);
+      }
         const map: Record<string, string> = {
           title: 'title', notes: 'notes', status: 'status', stage: 'stage', fields: 'fields', executionMode: 'execution_mode',
           repoId: 'repo_id', assigneeAgentId: 'assignee_agent_id', swarmSessionId: 'swarm_id', deliveryTarget: 'delivery_target',
@@ -1212,15 +1270,18 @@ export function orchestrationRepository(db: DatabaseSync) {
      * Cursor page on (workstream_id, seq). With `after`: events seq > after, oldest first. Otherwise the
      * newest events before `before` (or the end), returned oldest first. No size cap on stored history.
      */
-    boardPage({ workstreamId, after, before, limit = 50 }: { workstreamId: string; after?: number; before?: number; limit?: number }) {
+    boardPage({ workstreamId, after, before, channel, limit = 50 }: { workstreamId: string; after?: number; before?: number; channel?: string; limit?: number }) {
       const size = Math.min(Math.max(1, Math.floor(limit)), BOARD_PAGE_LIMIT);
+      if (after !== undefined && before !== undefined) invalid('Choose one board cursor');
+      const filter = channel ? ' AND channel=?' : '';
+      const params = channel ? [channel, size + 1] : [size + 1];
       if (after !== undefined && after !== null) {
-        const rows = sql('SELECT * FROM board_events WHERE workstream_id=? AND seq>? ORDER BY seq LIMIT ?').all(workstreamId, after, size + 1);
+        const rows = sql(`SELECT * FROM board_events WHERE workstream_id=? AND seq>?${filter} ORDER BY seq LIMIT ?`).all(workstreamId, after, ...params);
         const events = rows.slice(0, size).map(boardRow);
         return { events, more: rows.length > size, cursor: events.length ? events[events.length - 1].seq : after };
       }
-      const rows = sql('SELECT * FROM board_events WHERE workstream_id=? AND seq<? ORDER BY seq DESC LIMIT ?')
-        .all(workstreamId, before ?? Number.MAX_SAFE_INTEGER, size + 1);
+      const rows = sql(`SELECT * FROM board_events WHERE workstream_id=? AND seq<?${filter} ORDER BY seq DESC LIMIT ?`)
+        .all(workstreamId, before ?? Number.MAX_SAFE_INTEGER, ...params);
       const events = rows.slice(0, size).map(boardRow).reverse();
       return { events, more: rows.length > size, cursor: events.length ? events[0].seq : (before ?? null) };
     },
@@ -1394,6 +1455,21 @@ export function orchestrationRepository(db: DatabaseSync) {
       return sql("SELECT * FROM file_operations WHERE workstream_id=? AND state='conflict' ORDER BY settled_at, id").all(workstreamId).map(intentRow);
     },
 
+    /** Register an external editor's bytes only against the exact version read, never across an unsettled publish. */
+    observeSharedEdit(input: { workstreamId: string; id: string; version: number; sha256: string; sizeBytes: number; at: number }) {
+      return immediate(db, () => {
+        const at = time(input.at, 'at');
+        if (!Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0 || input.sizeBytes > SHARED_SPACE_MAX_DOC_BYTES) invalid('Document too large');
+        const row = sql(`UPDATE shared_space_docs SET size_bytes=?,version=version+1,sha256=?,updated_by='host-recovery',updated_at=MAX(updated_at,?)
+          WHERE workstream_id=? AND id=? AND version=? AND sha256<>? AND NOT EXISTS
+            (SELECT 1 FROM file_operations WHERE workstream_id=? AND doc_id=? AND state='pending') RETURNING *`)
+          .get(input.sizeBytes, input.sha256, at, input.workstreamId, input.id, input.version, input.sha256, input.workstreamId, input.id);
+        if (!row) return null;
+        bump(input.workstreamId);
+        return docRow(row);
+      });
+    },
+
     getSharedDoc({ workstreamId, path }: { workstreamId: string; path: string }): SharedDocRecord | null {
       const row = sql('SELECT * FROM shared_space_docs WHERE workstream_id=? AND path_key=?').get(workstreamId, String(path).toLowerCase());
       return row ? docRow(row) : null;
@@ -1449,8 +1525,32 @@ export function orchestrationRepository(db: DatabaseSync) {
       return row ? { action: String(row.action), result: parse<Json>(row.result), createdAt: num(row.created_at) } : null;
     },
   };
+  return {
+    ...api,
+    commitRuntime(edits: EditOf<typeof api>[]): void {
+      immediate(db, () => {
+        composing = true;
+        try {
+          for (const edit of edits) {
+            if ('mutation' in edit.input && edit.input.mutation) invalid('Receipted commands must run independently');
+            const result = api[edit.method](edit.input as never);
+            if (edit.allocated !== undefined) {
+              const allocation = result as { event?: BoardEventRecord; task?: TaskRecord };
+              const allocated = allocation.event?.seq ?? allocation.task?.number;
+              if (allocated !== edit.allocated) conflict('Runtime allocation changed');
+            }
+            if (edit.cleared !== undefined && (!('cleared' in result) || result.cleared !== edit.cleared)) conflict('Outcome evidence changed');
+          }
+        } finally { composing = false; }
+      });
+    },
+  };
 }
 
 export type OrchestrationRepository = ReturnType<typeof orchestrationRepository>;
+export type RuntimeEdit = EditOf<Omit<OrchestrationRepository, 'commitRuntime'>>;
+type EditOf<T> = { [K in keyof T]: T[K] extends (arg: infer A) => unknown ? A extends { at: number } ?
+  K extends 'recoverRuntime' | 'observeSharedEdit' | 'beginSharedWrite' | 'finishSharedWrite' | 'abortSharedWrite' | 'deleteWorkstream' ? never :
+  { method: K; input: A; allocated?: number; cleared?: boolean } : never : never }[keyof T];
 export type OrchestrationCall = { [K in keyof OrchestrationRepository]: { method: K; args: Parameters<OrchestrationRepository[K]> } }[keyof OrchestrationRepository];
 export type OrchestrationState = { [K in keyof OrchestrationRepository]: (...args: Parameters<OrchestrationRepository[K]>) => Promise<ReturnType<OrchestrationRepository[K]>> };

@@ -66,28 +66,14 @@ export function summarizeWorkstream(service: WorkstreamService, workstreamId: st
   };
 }
 
-function pickPersistenceHealth(
-  index: SnapshotPersistenceHealth | undefined,
-  workstream: SnapshotPersistenceHealth | undefined,
-): SnapshotPersistenceHealth | null {
-  const rank = (h: SnapshotPersistenceHealth | undefined): number => {
-    if (!h) return 0;
-    switch (h.status) {
-      case 'read_only': return 5;
-      case 'state_unreadable': return 4;
-      case 'write_failed': return 3;
-      case 'recovered_from_backup': return 2;
-      default: return 1;
-    }
-  };
-  return rank(workstream) >= rank(index) ? (workstream ?? index ?? null) : (index ?? workstream ?? null);
-}
-
 /** Builds the renderer snapshot of every Workstream (list + counters) and the details of the active one. */
 export async function buildWorkstreamSnapshot(
   service: WorkstreamService,
   opts: { workstreamId?: string | null; swarm?: SwarmService | null; orchestratorSessionId?: (workstreamId: string) => string | null } = {},
 ): Promise<WorkstreamSnapshotView> {
+  await (typeof service.store.settleForRead === 'function'
+    ? service.store.settleForRead()
+    : service.store.flushDurable().catch(() => undefined));
   const workstreams = service.store.listWorkstreams();
   const requested = opts.workstreamId && workstreams.some((w) => w.id === opts.workstreamId) ? opts.workstreamId : null;
   const stored = service.store.getActiveWorkstreamId();
@@ -98,12 +84,14 @@ export async function buildWorkstreamSnapshot(
     ?? null;
   const summaries: Record<string, WorkstreamSummaryCounts> = {};
   for (const ws of workstreams) summaries[ws.id] = summarizeWorkstream(service, ws.id);
-  const allHealth = service.store.getPersistenceHealth();
+  const persistenceHealth = typeof service.store.getPersistenceHealth === 'function'
+    ? service.store.getPersistenceHealth()
+    : null;
   const empty: WorkstreamSnapshotView = {
     workstreams, activeWorkstreamId: activeId, defaultWorkstreamId: service.store.getDefaultWorkstreamId(), summaries,
     tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], swarms: {},
     permissionRequests: [], orchestratorSessionId: null, availableClis: service.availableClis(), readOnly: service.store.isReadOnly(),
-    persistenceHealth: pickPersistenceHealth(allHealth.index, undefined),
+    persistenceHealth,
   };
   const active = activeId ? workstreams.find((w) => w.id === activeId) : undefined;
   if (!active) return empty;
@@ -115,7 +103,10 @@ export async function buildWorkstreamSnapshot(
       if (active.swarmSessionIds.includes(summary.id)) swarms[summary.id] = summary;
     }
   }
-  const [docs, docComments] = await Promise.all([
+  const [asks, docs, docComments] = await Promise.all([
+    service.store.askPage(active.id, { status: 'pending', limit: 50 }).catch(() => ({
+      items: service.store.listAskUserItems(active.id).filter((item) => item.status === 'pending').slice(0, 50),
+    })),
     service.space.listDocs(active.id).catch(() => []),
     service.space.listComments(active.id).catch(() => []),
   ]);
@@ -141,13 +132,13 @@ export async function buildWorkstreamSnapshot(
         }
         return workstreamAgentView(agent, pending);
       }),
-    askUserQueue: service.store.listAskUserItems(active.id),
+    askUserQueue: asks.items,
     docs,
     docComments,
     swarms,
     permissionRequests: allRequests,
     orchestratorSessionId: opts.orchestratorSessionId?.(active.id) ?? null,
     readOnly: service.store.isWorkstreamReadOnly(active.id),
-    persistenceHealth: pickPersistenceHealth(allHealth.index, allHealth.workstreams[active.id]),
+    persistenceHealth,
   };
 }

@@ -76,7 +76,7 @@
 .workspace-right-panel select option { background: var(--wrp-surface); color: var(--wrp-ink); }
 :is(.workspace-right-panel, .wrp-stage-preview) textarea:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 :is(.workspace-right-panel, .wrp-stage-preview) button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
-.wrp-resize-handle { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 5; }
+.wrp-resize-handle { border: 0; margin: 0; position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 5; }
 .wrp-resize-handle:hover, .wrp-resize-handle:active { background: linear-gradient(90deg, transparent 2px, var(--wrp-accent) 2px, var(--wrp-accent) 4px, transparent 4px); }
 
 /* Single-row Factory-style tab strip: soft rounded pill for the active tab, closable tool / detail tabs, [+] launcher. */
@@ -147,7 +147,7 @@
 .wrp-preview-host { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 120px; background: var(--wrp-surface); }
 .wrp-body.is-preview-max .wrp-preview-host { min-height: 0; border-top: 1px solid var(--wrp-line); }
 /* List / preview separator: 5px grab area, 1px hairline, accent while hovered or dragged. */
-.wrp-split-handle { position: relative; flex: 0 0 5px; margin: -2px 0; z-index: 2; cursor: row-resize; touch-action: none; }
+.wrp-split-handle { border: 0; width: 100%; position: relative; flex: 0 0 5px; margin: -2px 0; z-index: 2; cursor: row-resize; touch-action: none; }
 .wrp-split-handle::after { content: ''; position: absolute; left: 0; right: 0; top: 2px; height: 1px; background: var(--wrp-line); transition: background-color var(--dur-fast) var(--ease-standard), height var(--dur-fast) var(--ease-standard); }
 .wrp-split-handle:hover::after, .wrp-split-handle[data-dragging]::after, .wrp-split-handle:focus-visible::after { top: 1px; height: 3px; background: var(--wrp-accent); }
 .wrp-split-handle:focus-visible { outline: none; }

@@ -11,7 +11,7 @@ export type {
 } from './runtime-sessions.js';
 export type {
   AgentInput, AgentPatch, AgentRecord, AskUserRecord, AutonomyRecord, BoardEventRecord, BoardInput, CreateWorkstreamInput, Mutation,
-  OrchestrationState, RepoInput, RepoRecord, SharedCommentRecord, SharedDocRecord, SharedWriteIntent, SwarmInput, SwarmPatch,
+  OrchestrationState, RuntimeEdit, RepoInput, RepoRecord, SharedCommentRecord, SharedDocRecord, SharedWriteIntent, SwarmInput, SwarmPatch,
   SwarmRecord, TaskInput, TaskPatch, TaskRecord, WorkstreamPatch, WorkstreamRecord,
 } from './runtime-orchestration.js';
 
@@ -92,6 +92,9 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     const orchestrationOperation = <K extends keyof OrchestrationState>(method: K) => (...args: Parameters<OrchestrationState[K]>) =>
       send<Awaited<ReturnType<OrchestrationState[K]>>>({ type: 'orchestration', call: { method, args } as OrchestrationCall });
     const orchestration: OrchestrationState = {
+      commitRuntime: orchestrationOperation('commitRuntime'), recoverRuntime: orchestrationOperation('recoverRuntime'),
+      updateRepo: orchestrationOperation('updateRepo'), discardUnstartedAgent: orchestrationOperation('discardUnstartedAgent'),
+      setSwarmBinding: orchestrationOperation('setSwarmBinding'), swarmTail: orchestrationOperation('swarmTail'),
       createWorkstream: orchestrationOperation('createWorkstream'), updateWorkstream: orchestrationOperation('updateWorkstream'),
       deleteWorkstream: orchestrationOperation('deleteWorkstream'), bindRepo: orchestrationOperation('bindRepo'),
       unbindRepo: orchestrationOperation('unbindRepo'), setActiveWorkstream: orchestrationOperation('setActiveWorkstream'),
@@ -111,6 +114,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       beginSharedWrite: orchestrationOperation('beginSharedWrite'), finishSharedWrite: orchestrationOperation('finishSharedWrite'),
       abortSharedWrite: orchestrationOperation('abortSharedWrite'), pendingSharedWrites: orchestrationOperation('pendingSharedWrites'),
       sharedConflicts: orchestrationOperation('sharedConflicts'), getSharedDoc: orchestrationOperation('getSharedDoc'),
+      observeSharedEdit: orchestrationOperation('observeSharedEdit'),
       listSharedDocs: orchestrationOperation('listSharedDocs'), addSharedComment: orchestrationOperation('addSharedComment'),
       resolveSharedComment: orchestrationOperation('resolveSharedComment'), sharedComment: orchestrationOperation('sharedComment'),
       listSharedComments: orchestrationOperation('listSharedComments'),

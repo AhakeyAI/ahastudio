@@ -3,6 +3,7 @@ import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
   assertWorkstreamToolAllowed,
+  isWorkstreamReadCall,
   WORKSTREAM_GIT_TOOLS,
   WORKSTREAM_SWARM_TOOLS,
   type WorkstreamCaller,
@@ -16,6 +17,7 @@ export async function dispatchWorkstreamTool(
 ): Promise<unknown> {
   if (tool === '_context') return service.context(caller);
   assertWorkstreamToolAllowed(caller, tool, args);
+  if (service.isDeleting(caller.workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
   // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
   assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
@@ -66,7 +68,22 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
     prefix: 'workstream',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchWorkstreamTool(service, caller, tool, args, signal),
+    dispatch: async (caller, tool, args, signal) => {
+      const settleForRead = () => (typeof service.store.settleForRead === 'function'
+        ? service.store.settleForRead()
+        : service.store.flushDurable().catch(() => undefined));
+      const readOnlyCall = isWorkstreamReadCall(tool, args);
+      if (readOnlyCall) await settleForRead();
+      try {
+        const result = await dispatchWorkstreamTool(service, caller, tool, args, signal);
+        if (readOnlyCall) await settleForRead();
+        else await service.store.flushDurable();
+        return result;
+      } catch (error) {
+        await settleForRead();
+        throw error;
+      }
+    },
     refusal: (status, error) => ({ ok: false, code: status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'invalid_argument', error }),
     failure: (error, scrub) => {
       const status = workstreamHttpStatus(error);

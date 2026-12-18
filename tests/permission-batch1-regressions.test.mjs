@@ -33,7 +33,7 @@ import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { WorkstreamAgentRunner } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { runtimeStore } from './helpers/sqlite-runtime.mjs';
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -522,8 +522,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
   git('commit', '-q', '-m', 'init');
 
   // 1. WorkstreamAgentRunner returns decline + SendMessage guidance for sub-agent questions
-  const wsStore = new WorkstreamStore({ rootDir: () => join(root, 'ws-data') });
-  wsStore.load();
+  const wsStore = await runtimeStore(t, root);
   t.after(() => wsStore.close());
   const ws = wsStore.createWorkstream({ title: 'WS', goal: 'test', repos: [{ rootPath: repo, defaultBranch: 'main' }] });
   const runner = new WorkstreamAgentRunner({
@@ -542,7 +541,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
   assert.match(wsQuestionReply.reason, /SendMessage/);
 
   // 2. SwarmService returns decline + post_message guidance for Swarm member questions
-  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
+  const swarmStore = new SwarmStore();
   swarmStore.load();
   let http;
   const swarmService = new SwarmService({
@@ -550,7 +549,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
     launchDriver: () => ({
       provider: 'antigravity', alive: true, busy: false, sessionId: 's',
       async open() { return 's'; },
-      async startTurn({ turnKey }) { return { status: 'accepted' }; },
+      async startTurn() { return { status: 'accepted' }; },
       redactText: (x) => x,
       async close() {},
     }),
