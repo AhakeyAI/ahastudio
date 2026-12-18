@@ -7,7 +7,7 @@ import { MEMORY_INDEX_LINE_CAP, memoryFactRef } from '../project-brain/memory-li
 import type { MemoryProjects } from '../project-brain/memory-projects.js'
 import { MEMORY_NO_FACT } from '../project-brain/memory-quick-add.js'
 import { MemoryUndoRefused } from '../project-brain/memory-record.js'
-import { memoryTopicPath } from '../project-brain/memory-topics.js'
+import { memoryReadPath } from '../project-brain/memory-topics.js'
 import type { TidyUpRunner } from '../project-brain/tidy-up-runner.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
@@ -137,7 +137,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
   handle('memory:open', schemas.open, async ({ target: t, scope: s, topic }) => {
     const key = await keyOf(t, s)
     await deps.memory.ensure(key)
-    const path = topic ? memoryTopicPath(deps.memory.paths(key).folder, topic) : deps.memory.paths(key).file
+    const path = topic ? memoryReadPath(deps.memory.paths(key).folder, topic) : deps.memory.paths(key).file
     if (!path) throw new Error('memory_topic_invalid')
     const failure = await shell.openPath(path)
     if (failure) throw new Error(failure)
@@ -165,8 +165,9 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
     const name = verb[1]!.toLowerCase()
     if (name === 'help' || name === '帮助') return { text: COMMAND_HELP }
     if (name === '整理' || name === 'tidy') {
-      const started = deps.tidyUp.tidyNow(await keyOf(t, 'project'))
-      return { text: 'started' in started ? '已开始整理记忆，完成后会在记忆面板显示结果。' : '整理正在进行中。' }
+      const started = await deps.tidyUp.tidyNow(await keyOf(t, 'project'))
+      return { text: 'started' in started ? '已开始整理记忆，完成后会在记忆面板显示结果。'
+        : started.refused === 'busy' ? '这个项目有会话正在运行，等它结束后再整理。' : '整理正在进行中。' }
     }
     if (!arg) return { text: COMMAND_HELP }
     const key = await keyOf(t, s)

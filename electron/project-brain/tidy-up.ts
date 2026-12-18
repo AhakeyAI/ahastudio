@@ -107,6 +107,8 @@ export const tidyUpState = z.object({
   last: tidyUpSummary.optional(),
   /** Why the schedule turned itself off after failing too often. */
   turnedOff: z.string().optional(),
+  /** When the person last turned the schedule on again: failures before it never count toward a stop. */
+  resumedAt: z.number().optional(),
 })
 export type TidyUpState = z.infer<typeof tidyUpState>
 

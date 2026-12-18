@@ -18,7 +18,9 @@ import { quickAddMemoryChange } from './memory-quick-add.js'
 import { createMemoryRecord, type MemoryRecord } from './memory-record.js'
 import { fileKeptOutLines, linesToKeepOut } from './memory-readd-guard.js'
 import { looksSecret } from './memory-secrets.js'
-import { appendMemoryFile, MEMORY_ARCHIVE, MEMORY_TOPIC_NAME, memoryTopicPath } from './memory-topics.js'
+import {
+  appendMemoryFile, MEMORY_ARCHIVE, MEMORY_JOURNAL_NAME, MEMORY_JOURNAL_PREFIX, MEMORY_TOPIC_NAME, memoryReadPath, memoryTopicPath,
+} from './memory-topics.js'
 
 /** The person's cross-project layer. */
 export const USER_MEMORY_KEY = 'user'
@@ -227,18 +229,28 @@ export class AutoMemory {
     return this.record.history(key)
   }
 
-  /** memory/*.md, the archive last, with line counts. */
+  /** memory/*.md, then memory/journal/YYYY-MM.md (as `journal/YYYY-MM`, newest first), the archive
+   *  last, with line counts. */
   async topics(key: MemoryKey) {
     const dir = join(this.paths(key).folder, 'memory')
     let names: string[]
     try { names = await readdir(dir) } catch { return [] }
-    const topics = await Promise.all(names.filter(name => name.endsWith('.md') && MEMORY_TOPIC_NAME.test(name.slice(0, -3)))
-      .map(async name => ({ topic: name.slice(0, -3), path: join(dir, name), lines: countMemoryLines(await this.fs.readText(join(dir, name)) ?? '') })))
-    return topics.sort((a, b) => Number(a.topic + '.md' === MEMORY_ARCHIVE) - Number(b.topic + '.md' === MEMORY_ARCHIVE) || a.topic.localeCompare(b.topic))
+    let months: string[] = []
+    try { months = await readdir(join(dir, 'journal')) } catch { /* No journal yet. */ }
+    const entries = [
+      ...names.filter(name => name.endsWith('.md') && MEMORY_TOPIC_NAME.test(name.slice(0, -3)))
+        .map(name => ({ topic: name.slice(0, -3), path: join(dir, name) })),
+      ...months.filter(name => name.endsWith('.md') && MEMORY_JOURNAL_NAME.test(name.slice(0, -3)))
+        .map(name => ({ topic: `${MEMORY_JOURNAL_PREFIX}${name.slice(0, -3)}`, path: join(dir, 'journal', name) })),
+    ]
+    const topics = await Promise.all(entries.map(async entry => ({ ...entry, lines: countMemoryLines(await this.fs.readText(entry.path) ?? '') })))
+    const rank = (topic: string) => topic + '.md' === MEMORY_ARCHIVE ? 2 : topic.startsWith(MEMORY_JOURNAL_PREFIX) ? 1 : 0
+    return topics.sort((a, b) => rank(a.topic) - rank(b.topic)
+      || (rank(a.topic) === 1 ? b.topic.localeCompare(a.topic) : a.topic.localeCompare(b.topic)))
   }
 
   async readTopic(key: MemoryKey, topic: string) {
-    const path = memoryTopicPath(this.paths(key).folder, topic)
+    const path = memoryReadPath(this.paths(key).folder, topic)
     if (!path) throw new Error('memory_topic_invalid')
     const text = await this.fs.readText(path)
     return text === null ? null : text.length > TOPIC_READ_LIMIT ? `${text.slice(0, TOPIC_READ_LIMIT)}\n…` : text

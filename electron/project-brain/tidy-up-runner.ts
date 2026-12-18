@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { AutoMemory } from './auto-memory.js'
 import { memoryDate } from './memory-lines.js'
+import { MEMORY_JOURNAL_PREFIX } from './memory-topics.js'
 import { tidyUpFormat, type TidyUpOutcome } from './tidy-up-apply.js'
 import {
   TIDY_UP_FAILURES, TIDY_UP_FAILURES_TO_TURN_OFF, TIDY_UP_FIRST_LOOKBACK_MS, TIDY_UP_MEMORY_FILES, TIDY_UP_RUN_LIMIT_MS, TIDY_UP_ARCHIVE,
@@ -28,6 +29,10 @@ export interface TidyUpRunnerDeps {
   run: (prompt: string, signal: AbortSignal) => Promise<string>
   /** False while the machine is suspended. */
   awake: () => boolean
+  /** True when the machine went to sleep at or after `at`, even if it is awake again now. */
+  sleptSince?: (at: number) => boolean
+  /** True while a conversation or agent of the project is running a turn: a scheduled run waits. */
+  busy?: (key: string) => boolean | Promise<boolean>
   now?: () => number
   changed?: (key: string) => void
   applied?: (key: string, summary: TidyUpSummary) => void
@@ -45,6 +50,11 @@ export class TidyUpRunner {
   private readonly running = new Set<string>()
   private queue: Promise<unknown> = Promise.resolve()
   private ticking = false
+  private closing = false
+  private checkedAbandoned = false
+  /** Runs this process started (`<key>:<startedAt>`): any other run left open was cut off by a restart. */
+  private readonly own = new Set<string>()
+  private readonly active = new Set<AbortController>()
   private readonly now: () => number
 
   constructor(private readonly deps: TidyUpRunnerDeps) {
@@ -82,32 +92,70 @@ export class TidyUpRunner {
     }
   }
 
-  /** The person turned the schedule on again: a project it turned off for failing tries again. */
+  /** The person turned the schedule on again: a project it turned off for failing tries again, and
+   *  only failures from now on count toward turning it off again. */
   async resume(key: string) {
-    await this.update(key, ({ turnedOff: _off, ...state }) => state)
+    await this.update(key, ({ turnedOff: _off, ...state }) => ({ ...state, resumedAt: this.now() }))
   }
 
-  /** The panel's "立即整理": a run now, on whatever is new. */
-  tidyNow(key: string): { started: true } | { refused: 'running' } {
+  /** The panel's "立即整理": a run now, on whatever is new; refused while the project is mid-turn. */
+  async tidyNow(key: string): Promise<{ started: true } | { refused: 'running' | 'busy' | 'closing' }> {
+    if (this.closing) return { refused: 'closing' }
+    if (this.running.has(key)) return { refused: 'running' }
+    if (await this.isBusy(key)) return { refused: 'busy' }
     if (this.running.has(key)) return { refused: 'running' }
     void this.enqueue(key, 'now')
     return { started: true }
   }
 
+  /** Stops starting runs and cuts off the one in flight (recorded as unfinished); resolves once it
+   *  has ended, or after `waitMs`. */
+  close(waitMs = 5_000): Promise<void> {
+    this.closing = true
+    for (const controller of this.active) controller.abort()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const waited = new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); timer.unref?.() })
+    return Promise.race([this.queue.then(() => undefined, () => undefined), waited]).finally(() => clearTimeout(timer))
+  }
+
+  private async isBusy(key: string) {
+    try { return (await this.deps.busy?.(key)) === true } catch { return true }
+  }
+
   /** Called every minute; starts the runs that are due. */
   async tick() {
-    if (this.ticking || !this.deps.awake()) return
+    if (this.ticking || this.closing) return
     this.ticking = true
     try {
+      await this.closeAbandoned()
+      if (!this.deps.awake()) return
       const setting = this.deps.setting()
       if (!setting.on) return
       for (const key of this.deps.projects()) {
-        if (this.running.has(key)) continue
+        if (this.running.has(key) || this.closing) continue
         const state = await this.state(key)
-        if (!state.turnedOff && tidyUpDue(state, this.now(), setting)) void this.enqueue(key, 'scheduled')
+        if (state.turnedOff || !tidyUpDue(state, this.now(), setting)) continue
+        // A project mid-turn is tried again on a later tick of the same window.
+        if (await this.isBusy(key)) continue
+        if (!this.running.has(key)) void this.enqueue(key, 'scheduled')
       }
     } finally {
       this.ticking = false
+    }
+  }
+
+  /** Once per process: a run recorded without an end that this process never started was cut off by
+   *  a quit or crash, so it ends now as unfinished instead of staying open for good. */
+  private async closeAbandoned() {
+    if (this.checkedAbandoned) return
+    this.checkedAbandoned = true
+    const endedAt = this.now()
+    for (const key of this.deps.projects()) {
+      const state = await this.state(key)
+      const open = (run: TidyUpState['runs'][number]) => run.endedAt === undefined && !this.own.has(`${key}:${run.startedAt}`)
+      if (!state.runs.some(open)) continue
+      await this.update(key, current => ({ ...current,
+        runs: current.runs.map(run => open(run) ? { ...run, endedAt, error: TIDY_UP_FAILURES.unfinished } : run) }))
     }
   }
 
@@ -124,6 +172,7 @@ export class TidyUpRunner {
     const topics = await this.deps.memory.topics(key)
     const files: TidyUpMemoryFile[] = []
     for (const { topic, path } of topics) {
+      if (topic.startsWith(MEMORY_JOURNAL_PREFIX)) continue
       const text = await this.deps.memory.fs.readText(path).catch(() => null)
       if (text === null) continue
       files.push({ name: topic, text: topic === TIDY_UP_ARCHIVE ? text.slice(-TIDY_UP_MEMORY_FILES.archive) : text.slice(0, TIDY_UP_MEMORY_FILES.topic) })
@@ -132,7 +181,8 @@ export class TidyUpRunner {
   }
 
   private async run(key: string, by: 'scheduled' | 'now') {
-    if (by === 'scheduled' && (!this.deps.awake() || !this.deps.setting().on)) return
+    if (this.closing) return
+    if (by === 'scheduled' && (!this.deps.awake() || !this.deps.setting().on || await this.isBusy(key))) return
     const at = await this.state(key)
     const readAt = this.now()
     const readFrom = at.through ?? at.firstFrom ?? readAt - TIDY_UP_FIRST_LOOKBACK_MS
@@ -146,9 +196,12 @@ export class TidyUpRunner {
       await this.update(key, state => ({ ...state, checkedAt: readAt }))
       return
     }
+    if (this.closing) return
     const startedAt = this.now()
+    this.own.add(`${key}:${startedAt}`)
     await this.update(key, state => ({ ...state, runs: [...state.runs, { startedAt }] }))
     const controller = new AbortController()
+    this.active.add(controller)
     const timer = setTimeout(() => controller.abort(), TIDY_UP_RUN_LIMIT_MS)
     let outcome: TidyUpOutcome = { error: TIDY_UP_FAILURES.unfinished }
     let mode: 'draft' | 'ops' = 'draft'
@@ -171,7 +224,10 @@ export class TidyUpRunner {
       console.warn('[memory] tidy-up run failed', error)
     } finally {
       clearTimeout(timer)
-      const slept = !this.deps.awake()
+      this.active.delete(controller)
+      // A sleep in the middle counts even when the machine is awake again by now.
+      const slept = !this.deps.awake() || this.deps.sleptSince?.(startedAt) === true
+      if (this.closing && 'error' in outcome) outcome = { error: TIDY_UP_FAILURES.unfinished }
       if ('error' in outcome) await this.end(key, startedAt, { error: slept ? TIDY_UP_FAILURES.asleep : outcome.error, asleep: slept })
       else {
         const rows = await this.deps.memory.history(key).catch(() => [])
@@ -200,7 +256,8 @@ export class TidyUpRunner {
         if (result.through !== undefined) next.through = result.through
         if (result.last) next.last = result.last
       } else if (!result.asleep) {
-        const tail = runs.slice(-TIDY_UP_FAILURES_TO_TURN_OFF)
+        // Only runs since the person last turned the schedule on count: an old streak never ends a new one.
+        const tail = runs.filter(run => run.startedAt >= (state.resumedAt ?? 0)).slice(-TIDY_UP_FAILURES_TO_TURN_OFF)
         if (tail.length >= TIDY_UP_FAILURES_TO_TURN_OFF && tail.every(run => run.error && run.error !== TIDY_UP_FAILURES.asleep)) {
           next.turnedOff = result.error
         }

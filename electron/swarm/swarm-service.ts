@@ -32,7 +32,7 @@ import {
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { newProjectGitDeliveryConfig, type DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
@@ -1387,6 +1387,7 @@ export class SwarmService {
       await this.store.flushDurable();
       rt.auditStart = await readTurnGitSnapshot(member.cwd);
       const exposure: BrainDelivery = {};
+      if (!freshThread) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
       const memory = freshThread && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
         text: member.brief + '\n' + session.objective, budget: { kind: 'first' }, hasQuery: true,

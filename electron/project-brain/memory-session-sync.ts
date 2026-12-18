@@ -167,7 +167,11 @@ export type MemoryTopics = ReadonlyMap<string, MemoryTopic>
 export function readMemoryTopicsSync(folder: string): MemoryTopics {
   const dir = join(folder, 'memory')
   let names: string[]
-  try { names = readdirSync(dir).filter(name => name.endsWith('.md')).sort().slice(0, MEMORY_TOPICS.files) } catch { return new Map() }
+  try { names = readdirSync(dir).filter(name => name.endsWith('.md')).sort() } catch { return new Map() }
+  try {
+    names.push(...readdirSync(join(dir, 'journal')).filter(name => name.endsWith('.md')).sort().reverse().map(name => `journal/${name}`))
+  } catch { /* No journal yet. */ }
+  names = names.slice(0, MEMORY_TOPICS.files)
   const topics = new Map<string, MemoryTopic>()
   for (const name of names) {
     try {
@@ -239,6 +243,14 @@ export class MemorySessionSync {
   }
 
   cachedKey(id: string): string | null | undefined { return this.bound.get(id) }
+
+  /** A thread rejoined without an opening briefing (a restored conversation, a resumed agent) has
+   *  no bound project yet, so `correction` would stay silent: bind it, and its next turn hears the
+   *  memory as it is now, then only changes. */
+  readonly prepare = async (target: MemoryTarget): Promise<void> => {
+    if (!this.options.enabled() || this.bound.has(target.id)) return
+    try { await this.keyOf(target) } catch { /* Unresolvable for now: tried again on the next rejoin. */ }
+  }
 
   private snapshot(key: string | null) {
     const project = key ? readSync(this.memory.paths(key).file) : null
