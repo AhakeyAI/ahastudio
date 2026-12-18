@@ -19,7 +19,7 @@
 
 启动检查 Profile 身份、版本、建表定义、quick_check 和 FTS integrity-check。缺失、不兼容、损坏或重建中断时只处理 `search.db`、`-wal`、`-shm` 和 `-journal`。使用 Profile 单实例锁和搜索 Worker 单一连接，正常库删除前切回 DELETE 日志并尝试排他事务，遇占用拒绝，关闭句柄后才移除。不可解析的损坏文件依靠 Profile 锁与应用连接生命周期隔离，无法证明不遵守锁的任意外部程序没有打开文件。P4 整组备份仍只收两库与资产，测试检查完整代不含搜索库、侧车和模型缓存。
 
-容量按逻辑字节统计应用库、运行库、搜索库、三库 WAL 合计、附件、共享空间、记忆、缓存、备份和磁盘可用量。跳过符号链接，不计 SHM、锁和目录开销。仅允许清理 `caches/model-catalog.db` 及其侧车，交给 P1 串行 Worker 在模型连接关闭后执行。可用空间低于 256 MiB 时暂停索引和模型缓存写入。权威命令遇 DISK_FULL、IO、PERMISSION、CORRUPT 时暂停派生写入，直到同一操作成功或 Profile 重开。存储面板给出提示，P2 的会话保存失败横幅、拒发和重试继续生效。没有为腾空间删除业务记录或备份。
+容量按逻辑字节统计应用库、运行库、搜索库、三库 WAL 合计、附件、共享空间、记忆、缓存、备份和磁盘可用量。跳过符号链接，不计 SHM、锁和目录开销。仅允许清理 `caches/model-catalog.db` 及其侧车，交给 P1 串行 Worker 在模型连接关闭后执行。可用空间低于 256 MiB 时暂停索引和模型缓存写入。权威写入遇 DISK_FULL、IO、PERMISSION 时按库暂停派生写入，直到所有受影响库都各有一次成功写入。权威读写报告 CORRUPT 后，暂停状态保留到 Profile 重开。存储面板给出提示，P2 的会话保存失败横幅、拒发和重试继续生效。没有为腾空间删除业务记录或备份。
 
 `TimelineJournal` 按 UTF-16 估算排队与在途文本、行和附件声明。默认 100 ms、512 项、4 MiB 触发合批，超长文本按既有分片边界分批，最后一组才截断旧尾部。仍有待写正文或 Item 时本批 Turn 保持 running。高水位 8 MiB 暂停 Codex 和 JSONL 驱动 stdout，降到 4 MiB 恢复，异步生产者可等待 `writable()`。阈值是背压触发点，已读入的协议消息、行依赖、同步回调或同时唤醒的生产者可能越过阈值，不是进程内存硬上限。stdin、桌面 PTY 和业务 IPC 不由此开关暂停。极慢磁盘也会推迟同一 stdout 上的协议回复。
 
@@ -41,7 +41,7 @@ Remove-Item Env:ELECTRON_RUN_AS_NODE
 node scripts/sqlite-p5-smoke.mjs
 ```
 
-## 本机实测
+## 本机实测（aa7d9bf）
 
 Windows、i7-12700H、Micron 3400 NVMe SSD，系统 Node v26.12.1 / SQLite 3.54.0，Electron 45.3.1 内置 Node v24.22.2 / SQLite 3.53.4。运行时依次测量，种子 0xA1A0。每次在新临时 Profile 写 100000 条 assistant 消息、10000 条 Board、1000 个任务。每条消息有路径、随机词、轮转的 release 编号和中文短句，五分之一含「修复数据库迁移失败」。首次构建包含启动专用 Worker，未清除操作系统缓存。
 
@@ -95,10 +95,31 @@ board   SEARCH board_events USING PRIMARY KEY (workstream_id=? AND seq<?)
 feed    SEARCH search_changes USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)
 ```
 
-## 验收结果与限制
+## 首轮验收结果与限制（aa7d9bf）
 
 - `npm run typecheck`（含 `check:arch`）和 `npx vite build` 通过。Vite 仍提示部分产物超过 500 kB。
 - `npm run test:fast` 共 1022 项，1016 通过、6 项平台跳过、0 失败。`npm run test:e2e` 7/7。快速测试仍有 React SSR useLayoutEffect 和 worker-audit 的 Git ENOENT 告警。当前 Windows 环境无符号链接权限，部分既有测试跳过该分支。
 - `tests/sqlite-p*.test.mjs` 与 `tests/timeline-history-model.test.mjs` 在两端各 121/121，含 12 项 P5 专测。覆盖中文短词、混合检索、语法输入、词表中无凭据样本、长消息跨片脱敏、孤立归属、软删及级联、回滚、重复消费与缺口、损坏及版本异常、活跃 WAL 读者、备份排除、外编和删除、低空间阈值、取消、管道背压、架构和 IPC 限制。
 - 真实 Electron 45.3.1 冒烟通过。在临时 HOME、userData 和新 Profile 启动生产 Renderer、main 和 preload，实际操作放大镜、输入「迁移」、查看存储、重建、复核「数据库」和界面结果。两个 Worker 均以 0 退出。Windows GUI 程序需等待进程退出再看结果，本次用 Node spawnSync 捕获 Electron 内置 Node 测试和基准的完整输出并检查退出码。
 - 只验证本机 Windows，未验证 macOS、Linux、独立 Node 24 CI 或打包安装。低空间测试通过提高预留阈值触发，没有填满真实磁盘。取消数据是立即取消请求的排空时间，不能推断任意耗时 SQL 的可抢占性。没有真机断电、长时间运行、真实多 CLI 配额压力、恶意并发替换文件路径或超大外编文件的测量。高峰 RSS 接近 1 GiB，后续宜用真实会话定位内存来源，再决定是否需要额外隔离。
+
+## 第一轮独立复核修复
+
+基线 `aa7d9bf`。`tests/sqlite-p5.test.mjs` 新增 13 个 `P5 R1` 用例。先用原实现复现，再用修复版跑相同断言。前 10 项直接使用基线构建，补充的文件系统和关闭故障用例使用从该提交提取并重新编译的搜索模块，在隔离 Worker 注入失败。没有修改正式 Profile 或旧目录。
+
+| 编号 | 复现与修复 |
+| --- | --- |
+| H1 | 1024 条记录下并发请求重建、同步、再次重建。原实现重建计数停在 2，期望 3。显式命令在每次等待后重新检查活动轮次，独占启动自己的同步或强制重建，确认已就绪且无告警才成功返回。密钥变化和恢复写入在执行中到达时追加一轮后台维护。 |
+| H2 | 给索引增加硬链接，原实现打开失败却仍报告就绪。外部 WAL 读者提交后切换到 DELETE 日志仍得到 SQLITE_BUSY。现在打开失败统一关闭半开连接，索引不可用时撤销就绪状态，查询返回存储告警。测试在下一次重建前直接验证外部连接能切换日志模式。 |
+| M1 | 在 Worker RPC 层注入磁盘满、I/O 和损坏错误。应用写入与运行时写入分别跟踪，历史和编排共享 runtime 域。只读查询、缓存操作和另一库的成功写入都不能解除本库暂停。损坏不能被后续成功回包覆盖。最后一个暂时失败的库恢复后立即清除未保存告警并唤醒索引。 |
+| M2 | 密钥变化立刻请求重建。真实 Electron 冒烟在首次容量响应中模拟未就绪，保持 rebuilding 为 false，输入「迁移」后不再打字。原界面在首次响应到达前就可能查询。现在等待明确就绪，ready 变化会重新运行查询。另复现了有告警时停止轮询、恢复后仍无结果的情况。告警期间每 5 秒复查一次，普通构建期间仍为 1.2 秒。 |
+| M3 | 退出开始就恢复 stdout，并阻止尾部写入再次暂停管道。Codex 关闭时解除跟踪，若管道被背压暂停则恢复读取。回归检查主进程调用顺序，并用 PassThrough 模拟中断回包与退出事件，未调用真实 CLI。 |
+| L1 | 搜索库及侧车删除复用 Windows 有界重试。目录在枚举前消失按 0 计，其他错误继续上报。关闭索引、两个只读连接和端口逐一尝试。任务、看板、共享正文均排除占位 Workstream，旧命中复核和重建都生效。 |
+
+### 本轮复验（Windows）
+
+- `npm run typecheck`（含 `check:arch`）、`npx vite build` 通过。
+- `npm run test:fast` 共 1035 项，1029 通过、6 项平台跳过、0 失败。`npm run test:e2e` 7/7 通过。仍有 Vite 大块产物提示及测试中 worker-audit 的 Git ENOENT 告警。
+- `tests/sqlite-p*.test.mjs` 加 `tests/timeline-history-model.test.mjs` 在系统 Node 26.12.1 和 Electron 45.3.1 内置 Node 24.22.2 下均为 134/134，含 25 项 P5 用例。13 个新增用例在修复前分别失败，修复后两端均通过。
+- `node scripts/sqlite-p5-smoke.mjs` 通过。测试仅在启动脚本中暂时覆盖就绪标志和告警文本，放行后使用真实状态、查询与重建。生产界面自动复查已输入的词，展示存储明细，手动重建后仍能命中，两个 Worker 都正常退出。
+- 本轮没有重新跑容量和性能基准，上方测量值仍为 `aa7d9bf` 的结果。磁盘故障和关闭异常用故障注入验证，未实际填满磁盘或制造断电。

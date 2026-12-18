@@ -32,7 +32,12 @@ export function ProfileSearchDialog({ onClose }: { onClose(): void }) {
       if (!live) return;
       if (reply.ok) {
         setUsage(reply.value);
-        if (!reply.value.ready && !reply.value.warning) timer = setTimeout(() => { void update().catch(() => setNotice('无法读取存储状态')); }, 1200);
+        // A storage warning can clear without any input from the person. Keep polling
+        // more slowly during an outage so the open dialog can observe recovery.
+        if (!reply.value.ready || reply.value.warning) {
+          timer = setTimeout(() => { void update().catch(() => setNotice('无法读取存储状态')); },
+            reply.value.warning ? 5000 : 1200);
+        }
       } else setNotice(reply.error);
     };
     void update().catch(() => setNotice('无法读取存储状态'));
@@ -42,7 +47,8 @@ export function ProfileSearchDialog({ onClose }: { onClose(): void }) {
   useEffect(() => {
     setResults(undefined);
     setError('');
-    if (!text.trim() || busy || usage?.rebuilding) return;
+    // The initial usage RPC can still be pending when the input debounce expires.
+    if (!text.trim() || busy || !usage?.ready || usage.rebuilding) return;
     let live = true;
     const timer = setTimeout(async () => {
       try {
@@ -51,7 +57,7 @@ export function ProfileSearchDialog({ onClose }: { onClose(): void }) {
       } catch { if (live) setError('搜索服务不可用'); }
     }, 180);
     return () => { live = false; clearTimeout(timer); void api.cancel().catch(() => {}); };
-  }, [api, text, busy, usage?.rebuilding]);
+  }, [api, text, busy, usage?.ready, usage?.rebuilding]);
 
   async function maintain(action: 'rebuild' | 'clear-cache') {
     setBusy(true);

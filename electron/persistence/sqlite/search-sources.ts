@@ -132,7 +132,7 @@ export class Sources {
         break;
       }
       case 'task': {
-        const row = this.sql(`SELECT t.title,t.notes FROM tasks t JOIN workstreams w ON w.id=t.workstream_id
+        const row = this.sql(`SELECT t.title,t.notes FROM tasks t JOIN workstreams w ON w.id=t.workstream_id AND w.provisional=0
           WHERE t.workstream_id=? AND task_id=? AND deleted_at IS NULL`).get(a,b);
         if (!row) return;
         label = '任务 ' + b;
@@ -140,7 +140,7 @@ export class Sources {
         break;
       }
       case 'board': {
-        const row = this.sql(`SELECT e.summary,e.task_id FROM board_events e JOIN workstreams w ON w.id=e.workstream_id
+        const row = this.sql(`SELECT e.summary,e.task_id FROM board_events e JOIN workstreams w ON w.id=e.workstream_id AND w.provisional=0
           WHERE e.workstream_id=? AND e.seq=? AND (e.task_id IS NULL OR EXISTS
           (SELECT 1 FROM tasks WHERE workstream_id=e.workstream_id AND task_id=e.task_id AND deleted_at IS NULL))`).get(a,b);
         if (!row) return;
@@ -150,7 +150,7 @@ export class Sources {
         break;
       }
       case 'space': {
-        const row = this.sql(`SELECT workstream_id,path FROM shared_space_docs d JOIN workstreams w ON w.id=d.workstream_id
+        const row = this.sql(`SELECT workstream_id,path FROM shared_space_docs d JOIN workstreams w ON w.id=d.workstream_id AND w.provisional=0
           WHERE d.id=? AND mime IN ('text/markdown','text/plain')`).get(a);
         if (!row || sharedSpaceWorkstreamProblem(row.workstream_id) || sharedSpacePathProblem(row.path)) return;
         label = '共享空间 · ' + row.path;

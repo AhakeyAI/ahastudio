@@ -461,7 +461,11 @@ async function startPreview() {
   const sessionHistory = profile.history;
   // A turn still running in storage can never finish now: it is marked interrupted before anything reads it.
   await sessionHistory.recoverHistory({ now: Date.now() });
-  const timelineJournal = new TimelineJournal({ port: sessionHistory, onPressure: setAgentOutputPaused });
+  let stoppingAgents = false;
+  const timelineJournal = new TimelineJournal({
+    port: sessionHistory,
+    onPressure: paused => { if (!stoppingAgents) setAgentOutputPaused(paused); },
+  });
   const [directSessionRows, workstreamAgentRows, swarmMemberRows] = await Promise.all([
     sessionHistory.historySessions({ kind: 'direct' }),
     sessionHistory.historySessions({ kind: 'workstream-agent', includeClosed: true }),
@@ -1100,6 +1104,10 @@ async function startPreview() {
     resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
   });
   stopPlatform = () => {
+    // Interrupt acknowledgements share stdout with streamed output. Keep the pipes
+    // flowing even if final journal writes cross the high water mark again.
+    stoppingAgents = true;
+    setAgentOutputPaused(false);
     stopReceiptRetention();
     disposeSearch();
     disposeProfileBackup();

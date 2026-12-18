@@ -17,7 +17,12 @@ export function trackAgentOutput(stream: Readable) {
   stream.once('close', forget);
   stream.once('end', forget);
   if (paused) park(stream);
-  return forget;
+  return () => {
+    // A detached driver may still need to read a graceful shutdown acknowledgement.
+    const resume = parked.has(stream);
+    forget();
+    if (resume && !stream.destroyed) stream.resume();
+  };
 }
 
 function park(stream: Readable) {

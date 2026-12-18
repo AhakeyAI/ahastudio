@@ -5,6 +5,9 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { EventEmitter, once } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { PassThrough } from 'node:stream';
 import { checkArchitecture } from '../scripts/check-architecture.mjs';
 import { ipcMain } from 'electron';
@@ -319,4 +322,243 @@ test('P5 IPC denies strangers and subframes, accepts neither paths nor SQL as ma
   assert.equal((await maintain(person,'clear-cache')).ok,true);
   assert.equal(cleared,1);
   assert.equal((await handlers.get('profile-search:query')(person,{ sql:'SELECT 1' })).ok,false);
+});
+
+test('P5 R1 H1 queued sync and rebuild each finish their own maintenance pass', async t => {
+  const f = await fixture(t);
+  await f.p.history.writeHistory({
+    sessions: [session],
+    turns: Array.from({ length: 1024 }, (_, i) => ({
+      sessionId: session.id, turn: { ...turn, key: 'k' + i, generation: i + 1 },
+    })),
+  });
+  const s = f.p.startSearch();
+  await s.sync();
+  // The first rebuild yields between 256-key pages. Both requests queue behind it.
+  const [first, sync, second] = await Promise.all([s.rebuild(), s.sync(), s.rebuild()]);
+  assert.equal(second.rebuilds, first.rebuilds + 1);
+  for (const result of [first, sync, second]) {
+    assert.deepEqual([result.ready, result.rebuilding, result.warning], [true, false, '']);
+  }
+  assert.equal(await count(s, '迁移'), 50);
+});
+
+test('P5 R1 H2 invalid replacement downgrades readiness and queries return the storage warning', async t => {
+  const f = await fixture(t);
+  const s = f.p.startSearch();
+  assert.ok((await s.sync()).ready);
+  const alias = join(f.root, 'linked.db');
+  linkSync(join(f.dir, 'search.db'), alias);
+  try {
+    await assert.rejects(s.sync());
+    const usage = await s.status();
+    assert.equal(usage.ready, false);
+    assert.ok(usage.warning);
+    await assert.rejects(s.query('missing'), { message: usage.warning });
+  } finally { rmSync(alias); }
+  assert.ok((await s.sync()).ready);
+});
+
+test('P5 R1 H2 a failed exclusive probe leaves no open search connection', async t => {
+  const f = await fixture(t);
+  const s = f.p.startSearch();
+  await s.sync();
+  const reader = new DatabaseSync(join(f.dir, 'search.db'));
+  try {
+    reader.exec('BEGIN; SELECT * FROM docs');
+    await assert.rejects(s.rebuild());
+    reader.exec('COMMIT');
+    // A leaked WAL handle prevents this transition even after the external reader commits.
+    assert.equal(reader.prepare('PRAGMA journal_mode=DELETE').get().journal_mode, 'delete');
+  } finally { reader.close(); }
+  assert.ok((await s.rebuild()).ready);
+});
+
+// Fail one authority RPC before dispatch. All subsequent writes and reads use real connections.
+function failOnce(t, method, code) {
+  const post = Worker.prototype.postMessage;
+  const mock = t.mock.method(Worker.prototype, 'postMessage', function (message, ...args) {
+    if (message.cmd?.call?.method !== method) return post.call(this, message, ...args);
+    mock.mock.restore();
+    queueMicrotask(() => this.emit('message', { id: message.id, error: { code, message: 'injected' } }));
+  });
+}
+
+test('P5 R1 M1 writes recover only their own database across methods, reads and caches cannot resume', async t => {
+  const f = await fixture(t);
+  const s = f.p.startSearch();
+  const { appState, history, orchestration } = f.p;
+  await s.sync();
+  failOnce(t, 'saveSetup', 'DISK_FULL');
+  await assert.rejects(appState.saveSetup({ commonDir: '/repo', command: 'a', revision: '1' }), { code: 'DISK_FULL' });
+  await appState.readSettings();
+  await f.task('runtimehealthy');
+  await appState.saveModels({ provider:'test', models:['blocked'] });
+  assert.deepEqual(await appState.readModels(), {});
+  assert.match((await s.status()).warning, /未保存/);
+  failOnce(t, 'createTask', 'IO');
+  await assert.rejects(f.task('transient'), { code: 'IO' });
+  await appState.saveSettings({ revision: 0, document: {}, secrets: {} });
+  await orchestration.appMeta();
+  await history.historyPage({ sessionId:'missing' });
+  assert.match((await s.status()).warning, /未保存/);
+  await history.writeHistory({ sessions:[session] });
+  await appState.saveModels({ provider:'test', models:['resumed'] });
+  assert.deepEqual(await appState.readModels(), { test:['resumed'] });
+  assert.equal((await s.sync()).warning, '');
+});
+
+test('P5 R1 M1 corruption stays latched across a successful retry until reopen', async t => {
+  const f = await fixture(t);
+  const s = f.p.startSearch();
+  await s.sync();
+  failOnce(t, 'createTask', 'CORRUPT');
+  await assert.rejects(f.task('failed'), { code: 'CORRUPT' });
+  await f.task('retry');
+  await assert.rejects(s.sync(), /未保存/);
+  await f.reopen();
+  assert.equal((await f.p.startSearch().sync()).warning, '');
+});
+
+test('P5 R1 M1 resume clears unsaved warning immediately and catches up without a timer tick', async t => {
+  const f = await fixture(t);
+  const s = f.p.startSearch();
+  await s.sync();
+  await s.pause(true);
+  await f.task('resumecheck');
+  assert.match((await s.status()).warning, /未保存/);
+  await s.pause(false);
+  assert.equal((await s.status()).warning, '');
+  assert.equal(await count(s, 'resumecheck'), 1);
+});
+
+test('P5 R1 M2 credentials trigger an immediate rebuild even without sync', async t => {
+  const f = await fixture(t);
+  await f.task('keyrotation safe');
+  const s = f.p.startSearch();
+  const before = await s.sync();
+  await s.secrets(['keyrotation']);
+  const current = await s.status();
+  assert.ok(current.rebuilds > before.rebuilds && (current.rebuilding || current.ready));
+  await s.sync();
+  assert.equal(await count(s, 'keyrotation'), 0);
+  assert.equal(await count(s, 'safe'), 1);
+});
+
+test('P5 R1 M3 stopPlatform releases backpressure before requesting driver shutdown', () => {
+  const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
+  const stop = main.slice(main.indexOf('stopPlatform = () => {'));
+  const resume = stop.indexOf('setAgentOutputPaused(false)');
+  assert.ok(resume >= 0 && resume < stop.indexOf('agentSessions.dispose()') && resume < stop.indexOf('shutdownAgentPlatform('));
+});
+
+test('P5 R1 M3 Codex close releases a parked pipe and a subsequent pressure signal cannot stall interrupt', async () => {
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null, signalCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  const pilot = new CodexAppServerPilot(child, { onExit() {} });
+  pilot.active = { id: 'turn' };
+  let interrupted = false;
+  child.stdin.on('data', data => {
+    const request = JSON.parse(data);
+    assert.equal(request.method, 'turn/interrupt');
+    pilot.active = null;
+    child.stdout.write(JSON.stringify({ id: request.id, result: {} }) + '\n');
+    interrupted = true;
+    child.emit('exit', 0);
+  });
+  try {
+    setAgentOutputPaused(true);
+    assert.ok(child.stdout.isPaused());
+    const closing = pilot.close(true);
+    setAgentOutputPaused(true);
+    assert.equal(child.stdout.isPaused(), false);
+    await closing;
+    assert.ok(interrupted && pilot.processExited);
+  } finally {
+    setAgentOutputPaused(false);
+    await pilot.close();
+  }
+});
+
+test('P5 R1 L1 provisional Workstreams cannot expose task, board or space hits', async t => {
+  const f = await fixture(t);
+  const ws = 'ws_hidden';
+  await f.p.orchestration.createWorkstream({ id: ws, title:'Hidden', orchestratorCwd:'/repo', at:1 });
+  await f.task('scopeprobe', { workstreamId:ws, board:{ kind:'task-transition', from:'host', summary:'scopeprobe' } });
+  const space = sqliteSharedSpace(f.p.orchestration, join(f.dir,'shared-space'));
+  await space.write({ workstreamId:ws, path:'scope.md', content:'scopeprobe', mime:'text/markdown', actor:'user' });
+  const s = f.p.startSearch();
+  await s.sync();
+  assert.equal(await count(s,'scopeprobe'),3);
+  f.db('runtime', db => db.prepare('UPDATE workstreams SET provisional=1 WHERE id=?').run(ws));
+  assert.equal(await count(s,'scopeprobe'),0);
+  await s.rebuild();
+  assert.equal(await count(s,'scopeprobe'),0);
+});
+
+// Inject filesystem and close failures only in a disposable Worker, never in production.
+async function searchFault(t, fault) {
+  const f = await fixture(t);
+  mkdirSync(join(f.dir, 'attachments'));
+  const entry = new URL('../dist-electron/persistence/sqlite/search-worker.js', import.meta.url).href;
+  const worker = new Worker(`
+    const { parentPort: port, workerData: data } = require('node:worker_threads');
+    const fs = require('node:fs');
+    const { DatabaseSync } = require('node:sqlite');
+    const { basename } = require('node:path');
+    const read = fs.readdirSync, remove = fs.rmSync;
+    const fail = code => { throw Object.assign(new Error(code), { code }); };
+    let attempts = 0;
+    fs.readdirSync = (path, ...args) => {
+      if (data.fault === 'missing' && basename(path) === 'attachments') fail('ENOENT');
+      return read(path, ...args);
+    };
+    fs.rmSync = (path, ...args) => {
+      if (data.fault === 'busy' && basename(path) === 'search.db-wal' && ++attempts === 2) fail('EBUSY');
+      return remove(path, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+    const realClose = DatabaseSync.prototype.close;
+    const closePort = port.close.bind(port);
+    let closed = 0;
+    if (data.fault === 'close') {
+      DatabaseSync.prototype.close = function () {
+        realClose.call(this);
+        if (++closed === 1) {
+          setImmediate(() => port.postMessage({ closed, portClosed: false }));
+          fail('EIO');
+        }
+      };
+      port.close = () => { port.postMessage({ closed, portClosed: true }); closePort(); };
+    }
+    import(data.entry);
+  `, { eval: true, workerData: { entry, fault, root: f.dir, profile: f.p.profileId, secrets: [] } });
+  const request = async type => {
+    const response = once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+    worker.postMessage({ id: 1, cmd: { type }, sent: performance.now() });
+    return (await response)[0];
+  };
+  try {
+    const reply = await request('sync');
+    assert.equal(reply.error, undefined);
+    if (fault === 'busy') {
+      const rebuild = await request('rebuild');
+      assert.equal(rebuild.error, undefined);
+      return rebuild.value;
+    }
+    return fault === 'close' ? await request('close') : reply.value;
+  } finally { await worker.terminate(); }
+}
+
+test('P5 R1 L1 storage statistics tolerate disappearing directories', async t => {
+  assert.equal((await searchFault(t, 'missing')).attachments, 0);
+});
+
+test('P5 R1 L1 a failed index close cannot prevent closing both readers and the port', async t => {
+  assert.deepEqual(await searchFault(t, 'close'), { closed: 3, portClosed: true });
+});
+
+test('P5 R1 L1 Windows retries a transient sidecar deletion failure', { skip: process.platform !== 'win32' }, async t => {
+  assert.equal((await searchFault(t, 'busy')).ready, true);
 });

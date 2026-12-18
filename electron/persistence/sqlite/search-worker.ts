@@ -19,6 +19,7 @@ const watchers = new Map<string, FSWatcher>();
 let dirty = true, lastFiles = 0, rebuilds = 0, reset = false, closing = false, suspended = false;
 let warning = '', ready = false;
 let active: Promise<void> | undefined;
+let rerun = false;
 const lowSpace = '可用空间不足，已暂停索引。请清理缓存或释放磁盘空间。';
 const unsaved = '写入失败，部分记录尚未保存，索引已暂停。请检查磁盘空间和写入权限。';
 
@@ -111,33 +112,51 @@ async function refresh(force: boolean) {
     lastFiles = Date.now();
     index.save(seq, filesSeq);
   }
+  if (suspended) throw new Error(unsaved);
   warning = '';
   ready = !reset;
 }
 
-// Exactly one writer for search.db. Yield between commits for cancellation, queries and exit.
+// Coalesce background wakeups, but never lose a resume or secret change mid-pass.
+async function drainMaintenance() {
+  do {
+    rerun = false;
+    const force = reset;
+    reset = false;
+    if (force) ready = false;
+    try {
+      try {
+        await refresh(force);
+      } catch (err) {
+        if (!(err instanceof Gap) && describeError(err).code !== 'CORRUPT') throw err;
+        ready = false;
+        await refresh(true);
+      }
+    } catch (err) {
+      if (!index.isOpen) ready = false;
+      if (force) reset = true;
+      dirty = true;
+      const message = err instanceof Error ? err.message : '';
+      warning = [lowSpace, unsaved].includes(message) ? message : '搜索索引暂不可用，请检查存储权限和文件占用后重试。';
+    }
+  } while (rerun && !closing);
+}
+
 function maintain() {
-  if (active) return active;
-  const force = reset;
-  reset = false;
-  if (force) ready = false;
-  active = refresh(force).catch(async err => {
-    if (!(err instanceof Gap) && describeError(err).code !== 'CORRUPT') throw err;
-    ready = false;
-    await refresh(true);
-  }).catch(err => {
-    if (force) reset = true;
-    dirty = true;
-    warning = [lowSpace,unsaved].includes(err.message) ? err.message : '搜索索引暂不可用，请检查存储权限和文件占用后重试。';
-  }).finally(() => { active = undefined; });
-  return active;
+  return active ??= drainMaintenance().finally(() => { active = undefined; });
 }
 
 function size(path: string): number {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (!st || st.isSymbolicLink()) return 0;
-  if (st.isDirectory()) return readdirSync(path).reduce((n, name) => n + size(join(path, name)), 0);
-  return st.size;
+  if (!st.isDirectory()) return st.size;
+  let names: string[];
+  try { names = readdirSync(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+  return names.reduce((n, name) => n + size(join(path, name)), 0);
 }
 
 function status() {
@@ -159,16 +178,29 @@ async function execute(cmd: SearchCommand) {
     case 'pause':
       suspended = cmd.value;
       if (suspended) warning = unsaved;
+      else {
+        if (warning === unsaved) warning = '';
+        rerun = true;
+        void maintain();
+      }
       return;
-    case 'secrets': sources.secrets = [...new Set([...sources.secrets, ...cmd.value])]; reset = true; ready = false; return;
+    case 'secrets':
+      sources.secrets = [...new Set([...sources.secrets, ...cmd.value])];
+      reset = true;
+      ready = false;
+      rerun = true;
+      void maintain();
+      return;
     case 'sync':
     case 'rebuild':
-      await active;
+      // Several callers can wake on the same promise. Recheck ownership after every
+      // await so each explicit request starts and awaits its own pass.
+      while (active) await active;
       if (closing) throw new Error('closed');
       if (cmd.type === 'rebuild') reset = true;
       dirty = true;
       await maintain();
-      if (warning) throw new Error(warning);
+      if (warning || !ready || closing) throw new Error(warning || 'closed');
       return status();
     case 'query':
       if (Atomics.load(cmd.cancel, 0)) throw new Error('cancelled');
@@ -181,12 +213,13 @@ async function execute(cmd: SearchCommand) {
     case 'close':
       closing = true;
       clearInterval(timer);
-      for (const watcher of watchers.values()) watcher.close();
+      for (const watcher of watchers.values()) {
+        try { watcher.close(); } catch { /* Continue draining other handles. */ }
+      }
       await active;
-      index.close();
-      runtime.close();
-      app.close();
-      port.close();
+      for (const handle of [index, runtime, app, port]) {
+        try { handle.close(); } catch { /* A failed close must not strand the other connections. */ }
+      }
       return;
   }
 }

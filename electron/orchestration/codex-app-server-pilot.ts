@@ -483,6 +483,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private stopPromise: Promise<void> | null = null;
   private initialized: Promise<void> | null = null;
   private readonly childClosed: Promise<void>;
+  private readonly untrackOutput: () => void;
   private exited = false;
   /** Resolves only when the OS reports the app-server gone; transport loss alone never resolves it. */
   readonly exitConfirmed: Promise<void>;
@@ -529,7 +530,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       this.stderrTail = (this.stderrTail + this.stderrRedactor.push(text)).slice(-STDERR_LIMIT);
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    trackAgentOutput(child.stdout);
+    this.untrackOutput = trackAgentOutput(child.stdout);
     lines.on('line', (line) => {
       try {
         this.receive(object(JSON.parse(line)));
@@ -973,6 +974,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.untrackOutput();
     this.stopPromise = Promise.resolve().then(() => this.stop(interrupt));
     return this.stopPromise;
   }

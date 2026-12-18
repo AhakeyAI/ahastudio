@@ -18,11 +18,43 @@ export type {
 } from './runtime-orchestration.js';
 export type { DeliveryRecoveryReport, OutboxIntentInput, OutboxRecord, ReceiptRecord, WakeRecord } from './runtime-delivery.js';
 
+type Domain = 'app-state' | 'runtime';
+type Access = { domain: Domain; write: boolean };
+
+// Only an acknowledged authority write can lift a transient suspension. A model
+// cache update, a successful read or a write to the other file proves nothing.
+const appWrites = new Set<keyof AppState>([
+  'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
+  'beginFile', 'finishFile', 'saveTidy', 'recoverTidy',
+]);
+const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
+const orchestrationWrites = new Set<keyof OrchestrationState>([
+  'commitRuntime', 'recoverRuntime', 'updateRepo', 'discardUnstartedAgent', 'setSwarmBinding',
+  'createWorkstream', 'updateWorkstream', 'deleteWorkstream', 'bindRepo', 'unbindRepo', 'setActiveWorkstream',
+  'createAgent', 'updateAgent', 'markOutcomeUnknown', 'issueOutcomeInspection', 'clearOutcomeUnknown',
+  'archiveAgent', 'restoreAgent', 'createSwarm', 'updateSwarm', 'createTask', 'updateTask', 'deleteTask',
+  'appendBoardEvent', 'enqueueAskUser', 'settleAskUser', 'beginSharedWrite', 'finishSharedWrite',
+  'abortSharedWrite', 'observeSharedEdit', 'addSharedComment', 'resolveSharedComment',
+  'claimMutation', 'settleMutation', 'pruneReceipts', 'recordWake', 'claimWakes', 'settleWakes',
+  'confirmWakes', 'dropWakes', 'beginOutbox', 'claimOutbox', 'settleOutbox', 'resolveOutboxReview',
+  'recoverDelivery', 'sweepDelivery',
+]);
+
+function authorityAccess(cmd: Command): Access | undefined {
+  switch (cmd.type) {
+    case 'application':
+      if (['readModels', 'saveModels', 'clearModels'].includes(cmd.call.method)) return;
+      return { domain: 'app-state', write: appWrites.has(cmd.call.method) };
+    case 'runtime': return { domain: 'runtime', write: historyWrites.has(cmd.call.method) };
+    case 'orchestration': return { domain: 'runtime', write: orchestrationWrites.has(cmd.call.method) };
+  }
+}
+
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
   const worker = new Worker(new URL('./worker.js', import.meta.url));
-  const unavailable = new Set<string>();
-  const pending = new Map<number, { type: Command['type']; method?: string; resolve(value: unknown): void; reject(error: Error): void }>();
+  const unavailable = new Map<Domain, 'transient' | 'corrupt'>();
+  const pending = new Map<number, { type: Command['type']; access?: Access; resolve(value: unknown): void; reject(error: Error): void }>();
   let search: SearchPort | undefined;
   let onWait: ((type: Command['type'], ms: number) => void) | undefined;
   let next = 0;
@@ -44,13 +76,15 @@ export async function openProfile(directory: string, restoreFrom?: string) {
   worker.on('message', ({ id, value, error, waitMs }) => {
     const request = pending.get(id);
     pending.delete(id);
-    // A successful read does not prove that a failed durable write can commit again.
-    // Suspend disposable work until the affected operation succeeds (or the Profile reopens).
-    if (request?.method && !['readModels','saveModels','clearModels'].includes(request.method)) {
-      const before = unavailable.size;
-      if (['DISK_FULL','IO','PERMISSION','CORRUPT'].includes(error?.code)) unavailable.add(request.method);
-      else if (!error) unavailable.delete(request.method);
-      if (!!before !== !!unavailable.size) void search?.pause(!!unavailable.size).catch(() => {});
+    if (request?.access) {
+      const { domain, write } = request.access;
+      const paused = unavailable.size > 0;
+      if (error?.code === 'CORRUPT') unavailable.set(domain, 'corrupt');
+      else if (write && unavailable.get(domain) !== 'corrupt') {
+        if (!error) unavailable.delete(domain);
+        else if (['DISK_FULL', 'IO', 'PERMISSION'].includes(error.code)) unavailable.set(domain, 'transient');
+      }
+      if (paused !== (unavailable.size > 0)) void search?.pause(!paused).catch(() => {});
     }
     if (request && waitMs !== undefined) onWait?.(request.type, waitMs);
     if (error) request?.reject(Object.assign(new StorageError(error.code, error.message), error));
@@ -60,7 +94,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     if (failure || (closing && cmd.type !== 'close')) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
     return new Promise((resolve, reject) => {
       const id = ++next;
-      pending.set(id, { type: cmd.type, method: 'call' in cmd ? cmd.call.method : undefined, resolve: value => resolve(value as T), reject });
+      pending.set(id, { type: cmd.type, access: authorityAccess(cmd), resolve: value => resolve(value as T), reject });
       try { worker.postMessage({ id, cmd, sent: onWait ? performance.now() : undefined }); }
       catch (err) { pending.delete(id); reject(err); }
     });

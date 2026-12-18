@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { runFileOperationWithWindowsRetry } from '../../shared/windows-retry-file-operations.js';
 import { rmSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { checkIntegrity, configureWriter, connect, immediate } from './kernel.js';
@@ -57,7 +58,19 @@ export class SearchIndex {
     this.db = undefined;
   }
 
+  get isOpen() { return !!this.statements && !!this.db?.isOpen; }
+
   open(reset: boolean) {
+    try {
+      this.openChecked(reset);
+    } catch (err) {
+      // In particular, a failed WAL exclusivity probe must release its own connection.
+      this.close();
+      throw err;
+    }
+  }
+
+  private openChecked(reset: boolean) {
     if (this.statements && !reset && regular(this.path)?.nlink === 1) return;
     this.close();
     for (const suffix of suffixes) {
@@ -92,7 +105,9 @@ export class SearchIndex {
       }
       this.close();
     }
-    for (const suffix of suffixes) rmSync(this.path + suffix, { force: true });
+    for (const suffix of suffixes) {
+      runFileOperationWithWindowsRetry(() => rmSync(this.path + suffix, { force: true }));
+    }
     const db = this.db = connect(this.path, 'create');
     protect(this.path);
     this.configure(db);

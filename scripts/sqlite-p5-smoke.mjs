@@ -21,7 +21,7 @@ try {
   } finally { await p.close(); }
   writeFileSync(join(dir,'package.json'), JSON.stringify({ name:'aha-sqlite-p5-probe',type:'module',main:'boot.mjs' }));
   writeFileSync(join(dir,'boot.mjs'), `
-    import { app, dialog } from 'electron';
+    import { app, dialog, ipcMain } from 'electron';
     import { Worker } from 'node:worker_threads';
     import { writeFileSync } from 'node:fs';
     import assert from 'node:assert/strict';
@@ -29,6 +29,26 @@ try {
     app.setPath('sessionData', ${JSON.stringify(data)});
     app.disableHardwareAcceleration();
     dialog.showErrorBox = (title, text) => { console.error(title, text); app.exit(2); };
+    // Simulate a recoverable warning without changing rebuilding. Keep the real
+    // IPC checks and results, and verify that unchanged input is queried only after recovery.
+    const handle = ipcMain.handle.bind(ipcMain);
+    let held = true, sentNotReady = false, recovered = false, premature = false;
+    ipcMain.handle = (name, fn) => {
+      if (name === 'profile-search:usage') return handle(name, async (...args) => {
+        const result = await fn(...args);
+        if (held && result.ok) {
+          sentNotReady = true;
+          return { ok: true, value: { ...result.value, ready: false, rebuilding: false, warning: '测试暂时不可用' } };
+        }
+        recovered ||= result.value?.ready === true;
+        return result;
+      });
+      if (name === 'profile-search:query') return handle(name, (...args) => {
+        if (!recovered) premature = true;
+        return fn(...args);
+      });
+      return handle(name, fn);
+    };
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function(message, ...args) {
       if (message?.cmd?.type === 'close') this.once('exit', code => console.log('worker closed', code));
@@ -36,10 +56,20 @@ try {
     };
     app.once('browser-window-created', (_, win) => {
       win.hide();
+      win.webContents.setBackgroundThrottling(false);
       win.webContents.once('did-finish-load', async () => {
         try {
           const js = code => win.webContents.executeJavaScript(code);
-          const result = await js(${JSON.stringify('(' + exercise.toString() + ')()')});
+          await js(${JSON.stringify('(' + exercise.toString() + ')(true)')});
+          for (let i = 0; !sentNotReady && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 50));
+          // Let the 180ms input debounce expire before releasing readiness. No further typing.
+          await new Promise(resolve => setTimeout(resolve, 400));
+          assert.ok(!premature, 'search ran before readiness recovered');
+          assert.ok(sentNotReady, 'initial usage did not arrive');
+          assert.ok(await js("document.querySelector('.profile-search [role=alert]')?.textContent === '测试暂时不可用'"));
+          held = false;
+          const result = await js(${JSON.stringify('(' + exercise.toString() + ')(false)')});
+          assert.ok(recovered && !premature, 'search ran before readiness recovered');
           assert.ok(result.app > 0 && result.runtime > 0 && result.search > 0 && result.free > 0 && result.rebuilds >= 2);
           if (process.env.P5_CAPTURE) writeFileSync(process.env.P5_CAPTURE, (await win.webContents.capturePage()).toPNG());
           console.log('P5 renderer OK',process.versions.electron,process.versions.node,JSON.stringify(result));
@@ -59,7 +89,7 @@ try {
   console.log(child.stdout);
 } finally { await rm(dir,{ recursive:true, force:true, maxRetries:8, retryDelay:150 }); }
 
-async function exercise() {
+async function exercise(enterText) {
   const wait = async fn => {
     for (let i=0; i<150; i++) {
       const value = fn();
@@ -69,10 +99,13 @@ async function exercise() {
     throw new Error('UI timeout ' + fn.toString() + ' ' + document.body.innerText.slice(0,500));
   };
   const click = async text => (await wait(() => [...document.querySelectorAll('button')].find(b => !b.disabled && b.textContent.trim() === text))).click();
-  (await wait(() => document.querySelector('button[aria-label="全局搜索与存储"]'))).click();
-  const input = await wait(() => document.querySelector('input[aria-label="搜索历史"]'));
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'迁移');
-  input.dispatchEvent(new Event('input',{ bubbles:true }));
+  if (enterText) {
+    (await wait(() => document.querySelector('button[aria-label="全局搜索与存储"]'))).click();
+    const input = await wait(() => document.querySelector('input[aria-label="搜索历史"]'));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'迁移');
+    input.dispatchEvent(new Event('input',{ bubbles:true }));
+    return;
+  }
   await wait(() => document.querySelector('.profile-search-list article')?.innerText.includes('修复数据库迁移失败'));
   await click('存储');
   await wait(() => document.querySelector('.profile-search dl')?.innerText.includes('磁盘可用'));
