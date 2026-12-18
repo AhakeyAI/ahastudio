@@ -1478,6 +1478,41 @@ export interface GitDeliverySnapshot {
   issues?: GitDeliveryIssue[];
   /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
   recentActivity?: GitDeliveryActivity[];
+  /** Sub-agent GitCommit / GitPush requests waiting for the person (blocked only by unverified isolation). */
+  approvals?: GitDeliveryApprovalView[];
+  /** The person trusted managed commits / pushes for this session (in memory; ends on restart). */
+  sessionTrusted?: boolean;
+  sessionTrustedAt?: number | null;
+}
+export type GitApprovalDecision = 'allow-once' | 'allow-session' | 'deny';
+/** One pending ASK approval: the exact operation the person allows or denies. */
+export interface GitDeliveryApprovalView {
+  id: string;
+  tool: 'GitCommit' | 'GitPush';
+  actorId: string | null;
+  actorLabel: string;
+  role: string;
+  plane: 'workstream' | 'swarm';
+  swarmId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  headOid: string | null;
+  paths: string[];
+  message: string | null;
+  sourceOid: string | null;
+  remote: string | null;
+  remoteUrl: string | null;
+  targetRef: string | null;
+  payloadHash: string;
+  requiredLevel: GitDeliveryCeiling;
+  driver: { cliId: string; platform: string; mode?: string | null } | null;
+  reason: string;
+  requestedAt: string;
+}
+export interface GitApprovalOutcome {
+  approvalId: string;
+  decision: GitApprovalDecision;
+  result: Record<string, unknown> | null;
 }
 export interface GitDeliveryIssue {
   kind: 'auth_failed' | 'setup_trust' | 'recovery_failed' | string;
@@ -1633,6 +1668,8 @@ export interface SwarmApi {
   takeoverIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   settlePendingGitAction: (opts: { swarmId: string; memberId?: string; mode: GitSettleMode }) => SwarmResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { swarmId: string; approvalId: string; decision: GitApprovalDecision }) => SwarmResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { swarmId: string }) => SwarmResult<{ revoked: boolean }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1932,6 +1969,8 @@ export interface WorkstreamApi {
   takeoverIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   settlePendingGitAction: (opts: { workstreamId: string; agentId?: string; mode: GitSettleMode }) => WorkstreamResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { workstreamId: string; approvalId: string; decision: GitApprovalDecision }) => WorkstreamResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { workstreamId: string }) => WorkstreamResult<{ revoked: boolean }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }

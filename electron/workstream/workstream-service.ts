@@ -32,6 +32,7 @@ import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './w
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
 import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
+import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
@@ -296,10 +297,18 @@ export class WorkstreamService {
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
+      notifyAgent: (workstreamId, agentId, text) => this.deliverGitApprovalNotice(workstreamId, agentId, text),
+      approvalsChanged: (workstreamId) => {
+        const swarm = this.bridge?.swarm;
+        const ws = this.store.getWorkstream(workstreamId);
+        if (!swarm || !ws) return;
+        for (const swarmId of this.ownedSwarmIds(ws)) swarm.changed(swarmId, 'swarm:git-approval');
+      },
       now: () => new Date(now()).toISOString(),
     });
     this.bridge = new WorkstreamSwarmBridge({
       gitIssueSink: (workstreamId) => this.git.issueSink(workstreamId),
+      gitApprovals: () => this.git.approvals,
       store: this.store,
       tasks: this.tasks,
       wakeQueue: this.wakeQueue,
@@ -491,6 +500,48 @@ export class WorkstreamService {
 
   private notifyOrchestrator(workstreamId: string, event: WorkstreamWakeEvent): void {
     if (!this.closed) this.wakeQueue.enqueue(workstreamId, event);
+  }
+
+  /**
+   * The outcome of a sub-agent's Git approval goes to the agent. When it cannot be queued (lifecycle
+   * hold, archived, paused integration) it is kept on the board and the Orchestrator is woken, so a
+   * commit OID or refusal is never only in a log.
+   */
+  private deliverGitApprovalNotice(workstreamId: string, agentId: string, text: string): void {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    // A message would revive an archived agent; its notice is only recorded.
+    if (agent?.archived) {
+      try {
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [agent.handle], ...(agent.taskId ? { taskId: agent.taskId } : {}),
+          summary: `@${agent.handle} 已归档，Git 审批通知仅记录：${excerpt(text, 600)}`,
+        });
+      } catch (error) {
+        console.warn('[workstream] could not record a Git approval notice:', error);
+      }
+      return;
+    }
+    let failure: unknown;
+    try {
+      this.runner.enqueueMessage(workstreamId, agentId, text);
+      return;
+    } catch (error) {
+      failure = error;
+    }
+    const handle = agent?.handle ?? agentId;
+    const why = failure instanceof Error ? failure.message : String(failure);
+    try {
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-outcome', from: 'host', to: [handle, ORCHESTRATOR_HANDLE], ...(agent?.taskId ? { taskId: agent.taskId } : {}),
+        summary: `未能送达 @${handle} 的 Git 审批结果（${why}）：${excerpt(text, 600)}`,
+      });
+    } catch (error) {
+      console.warn('[workstream] could not record an undelivered Git approval notice:', error);
+    }
+    this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[git approval] 未能送达 @${handle}（${why}）：${excerpt(text, 600)} 需要时请转告它。`,
+    });
   }
 
   /** Makes a stuck wake overflow visible on the board: on the first failure and again when retries are exhausted. */
@@ -715,6 +766,16 @@ export class WorkstreamService {
   /** Person (IPC): updates the Workstream's Git delivery ceiling, targets and requested level. */
   updateGitDelivery(workstreamId: string, update: WorkstreamGitConfigUpdate): Promise<Workstream> {
     return this.git.updateConfig(workstreamId, update);
+  }
+
+  /** Person (IPC): answers one pending Git approval of a sub-agent (or nested Swarm member). */
+  respondGitApproval(workstreamId: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    return this.git.respondApproval(workstreamId, approvalId, decision);
+  }
+
+  /** Person (IPC): ends the Workstream's session trust for managed commits / pushes. */
+  revokeGitSessionTrust(workstreamId: string): { revoked: boolean } {
+    return this.git.revokeSessionTrust(workstreamId);
   }
 
   /** Person (IPC): the integration record and pending managed Git steps, read-only. */
@@ -1177,6 +1238,7 @@ export class WorkstreamService {
       }
       return { archived: this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true }), state, warning };
     });
+    this.git.pruneAgentApprovals(ws.id, agent.id, `@${agent.handle} 已归档`);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
       summary: `@${agent.handle} 已归档（${state === 'computer-kept' ? '保留工作区，可用 SendMessage 复活' : '工作区已删除'}）${warning ? `；${warning}` : ''}`,
@@ -1805,6 +1867,7 @@ export class WorkstreamService {
     const previous = ws.status;
     // Archived first, so nothing spawns or queues new work while the writers stop.
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
       await this.stopWorkstreamWriters(ws, '归档 Workstream');
     } catch (error) {
@@ -1878,6 +1941,7 @@ export class WorkstreamService {
     }
     const previous = ws.status;
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
       await this.stopWorkstreamWriters(ws, '删除 Workstream');
     } catch (error) {

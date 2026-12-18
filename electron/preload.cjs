@@ -247,6 +247,8 @@ const api = {
     takeoverIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-takeover', opts),
     resumeIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-resume', opts),
     settlePendingGitAction: (opts) => ipcRenderer.invoke('swarm:git-pending-settle', opts),
+    respondGitApproval: (opts) => ipcRenderer.invoke('swarm:git-approval-respond', opts),
+    revokeGitSessionTrust: (opts) => ipcRenderer.invoke('swarm:git-session-trust-revoke', opts),
     onChanged: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('swarm:changed', listener);
@@ -316,6 +318,8 @@ const api = {
     takeoverIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-takeover', opts),
     resumeIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-resume', opts),
     settlePendingGitAction: (opts) => ipcRenderer.invoke('workstream:git-pending-settle', opts),
+    respondGitApproval: (opts) => ipcRenderer.invoke('workstream:git-approval-respond', opts),
+    revokeGitSessionTrust: (opts) => ipcRenderer.invoke('workstream:git-session-trust-revoke', opts),
     onEvent: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('workstream:changed', listener);

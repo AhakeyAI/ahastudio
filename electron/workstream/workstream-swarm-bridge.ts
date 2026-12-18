@@ -11,6 +11,7 @@ import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
 import type { SystemWakeQueue } from '../agent-runtime/wake-queue.js';
+import type { GitDeliveryApprovals } from '../agent-runtime/git-delivery-approvals.js';
 
 /**
  * Who started the running turn of a conversation and when (`AgentSessionManager.activeTurnOrigin`).
@@ -39,6 +40,8 @@ export interface WorkstreamSwarmBridgeHost {
   bindOrchestratorSwarm: (workstreamId: string, swarmId: string) => void;
   /** The Workstream's Git issue view; nested Swarms report their delivery problems into it. */
   gitIssueSink?: (workstreamId: string) => GitDeliveryIssueSink;
+  /** The Workstream approval queue; nested Swarm members ask the same person queue under the Workstream's scope. */
+  gitApprovals?: () => GitDeliveryApprovals;
 }
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
@@ -111,6 +114,7 @@ export class WorkstreamSwarmBridge {
           config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId),
           scopeKey: gitScopeKey('workstream', ws.id),
           ...(this.host.gitIssueSink ? { issues: this.host.gitIssueSink(ws.id) } : {}),
+          ...(this.host.gitApprovals ? { approvals: this.host.gitApprovals() } : {}),
         };
       },
     };

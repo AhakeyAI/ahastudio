@@ -37,6 +37,7 @@ import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { newProjectGitDeliveryConfig, type DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import { captureMemberBaseline, SwarmGitDelivery, type SwarmGitOwnerSettings } from './swarm-git-delivery.js';
+import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
@@ -257,6 +258,12 @@ export class SwarmService {
       },
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       changed: (swarmId, reason) => this.changed(swarmId, reason),
+      notifyMember: (memberId, text) => {
+        const member = this.store.getMember(memberId);
+        const session = member ? this.store.getSession(member.swarmId) : undefined;
+        if (!member || !session || member.state === 'killed' || this.store.isSessionReadOnly(session.id)) return;
+        this.hostPost(session, `@${member.name} ${text}`, { wake: [member.name] });
+      },
       now: () => this.iso(),
     });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
@@ -847,6 +854,7 @@ export class SwarmService {
     } finally {
       this.gitHeld.delete(member.id);
     }
+    this.git.pruneMemberApprovals(swarmIdValue, member.id, `@${member.name} 已结束`);
   }
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
@@ -893,6 +901,20 @@ export class SwarmService {
     const session = await this.git.updateConfig(swarmIdValue, update);
     this.changed(session.id, 'swarm:git-config');
     return session;
+  }
+
+  /** Person (IPC): answers one pending Git approval (a nested Swarm's lives in its Workstream's queue). */
+  async respondGitApproval(swarmIdValue: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    const outcome = await this.git.respondApproval(swarmIdValue, approvalId, decision);
+    this.changed(swarmIdValue, 'swarm:git-approval');
+    return outcome;
+  }
+
+  /** Person (IPC): ends session trust for managed commits / pushes (a nested Swarm's is its Workstream's). */
+  revokeGitSessionTrust(swarmIdValue: string): { revoked: boolean } {
+    const result = this.git.revokeSessionTrust(swarmIdValue);
+    this.changed(swarmIdValue, 'swarm:git-approval');
+    return result;
   }
 
   /** Person (IPC): integration record and pending managed Git steps, read-only. */
@@ -1015,6 +1037,7 @@ export class SwarmService {
     for (const member of members) this.timelines.delete(member.id);
     this.coordinatorTokens.delete(session.id);
     this.tokens.revokeWhere((entry) => entry.kind === 'caller' && entry.caller.swarmId === session.id);
+    this.git.clearApprovals(session.id);
     this.store.removeSession(session.id);
     await this.store.flushDurable();
     this.changed(session.id, 'swarm:removed');

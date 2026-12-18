@@ -1,4 +1,7 @@
 import type {
+  GitApprovalDecision,
+  GitApprovalOutcome,
+  GitDeliveryApprovalView,
   GitDeliveryCeiling,
   GitDeliverySnapshot,
   GitDeliveryTargetConfig,
@@ -348,3 +351,55 @@ export const settleOutcomeLabel = (outcome: string) => SETTLE_OUTCOME_LABELS[out
 
 export const shortOid = (oid: string | null | undefined) => (oid ? oid.slice(0, 7) : '—');
 export const shortRef = (ref: string) => ref.replace(/^refs\/heads\//, '');
+
+// ---- ASK approvals: sub-agent GitCommit / GitPush waiting only on unverified isolation ----
+
+export const GIT_APPROVAL_DECISION_LABELS: Record<GitApprovalDecision, string> = {
+  'allow-once': '允许本次',
+  'allow-session': '本次会话信任',
+  deny: '拒绝',
+};
+export const SESSION_TRUST_LABEL = '当前会话已信任受控 Git 提交/推送';
+export const SESSION_TRUST_HINT = '受控提交 / 推送不再逐次询问，但上限、目标、受保护分支等限制照常检查；接管、降低上限或重启后自动失效。';
+export const GIT_APPROVAL_HINT = '当前 CLI 的隔离能力未经验证，宿主不会自动放行。批准后宿主会在执行前重新核对 HEAD、文件内容和全部策略，有任何变化就拒绝执行。';
+
+export function gitApprovalTitle(view: Pick<GitDeliveryApprovalView, 'tool' | 'branch' | 'paths' | 'remote' | 'targetRef'>): string {
+  return view.tool === 'GitCommit'
+    ? `提交 ${view.branch ?? '（未知分支）'} · ${view.paths.length} 个文件`
+    : `推送 ${view.remote ?? '?'} → ${view.targetRef ? shortRef(view.targetRef) : '?'}`;
+}
+
+export interface GitApprovalFact { label: string; value: string; mono?: boolean; title?: string }
+
+/** The exact operation the person approves; everything here is bound by the payload hash. */
+export function gitApprovalFacts(view: GitDeliveryApprovalView): GitApprovalFact[] {
+  const facts: GitApprovalFact[] = [
+    { label: '请求者', value: `@${view.actorLabel}${view.plane === 'swarm' ? '（Swarm 成员）' : ''}` },
+  ];
+  if (view.driver) facts.push({ label: 'CLI', value: `${view.driver.cliId} · ${view.driver.platform}${view.driver.mode ? ` · ${view.driver.mode}` : ''}` });
+  if (view.worktreePath) facts.push({ label: '工作树', value: view.worktreePath, mono: true, title: view.worktreePath });
+  if (view.branch) facts.push({ label: '分支', value: view.branch, mono: true });
+  if (view.tool === 'GitCommit') {
+    facts.push({ label: 'HEAD', value: shortOid(view.headOid), mono: true, title: view.headOid ?? undefined });
+    if (view.message) facts.push({ label: '提交说明', value: view.message });
+  } else {
+    facts.push({ label: '提交', value: shortOid(view.sourceOid), mono: true, title: view.sourceOid ?? undefined });
+    facts.push({ label: '远端', value: view.remoteUrl ? `${view.remote ?? '?'}（${view.remoteUrl}）` : view.remote ?? '?', mono: true });
+    if (view.targetRef) facts.push({ label: '目标', value: shortRef(view.targetRef), mono: true, title: view.targetRef });
+  }
+  facts.push({ label: '指纹', value: view.payloadHash.slice(0, 12), mono: true, title: view.payloadHash });
+  return facts;
+}
+
+/** One line for the person after deciding (the agent gets its own notice). */
+export function gitApprovalOutcomeText(outcome: GitApprovalOutcome): string {
+  if (outcome.decision === 'deny') return '已拒绝，Agent 会收到通知';
+  const result = outcome.result;
+  if (result && result.ok === true) {
+    const oid = typeof result.commitOid === 'string' ? result.commitOid : typeof result.sourceOid === 'string' ? result.sourceOid : '';
+    return `已执行${oid ? ` ${oid.slice(0, 7)}` : ''}${outcome.decision === 'allow-session' ? '，并信任本次会话' : ''}`;
+  }
+  const code = result && typeof result.code === 'string' ? result.code : 'failed';
+  const error = result && typeof result.error === 'string' ? result.error : '执行前核对失败';
+  return `未执行（${code}）：${error}`;
+}

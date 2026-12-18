@@ -56,6 +56,49 @@ Only a person request can raise the task goal.
   `scripts/verify-git-driver-isolation.mjs` (see [Driver isolation measurements](#driver-isolation-measurements)).
   A refusal caused by missing isolation names the driver, platform and mode.
 
+### Person ASK approval when only isolation blocks a commit or push
+
+While no driver combination has verified isolation, a writer sub-agent (`task-agent` in a Workstream,
+`swarm-member` in a plain or nested Swarm) may still have its own-branch `GitCommit` or `GitPush`
+carried out by the host after the person approves that exact operation. The flow
+(`electron/agent-runtime/git-delivery-approvals.ts`, gated in `git-delivery-tools.ts`) applies only
+when isolation is the sole missing limit: the engine evaluates the call a second time with isolation
+counted as verified, and asks only if that evaluation allows it. `keep-changes`, read-only callers,
+protected or unauthorized targets and every other policy refusal still fail immediately with no
+request. Native Shell `git commit` / `git push` stay host-owned and are never unlocked. Once a
+combination is added to `VERIFIED_DRIVER_ISOLATION`, the call takes the ordinary zero-prompt path.
+
+- **Non-blocking request.** The engine dry-runs the operation (commit: explicit paths, staged state,
+  HEAD and a per-path content fingerprint; push: pinned source OID, remote, credential-free URL and
+  destination ref), computes a deterministic `payloadHash` over the canonical payload, records the
+  request and returns `{ ok: false, code: "approval_required", approvalId, message }` at once. An
+  identical pending request from the same actor is deduplicated.
+- **Person-only answer.** Only the person answers, through strict-zod IPC
+  (`workstream:git-approval-respond` / `swarm:git-approval-respond`, plus
+  `*:git-session-trust-revoke`); no agent tool can answer. `allow-once` and `allow-session` re-verify
+  policy, HEAD, remote and the content fingerprint under the integration scope lock and run the exact
+  approved operation through the normal WAL path; any drift is refused (for example
+  `content_changed`, `remote_changed`) and nothing unreviewed is committed or pushed. Concurrent
+  answers to one request run it at most once. `deny` drops the request. Either way the requesting
+  agent is woken with the outcome; it does not re-issue the call. A notice that cannot be queued
+  (lifecycle hold, paused integration) is kept on the board and wakes the Orchestrator; an archived
+  agent's notice is only recorded, never used to revive it. Results carry `approvedBy: "person"` or
+  `"session-trust"`.
+- **Session trust.** `allow-session` trusts the scope only after the approved operation itself
+  succeeded (a refused or drifted request grants nothing, and a revoke during execution wins). Trust
+  then covers later managed commits and pushes that pass every non-isolation limit, without asking.
+  It ends on person revoke, takeover, a lowered ceiling, a ceiling or goal of `keep-changes`, archive,
+  deletion, shutdown and restart; requests above the new level are withdrawn.
+- **Requester lifecycle.** Archiving an agent or killing a Swarm member withdraws its pending
+  requests; removing a nested Swarm withdraws its members' requests from the Workstream queue.
+- **In memory only.** Requests and trust are never persisted. Nested Swarms share the owning
+  Workstream's state (`workstream:<id>`), so a request appears once even when both planes list it,
+  and a change to it refreshes every nested Swarm's view.
+- **UI.** Snapshots expose `approvals`, `sessionTrusted` and `sessionTrustedAt`. The Activity Center
+  lists each request as a "等待 Git 审批" row with 允许本次 / 本次会话信任 / 拒绝 (Y allows once, N denies);
+  the Worktrees panel shows the same cards and, while trust is on, the pill
+  "当前会话已信任受控 Git 提交/推送" with 撤销信任.
+
 ### Side effects follow durable write-ahead records
 
 `electron/agent-runtime/git-delivery-tools.ts` is the shared stateless engine. Workstream and Swarm
@@ -139,7 +182,7 @@ git 2.52.0.windows.1, node v26.12.1:
   is a person gate, not driver isolation, so it does not qualify.
 
 No combination qualifies, so `VERIFIED_DRIVER_ISOLATION` stays empty and every production writer
-stays `keep-changes`. Before any entry can be added, the host rules in `autonomy.ts` need to catch
+stays `keep-changes` unless the person approves an individual commit or push (see the ASK section above). Before any entry can be added, the host rules in `autonomy.ts` need to catch
 branch creation, interpreter-mediated writes and `git ls-remote` / `fetch` egress. On Windows,
 Codex's sandbox would also need to confine writes to the worktree.
 
@@ -156,6 +199,9 @@ Codex's sandbox would also need to confine writes to the worktree.
 
 ## Validation
 
+- `tests/git-m2-ask-approval.test.mjs` covers ASK requests, dedupe, TOCTOU refusal (content, staging,
+  mode / symlink, remote URL), concurrent answers, session trust and its revocation, requester
+  lifecycle pruning, undeliverable notices, both planes with nested Swarms, and the strict person-only IPC.
 - `tests/git-m2-runtime.test.mjs` covers both planes, role and ceiling refusals, durable WAL ordering,
   restart reconciliation, takeover/resume and unified cleanup.
 - `tests/workstream-swarm-git-e2e.test.mjs` exercises real Git worktrees, a bare remote, three

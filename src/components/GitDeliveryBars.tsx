@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
-import { GitMerge, Hand, Play, RotateCcw, Trash2, TriangleAlert } from 'lucide-react';
+import { GitCommitHorizontal, GitMerge, Hand, Play, RotateCcw, ShieldCheck, Trash2, TriangleAlert, Upload } from 'lucide-react';
 import {
+  GIT_APPROVAL_DECISION_LABELS,
+  GIT_APPROVAL_HINT,
+  SESSION_TRUST_HINT,
+  SESSION_TRUST_LABEL,
+  gitApprovalFacts,
+  gitApprovalOutcomeText,
+  gitApprovalTitle,
   pendingKindLabel,
   pendingSteps,
   settleOutcomeLabel,
@@ -9,7 +16,7 @@ import {
 } from '../lib/git-delivery-ui-model';
 import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
 import type { IntegrationProgress } from '../lib/git-worktrees-outcome-model';
-import type { GitDeliverySnapshot } from '../types';
+import type { GitApprovalDecision, GitApprovalOutcome, GitDeliveryApprovalView, GitDeliverySnapshot } from '../types';
 import { LoadingSpinner } from './ui';
 
 /** Action callbacks; the harness swaps in fakes. */
@@ -17,12 +24,16 @@ export interface GitDeliveryActions {
   takeover: (scope: GitScopeId) => Promise<{ ok: true } | { ok: false; error: string }>;
   resume: (scope: GitScopeId) => Promise<{ ok: true } | { ok: false; error: string }>;
   settle: (scope: GitScopeId, mode: 'reconcile' | 'discard', actorId?: string | null) => Promise<{ ok: true; result: { outcome: string } } | { ok: false; error: string }>;
+  respondApproval: (scope: GitScopeId, approvalId: string, decision: GitApprovalDecision) => Promise<{ ok: true; outcome: GitApprovalOutcome } | { ok: false; error: string }>;
+  revokeTrust: (scope: GitScopeId) => Promise<{ ok: true; revoked: boolean } | { ok: false; error: string }>;
 }
 
 export const liveGitDeliveryActions: GitDeliveryActions = {
   takeover: (scope) => gitDeliveryClient.takeover(scope),
   resume: (scope) => gitDeliveryClient.resume(scope),
   settle: (scope, mode, actorId) => gitDeliveryClient.settle(scope, mode, actorId),
+  respondApproval: (scope, approvalId, decision) => gitDeliveryClient.respondApproval(scope, approvalId, decision),
+  revokeTrust: (scope) => gitDeliveryClient.revokeTrust(scope),
 };
 
 /** Progress, target / integration branch and the person's pause / takeover / resume controls. */
@@ -190,6 +201,118 @@ function PendingRow({ scope, step, actions }: { scope: GitScopeId; step: Pending
         )}
       </div>
       {!step.canDiscard && step.discardBlocked && <small className="gdb-muted">丢弃不可用：{step.discardBlocked}</small>}
+      {outcome && <p className="gdb-outcome" role="status">{outcome}</p>}
+      {error && <p className="wrp-inline-error">{error}</p>}
+    </div>
+  );
+}
+
+/** The exact operation of one ASK approval (shared by the Activity Center and the Worktrees panel). */
+export function GitApprovalFacts({ view, variant }: { view: GitDeliveryApprovalView; variant: 'activity' | 'panel' }) {
+  const facts = gitApprovalFacts(view);
+  const shown = view.paths.slice(0, 20);
+  return (
+    <div className={`gda-facts is-${variant}`}>
+      <dl>
+        {facts.map((fact) => (
+          <div key={fact.label} className="gda-fact">
+            <dt>{fact.label}</dt>
+            <dd className={fact.mono ? 'is-mono' : undefined} title={fact.title}>{fact.value}</dd>
+          </div>
+        ))}
+      </dl>
+      {view.tool === 'GitCommit' && view.paths.length > 0 && (
+        <div className="gda-paths">
+          <span>文件（{view.paths.length}）</span>
+          <ul>
+            {shown.map((path) => <li key={path}><code>{path}</code></li>)}
+            {view.paths.length > shown.length && <li>…还有 {view.paths.length - shown.length} 个</li>}
+          </ul>
+        </div>
+      )}
+      <p className="gda-hint">{GIT_APPROVAL_HINT}</p>
+    </div>
+  );
+}
+
+/** Sub-agent GitCommit / GitPush requests waiting for the person, and the session-trust pill. */
+export function GitApprovalBar({
+  scope,
+  snapshot,
+  actions = liveGitDeliveryActions,
+}: {
+  scope: GitScopeId;
+  snapshot: GitDeliverySnapshot;
+  actions?: GitDeliveryActions;
+}) {
+  const [revoking, setRevoking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const approvals = snapshot.approvals ?? [];
+  const trusted = snapshot.sessionTrusted === true;
+  if (!approvals.length && !trusted) return null;
+  const revoke = async () => {
+    setError(null);
+    setRevoking(true);
+    const res = await actions.revokeTrust(scope);
+    setRevoking(false);
+    if (!res.ok) setError(`撤销失败：${res.error}`);
+  };
+  return (
+    <section className="gdb-approvals" aria-label="Git 审批">
+      {trusted && (
+        <div className="gdb-trust-pill" role="status" title={SESSION_TRUST_HINT}>
+          <ShieldCheck size={12} />
+          <span>{SESSION_TRUST_LABEL}</span>
+          <button type="button" className="wrp-btn" disabled={revoking || snapshot.readOnly} onClick={() => void revoke()}>
+            {revoking ? <LoadingSpinner size={12} /> : null} 撤销信任
+          </button>
+        </div>
+      )}
+      {error && <p className="wrp-inline-error">{error}</p>}
+      {approvals.map((view) => (
+        <ApprovalCard key={view.id} scope={scope} view={view} readOnly={snapshot.readOnly} actions={actions} />
+      ))}
+    </section>
+  );
+}
+
+function ApprovalCard({ scope, view, readOnly, actions }: {
+  scope: GitScopeId;
+  view: GitDeliveryApprovalView;
+  readOnly: boolean;
+  actions: GitDeliveryActions;
+}) {
+  const [busy, setBusy] = useState<GitApprovalDecision | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (decision: GitApprovalDecision) => {
+    setBusy(decision);
+    setError(null);
+    const res = await actions.respondApproval(scope, view.id, decision);
+    setBusy(null);
+    if (res.ok) setOutcome(gitApprovalOutcomeText(res.outcome));
+    else setError(res.error);
+  };
+  const Icon = view.tool === 'GitCommit' ? GitCommitHorizontal : Upload;
+  return (
+    <div className="gdb-approval-card">
+      <div className="gdb-row">
+        <Icon size={13} />
+        <strong className="gdb-progress-label">{gitApprovalTitle(view)}</strong>
+        <span className="gdb-state is-warn">等待审批</span>
+      </div>
+      <GitApprovalFacts view={view} variant="panel" />
+      <div className="gdb-actions">
+        <button type="button" className="wrp-btn is-primary" disabled={busy !== null || readOnly} onClick={() => void run('allow-once')}>
+          {busy === 'allow-once' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS['allow-once']}
+        </button>
+        <button type="button" className="wrp-btn" disabled={busy !== null || readOnly} title={SESSION_TRUST_HINT} onClick={() => void run('allow-session')}>
+          {busy === 'allow-session' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS['allow-session']}
+        </button>
+        <button type="button" className="wrp-btn is-danger" disabled={busy !== null || readOnly} onClick={() => void run('deny')}>
+          {busy === 'deny' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS.deny}
+        </button>
+      </div>
       {outcome && <p className="gdb-outcome" role="status">{outcome}</p>}
       {error && <p className="wrp-inline-error">{error}</p>}
     </div>

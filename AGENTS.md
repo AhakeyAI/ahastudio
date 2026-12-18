@@ -127,7 +127,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `electron/git/git-{push,compare,merge,controlled-commit}.ts`; the unified cleanup proof is `git-merge-proof.ts`
   (re-exported from `agent-runtime/worktree.ts`). `workstream/workstream-git-delivery.ts` and
   `swarm/swarm-git-delivery.ts` bind host identity, durable stores, WriterFence and person-only takeover / resume;
-  nested Swarms share the owning Workstream record. Tests: `tests/git-m2-{policy,engine,regressions,runtime}.test.mjs`.
+  nested Swarms share the owning Workstream record. When only unverified isolation blocks a sub-agent's `GitCommit` / `GitPush`,
+  `git-delivery-approvals.ts` holds an in-memory person ASK approval (allow once / trust session / deny). Tests:
+  `tests/git-m2-{policy,engine,regressions,runtime,ask-approval}.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,

@@ -36,7 +36,7 @@ import {
 import type { PanelPreviewTarget } from '../lib/stage-preview';
 import type { GitBranchComparison, GitBranchInfo, GitStatusFileEntry, GitWorktreeEntry } from '../types';
 import { GitDeliveryChip, GitDeliverySettings, useGitDelivery } from './GitDeliverySettings';
-import { GitIntegrationBar, GitPendingBar } from './GitDeliveryBars';
+import { GitApprovalBar, GitIntegrationBar, GitPendingBar } from './GitDeliveryBars';
 import { IconButton } from './GitChangesPanel';
 import { previewKey } from './PanelPreview';
 import { LoadingSpinner } from './ui';
@@ -336,6 +336,7 @@ export function GitWorktreesPanel({
           onTakeoverInFlight={(value) => setTakeoverInFlightFor(scopeKey, value)}
         />
       )}
+      {delivery && snapshot && <GitApprovalBar key={scopeKey} scope={delivery.scope} snapshot={snapshot} />}
       {delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
 
       {configuring && (
