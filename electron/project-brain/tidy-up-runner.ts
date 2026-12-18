@@ -1,7 +1,7 @@
 // Ported in spirit from stablyai/orca (9632b2a32d1) src/main/bots/bot-memory-tidy-up-runner.ts — MIT.
 // See THIRD_PARTY_NOTICES.md.
 // Starts each project's scheduled tidy-up and the person's "立即整理": one run per project at a time
-// and one across the host, never while the machine sleeps. The reply is checked and written through
+// and at most two across the host (立即整理 first), never while the machine sleeps. The reply is checked and written through
 // the memory record, memory/ files first, as one History row whose Undo puts MEMORY.md back. Ten
 // failures in a row turn the schedule off for that project until the person turns it on again.
 import { join } from 'node:path'
@@ -15,6 +15,7 @@ import {
   tidyUpChangeCount, tidyUpDue, tidyUpState, type TidyUpChat, type TidyUpMemoryFile, type TidyUpSetting, type TidyUpState,
   type TidyUpSummary,
 } from './tidy-up.js'
+import { TidyUpSlots, type TidyUpTurn } from './tidy-up-slots.js'
 
 const MAX_RUNS = 30
 
@@ -36,6 +37,13 @@ export interface TidyUpRunnerDeps {
   now?: () => number
   changed?: (key: string) => void
   applied?: (key: string, summary: TidyUpSummary) => void
+  /** Runs at once across projects (default `TIDY_UP_CONCURRENCY`). */
+  concurrency?: number
+  /** Salvage: which status lines stay (the person's decisions), and where the moved ones are noted. */
+  salvage?: {
+    exempt: (key: string) => Promise<(text: string) => boolean>
+    recordMoved: (key: string, month: string, lines: readonly string[]) => Promise<void>
+  }
 }
 
 export type TidyUpView = {
@@ -47,8 +55,12 @@ export type TidyUpView = {
 }
 
 export class TidyUpRunner {
-  private readonly running = new Set<string>()
-  private queue: Promise<unknown> = Promise.resolve()
+  /** Projects with a run under way, waiting for a slot included. */
+  private readonly held = new Set<string>()
+  /** Projects whose run holds a slot. */
+  private readonly started = new Set<string>()
+  private readonly inflight = new Set<Promise<void>>()
+  private readonly slots: TidyUpSlots
   private ticking = false
   private closing = false
   private checkedAbandoned = false
@@ -59,6 +71,7 @@ export class TidyUpRunner {
 
   constructor(private readonly deps: TidyUpRunnerDeps) {
     this.now = deps.now ?? Date.now
+    this.slots = new TidyUpSlots(deps.concurrency)
   }
 
   private statePath(key: string) { return join(this.deps.memory.paths(key).folder, '..', 'tidy-up-state.json') }
@@ -86,7 +99,7 @@ export class TidyUpRunner {
     return {
       setting: this.deps.setting(),
       last: state.last ? { ...state.last, undone } : null,
-      running: this.running.has(key),
+      running: this.started.has(key) || this.slots.waitingNow(key),
       turnedOff: state.turnedOff ?? null,
       error: lastRun?.endedAt !== undefined ? lastRun.error ?? null : null,
     }
@@ -101,21 +114,29 @@ export class TidyUpRunner {
   /** The panel's "立即整理": a run now, on whatever is new; refused while the project is mid-turn. */
   async tidyNow(key: string): Promise<{ started: true } | { refused: 'running' | 'busy' | 'closing' }> {
     if (this.closing) return { refused: 'closing' }
-    if (this.running.has(key)) return { refused: 'running' }
+    if (this.held.has(key) && !this.slots.waiting(key)) return { refused: 'running' }
     if (await this.isBusy(key)) return { refused: 'busy' }
-    if (this.running.has(key)) return { refused: 'running' }
+    if (this.promoted(key)) return { started: true }
+    if (this.held.has(key)) return { refused: 'running' }
     void this.enqueue(key, 'now')
     return { started: true }
   }
 
-  /** Stops starting runs and cuts off the one in flight (recorded as unfinished); resolves once it
-   *  has ended, or after `waitMs`. */
+  /** Stops starting runs and cuts off those in flight (recorded as unfinished); resolves once they
+   *  have ended, or after `waitMs`. */
   close(waitMs = 5_000): Promise<void> {
     this.closing = true
     for (const controller of this.active) controller.abort()
     let timer: ReturnType<typeof setTimeout> | undefined
     const waited = new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); timer.unref?.() })
-    return Promise.race([this.queue.then(() => undefined, () => undefined), waited]).finally(() => clearTimeout(timer))
+    return Promise.race([Promise.allSettled([...this.inflight]).then(() => undefined), waited]).finally(() => clearTimeout(timer))
+  }
+
+  /** A scheduled run still waiting for a slot becomes a 立即整理: it goes next. */
+  private promoted(key: string) {
+    if (!this.slots.promote(key)) return false
+    this.deps.changed?.(key)
+    return true
   }
 
   private async isBusy(key: string) {
@@ -132,12 +153,12 @@ export class TidyUpRunner {
       const setting = this.deps.setting()
       if (!setting.on) return
       for (const key of this.deps.projects()) {
-        if (this.running.has(key) || this.closing) continue
+        if (this.held.has(key) || this.closing) continue
         const state = await this.state(key)
         if (state.turnedOff || !tidyUpDue(state, this.now(), setting)) continue
         // A project mid-turn is tried again on a later tick of the same window.
         if (await this.isBusy(key)) continue
-        if (!this.running.has(key)) void this.enqueue(key, 'scheduled')
+        if (!this.held.has(key)) void this.enqueue(key, 'scheduled')
       }
     } finally {
       this.ticking = false
@@ -160,11 +181,22 @@ export class TidyUpRunner {
   }
 
   private enqueue(key: string, by: 'scheduled' | 'now') {
-    this.running.add(key)
+    this.held.add(key)
     this.deps.changed?.(key)
-    const run = this.queue.then(() => this.run(key, by)).catch(error => console.warn('[memory] tidy-up failed', error))
-      .finally(() => { this.running.delete(key); this.deps.changed?.(key) })
-    this.queue = run
+    const turn: TidyUpTurn = { now: by === 'now' }
+    const run: Promise<void> = this.slots.take(key, turn).then(async release => {
+      this.started.add(key)
+      this.deps.changed?.(key)
+      try {
+        // A scheduled run promoted while it waited runs as the person's 立即整理.
+        await this.run(key, turn.now ? 'now' : 'scheduled')
+      } finally {
+        this.started.delete(key)
+        release()
+      }
+    }).catch(error => console.warn('[memory] tidy-up failed', error))
+      .finally(() => { this.held.delete(key); this.inflight.delete(run); this.deps.changed?.(key) })
+    this.inflight.add(run)
     return run
   }
 
@@ -207,7 +239,8 @@ export class TidyUpRunner {
     let mode: 'draft' | 'ops' = 'draft'
     try {
       const { text: memory } = await this.deps.memory.read(key)
-      const format = tidyUpFormat({ memory, files: await this.readFiles(key), chats, today: memoryDate(new Date(this.now())) })
+      const exempt = await this.deps.salvage?.exempt(key).catch(() => undefined)
+      const format = tidyUpFormat({ memory, files: await this.readFiles(key), chats, today: memoryDate(new Date(this.now())), exempt })
       mode = format.mode
       const reply = await this.deps.run(format.prompt, controller.signal).catch((error: unknown) => {
         outcome = { error: controller.signal.aborted ? TIDY_UP_FAILURES.timedOut
@@ -216,7 +249,9 @@ export class TidyUpRunner {
       })
       if (reply !== null) {
         const paths = this.deps.memory.paths(key)
-        outcome = await format.apply({ record: this.deps.memory.record, fs: this.deps.memory.fs },
+        const salvage = this.deps.salvage
+        const moved = salvage ? (k: string, month: string, lines: readonly string[]) => salvage.recordMoved(k, month, lines) : undefined
+        outcome = await format.apply({ record: this.deps.memory.record, fs: this.deps.memory.fs, moved },
           { key, folder: paths.folder, file: paths.file, reply, signal: controller.signal })
       }
     } catch (error) {

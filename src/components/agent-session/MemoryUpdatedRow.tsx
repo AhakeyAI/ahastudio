@@ -7,9 +7,9 @@ import { memoryUpdatedRows, memoryUpdatedSummary } from '../../lib/memory-panel-
 import { openBrainPanel } from '../../lib/brain-panel-events';
 import './memory-receipt.css';
 
-const LABELS = { added: '新增', removed: '移出', noteChanged: '主题文件' } as const;
+const LABELS = { added: '新增', removed: '移出', noteChanged: '主题文件', restored: '放回', keptOut: '拦下' } as const;
 
-export function MemoryUpdatedRow({ note }: { note: { added: string[]; removed: string[]; topics: string[] } }) {
+export function MemoryUpdatedRow({ note }: { note: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] } }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="memory-receipt" data-asv-row>
@@ -22,7 +22,7 @@ export function MemoryUpdatedRow({ note }: { note: { added: string[]; removed: s
           {memoryUpdatedRows(note).map((row) => (
             <p key={row.key}>
               <span className="memory-receipt-label">{LABELS[row.change]}</span>
-              {row.change === 'removed' ? <s>{row.text}</s> : row.change === 'noteChanged' ? <code>{row.text}</code> : row.text}
+              {row.change === 'removed' || row.change === 'keptOut' ? <s>{row.text}</s> : row.change === 'noteChanged' ? <code>{row.text}</code> : row.text}
             </p>
           ))}
           <div className="memory-receipt-actions">

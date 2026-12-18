@@ -8,6 +8,7 @@ import type { MemoryProjects } from '../project-brain/memory-projects.js'
 import { MEMORY_NO_FACT } from '../project-brain/memory-quick-add.js'
 import { MemoryUndoRefused } from '../project-brain/memory-record.js'
 import { memoryReadPath } from '../project-brain/memory-topics.js'
+import type { MemorySalvage } from '../project-brain/memory-salvage-store.js'
 import type { TidyUpRunner } from '../project-brain/tidy-up-runner.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
@@ -30,6 +31,7 @@ const schemas = {
   open: z.strictObject({ target: target.nullable(), scope, topic: z.string().max(40).optional() }),
   tidyNow: z.strictObject({ target }),
   command: z.strictObject({ target, text: z.string().min(1).max(12000) }),
+  salvageAnswer: z.strictObject({ target, id, text: z.string().min(1).max(2000) }),
 }
 
 const ERRORS: Record<string, string> = {
@@ -41,6 +43,8 @@ const ERRORS: Record<string, string> = {
   memory_unreadable: '无法读取记忆文件。',
   memory_no_repo: '当前目录不属于 Git 仓库，项目记忆不可用；跨项目偏好仍可使用。',
   memory_disabled: '自动记忆已在设置中关闭。',
+  memory_salvage_unreadable: '没看懂这个回复：请回复 all、none，或要放回的编号（如 1 3 5）。',
+  memory_salvage_gone: '这份提议已经过期或已回复，请刷新后再看。',
 }
 const message = (error: unknown) => {
   const code = error instanceof MemoryCredentialRejected ? 'memory_credential_rejected'
@@ -54,6 +58,7 @@ export interface MemoryIpcDeps extends BrainHostDeps {
   memory: AutoMemory
   projects: MemoryProjects
   tidyUp: TidyUpRunner
+  salvage?: Pick<MemorySalvage, 'view' | 'answer'>
   enabled: () => boolean
   changed: (key?: string) => void
 }
@@ -101,6 +106,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
         project: key ? await fileView(key) : null,
         user: await fileView(USER_MEMORY_KEY),
         tidyUp: key ? await deps.tidyUp.view(key) : null,
+        salvage: key && deps.salvage ? await deps.salvage.view(key) : null,
       },
     }
   })
@@ -147,6 +153,16 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
     const key = await keyOf(t, 'project')
     return deps.tidyUp.tidyNow(key)
   })
+  handle('memory:salvage-answer', schemas.salvageAnswer, async ({ target: t, id: proposalId, text }) => {
+    if (!deps.salvage) throw new Error('memory_salvage_gone')
+    if (!deps.enabled()) throw new Error('memory_disabled')
+    const key = await keyOf(t, 'project')
+    const answered = await deps.salvage.answer(key, proposalId, text)
+    if ('unreadable' in answered) throw new Error('memory_salvage_unreadable')
+    if ('gone' in answered) throw new Error('memory_salvage_gone')
+    deps.changed(key)
+    return { answered }
+  })
   handle('memory:command', schemas.command, async ({ target: t, text }) => {
     const body = text.trim().replace(/^\/(?:memory|brain)\b\s*/iu, '')
     const user = /^(?:me|全局)\b\s*/iu.exec(body)
@@ -184,6 +200,6 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
 
   return () => {
     for (const channel of ['memory:overview', 'memory:history', 'memory:quick-add', 'memory:edit', 'memory:forget', 'memory:undo',
-      'memory:open', 'memory:tidy-now', 'memory:command']) ipcMain.removeHandler(channel)
+      'memory:open', 'memory:tidy-now', 'memory:command', 'memory:salvage-answer']) ipcMain.removeHandler(channel)
   }
 }

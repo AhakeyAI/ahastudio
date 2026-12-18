@@ -3,6 +3,7 @@
 //   node scripts/project-brain-acceptance.mjs                 offline: real stdio MCP proxy, scripted tidy-ups
 //   node scripts/project-brain-acceptance.mjs --live codex    also a real CLI writing memory and a real tool-less tidy-up
 //   node scripts/project-brain-acceptance.mjs --live claude   (uses CLI quota)
+//   node scripts/project-brain-acceptance.mjs --live pi       tidy-ups only (no MCP write suite for Pi here)
 // Checks: writes take effect at once with no approval; protected lines (undated, Rule/Prefers/Decided) are never
 // removed by a model or a tidy-up; credentials never land on disk; one Undo reverts a whole tidy-up; the checkout
 // stays clean; Swarm members only read.
@@ -22,6 +23,7 @@ import { parseMemoryFacts } from '../dist-electron/project-brain/memory-lines.js
 import { MemoryProjects } from '../dist-electron/project-brain/memory-projects.js'
 import { MemorySessionSync } from '../dist-electron/project-brain/memory-session-sync.js'
 import { tidyUpFormat } from '../dist-electron/project-brain/tidy-up-apply.js'
+import { salvageCandidateTest } from '../dist-electron/project-brain/memory-salvage.js'
 import { runToollessTurn } from '../dist-electron/memory-tidy-up-cli.js'
 import { npmShimEntry, npmShimExecutable, resolveAgentCommand } from '../dist-electron/agent-drivers/agent-process.js'
 
@@ -37,7 +39,7 @@ function launcher(cli) {
 
 const argv = process.argv.slice(2)
 const live = argv.includes('--live') ? argv[argv.indexOf('--live') + 1] : null
-if (live && live !== 'codex' && live !== 'claude') throw new Error('--live expects codex or claude')
+if (live && live !== 'codex' && live !== 'claude' && live !== 'pi') throw new Error('--live expects codex, claude or pi')
 const run = promisify(execFile)
 const proxy = fileURLToPath(new URL('../dist-electron/agent-runtime/agent-mcp-server.cjs', import.meta.url))
 const report = []
@@ -282,27 +284,33 @@ async function liveTidyUpOps(cli) {
     writeFileSync(f.memory.paths(f.key).file, `# MEMORY\n\n${[...SEED,
       '- 2026-12-05 PR #4417 waiting on review round 2',
       '- 2026-12-06 TASK-12 in_progress, blocked on CI red',
+      '- 2026-12-06 用户决定 TASK-7 先等设计稿，PR #4420 waiting',
       '- 2026-12-07 Fact: 发布用 v* 标签触发 release.yml',
       '- 2026-12-08 Fact: 发布由 v* 标签触发 release.yml 工作流',
       ...filler].join('\n')}\n`)
     const before = f.facts()
     const { text } = await f.memory.read(f.key)
-    const format = tidyUpFormat({ memory: text, files: [], chats: [], today: '2026-12-15' })
+    const movedLines = []
+    const format = tidyUpFormat({ memory: text, files: [], chats: [], today: '2026-12-15', exempt: salvageCandidateTest([]) })
     assert.equal(format.mode, 'ops')
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 10 * 60_000)
     const started = Date.now()
     const reply = await runToollessTurn({ cli, prompt: format.prompt, signal: controller.signal }).finally(() => clearTimeout(timer))
     const paths = f.memory.paths(f.key)
-    const outcome = await format.apply({ record: f.memory.record, fs: f.memory.fs }, { key: f.key, folder: paths.folder, file: paths.file, reply })
+    const outcome = await format.apply({ record: f.memory.record, fs: f.memory.fs, moved: async (_key, _month, lines) => { movedLines.push(...lines) } },
+      { key: f.key, folder: paths.folder, file: paths.file, reply })
     assert.ok(!('error' in outcome), JSON.stringify(outcome))
+    // The person's decision stays put through the move; only lines the move took out are recorded for salvage.
+    const decisionKept = f.facts().some(t => t.includes('用户决定 TASK-7'))
+    assert.ok(movedLines.some(l => l.includes('PR #4417')) && !movedLines.some(l => l.includes('用户决定')), JSON.stringify(movedLines))
     const journal = join(paths.folder, 'memory', 'journal', '2026-12.md')
     const moved = existsSync(journal) && readFileSync(journal, 'utf8').includes('PR #4417')
     assert.ok(moved, 'status lines moved to the journal without a model')
     assert.ok(!f.facts().some(t => t.includes('PR #4417')))
     await checkTidyInvariants(f, before, `live-tidy-up-ops-${cli}`, {
       outcome: { merged: outcome.merged, moved: outcome.moved, filed: outcome.filed, skipped: outcome.skipped?.length ?? 0 },
-      statusMoved: moved, elapsedMs: Date.now() - started,
+      statusMoved: moved, decisionKept, salvageRecorded: movedLines.length, elapsedMs: Date.now() - started,
     })
   } finally { await f.close() }
 }
@@ -310,7 +318,7 @@ async function liveTidyUpOps(cli) {
 await offlineMcp()
 await offlineTidyUp()
 if (live) {
-  await liveWrite(live)
+  if (live !== 'pi') await liveWrite(live)
   await liveTidyUp(live)
   await liveTidyUpOps(live)
 }

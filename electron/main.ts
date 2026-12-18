@@ -456,6 +456,8 @@ app.whenReady().then(async () => {
     versionAtStart: (sessionId, key) => memorySync.versionAtStart(sessionId, key),
     selfChanged: (sessionId, key, change) => memorySync.selfChanged(sessionId, key, change),
     changed: (key) => notifyMemoryChanged(key),
+    noted: (sessionId, turnKey, note) => agentSessions.noteMemoryUpdate(sessionId, note, turnKey),
+    secrets: () => agentTokens.redactionSecrets(),
   });
   const workstreamService = workstreamStore ? new WorkstreamService({
     brainPrompt,
@@ -969,7 +971,7 @@ app.whenReady().then(async () => {
   agentSessionsIpcRef = agentSessionsIpc;
   const [
     { registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP },
-    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose },
+    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose }, { MemorySalvage }, { hostOwnerNames },
   ] = await Promise.all([
     import('./ipc/project-brain.js'),
     import('./project-brain/tidy-up-runner.js'),
@@ -979,6 +981,8 @@ app.whenReady().then(async () => {
     import('./project-brain/memory-watcher.js'),
     import('./project-brain/memory-journal.js'),
     import('./memory-journal-host.js'),
+    import('./project-brain/memory-salvage-store.js'),
+    import('./project-brain/memory-owner-names.js'),
   ]);
   const sendMemory = (channel: string, payload: unknown) => {
     const win = ipcCtx.liveWindow();
@@ -1058,9 +1062,17 @@ app.whenReady().then(async () => {
     const stored = swarmSettings().memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP;
     return { on: memoryEnabled() && stored.on, every: stored.every, at: stored.at };
   };
+  const memorySalvage = new MemorySalvage({
+    memory: autoMemory,
+    ownerNames: hostOwnerNames,
+    changed: (key) => notifyMemoryChanged(key),
+    secrets: () => agentTokens.redactionSecrets(),
+  });
+  const memoryProjectKeys = () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file));
   const memoryTidyUp = new TidyUpRunner({
     memory: autoMemory,
-    projects: () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file)),
+    projects: memoryProjectKeys,
+    salvage: { exempt: (key) => memorySalvage.exempt(key), recordMoved: (key, month, lines) => memorySalvage.recordMoved(key, month, lines) },
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
       sessions: () => agentSessions.list(), timeline: (id) => agentSessions.getTimeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
@@ -1076,7 +1088,11 @@ app.whenReady().then(async () => {
     changed: (key) => notifyMemoryChanged(key),
     applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
   });
-  const memoryTidyTimer = setInterval(() => { void memoryTidyUp.tick(); memoryWatcher.refresh(); }, 60_000);
+  const memoryTidyTimer = setInterval(() => {
+    void memoryTidyUp.tick();
+    if (memoryEnabled()) void memorySalvage.tick(memoryProjectKeys());
+    memoryWatcher.refresh();
+  }, 60_000);
   memoryTidyTimer.unref?.();
   let tidyWasOn = tidyUpSetting().on;
   const offMemorySettings = onOrchestrationSettingsChanged(() => {
@@ -1087,7 +1103,7 @@ app.whenReady().then(async () => {
     notifyMemoryChanged();
   });
   const disposeBrain = registerBrainIpc(ipcCtx, {
-    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, salvage: memorySalvage, enabled: memoryEnabled,
     changed: (key) => notifyMemoryChanged(key),
   });
   stopCodexWorkersOnQuit = () => {

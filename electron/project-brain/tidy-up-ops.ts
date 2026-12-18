@@ -250,13 +250,15 @@ export function isStatusLine(text: string): boolean {
 
 export const journalTopic = (today: string) => `journal/${today.slice(0, 7)}`
 
-/** Moves the dated status lines to this month's journal, word for word; null when there are none. */
-export function statusMigrationPlan(memory: string, today: string): TidyUpPlan | null {
+/** Moves the dated status lines to this month's journal, word for word; null when there are none. Undated lines
+ *  stay, as every tidy-up keeps them, and so does a line `exempt` reads as the person deciding: it
+ *  stays in MEMORY.md until the person or an agent retires it, so silence never loses a decision. */
+export function statusMigrationPlan(memory: string, today: string, exempt: (text: string) => boolean = () => false): TidyUpPlan | null {
   const snapshot = memorySnapshot(memory)
   const all = new Map<string, MemorySnapshotLine[]>()
   for (const line of snapshot) all.set(keyOf(line.raw), [...(all.get(keyOf(line.raw)) ?? []), line])
   const groups = [...all.values()].filter(group => group.length === 1 && group[0]!.fact.date !== null &&
-    isStatusLine(group[0]!.fact.text) && !secretish(group[0]!))
+    isStatusLine(group[0]!.fact.text) && !exempt(group[0]!.fact.text) && !secretish(group[0]!))
   const status = groups.map(group => group[0]!)
     .sort((a, b) => (a.fact.date ?? '').localeCompare(b.fact.date ?? '')).slice(0, STATUS_MIGRATION_MAX_LINES)
   if (status.length === 0) return null

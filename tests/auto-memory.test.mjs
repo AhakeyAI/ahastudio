@@ -14,9 +14,10 @@ const PROJECT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 
 function fixture(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'aha-auto-memory-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   let now = Date.parse('2026-12-15T10:00:00')
   const memory = new AutoMemory(root, { now: () => now, secrets: () => ['runtime-credential-xyz'], ...options })
+  // History rows are written in the background: let them land before the folder goes.
+  t.after(async () => { await memory.record.historySettled(); rmSync(root, { recursive: true, force: true }) })
   return { root, memory, file: memory.paths(PROJECT).file, advance: ms => { now += ms }, now: () => now }
 }
 
@@ -187,6 +188,7 @@ test('legacy brain.json is imported once into MEMORY.md and USER_MEMORY.md and n
   const fresh = new AutoMemory(root, { now: () => Date.now() })
   assert.deepEqual((await fresh.read(PROJECT)).facts, [])
   assert.equal(readFileSync(brain, 'utf8'), bytes)
+  await fresh.record.historySettled()
 })
 
 test('remember writes topic details to memory/<topic>.md, and search finds them with Han text', async t => {
@@ -213,10 +215,10 @@ test('an agent cannot forget a protected line by spelling it with a source mark 
 
 test('a re-added line is kept out only once the archive took it; the person\'s layer takes no topic files', async t => {
   const root = mkdtempSync(join(tmpdir(), 'aha-auto-memory-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   const { nodeMemoryFilesystem } = await import('../dist-electron/project-brain/memory-fs.js')
   const fs = { ...nodeMemoryFilesystem, makeDirectory: async path => { if (path.endsWith('memory')) throw new Error('disk full'); return nodeMemoryFilesystem.makeDirectory(path) } }
   const memory = new AutoMemory(root, { fs })
+  t.after(async () => { await memory.record.historySettled(); rmSync(root, { recursive: true, force: true }) })
   await memory.ensure(PROJECT)
   const line = `- ${new Date().toISOString().slice(0, 10)} Fact: PR #4417 waiting on review`
   memory.record.noted(PROJECT, { kind: 'tidy-up' }, { added: [], removed: [{ line, after: null }] })
@@ -402,4 +404,5 @@ test('P1-3: broken legacy brain.json retries import after repair without losing 
   rmSync(file)
   const third = new AutoMemory(root, { now: () => Date.parse('2026-12-16T11:00:00') })
   assert.deepEqual((await third.read(PROJECT)).facts, [])
+  await Promise.all([restarted.record.historySettled(), third.record.historySettled()])
 })

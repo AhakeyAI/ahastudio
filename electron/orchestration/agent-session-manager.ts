@@ -244,7 +244,7 @@ export interface AgentSessionManagerDependencies {
    * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
    * message starts, so work it queues runs ahead of that turn's own start.
    */
-  onTurnEnded?: (sessionId: string, turn: { origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void;
+  onTurnEnded?: (sessionId: string, turn: { key: string; origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void;
   /** Where sessions are kept across restarts; omitted keeps them in memory only. */
   storageFile?: () => string;
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
@@ -305,6 +305,11 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
  * Conversations a person drives directly. The
  * person in the session is the only writer and the only one who answers its approvals and questions.
  */
+function mergedLines(field: 'restored' | 'keptOut', previous: WorkerTimelineMemoryNote | undefined, note: WorkerTimelineMemoryNote) {
+  const lines = [...new Set([...(previous?.[field] ?? []), ...(note[field] ?? [])])];
+  return lines.length ? { [field]: lines } : {};
+}
+
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
   // Only the latest saved set retains detached archives. Session metadata is always read live.
@@ -667,22 +672,28 @@ export class AgentSessionManager {
     }
   }
 
-  /** The conversation changed its project memory in this turn: one collapsed receipt per turn, merged. */
-  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote) {
+  /** The conversation changed its project memory in this turn (or in the turn `turnKey`, already
+   *  ended, from its turn end): one collapsed receipt per turn, merged. */
+  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote, turnKey?: string) {
     const session = this.sessions.get(id);
-    const turn = session?.timeline.activeTurn;
+    const turn = turnKey ? session?.timeline.turnByKey(turnKey) : session?.timeline.activeTurn;
     if (!session || !turn) return;
     const noticeId = `memory:${turn.key}`;
     const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
-    const merged = {
+    const merged: WorkerTimelineMemoryNote = {
       // A line added then forgotten in the same turn (or the reverse) nets out of the receipt.
       added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
       removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
       topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+      ...mergedLines('restored', previous, note),
+      ...mergedLines('keptOut', previous, note),
     };
     const parts = [merged.added.length && `新增 ${merged.added.length} 条`, merged.removed.length && `移出 ${merged.removed.length} 条`,
-      merged.topics.length && `${merged.topics.length} 个主题文件`].filter(Boolean);
-    session.timeline.apply({ type: 'notice', id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+      merged.topics.length && `${merged.topics.length} 个主题文件`, merged.restored?.length && `放回 ${merged.restored.length} 条`,
+      merged.keptOut?.length && `拦下 ${merged.keptOut.length} 条`].filter(Boolean);
+    session.timeline.noticeOnTurn(turn.key, { id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+    // A receipt on an ended turn is saved now; a running turn's is saved with the turn.
+    if (turn.status !== 'running') this.sessionsChanged();
   }
 
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
@@ -1740,7 +1751,7 @@ export class AgentSessionManager {
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
         if (ended) {
           try {
-            this.deps.onTurnEnded?.(info.id, { origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
           } catch (error) {
             console.warn('[agent-session] turn end hook failed:', error);
           }

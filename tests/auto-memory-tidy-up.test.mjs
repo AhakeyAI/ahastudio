@@ -17,9 +17,10 @@ const DAY = 24 * 60 * 60 * 1000
 
 function fixture(t, lines) {
   const root = mkdtempSync(join(tmpdir(), 'aha-tidy-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
   let now = Date.parse('2026-12-15T10:00:00')
   const memory = new AutoMemory(root, { now: () => now })
+  // History rows are written in the background: let them land before the folder goes.
+  t.after(async () => { await memory.record.historySettled(); rmSync(root, { recursive: true, force: true }) })
   const file = memory.paths(PROJECT).file
   return { root, memory, file, now: () => now, advance: ms => { now += ms },
     seed: async () => { await memory.ensure(PROJECT); writeFileSync(file, `# MEMORY\n\n${lines.join('\n')}\n`) } }
