@@ -632,6 +632,15 @@ export interface VibeMeetApi {
     onExit: (cb: (e: { ptyId: string; exitCode: number | null }) => void) => () => void;
   };
 
+  /** Whole-Profile backup / restore and review of unknown external outcomes (P4, person only). */
+  profileBackup?: {
+    create: () => Promise<IpcResult<ProfileBackupSummary>>;
+    list: () => Promise<IpcResult<ProfileBackupSummary[]>>;
+    restore: (id: string) => Promise<IpcResult<{ scheduled: boolean }>>;
+    reviews: () => Promise<IpcResult<DeliveryReviewSummary[]>>;
+    resolveReview: (id: string, note?: string | null) => Promise<IpcResult<{ resolved: true }>>;
+  };
+
   workspaceState?: {
     get: () => Promise<{ ok: true; state: PersistedWorkspaceState | null } | { ok: false; error?: string }>;
     set: (state: PersistedWorkspaceState) => Promise<{ ok: boolean; error?: string }>;
@@ -1958,4 +1967,24 @@ declare global {
   interface Window {
     vibeMeet: VibeMeetApi;
   }
+}
+
+export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+export interface ProfileBackupSummary {
+  id: string;
+  createdAt: number;
+  complete: boolean;
+  assets: number;
+  missing: Array<{ kind: string; path: string; reason: string }>;
+}
+
+export interface DeliveryReviewSummary {
+  id: string;
+  kind: string;
+  workstreamId: string | null;
+  agentId: string | null;
+  target: string;
+  reason: string | null;
+  createdAt: number;
 }

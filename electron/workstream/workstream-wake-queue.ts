@@ -51,6 +51,8 @@ export interface WorkstreamWakeTargetDeps {
   /** Persists an over-budget wake batch to `system/overflow/<timestamp>-<agentId>.md` and returns its space path (§5.2.2). */
   persistOverflow?: (input: { workstreamId: string; agentId: string; content: string }) => Promise<string | null>;
   onFlushed?: (workstreamId: string, result: WakeFlushResult) => void;
+  /** The Orchestrator conversation's generation, recorded with each persisted delivery. */
+  generation?: (workstreamId: string) => string | null;
 }
 
 /**
@@ -69,6 +71,7 @@ export function workstreamWakeResolver(deps: WorkstreamWakeTargetDeps): (key: st
       isSuspended: () => deps.store.isWakeSuspended(workstreamId),
       isBusy: () => deps.isBusy(workstreamId),
       deliver: (prompt, events) => deps.deliverWake(workstreamId, prompt, events),
+      generation: () => deps.generation?.(workstreamId) ?? null,
       ...(deps.persistOverflow ? { persistOverflow: (content: string) => deps.persistOverflow!({ workstreamId, agentId, content }) } : {}),
       onUnknownOutcome: (reason) => {
         const orchestratorId = deps.store.getWorkstream(workstreamId)?.orchestratorAgentId;

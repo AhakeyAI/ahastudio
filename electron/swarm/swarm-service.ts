@@ -32,6 +32,7 @@ import {
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import type { OutboxOutcome, OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { newProjectGitDeliveryConfig, type DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
@@ -83,6 +84,8 @@ export type SwarmDriverLauncher = (spec: SwarmDriverLaunchSpec) => AgentSessionD
 
 export interface SwarmServiceDeps {
   brainPrompt?: BrainPromptLoader;
+  /** P4 outbox: member launches and turn dispatches are recorded before they start (the member id is its agent id). */
+  outbox?: OutboxPort;
   store: SwarmRepository;
   launchDriver: SwarmDriverLauncher;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
@@ -1197,8 +1200,34 @@ export class SwarmService {
         member.updatedAt = this.iso();
       });
     };
+    const turnKey = rt.turnKey;
+    const restoreWake = () => {
+      this.store.runMutation(() => {
+        member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
+      });
+    };
     const run = (async (): Promise<SteerMemberOutcome> => {
+      // The post, the receipt claim, the reservation and the steer intent are durable before the provider sees anything.
+      const outboxId = this.deps.outbox?.begin({ kind: 'cli-steer', agentId: member.id, target: `@${member.name} (${member.cliId})`,
+        dedupeKey: `${member.id}:${turnId}:${seq}:${randomUUID().slice(0, 8)}`, payload: { swarmId: session.id, turnId, seqs: [...included] } }) ?? null;
+      const settleSteer = (outcome: OutboxOutcome) => {
+        if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
+      };
+      try {
+        await this.store.flushDurable();
+      } catch (error) {
+        try { restoreWake(); } catch { /* store fenced: the wake is gone with it */ }
+        console.warn('[swarm] live steer not sent: could not persist its intent:', error);
+        return 'stopping';
+      }
+      if (this.runtime.get(member.id) !== rt || rt.turnKey !== turnKey || rt.stopping || this.disposed) {
+        settleSteer({ state: 'cancelled', reason: 'turn_changed_before_send' });
+        try { restoreWake(); } catch (mutationError) { console.warn('[swarm] could not restore the wake after a canceled steer:', mutationError); }
+        return 'turn_not_ready';
+      }
       const sent = await deliverSteer(rt.driver, turnId, payload);
+      settleSteer(sent.outcome === 'steered' ? { state: 'acked', externalRef: turnId }
+        : { state: sent.outcome === 'unknown' ? 'unknown' : 'failed', reason: sent.error });
       if (sent.outcome === 'unknown') {
         // It may already be in the turn: never re-deliver it (the drivers' no-auto-resend rule).
         try { markSeen(); } catch (mutationError) { console.warn('[swarm] could not record an unknown steer:', mutationError); }
@@ -1207,9 +1236,7 @@ export class SwarmService {
       }
       if (sent.outcome === 'rejected') {
         try {
-          this.store.runMutation(() => {
-            member.pendingWakeSeqs = [...new Set([...reserved, ...member.pendingWakeSeqs])].sort((a, b) => a - b);
-          });
+          restoreWake();
         } catch (mutationError) {
           console.warn('[swarm] could not restore the wake after a refused steer:', mutationError);
         }
@@ -1387,6 +1414,13 @@ export class SwarmService {
     let seqs: number[] = [];
     let failed = false;
     let retry = false;
+    let outboxId: string | null = null;
+    /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
+    let sent = false;
+    const settleOutbox = (outcome: OutboxOutcome) => {
+      if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
+      outboxId = null;
+    };
     try {
       await this.store.flushDurable();
       if (this.disposed || member.lastOutcomeUnknown || !this.store.canDispatch(session.id) ||
@@ -1443,6 +1477,9 @@ export class SwarmService {
       rt.needsPreamble = false;
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
+      // The dispatch intent commits with the working marker, before anything reaches the provider.
+      outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId: member.id, target: `@${member.name} (${member.cliId})`, dedupeKey: turnKey,
+        payload: { cliId: member.cliId, swarmId: session.id, seqs } }) ?? null;
       await this.store.flushDurable();
       rt.auditStart = await readTurnGitSnapshot(member.cwd);
       const exposure: BrainDelivery = {};
@@ -1451,8 +1488,12 @@ export class SwarmService {
         text: `${member.brief}\n${session.objective}`, budget: { kind: 'first' }, hasQuery: true,
       }) : '';
       if (this.disposed || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
-          this.store.getMember(memberId)?.state !== 'working') return;
+          this.store.getMember(memberId)?.state !== 'working') {
+        settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
+        return;
+      }
       if (this.runtimeIsStale(member, rt)) {
+        settleOutbox({ state: 'cancelled', reason: 'ceiling_changed_before_send' });
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
         this.store.runMutation(() => {
@@ -1466,8 +1507,13 @@ export class SwarmService {
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
       const correction = freshThread ? undefined : this.deps.brainPrompt?.correction?.(member.id);
       const settle = exposure.begin?.();
+      sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
+      const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
+      settleOutbox(delivery.status === 'accepted'
+        ? { state: 'acked', externalRef: typeof deliveredTurnId === 'string' ? deliveredTurnId : null }
+        : { state: delivery.status === 'unknown_acceptance' ? 'unknown' : 'failed', reason: delivery.reason });
       if (delivery.status === 'accepted') {
         correction?.accepted();
         // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
@@ -1490,9 +1536,15 @@ export class SwarmService {
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
+      // Thrown before the provider was called: the dispatch intent is canceled, never left "sending"
+      // (a restart would read it as unknown and lock the member), and the wake seqs stay pending.
+      if (!sent && outboxId) settleOutbox({ state: 'cancelled', reason: `failed_before_send: ${reason}`.slice(0, 500) });
       if (this.store.isReadOnly() || !this.store.getMember(memberId)) return;
+      const runtime = this.runtime.get(memberId);
+      if (!sent && runtime?.turnKey && seqs.length) runtime.turnKey = null;
       this.store.runMutation(() => {
         if (member.state !== 'killed') member.state = 'stopped';
+        if (!sent && seqs.length) member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
         member.lastError = reason;
       });
       this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);
@@ -1590,18 +1642,33 @@ export class SwarmService {
    */
   private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
     const developerInstructions = this.memberInstructions(session, member);
-    const started = await startAgentProcess<MemberRuntime>({
-      resumeId: member.providerSessionId,
-      launch: (resume) => this.launchMember(session, member, resume),
-      open: (rt, resume) => rt.driver.open({
-        cwd: member.cwd, model: member.model, effort: member.effort, policy: rt.policy, permission: rt.permission, network: rt.network,
-        executionScope: 'sandboxed-worker',
-        ...(resume ? { resumeSessionId: resume } : {}),
-        ...(developerInstructions ? { developerInstructions } : {}),
-      }),
-      stop: (rt) => (this.runtime.isCurrent(member.id, rt) ? this.stopRuntime(member.id) : Promise.resolve()),
-      mayRetry: () => !this.disposed && !this.gitHeld.has(member.id) && member.state !== 'killed' && !this.runtime.has(member.id),
-    });
+    // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
+    const launchId = this.deps.outbox?.begin({ kind: 'cli-launch', agentId: member.id, target: `@${member.name} (${member.cliId})`,
+      dedupeKey: `${member.id}:launch:${randomUUID().slice(0, 12)}`, payload: { cliId: member.cliId, swarmId: session.id, resume: Boolean(member.providerSessionId) } }) ?? null;
+    if (launchId) await this.store.flushDurable();
+    const settleLaunch = (outcome: OutboxOutcome) => {
+      if (launchId && !this.store.isReadOnly()) this.deps.outbox!.settle(launchId, outcome);
+    };
+    let started: Awaited<ReturnType<typeof startAgentProcess<MemberRuntime>>>;
+    try {
+      started = await startAgentProcess<MemberRuntime>({
+        resumeId: member.providerSessionId,
+        launch: (resume) => this.launchMember(session, member, resume),
+        open: (rt, resume) => rt.driver.open({
+          cwd: member.cwd, model: member.model, effort: member.effort, policy: rt.policy, permission: rt.permission, network: rt.network,
+          executionScope: 'sandboxed-worker',
+          ...(resume ? { resumeSessionId: resume } : {}),
+          ...(developerInstructions ? { developerInstructions } : {}),
+        }),
+        stop: (rt) => (this.runtime.isCurrent(member.id, rt) ? this.stopRuntime(member.id) : Promise.resolve()),
+        mayRetry: () => !this.disposed && !this.gitHeld.has(member.id) && member.state !== 'killed' && !this.runtime.has(member.id),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      settleLaunch(this.runtime.has(member.id) ? { state: 'unknown', reason } : { state: 'failed', reason });
+      throw error;
+    }
+    settleLaunch({ state: 'acked', externalRef: started.sessionId });
     if (started.resumed) started.rt.needsPreamble = false;
     else this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {

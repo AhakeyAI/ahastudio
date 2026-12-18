@@ -102,6 +102,24 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
   });
 }
 
+/**
+ * Re-attaches cursor callbacks to a persisted `@coordinator` post wake restored after a restart (P4):
+ * handing it over commits the cursor again, and a post the coordinator has since read is dropped.
+ * Returns undefined for wakes that are not Swarm posts.
+ */
+export function reviveCoordinatorWake(service: SwarmService, event: WakeEvent): WakeEvent | null | undefined {
+  const match = /^swarm:([^:]+):(\d+)$/.exec(event.dedupeKey ?? '');
+  if (!match) return undefined;
+  const swarmIdValue = match[1]!;
+  const seq = Number(match[2]);
+  const seen = () => {
+    const current = service.store.getSession(swarmIdValue);
+    return !current || (current.coordinatorSeenSeq ?? 0) >= seq;
+  };
+  if (seen()) return null;
+  return { ...event, consume: () => service.markCoordinatorSeen(swarmIdValue, seq), stale: seen };
+}
+
 const COORDINATOR_KEY_PREFIX = 'swarm-coordinator:';
 
 /** The wake-queue key of a plain conversation that coordinates a Swarm (one queue per conversation). */
@@ -118,6 +136,8 @@ export interface SwarmCoordinatorWakesDeps {
   wake: (sessionId: string, prompt: string) => Promise<WakeDeliveryResult>;
   /** Swarms whose coordinator is woken elsewhere (nested in a Workstream): skipped here. */
   isNested?: (swarmId: string) => boolean;
+  /** The bound conversation's generation, recorded with each persisted delivery. */
+  generation?: (sessionId: string) => string | null;
 }
 
 /**
@@ -145,6 +165,7 @@ export class SwarmCoordinatorWakes {
       isSuspended: () => false,
       isBusy: () => !this.deps.isIdle(sessionId),
       deliver: (prompt) => this.deps.wake(sessionId, prompt),
+      generation: () => this.deps.generation?.(sessionId) ?? null,
       // No overflow storage: posts are clipped above, and a batch keeps the pre-U3 (unbounded) size.
       maxEventBytes: MAX_WAKE_POST_CHARS * 4,
       maxBatchBytes: 1024 * 1024,
@@ -165,7 +186,7 @@ export class SwarmCoordinatorWakes {
       const stillCoordinating = this.deps.service.store.listSessions().some((s) => s.coordinatorSessionId === previous);
       if (!stillCoordinating) {
         const oldKey = swarmCoordinatorWakeKey(previous);
-        this.deps.queue.forget(oldKey);
+        this.deps.queue.forget(oldKey, 'coordinator_rebound');
         this.keys.delete(oldKey);
       }
     }

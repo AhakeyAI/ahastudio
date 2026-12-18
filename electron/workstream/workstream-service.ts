@@ -9,6 +9,7 @@ import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
 import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
+import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
   DEFAULT_SPACE_DOC_READ_MAX_BYTES,
@@ -98,6 +99,10 @@ export interface WorkstreamServiceDeps {
    * owns a private queue built from the wake options above.
    */
   wakeQueue?: SystemWakeQueue;
+  /** P4 outbox for sub-agent launches and turn dispatches (runtime.db). */
+  outbox?: OutboxPort;
+  /** The Orchestrator conversation's generation, recorded with each persisted wake delivery. */
+  orchestratorWakeGeneration?: (workstreamId: string, sessionId: string | null) => string | null;
   drainTimelines?: (workstreamId: string) => Promise<void>;
   cancelTimelineDetach?: (workstreamId: string) => void;
   assertDeletable?: (workstreamId: string) => void;
@@ -260,10 +265,12 @@ export class WorkstreamService {
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
       persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
+      generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
     this.runner = new WorkstreamAgentRunner({
       brainPrompt: deps.brainPrompt,
+      ...(deps.outbox ? { outbox: deps.outbox } : {}),
       store: this.store,
       launchDriver: deps.launchDriver,
       createWorktree: deps.createWorktree,
@@ -2012,7 +2019,7 @@ export class WorkstreamService {
     this.credentials.revokeWhere((record) => record.workstreamId === ws.id);
     this.orchestratorKeys.delete(ws.id);
     this.userKeys.delete(ws.id);
-    this.wakeQueue.forget(ws.id);
+    this.wakeQueue.forget(ws.id, 'workstream_deleted');
     this.rollover.forget(ws.id);
     this.tasks.invalidate(ws.id);
     if (this.space instanceof LocalSharedSpaceProvider) this.space.removeBodies(ws.id);

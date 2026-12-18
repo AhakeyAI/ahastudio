@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 /**
  * The one system-turn wake queue for every coordinating conversation (U3): Workstream Orchestrators
  * and plain conversations that coordinate a Swarm. One queue per wake target (a conversation), at
@@ -22,6 +24,8 @@ export const DEFAULT_WAKE_BATCH_MAX_BYTES = 16 * 1024;
 export const DEFAULT_WAKE_EVENT_MAX_BYTES = 4 * 1024;
 
 export interface WakeEvent {
+  /** Durable identity of the wake (assigned at enqueue; kept across a restart). */
+  id?: string;
   priority: WakePriority;
   kind: 'ask-user-answer' | 'ask-user-dismissed' | 'doc-comment' | 'agent-message' | 'task-in-review' | 'swarm-post' | 'automation-digest' | 'notice';
   /** One line (or a short block) the Orchestrator reads in the system turn. */
@@ -59,6 +63,8 @@ interface QueueState {
   inFlight: WakeEvent[] | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   overflowFailures: number;
+  /** An idle signal arrived while a delivery was in flight (its turn may have ended before the outcome was recorded). */
+  idleDuringDelivery: boolean;
 }
 
 /** Slices the leading UTF-8 prefix that fits within `maxBytes` without splitting code points. */
@@ -230,10 +236,43 @@ export interface WakeTarget {
   /** A batch may already be running (`unknown_acceptance`): the target pauses further system wakes (I4). */
   onUnknownOutcome?(reason: string): void;
   onFlushed?(result: WakeFlushResult): void;
+  /** The target conversation's current generation (process / provider thread), recorded with each delivery. */
+  generation?(): string | null;
   /** Budgets for a target without overflow storage, which clips its own events instead (default: the queue's). */
   maxBatchBytes?: number;
   maxEventBytes?: number;
 }
+
+/**
+ * Durable record of the queue (P4, `system_wakes` in runtime.db). `record` / `confirm` / `drop` stage
+ * into the producer's current runtime batch (same transaction as the change that caused the wake);
+ * `claim` commits before the target is called and `settle` commits what the target answered, so a
+ * crash in between is classified as an unknown outcome, never as "not sent".
+ */
+export interface WakeJournal {
+  record(key: string, event: WakeEvent): void;
+  claim(input: { key: string; deliveryId: string; ids: string[]; generation: string | null; leaseMs: number }): Promise<void>;
+  settle(input: { deliveryId: string; outcome: 'accepted' | 'not_accepted' | 'unknown'; reason?: string | null }): Promise<void>;
+  /** The turns the accepted wakes started have ended (the target is idle again). */
+  confirm(key: string): void;
+  drop(input: { key?: string; ids?: string[]; reason: string }): void;
+}
+
+/** A persisted wake to put back into the queue after a restart (no callbacks survive; revivers may add them). */
+export interface StoredWake {
+  id: string;
+  queueKey: string;
+  priority: WakePriority;
+  kind: WakeEvent['kind'];
+  text: string;
+  dedupeKey: string | null;
+}
+
+/** Re-attaches callbacks to a restored wake, or returns null to drop it (e.g. its source is gone). */
+export type WakeReviver = (key: string, event: WakeEvent) => WakeEvent | null | undefined;
+
+/** How long a claimed batch may stay unanswered before recovery treats it as possibly taken. */
+export const WAKE_CLAIM_LEASE_MS = 10 * 60 * 1000;
 
 /** Resolves a queue key to its target, or null when this resolver does not own the key. */
 export type WakeTargetResolver = (key: string) => WakeTarget | null;
@@ -244,6 +283,7 @@ export interface SystemWakeQueueOptions {
   maxEventBytes?: number;
   /** Delays between automatic retries after the overflow document could not be saved (default 2s, 4s, 8s). */
   overflowBackoffMs?: readonly number[];
+  journal?: WakeJournal;
 }
 
 /**
@@ -257,9 +297,67 @@ export interface SystemWakeQueueOptions {
 export class SystemWakeQueue {
   private readonly queues = new Map<string, QueueState>();
   private readonly resolvers = new Set<WakeTargetResolver>();
+  private readonly revivers = new Set<WakeReviver>();
   private closed = false;
+  private journal: WakeJournal | null;
 
-  constructor(private readonly opts: SystemWakeQueueOptions = {}) {}
+  constructor(private readonly opts: SystemWakeQueueOptions = {}) {
+    this.journal = opts.journal ?? null;
+  }
+
+  /** Persists every later enqueue, claim and outcome (the desktop attaches runtime.db once it is open). */
+  attachJournal(journal: WakeJournal | null): void {
+    this.journal = journal;
+  }
+
+  addReviver(revive: WakeReviver): () => void {
+    this.revivers.add(revive);
+    return () => { this.revivers.delete(revive); };
+  }
+
+  private journalCall(label: string, fn: (journal: WakeJournal) => void): void {
+    if (!this.journal) return;
+    try {
+      fn(this.journal);
+    } catch (error) {
+      console.warn(`[wake] journal ${label} failed:`, error);
+    }
+  }
+
+  /**
+   * Puts wakes that were persisted but never handed to a target back into the queue (after a restart).
+   * They are not recorded again; a reviver may re-attach callbacks or drop a wake whose source is gone.
+   */
+  restore(wakes: readonly StoredWake[]): number {
+    if (this.closed) return 0;
+    let restored = 0;
+    const touched = new Set<string>();
+    for (const wake of wakes) {
+      let event: WakeEvent | null = { id: wake.id, priority: wake.priority, kind: wake.kind, text: wake.text,
+        ...(wake.dedupeKey ? { dedupeKey: wake.dedupeKey } : {}) };
+      for (const revive of this.revivers) {
+        if (!event) break;
+        try {
+          const next: WakeEvent | null | undefined = revive(wake.queueKey, event);
+          if (next !== undefined) event = next;
+        } catch (error) {
+          console.warn('[wake] reviver failed:', error);
+        }
+      }
+      if (!event) {
+        this.journalCall('drop', (j) => j.drop({ ids: [wake.id], reason: 'source_gone' }));
+        continue;
+      }
+      const restoredEvent = event;
+      const state = this.state(wake.queueKey);
+      if (restoredEvent.dedupeKey && [...state.events, ...(state.inFlight ?? [])].some((e) => e.dedupeKey === restoredEvent.dedupeKey)) continue;
+      state.events.push(restoredEvent);
+      touched.add(wake.queueKey);
+      restored += 1;
+    }
+    for (const key of touched) this.schedule(key);
+    return restored;
+  }
 
   /** Registers how to reach some keys; returns the unregister function. */
   addResolver(resolve: WakeTargetResolver): () => void {
@@ -282,7 +380,7 @@ export class SystemWakeQueue {
   private state(key: string): QueueState {
     let state = this.queues.get(key);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0 };
+      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0, idleDuringDelivery: false };
       this.queues.set(key, state);
     }
     return state;
@@ -292,7 +390,9 @@ export class SystemWakeQueue {
     if (this.closed) return false;
     const state = this.state(key);
     if (event.dedupeKey && [...state.events, ...(state.inFlight ?? [])].some((e) => e.dedupeKey === event.dedupeKey)) return false;
+    event.id ??= randomUUID();
     state.events.push(event);
+    this.journalCall('record', (j) => j.record(key, event));
     this.schedule(key);
     return true;
   }
@@ -324,6 +424,15 @@ export class SystemWakeQueue {
 
   /** The target became idle (or its unknown outcome was cleared): deliver what is waiting. */
   notifySessionIdle(key: string): void {
+    if (!this.closed && this.journal) {
+      const target = this.target(key);
+      if (target && !target.isBusy()) {
+        this.journalCall('confirm', (j) => j.confirm(key));
+        // Remembered until the next delivery starts: an outcome recorded after this signal still confirms.
+        const live = this.queues.get(key);
+        if (live) live.idleDuringDelivery = true;
+      }
+    }
     const state = this.queues.get(key);
     if (this.closed || !state || state.events.length === 0 || state.inFlight || state.timer) return;
     void this.flush(key);
@@ -344,13 +453,17 @@ export class SystemWakeQueue {
     if (this.closed) return { status: 'closed' };
     const state = this.state(key);
     if (state.inFlight) return { status: 'in_flight' };
+    const stale: string[] = [];
     state.events = state.events.filter((event) => {
       try {
-        return !event.stale?.();
+        if (!event.stale?.()) return true;
+        if (event.id) stale.push(event.id);
+        return false;
       } catch {
         return true;
       }
     });
+    if (stale.length) this.journalCall('drop', (j) => j.drop({ ids: stale, reason: 'stale' }));
     if (state.events.length === 0) return { status: 'empty' };
     // Nobody can be reached under this key right now (e.g. the conversation went away): keep waiting.
     if (!target) return { status: 'busy' };
@@ -420,7 +533,22 @@ export class SystemWakeQueue {
       return { status: 'busy' };
     }
     const prompt = formatSystemWake(title, formattedEvents, state.events.length, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath, scope });
+    const deliveryId = randomUUID();
+    const journal = this.journal;
+    if (journal) {
+      // Durable before the target is called: from here a crash means "maybe taken", never "not sent".
+      try {
+        let generation: string | null = null;
+        try { generation = target.generation?.() ?? null; } catch { generation = null; }
+        await journal.claim({ key, deliveryId, ids: batch.flatMap((e) => (e.id ? [e.id] : [])), generation, leaseMs: WAKE_CLAIM_LEASE_MS });
+      } catch (error) {
+        state.inFlight = null;
+        state.events = [...batch, ...state.events];
+        return { status: 'not_accepted', events: batch.length, reason: `wake_journal_unavailable: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
     let delivery: WakeDeliveryResult;
+    state.idleDuringDelivery = false;
     try {
       delivery = await target.deliver(prompt, batch);
     } catch (error) {
@@ -428,14 +556,19 @@ export class SystemWakeQueue {
       delivery = (error as { status?: unknown } | null)?.status === 'not_accepted'
         ? { status: 'not_accepted', reason }
         : { status: 'unknown_acceptance', reason };
-    } finally {
-      state.inFlight = null;
     }
     if (delivery.status === 'not_accepted') {
-      // The provider never took it: keep the batch at the front for the next idle signal.
+      // The provider never took it: keep the batch at the front for the next idle signal. The batch
+      // stays in flight until its rows are queued again, so no second claim races the first one.
+      if (journal) {
+        await journal.settle({ deliveryId, outcome: 'not_accepted', reason: delivery.reason })
+          .catch((error) => console.warn('[wake] journal settle failed:', error));
+      }
+      state.inFlight = null;
       state.events = [...batch, ...state.events];
       return { status: 'not_accepted', events: batch.length, reason: delivery.reason };
     }
+    state.inFlight = null;
     for (const event of batch) {
       try {
         event.consume?.();
@@ -450,6 +583,16 @@ export class SystemWakeQueue {
       } catch (error) {
         console.warn('[wake] could not mark the target outcome unknown:', error);
       }
+    }
+    // The cursor commits and the I4 flag above share one runtime batch with this outcome.
+    if (journal) {
+      await journal.settle({ deliveryId, outcome: delivery.status === 'accepted' ? 'accepted' : 'unknown',
+        reason: delivery.status === 'accepted' ? null : delivery.reason }).catch((error) => console.warn('[wake] journal settle failed:', error));
+      // The turn may have ended before the outcome was recorded: its idle signal then confirmed nothing.
+      let idle = state.idleDuringDelivery;
+      try { idle ||= !target.isBusy(); } catch { /* keep the recorded signal */ }
+      state.idleDuringDelivery = false;
+      if (delivery.status === 'accepted' && idle && !this.closed) this.journalCall('confirm', (j) => j.confirm(key));
     }
     if (state.events.length > 0) this.schedule(key);
     return delivery.status === 'accepted'
@@ -482,8 +625,12 @@ export class SystemWakeQueue {
     };
   }
 
-  /** Drops every queued wake of a target that is gone and cancels its timers. */
-  forget(key: string): void {
+  /**
+   * Drops every queued wake of a target and cancels its timers. With a `reason` (the target is really
+   * gone) the persisted wakes are dropped too; without one (shutdown) they stay for the next start.
+   */
+  forget(key: string, reason?: string): void {
+    if (reason) this.journalCall('drop', (j) => j.drop({ key, reason }));
     const state = this.queues.get(key);
     if (!state) return;
     if (state.timer) clearTimeout(state.timer);

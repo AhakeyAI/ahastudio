@@ -37,6 +37,8 @@ import {
 } from './store.js';
 import { installWorkspaceState } from './persistence/workspace-state-store.js';
 import { openProfile } from './persistence/sqlite/client.js';
+import { applyPendingRestore, createProfileBackup, listBackups, prepareRestore, requestRestore, type BackupGeneration } from './persistence/profile-backup.js';
+import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
@@ -233,6 +235,9 @@ if (gotLock) {
 }
 
 async function startPreview() {
+  // A restore the person confirmed last time switches in by renames before anything opens the Profile.
+  const restore = await applyPendingRestore(join(previewRoot, 'profiles'));
+  if (restore.applied) console.info('[profile] restored backup generation', restore.generation, 'previous Profile kept at', restore.preservedAs);
   const profile = await openProfile(profileRoot);
   previewProfile = profile;
   if (quitting) return;
@@ -360,7 +365,9 @@ async function startPreview() {
   const { MEMORY_READ, MEMORY_WRITE_TOOLS, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
-  const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions, reviveCoordinatorWake } = await import('./swarm/swarm-coordinator.js');
+  // Late-bound: the conversation generation recorded with each persisted wake (AgentSessionManager is created further down).
+  let agentSessionGeneration: ((sessionId: string) => string | null) | null = null;
   const { SystemWakeQueue } = await import('./agent-runtime/wake-queue.js');
   // U3: one system-turn wake queue for every coordinating conversation (Orchestrators and Swarm coordinators).
   const systemWakes = new SystemWakeQueue();
@@ -422,6 +429,15 @@ async function startPreview() {
   } | null = null;
   const workstreamTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   const workstreamStore = new WorkstreamStore({ db: profile.orchestration, rootDir: () => profileRoot });
+  // P4: crash reconciliation of receipts, wakes and the outbox runs before any record is loaded into memory.
+  const { RuntimeDeliveryLedger } = await import('./workstream/runtime-delivery-ledger.js');
+  const deliveryLedger = new RuntimeDeliveryLedger(workstreamStore);
+  const deliveryReport = await deliveryLedger.recover();
+  if (deliveryReport.restored || deliveryReport.wakes.unknown.length || deliveryReport.outbox.unknown.length || deliveryReport.outbox.cancelled.length) {
+    console.info('[delivery] recovery', JSON.stringify(deliveryReport));
+  }
+  systemWakes.attachJournal(deliveryLedger.wakeJournal());
+  const stopReceiptRetention = deliveryLedger.startRetention();
   const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
     .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
   await workstreamStore.load({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
@@ -473,6 +489,8 @@ async function startPreview() {
     timelineHistory: subAgentTimelines,
     store: workstreamStore,
     wakeQueue: systemWakes,
+    outbox: deliveryLedger.outbox(),
+    orchestratorWakeGeneration: (_workstreamId, sessionId) => (sessionId ? agentSessionGeneration?.(sessionId) ?? null : null),
     endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
     tokens: agentTokens.scope('workstream'),
     // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
@@ -546,6 +564,7 @@ async function startPreview() {
   await swarmStore.hydrate();
   const swarmService = new SwarmService({
     brainPrompt,
+    outbox: deliveryLedger.outbox(),
     store: swarmStore,
     launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
@@ -577,6 +596,8 @@ async function startPreview() {
   }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
+  // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
+  controlPlane.useReceipts(deliveryLedger.receipts());
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
   controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
   // Plain conversations get project memory on its own plane, without any coordination tools.
@@ -731,6 +752,7 @@ async function startPreview() {
     },
     defaultWorkstreamId: () => workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId(),
   });
+  agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
   // A new plain-conversation Swarm belongs to the Workstream of the conversation that coordinates it.
   swarmOwnerSessions = (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
   workstreamSessions = {
@@ -768,6 +790,13 @@ async function startPreview() {
       for (const item of await swarmService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[swarm] Git delivery recovery', item);
     } catch (error) {
       console.warn('[git-delivery] restart reconciliation failed:', error);
+    }
+    // P4: verifiable intents (Shared Space, Git WAL) of an older run that their owners could not settle stay for review.
+    try {
+      const swept = await deliveryLedger.sweep();
+      if (swept.unknown.length) console.warn('[delivery] unverified side effects need review:', swept.unknown);
+    } catch (error) {
+      console.warn('[delivery] sweep failed:', error);
     }
   })();
   /** I10: a session or Swarm owned by a newer-version (read-only) Workstream takes no writes or side effects. */
@@ -815,9 +844,16 @@ async function startPreview() {
     queue: systemWakes,
     isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSwarm(sessionId, prompt),
+    generation: (sessionId) => agentSessions.wakeGeneration(sessionId),
     // A Swarm nested in a Workstream wakes its Orchestrator under the Workstream's key (no double wake).
     isNested: (swarmId) => Boolean(workstreamService?.bridge.workstreamForSwarm(swarmId)),
   });
+  // Persisted wakes never handed over before the last exit go back into the queue (callbacks re-attached),
+  // only now that every wake target (Orchestrator sessions, Swarm coordinators) is wired and rebound: a
+  // restored P0 wake that found no target would wait for an idle signal that may never come.
+  systemWakes.addReviver((_key, event) => reviveCoordinatorWake(swarmService, event));
+  const restoredWakes = systemWakes.restore(await deliveryLedger.pendingWakes());
+  if (restoredWakes) console.info(`[delivery] ${restoredWakes} queued system wake(s) restored`);
   /** Creates a Swarm for a main conversation and binds the conversation as its coordinator. */
   const createBoundSwarm = async (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }, opts: { midTurn: boolean }) => {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
@@ -1005,7 +1041,54 @@ async function startPreview() {
     ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
     changed: (key) => notifyMemoryChanged(key),
   });
+  const profilesRoot = join(previewRoot, 'profiles');
+  const backupsRoot = join(profileRoot, 'backups');
+  const summary = (g: BackupGeneration) => ({ id: g.id, createdAt: g.manifest.createdAt, complete: g.manifest.complete,
+    assets: g.manifest.assets.length, missing: g.manifest.missing });
+  const disposeProfileBackup = registerProfileBackupIpc({
+    isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+    create: async () => summary(await createProfileBackup(profile, {
+      profileRoot, backupsRoot,
+      // Pause new agent writes, then drain the runtime batch, history and memory before the worker copies both databases.
+      quiesce: async () => {
+        const release = controlPlane.hold();
+        try {
+          // Writes already executing finish (and commit) before the snapshot; new ones wait.
+          await controlPlane.drainWrites();
+          await workstreamStore.flushDurable();
+          await timelineJournal.flush();
+          await autoMemory.record.historySettled();
+        } catch (error) {
+          release();
+          throw error;
+        }
+        return release;
+      },
+    })),
+    list: async () => (await listBackups(backupsRoot)).map(summary),
+    restore: async (id) => {
+      const generation = (await listBackups(backupsRoot)).find((g) => g.id === id);
+      if (!generation) throw new Error('备份不存在');
+      const choice = await dialog.showMessageBox({
+        type: 'warning', buttons: ['恢复并重启', '取消'], defaultId: 1, cancelId: 1,
+        message: `恢复到 ${new Date(generation.manifest.createdAt).toLocaleString()} 的备份？`,
+        detail: '此后的所有改动不会出现在恢复后的工作区；当前工作区目录会原样保留（default.before-restore-*），不会删除。'
+          + '备份不包含 Git 工作树、仓库与各 CLI 自有的会话历史。恢复后不会自动重发任何未确认的外部调用，旧的一次性授权和整合进度需要重新确认。',
+      });
+      if (choice.response !== 0) return { scheduled: false };
+      const prepared = await prepareRestore({ generationDir: generation.dir, profilesRoot, openProfile });
+      requestRestore(profilesRoot, prepared);
+      app.relaunch();
+      app.quit();
+      return { scheduled: true };
+    },
+    reviews: async () => (await deliveryLedger.openReviews()).map((r) => ({ id: r.id, kind: r.kind, workstreamId: r.workstreamId,
+      agentId: r.agentId, target: r.target, reason: r.reason, createdAt: r.createdAt })),
+    resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
+  });
   stopPlatform = () => {
+    stopReceiptRetention();
+    disposeProfileBackup();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(memoryTidyTimer);

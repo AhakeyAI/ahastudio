@@ -1,4 +1,5 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import type { MutationReceiptPort } from '../agent-runtime/delivery-ports.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { SWARM_TOOL_DEFS } from './swarm-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -137,7 +138,16 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
     prefix: 'swarm',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: async (caller, tool, args, signal) => {
+    receiptScope: (caller) => caller.role === 'lobby' || !caller.swarmId
+      ? `swarm-lobby:${caller.sessionId ?? caller.name}`
+      : `swarm:${caller.swarmId}:${caller.memberId ?? caller.role}${caller.sessionId ? `:${caller.sessionId}` : ''}`,
+    isReadCall: (tool, args) => isSwarmReadCall(tool, args),
+    // Members, worktrees, processes and Git are external; posts and plans live in runtime.db.
+    durableClaim: (tool, args) => tool === 'start_swarm' || SWARM_GIT_TOOLS.has(tool)
+      || (tool === 'swarm' && ['add', 'kill'].includes(str(args.action) ?? ''))
+      // A live steer reaches the provider (driver.steer) mid-call.
+      || (tool === 'post_message' && args.steer === true),
+    dispatch: async (caller, tool, args, signal, ctx) => {
       const settleForRead = () => (service.store.settleForRead
         ? service.store.settleForRead()
         : service.store.flushDurable().catch(() => undefined));
@@ -148,9 +158,13 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
           persistCursor: !service.store.isReadOnly() && (!caller.swarmId || !service.store.isSessionReadOnly(caller.swarmId)),
         });
         if (readOnlyCall) await settleForRead();
-        else await service.store.flushDurable();
+        else {
+          ctx?.beforeCommit?.({ ok: true, result });
+          await service.store.flushDurable();
+        }
         return result;
       } catch (error) {
+        if (!readOnlyCall) ctx?.beforeCommit?.({ ok: false, error });
         await settleForRead();
         throw error;
       }
@@ -174,7 +188,8 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
 export class SwarmHttpServer {
   private readonly server = new AgentControlPlaneServer();
 
-  constructor(service: SwarmService) {
+  constructor(service: SwarmService, opts: { receipts?: MutationReceiptPort } = {}) {
+    if (opts.receipts) this.server.useReceipts(opts.receipts);
     this.server.mount(swarmControlMount(service));
   }
 

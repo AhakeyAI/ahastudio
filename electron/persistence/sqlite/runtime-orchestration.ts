@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { immediate } from './kernel.js';
 import { StorageError } from './errors.js';
+import { createDeliveryTables, deliveryRepository, verifyDeliveryTables } from './runtime-delivery.js';
 import { SHARED_SPACE_MAX_DOC_BYTES, sharedSpacePathProblem, sharedSpaceWorkstreamProblem } from '../shared-space-paths.js';
 
 // Worker-only repository for orchestration data in runtime.db: Workstreams, repo bindings, Swarms,
@@ -253,15 +254,19 @@ export function createOrchestrationTables(db: DatabaseSync, now = Date.now()) {
 
     CREATE TABLE mutation_receipts(caller_scope TEXT NOT NULL CHECK(length(caller_scope) BETWEEN 1 AND 200),
       mutation_id TEXT NOT NULL CHECK(length(mutation_id) BETWEEN 1 AND 200),
-      action TEXT NOT NULL, args_digest TEXT NOT NULL, result TEXT NOT NULL CHECK(json_valid(result)),
-      created_at INTEGER NOT NULL, PRIMARY KEY(caller_scope, mutation_id)) STRICT, WITHOUT ROWID;
-    CREATE INDEX receipts_age ON mutation_receipts(created_at);
+      action TEXT NOT NULL CHECK(length(action) BETWEEN 1 AND 200), args_digest TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','completed','failed')), result TEXT CHECK(result IS NULL OR json_valid(result)),
+      created_at INTEGER NOT NULL, settled_at INTEGER,
+      CHECK((state='pending') = (result IS NULL)), CHECK((state='pending') = (settled_at IS NULL)),
+      PRIMARY KEY(caller_scope, mutation_id)) STRICT, WITHOUT ROWID;
+    CREATE INDEX receipts_age ON mutation_receipts(state, created_at);
 
     CREATE TABLE domain_revisions(domain TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 1)) STRICT, WITHOUT ROWID;
   `);
   db.prepare(`INSERT INTO workstreams(id,title,is_default,status,created_at,updated_at) VALUES (?,?,1,'active',?,?)`)
     .run(DEFAULT_WORKSTREAM_ID, '未分类 Workstream', now, now);
   db.prepare('INSERT INTO workstream_app_meta VALUES (1,NULL,1,?)').run(now);
+  createDeliveryTables(db);
 }
 
 export const ORCHESTRATION_TABLES = ['workstreams', 'workstream_app_meta', 'workstream_repos', 'swarms', 'workstream_agents',
@@ -285,6 +290,7 @@ export function verifyOrchestrationTables(db: DatabaseSync) {
     throw new StorageError('INCOMPATIBLE', 'Pre-release runtime layout; create a new test profile');
   }
   if (!db.prepare('SELECT 1 FROM workstream_app_meta WHERE singleton=1').get()) throw new StorageError('CORRUPT', 'Workstream metadata missing');
+  verifyDeliveryTables(db);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -498,17 +504,19 @@ export function orchestrationRepository(db: DatabaseSync) {
         text(mutation.id, 'mutation id', 200);
         const { mutation: _m, at: _at, ...args } = input as Json;
         digest = createHash('sha256').update(canonical(args)).digest('hex');
-        const prior = sql('SELECT action,args_digest,result FROM mutation_receipts WHERE caller_scope=? AND mutation_id=?')
+        const prior = sql('SELECT action,args_digest,state,result FROM mutation_receipts WHERE caller_scope=? AND mutation_id=?')
           .get(mutation.scope, mutation.id);
         if (prior) {
           if (prior.action !== action || prior.args_digest !== digest) conflict('Mutation ID reused with different arguments');
+          if (prior.state !== 'completed') conflict('Mutation outcome is unknown or failed; it is never re-executed');
           return { ...parse<T>(prior.result), replayed: true as const };
         }
       }
       const result = body();
       if (mutation) {
-        sql('INSERT INTO mutation_receipts VALUES (?,?,?,?,?,?)')
-          .run(mutation.scope, mutation.id, action, digest, JSON.stringify(result), input.at ?? Date.now());
+        const at = input.at ?? Date.now();
+        sql(`INSERT INTO mutation_receipts(caller_scope,mutation_id,action,args_digest,state,result,created_at,settled_at)
+          VALUES (?,?,?,?,'completed',?,?,?)`).run(mutation.scope, mutation.id, action, digest, JSON.stringify(result), at, at);
       }
       return result;
     });
@@ -1521,9 +1529,13 @@ export function orchestrationRepository(db: DatabaseSync) {
     },
 
     receipt({ scope, id }: Mutation) {
-      const row = sql('SELECT action,result,created_at FROM mutation_receipts WHERE caller_scope=? AND mutation_id=?').get(scope, id);
-      return row ? { action: String(row.action), result: parse<Json>(row.result), createdAt: num(row.created_at) } : null;
+      const row = sql('SELECT action,state,result,created_at FROM mutation_receipts WHERE caller_scope=? AND mutation_id=?').get(scope, id);
+      return row ? { action: String(row.action), state: String(row.state), result: parseOrNull<Json>(row.result), createdAt: num(row.created_at) } : null;
     },
+    ...deliveryRepository({
+      sql, tx: fn => (composing ? fn() : immediate(db, fn)), bump: id => bump(id),
+      appendBoard: (workstreamId, input, at) => appendBoard(workstreamId, input as BoardInput, at),
+    }),
   };
   return {
     ...api,
@@ -1550,7 +1562,7 @@ export function orchestrationRepository(db: DatabaseSync) {
 export type OrchestrationRepository = ReturnType<typeof orchestrationRepository>;
 export type RuntimeEdit = EditOf<Omit<OrchestrationRepository, 'commitRuntime'>>;
 type EditOf<T> = { [K in keyof T]: T[K] extends (arg: infer A) => unknown ? A extends { at: number } ?
-  K extends 'recoverRuntime' | 'observeSharedEdit' | 'beginSharedWrite' | 'finishSharedWrite' | 'abortSharedWrite' | 'deleteWorkstream' ? never :
+  K extends 'recoverRuntime' | 'recoverDelivery' | 'sweepDelivery' | 'resolveOutboxReview' | 'observeSharedEdit' | 'beginSharedWrite' | 'finishSharedWrite' | 'abortSharedWrite' | 'deleteWorkstream' ? never :
   { method: K; input: A; allocated?: number; cleared?: boolean } : never : never }[keyof T];
 export type OrchestrationCall = { [K in keyof OrchestrationRepository]: { method: K; args: Parameters<OrchestrationRepository[K]> } }[keyof OrchestrationRepository];
 export type OrchestrationState = { [K in keyof OrchestrationRepository]: (...args: Parameters<OrchestrationRepository[K]>) => Promise<ReturnType<OrchestrationRepository[K]>> };

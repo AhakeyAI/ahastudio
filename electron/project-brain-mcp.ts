@@ -169,12 +169,16 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
           return live
         } }
       },
-      async dispatch({ caller, current }, tool, args, signal) {
+      receiptScope: base.receiptScope ? (bound => base.receiptScope!(bound.caller)) : undefined,
+      isReadCall: (tool, args) => tool === MEMORY_READ || (!(tool in definitions) && (base.isReadCall?.(tool, args) ?? false)),
+      // Memory writes go to app-state.db and files: their receipt claim commits before they run.
+      durableClaim: (tool, args) => tool in definitions || (base.durableClaim?.(tool, args) ?? true),
+      async dispatch({ caller, current }, tool, args, signal, ctx) {
         if (tool in definitions) {
           try { return await dispatchTool(current(), tool, args) }
           catch { return { status: 'unavailable', notice: '当前会话不能使用项目记忆。' } }
         }
-        const result = await base.dispatch(caller, tool, args, signal)
+        const result = await base.dispatch(caller, tool, args, signal, ctx)
         if (tool !== '_context' || !deps.enabled()) return result
         let session: MemorySession
         try { session = resolve(current()) } catch { return result }
@@ -193,6 +197,7 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
       prefix: 'brain',
       toolPattern: /^_context$/,
       authenticate: token => tokens.lookup(token),
+      receiptScope: caller => `brain:${caller.brainSessionId}`,
       async dispatch(_caller, tool) {
         if (tool !== '_context') throw new Error('memory_tool_unknown')
         return { tools: [], toolDefs: [], errorFormat: 'json' }

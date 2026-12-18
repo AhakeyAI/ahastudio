@@ -1,4 +1,5 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import type { MutationReceiptPort } from '../agent-runtime/delivery-ports.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
@@ -10,6 +11,11 @@ import {
 } from './workstream-permissions.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { WorkstreamError } from './workstream-types.js';
+
+/** Tools whose effects reach outside runtime.db (processes, worktrees, files): their receipt claim commits first. */
+// InspectAgentOutcome runs Git across awaits: claiming first keeps the store's auto commit free meanwhile.
+const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
+  'SpaceDoc', 'StartTaskSwarm', 'InspectAgentOutcome']);
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(
@@ -68,7 +74,10 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
     prefix: 'workstream',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: async (caller, tool, args, signal) => {
+    receiptScope: (caller) => `workstream:${caller.workstreamId}:${caller.agentId ?? 'user'}`,
+    isReadCall: (tool, args) => isWorkstreamReadCall(tool, args),
+    durableClaim: (tool) => WORKSTREAM_EXTERNAL_TOOLS.has(tool) || WORKSTREAM_GIT_TOOLS.has(tool) || WORKSTREAM_SWARM_TOOLS.has(tool),
+    dispatch: async (caller, tool, args, signal, ctx) => {
       const settleForRead = () => (typeof service.store.settleForRead === 'function'
         ? service.store.settleForRead()
         : service.store.flushDurable().catch(() => undefined));
@@ -77,9 +86,14 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
       try {
         const result = await dispatchWorkstreamTool(service, caller, tool, args, signal);
         if (readOnlyCall) await settleForRead();
-        else await service.store.flushDurable();
+        else {
+          // A receipted call commits its receipt with this final batch (P4).
+          ctx?.beforeCommit?.({ ok: true, result });
+          await service.store.flushDurable();
+        }
         return result;
       } catch (error) {
+        if (!readOnlyCall) ctx?.beforeCommit?.({ ok: false, error });
         await settleForRead();
         throw error;
       }
@@ -111,7 +125,8 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
 export class WorkstreamHttpServer {
   private readonly server = new AgentControlPlaneServer();
 
-  constructor(service: WorkstreamService) {
+  constructor(service: WorkstreamService, opts: { receipts?: MutationReceiptPort } = {}) {
+    if (opts.receipts) this.server.useReceipts(opts.receipts);
     this.server.mount(workstreamControlMount(service));
   }
 

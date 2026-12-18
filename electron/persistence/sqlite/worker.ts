@@ -8,7 +8,7 @@ import { describeError } from './errors.js';
 export type Command = { type: 'open'; directory: string; restoreFrom?: string }
   | { type: 'application'; call: AppCall } | { type: 'runtime'; call: HistoryCall }
   | { type: 'orchestration'; call: OrchestrationCall }
-  | { type: 'snapshot'; destination: string } | { type: 'probe' } | { type: 'close' };
+  | { type: 'snapshot'; destination: string } | { type: 'snapshotReferences'; source: string } | { type: 'probe' } | { type: 'close' };
 const profile = new Profile();
 const port = parentPort;
 if (!port) throw new Error('SQLite worker requires parentPort');
@@ -17,6 +17,7 @@ function execute(cmd: Command) {
   switch (cmd.type) {
     case 'open': return profile.open(cmd.directory, cmd.restoreFrom);
     case 'snapshot': return profile.snapshot(cmd.destination);
+    case 'snapshotReferences': return profile.snapshotReferences(cmd.source);
     case 'application': return profile.application(cmd.call);
     case 'runtime': return profile.runtime(cmd.call);
     case 'orchestration': return profile.orchestrate(cmd.call);
