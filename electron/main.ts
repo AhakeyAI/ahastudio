@@ -734,9 +734,8 @@ app.whenReady().then(async () => {
     workstreamsEnabled: () => workstreamsEnabled,
     defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
     // A turn that edited its memory file with its own tools gets the record's turn end (put back, keep out, attribute).
-    onTurnEnded: (sessionId, turn) => {
-      if (memoryEnabled()) void memoryTurnEnd.end(sessionId, turn);
-    },
+    // Returned so the session's next turn reads memory only after it (bounded).
+    onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
   memoryTurnSince = (key) => {
@@ -1055,6 +1054,12 @@ app.whenReady().then(async () => {
         if (agent.status === 'running') cwds.add(agent.worktreePath ?? agent.cwd);
       }
     }
+    // With Workstreams off, Swarm members live only in the Swarm store (with them on, these are the agents above).
+    for (const session of swarmStore.listSessions()) {
+      for (const member of swarmStore.listMembers(session.id)) {
+        if (member.state === 'working') cwds.add(member.worktreePath ?? member.cwd);
+      }
+    }
     for (const cwd of cwds) if (await memoryProjects.bind(cwd, false).catch(() => null) === key) return true;
     return false;
   };
@@ -1114,7 +1119,7 @@ app.whenReady().then(async () => {
     offJournalTasks();
     swarmChangeListeners.delete(journalSwarmChange);
     // The run in flight is cut off first, so its History row (if any) is among those flushed.
-    const memoryFlushed = Promise.all([memoryTidyUp.close(), memoryJournal.settled()]).then(() => autoMemory.record.historySettled()).catch((error) => {
+    const memoryFlushed = Promise.all([memoryTidyUp.close(), memoryJournal.settled(), memorySalvage.settled()]).then(() => autoMemory.record.historySettled()).catch((error) => {
       console.warn('[memory] history did not settle before quit:', error);
     });
     clearInterval(swarmIdleSweep);

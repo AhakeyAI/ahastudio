@@ -29,7 +29,7 @@ const secretLine = ({ line, after }: MemoryLine) => looksSecret(line) || (after 
  *  `TIDY_UP_OPS_LINES`, the status move then ops on numbered lines. */
 export function tidyUpFormat(input: {
   memory: string; files: readonly TidyUpMemoryFile[]; chats: readonly TidyUpChat[]; today: string
-  /** Status lines the move leaves in MEMORY.md (the person's decisions). */
+  /** Lines the status move leaves in MEMORY.md and no op may touch (the person's decisions). */
   exempt?: (text: string) => boolean
 }) {
   const { memory, files, chats, today } = input
@@ -45,8 +45,8 @@ export function tidyUpFormat(input: {
   const shown = migration ? applyMemoryChange(memory, migration.change) : memory
   return {
     mode: 'ops' as const,
-    prompt: tidyUpOpsPrompt({ snapshot: memorySnapshot(shown), files, chats }),
-    apply: (deps: TidyUpApplyDeps, run: TidyUpRun) => applyTidyUpOps(deps, { ...run, memory: shown, today, migration }),
+    prompt: tidyUpOpsPrompt({ snapshot: memorySnapshot(shown), files, chats, keep: input.exempt }),
+    apply: (deps: TidyUpApplyDeps, run: TidyUpRun) => applyTidyUpOps(deps, { ...run, memory: shown, today, migration, exempt: input.exempt }),
   }
 }
 
@@ -63,9 +63,10 @@ export async function applyTidyUpDraft(deps: TidyUpApplyDeps, run: TidyUpRun & {
 
 /** Ops on `memory` (as the snapshot showed it, after `migration`), applied with the migration as one
  *  change. An unreadable reply applies only the migration. */
-export async function applyTidyUpOps(deps: TidyUpApplyDeps, run: TidyUpRun & { memory: string; today: string; migration: TidyUpPlan | null }): Promise<TidyUpOutcome> {
+export async function applyTidyUpOps(deps: TidyUpApplyDeps,
+  run: TidyUpRun & { memory: string; today: string; migration: TidyUpPlan | null; exempt?: (text: string) => boolean }): Promise<TidyUpOutcome> {
   const ops = parseTidyUpOps(run.reply)
-  const checked = ops ? checkTidyUpOps(run.memory, ops) : null
+  const checked = ops ? checkTidyUpOps(run.memory, ops, run.exempt) : null
   const asked = checked?.plan.change
   const realSkips = checked?.skipped.filter(why => !why.endsWith(TIDY_UP_KEEP_SKIP)) ?? []
   const failed = !checked ? TIDY_UP_FAILURES.noOps

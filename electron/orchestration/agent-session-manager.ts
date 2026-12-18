@@ -31,6 +31,17 @@ const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更�
  */
 const BRAIN_DISTILL_RATIO = 0.6;
 const BRAIN_DISTILL_RESET_RATIO = 0.4;
+/** How long a turn waits for the last turn's end hook before it reads memory anyway. */
+const TURN_END_WAIT_MS = 2_000;
+
+function settledWithin(done: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    const finish = () => { clearTimeout(timer); resolve(); };
+    done.then(finish, finish);
+  });
+}
 export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 MemoryRemember 各记一条，最多 3 条；没有就不要记。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
@@ -155,6 +166,8 @@ interface PendingRequest {
 interface Session {
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
+  /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
+  turnEnding?: Promise<unknown>;
   toolReloading?: boolean;
   info: AgentSessionInfo;
   driver: AgentSessionDriver | null;
@@ -244,7 +257,9 @@ export interface AgentSessionManagerDependencies {
    * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
    * message starts, so work it queues runs ahead of that turn's own start.
    */
-  onTurnEnded?: (sessionId: string, turn: { key: string; origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void;
+  /** A returned promise holds the session's next turn (up to `turnEndWaitMs`) before it reads memory. */
+  onTurnEnded?: (sessionId: string, turn: { key: string; origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void | Promise<unknown> | null;
+  turnEndWaitMs?: number;
   /** Where sessions are kept across restarts; omitted keeps them in memory only. */
   storageFile?: () => string;
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
@@ -769,17 +784,22 @@ export class AgentSessionManager {
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
-    if (budget && this.deps.brainPrompt) {
+    const brainPrompt = budget ? this.deps.brainPrompt : undefined;
+    // The last turn's memory turn end may still be writing the file this turn hears from and starts at (Orca's
+    // createBotTurnEndWait): wait for it, but never past the bound.
+    const ending = this.deps.brainPrompt ? session.turnEnding : undefined;
+    if ((budget && brainPrompt) || ending) {
       // Reserve the turn before the first await so permission changes abort cleanly before dispatch.
       const controller = new AbortController();
       const generation = session.generation;
       session.preparingBrain = controller;
       info.status = 'starting';
       this.sessionsChanged();
-      const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
+      if (ending) await settledWithin(ending, this.deps.turnEndWaitMs ?? TURN_END_WAIT_MS);
+      const prepared = budget && brainPrompt ? await loadBrainPrompt(brainPrompt, {
         target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, delivery: exposure,
         hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
-      });
+      }) : '';
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
           session.driver !== driver || !driver.alive || info.status !== 'starting') {
@@ -795,7 +815,7 @@ export class AgentSessionManager {
         return { status: 'not_accepted', reason };
       }
       memory = prepared;
-      loadedBrain = true;
+      loadedBrain = Boolean(budget && brainPrompt);
     }
     const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id);
     if (correction) memory = correction.text + memory;
@@ -1751,7 +1771,12 @@ export class AgentSessionManager {
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
         if (ended) {
           try {
-            this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            const ending = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            if (ending && typeof ending.then === 'function') {
+              session.turnEnding = ending;
+              const clear = () => { if (session.turnEnding === ending) session.turnEnding = undefined; };
+              ending.then(clear, clear);
+            }
           } catch (error) {
             console.warn('[agent-session] turn end hook failed:', error);
           }
