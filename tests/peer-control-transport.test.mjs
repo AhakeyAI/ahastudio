@@ -126,7 +126,8 @@ test('timeout reuses the original envelope and the receiver does not reapply a d
       revision: 1, status: 'offered', stopRequested: true, pendingFollowups: [] };
     enqueue('b', scope, 'dispatch.offer', {});
   });
-  await until(() => a.transport.data.tasks[taskId].status === 'rejected');
+  await until(() => a.transport.data.tasks[taskId].status === 'rejected' && !a.transport.data.peerOutbox.length);
+  assert.equal(restarted.transport.data.appliedSeq[JSON.stringify(['a', scope])], 2, 'stop follows retired offer');
   const count = applied;
   const late = { ...mail.at(-1), id: 'late', fromDeviceId: 'a', toDeviceId: 'b', scope, seq: 1,
     kind: 'dispatch.offer', payload: { taskId, attemptId, at: Date.now() } };

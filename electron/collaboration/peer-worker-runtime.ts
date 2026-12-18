@@ -81,8 +81,10 @@ export function applyPeerWorkerRuntime(draft: PeerControlState, envelope: PeerEn
           row.questions.some(q => !record(q) || typeof q.id !== 'string' || typeof q.prompt !== 'string' ||
             typeof q.header !== 'string' || !Array.isArray(q.options) ||
             q.options.some(option => !record(option) || typeof option.label !== 'string' || typeof option.description !== 'string')))) return false;
-    state.approvals = payload.approvals;
-    state.questions = payload.questions;
+    // Expiry is measured on receipt. Never compare clocks across devices.
+    const createdAt = new Date().toISOString();
+    state.approvals = payload.approvals.map(row => ({ ...row, createdAt }));
+    state.questions = payload.questions.map(row => ({ ...row, createdAt }));
   } else if (kind === 'worker.runtime.reply') {
     const reply = payload.reply;
     if (!isRuntimeReply(reply) || task.releaseRequested || task.stopRequested) return false;

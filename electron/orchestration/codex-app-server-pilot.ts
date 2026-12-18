@@ -782,7 +782,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       return own ? { ...own, networkAccess: networkAccess || own.networkAccess } : undefined;
     }
     // Workers stay pinned to their own bare workspace; direct ask keeps its explicit sandbox too.
-    return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: this.remote, excludeSlashTmp: this.remote };
   }
 
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */

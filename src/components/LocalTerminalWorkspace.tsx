@@ -188,7 +188,9 @@ export function LocalTerminalWorkspace({
   const { pickCwd, pickerModal } = usePickCwd();
   const [reviewRoots, setReviewRoot] = useState<string[]>([]);
   useEffect(() => {
-    void window.vibeMeet?.collaboration?.reviewRoot?.().then(setReviewRoot).catch(() => {});
+    void window.vibeMeet?.collaboration?.reviewRoot?.().then(roots => {
+      if (Array.isArray(roots)) setReviewRoot(roots.filter(root => typeof root === 'string'));
+    }).catch(() => {});
   }, []);
   const isReview = (path: string) => reviewRoots.some(reviewRoot => isSamePath(path.replace(/[\\/][a-f0-9]{20}$/i, ''), reviewRoot)
     && !isSamePath(path, reviewRoot));

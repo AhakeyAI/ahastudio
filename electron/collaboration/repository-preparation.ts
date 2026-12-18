@@ -100,7 +100,7 @@ export type RepositoryClone = (canonicalUrl: string, checkout: string, cwd: stri
   ReturnType<typeof runNetworkGitCommand>;
 
 export const cloneRepository: RepositoryClone = (canonicalUrl, checkout, cwd, signal) =>
-  runNetworkGitCommand(['clone', '--', canonicalUrl, checkout], {
+  runNetworkGitCommand(['-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', 'clone', '-o', 'origin', '--template=', '--no-recurse-submodules', '--', canonicalUrl, checkout], {
     cwd, timeoutMs: 600_000, signal,
     beforeRetry: async () => {
       const stage = dirname(checkout);
@@ -113,7 +113,7 @@ export const cloneRepository: RepositoryClone = (canonicalUrl, checkout, cwd, si
 
 export async function prepareRepositoryDirectory(input: {
   project: HubEntity;
-  directory: string;
+  directory: string | ((claim: boolean) => string);
   operationId: string;
   gitHubCli: GitHubCli;
   clone: RepositoryClone;
@@ -121,9 +121,16 @@ export async function prepareRepositoryDirectory(input: {
   current(): void;
   recordStage(path: string): Promise<void>;
 }): Promise<string> {
-  const { project, directory, operationId, gitHubCli, current, recordStage } = input;
+  const { project, operationId, gitHubCli, current, recordStage } = input;
   const repository = await verifiedPrivateRepository(project, gitHubCli, input.signal);
   current();
+  const directory = typeof input.directory === 'function' ? input.directory(false) : input.directory;
+  const claim = () => {
+    current();
+    if (typeof input.directory === 'function' && input.directory(true) !== directory) {
+      throw new Error('托管目录已变化。');
+    }
+  };
   const parent = join(directory, repository.owner);
   const target = join(parent, repository.repo);
   if (!validateLocalDirectoryPath(target) || /\.$/.test(repository.repo)) {
@@ -146,6 +153,7 @@ export async function prepareRepositoryDirectory(input: {
       if (JSON.stringify(saved.repositoryIdentity) !== JSON.stringify(mount.repositoryIdentity)) {
         throw new Error('Repository marker differs from the Git history');
       }
+      claim();
       return target;
     } catch {
       throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在，且无法验证为 AhaStation 托管仓库。');
@@ -172,7 +180,7 @@ export async function prepareRepositoryDirectory(input: {
     await writeFile(join(mount.commonDirectory, markerName), JSON.stringify({ repositoryIdentity: mount.repositoryIdentity }), { flag: 'wx', mode: 0o600 });
     await checkPlainDirectory(dirname(target));
     if (await entry(target)) throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在。');
-    current();
+    claim();
     try { await rename(checkout, target); }
     catch (error) {
       if (await entry(target)) throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在。');

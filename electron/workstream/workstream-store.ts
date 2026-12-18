@@ -480,6 +480,11 @@ export class WorkstreamStore {
         anyChanged = true;
       }
       for (const agent of state.agents.values()) {
+        if (agent.remoteDeviceId && !agent.remoteTaskId && !agent.lastError) {
+          agent.lastError = '远端派发被中断，请核对跨设备任务。';
+          agent.status = 'idle';
+          anyChanged = true;
+        }
         if (agent.remoteDeviceId || agent.remoteTaskId) continue;
         let changed = false;
         if (agent.status === 'running') {

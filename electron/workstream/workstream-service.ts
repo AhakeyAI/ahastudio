@@ -335,12 +335,23 @@ export class WorkstreamService {
     for (const ws of this.store.listWorkstreams()) {
       if (this.store.isWorkstreamReadOnly(ws.id)) continue;
       for (const agent of this.store.listAgents(ws.id)) {
-        if (agent.role === 'swarm-member' || !agent.remoteTaskId) continue;
+        if (agent.role === 'swarm-member') continue;
+        if (!agent.remoteTaskId && agent.remoteDeviceId && agent.lastError) {
+          const remoteTaskId = this.deps.remote.findDispatch?.(agent.id, agent.remoteDeviceId);
+          if (remoteTaskId) this.store.updateAgent(ws.id, agent.id, { remoteTaskId });
+        }
+        if (!agent.remoteTaskId) continue;
         const state = this.deps.remote.status(agent.remoteTaskId);
         if (agent.remotePermissionRevoked && state.status && !state.stopRequested && !remoteExited(this.deps.remote, agent.remoteTaskId)) {
           void this.deps.remote.operate(agent.remoteTaskId, 'stop').catch(error => console.warn('[workstream] Remote stop failed', error));
         }
-        if (!state.status || ws.status === 'archived' || agent.archived || agent.remotePermissionRevoked) continue;
+        if (!state.status || ws.status === 'archived' || agent.archived) continue;
+        if (agent.remotePermissionRevoked) {
+          if (agent.status !== 'idle' && remoteExited(this.deps.remote, agent.remoteTaskId)) {
+            this.store.updateAgent(ws.id, agent.id, { status: 'idle' });
+          }
+          continue;
+        }
         const key = state.receiptKey;
         const taskId = agent.remoteTaskId;
         if (key && !agent.remoteReceiptKeys?.includes(key)) {
@@ -1123,6 +1134,9 @@ export class WorkstreamService {
   private async stopAgentWriter(agent: WorkstreamAgent) {
     if (agent.remoteTaskId) return stopRemoteWriter(this.deps.remote, agent.remoteTaskId);
     if (agent.remoteDeviceId) {
+      const task = this.deps.remote?.findDispatch?.(agent.id, agent.remoteDeviceId);
+      if (task === null) throw new WorkstreamError('operation_rejected', '请连接原协作账号核对中断的派发。');
+      if (task) return stopRemoteWriter(this.deps.remote, task);
       if (!agent.lastError) throw new WorkstreamError('operation_rejected', '远端派发尚未确认，请稍后重试。');
       return;
     }

@@ -84,7 +84,7 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
       poll = setInterval(() => {
         if (Date.now() - Math.max(started, samples.get(key)?.at ?? 0) > 7_000) setUnsupported(key);
         void collaboration?.latestDeviceMetrics(key).then(sample => {
-          if (sample) update(sample.snapshot, sample.receivedAt);
+          if (sample?.snapshot && Number.isFinite(sample.receivedAt)) update(sample.snapshot, sample.receivedAt);
         }).catch(() => {});
       }, 700);
     };
@@ -101,7 +101,7 @@ export function RunningDeviceResources({ win, ended, ptyId, remoteTaskId }: { wi
 
   useEffect(() => {
     applyWatch.current();
-  }, [attemptId, dispatchId, expanded, key, paused, targetId]);
+  }, [attemptId, dispatchId, expanded, key, paused, targetId, remote?.status]);
 
   const history = samples.get(key);
   const deviceName = remote ? remote.deviceName === key ? '远端设备' : remote.deviceName : machineName;

@@ -16,7 +16,7 @@ export function isGitAuthenticationError(stderr: string): boolean {
 
 let cachedGitBinary: string | null | undefined;
 
-function getGitBinary(): string {
+export function getGitBinary(): string {
   if (cachedGitBinary === undefined) {
     cachedGitBinary = resolveBinaryFromPath('git');
   }

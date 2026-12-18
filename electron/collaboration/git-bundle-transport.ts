@@ -216,6 +216,8 @@ export class GitBundleTransport {
     }
   }
 
+  private readonly applying = new Map<string, Promise<void>>();
+
   accept(envelope: PeerEnvelope) {
     const { kind, payload, fromDeviceId: peer } = envelope;
     if (this.stop.signal.aborted || !envelope.scope.startsWith('project:') || !payload ||
@@ -282,9 +284,17 @@ export class GitBundleTransport {
           clearInterval(timer);
         }
       }
-      if (!target.mounted) await target.validate?.();
-      await receiveGitBundle(bytes, manifest, target.identity, target.path, target.mounted, target.current, target.validate);
-      target.mountedNow?.();
+      const prior = this.applying.get(spec.projectId) ?? Promise.resolve();
+      const apply = prior.catch(() => {}).then(async () => {
+        const live = await this.wire.target(peer, spec);
+        if (!live?.current() || live.path !== target.path || !target.current()) throw new Error('Git bundle 目标已变化。');
+        if (!live.mounted) await live.validate?.();
+        await receiveGitBundle(bytes, manifest, live.identity, live.path, live.mounted, live.current, live.validate);
+        live.mountedNow?.();
+      });
+      this.applying.set(spec.projectId, apply);
+      try { await apply; }
+      finally { if (this.applying.get(spec.projectId) === apply) this.applying.delete(spec.projectId); }
       if (manifest.route === 'relay') await this.wire.burn(id).catch(() => {});
       await ack('applied');
     })().catch(() => ack('failed').catch(() => {})).finally(() => { if (this.receiving.get(id) === job) this.receiving.delete(id); });

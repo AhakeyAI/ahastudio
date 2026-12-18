@@ -119,9 +119,17 @@ export function AgentSessionView({
   );
   const activeTurn = activeTimelineTurn(timeline);
   const running = Boolean(activeTurn);
-  const alive = remote ? !remote.ended && remote.view?.active === true : info?.status === 'idle' || info?.status === 'running' || resumable;
+  const alive = remote ? !remote.ended && !remote.error && remote.view?.active === true : info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
-  const approvals = useShallowStableArray(useMemo(() => pendingApprovals(timeline), [timeline]));
+  const approvals = useShallowStableArray(useMemo(() => {
+    if (!remote) return pendingApprovals(timeline);
+    if (!alive) return [];
+    return (remote.view?.approvals ?? []).map(row => ({
+      kind: 'approval' as const, id: row.approvalId, approvalId: row.approvalId, status: 'pending' as const,
+      method: row.eventName || row.toolName, tool: row.toolName, input: row.toolInput ?? '',
+      reason: row.message ?? null, resolution: null, startedAt: null, completedAt: null,
+    }));
+  }, [timeline, remote, alive]));
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
@@ -189,7 +197,7 @@ export function AgentSessionView({
   const session = useMemo(() => ({
     cwd, appearance, onNotify, fileLinkExistence: win.remote ? null : fileLinkExistence, remote: win.remote,
     scrollElementToTop: scroll.scrollElementToTop,
-    ...(remote && !remote.ended ? {
+    ...(remote && alive ? {
       resolveApproval: (id: string, allow: boolean) => remote.reply({ kind: 'approval', id, allow }),
     } : sessionId ? {
       resolveApproval: async (requestId: string, allow: boolean, reason?: string) =>
@@ -197,7 +205,7 @@ export function AgentSessionView({
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote, win.remote]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, remote, win.remote, alive]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -304,6 +312,7 @@ export function AgentSessionView({
 
   const stop = () => {
     if (remote) {
+      if (!alive || busy || !window.confirm('停止远端任务？停止后将无法继续追问。')) return;
       void run('stop', () => window.vibeMeet.collaboration.controlRemoteWorker({ dispatchId: remote.dispatchId, attemptId: win.remote!.attemptId, operation: 'stop' }));
       return;
     }
@@ -790,7 +799,7 @@ export function AgentSessionView({
                 scrollerRef={scroll.scrollerRef}
                 anchoredTurnKey={scroll.anchoredTurnKey}
                 anchoredMinHeight={scroll.anchoredMinHeight}
-                stopping={busy === 'interrupt'}
+                stopping={busy === 'interrupt' || busy === 'stop'}
                 latestResponseKey={latestResponseKey}
                 following={scroll.following}
               />
@@ -836,7 +845,8 @@ export function AgentSessionView({
             running={running}
             sending={busy === 'send'}
             steering={steering}
-            interrupting={busy === 'interrupt'}
+            interruptLabel={remote ? '停止远端任务' : undefined}
+            interrupting={busy === 'interrupt' || busy === 'stop'}
             approvals={approvals}
             readOnly={timeline?.readOnly}
             direct={direct}
@@ -849,7 +859,7 @@ export function AgentSessionView({
               ...(handoff ? { endedText: '会话正在终端中继续，这里暂停发送' } : {}),
               resumable,
               directQuestions: info?.pendingQuestions ?? NO_QUESTIONS, onAnswer: answer,
-            } : remote && !remote.ended ? {
+            } : remote && alive ? {
               directQuestions: remote.view?.questions ?? NO_QUESTIONS, onAnswer: answer,
             } : {})}
             {...(toolbar ? { toolbar } : {})}

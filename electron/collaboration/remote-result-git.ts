@@ -1,5 +1,6 @@
+import { localGit as runGitCommand } from './local-git.js';
 import { randomUUID } from 'node:crypto';
-import { FULL_GIT_OID, isGitAuthenticationError, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
+import { FULL_GIT_OID, isGitAuthenticationError, runNetworkGitCommand } from '../git/git-exec.js';
 import { assertEffectivePublicationOrigin, withPublicationGit } from './repository-creation.js';
 
 export interface RemoteSnapshot {
@@ -51,18 +52,20 @@ export async function publishResult(
   networkGit = runNetworkGitCommand,
 ): Promise<void> {
   const ref = 'refs/heads/' + result.branch;
+  assertCurrent();
+  const target = await assertEffectivePublicationOrigin(cwd, canonicalUrl);
   const verify = async () => {
     assertCurrent();
-    await assertEffectivePublicationOrigin(cwd, canonicalUrl);
+    if (await assertEffectivePublicationOrigin(cwd, canonicalUrl) !== target) throw new Error('origin 推送地址已变化。');
     assertCurrent();
   };
   await withPublicationGit(cwd, result.snapshotOid, async env => {
     const options = { cwd, env, timeoutMs: 45_000, beforeRetry: verify };
     await verify();
-    const push = await networkGit(['push', '--porcelain', canonicalUrl, result.snapshotOid + ':' + ref], options);
+    const push = await networkGit(['push', '--porcelain', target, result.snapshotOid + ':' + ref], options);
     if (push.exitCode !== 0 || push.truncated) throw new Error('无法推送成果分支。');
     await verify();
-    const check = await networkGit(['ls-remote', '--refs', canonicalUrl, ref], { ...options, readOnly: true });
+    const check = await networkGit(['ls-remote', '--refs', target, ref], { ...options, readOnly: true });
     if (check.exitCode !== 0 || check.truncated || check.stdout.trim() !== result.snapshotOid + '\t' + ref) {
       throw new Error('远端成果分支未能确认指向完整 snapshotOid。');
     }
@@ -72,13 +75,14 @@ export async function publishResult(
 
 export async function fetchResult(
   cwd: string, requestId: string, snapshot: RemoteSnapshot, redact: (text: string) => string, validate?: () => Promise<void>,
+  networkGit = runNetworkGitCommand,
 ): Promise<void> {
   if (snapshot.branch !== await resultBranch(cwd, requestId, snapshot.snapshotOid)) {
     throw new Error('上报的成果分支与派发和 snapshotOid 不符。');
   }
   const ref = `refs/aha/remote-snapshot/${randomUUID()}`;
   if (validate) await validate();
-  const fetched = await runNetworkGitCommand(['fetch', '--no-tags', '--no-write-fetch-head', 'origin',
+  const fetched = await networkGit(['-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', 'origin',
     `refs/heads/${snapshot.branch}:${ref}`], { cwd, beforeRetry: validate }).catch(async (error: unknown) => {
       if (validate) await validate();
       throw new RemoteResultFetchError(error instanceof Error ? error.message : '', redact);
@@ -91,7 +95,7 @@ export async function fetchResult(
     }
     await verifyResultAncestry(cwd, snapshot.baseCommit, snapshot.snapshotOid);
   } finally {
-    await runGitCommand(['update-ref', '-d', ref], { cwd });
+    await runGitCommand(['update-ref', '-d', ref], { cwd }).catch(() => {});
   }
 }
 

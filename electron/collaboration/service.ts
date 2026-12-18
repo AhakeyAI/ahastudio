@@ -349,6 +349,12 @@ export class CollaborationService {
       this.projected.entities.device.some(row => row.id === deviceId && row.gitBundle === true && !row.revoked);
   }
 
+  findLocalDispatch(memberId: string, target: string) {
+    const saved = this.state.dispatchOwner(memberId, target);
+    if (!this.key || !this.connection || (saved && saved.key !== this.key)) return null;
+    return saved?.id;
+  }
+
   getDispatchSource(requestId: unknown) {
     const sources = this.key ? this.state.device(this.key)?.dispatchSources : undefined;
     return typeof requestId === 'string' && sources && Object.hasOwn(sources, requestId) ? sources[requestId] : undefined;
@@ -515,7 +521,7 @@ export class CollaborationService {
           try {
             if (envelope.kind === 'worker.runtime.reply') assertOutgoingSupplement(this, task);
             else {
-              if (task.stopRequested || task.releaseRequested ||
+              if (!this.configuration.getProjectGrant(String(task.projectId))?.authorized || task.stopRequested || task.releaseRequested ||
                   !this.supportsWorkstreamWorker(envelope.toDeviceId) || task.agentId !== 'codex') return false;
               this.assertRemotePermission(task.requestId);
             }
@@ -697,7 +703,10 @@ export class CollaborationService {
           if (action === 'dispatch.cancel' && !value.receivedAt) return { status: 'cancelled', requestId: String(payload.requestId) };
           return { status: 'sent', value };
         }
-        if (action === 'dispatch.create') return this.sendDispatch(key, command);
+        if (action === 'dispatch.create') {
+          if (transport && !legacy) throw new Error('对端控制通道不可用，请重连后重新派发。');
+          return this.sendDispatch(key, command);
+        }
         if (isDurableCommand(command)) return this.enqueue(key, command);
         const connection = this.connection;
         if (!connection) throw new Error('Hub 尚未连接');
@@ -942,11 +951,11 @@ export class CollaborationService {
         if (connection === this.connection) this.deviceMetrics.receive(fromDeviceId, 'relay', frame);
       },
       onMailbox: entry => { if (connection === this.connection) this.peerControl?.receiveMailbox(entry); },
-      onStatus: (connected, generation) => {
+      onStatus: (connected, generation, rejected) => {
         if (connection === this.connection) {
           if (connected) this.stationReadyAt = Date.now();
           diagnostic(connected ? 'socket-connected' : 'socket-disconnected');
-          this.setStatus(connected, generation, undefined, undefined, !connected);
+          this.setStatus(connected, generation, rejected ? 'sign-in' : undefined, rejected, !connected && !rejected);
           if (connected) {
             this.scheduleOutbox();
             void this.configuration.flush().catch(error => console.warn('[collaboration] Device configuration could not be reported:', error));
@@ -961,8 +970,10 @@ export class CollaborationService {
 
   private async synchronize(key: string, connection: HubConnection, link: HubLink): Promise<void> {
     let snapshot = this.state.device(key)?.snapshot;
-    if (snapshot) assertHubSnapshot(snapshot);
+    try { if (snapshot) assertHubSnapshot(snapshot); }
+    catch { snapshot = undefined; }
     if (snapshot && link.streamWs === (snapshot.capabilities?.includes('stream-ws-v1') === true) &&
+        Boolean(link.gitBundle) === (snapshot.capabilities?.includes(GIT_BUNDLE_FEATURE) === true) &&
         Boolean(link.peerControl) === (snapshot.capabilities?.includes(PEER_CONTROL_FEATURE) === true) &&
         (link.iceServers !== undefined) === (snapshot.capabilities?.includes(WEBRTC_FEATURE) === true) &&
         JSON.stringify(link.iceServers) === JSON.stringify(snapshot.iceServers)) {

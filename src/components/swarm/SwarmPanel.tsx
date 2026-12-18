@@ -611,10 +611,10 @@ function S2SwarmPanel({
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [chosen, setChosen] = useState<string | null>(null);
   const [legacyTab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>(requestedSwarmId ? 'members' : 'overview');
-  const tab = activeTab ?? legacyTab;
+  const tab = activeTab === 'docs' ? 'overview' : activeTab ?? legacyTab;
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
-  const sessions = state.swarms.filter(s => activeSessionId ? s.coordinatorSessionId === activeSessionId :
-    requestedSwarmId ? s.id === requestedSwarmId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
+  const sessions = state.swarms.filter(s => requestedSwarmId ? s.id === requestedSwarmId :
+    activeSessionId ? s.coordinatorSessionId === activeSessionId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
   const current = requestedSwarmId && !chosen
     ? sessions.find(s => s.id === requestedSwarmId)
     : pickSwarm(sessions, { requested: chosen, sessionId: activeSessionId, cwd });

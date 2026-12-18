@@ -207,7 +207,7 @@ export function registerCollaborationIpc(
       await delay(100);
     }
     assertCurrent();
-    await service.configuration.authorizeProject(shared.value.id, project.path, false, true);
+    await service.configuration.authorizeProject(shared.value.id, project.path, false, false);
     return view();
   });
   ipcMain.handle('collaboration:manage-worker', async (event, value: unknown) => {
@@ -478,7 +478,7 @@ export function registerRemoteTerminalIpc(
         await service.sendPeerWorkerRuntime(task.id, task.attemptId, 'worker.timeline.sync',
           { format: 'sync', afterSeq: sequence && Number.isSafeInteger(sequence) && sequence > 0 ? sequence : 0 });
       }
-      const cutoff = Date.now() - 100_000;
+      const cutoff = Date.now() - 90_000;
       return { active: task.active, timeline: visibleTimeline(runtime), generation, path, detail: service.getWebRtcTransportDetail(task.target, path),
         approvals: task.active ? (runtime?.approvals ?? []).filter(row => Date.parse(row.createdAt) > cutoff) : [],
         questions: task.active ? (runtime?.questions ?? []).filter(row => Date.parse(row.createdAt) > cutoff) : [] };
@@ -493,7 +493,7 @@ export function registerRemoteTerminalIpc(
       const reply = input.reply;
       const pending = reply.kind === 'approval' ? runtime?.approvals.find(row => row.approvalId === reply.id) :
         runtime?.questions.find(row => row.requestId === reply.id);
-      if (!task.active || !pending || Date.parse(pending.createdAt) <= Date.now() - 100_000) {
+      if (!task.active || !pending || Date.parse(pending.createdAt) <= Date.now() - 90_000) {
         throw new Error('远端请求已结束，无法回复。');
       }
       await service.sendPeerWorkerRuntime(task.id, task.attemptId, 'worker.runtime.reply', { reply });
@@ -522,14 +522,19 @@ export function registerRemoteTerminalIpc(
       }) });
       if (!watchedSenders.has(sender)) {
         watchedSenders.add(sender);
-        event.sender.once('destroyed', () => {
+        const navigation = (event: { isMainFrame: boolean; isSameDocument: boolean }) => {
+          if (event.isMainFrame && !event.isSameDocument) stop();
+        };
+        const stop = () => {
+          contents.off('destroyed', stop).off('render-process-gone', stop).off('did-start-navigation', navigation);
           watchedSenders.delete(sender);
           for (const [id, entry] of viewers) {
             if (entry.sender !== sender) continue;
             viewers.delete(id);
             void entry.viewer.close();
           }
-        });
+        };
+        contents.once('destroyed', stop).once('render-process-gone', stop).on('did-start-navigation', navigation);
       }
       return { ok: true, viewerId };
     },

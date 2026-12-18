@@ -160,7 +160,7 @@ async function initializeRepository(
   fallback: { name: string; email: string }, message: string,
 ) {
   const git = (args: string[]) => runGitCommand(args, { cwd: plan.path, timeoutMs: 45_000 });
-  if (plan.needsInit && (await git(['init', '-b', plan.branch])).exitCode !== 0) {
+  if (plan.needsInit && (await git(['init', '--template=', '-b', plan.branch])).exitCode !== 0) {
     throw new Error('无法初始化本机 Git 仓库。');
   }
   if (plan.needsInitialCommit) {
@@ -169,7 +169,7 @@ async function initializeRepository(
       const result = await git(['config', '--get', 'user.' + key]);
       if (result.exitCode !== 0 || !result.stdout.trim()) args.push('-c', 'user.' + key + '=' + value);
     }
-    if ((await git([...args, 'commit', '--only', '--allow-empty', '-m', message])).exitCode !== 0) {
+    if ((await git([...args, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '--only', '--allow-empty', '-m', message])).exitCode !== 0) {
       throw new Error('无法创建初始提交。');
     }
   }
@@ -267,15 +267,18 @@ async function assertPublicationOrigin(cwd: string, url: string, hasOrigin: bool
 }
 
 export async function assertEffectivePublicationOrigin(cwd: string, url: string) {
+  let target = url;
   for (const options of [['--push', '--all'], ['--all']]) {
     const result = await runGitCommand(['remote', 'get-url', ...options, 'origin'], { cwd, readOnly: true });
     const addresses = result.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
-    const valid = result.exitCode === 0 && !result.truncated && addresses.every(address => {
+    const valid = result.exitCode === 0 && !result.truncated && addresses.length === 1 && addresses.every(address => {
       try { return normalizeGithubRepository(address).canonicalUrl === url; }
       catch { return false; }
     });
     if (!valid) throw new Error('Git 实际解析的 origin 地址与已确认的私有仓库不一致。');
+    if (options.includes('--push') && /^(ssh:|git@)/i.test(addresses[0])) target = addresses[0];
   }
+  return target;
 }
 
 export async function withPublicationGit<T>(
@@ -302,7 +305,30 @@ export async function withPublicationGit<T>(
       GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
       GIT_SHALLOW_FILE: undefined, GIT_NO_REPLACE_OBJECTS: '1',
     };
-    await writeFile(env.GIT_CONFIG_GLOBAL, '');
+    // Only import known credential brokers and TLS/proxy settings, never shell helpers,
+    // URL rewrites, includes, hooks or repository-local configuration.
+    const settings = await runGitCommand(['config', '--null', '--show-scope', '--get-regexp',
+      '^(credential(\\.https://github\\.com)?\\.helper|http(\\.https://github\\.com)?\\.(proxy|sslcainfo|sslbackend))$'],
+    { cwd: directory, readOnly: true, env: { GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined } });
+    const values = settings.stdout.split('\0');
+    const safe = new Map<string, string>();
+    if (!settings.truncated && settings.exitCode === 0) for (let i = 0; i + 1 < values.length; i += 2) {
+      if (!['system', 'global'].includes(values[i])) continue;
+      const [name, value, ...extra] = values[i + 1].split('\n');
+      if (extra.length) continue;
+      if (!value || /[\r\n]/.test(value)) continue;
+      const key = name.split('.').at(-1)!;
+      if (key === 'helper') {
+        if (/^(manager(-core)?|osxkeychain|libsecret|wincred|cache|store)$/.test(value)) env.GIT_CONFIG_VALUE_0 = value;
+      } else if (key !== 'sslbackend' || /^(schannel|openssl)$/.test(value)) safe.set(name, value);
+    }
+    safe.set('core.hooksPath', '/dev/null');
+    for (const [name, value] of safe) {
+      const index = Number(env.GIT_CONFIG_COUNT);
+      Object.assign(env, { ['GIT_CONFIG_KEY_' + index]: name, ['GIT_CONFIG_VALUE_' + index]: value });
+      env.GIT_CONFIG_COUNT = String(index + 1);
+    }
+    await writeFile(env.GIT_CONFIG_GLOBAL, '', { flag: 'wx', mode: 0o600 });
     const init = await runGitCommand(['init', '--bare', '--template=',
       '--object-format=' + (commit.length === 64 ? 'sha256' : 'sha1')], { cwd: directory, env });
     if (init.exitCode !== 0 || init.truncated) throw new Error('无法准备隔离的首次推送环境。');

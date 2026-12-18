@@ -128,7 +128,7 @@ export function WorkspaceStage({
           : win.remote ? (hidden ? null : win.remote.mode === 'headless'
             ? <RemoteWorkerStage key={win.remote.attemptId} win={win} ended={win.remote.ended === true} onNotify={onNotify} />
             : win.remote.availability ? <div role="status">{win.remote.availability === 'revoked'
-              ? '共享项目授权已撤销。' : '正在等待 Hub 重新连接…'}</div> : <RemoteTerminalStage win={win} />)
+              ? '共享项目授权已撤销。' : '正在等待 Hub 重新连接…'}</div> : <RemoteTerminalStage key={win.remote.attemptId} win={win} />)
           : win.type === 'file' ? (
             <StagePreviewTab
               win={win}

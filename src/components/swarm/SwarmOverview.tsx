@@ -210,7 +210,7 @@ function TaskLinkChips({
               }}
             >
               <Bot size={12} />
-              <RemoteLocation id={chip.agent.remoteTaskId} />
+              {chip.agent.remoteTaskId && <span className="sr-only"><RemoteLocation id={chip.agent.remoteTaskId} /></span>}
             </button>
           );
         }

@@ -144,6 +144,14 @@ export class HubWsRelayConnection {
       if (packet.length < FRAME_HEADER) { socket.terminate(); return; }
       this.channels.get(packet.toString('hex', 8, 24))?.accept(packet);
     });
+    socket.on('unexpected-response', (_, response) => {
+      response.resume();
+      if (this.socket === socket && [401, 403, 426].includes(response.statusCode ?? 0)) {
+        const error = this.terminalError = new StreamProtocolError(response.statusCode === 426 ? 'STREAM_UPGRADE_REQUIRED' : 'AUTH_INVALID');
+        for (const channel of this.channels.values()) channel.fail(error);
+      }
+      socket.terminate();
+    });
     socket.on('error', () => {});
     socket.on('close', code => {
       if (this.socket !== socket) return;

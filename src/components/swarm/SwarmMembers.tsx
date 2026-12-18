@@ -107,7 +107,7 @@ function WorkstreamUnifiedMembers({
     if (agent.role === 'orchestrator' || agent.pendingPermissions.length || agent.pendingMessageCount) return;
     const task = remote(agent);
     if (agent.remoteTaskId) return !task || finished(task) ? historyKey(agent.remoteTaskId) : undefined;
-    if (agent.archived && agent.status === 'idle' && !agent.lastOutcomeUnknown) return JSON.stringify([ws.workstreamId, agent.id]);
+    if (agent.archived && agent.archived !== 'computer-kept' && agent.status === 'idle' && !agent.lastOutcomeUnknown) return JSON.stringify([ws.workstreamId, agent.id]);
   };
   const groups = groupUnifiedMembers(agents.filter(agent => {
     const key = record(agent);
@@ -586,7 +586,7 @@ function S2SwarmMembers({
   const record = (m: SwarmMemberView) => {
     const task = remote(m);
     if (m.remoteTaskId) return !task || finished(task) ? historyKey(m.remoteTaskId) : undefined;
-    if (m.state === 'killed') return JSON.stringify([session.id, m.id]);
+    if (m.state === 'killed' && !m.worktreePath) return JSON.stringify([session.id, m.id]);
   };
   const live = team.filter(m => {
     const key = record(m);

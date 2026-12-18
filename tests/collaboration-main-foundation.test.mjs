@@ -141,7 +141,7 @@ test('accepting device auto-authorizes a managed bundle mount without cloning', 
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.ok(grant?.authorized && grant.managed);
-  assert.equal(grant.allowOriginApproval, true);
+  assert.equal(grant.allowOriginApproval, settings.allowOriginApproval);
   assert.equal(grant.allowRemotePush, false);
   assert.equal(grant.mount.path, join(tmp, 'local-' + projectId));
   assert.ok(reports.some(command => command.action === 'binding.report'));

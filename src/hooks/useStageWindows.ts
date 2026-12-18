@@ -10,7 +10,8 @@ import type { PaneNavigateDirection, SplitDirection, SplitNodePath } from '../li
 
 type RemoteTasks = Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>;
 const subscribers = new Set<() => void>();
-let tasks: RemoteTasks = [];
+const uninitialized: RemoteTasks = [];
+let tasks: RemoteTasks = uninitialized;
 let timer: ReturnType<typeof setTimeout>;
 let generation = 0;
 
@@ -22,7 +23,7 @@ function subscribeTasks(notify: () => void) {
       const rows = await window.vibeMeet?.collaboration?.listRemoteTasks().catch(() => []);
       if (current !== generation) return;
       const next = Array.isArray(rows) ? rows : [];
-      if (JSON.stringify(tasks) !== JSON.stringify(next)) {
+      if (tasks === uninitialized || JSON.stringify(tasks) !== JSON.stringify(next)) {
         tasks = next;
         subscribers.forEach(listener => listener());
       }
@@ -36,7 +37,7 @@ function subscribeTasks(notify: () => void) {
     if (!subscribers.size) {
       ++generation;
       clearTimeout(timer);
-      tasks = [];
+      tasks = uninitialized;
     }
   };
 }
@@ -53,6 +54,7 @@ export function useRemoteTabSync(windows: StageWindow[]) {
       ? [[win.remote.dispatchId, win.remote.attemptId]] : []));
   const rows = useRemoteTasks(watchedRemoteTabs !== '[]');
   useEffect(() => {
+    if (rows === uninitialized) return;
     for (const [id, attemptId] of JSON.parse(watchedRemoteTabs) as [string, string][]) {
       const row = rows.find(row => row.dispatchId === id && row.attemptId === attemptId);
       if (!row || row.revoked) {

@@ -35,12 +35,15 @@ export function RemoteLocation({ id, svg }: { id?: string; svg?: boolean }) {
   return <small className="remote-location" title={task.error || detail}>{detail}</small>;
 }
 
-export async function openRemoteMember(taskId: string, onNotify?: (message: string) => void) {
+export async function openRemoteMember(taskId: string, onNotify?: (message: string) => void, select?: (path: string) => void) {
   try {
     const rows = await window.vibeMeet.collaboration.listRemoteTasks();
     if (!Array.isArray(rows)) throw new Error('远端任务列表不可用');
     const task = rows.find(row => row.taskId === taskId);
-    if (task && !task.revoked) await openTask(task);
+    if (task && !task.revoked) {
+      select?.(task.projectRoot);
+      await openTask(task);
+    }
     else onNotify?.('远端工作区尚未就绪。');
   } catch {
     onNotify?.('无法打开远端页签。');
@@ -60,6 +63,8 @@ export function historyKey(taskId: string) {
 
 // Presentation only. A non-terminal or protected task always wins over a saved preference.
 export function useAgentHistory() {
+  const failures = new Set(useRemoteTasks().filter(task => task.status === 'failed' || task.status === 'rejected')
+    .map(task => historyKey(task.taskId)));
   const [history, setHistory] = useState(false);
   const [, refresh] = useState(0);
   useEffect(() => {
@@ -68,7 +73,7 @@ export function useAgentHistory() {
     return () => window.removeEventListener('storage', update);
   }, []);
   const state = (key: string) => localStorage.getItem('aha.agent-history:' + key);
-  const visible = (key: string) => state(key) === 'shown' || (history && state(key) !== 'deleted');
+  const visible = (key: string) => (!state(key) && key.startsWith('remote:') && failures.has(key)) || state(key) === 'shown' || (history && state(key) !== 'deleted');
   const set = (key: string, value: 'shown' | 'hidden' | 'deleted') => {
     if (value === 'deleted' && !window.confirm('删除本机列表中的这条历史？协议记录、成果和分支均保留。')) return;
     localStorage.setItem('aha.agent-history:' + key, value);

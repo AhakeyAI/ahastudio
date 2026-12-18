@@ -31,6 +31,8 @@ test('worker fence and pending result survive switches, missing disk and replace
   const dir = a.path('workers', worker, true);
   mkdirSync(dir);
   writeFileSync(join(dir, 'pending'), 'only-result');
+  const unclaimed = 'prj_' + randomUUID();
+  assert.equal(a.repositories(unclaimed, false), join(first, 'repos'));
   const github = a.repositories(project);
   assert.equal(github, join(first, 'repos'));
   a.select(second);
@@ -38,6 +40,7 @@ test('worker fence and pending result survive switches, missing disk and replace
   const b = start();
   assert.equal(b.active, second);
   assert.equal(b.repositories(project), github);
+  assert.equal(b.repositories(unclaimed), join(second, 'repos'));
   assert.equal(b.repositories('prj_' + randomUUID()), join(second, 'repos'));
   assert.equal(b.path('workers', worker), dir);
   assert.throws(() => b.path('workers', worker, true));

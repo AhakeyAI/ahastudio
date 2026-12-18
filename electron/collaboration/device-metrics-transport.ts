@@ -19,6 +19,7 @@ interface Wire {
 export class DeviceMetricsTransport {
   private target?: Target;
   private view?: View;
+  private readonly sampledUntil = new Map<string, number>();
   private readonly leases = new Map<string, Lease>();
   private timer?: ReturnType<typeof setInterval>;
   private sampling?: AbortController;
@@ -76,7 +77,7 @@ export class DeviceMetricsTransport {
         lease.expires = this.now() + 15_000;
       } else {
         if (!lease && this.leases.size >= 64) return;
-        this.leases.set(peer, { route, frame, expires: this.now() + 15_000, due: 0 });
+        this.leases.set(peer, { route, frame, expires: this.now() + 15_000, due: this.sampledUntil.get(route + peer) ?? 0 });
       }
     }
     this.tick();
@@ -119,7 +120,11 @@ export class DeviceMetricsTransport {
     if (!this.sampling) {
       const due = [...this.leases].filter(([, lease]) => lease.due <= now);
       if (due.length) {
-        for (const [, lease] of due) lease.due = now + (lease.route === 'direct' ? 2_000 : 5_000);
+        for (const [peer, until] of this.sampledUntil) if (until <= now) this.sampledUntil.delete(peer);
+        for (const [peer, lease] of due) {
+          lease.due = now + (lease.route === 'direct' ? 2_000 : 5_000);
+          this.sampledUntil.set(lease.route + peer, lease.due);
+        }
         const controller = this.sampling = new AbortController();
         void this.sample(controller, due.map(([peer, lease]) => [peer, lease, lease.frame])).catch(() => {}).finally(() => {
           this.sampling = undefined;

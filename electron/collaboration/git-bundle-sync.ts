@@ -1,3 +1,4 @@
+import { localGit as runGitCommand, localGitEnv, gitGuards } from './local-git.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
@@ -7,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { augmentedPath } from '../bin-resolve.js';
-import { FULL_GIT_OID, runGitCommand } from '../git/git-exec.js';
+import { FULL_GIT_OID, getGitBinary } from '../git/git-exec.js';
 import { verifyResultAncestry } from './remote-result-git.js';
 import { discoverProject, type StableRepositoryIdentity } from './project-identity.js';
 import { sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
@@ -34,18 +35,9 @@ export interface GitBundleManifest extends BundleSpec {
   route: 'direct' | 'relay';
 }
 
-const gitEnv = {
-  GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
-  GIT_CONFIG_COUNT: '0', GIT_CONFIG_PARAMETERS: '', GIT_CONFIG_NOSYSTEM: '1',
-  GIT_ALLOW_PROTOCOL: 'file',
-};
-
-async function git(cwd: string, args: string[], options: { alternate?: string; emptyConfig?: string } = {}): Promise<string> {
-  const { alternate, emptyConfig } = options;
-  const result = await runGitCommand(['-c', 'core.hooksPath=' + join(tmpdir(), 'aha-disabled-hooks'),
-    '-c', 'fetch.fsckObjects=true', ...args], {
-    cwd, env: { ...gitEnv, ...(alternate ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: alternate } : {}),
-      ...(emptyConfig ? { GIT_CONFIG_GLOBAL: emptyConfig } : {}) },
+async function git(cwd: string, args: string[], options: { alternate?: string } = {}): Promise<string> {
+  const result = await runGitCommand(args, {
+    cwd, env: { GIT_ALTERNATE_OBJECT_DIRECTORIES: options.alternate },
     timeoutMs: 30_000, maxBytes: 128 * 1024,
   });
   if (result.exitCode !== 0 || result.truncated) throw new Error('Git bundle 校验失败（' + args.slice(0, 2).join(' ') + '）。');
@@ -93,9 +85,9 @@ export async function createGitBundle(cwd: string, id: string, want: string, hav
     signal?.throwIfAborted();
     await git(cwd, ['update-ref', name, want, '']);
     installed = true;
-    const child = spawn('git', ['bundle', 'create', '-', ...excludes, name], {
+    const child = spawn(getGitBinary(), [...gitGuards, 'bundle', 'create', '-', ...excludes, name], {
       cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, PATH: augmentedPath(), ...gitEnv },
+      env: { ...process.env, PATH: augmentedPath(), ...localGitEnv, GIT_TERMINAL_PROMPT: '0' },
     });
     const exited = new Promise<void>((resolve, reject) => {
       child.once('error', reject);
@@ -149,13 +141,11 @@ export async function receiveGitBundle(
   try {
     const staged = join(folder, 'repo');
     const file = join(folder, 'bundle');
-    const emptyConfig = join(folder, 'gitconfig');
     await mkdir(staged);
-    await writeFile(emptyConfig, '', { flag: 'wx', mode: 0o600 });
     await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
-    await git(staged, ['init', '--template=', '--object-format=' + identity.objectFormat], { emptyConfig });
+    await git(staged, ['init', '--template=', '--object-format=' + identity.objectFormat]);
     const alternate = mounted ? await git(destination, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']) : undefined;
-    const isolated = { alternate, emptyConfig };
+    const isolated = { alternate };
     await git(staged, ['bundle', 'verify', file], isolated);
     const listed = await git(staged, ['bundle', 'list-heads', file, ref(id)], isolated);
     if (listed !== want + ' ' + ref(id)) throw new Error('Git bundle 引用与声明对象不符。');
@@ -169,9 +159,10 @@ export async function receiveGitBundle(
     if (!stillAuthorized()) throw new Error('Git bundle 项目授权已变更。');
     const tracking = purpose === 'base' ? 'refs/aha/collaboration/baseline' : bundleResultRef(manifest.taskId!);
     if (mounted) {
+      const previous = await git(destination, ['rev-parse', '--verify', tracking]).catch(() => '');
       await git(destination, [...fetch.slice(0,-1), '+' + ref(id) + ':' + tracking]);
-      if (purpose === 'result' && !stillAuthorized()) {
-        await git(destination, ['update-ref', '-d', tracking, want]).catch(() => {});
+      if (!stillAuthorized()) {
+        await git(destination, previous ? ['update-ref', tracking, previous, want] : ['update-ref', '-d', tracking, want]);
         throw new Error('Git bundle 项目授权已变更。');
       }
     } else {

@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { runGitCommand } from '../git/git-exec.js';
+import { gitGuards, localGitEnv } from './local-git.js';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { promisify } from 'node:util';
 import { normalizeGithubRepository } from './repository-identity.js';
 
 export interface StableRepositoryIdentity {
@@ -15,18 +15,17 @@ export type ProjectDiscovery =
   | { status: 'directory'; path: string }
   | { status: 'identity-unresolved'; path: string; reason: string };
 
-const execute = promisify(execFile);
-async function readGit(cwd: string, args: string[]): Promise<string> {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
-    GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1' };
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
-    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE',
-    'GIT_REPLACE_REF_BASE', 'GIT_NAMESPACE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete env[key];
-  const { stdout } = await execute('git', ['-C', cwd, ...args], {
-    windowsHide: true, timeout: 5000, maxBuffer: 65536,
-    env,
-  });
-  return stdout.trim();
+async function readGit(cwd: string, args: string[], routing = false): Promise<string> {
+  const env = { ...localGitEnv };
+  if (routing) {
+    // Inspect effective URLs with user routing rules, but never use those rules for local object operations.
+    Object.assign(env, { GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+      GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+      GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS });
+  }
+  const result = await runGitCommand([...gitGuards, ...args], { cwd, env, readOnly: true, timeoutMs: 5000, maxBytes: 65536 });
+  if (result.exitCode !== 0 || result.truncated) throw Object.assign(new Error('Git 查询失败'), { stderr: result.stderr });
+  return result.stdout.trim();
 }
 
 /** Local read-only evidence. It neither fetches history nor grants project access. */
@@ -60,7 +59,15 @@ export async function discoverProject(input: string): Promise<ProjectDiscovery> 
     const base = { initialCommit: roots[0], objectFormat: objectFormat as 'sha1' | 'sha256' };
     if (!remotes.includes('origin')) return { status: 'resolved', path, commonDirectory,
       repositoryIdentity: { provider: 'none', ...base } };
-    const repository = normalizeGithubRepository(await readGit(path, ['config', '--get', 'remote.origin.url']));
+    const raw = await readGit(path, ['config', '--get-all', 'remote.origin.url'], true);
+    if (/[\r\n]/.test(raw)) return unresolved('origin 含多个地址');
+    const repository = normalizeGithubRepository(raw);
+    for (const options of [[], ['--push']]) {
+      const address = await readGit(path, ['remote', 'get-url', ...options, '--all', 'origin'], true);
+      if (/[\r\n]/.test(address) || normalizeGithubRepository(address).canonicalUrl !== repository.canonicalUrl) {
+        return unresolved('origin 实际地址与授权不符');
+      }
+    }
     const [owner, repo] = new URL(repository.canonicalUrl).pathname.slice(1).split('/');
     return { status: 'resolved', path, commonDirectory, repository,
       repositoryIdentity: { provider: 'github', owner, repo, ...base } };

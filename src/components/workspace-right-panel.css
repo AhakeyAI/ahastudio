@@ -412,4 +412,11 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
 .remote-task-summary small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .remote-terminal-stage .obp-terminal-canvas { flex: 1; min-height: 0; overflow: auto; }
+.remote-terminal-stage .terminal-session-surface {
+  width: max-content;
+  height: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  overflow: visible;
+}
 .remote-terminal-stage .obp-terminal-notice { padding: 6px 12px; }

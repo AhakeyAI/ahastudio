@@ -60,7 +60,11 @@ async function run() {
       return response;
     },
   });
-  const dispatch = new RemoteSwarmDispatch(service, join(profile, 'reviews'), () => true);
+  const dispatch = new RemoteSwarmDispatch(service, join(profile, 'reviews'), () => true, undefined, undefined, async () => true,
+    (args, options) => {
+      if (!process.env.FIXTURE_FETCH_ORIGIN || !args.includes('origin')) throw new Error('Unexpected fetch target');
+      return runNetworkGitCommand(args.map(arg => arg === 'origin' ? process.env.FIXTURE_FETCH_ORIGIN : arg), options);
+    });
   let turnGate;
   let ui;
   let launches = 0;
@@ -91,7 +95,7 @@ async function run() {
       get alive() { return !stopped; },
       get processExited() { return stopped; },
       async open(options) {
-        assert.deepEqual(Object.keys(options).sort(), ['cwd', 'executionScope', 'model', 'network', 'permission', 'policy']);
+        assert.deepEqual(Object.keys(options).sort(), ['cwd', 'effort', 'executionScope', 'model', 'network', 'permission', 'policy']);
         assert.equal(options.executionScope, 'sandboxed-worker');
         assert.equal(options.network, false);
         return 'fixture-session';

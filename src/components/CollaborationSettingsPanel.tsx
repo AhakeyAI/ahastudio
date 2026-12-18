@@ -14,6 +14,8 @@ export function CollaborationSettingsPanel() {
   const [savedBranch, setSavedBranch] = useState('');
   const [showHistory, setShowHistory] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [allowPush, setAllowPush] = useState(false);
   const [error, setError] = useState('');
   const [recoveryCode, setRecoveryCode] = useState('');
   const [registering, setRegistering] = useState(false);
@@ -93,7 +95,7 @@ export function CollaborationSettingsPanel() {
     if (action !== 'open') setUsage(result);
     return api.getState();
   });
-  const localProjects = view.projects.filter(project => project.provider === 'none');
+  const projects = view.projects;
   return (
     <div className="settings-panel">
       <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
@@ -120,7 +122,7 @@ export function CollaborationSettingsPanel() {
       {view.status.connected && <details className="settings-card outgoing-tasks">
         <summary>本机发起 · 全部项目与旧审查目录清理</summary>
         <p>仅可在当前成果已导入且任务尚未释放时清理旧审查目录，所有成果分支均保留。</p>
-        <RemoteTaskList global onNotify={setError} />
+        <RemoteTaskList global onNotify={setNotice} />
       </details>}
       {orchestrationSettings && <section className="settings-card">
         <label>
@@ -222,7 +224,7 @@ export function CollaborationSettingsPanel() {
                 <b title={task.id}>{task.title} · {task.id.slice(-8)}</b>
                 <div>{task.project} · 来自 {task.source}</div>
                 <div>{receivedStatus[task.status] ?? task.status} · 已交付 {task.delivered} 轮</div>
-                {verify && <small>请重启本机后核验退出。须匹配已交付快照且无待保存内容。</small>}
+                {verify && <small>请重启本机后核验退出。中断的改动仅在本机保留，请再保全到分支。</small>}
                 {task.error && <small>{task.error}</small>}
               </div>
               {task.peer && (task.occupied || task.releaseRequested) &&
@@ -250,27 +252,31 @@ export function CollaborationSettingsPanel() {
               onClick={() => void run(() => api.retryDelivery(id, attempt))}>重传成果</button>
           </div>
         ))}
-        {localProjects.length > 0 && <section className="settings-card">
-          <div className="settings-row"><h3>本地 Git 仓库授权</h3></div>
-          {localProjects.some(project => !project.binding?.authorized) && <label>
+        {projects.length > 0 && <section className="settings-card">
+          <div className="settings-row"><h3>协作仓库授权</h3></div>
+          {projects.some(project => !project.binding?.authorized) && <label>
             <input type="checkbox" checked={allowOriginApproval} disabled={busy}
               onChange={event => setAllowOriginApproval(event.target.checked)} /> 允许发起设备回复原生审批和提问
           </label>}
-          {localProjects.map(({ projectId, name, binding }) => {
+          {projects.some(project => project.provider === 'github' && !project.binding?.authorized) && <label>
+            <input type="checkbox" checked={allowPush} disabled={busy}
+              onChange={event => setAllowPush(event.target.checked)} /> 允许使用本机凭据推送 GitHub 成果分支
+          </label>}
+          {projects.map(({ projectId, name, binding, provider }) => {
             const authorize = (useExisting: boolean) => void run(() =>
-              api.authorizeProject({ projectId, allowRemotePush: false, allowOriginApproval, useExisting }));
+              api.authorizeProject({ projectId, allowRemotePush: provider === 'github' && allowPush, allowOriginApproval, useExisting }));
             const disabled = busy || !view.status.connected;
             return <div className="settings-row" key={projectId}>
               <div>
-                <h4>{name}</h4>
+                <h4>{name} · {provider === 'github' ? 'GitHub' : '本地'}</h4>
                 {binding?.authorized && <p title={binding.path}>{binding.pending ? '授权待同步' : binding.path}</p>}
               </div>
               {binding?.authorized
                 ? <button className="settings-button" type="button" disabled={busy}
                     onClick={() => void run(() => api.revokeProject(projectId))}>撤销授权</button>
                 : <div>
-                    <button className="settings-button" type="button" disabled={disabled}
-                      onClick={() => authorize(false)}>授权并同步</button>
+                    {provider === 'none' && <button className="settings-button" type="button" disabled={disabled}
+                      onClick={() => authorize(false)}>授权并同步</button>}
                     <button className="settings-button" type="button" disabled={disabled}
                       onClick={() => authorize(true)}>选择已有仓库</button>
                   </div>}
@@ -278,6 +284,7 @@ export function CollaborationSettingsPanel() {
           })}
         </section>}
       </>}
+      {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
     </div>
   );

@@ -54,9 +54,15 @@ export class SmartPeerChannel implements PeerDataChannel {
 
   async send(frame: PeerDataFrame) {
     // Complete the relay through the advertised fence before sending later frames.
-    if (this.cutover) await this.cutover.settled;
-    if (this.replaying) await this.replaying;
+    while (this.cutover || this.replaying) await (this.cutover?.settled ?? this.replaying);
     if (this.phase === 'closed') throw new Error('终端流已关闭');
+    if (this.phase === 'direct') {
+      try { await this.direct!.send(frame); }
+      catch {
+        await this.fallback();
+        await this.relay.send(frame);
+      }
+    } else await this.relay.send(frame);
     if (this.options && frame.sequence > this.sent) {
       this.sent = frame.sequence;
       if (frame.frameType === FrameType.ACK_FLOW) {
@@ -68,14 +74,6 @@ export class SmartPeerChannel implements PeerDataChannel {
       this.replayBytes += frame.payload.byteLength + FRAME_HEADER;
       while (this.replayBytes > FLOW_WINDOW) this.replayBytes -= this.replay.shift()!.payload.byteLength + FRAME_HEADER;
     }
-    if (this.phase === 'direct') {
-      try { await this.direct!.send(frame); return; }
-      catch {
-        const replayed = this.fallback();
-        if (replayed) { await replayed; return; }
-      }
-    }
-    await this.relay.send(frame);
   }
 
   private pruneReplay(remove: (entry: PeerDataFrame) => boolean) {

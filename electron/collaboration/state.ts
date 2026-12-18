@@ -98,6 +98,14 @@ export class CollaborationState {
     }
   }
 
+  dispatchOwner(memberId: string, target: string) {
+    for (const [key, device] of Object.entries(this.state.devices)) {
+      const task = Object.values(device.peerControl?.tasks ?? {}).find(row => row.requestId === memberId &&
+        row.targetDeviceId === target && row.sourceDeviceId === device.deviceId);
+      if (task) return { key, id: task.id };
+    }
+  }
+
   device(key: string): LocalDevice | undefined {
     return structuredClone(this.state.devices[key]);
   }

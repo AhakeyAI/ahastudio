@@ -83,6 +83,7 @@ export interface SwarmServiceDeps {
   brainDistill?: Pick<BrainDistiller, 'memberFindings' | 'coordinatorFindings'>;
   store: SwarmRepository;
   remote?: {
+    findDispatch?(memberId: string, device: string): string | null | undefined;
     dispatch(input: { memberId: string; deviceId: string; cwd: string; cli: string; name: string; brief: string;
       model: string | null; effort: string | null;
       permission: import('../orchestration/agent-permissions.js').AgentPermissionState }): Promise<string>;

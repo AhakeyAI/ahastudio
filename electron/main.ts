@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
+import { app, dialog, BrowserWindow, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -50,7 +50,7 @@ import { registerCollaborationIpc, registerPrivateRepositoryIpc, registerRemoteT
 import { outgoingLocation } from './collaboration/remote-task-view.js';
 import { RemoteWorkerHost, remoteWorkerClis } from './collaboration/remote-worker-host.js';
 import { RemoteSwarmDispatch } from './collaboration/remote-swarm-dispatch.js';
-import { resolveLinkedWorktreeGitCommonDir } from './git/git-exec.js';
+import { workerGitEnvironment } from './git/worker-git.js';
 import { registerSystemMetricsIpc } from './ipc/system-metrics.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -402,10 +402,18 @@ app.whenReady().then(async () => {
   let remoteWorkerHost: RemoteWorkerHost | undefined;
   const remoteClis = () => remoteWorkerClis(swarmAvailableClis());
   const storage = new CollaborationStorage(app.getPath('userData'));
+  const bridge = new WebRtcBridgeHost();
+  const businessWindows = () => BrowserWindow.getAllWindows().filter(win => !bridge.owns(win));
+  app.on('browser-window-created', (_, win) => {
+    win.once('closed', () => {
+      if (process.platform !== 'darwin' && !bridge.owns(win) &&
+          BrowserWindow.getAllWindows().some(other => bridge.owns(other)) && !businessWindows().length) app.quit();
+    });
+  });
   const collaboration = new CollaborationService({
     storage,
     userData: app.getPath('userData'),
-    devicePeers: new DevicePeerManager(new WebRtcBridgeHost(), join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
+    devicePeers: new DevicePeerManager(bridge, join(app.getPath('userData'), 'collaboration', 'webrtc-debug.log')),
     workstreamWorker: true,
     listAgents: () => remoteClis().map(id => ({ agentId: id, backendId: id, available: true, executionModes: ['worker'] })),
     remotePermissionRevoked: (id): boolean => swarmService.remoteRevoked(id) ||
@@ -415,9 +423,9 @@ app.whenReady().then(async () => {
   remoteWorkerHost = new RemoteWorkerHost(collaboration, join(app.getPath('userData'), 'remote-worker-intents'),
     cli => cli === 'codex' && remoteClis().includes(cli), async (cli, cwd, _permission, events) => {
       if (cli === 'codex') return launchCodexPilot({ cwd, events,
-        unattendedWorktree: { gitCommonDir: await resolveLinkedWorktreeGitCommonDir(cwd) } });
+        env: workerGitEnvironment(cwd, app.getPath('userData')), unattendedWorktree: {} });
       throw new Error('此驱动无法验证外发工具隔离，远端仅支持 Codex。');
-    });
+    }, undefined, () => resolveDriverPermission('codex', getAgentPermissions()).state);
   let refreshRemoteAgents = () => {};
   const crossDeviceEnabled = () => getSettings().orchestration?.defaultCrossDevice === true;
   const remoteSwarm: RemoteSwarmDispatch = new RemoteSwarmDispatch(collaboration, join(app.getPath('userData'), 'remote-review'),
@@ -433,7 +441,12 @@ app.whenReady().then(async () => {
           workstreamStore.listAgents(ws.id, { includeArchived: true }).some(agent => uses(agent.cwd))) ||
         swarmService.store.listSessions().some(session => uses(session.repoRootPath) ||
           swarmService.store.listMembers(session.id).some(member => uses(member.worktreePath)));
-    });
+    }, async (path, device) => (await dialog.showMessageBox({
+      type: 'question', buttons: ['取消', '授权并派发'], defaultId: 0, cancelId: 0,
+      message: '首次共享此仓库并发送任务？',
+      detail: [path, '执行设备 ' + device, '将共享仓库历史和任务内容。普通目录会初始化 Git。',
+        '本机接单时允许在此项目执行任务。不开启发起端审批或成果推送。'].join('\n'),
+    })).response === 1);
   registerCollaborationIpc(collaboration, () => ipcCtx.liveWindow()?.webContents.id ?? null, settingsWindowSenderId,
     () => remoteSwarm.listDevices(), remoteWorkerHost);
   registerPrivateRepositoryIpc(ipcCtx.liveWindow);
@@ -1101,7 +1114,7 @@ app.whenReady().then(async () => {
   createWindow();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (businessWindows().length === 0) {
       createWindow();
     }
   });

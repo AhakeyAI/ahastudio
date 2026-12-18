@@ -138,12 +138,12 @@ export class RepositoryPreparer {
       await this.configuration.flush();
       if (local) {
         current();
-        await this.configuration.authorizeProject(projectId, undefined, false, true,
+        await this.configuration.authorizeProject(projectId, undefined, false, settings.allowOriginApproval,
           { key, settingsRevision: settings.revision, operationId, projectRevision: project.revision });
         return;
       }
       const path = await prepareRepositoryDirectory({
-        project, directory: this.configuration.storage?.repositories(projectId) ?? settings.directory,
+        project, directory: claim => this.configuration.storage?.repositories(projectId, claim) ?? settings.directory,
         operationId, gitHubCli: this.github, clone: this.clone, signal, current,
         recordStage: stageDirectory => this.state.updateDevice(key, device => {
           current(device);

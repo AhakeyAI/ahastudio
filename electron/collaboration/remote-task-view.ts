@@ -92,7 +92,7 @@ export function listOutgoingTasks(service: CollaborationService, importStatus?: 
     const device = service.getSnapshot()?.entities.device?.find(row => row.id === deviceId);
     const offline = !ended.has(String(task.status)) && path === 'hub-ws-relay' && device?.online === false;
     const runtime = !revoked && task.status === 'running' ? service.getPeerWorkerRuntime?.(task.id) : undefined;
-    const cutoff = Date.now() - 100_000;
+    const cutoff = Date.now() - 90_000;
     const attention = runtime?.approvals?.some(row => Date.parse(row.createdAt) > cutoff) ? 'approval' as const :
       runtime?.questions?.some(row => Date.parse(row.createdAt) > cutoff) ? 'question' as const : undefined;
     const canRequest = pending && !offline && service.supportsResultRetry?.(deviceId) &&

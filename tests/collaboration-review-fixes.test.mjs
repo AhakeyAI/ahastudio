@@ -2,7 +2,6 @@ import { uptime } from 'node:os';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, unlink, stat, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createDispatchRepositories } from './fixtures/collaboration-git.mjs';
 import test from 'node:test';
 import { publishResult } from '../dist-electron/collaboration/remote-result-git.js';
@@ -13,7 +12,7 @@ import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm
 import { RemoteWorkerHost, remoteWorkerClis } from '../dist-electron/collaboration/remote-worker-host.js';
 import { receivedTaskState, canReleaseOutgoingTask, listOutgoingTasks } from '../dist-electron/collaboration/remote-task-view.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { applyPeerDispatch, pendingDelivery } from '../dist-electron/collaboration/peer-dispatch-state.js';
+import { applyPeerDispatch, discardProjectSupplements, pendingDelivery, queuePeerDispatch } from '../dist-electron/collaboration/peer-dispatch-state.js';
 import { peerTaskScope } from '../dist-electron/collaboration/peer-control-transport.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { inspectProjectMount } from '../dist-electron/collaboration/local-project-access.js';
@@ -108,7 +107,7 @@ function hostFixture(t, launch) {
   return { host, task, service, events, directory: host.intentDirectory(task) };
 }
 
-for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']) {
+for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered', 'accepted']) {
   test('completion fence preserves the only result across ' + mode + ' and restart', async t => {
     let events;
     const driver = { processExited: false, provider: 'codex', redactText: text => text,
@@ -126,12 +125,13 @@ for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']
     if (mode === 'stop') Object.assign(task, { stopRequested: true, releaseRequested: true });
     if (mode === 'exit') driver.processExited = true;
     if (mode === 'snapshot failure') await mkdir(join(directory, 'pending.tmp'));
+    const delivered = mode === 'delivered' || mode === 'accepted';
     if (mode === 'shutdown') await host.close();
     else {
-      if (mode === 'delivered') service.getStatus = () => ({ deviceId: 'B', connected: true });
+      if (delivered) service.getStatus = () => ({ deviceId: 'B', connected: true });
       service.getSnapshot = () => ({ entities: { task: [] } });
       await host.reconcile(task);
-      if (mode === 'delivered') {
+      if (delivered) {
         assert.equal(task.status, 'snapshot-ready');
         task.stopRequested = true;
         await host.reconcile(task);
@@ -144,6 +144,7 @@ for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']
     const restart = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('replayed'));
     t.after(() => restart.close());
     Object.assign(task, { stopRequested: true, releaseRequested: true });
+    if (mode === 'accepted') task.snapshotAccepted = true;
     if (mode === 'snapshot failure') {
       assert.equal(task.dispatchFailure.code, 'SNAPSHOT_FAILED');
       assert.equal(canReleaseOutgoingTask({ ...task, releaseRequested: false }), false);
@@ -152,7 +153,7 @@ for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']
       return;
     }
     await restart.reconcile(task);
-    if (mode !== 'delivered') {
+    if (!delivered) {
       await restart.reconcile(task);
       assert.notEqual(task.status, 'released');
       assert.equal(git(cwd, 'show', 'refs/worktree/aha-result:done.txt'), mode);
@@ -160,6 +161,13 @@ for (const mode of ['stop', 'exit', 'shutdown', 'snapshot failure', 'delivered']
       await restart.reconcile(task);
     }
     assert.equal(task.status, 'released');
+    if (mode === 'accepted') {
+      assert.equal(git(service.configuration.getProjectGrant().mount.path, 'for-each-ref', 'refs/heads/aha/recovered'), '');
+    }
+    if (mode === 'delivered') {
+      const repo = service.configuration.getProjectGrant().mount.path;
+      assert.equal(git(repo, 'show', restart.recoveryBranch(task) + ':done.txt'), mode);
+    }
     assert.equal(task.releaseRequested, true);
     assert.equal(task.exitConfirmed, true);
     assert.deepEqual(receivedTaskState(task), { occupied: false, releaseRequested: false, protectedResult: false });
@@ -915,7 +923,7 @@ for (const change of ['none', 'revoked', 'identity', 'account']) {
     const oid = git(bRepo, 'rev-parse', 'HEAD');
     const branch = 'aha/remote/request/' + oid.slice(0, 12);
     git(bRepo, 'push', remote, oid + ':refs/heads/' + branch);
-    git(aRepo, 'config', 'url.' + pathToFileURL(remote).href + '.insteadOf', origin);
+    const { runNetworkGitCommand } = await import('../dist-electron/git/git-exec.js');
     const originalProtocol = process.env.GIT_ALLOW_PROTOCOL;
     process.env.GIT_ALLOW_PROTOCOL = 'file';
     t.after(() => {
@@ -937,7 +945,11 @@ for (const change of ['none', 'revoked', 'identity', 'account']) {
       getDispatchSource: () => ({ projectId: project.id, mount }),
       configuration: { getProjectGrant: () => status.connected ? grant : undefined },
       setBundleResultTarget: () => () => {}, subscribe: fn => { notify = fn; return () => {}; },
-    }, join(root, 'reviews'), () => true, () => finished.resolve());
+    }, join(root, 'reviews'), () => true, () => finished.resolve(), undefined, undefined,
+    (args, options) => {
+      assert.ok(args.includes('origin'));
+      return runNetworkGitCommand(args.map(arg => arg === 'origin' ? remote : arg), options);
+    });
     t.after(() => dispatch.close());
     const checkpoint = Promise.withResolvers();
     const resume = Promise.withResolvers();
@@ -1076,4 +1088,267 @@ test('executor stops only its own standby worker, preserves capacity until exit 
   assert.ok(await stat(join(directory, 'worktree')));
   await assert.rejects(host.manage(task.id, task.attemptId, 'release'));
   assert.equal(events.some(e => e.action === 'task.control'), false);
+});
+
+for (const mode of ['crash', 'shutdown']) {
+  test('unfinished turn survives ' + mode + ' and restart without a completion receipt', async t => {
+    const driver = { processExited: false, provider: 'codex', redactText: text => text,
+      open: async () => 'fixture', startTurn: async () => ({ status: 'accepted' }),
+      async close() { this.processExited = true; } };
+    const { host, task, directory, service, events } = hostFixture(t, () => driver);
+    await host.reconcile(task);
+    const cwd = join(directory, 'worktree');
+    await writeFile(join(cwd, 'partial.txt'), mode);
+    if (mode === 'crash') {
+      driver.processExited = true;
+      await host.reconcile(task);
+    }
+    await host.close();
+    service.transferGitBundle = async () => assert.fail('unexpected publication');
+    service.getSnapshot = () => ({ entities: { task: [task] } });
+    service.getStatus = () => ({ deviceId: 'B', connected: true });
+    const restart = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('replayed'));
+    t.after(() => restart.close());
+    await restart.job;
+    assert.equal(task.deliveryError.code, 'RESULT_RETAINED');
+    assert.equal(events.some(row => row.status === 'snapshot-ready'), false);
+    assert.equal(git(cwd, 'show', 'refs/worktree/aha-result:partial.txt'), mode);
+    await restart.retainResult(task.id, task.attemptId);
+    assert.equal(await restart.hasRecoveryBranch(task), true);
+  });
+}
+
+for (const mode of ['normal', 'crossed', 'legacy', 'same-oid']) {
+  test('release application evidence: ' + mode, () => {
+    const id = crypto.randomUUID();
+    const attemptId = crypto.randomUUID();
+    const baseCommit = 'a'.repeat(40);
+    const snapshotOid = 'b'.repeat(40);
+    const initial = { id, attemptId, baseCommit, receivedAt: 1, revision: 1, transport: 'peer',
+      sourceDeviceId: 'A', targetDeviceId: 'B', status: 'running', snapshots: [], pendingFollowups: [] };
+    const a = { tasks: { [id]: structuredClone(initial) }, commands: {} };
+    const b = structuredClone(a);
+    const send = (from, action, fields) => {
+      let envelope;
+      queuePeerDispatch({ transaction: fn => fn(from === 'A' ? a : b, { deviceId: from },
+        (toDeviceId, scope, kind, payload) => { envelope = { fromDeviceId: from, toDeviceId, scope, kind, payload }; }) },
+      { protocol: 2, requestId: crypto.randomUUID(), action, payload: { taskId: id, attemptId, ...fields } });
+      return structuredClone(envelope);
+    };
+    const snapshot = () => send('B', 'task.event', { status: 'snapshot-ready', baseCommit, snapshotOid,
+      branch: 'aha/remote/test/' + snapshotOid.slice(0, 12) });
+    const first = snapshot();
+    if (mode !== 'crossed') assert.equal(applyPeerDispatch(a, first), true);
+    if (mode === 'same-oid') {
+      const next = send('A', 'task.control', { operation: 'supplement', text: 'again', controlEpoch: 0 });
+      assert.equal(applyPeerDispatch(b, next), true);
+      const running = send('B', 'task.event', { status: 'running', deliveredFollowupIds: [next.payload.command.requestId] });
+      assert.equal(applyPeerDispatch(a, running), true);
+      snapshot();
+    }
+    const stop = send('A', 'task.control', { operation: 'stop' });
+    if (mode === 'crossed') assert.equal(applyPeerDispatch(a, first), false);
+    assert.equal(applyPeerDispatch(b, stop), true);
+    assert.equal(a.tasks[id].snapshots.length, mode === 'crossed' ? 0 : 1);
+    assert.equal(b.tasks[id].snapshots.length, 1);
+    assert.equal(applyPeerDispatch(a, send('B', 'task.event', { status: 'stopped', exitConfirmed: true })), true);
+    const release = send('A', 'task.control', { operation: 'release' });
+    if (mode === 'legacy') delete release.payload.acceptedSnapshot;
+    const restart = structuredClone(b);
+    assert.equal(applyPeerDispatch(restart, release), true);
+    assert.equal(restart.tasks[id].snapshotAccepted, mode === 'normal');
+  });
+}
+
+test('GitHub publication preserves approved SSH target and safe broker and proxy only', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { discoverProject } = await import('../dist-electron/collaboration/project-identity.js');
+  const original = process.env.GIT_CONFIG_GLOBAL;
+  t.after(() => {
+    if (original === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = original;
+  });
+  const config = join(root, 'isolated.gitconfig');
+  await writeFile(config, '[credential]\n helper = manager\n[http]\n proxy = http://localhost:1\n[core]\n hooksPath = unwanted\n');
+  process.env.GIT_CONFIG_GLOBAL = config;
+  const url = 'https://github.com/fixture/repo';
+  const ssh = 'git@github.com:fixture/repo.git';
+  git(repo, 'remote', 'add', 'origin', url);
+  git(repo, 'remote', 'set-url', '--push', 'origin', ssh);
+  const snapshotOid = git(repo, 'rev-parse', 'HEAD');
+  const branch = 'aha/remote/test/' + snapshotOid.slice(0, 12);
+  const seen = [];
+  await publishResult(repo, { branch, snapshotOid }, url, () => {}, async (args, { env }) => {
+    seen.push(args[2]);
+    assert.equal(env.GIT_CONFIG_VALUE_0, 'manager');
+    assert.ok(Object.values(env).includes('http://localhost:1'));
+    assert.ok(!Object.values(env).includes('unwanted'));
+    return { exitCode: 0, stdout: snapshotOid + '\trefs/heads/' + branch };
+  });
+  assert.deepEqual(seen, [ssh, ssh]);
+  assert.equal((await discoverProject(repo)).status, 'resolved');
+  git(repo, 'config', 'url.https://github.com/other/repo.insteadOf', url);
+  assert.equal((await discoverProject(repo)).status, 'identity-unresolved');
+  git(repo, 'config', '--unset-all', 'url.https://github.com/other/repo.insteadOf');
+  git(repo, 'config', '--add', 'remote.origin.url', url);
+  assert.equal((await discoverProject(repo)).status, 'identity-unresolved');
+});
+
+test('bundle generation ignores inherited hooks and index redirection', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const hooks = join(root, 'hooks');
+  await mkdir(hooks);
+  await writeFile(join(hooks, 'reference-transaction'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  git(repo, 'config', 'core.hooksPath', hooks);
+  const head = git(repo, 'rev-parse', 'HEAD');
+  assert.throws(() => git(repo, 'update-ref', 'refs/aha/check', head));
+  const bytes = await createGitBundle(repo, 'f'.repeat(32), head, [], 1000000);
+  assert.ok(bytes.byteLength > 0);
+  assert.equal(git(repo, 'for-each-ref', 'refs/aha'), '');
+});
+
+test('reboot salvages a later interrupted turn, even with a temporary journal and renewed grant', async t => {
+  const driver = { processExited: false, provider: 'codex', redactText: text => text,
+    open: async () => 'fixture', startTurn: async () => ({ status: 'accepted' }), close: async () => {} };
+  const { host, service, task, directory } = hostFixture(t, () => driver);
+  await host.reconcile(task);
+  const cwd = join(directory, 'worktree');
+  git(cwd, 'update-ref', 'refs/worktree/aha-result', task.baseCommit);
+  await writeFile(join(cwd, 'later.txt'), 'partial');
+  await writeFile(join(directory, 'pending.tmp'), 'interrupted');
+  Object.assign(task, { bindingRevision: 1, status: 'stop-unconfirmed', snapshotRound: 0,
+    snapshots: [{ attemptId: task.attemptId, snapshotOid: task.baseCommit, baseCommit: task.baseCommit }] });
+  service.configuration.getProjectGrant().revision++;
+  await host.close();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + (uptime() + 120) * 1000);
+  service.getSnapshot = () => ({ entities: { task: [task] } });
+  service.getStatus = () => ({ deviceId: 'B', connected: true });
+  const restart = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('replayed'));
+  t.after(() => restart.close());
+  await restart.job;
+  await restart.manage(task.id, task.attemptId, 'verify');
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.deliveryError.code, 'RESULT_RETAINED');
+  await restart.retainResult(task.id, task.attemptId);
+  assert.equal(git(cwd, 'show', restart.recoveryBranch(task) + ':later.txt'), 'partial');
+  assert.equal(git(cwd, 'rev-parse', 'refs/aha/interrupted/' + task.baseCommit), task.baseCommit);
+});
+
+test('remote auto is capped by both device policy and approval grant, effort reaches the driver', async t => {
+  for (const [allow, local, expected] of [[false, 'auto', 'ask'], [true, 'ask', 'ask'], [true, 'auto', 'auto']]) {
+    let opened;
+    const { host, service, task } = hostFixture(t, () => ({
+      processExited: false, provider: 'codex', redactText: text => text,
+      open: async options => { opened = options; return 'fixture'; },
+      startTurn: async () => ({ status: 'accepted' }), async close() { this.processExited = true; },
+    }));
+    host.ceiling = () => ({ permissionMode: local, readOnly: false });
+    task.taskContext.constraints = ['aha-workstream-v1:auto:write'];
+    task.effort = 'high';
+    service.configuration.getProjectGrant().allowOriginApproval = allow;
+    await host.reconcile(task);
+    assert.equal(opened.permission.permissionMode, expected);
+    assert.equal(opened.effort, 'high');
+  }
+});
+
+test('receipt failure never launches or retries a claimed attempt', async t => {
+  const { host, service, task } = hostFixture(t, () => assert.fail('unexpected launch'));
+  const send = service.send;
+  service.send = (kind, payload) => kind === 'task.receipt' ? Promise.reject(new Error('interrupted')) : send(kind, payload);
+  await host.reconcile(task);
+  assert.equal(task.status, 'rejected');
+  await host.reconcile(task);
+  assert.equal(receivedTaskState(task).occupied, false);
+});
+
+test('first use declined before initializing a plain folder or sending an offer', async t => {
+  const root = tmpDir(t);
+  const service = { setBundleResultTarget: () => () => {}, subscribe: () => () => {}, getSnapshot: () => undefined,
+    getStatus: () => ({ connected: true, deviceId: 'A' }), supportsWorkstreamWorker: () => true,
+    send: () => assert.fail('unexpected send') };
+  const dispatch = new RemoteSwarmDispatch(service, root, () => true, undefined, undefined, async () => false);
+  t.after(() => dispatch.close());
+  await assert.rejects(dispatch.dispatch({ cwd: root, cli: 'codex', deviceId: 'B' }), /未授权/);
+  await assert.rejects(stat(join(root, '.git')), { code: 'ENOENT' });
+});
+
+test('reboot after receipt before worktree creation retires the empty claim without replay', async t => {
+  const { service, task, directory, host } = hostFixture(t, () => assert.fail('replayed'));
+  await host.close();
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'repo'), service.configuration.getProjectGrant().mount.path);
+  Object.assign(task, { status: 'received', receivedAt: 1 });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + (uptime() + 120) * 1000);
+  service.getSnapshot = () => ({ entities: { task: [task] } });
+  service.getStatus = () => ({ deviceId: 'B', connected: true });
+  const restart = new RemoteWorkerHost(service, join(directory, '..'), () => true, () => assert.fail('replayed'));
+  t.after(() => restart.close());
+  await restart.job;
+  assert.equal(task.status, 'stop-unconfirmed');
+  await restart.manage(task.id, task.attemptId, 'verify');
+  assert.equal(task.status, 'stopped');
+  task.releaseRequested = true;
+  await restart.manage(task.id, task.attemptId, 'release');
+  assert.equal(task.status, 'released');
+});
+
+test('revoking a queued offer retires its prompt and approval even after offline reauthorization', () => {
+  const task = { id: 'task', projectId: 'project', attemptId: 'attempt', status: 'offered', targetDeviceId: 'B' };
+  const peerOutbox = ['dispatch.offer', 'worker.runtime.reply'].map((kind, i) => ({
+    kind, id: String(i), fromDeviceId: 'A', toDeviceId: 'B', seq: i + 1,
+    payload: { taskId: task.id, attemptId: task.attemptId, privateText: 'retired' },
+  }));
+  const device = { deviceId: 'A', peerControl: { tasks: { task }, peerOutbox } };
+  discardProjectSupplements(device, task.projectId);
+  const saved = JSON.parse(JSON.stringify(device.peerControl));
+  assert.deepEqual(saved.peerOutbox.map(row => row.payload), [{}, {}]);
+  assert.equal(receivedTaskState(saved.tasks.task).occupied, false);
+});
+
+test('offline dispatch recovery uses only the persisted originating account, device and member', async t => {
+  const { CollaborationState } = await import('../dist-electron/collaboration/state.js');
+  const { CollaborationService } = await import('../dist-electron/collaboration/service.js');
+  const file = join(tmpDir(t), 'device.json');
+  const initial = new CollaborationState(file);
+  const task = { id: 'task', requestId: 'member', sourceDeviceId: 'A', targetDeviceId: 'B' };
+  await initial.updateDevice('owner', () => ({ deviceId: 'A', peerControl: { tasks: { task } } }));
+  await initial.flush();
+  const state = new CollaborationState(file);
+  await state.load();
+  const lookup = (key, connection, device = 'B') =>
+    CollaborationService.prototype.findLocalDispatch.call({ state, key, connection }, 'member', device);
+  assert.equal(lookup('owner', {}), task.id);
+  assert.equal(lookup('other', {}), null);
+  assert.equal(lookup('owner', undefined), null);
+  assert.equal(lookup('owner', {}, 'other'), undefined);
+});
+
+test('same repository identity in another clone requires confirmation before any transfer', async t => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const cwd = join(root, 'different');
+  git(root, 'clone', '-q', repo, cwd);
+  git(cwd, 'remote', 'remove', 'origin');
+  const project = { id: 'project', repositoryIdentity: { provider: 'none', objectFormat: 'sha1',
+    initialCommit: git(repo, 'rev-parse', 'HEAD') } };
+  const grant = { authorized: true, mount: await inspectProjectMount(project, repo), revision: 1 };
+  const service = { setBundleResultTarget: () => () => {}, subscribe: () => () => {},
+    getSnapshot: () => ({ entities: { project: [project], task: [] } }),
+    configuration: { getProjectGrant: () => grant, resolveProject: async () => grant },
+    getStatus: () => ({ connected: true, deviceId: 'A' }), supportsWorkstreamWorker: () => true,
+    async send(action) {
+      assert.equal(action, 'project.resolve');
+      return { status: 'sent', value: project };
+    } };
+  let asked;
+  const dispatch = new RemoteSwarmDispatch(service, root, () => true, undefined, undefined,
+    async path => { asked = path; return false; });
+  t.after(() => dispatch.close());
+  await assert.rejects(dispatch.dispatch({ cwd, cli: 'codex', deviceId: 'B' }), /未授权/);
+  assert.equal(asked, await realpath(cwd));
 });

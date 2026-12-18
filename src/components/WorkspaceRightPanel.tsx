@@ -374,11 +374,13 @@ export function WorkspaceRightPanel({
 
   const owner = workstreamId ?? (remoteTaskId ? wsState.snapshot?.agents.find(a => a.remoteTaskId === remoteTaskId)?.workstreamId : undefined);
   const scopedWorkspace = workstreamsEnabled && owner && owner === wsState.snapshot?.activeWorkstreamId;
-  const boundSwarm = !owner && swarmState.swarms.find(sw =>
+  const [showWorkstream, setShowWorkstream] = useState(false);
+  const boundSwarm = !showWorkstream && !owner && swarmState.swarms.find(sw =>
     !wsState.snapshot?.workstreams.some(ws => ws.swarmSessionIds.includes(sw.id)) &&
     (remoteTaskId ? swarmState.details[sw.id]?.members.some(m => m.remoteTaskId === remoteTaskId) :
       activeSessionId && sw.coordinatorSessionId === activeSessionId)) || undefined;
   useEffect(() => {
+    setShowWorkstream(false);
     if (!swarmRequest) setRequestedSwarm(null);
     if (!workstreamNavRequest) setActiveDetailKey(null);
   }, [projectRoot, activeSessionId, remoteTaskId, owner]);
@@ -404,18 +406,18 @@ export function WorkspaceRightPanel({
   const openSwarmMember = useCallback((swarmId: string, memberId: string) => {
     const taskId = swarmClient.getSnapshot().details[swarmId]?.members.find(member => member.id === memberId)?.remoteTaskId;
     if (taskId) {
-      void openRemoteMember(taskId, onNotify);
+      void openRemoteMember(taskId, onNotify, worktreeActions.selectProject);
       return;
     }
     // A nested Swarm member belongs to the Workstream whose agent list mirrors it.
     const snap = workstreamClient.getSnapshot().snapshot;
     const mirror = snap?.agents.find((a) => a.swarmSessionId === swarmId && a.swarmMemberId === memberId);
     onOpenAgentInStageRef.current?.({ kind: 'swarm-member', swarmId, memberId, workstreamId: mirror?.workstreamId ?? null });
-  }, [onNotify]);
+  }, [onNotify, worktreeActions]);
 
   const openWorkstreamAgentTab = useCallback((workstreamId: string, agent: WorkstreamAgentView) => {
     if (agent.remoteTaskId) {
-      void openRemoteMember(agent.remoteTaskId, onNotify);
+      void openRemoteMember(agent.remoteTaskId, onNotify, worktreeActions.selectProject);
       return;
     }
     if (agent.role === 'swarm-member' && agent.swarmSessionId && agent.swarmMemberId) {
@@ -423,7 +425,7 @@ export function WorkspaceRightPanel({
       return;
     }
     onOpenAgentInStageRef.current?.({ kind: 'workstream-agent', workstreamId, agentId: agent.id, handle: agent.handle });
-  }, [onNotify, openSwarmMember]);
+  }, [onNotify, openSwarmMember, worktreeActions]);
 
   const openTaskTab = useCallback((workstreamId: string, taskId: string) => {
     const key = `task:${workstreamId}:${taskId}`;
@@ -582,7 +584,7 @@ export function WorkspaceRightPanel({
   }, [openTools]);
 
   const selectTool = (id: RightPanelToolId) => {
-    if (id === 'docs') setRequestedSwarm(null);
+    if (id === 'docs') { setRequestedSwarm(null); setShowWorkstream(true); }
     setOpenTools((prev) => openTool(prev, id));
     setActiveDetailKey(null);
     const { view, sub } = viewForTool(id);
@@ -782,7 +784,7 @@ export function WorkspaceRightPanel({
           onNotify={onNotify}
         />
       );
-    } else if (workstreamsEnabled && !scopedWorkspace && !standalone && !requestedSwarm) {
+    } else if (workstreamsEnabled && !showWorkstream && !scopedWorkspace && !standalone && !requestedSwarm) {
       body = swarmSubTab === 'members'
         ? <RemoteTaskList cwd={gitRoot ?? undefined} onNotify={onNotify} />
         : <div className="swarm-empty">请选择工作流或独立 Swarm</div>;
@@ -794,7 +796,7 @@ export function WorkspaceRightPanel({
           cwd={cwd}
           activeSessionId={boundSwarm?.coordinatorSessionId ?? activeSessionId}
           requestedSwarmId={requestedSwarm ?? boundSwarm?.id}
-          onBackToWorkstreams={() => setRequestedSwarm(null)}
+          onBackToWorkstreams={() => { setRequestedSwarm(null); setShowWorkstream(true); }}
           activeTab={swarmSubTab}
           onActiveTabChange={setSwarmSubTab}
           workstreamRequest={panelRequest}

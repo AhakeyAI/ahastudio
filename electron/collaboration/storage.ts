@@ -172,11 +172,16 @@ export class CollaborationStorage {
     if (claim && area === 'workers' && (bound || exists)) throw new Error('此任务尝试已有执行记录，禁止重派。');
     if (!bound && (claim || exists)) {
       const pendingRepos = area === 'repos' && !exists ? [...this.data.pendingRepos, name] : this.data.pendingRepos;
-      this.save({ ...this.data, pendingRepos, bindings: { ...this.data.bindings, [key]: dir } });
+      const roots = dir !== legacy && !this.data.roots[root] ? { ...this.data.roots, [root]: plain(root) } : this.data.roots;
+      this.save({ ...this.data, roots, pendingRepos, bindings: { ...this.data.bindings, [key]: dir } });
     } else if (area === 'repos' && exists && this.data.pendingRepos.includes(name)) {
       this.save({ ...this.data, pendingRepos: this.data.pendingRepos.filter(item => item !== name) });
     }
     return target;
+  }
+
+  claimedWorker(key: string) {
+    return !!this.data.bindings['workers/' + key];
   }
 
   knownReview(handle: string) {
@@ -189,12 +194,12 @@ export class CollaborationStorage {
     if (this.path('repos', name) !== path || !stat(dirname(path))) throw new Error('托管仓库绑定已变化。');
   }
 
-  repositories(projectId: string) {
+  repositories(projectId: string, claim = true) {
     if (!/^prj_[a-f0-9-]{36}$/.test(projectId)) throw new Error('托管项目标识无效。');
     const key = 'github/' + projectId;
     const root = this.data.bindings[key] ?? this.active;
     const dir = this.partition(root, 'repos');
-    if (!this.data.bindings[key]) this.save({ ...this.data, bindings: { ...this.data.bindings, [key]: root } });
+    if (claim && !this.data.bindings[key]) this.save({ ...this.data, bindings: { ...this.data.bindings, [key]: root } });
     return dir;
   }
 

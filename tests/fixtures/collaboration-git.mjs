@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 export const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {
   windowsHide: true, encoding: 'utf8',
@@ -21,9 +20,7 @@ export async function createDispatchRepositories(root, { cloneForB = true } = {}
   if (cloneForB) git(root, 'clone', '-q', remote, bRepo);
   git(aRepo, 'remote', 'add', 'origin', origin);
   if (cloneForB) git(bRepo, 'remote', 'set-url', 'origin', origin);
-  const gitConfig = join(root, 'git-config');
-  await writeFile(gitConfig, '[url "' + pathToFileURL(remote).href + '"]\n\tinsteadOf = ' + origin + '\n');
   git(aRepo, 'config', 'user.name', 'Fixture');
   git(aRepo, 'config', 'user.email', 'fixture@local.invalid');
-  return { aRepo, bRepo, origin, remote, environment: { GIT_CONFIG_GLOBAL: gitConfig } };
+  return { aRepo, bRepo, origin, remote, environment: { FIXTURE_FETCH_ORIGIN: remote } };
 }

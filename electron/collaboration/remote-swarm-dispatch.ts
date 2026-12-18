@@ -1,8 +1,9 @@
+import { localGit as runGitCommand } from './local-git.js';
 import { createHash } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runGitCommand, runNetworkGitCommand } from '../git/git-exec.js';
+import { FULL_GIT_OID, resolveLinkedWorktreeGitCommonDir, runNetworkGitCommand } from '../git/git-exec.js';
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
 import { HubHttpError } from './connection.js';
 import { bundleResultRef, hasBundleCommit } from './git-bundle-sync.js';
@@ -20,7 +21,7 @@ type ImportView = { status: 'importing' | 'imported' | 'failed'; branch?: string
 type ImportEntry = {
   key: string; attempts: number; view: ImportView; job?: Promise<void>; retry?: NodeJS.Timeout;
   snapshot: RemoteSnapshot; paused?: boolean; receipt?: unknown;
-  target: { path: string; commonDirectory: string; current(): boolean; validate(): Promise<void> };
+  target: { revision?: number; path: string; commonDirectory: string; current(): boolean; validate(): Promise<void> };
 };
 class ResultTargetError extends Error {}
 class ResultImportPaused extends Error {}
@@ -45,7 +46,9 @@ export class RemoteSwarmDispatch {
 
   constructor(private readonly service: CollaborationService, readonly reviewRoot: string,
     private readonly enabled: () => boolean, private readonly onResultChanged?: () => void,
-    private readonly reviewInUse?: (path: string) => boolean) {
+    private readonly reviewInUse?: (path: string) => boolean,
+    private readonly confirmShare?: (path: string, device: string) => Promise<boolean>,
+    private readonly networkGit = runNetworkGitCommand) {
     this.stopTarget = service.setBundleResultTarget(async (peer, spec) => {
       const task = outgoingTask(service, spec.taskId ?? '');
       if (!task || task.targetDeviceId !== peer || task.attemptId !== spec.attemptId ||
@@ -112,7 +115,7 @@ export class RemoteSwarmDispatch {
         throw new ResultTargetError('远端任务的发起目录、仓库身份或授权已变化。');
       }
     };
-    return { path: mount?.path ?? '', commonDirectory: mount?.commonDirectory ?? '', current, validate };
+    return { revision: grant?.revision, path: mount?.path ?? '', commonDirectory: mount?.commonDirectory ?? '', current, validate };
   }
 
   listDevices() {
@@ -206,13 +209,24 @@ export class RemoteSwarmDispatch {
     if (input.cli !== 'codex') throw new Error('无法验证该驱动的外发工具隔离，远端仅支持 Codex。');
     if (!this.service.supportsWorkstreamWorker(input.deviceId)) throw new Error('对端未启用新版远端 Worker。');
     let repo = await discoverProject(input.cwd);
-    if (repo.status !== 'resolved') repo = await discoverProject((await initializeLocalCollaborationRepository(input.cwd)).path);
+    let approved = false;
+    const confirm = async (path: string) => {
+      if (!await this.confirmShare?.(path, input.deviceId)) throw new Error('未授权此目录，请在跨设备协作设置中准备共享项目。');
+      assertCurrent();
+      approved = true;
+    };
+    if (repo.status === 'directory') {
+      await confirm(repo.path);
+      repo = await discoverProject((await initializeLocalCollaborationRepository(repo.path)).path);
+    }
     if (repo.status !== 'resolved') throw new Error('无法确认本机共享项目。');
 
     const resolved = await this.service.send('project.resolve', { repositoryIdentity: repo.repositoryIdentity }).catch(error => {
       if (error instanceof HubHttpError && error.code === 'PROJECT_NOT_FOUND') return undefined;
       throw error;
     });
+    assertCurrent();
+    if (!resolved && !approved) await confirm(repo.path);
     const answer = resolved ?? await this.service.send('project.create', { config: {
       name: basename(repo.path).slice(0, 80), repositoryIdentity: repo.repositoryIdentity,
       ...(repo.repository ? { repository: repo.repository } : {}),
@@ -225,11 +239,21 @@ export class RemoteSwarmDispatch {
     }
     const grant = this.service.configuration.getProjectGrant(projectId);
     if (grant && !grant.authorized) throw new Error('本机共享项目授权已撤销。');
-    if (!grant) await this.service.configuration.authorizeProject(projectId, repo.path, false, true);
+    if (!grant) {
+      if (!approved) await confirm(repo.path);
+      assertCurrent();
+      if (this.service.configuration.getProjectGrant(projectId)) throw new Error('项目授权已变化，请重新派发。');
+      await this.service.configuration.authorizeProject(projectId, repo.path, false, false);
+    }
     const registered = await this.service.configuration.resolveProject(projectId);
     const project = this.service.getSnapshot()?.entities.project.find(row => row.id === projectId);
     if (!project) throw new Error('无法确认共享项目。');
+    if (!approved && (!sameProjectPath(registered.mount.path, repo.path) ||
+        !sameProjectPath(registered.mount.commonDirectory, repo.commonDirectory))) await confirm(repo.path);
     const mount: ProjectMount = await inspectProjectMount(project, repo.path);
+    if (!sameProjectPath(mount.path, repo.path) || !sameProjectPath(mount.commonDirectory, repo.commonDirectory)) {
+      throw new Error('确认后派发源目录已变化。');
+    }
     if (!sameRepositoryIdentity(registered.mount.repositoryIdentity, mount.repositoryIdentity)) {
       throw new Error('本机共享项目与当前工作库身份不同。');
     }
@@ -268,7 +292,7 @@ export class RemoteSwarmDispatch {
     if (!transferred) {
       if (!repo.repository) throw new Error('纯本地项目基线未送达。');
       // The execution device fetches this exact marker from its authorized origin.
-      const remote = await runNetworkGitCommand(['ls-remote', '--refs', 'origin'], { cwd: repo.path, readOnly: true });
+      const remote = await this.networkGit(['ls-remote', '--refs', 'origin'], { cwd: repo.path, readOnly: true });
       if (remote.exitCode !== 0 || !remote.stdout.split(/\r?\n/).some(line => line.startsWith(base + '\t'))) {
         throw new Error('GitHub 兜底要求批准的基线提交已推送至 origin。');
       }
@@ -283,6 +307,10 @@ export class RemoteSwarmDispatch {
     }, input.memberId);
     if (command.status !== 'sent') throw new Error('远端派发结果未确认。');
     return command.value.id;
+  }
+
+  findDispatch(memberId: string, device: string) {
+    return this.service.findLocalDispatch(memberId, device);
   }
 
   timeline(taskId: string) {
@@ -309,8 +337,8 @@ export class RemoteSwarmDispatch {
     else if (status === 'stop-unconfirmed') phase = 'exit-unconfirmed';
     else if (error) phase = 'error';
     else if (task.stopRequested && !task.exitConfirmed) phase = 'stopping';
-    else if (runtime?.approvals?.length) phase = 'approval';
-    else if (runtime?.questions?.length) phase = 'question';
+    else if (runtime?.approvals?.some(row => Date.parse(row.createdAt) > Date.now() - 90_000)) phase = 'approval';
+    else if (runtime?.questions?.some(row => Date.parse(row.createdAt) > Date.now() - 90_000)) phase = 'question';
     else if (queued && (status === 'running' || status === 'snapshot-ready')) phase = 'queued';
     const failed = (phase === 'error' && status !== 'released') || status === 'failed' || status === 'rejected' ||
       (task?.status === 'stopped' && (!snapshot || !this.currentRound(task)));
@@ -393,7 +421,7 @@ export class RemoteSwarmDispatch {
       if (!result) continue;
       const key = resume ? entry!.key : JSON.stringify([task.attemptId, result.snapshotOid]);
       if (!resume && (result.baseCommit !== task.baseCommit || (result.attemptId && result.attemptId !== task.attemptId))) continue;
-      if (entry?.key !== key || (!resume && entry.receipt !== task.snapshotReceiptId && entry.view.status === 'failed')) {
+      if (entry?.key !== key || entry.target.revision !== this.service.configuration.getProjectGrant(task.projectId)?.revision || (!resume && entry.receipt !== task.snapshotReceiptId && entry.view.status === 'failed')) {
         clearTimeout(entry?.retry);
         const target = this.resultTarget(task, now => now.status !== 'released' && !now.releaseRequested &&
           Array.isArray(now.snapshots) && now.snapshots.some(snapshot =>
@@ -458,7 +486,7 @@ export class RemoteSwarmDispatch {
     }
     const temporaryRef = bundleResultRef(id);
     if (!await hasBundleCommit(root, result.snapshotOid)) {
-      await fetchResult(root, requestId, result, safePublicationError, validate);
+      await fetchResult(root, requestId, result, safePublicationError, validate, this.networkGit);
     }
     await validate();
     await verifyResultAncestry(root, result.baseCommit, result.snapshotOid);

@@ -22,6 +22,8 @@ function getStandardBinDirs(): string[] {
     if (home) dirs.push(`${home}\\.grok\\bin`);
     // Scoop
     if (home) dirs.push(`${home}\\scoop\\shims`);
+    const programs = process.env.ProgramFiles ?? 'C:\\Program Files';
+    dirs.push(programs + '\\Git\\cmd', programs + '\\GitHub CLI');
     // Chocolatey
     dirs.push('C:\\ProgramData\\chocolatey\\bin');
     return dirs;

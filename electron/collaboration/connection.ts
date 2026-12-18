@@ -92,7 +92,7 @@ export async function hubRequest(
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   });
   if (!response.ok) {
-    const error = await response.json().catch(() => null) as { detail?: { code?: unknown } } | null;
+    const error = await readHubBody(response, 65536).then(bytes => JSON.parse(bytes.toString('utf8'))).catch(() => null) as { detail?: { code?: unknown } } | null;
     const code = error?.detail?.code;
     throw new HubHttpError(response.status, typeof code === 'string' && /^[A-Z0-9_]{1,80}$/.test(code) ? code : undefined);
   }
@@ -139,7 +139,7 @@ interface ConnectionOptions {
   onStreamNotice?(notice: StreamNotice): void;
   onMetrics?(notice: MetricsNotice): void;
   onMailbox?(entry: MailboxEntry): void;
-  onStatus(connected: boolean, generation?: number): void;
+  onStatus(connected: boolean, generation?: number, rejected?: string): void;
 }
 
 export class HubConnection {
@@ -161,7 +161,7 @@ export class HubConnection {
     this.connect();
   }
 
-  stop(): void {
+  stop(rejected?: string): void {
     clearTimeout(this.timer);
     const socket = this.socket;
     this.socket = undefined;
@@ -170,7 +170,7 @@ export class HubConnection {
     this.relay?.stop();
     this.relay = undefined;
     socket?.close();
-    this.options.onStatus(false);
+    this.options.onStatus(false, undefined, rejected);
   }
 
   command(command: HubCommand, link: HubLink | undefined = this.link, signal?: AbortSignal): Promise<unknown> {
@@ -285,7 +285,9 @@ export class HubConnection {
 
   private recoverStationRequest(link: HubLink, error: HubHttpError) {
     if (this.link !== link || !link.current()) return;
-    if (error.status === 401 || error.code === 'AUTH_INVALID') this.stop();
+    if ([401, 403, 426].includes(error.status) || error.code === 'AUTH_INVALID') {
+      this.stop(error.status === 426 ? 'upgrade-required' : 'identity-rejected');
+    }
     if (error.status === 409 && error.code === 'CONNECTION_GENERATION_CHANGED' &&
         performance.now() - this.lastGenerationRecovery >= 2_000) {
       this.lastGenerationRecovery = performance.now();
@@ -380,7 +382,7 @@ export class HubConnection {
     socket.on('error', () => {});
     socket.on('unexpected-response', (_request, response) => {
       response.resume();
-      if (this.socket === socket && [401,403,426].includes(response.statusCode ?? 0)) this.stop();
+      if (this.socket === socket && [401,403,426].includes(response.statusCode ?? 0)) this.stop(response.statusCode === 426 ? 'upgrade-required' : 'identity-rejected');
       else socket.terminate();
     });
     socket.on('close', code => {
@@ -393,8 +395,11 @@ export class HubConnection {
       this.link = undefined;
       this.relay?.stop();
       this.relay = undefined;
+      if ([4001,4401,4406].includes(code)) {
+        this.options.onStatus(false, undefined, code === 4406 ? 'upgrade-required' : 'identity-rejected');
+        return;
+      }
       this.options.onStatus(false);
-      if ([4001,4401,4406].includes(code)) return;
       const delay = Math.min(30_000, 500 * 2 ** Math.min(this.retry++, 6)) + Math.random() * 250;
       this.timer = setTimeout(() => this.connect(), delay);
     });

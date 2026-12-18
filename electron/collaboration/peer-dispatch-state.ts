@@ -4,7 +4,7 @@ import type { LocalDevice } from './state.js';
 import { peerTaskScope, skipPeerControl, type Enqueue, type PeerCapabilities, type PeerControlState, type PeerControlTransport } from './peer-control-transport.js';
 import { assertHubCommand, commandContent, isSupplementCommand, type HubCommand, type HubEntity, type PeerEnvelope } from './protocol.js';
 
-type DispatchCommand = { command: HubCommand; taskId: string; attemptId: string; at: number };
+type DispatchCommand = { command: HubCommand; taskId: string; attemptId: string; at: number; acceptedSnapshot?: string };
 const terminal = new Set(['stopped', 'released', 'failed', 'rejected']);
 export const occupiesPeerSlot = (row: HubEntity) => !terminal.has(String(row.status)) && !(row.status === 'offered' && row.stopRequested);
 const scopeFor = (task: DispatchCommand) => peerTaskScope(task.taskId, task.attemptId);
@@ -32,9 +32,15 @@ export function discardProjectSupplements(device: LocalDevice, projectId: string
   if (!peer) return;
   peer.peerOutbox = peer.peerOutbox.map(envelope => {
     const supplement = peerSupplement(envelope);
-    const task = supplement && peer.tasks[supplement.taskId];
-    return envelope.fromDeviceId === device.deviceId && task?.projectId === projectId
-      ? skipPeerControl(envelope) : envelope;
+    if (!supplement && envelope.kind !== 'dispatch.offer' && envelope.kind !== 'worker.runtime.reply') return envelope;
+    const task = peer.tasks[String(envelope.payload?.taskId)];
+    if (envelope.fromDeviceId !== device.deviceId || task?.projectId !== projectId ||
+        task.attemptId !== envelope.payload?.attemptId) return envelope;
+    if (envelope.kind === 'dispatch.offer') task.stopRequested = true;
+    if (supplement && Array.isArray(task.pendingFollowups)) {
+      task.pendingFollowups = task.pendingFollowups.filter(row => row.delivered || row.id !== supplement.command.requestId);
+    }
+    return skipPeerControl(envelope);
   });
 }
 
@@ -61,6 +67,13 @@ export function getPeerDispatch(data: PeerControlState | undefined, command: Hub
   return data && kindFor(command) ? entityFor(data, command) : undefined;
 }
 
+function snapshotProof(task: HubEntity) {
+  const oid = Array.isArray(task.snapshots) && task.snapshots.at(-1)?.snapshotOid;
+  if (oid && task.snapshotReceiptId && Number.isSafeInteger(task.snapshotRound)) {
+    return JSON.stringify([task.id, task.attemptId, task.snapshotRound, task.snapshotReceiptId, oid]);
+  }
+}
+
 export function queuePeerDispatch(transport: PeerControlTransport, command: HubCommand, authorize?: (task: HubEntity) => void) {
   const kind = kindFor(command);
   if (!kind) throw new Error('无效的跨设备任务操作');
@@ -78,6 +91,9 @@ export function queuePeerDispatch(transport: PeerControlTransport, command: HubC
       String(command.payload.targetDeviceId);
     const input: DispatchCommand = { command, taskId: task?.id ?? randomUUID(),
       attemptId: task ? String(task.attemptId) : randomUUID(), at: Date.now() };
+    if (task && command.action === 'task.control' && command.payload.operation === 'release') {
+      input.acceptedSnapshot = snapshotProof(task);
+    }
     const result = apply(draft, input, ctx.deviceId, target);
     enqueue(target, scopeFor(input), kind, input);
     return result;
@@ -190,7 +206,12 @@ function apply(draft: PeerControlState, input: DispatchCommand, actor: string, p
     } else {
       if (task.status === 'released') return task;
       result = { ...task, revision: task.revision + 1 };
-      if (action === 'dispatch.cancel' || action === 'task.control') control(result, command);
+      if (action === 'dispatch.cancel' || action === 'task.control') {
+        control(result, command);
+        if (p.operation === 'release') {
+          result.snapshotAccepted = !!input.acceptedSnapshot && input.acceptedSnapshot === snapshotProof(task);
+        }
+      }
       else if (action === 'task.receipt') {
         if (task.status !== 'offered') reject('DISPATCH_NOT_OFFERED');
         Object.assign(result, { status: 'received', receivedAt: at, bindingRevision: p.bindingRevision });
@@ -287,6 +308,7 @@ function event(task: HubEntity, p: Record<string, unknown>, at: number, requestI
     // Keep the most recent settlement last even when a turn restores an older tree.
     task.snapshots = [...snapshots.filter(row => row.snapshotOid !== p.snapshotOid),
       { attemptId: task.attemptId, snapshotOid: p.snapshotOid, baseCommit: p.baseCommit, branch: p.branch }].slice(-32);
+    delete task.snapshotAccepted;
     task.snapshotReceiptId = requestId;
     task.snapshotRound = followups.filter(row => row.delivered).length;
     delete task.deliveryError;

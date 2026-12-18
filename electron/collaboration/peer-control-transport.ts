@@ -219,6 +219,7 @@ export class PeerControlTransport {
       if (ctx?.generation === undefined) return;
       try {
         if (await this.accept(entry.envelope, ctx)) await ctx.acknowledgeMailbox([entry.cursor]);
+        else { this.lastPoll = undefined; this.kick(RETRY); }
       } catch {
         this.lastPoll = undefined;
         this.kick(RETRY);
@@ -227,7 +228,8 @@ export class PeerControlTransport {
   }
 
   private receive(run: () => Promise<void>) {
-    if (this.closed || this.receiving >= 64) return;
+    if (this.closed) return;
+    if (this.receiving >= 64) { this.lastPoll = undefined; this.kick(RETRY); return; }
     this.receiving++;
     void run().catch(() => this.kick(RETRY)).finally(() => { this.receiving--; });
   }
@@ -254,7 +256,21 @@ export class PeerControlTransport {
       const matches = (item: PeerEnvelope) => item.id === ackId && item.toDeviceId === envelope.fromDeviceId &&
         item.scope === envelope.scope && item.seq === envelope.seq;
       if (this.data?.peerOutbox.some(matches)) {
-        await this.update(ctx, draft => { draft.peerOutbox = draft.peerOutbox.filter(item => !matches(item)); });
+        await this.update(ctx, draft => {
+          const sent = draft.peerOutbox.find(matches);
+          if (!sent) return;
+          draft.peerOutbox = draft.peerOutbox.filter(item => !matches(item));
+          // The original direct offer may have arrived without its ACK. Reuse the
+          // tombstone's freed slot to order a stop even when the outbox was full.
+          if (sent.kind !== 'dispatch.offer' || Object.keys(sent.payload ?? {}).length) return;
+          const [, taskId, attemptId] = sent.scope.split(':');
+          const task = draft.tasks[taskId];
+          if (!task?.stopRequested || task.attemptId !== attemptId || task.targetDeviceId !== sent.toDeviceId) return;
+          const command = { protocol: 2, action: 'task.control', requestId: randomUUID(),
+            payload: { taskId, attemptId, operation: 'stop' } };
+          this.enqueueFor(ctx, draft)(sent.toDeviceId, sent.scope, 'dispatch.control',
+            { taskId, attemptId, command, at: Date.now() });
+        });
         this.waiting.get(ackId)?.(true);
         this.retryAfter.delete(ackId);
         this.kick();
@@ -351,11 +367,11 @@ export class PeerControlTransport {
       const scope = sequenceKey(item.toDeviceId, item.scope);
       if (heads.has(scope)) continue;
       heads.add(scope);
-      if (this.jobs.size >= 8 || ctx.isRevoked?.(item.toDeviceId) || !ctx.acceptsPeer(item.toDeviceId) || this.jobs.has(item.id) ||
+      if (this.jobs.size >= 8 || ctx.isRevoked?.(item.toDeviceId) || !ctx.acceptsPeer(item.toDeviceId) || this.jobs.has(scope) ||
           (this.retryAfter.get(item.id) ?? 0) > now) continue;
-      this.jobs.add(item.id);
+      this.jobs.add(scope);
       void this.deliver(ctx, item).catch(() => {}).finally(() => {
-        this.jobs.delete(item.id);
+        this.jobs.delete(scope);
         this.kick();
       });
     }
@@ -372,7 +388,15 @@ export class PeerControlTransport {
   private async skipQueuedControl(ctx: PeerControlContext, envelope: PeerEnvelope) {
     await this.update(ctx, draft => {
       const index = draft.peerOutbox.findIndex(item => item.id === envelope.id);
-      if (index !== -1) draft.peerOutbox[index] = skipPeerControl(envelope);
+      if (index === -1) return;
+      draft.peerOutbox[index] = skipPeerControl(envelope);
+      const task = draft.tasks[String(envelope.payload?.taskId)];
+      if (!task || task.attemptId !== envelope.payload?.attemptId || task.sourceDeviceId !== ctx.deviceId) return;
+      if (envelope.kind === 'dispatch.offer') task.stopRequested = true;
+      const command = envelope.payload?.command as { requestId?: string; payload?: { operation?: string } } | undefined;
+      if (command?.payload?.operation === 'supplement' && Array.isArray(task.pendingFollowups)) {
+        task.pendingFollowups = task.pendingFollowups.filter(row => row.delivered || row.id !== command.requestId);
+      }
     });
     this.retryAfter.delete(envelope.id);
   }
@@ -428,12 +452,19 @@ export class PeerControlTransport {
 
   private async poll(ctx: PeerControlContext) {
     let cursor = 0;
+    let gap = false;
     do {
       const page = await ctx.pollMailbox(cursor);
       const burned: number[] = [];
-      for (const entry of page.messages) if (await this.accept(entry.envelope, ctx)) burned.push(entry.cursor);
+      for (const entry of page.messages) {
+        if (await this.accept(entry.envelope, ctx)) burned.push(entry.cursor);
+        else gap = true;
+      }
       if (burned.length) await ctx.acknowledgeMailbox(burned);
-      if (!page.hasMore) return;
+      if (!page.hasMore) {
+        if (gap) throw new Error('信箱顺序缺口，等待补齐。');
+        return;
+      }
       cursor = page.cursor;
     } while (!this.closed && this.context()?.generation === ctx.generation && this.context()?.key === ctx.key);
   }
