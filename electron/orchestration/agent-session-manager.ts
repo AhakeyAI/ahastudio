@@ -20,7 +20,7 @@ import type {
 import { contextUsageFromSample } from './context-watermark.js';
 import {
   WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
-  type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
+  type WorkerTimelineItem, type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
@@ -240,6 +240,11 @@ export interface AgentSessionManagerDependencies {
    * never call this. `submittedAt` is when the person submitted it, not when the queue released it.
    */
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
+  /**
+   * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
+   * message starts, so work it queues runs ahead of that turn's own start.
+   */
+  onTurnEnded?: (sessionId: string, turn: { origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void;
   /** Where sessions are kept across restarts; omitted keeps them in memory only. */
   storageFile?: () => string;
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
@@ -1717,6 +1722,7 @@ export class AgentSessionManager {
         if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
           session.brainPending = 'compact';
         }
+        const ended = timeline.activeTurn;
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -1732,6 +1738,13 @@ export class AgentSessionManager {
           }
         }
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
+        if (ended) {
+          try {
+            this.deps.onTurnEnded?.(info.id, { origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+          } catch (error) {
+            console.warn('[agent-session] turn end hook failed:', error);
+          }
+        }
         this.sessionsChanged();
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
       },

@@ -232,6 +232,8 @@ export interface MemorySessionSyncOptions {
 export class MemorySessionSync {
   private readonly known = new Map<string, Known>()
   private readonly bound = new Map<string, string | null>()
+  /** Per thread, each memory's record version when its current turn began. */
+  private readonly turnStart = new Map<string, Map<string, number>>()
 
   constructor(private readonly memory: AutoMemory, private readonly projects: MemoryProjects, private readonly options: MemorySessionSyncOptions) {}
 
@@ -243,6 +245,15 @@ export class MemorySessionSync {
   }
 
   cachedKey(id: string): string | null | undefined { return this.bound.get(id) }
+
+  /** The record's version of `key` when thread `id`'s current turn began, if heard. */
+  versionAtStart(id: string, key: string): number | undefined { return this.turnStart.get(id)?.get(key) }
+
+  private markTurn(id: string, key: string | null) {
+    const versions = new Map([[USER_MEMORY_KEY, this.memory.record.version(USER_MEMORY_KEY)]])
+    if (key) versions.set(key, this.memory.record.version(key))
+    this.turnStart.set(id, versions)
+  }
 
   /** A thread rejoined without an opening briefing (a restored conversation, a resumed agent) has
    *  no bound project yet, so `correction` would stay silent: bind it, and its next turn hears the
@@ -331,6 +342,7 @@ export class MemorySessionSync {
     if (request.signal?.aborted) return ''
     const fresh = request.budget?.kind === 'first' || request.budget?.kind === 'rollover'
     if (!fresh) return ''
+    this.markTurn(request.target.id, key)
     const now = this.snapshot(key)
     const built = this.briefingDetails(now.project, now.user, request.hasQuery, BRIEFING_LIMIT)
     const hasProjectFacts = Boolean(now.project && memoryFactKeys(now.project).size > 0)
@@ -380,6 +392,7 @@ export class MemorySessionSync {
     const had = this.known.get(id)
     const key = had ? had.key : this.bound.get(id)
     if (key === undefined) return undefined
+    this.markTurn(id, key)
     const now = this.snapshot(key)
     const nextKnown: Known = {
       key, memory: memoryKnown(had?.memory ?? null, now.project), user: now.user?.trim() ?? null, topics: now.topics,
@@ -449,5 +462,6 @@ export class MemorySessionSync {
 
   reset(id: string) {
     this.known.delete(id)
+    this.turnStart.delete(id)
   }
 }
