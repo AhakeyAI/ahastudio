@@ -76,9 +76,109 @@ export interface LocalToolSummary {
   problemText: string | null;
   checkedAt: number;
   uses: { terminal: LocalToolUse; desktop: LocalToolUse; orchestration: LocalToolUse } | null;
+  /** What AhaStudio supports for this CLI at all, regardless of the local install; null for runtimes. */
+  supports?: { desktop: boolean; orchestration: boolean } | null;
 }
 
 export type LocalToolsResult = { ok: true; tools: LocalToolSummary[] } | { ok: false; error: string };
+export type LocalToolsFail = { ok: false; error: string };
+
+// Mirrors electron/local-tools/cli-adapters.ts and cli-checks.ts.
+export type CliAuthState = 'signed-in' | 'other-auth' | 'signed-out' | 'expired' | 'unknown' | 'unsupported';
+export type CliAuthMethod = 'subscription' | 'api-key' | 'token' | 'cloud' | 'providers' | 'other';
+export type CliCheckIssue = 'timeout' | 'network' | 'version-unsupported' | 'quota' | 'output-too-large' | 'not-started' | 'failed';
+export type CliCheckPhase = 'idle' | 'checking' | 'done';
+export type CliTerminalAction = 'open' | 'login' | 'logout' | 'switch-account' | 'usage';
+
+export interface CliAuthFinding {
+  state: CliAuthState;
+  method: CliAuthMethod | null;
+  detail: string;
+  account: string | null;
+  plan: string | null;
+  providers: { name: string; via: 'login' | 'api-key' | 'env' | 'other' }[] | null;
+  issue: CliCheckIssue | null;
+}
+
+export interface CliVersionCheck {
+  phase: CliCheckPhase;
+  version: string | null;
+  issue: CliCheckIssue | null;
+  detail: string | null;
+  checkedAt: number | null;
+  durationMs: number | null;
+  command: string;
+}
+
+export interface CliAuthCheck {
+  phase: CliCheckPhase;
+  supported: boolean;
+  auto: boolean;
+  note: string | null;
+  unsupportedReason: string | null;
+  finding: CliAuthFinding | null;
+  checkedAt: number | null;
+  durationMs: number | null;
+  command: string | null;
+}
+
+export interface LocalToolChecks {
+  id: string;
+  version: CliVersionCheck;
+  auth: CliAuthCheck | null;
+}
+
+export interface CliGuideCommand {
+  command: string;
+  kind: 'package' | 'script' | 'self';
+  label: string;
+}
+
+// Mirrors LocalCliMeta in electron/ipc/local-tools.ts.
+export interface LocalCliMeta {
+  id: string;
+  docsUrl: string;
+  installUrl: string;
+  updateUrl: string | null;
+  install: CliGuideCommand[];
+  update: CliGuideCommand[];
+  guideNote: string | null;
+  terminalActions: CliTerminalAction[];
+  loginHint: string | null;
+  accountModel: 'single' | 'providers';
+  appUsage: boolean;
+}
+
+export interface LocalToolsMeta {
+  platform: 'win32' | 'darwin' | 'linux';
+  clis: LocalCliMeta[];
+  runtimes: { git: { url: string; label: string }; node: { url: string; label: string } };
+}
+
+// Mirrors electron/local-tools/environment.ts.
+export type EnvironmentItemId = 'git' | 'node' | 'shell' | 'mcp';
+export interface EnvironmentItem {
+  id: EnvironmentItemId;
+  label: string;
+  state: 'ok' | 'missing' | 'problem';
+  version: string | null;
+  versionPhase: CliCheckPhase | null;
+  path: string | null;
+  source: 'auto' | 'chosen' | null;
+  problem: string | null;
+  affects: string | null;
+  fix: string | null;
+  guideUrl: string | null;
+  choosable: boolean;
+}
+
+export interface CodexAccountSummary {
+  account: { type: 'chatgpt' | 'apiKey' | 'amazonBedrock' | 'gcp' | 'none' | 'other'; email: string | null; planType: string | null; workspaceName: string | null } | null;
+  accountError: string | null;
+  limits: CodexRateLimits | null;
+  limitsError: string | null;
+  checkedAt: number;
+}
 
 export interface DirListEntry {
   name: string;
@@ -608,6 +708,15 @@ export interface VibeMeetApi {
     choose: (id: string) => Promise<({ ok: true; canceled: boolean; tools: LocalToolSummary[] }) | { ok: false; error: string }>;
     reset: (id: string) => Promise<LocalToolsResult>;
     onChanged: (cb: (tools: LocalToolSummary[]) => void) => () => void;
+    meta?: () => Promise<({ ok: true } & LocalToolsMeta) | LocalToolsFail>;
+    checks?: (opts?: { ids?: string[]; kinds?: ('version' | 'auth')[]; force?: boolean; manual?: boolean }) => Promise<{ ok: true; checks: LocalToolChecks[]; revision?: number } | LocalToolsFail>;
+    environment?: (opts?: { refresh?: boolean }) => Promise<{ ok: true; environment: EnvironmentItem[]; revision?: number } | LocalToolsFail>;
+    openTerminal?: (opts: { id: string; action: CliTerminalAction; confirmed?: boolean }) => Promise<{ ok: true; tracksClose: boolean } | LocalToolsFail>;
+    openGuide?: (opts: { id: string; link: 'docs' | 'install' | 'update' }) => Promise<{ ok: true } | LocalToolsFail>;
+    copy?: (opts: { id: string; what: 'path' } | { id: string; what: 'install' | 'update'; index: number }) => Promise<{ ok: true } | LocalToolsFail>;
+    codexAccount?: () => Promise<{ ok: true; summary: CodexAccountSummary } | LocalToolsFail>;
+    onChecksChanged?: (cb: (payload: { checks: LocalToolChecks[]; environment: EnvironmentItem[]; revision?: number }) => void) => () => void;
+    onTerminal?: (cb: (event: { id: string; action: CliTerminalAction; state: 'opened' | 'closed' }) => void) => () => void;
   };
 
   asrAvailable: () => Promise<{ ok: boolean; available: boolean; error?: string; reason?: string }>;

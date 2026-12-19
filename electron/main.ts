@@ -22,7 +22,7 @@ import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
 import { mainWindowChromeOptions } from './window-chrome.js';
-import { getPtyHost } from './pty-host.js';
+import { getPtyHost, resolveDefaultShell } from './pty-host.js';
 import {
   buildRendererSecurityHeaders,
   resolveAppAssetPath,
@@ -1493,6 +1493,10 @@ async function startApp() {
     isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
     drivers: () => driverRegistry.list(),
     controlPlaneReady: () => swarmEndpointReady,
+    shellPath: () => resolveDefaultShell(),
+    mcpServerReady: () => existsSync(agentMcpServerPath),
+    terminalScriptDir: paths.terminalScripts,
+    codexAccount: () => codexCatalog,
   }).dispose;
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({

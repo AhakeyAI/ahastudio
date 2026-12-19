@@ -27,6 +27,8 @@ export function appPaths(userData: string) {
     agentRuntime: join(runtime, 'agent-runtime'),
     /** Programs the person chose in Settings (CLI, Node.js, Git); a per-machine choice, not Profile data. */
     localTools: join(runtime, 'local-tools.json'),
+    /** Short-lived scripts that open the clean sign-in / install terminal window. */
+    terminalScripts: join(runtime, 'terminal-scripts'),
   };
 }
 
