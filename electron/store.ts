@@ -9,12 +9,21 @@ import {
   normalizeAgentPermissionsSettings,
   type AgentPermissionsSettings,
 } from './orchestration/agent-permissions.js';
+import {
+  normalizeCliEnvSettings,
+  type CliEnvMap,
+  type CliEnvSettings,
+} from './local-tools/cli-env.js';
+import type { LocalCliId } from './local-tools/catalog.js';
 
 export {
   normalizeOrchestrationSettings,
   normalizeAgentPermissionsSettings,
+  normalizeCliEnvSettings,
   type OrchestrationSettings,
   type AgentPermissionsSettings,
+  type CliEnvMap,
+  type CliEnvSettings,
 };
 
 export interface VoicePrint {
@@ -45,6 +54,8 @@ export interface Settings {
   orchestration?: OrchestrationSettings;
   /** Agent permissions for terminals and new conversations (5-choice model); absent means Ask. */
   agentPermissions?: AgentPermissionsSettings;
+  /** Per-CLI default environment variables injected into launched terminals and direct sessions. */
+  cliEnv?: CliEnvSettings;
 }
 
 let cachedSettings: Settings | null = null;
@@ -64,6 +75,7 @@ export async function installSettings(db: AppState): Promise<boolean> {
   const settings: Settings = { ...stored.document, ...stored.secrets, schemaVersion: 2 };
   if (settings.orchestration) settings.orchestration = normalizeOrchestrationSettings(settings.orchestration);
   if (settings.agentPermissions) settings.agentPermissions = normalizeAgentPermissionsSettings(settings.agentPermissions);
+  if (settings.cliEnv) settings.cliEnv = normalizeCliEnvSettings(settings.cliEnv);
   let available = true;
   try { cachedSettings = decodeLoadedSettings(settings); }
   catch {
@@ -177,6 +189,15 @@ export function updateSettings(update: Partial<Settings> | ((current: Settings) 
 /** The stored agent permissions, normalized (defaults when never set). */
 export function getAgentPermissions(): AgentPermissionsSettings {
   return normalizeAgentPermissionsSettings(getSettings().agentPermissions);
+}
+
+/** Stored per-CLI default environment variables, normalized. */
+export function getCliEnvSettings(): CliEnvSettings {
+  return normalizeCliEnvSettings(getSettings().cliEnv);
+}
+
+export function getCliEnv(cliId: LocalCliId): CliEnvMap {
+  return getCliEnvSettings()[cliId] ?? {};
 }
 
 export function clearVoicePrint() {

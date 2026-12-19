@@ -77,11 +77,20 @@ test('mirror: the renderer copy decides exactly like the main-process kernel', (
     for (const text of ARGS) {
       assert.equal(mirror.agentArgsSetPermission(agent, text), kernel.agentArgsSetPermission(agent, text), `${agent}: ${text}`);
       assert.deepEqual(mirror.liftPermissionArgsFromCustomArgs(agent, text), kernel.liftPermissionArgsFromCustomArgs(agent, text), `${agent}: ${text}`);
+      assert.deepEqual(mirror.liftPermissionArgsFromCustomArgs(agent, text, 'win32'), kernel.liftPermissionArgsFromCustomArgs(agent, text, 'win32'), `${agent} win32: ${text}`);
       for (const grammar of kernel.PERMISSION_ARGS_GRAMMARS) {
         assert.deepEqual(mirror.tokenizePermissionArgs(text, grammar), kernel.tokenizePermissionArgs(text, grammar));
       }
     }
   }
+  assert.deepEqual(
+    mirror.liftPermissionArgsFromCustomArgs('claude', `--permission-mode acceptEdits --settings "C:\\Users\\Alice Smith\\cfg.json"`, 'win32'),
+    { choice: 'accept-edits', readOnly: false, args: `--settings 'C:\\Users\\Alice Smith\\cfg.json'` },
+  );
+  assert.deepEqual(
+    mirror.liftPermissionArgsFromCustomArgs('codex', `--dangerously-bypass-approvals-and-sandbox -C 'D:\\work dir\\repo'`, 'win32'),
+    { choice: 'full-access', readOnly: false, args: `-C 'D:\\work dir\\repo'` },
+  );
   for (const value of ['\x1b[31mrm -rf /\x1b[0m', '\x1b]8;;http://x\x07link\x1b]8;;\x07', 'a\u202Eb', '   ', 42, 'x'.repeat(5000)]) {
     assert.equal(mirror.stripAnsiControl(value), kernel.stripAnsiControl(value));
   }

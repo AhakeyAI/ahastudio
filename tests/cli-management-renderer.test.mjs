@@ -263,3 +263,59 @@ test('launch preferences: a default set in one window reaches the other window\'
   watchers[1](null);
   assert.equal(mainWindow.getSnapshot().defaultSessionCli, null, 'storage cleared elsewhere');
 });
+
+test('launch prefs: per-CLI disabled state and surface overrides stay isolated and drive defaults', () => {
+  const prefs = catalog.parseLauncherPrefs(JSON.stringify({
+    defaultSessionCli: 'claude',
+    defaultSessionSurface: 'desktop',
+    disabledClis: ['claude', 'bad id!', 'claude'],
+    defaultSurfaces: { codex: 'terminal', bad: 'nope' },
+  }));
+  assert.deepEqual(prefs.disabledClis, ['claude']);
+  assert.deepEqual(prefs.defaultSurfaces, { codex: 'terminal' });
+  assert.equal(catalog.isCliEnabled('claude', prefs), false);
+  assert.equal(catalog.isCliEnabled('codex', prefs), true);
+  assert.equal(catalog.resolveSessionSurface({ id: 'codex', desktop: true, terminal: true, driverId: 'codex' }, prefs), 'terminal');
+  assert.equal(catalog.resolveSessionSurface({ id: 'grok', desktop: true, terminal: true, driverId: 'grok' }, prefs), 'desktop');
+  assert.equal(catalog.resolveSessionSurface({ id: 'kimi', desktop: false, terminal: true, driverId: null }, prefs), 'terminal');
+
+  const agent = (id) => ({ id, label: id === 'claude' ? 'Claude Code' : 'Codex', installed: true, desktop: true, terminal: true, orchestration: true, orchestrationReady: true, driverId: id, capabilities: null, command: id, binaryPath: null });
+  const status = model.defaultStatus('session', 'claude', [agent('codex'), agent('claude')], [], prefs.disabledClis);
+  assert.equal(status.effective, 'codex');
+  assert.match(status.problem, /已在设置中停用/);
+  assert.equal(model.canSetDefault('claude', 'session', [agent('claude')], prefs.disabledClis).ok, false);
+
+  const reEnabled = { ...prefs, ...catalog.withCliEnabled(prefs, 'claude', true) };
+  assert.deepEqual(reEnabled.disabledClis, []);
+  const switched = { ...reEnabled, ...catalog.withDefaultSurface(reEnabled, 'grok', 'terminal') };
+  assert.equal(switched.defaultSurfaces.grok, 'terminal');
+});
+
+test('model: updateView compares against current version and commandPreview hides env values', () => {
+  const codex = tool('codex');
+  const v1 = { phase: 'done', version: '0.179.0', issue: null, detail: null, checkedAt: 1, durationMs: 1, command: 'codex --version' };
+  const v2 = { ...v1, version: '0.180.0' };
+  const upd = { id: 'codex', phase: 'done', status: 'outdated', latestVersion: '0.180.0', checkedAt: 2, source: 'GitHub', error: null };
+  assert.equal(model.updateView(codex, v1, upd).status, 'outdated');
+  assert.equal(model.updateView(codex, v2, upd).status, 'latest');
+  assert.equal(model.updateView(codex, null, upd).status, 'unknown');
+  assert.equal(model.updateView(codex, v1, { ...upd, latestVersion: null, error: '网络不可用' }).status, 'unknown');
+  assert.equal(model.compareVersions('1.2.3-alpha.1', '1.2.3'), -1);
+  assert.equal(model.compareVersions('2.0.0', '1.99.9'), 1);
+
+  const preview = model.commandPreview(codex, { permissionFlags: ['-a', 'on-request'], customArgs: '-m gpt-5', envKeys: ['OPENAI_BASE_URL'] });
+  assert.equal(preview, 'codex -a on-request -m gpt-5 OPENAI_BASE_URL');
+});
+
+test('cli-env renderer helper: parses KEY=VALUE drafts, quotes values, and rejects reserved keys', async () => {
+  const envMod = await import(emit('cli-env'));
+  const parsed = envMod.parseCliEnvDraft('# proxy\nHTTP_PROXY=http://127.0.0.1:7890\nGREETING="hello world"');
+  assert.deepEqual(parsed, { ok: true, env: { HTTP_PROXY: 'http://127.0.0.1:7890', GREETING: 'hello world' } });
+  assert.equal(envMod.stringifyCliEnvDraft(parsed.env), 'GREETING="hello world"\nHTTP_PROXY=http://127.0.0.1:7890');
+  assert.deepEqual(envMod.cliEnvKeyNames(parsed.env), ['GREETING', 'HTTP_PROXY']);
+  assert.equal(envMod.parseCliEnvDraft('AHA_TOKEN=secret').ok, false);
+  assert.equal(envMod.parseCliEnvDraft('NODE_OPTIONS=--inspect').ok, false);
+  assert.equal(envMod.parseCliEnvDraft('BAD KEY=1').ok, false);
+  assert.equal(envMod.parseCliEnvDraft('NO_EQUALS').ok, false);
+  assert.equal(envMod.parseCliEnvDraft('A="unclosed').ok, false);
+});

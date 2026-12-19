@@ -1,25 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { OrchestrationSettings, OrchestrationSettingsPatch } from '../types';
-import { isPermissionAgentId } from '../lib/agent-permissions';
-import { installStatus } from '../lib/cli-management-model';
 import { AgentHooksPanel } from './AgentHooksPanel';
-import { AgentPermissionRow, AgentPermissionsSettingsSection, useAgentPermissionsSettings } from './AgentPermissionsSettingsSection';
-import { BackendAvatar } from './BackendAvatar';
-import { LocalToolsPage, TonePill, useLocalTools } from './LocalToolsPage';
+import { LocalToolsPage } from './LocalToolsPage';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/Tabs';
 
 /**
- * CLI 与 Agent: local tools (discovery, versions, sign-in, guides, defaults), permissions and
- * collaboration, and status reporting. The v1 orchestration review / publication / verification
- * settings are retired with the runtime (W4b / ADR D7): there is nothing left to configure for it.
+ * CLI 与 Agent: unified local tools page (discovery, versions, updates, permissions, launch args,
+ * default env, sign-in, guides, defaults), collaboration scheduling, and status reporting hooks.
  */
 export type CliAgentTab = 'tools' | 'collaboration' | 'hooks';
 
-function PermissionsAndCollaboration() {
+function CollaborationSettings() {
   const orchApi = window.vibeMeet.orchestrationSettings;
-  const tools = useLocalTools();
-  const permissions = useAgentPermissionsSettings();
   const [orchSettings, setOrchSettings] = useState<OrchestrationSettings>({});
   const [orchSaving, setOrchSaving] = useState(false);
   const [orchError, setOrchError] = useState<string | null>(null);
@@ -71,7 +64,6 @@ function PermissionsAndCollaboration() {
     [orchApi],
   );
 
-  const cliTools = tools.tools.filter((tool) => tool.kind === 'cli' && isPermissionAgentId(tool.id));
   return (
     <>
       {orchError && (
@@ -79,36 +71,16 @@ function PermissionsAndCollaboration() {
           {orchError}
         </div>
       )}
-      <AgentPermissionsSettingsSection model={permissions} />
-      {orchApi && <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />}
-      {window.vibeMeet?.agentPermissions && (
-        <section className="settings-card" aria-labelledby="cli-perm-rows-title">
-          <div className="settings-card-title">
-            <h3 id="cli-perm-rows-title">每个 CLI 的个性化配置</h3>
-            <p>可以为单个 CLI 设置不同于默认值的权限，以及在终端启动时附加的参数。</p>
-          </div>
-          {!tools.loaded && <p className="settings-muted">正在读取本机 CLI…</p>}
-          <ul className="cli-mgr-rows">
-            {cliTools.map((tool) => {
-              const install = installStatus(tool);
-              return (
-                <li key={tool.id} className="cli-mgr-row cli-perm-row" data-tool-id={tool.id}>
-                  <div className="cli-mgr-row-head">
-                    <BackendAvatar iconId={tool.id} size={24} className="cli-mgr-avatar" />
-                    <div className="cli-mgr-row-info">
-                      <div className="cli-mgr-row-title">
-                        <strong>{tool.label}</strong>
-                        <TonePill tone={install.tone}>{install.label}</TonePill>
-                      </div>
-                      {isPermissionAgentId(tool.id) && <AgentPermissionRow agent={tool.id} model={permissions} />}
-                    </div>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+      {orchApi ? (
+        <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+      ) : (
+        <section className="settings-card">
+          <p className="settings-muted">当前环境暂不支持修改协作与调度设置。</p>
         </section>
       )}
+      <p className="cli-mgr-note">
+        所有 Agent 默认权限以及单个 CLI 的权限覆写、启动参数和默认环境变量，请在「本机工具」标签页中设置。
+      </p>
     </>
   );
 }
@@ -119,19 +91,19 @@ export function CliAgentSettingsPanel({ initialTab = 'tools' }: { initialTab?: C
     <div className="settings-panel cli-agent-panel">
       <div className="settings-panel-heading">
         <h2>CLI 与 Agent</h2>
-        <p>管理本机的编程 CLI、权限与协作方式，以及状态上报集成。</p>
+        <p>管理本机编程 CLI、启动配置与更新检测、协作调度，以及状态上报集成。</p>
       </div>
       <Tabs value={tab} onValueChange={(value) => setTab(value as CliAgentTab)}>
         <TabsList aria-label="CLI 与 Agent" className="cli-agent-tabs">
           <TabsTrigger value="tools">本机工具</TabsTrigger>
-          <TabsTrigger value="collaboration">权限与协作</TabsTrigger>
+          <TabsTrigger value="collaboration">协作与调度</TabsTrigger>
           <TabsTrigger value="hooks">状态上报</TabsTrigger>
         </TabsList>
         <TabsContent value="tools" className="cli-agent-tab-panel">
           <LocalToolsPage />
         </TabsContent>
         <TabsContent value="collaboration" className="cli-agent-tab-panel">
-          <PermissionsAndCollaboration />
+          <CollaborationSettings />
         </TabsContent>
         <TabsContent value="hooks" className="cli-agent-tab-panel">
           <section className="settings-card settings-hooks-card">

@@ -1016,12 +1016,160 @@
 }
 
 /* ----- CLI 与 Agent: tabs and local tools (CliAgentSettingsPanel, LocalToolsPage, CliToolDetail) ----- */
+.settings-panel.cli-agent-panel,
+.settings-window.is-embedded .settings-panel.cli-agent-panel {
+  max-width: 840px;
+}
+
 .cli-agent-tabs {
   margin-bottom: 16px;
 }
 
 .cli-agent-tab-panel {
   padding-top: 2px;
+}
+
+.cli-mgr-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cli-mgr-row[data-disabled] .cli-mgr-avatar,
+.cli-mgr-row[data-disabled] .cli-mgr-row-title strong,
+.cli-mgr-row[data-disabled] .cli-mgr-cmd-preview,
+.cli-mgr-row[data-disabled] .cli-mgr-usage {
+  opacity: 0.55;
+}
+
+.cli-mgr-cmd-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 5px;
+}
+
+.cli-mgr-cmd-preview code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.cli-mgr-env-badge {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.cli-mgr-surface {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--bg-app);
+}
+
+.cli-mgr-surface[data-disabled] {
+  opacity: 0.45;
+}
+
+.cli-mgr-surface button {
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cli-mgr-surface button.is-active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.cli-mgr-surface button:disabled {
+  cursor: not-allowed;
+}
+
+.cli-mgr-row-actions {
+  align-items: center;
+}
+
+.cli-mgr-section[data-section="launch-config"] .settings-perm-row {
+  margin-top: 8px;
+}
+
+.cli-mgr-env-editor {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-soft);
+}
+
+.cli-mgr-env-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cli-mgr-env-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cli-mgr-env-editor-actions .settings-button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.cli-mgr-env-textarea {
+  resize: vertical;
+  min-height: 54px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.cli-hooks-panel .cli-mgr-rows {
+  margin-top: 4px;
+}
+
+.cli-hooks-panel > .cli-mgr-note {
+  margin-top: 12px;
+}
+
+.cli-hooks-row .cli-mgr-row-meta {
+  display: block;
+}
+
+.cli-hooks-row .cli-mgr-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cli-mgr-visually-hidden {
@@ -1334,7 +1482,11 @@
   min-width: 0;
 }
 
-.cli-mgr .settings-heading-with-action > .settings-button,
+.settings-heading-with-action > :first-child {
+  min-width: 0;
+}
+
+.settings-heading-with-action > .settings-button,
 .cli-mgr-section-head > .settings-button {
   flex-shrink: 0;
   white-space: nowrap;
@@ -1484,6 +1636,12 @@
 }
 
 @media (max-width: 760px) {
+  .cli-mgr .settings-heading-with-action,
+  .cli-hooks-panel .settings-heading-with-action {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
   .cli-mgr-env-list {
     grid-template-columns: 1fr;
   }
