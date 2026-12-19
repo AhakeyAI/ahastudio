@@ -50,6 +50,8 @@ type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coo
 /** Swarm kernel steps that move member work onto an integration branch; D7 leaves them to the person. */
 const HOST_OWNED_SWARM_ACTIONS: ReadonlySet<string> = new Set(['sync', 'land']);
 const CLOSED_TASK: ReadonlySet<WorkstreamTask['status']> = new Set(['done', 'canceled']);
+/** Done, canceled or deleted: nothing more will be delivered for this task. */
+const taskEnded = (task: Pick<WorkstreamTask, 'status' | 'deletedAt'>): boolean => CLOSED_TASK.has(task.status) || Boolean(task.deletedAt);
 const MAX_SUMMARY = 8_000;
 
 function str(value: unknown): string | undefined {
@@ -124,8 +126,24 @@ export class WorkstreamSwarmBridge {
     this.service = service;
     for (const ws of this.host.store.listWorkstreams()) {
       if (!ws.swarmSessionIds.length || this.host.store.isWorkstreamReadOnly(ws.id)) continue;
-      // Reconcile tasks closed by an older build before restoring the coordinator binding.
-      for (const task of this.host.tasks.listTasks(ws.id, { statuses: ['done', 'canceled'] })) this.taskChanged(task);
+      // Reconcile tasks closed or deleted by an older build before restoring the coordinator binding.
+      const closedNow: string[] = [];
+      for (const task of this.host.tasks.listTasks(ws.id, { includeDeleted: true })) {
+        const session = task.swarmSessionId && taskEnded(task) ? service.store.getSession(task.swarmSessionId) : undefined;
+        if (!session || session.phase === 'completed') continue;
+        this.taskChanged(task);
+        if (service.store.getSession(session.id)?.phase === 'completed') closedNow.push(`${session.title}（${task.id}）`);
+      }
+      if (closedNow.length) {
+        try {
+          this.host.store.appendBoardEvent(ws.id, {
+            kind: 'agent-outcome', from: 'host',
+            summary: `启动时关闭了 ${closedNow.length} 个任务已结束的嵌套 Swarm：${clip(closedNow.join('、'), 1_500)}。成员已停止，工作树都保留。`,
+          });
+        } catch (error) {
+          console.warn('[workstream] could not record the Swarms closed at startup:', error);
+        }
+      }
       for (const swarmId of ws.swarmSessionIds) this.sync(swarmId);
     }
   }
@@ -133,7 +151,7 @@ export class WorkstreamSwarmBridge {
   taskChanged(task: WorkstreamTask): void {
     const id = task.swarmSessionId;
     if (!id || !this.service || this.workstreamForSwarm(id) !== task.workstreamId) return;
-    if (!CLOSED_TASK.has(task.status)) this.closing.delete(id);
+    if (!taskEnded(task)) this.closing.delete(id);
     else {
       this.closing.add(id);
       this.sync(id);
