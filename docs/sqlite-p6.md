@@ -13,6 +13,8 @@
 
 保留 `durable-file-write.ts`、`atomic-file-publication.ts`、`windows-directory-acl.ts`、`windows-retry-file-operations.ts`、Markdown Memory、Shared Space 正文和启动缓存。`scripts/check-architecture.mjs` 现在同时拒绝退休模块文件、退休文件名/标识符及旧导入 IPC 的回归；`tests/architecture-boundaries.test.mjs` 有对应门禁测试。
 
+`<userData>` 由 `electron/app-identity.ts` 在读取任何数据和取得单实例锁之前确定：安装版为系统应用数据目录下的 `AhaStudio`（Windows `%APPDATA%\AhaStudio`，macOS `~/Library/Application Support/AhaStudio`，Linux `~/.config/AhaStudio`），开发态为 `AhaStudio-dev`；显式 `--user-data-dir` 或测试夹具先行的 `app.setPath('userData')` 优先。
+
 `electron/app-paths.ts` 是唯一路径映射：
 
 ```text

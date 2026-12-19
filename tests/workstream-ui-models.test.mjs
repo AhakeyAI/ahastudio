@@ -390,7 +390,7 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.equal(m.resolveMessageParty('user', msgCtx).kind, 'person');
 
   const wake = [
-    '[AhaStation system wake-up — not a message from the user.]',
+    '[AhaStudio system wake-up — not a message from the user.]',
     '[Workstream Core Development Partner · system wake]',
     '- [P1][agent-message] @ui-dev（TASK-13）：Done.',
     '- bullet in body',

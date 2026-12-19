@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project (`ahastation-local-cli`) is licensed under the **Apache License, Version 2.0** (see [LICENSE](./LICENSE)).
+This project (AhaStudio, package `ahastudio`) is licensed under the **Apache License, Version 2.0** (see [LICENSE](./LICENSE)).
 Certain ported, adapted, or bundled components retain their original upstream copyright notices and permissive licenses as listed below.
 
 ---

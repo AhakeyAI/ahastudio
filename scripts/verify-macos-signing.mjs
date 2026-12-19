@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { macAppPath } from './packaged-app.mjs';
 
 export function validateMacSignature(details, entitlements, { allowAdhoc = false } = {}) {
   const team = details.match(/^TeamIdentifier=(.+)$/m)?.[1]?.trim();
@@ -43,7 +44,8 @@ const isMain = process.argv[1]
 if (isMain) {
   const args = process.argv.slice(2);
   const allowAdhoc = args.includes('--allow-adhoc');
-  const appPath = resolve(args.find((arg) => arg !== '--allow-adhoc') ?? 'release/mac-arm64/AhaStation Local CLI.app');
+  const explicit = args.find((arg) => arg !== '--allow-adhoc');
+  const appPath = explicit ? resolve(explicit) : macAppPath();
   try {
     verifyMacApp(appPath, { allowAdhoc });
   } catch (error) {

@@ -43,6 +43,8 @@
 }
 
 .settings-nav {
+  display: flex;
+  flex-direction: column;
   flex: 0 0 168px;
   padding: 16px 10px;
   border-right: 1px solid var(--border-soft);
@@ -591,6 +593,7 @@
 
   .settings-nav {
     display: flex;
+    flex-direction: row;
     flex: 0 0 auto;
     gap: 4px;
     padding: 8px 12px;
@@ -718,6 +721,53 @@
   }
 }
 
+/* ---------- App name and version (bottom of the settings nav) ---------- */
+.settings-app-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  padding: 12px 12px 0;
+  color: var(--text-muted);
+  font-size: var(--fs-meta, 12px);
+}
+
+.settings-app-info-name {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.settings-app-info-version {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-nav .settings-app-info-copy {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--text-muted);
+}
+
+.settings-nav .settings-app-info-copy:hover {
+  color: var(--text-primary);
+}
+
+@media (max-width: 640px) {
+  .settings-app-info {
+    margin: 0 0 0 auto;
+    padding: 0 0 0 8px;
+    white-space: nowrap;
+  }
+}
 /* ---------- Visual style (appearance presets + seed colors) ---------- */
 .settings-preset-grid {
   display: grid;

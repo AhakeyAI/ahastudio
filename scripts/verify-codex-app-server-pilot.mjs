@@ -96,7 +96,7 @@ try {
   const paragraphs = Array.from({ length: 90 }, (_, index) =>
     '只读测试段落 ' + (index + 1) + '。' + '这段文字只用于确认长中文输入完整传输，不需要复述。'.repeat(6));
   const spec = [
-    '这是 AhaStation 的只读验收。不要读写文件，也不要运行命令。',
+    '这是 AhaStudio 的只读验收。不要读写文件，也不要运行命令。',
     '请找到最后一段的终章标记。必须直接调用 Aha MCP 的 report_done，summary 只填写该标记，然后结束。',
     ...paragraphs, '终章标记为 ' + marker,
   ].join('\n\n');

@@ -6,6 +6,7 @@ import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { appClientInfo } from '../app-identity.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -740,7 +741,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
   private initialize(): Promise<void> {
     this.initialized ??= this.request('initialize', {
-      clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
+      clientInfo: appClientInfo(),
       ...(this.diagnostics ? { capabilities: { experimentalApi: true } } : {}),
     }).then(
       () => this.write({ method: 'initialized' }),
@@ -1269,7 +1270,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       mcpConfirmation;
     if (!approval) {
       if (turn) this.append(`\n[Unsupported Codex request: ${method}]\n`);
-      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStation pilot' } });
+      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStudio pilot' } });
       return;
     }
     const schema = object(params.requestedSchema);

@@ -60,7 +60,7 @@ export interface AgentDriverCapabilities {
   acceptsDeveloperContext: boolean;
   /** A running turn can take extra input without being interrupted. */
   supportsSteer: boolean;
-  /** The stdout shape its permission hooks expect back from AhaStation. */
+  /** The stdout shape its permission hooks expect back from AhaStudio. */
   hookApprovalDialect: HookApprovalDialect;
 }
 
@@ -96,7 +96,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
     compact: true, orchestration: true, rename: true, resume: true, terminalResume: true,
     acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
-  // ACP agents ask through session/request_permission; AhaStation answers by policy or asks the person.
+  // ACP agents ask through session/request_permission; AhaStudio answers by policy or asks the person.
   // Orchestration: Antigravity starts ACP `mcpServers` under `aha_orchestration` (a global terminal
   // `aha` entry shadows a same-named ACP server) and takes Coordinator rules via
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).

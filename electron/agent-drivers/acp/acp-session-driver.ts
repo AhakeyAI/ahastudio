@@ -5,6 +5,7 @@
 // - src/main/acp/requests/acp-structured-permission-handler.ts
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
+import { appClientInfo } from '../../app-identity.js';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -106,7 +107,7 @@ export interface AcpMcpServer {
 
 /** ACP has no developer-instructions field, so session rules lead the first prompt of each process. */
 export function acpPromptWithInstructions(instructions: string, prompt: string): string {
-  return `${instructions}\n\n[End of AhaStation session instructions. The message follows.]\n\n${prompt}`;
+  return `${instructions}\n\n[End of AhaStudio session instructions. The message follows.]\n\n${prompt}`;
 }
 
 function toolStatus(status: unknown, previous?: WorkerTimelineItemStatus): WorkerTimelineItemStatus {
@@ -578,7 +579,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     return this.rpc.request('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...this.spec.dialect.clientCapabilities },
-      clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
+      clientInfo: appClientInfo(),
     }).then((value) => {
       const response = object(value);
       if (response.protocolVersion !== ACP_PROTOCOL_VERSION) {

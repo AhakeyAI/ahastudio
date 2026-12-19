@@ -523,7 +523,7 @@ function whitelistVerdict(
     if (!command) return { allowed: false, reason: 'the command text is unavailable' };
     if (settings.whitelistVerification &&
         context.verificationCommands.some((configured) => normalizeCommand(configured) === normalizeCommand(command))) {
-      return { allowed: true, rule: 'verification-command', reason: 'matches a verification command configured in AhaStation settings' };
+      return { allowed: true, rule: 'verification-command', reason: 'matches a verification command configured in AhaStudio settings' };
     }
     if (!settings.whitelistReadOnly) {
       return { allowed: false, reason: 'the command is not one of the repository\'s configured verification commands' };
@@ -552,11 +552,11 @@ const DEFAULT_BLOCKED_INSTRUCTION =
 
 export function autoDenyGuidance(reason: string, blockedInstruction?: string): string {
   return [
-    `AhaStation auto-denied this permission request (unattended mode: no person is watching approvals). Reason: ${reason}.`,
+    `AhaStudio auto-denied this permission request (unattended mode: no person is watching approvals). Reason: ${reason}.`,
     'Do not repeat the same request. Instead:',
     '- Inspect with one read-only command inside your worktree (git status/diff/log/show, rg, grep, ls, cat): no pipes, chaining (&&, ;), redirection or subshells.',
     '- Avoid unquoted wildcards, paths outside your worktree (absolute, ~ or ..), and anything that waits for an interactive prompt.',
-    '- Run repository checks exactly as the verification commands configured in AhaStation settings.',
+    '- Run repository checks exactly as the verification commands configured in AhaStudio settings.',
     `- ${blockedInstruction?.trim() || DEFAULT_BLOCKED_INSTRUCTION}`,
   ].join('\n');
 }

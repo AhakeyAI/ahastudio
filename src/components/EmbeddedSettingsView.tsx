@@ -4,6 +4,7 @@ import { requestHideBrowser } from '../lib/browser-store';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
+import { SettingsAppInfo } from './SettingsAppInfo';
 import { SETTINGS_SECTIONS } from './SettingsWindow';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel, type VoiceLockController } from './VoiceInputSettingsPanel';
@@ -70,6 +71,7 @@ export function EmbeddedSettingsView({
             {item.label}
           </button>
         ))}
+        <SettingsAppInfo />
       </nav>
       <main className="settings-content scrollbar-editor">
         {section === 'appearance' && <AppearanceSettingsPanel />}

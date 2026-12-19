@@ -521,6 +521,17 @@ export interface MemoryApi {
   onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
 
+/** Product and runtime versions shown at the bottom of Settings and copied for bug reports. */
+export interface AppInfo {
+  name: string;
+  version: string;
+  electron: string;
+  chrome: string;
+  node: string;
+  /** `<platform> <release> <arch>`. */
+  os: string;
+}
+
 export interface VibeMeetApi {
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
   memory?: MemoryApi;
@@ -586,6 +597,7 @@ export interface VibeMeetApi {
   };
 
   appVersion: () => Promise<string>;
+  appInfo?: () => Promise<AppInfo>;
   readClipboard?: () => Promise<{ text: string; hasImage: boolean }>;
   writeClipboardText?: (text: string) => Promise<void>;
   relaunchApp: () => Promise<void>;
@@ -1325,7 +1337,7 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
-  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  /** `system`: AhaStudio started the turn (a wake-up), not the person or a dispatch brief. */
   origin?: 'system';
   /** True when `/clear` started a fresh provider thread before this turn. */
   freshContext?: boolean;

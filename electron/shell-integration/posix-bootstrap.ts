@@ -5,7 +5,7 @@ import { BASH_PROMPT_COMMAND_COMPOSITION_BLOCK } from './bash-prompt-command-com
  * while preserving user login profiles, rc files, PROMPT_COMMAND arrays/scalars, and DEBUG traps.
  */
 export function getBashIntegrationRcfileContent(): string {
-  return `# Ahastation interactive bash shell integration wrapper
+  return `# AhaStudio interactive bash shell integration wrapper
 if [[ -f /etc/profile ]]; then
   source /etc/profile
 fi
@@ -117,7 +117,7 @@ unset __aha_initializing_wrapper
  */
 export function getZshIntegrationZshenvContent(wrapperDirMarker: string): string {
   const escapedMarker = wrapperDirMarker.replaceAll("'", "'\\''");
-  return `# Ahastation interactive zsh shell integration wrapper
+  return `# AhaStudio interactive zsh shell integration wrapper
 __aha_usable_zdotdir() {
   local dir="$1"
   [[ -n "$dir" && "$dir" != *'${escapedMarker}'* ]]

@@ -566,7 +566,7 @@ export interface ParsedWorkstreamWake {
 const WAKE_TITLE_RE = /^\[(?:Workstream|Swarm) (.+) · system wake\]$/;
 const WAKE_EVENT_RE = /^- \[(P\d)\]\[([\w-]+)\] ?(.*)$/;
 const WAKE_FOOTER_RE = /^Act on what concerns you with the (?:Workstream|Swarm) tools, then give the person a one-line status here\.$/;
-const WAKE_HOST_HEADER_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+const WAKE_HOST_HEADER_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake (agent-runtime/wake-queue.ts `formatSystemWake`) into its events. */
 export function parseWorkstreamWake(prompt: string): ParsedWorkstreamWake | null {

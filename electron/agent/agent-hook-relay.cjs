@@ -1,6 +1,6 @@
-// AhaStation agent hook relay. Installed by AhaStation Local CLI; safe to delete.
-// Forwards Agent CLI hook payloads to the AhaStation loopback hook server.
-// Does nothing unless launched inside an AhaStation terminal (env vars below).
+// AhaStudio agent hook relay. Installed by AhaStudio Local CLI; safe to delete.
+// Forwards Agent CLI hook payloads to the AhaStudio loopback hook server.
+// Does nothing unless launched inside an AhaStudio terminal (env vars below).
 'use strict';
 const fs = require('node:fs');
 const http = require('node:http');
@@ -52,7 +52,7 @@ function isHoldablePermissionEvent(evName, payload) {
 }
 
 function unavailableDecision(eventName) {
-  const reason = 'AhaStation could not confirm this permission request.';
+  const reason = 'AhaStudio could not confirm this permission request.';
   const norm = String(eventName || '').replace(/[-_\s]+/g, '').toLowerCase();
   if (provider === 'claude' && norm === 'pretooluse') {
     return JSON.stringify({ hookSpecificOutput: {
@@ -151,8 +151,8 @@ function send(raw) {
   const gated = isHoldablePermissionEvent(resolvedEventName, payload);
   const managedWorker = Boolean(process.env.AHA_DISPATCH_CAPABILITY);
   let connected = false;
-  // Once connected to AhaStation (or inside an automated worker), fail closed on drop/timeout.
-  // If AhaStation was closed (`ECONNREFUSED` before connect) in an interactive user terminal,
+  // Once connected to AhaStudio (or inside an automated worker), fail closed on drop/timeout.
+  // If AhaStudio was closed (`ECONNREFUSED` before connect) in an interactive user terminal,
   // exit silently so the CLI falls back to its own terminal permission prompt.
   const transportFailed = () =>
     finish(
