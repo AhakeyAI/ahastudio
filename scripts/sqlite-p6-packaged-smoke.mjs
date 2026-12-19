@@ -34,7 +34,7 @@ const profile = join(userData, 'profiles', 'default');
 const port = 9400 + Math.floor(Math.random() * 500);
 // First-run detection must not use the person's CLI configuration or account.
 const home = join(dir, 'home');
-const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'Roaming'), LOCALAPPDATA: join(home, 'Local') };
+const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local') };
 for (const path of [env.APPDATA, env.LOCALAPPDATA]) mkdirSync(path, { recursive: true });
 for (const key of Object.keys(env)) {
   if (/^(ELECTRON_RUN_AS_NODE|VITE_DEV_SERVER_URL|NODE_OPTIONS|CODEX_HOME|CLAUDE_CONFIG_DIR|GROK_HOME|PATH)$/i.test(key) || /^npm_/i.test(key)) delete env[key];
