@@ -96,6 +96,12 @@ export function failedRun(result: ProbeResult): AuthFinding | null {
   if (result.timedOut) return finding('unknown', '检查超时，暂时无法确认登录状态。', { issue: 'timeout' });
   if (result.overflow) return finding('unknown', '检查输出过多，已停止，暂时无法确认。', { issue: 'output-too-large' });
   if (result.spawnError) return finding('unknown', `无法运行检查命令（${result.spawnError}）。`, { issue: 'not-started' });
+  // Look for conflicting diagnostics outside structured provider data (names can contain "quota").
+  const output = result.stdout.trim();
+  const details = /^[{\[]/.test(output) ? result.stderr : output + '\n' + result.stderr;
+  if (/\b(?:timed? ?out|timeout)\b|超时/i.test(details)) return finding('unknown', '检查超时，暂时无法确认。', { issue: 'timeout' });
+  if (NETWORK.test(details)) return finding('unknown', '网络不可用，暂时无法确认登录状态。', { issue: 'network' });
+  if (QUOTA.test(details)) return finding('unknown', 'CLI 报告额度已用尽；这不代表未登录。', { issue: 'quota' });
   return null;
 }
 
@@ -139,13 +145,14 @@ export function parseCodexAuth(result: ProbeResult): AuthFinding {
   const failed = failedRun(result);
   if (failed) return failed;
   const text = `${result.stdout}\n${result.stderr}`;
-  if (/Not logged in/i.test(text)) return finding('signed-out', 'Codex 尚未登录。');
   if (/Error checking login status/i.test(text)) return unclear(result, 'Codex 无法读取登录状态。');
+  if (result.exitCode === 1 && /^\s*Not logged in\.?\s*$/im.test(text)) return finding('signed-out', 'Codex 尚未登录。');
+  if (result.exitCode !== 0) return unclear(result, 'Codex 无法读取登录状态。');
   if (/Logged in using ChatGPT/i.test(text)) return finding('signed-in', '已使用 ChatGPT 账号登录。', { method: 'subscription' });
   if (/Logged in using (an )?API key/i.test(text)) return finding('other-auth', '使用 API Key 认证。', { method: 'api-key' });
   if (/Bedrock|workload identity|Vertex|\bgcp\b/i.test(text)) return finding('other-auth', '使用云平台凭据认证。', { method: 'cloud' });
   if (/Logged in using (personal )?access token/i.test(text)) return finding('other-auth', '使用访问令牌认证。', { method: 'token' });
-  if (/Logged in/i.test(text)) return finding('signed-in', 'Codex 已登录。', { method: 'other' });
+  if (/^\s*Logged in(?: using .+)?\s*$/im.test(text)) return finding('signed-in', 'Codex 已登录。', { method: 'other' });
   return unclear(result, '无法识别 Codex 的登录状态输出。');
 }
 
@@ -182,7 +189,8 @@ export function parseClaudeAuth(result: ProbeResult, now = Date.now()): AuthFind
     if (result.exitCode === 1 && /not logged in|not signed in/i.test(result.stdout)) return finding('signed-out', 'Claude Code 尚未登录。');
     return unclear(result, '无法识别 Claude Code 的登录状态输出。');
   }
-  if (!value.loggedIn) return finding('signed-out', 'Claude Code 尚未登录。');
+  if (!value.loggedIn && result.exitCode === 1) return finding('signed-out', 'Claude Code 尚未登录。');
+  if (!value.loggedIn || result.exitCode !== 0) return unclear(result, 'Claude Code 的登录结果与退出状态不一致。');
   const provider = str(value.apiProvider);
   const method = str(value.authMethod)?.toLowerCase() ?? '';
   const email = str(value.email);
@@ -208,7 +216,7 @@ export function parseAntigravityAuth(result: ProbeResult): AuthFinding {
   const failed = failedRun(result);
   if (failed) return failed;
   const text = `${result.stdout}\n${result.stderr}`;
-  const signed = /Signed in as:?\s+(\S+?)(?:\s+\(([^)]*)\))?\.?\s*$/m.exec(text);
+  const signed = /^\s*Signed in as:?\s+(\S+?)(?:\s+\(([^)]*)\))?\.?\s*$/m.exec(text);
   if (result.exitCode === 0 && signed) {
     const who = signed[1]!;
     return finding('signed-in', signed[2] ? `已登录（${signed[2]}）。` : '已登录。', {
@@ -216,7 +224,6 @@ export function parseAntigravityAuth(result: ProbeResult): AuthFinding {
     });
   }
   if (result.exitCode === 1 && /not signed in/i.test(text)) return finding('signed-out', 'Antigravity 尚未登录。');
-  if (result.exitCode === 0) return finding('signed-in', 'Antigravity 已登录。', { method: 'other' });
   return unclear(result, '无法确认 Antigravity 的登录状态。');
 }
 

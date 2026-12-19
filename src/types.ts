@@ -716,7 +716,7 @@ export interface VibeMeetApi {
     copy?: (opts: { id: string; what: 'path' } | { id: string; what: 'install' | 'update'; index: number }) => Promise<{ ok: true } | LocalToolsFail>;
     codexAccount?: () => Promise<{ ok: true; summary: CodexAccountSummary } | LocalToolsFail>;
     onChecksChanged?: (cb: (payload: { checks: LocalToolChecks[]; environment: EnvironmentItem[]; revision?: number }) => void) => () => void;
-    onTerminal?: (cb: (event: { id: string; action: CliTerminalAction; state: 'opened' | 'closed' }) => void) => () => void;
+    onTerminal?: (cb: (event: { id: string; action: CliTerminalAction; state: 'opened' | 'closed' | 'manual' }) => void) => () => void;
   };
 
   asrAvailable: () => Promise<{ ok: boolean; available: boolean; error?: string; reason?: string }>;

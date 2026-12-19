@@ -127,6 +127,43 @@ test('model: actions follow what the CLI offers; sign-out and switching ask firs
   assert.equal(model.formatCheckedAt(1000, 31_000), '30 秒前');
 });
 
+test('store: reopening checks freshness without duplicate listeners or forced online checks', async () => {
+  const host = fakeHost();
+  const bridge = host.bridge();
+  const requests = [];
+  const check = bridge.checks;
+  bridge.checks = opts => { requests.push(opts); return check(); };
+  const store = storeMod.createLocalToolsStore(() => bridge);
+  store.start();
+  await settle();
+  store.start();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(opts => !opts?.force && !opts?.manual));
+  store.dispose();
+});
+
+test('store: an untracked terminal can be completed without waiting for a close event', async () => {
+  const host = fakeHost();
+  const bridge = host.bridge();
+  const requests = [];
+  const check = bridge.checks;
+  bridge.checks = opts => { requests.push(opts); return check(); };
+  const store = storeMod.createLocalToolsStore(() => bridge);
+  store.start();
+  await settle();
+  await store.recheck('antigravity');
+  assert.equal(requests.at(-1).manual, false);
+  await store.recheck('antigravity', ['auth']);
+  assert.equal(requests.at(-1).manual, true);
+  host.broadcast('terminal', { id: 'codex', action: 'login', state: 'manual' });
+  assert.equal(store.getSnapshot().manualTerminals.codex, 'login');
+  assert.equal(store.getSnapshot().terminals.codex, undefined);
+  await store.recheck('codex', ['auth']);
+  assert.deepEqual(store.getSnapshot().manualTerminals, {});
+  store.dispose();
+});
+
 function fakeHost() {
   const windows = new Set();
   const host = {

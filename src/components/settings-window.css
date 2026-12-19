@@ -1334,6 +1334,7 @@
   min-width: 0;
 }
 
+.cli-mgr .settings-heading-with-action > .settings-button,
 .cli-mgr-section-head > .settings-button {
   flex-shrink: 0;
   white-space: nowrap;

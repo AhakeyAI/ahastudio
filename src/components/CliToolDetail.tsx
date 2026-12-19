@@ -52,6 +52,7 @@ function CodexAccountSection() {
   const [loading, setLoading] = useState(false);
   const read = async () => {
     setLoading(true);
+    setSummary(null);
     setError(null);
     const result = await localToolsStore.codexAccount();
     setLoading(false);
@@ -162,6 +163,7 @@ export function CliToolDetail({
   meta,
   platform,
   terminalOpen,
+  manualTerminal,
   busy,
   defaults,
   now,
@@ -173,6 +175,7 @@ export function CliToolDetail({
   meta: LocalCliMeta | null;
   platform: keyof typeof PLATFORM_LABELS | null;
   terminalOpen: CliTerminalAction | null;
+  manualTerminal: CliTerminalAction | null;
   busy: boolean;
   defaults: DefaultAgents;
   now: number;
@@ -271,7 +274,19 @@ export function CliToolDetail({
             <p className="cli-mgr-note">{tool.label} 按模型供应商分别保存凭据，没有单一账号。</p>
           )}
           {meta?.loginHint && <p className="cli-mgr-note">{meta.loginHint}</p>}
-          {terminalOpen && <p className="cli-mgr-note is-live" role="status">终端窗口已打开（{TERMINAL_ACTION_LABELS[terminalOpen]}）。关闭窗口后会自动重新检查。</p>}
+          {terminalOpen && (
+            <p className="cli-mgr-note is-live" role="status">
+              终端窗口已打开（{TERMINAL_ACTION_LABELS[terminalOpen]}）。{checks?.auth?.auto ? '关闭窗口后会自动重新检查。' : '完成后请按上方说明确认认证状态。'}
+            </p>
+          )}
+          {manualTerminal && (
+            <div className="cli-mgr-actions">
+              <span className="cli-mgr-note" role="status">无法自动检测终端关闭。完成「{TERMINAL_ACTION_LABELS[manualTerminal]}」后请返回此处。</span>
+              <button type="button" className="settings-button" onClick={() => void localToolsStore.recheck(tool.id, checks?.auth?.supported ? ['auth'] : undefined)}>
+                {checks?.auth?.supported && !checks.auth.auto ? '我已完成，联网检查' : '我已完成，重新检测'}
+              </button>
+            </div>
+          )}
           {(terminalButtons.length > 0 || (meta?.loginHint && actions.has('open-terminal'))) && (
             <div className="cli-mgr-actions">
               {terminalButtons.map((action) => (
@@ -290,7 +305,9 @@ export function CliToolDetail({
         </div>
       )}
 
-      {actions.has('codex-account') && <CodexAccountSection />}
+      {actions.has('codex-account') && (
+        <CodexAccountSection key={JSON.stringify([tool.path, tool.launch, terminalOpen, manualTerminal, authAt, auth.state])} />
+      )}
       {tool.id === 'codex' && tool.path && (
         <div className="cli-mgr-section" data-section="codex-runtime">
           <CodexRuntimePanel refreshToken={refreshToken} />

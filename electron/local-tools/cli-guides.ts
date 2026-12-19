@@ -144,7 +144,7 @@ export const CLI_GUIDES: Readonly<Record<LocalCliId, CliGuide>> = {
       linux: [script('curl -fsSL https://qoder.com/install | bash'), npm('@qoder-ai/qodercli')],
     },
     update: [pkg('npm install -g @qoder-ai/qodercli@latest', 'npm 安装的版本')],
-    note: '新版官方安装脚本提供的命令名为 qoder；AhaStudio 目前查找 qodercli（npm 安装的命令名），脚本安装后可用「选择程序」指定。',
+    note: '支持 qoder 和 qodercli 两种命令名。安装后请点「重新检测」。',
   },
 };
 

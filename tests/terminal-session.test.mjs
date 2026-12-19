@@ -309,6 +309,22 @@ const savedWorkspace = {
 };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test('standalone CLI settings never read or overwrite the main window layout', async () => {
+  const calls = [];
+  globalThis.window = { location: { search: '?view=settings&focus=cli-agents' }, vibeMeet: { workspaceState: {
+    get: async () => { calls.push('read'); return { ok: true, state: savedWorkspace }; },
+    set: async () => { calls.push('write'); return { ok: true }; },
+  } } };
+  try {
+    const store = await loadFreshStageStore('standalone-cli-settings');
+    await tick();
+    assert.equal(store.isHydrated(), true);
+    await store.createWindow('terminal', { localCliId: 'shell', title: 'temporary' });
+    await tick();
+    assert.deepEqual(calls, []);
+  } finally { delete globalThis.window; }
+});
+
 test('saved tabs are restored without rewriting the file', async () => {
   const get = deferred();
   const sets = [];

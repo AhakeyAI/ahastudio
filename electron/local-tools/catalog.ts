@@ -13,6 +13,7 @@ export interface LocalToolSpec {
   label: string;
   /** The bare command name searched on PATH. */
   command: string;
+  aliases?: readonly string[];
   /**
    * The package's JS entry under the npm prefix's node_modules, used when a `.cmd` shim cannot be
    * read (Codex has always been started this way).
@@ -24,7 +25,7 @@ export const LOCAL_TOOLS: Readonly<Record<LocalToolId, LocalToolSpec>> = {
   codex: { id: 'codex', kind: 'cli', label: 'Codex', command: 'codex', npmEntry: '@openai/codex/bin/codex.js' },
   claude: { id: 'claude', kind: 'cli', label: 'Claude Code', command: 'claude' },
   opencode: { id: 'opencode', kind: 'cli', label: 'OpenCode', command: 'opencode' },
-  qoder: { id: 'qoder', kind: 'cli', label: 'Qoder CLI', command: 'qodercli' },
+  qoder: { id: 'qoder', kind: 'cli', label: 'Qoder CLI', command: 'qoder', aliases: ['qodercli'] },
   kimi: { id: 'kimi', kind: 'cli', label: 'Kimi', command: 'kimi' },
   qwen: { id: 'qwen', kind: 'cli', label: 'Qwen Code', command: 'qwen' },
   pi: { id: 'pi', kind: 'cli', label: 'Pi', command: 'pi' },
@@ -49,6 +50,6 @@ export function isLocalCliId(value: unknown): value is LocalCliId {
 /** The catalog entry for a command name (`agy` is Antigravity), or null for a command outside the catalog. */
 export function toolIdForCommand(command: string): LocalToolId | null {
   const wanted = command.trim().toLowerCase();
-  for (const id of LOCAL_TOOL_IDS) if (LOCAL_TOOLS[id].command === wanted) return id;
+  for (const id of LOCAL_TOOL_IDS) if (LOCAL_TOOLS[id].command === wanted || LOCAL_TOOLS[id].aliases?.includes(wanted)) return id;
   return null;
 }

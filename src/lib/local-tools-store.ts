@@ -26,6 +26,8 @@ export interface LocalToolsState {
   meta: LocalToolsMeta | null;
   /** Terminal windows this app opened and that have not closed yet, by tool id. */
   terminals: Record<string, CliTerminalAction>;
+  /** Terminals whose close cannot be observed, e.g. Terminal.app. */
+  manualTerminals: Record<string, CliTerminalAction>;
   refreshing: boolean;
   /** Tool ids with a choose / reset in progress. */
   busy: Record<string, true>;
@@ -34,7 +36,7 @@ export interface LocalToolsState {
 
 const EMPTY: LocalToolsState = {
   loaded: false, tools: [], checks: {}, checksRevision: -1, environment: null, meta: null,
-  terminals: {}, refreshing: false, busy: {}, error: null,
+  terminals: {}, manualTerminals: {}, refreshing: false, busy: {}, error: null,
 };
 
 const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -145,9 +147,12 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     },
     getSnapshot: () => state,
 
-    /** Loads once and follows the host's broadcasts; later calls are free. */
+    /** Subscribe once, but re-enter the host's TTL-aware check path on each page mount. */
     start(): void {
-      if (started) return;
+      if (started) {
+        void load();
+        return;
+      }
       const bridge = api();
       started = true;
       if (bridge) {
@@ -158,7 +163,10 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
             const terminals = { ...state.terminals };
             if (event.state === 'opened') terminals[event.id] = event.action;
             else delete terminals[event.id];
-            set({ terminals });
+            const manualTerminals = { ...state.manualTerminals };
+            if (event.state === 'manual') manualTerminals[event.id] = event.action;
+            else delete manualTerminals[event.id];
+            set({ terminals, manualTerminals });
           }),
         ].filter((off): off is () => void => typeof off === 'function');
       }
@@ -183,7 +191,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       }
     },
 
-    /** Checks one tool again, including sign-in checks that only run when the person asks. */
+    /** Only the dedicated sign-in button authorizes a manual online check. */
     async recheck(id: string, kinds?: ('version' | 'auth')[]): Promise<ActionResult> {
       const bridge = api();
       if (!bridge) return fail('当前环境无法管理本机工具。');
@@ -192,7 +200,13 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
           const result = await bridge.refresh([id]);
           if (result.ok) set({ tools: result.tools });
         }
-        await requestChecks({ ids: [id], force: true, manual: true, ...(kinds ? { kinds } : {}) });
+        const manual = kinds?.length === 1 && kinds[0] === 'auth';
+        await requestChecks({ ids: [id], force: true, manual, ...(kinds ? { kinds } : {}) });
+        if (manual || !kinds) {
+          const manualTerminals = { ...state.manualTerminals };
+          delete manualTerminals[id];
+          set({ manualTerminals });
+        }
         return { ok: true };
       } catch (cause) {
         return fail(messageOf(cause));

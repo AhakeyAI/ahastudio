@@ -107,8 +107,11 @@ class StageWindowStore {
   // Persisting before the saved state is read would overwrite it with the initial one-tab state.
   private hydrated = false;
 
+  // The standalone settings window imports this store but never owns the main window's layout.
+  private readonly settingsOnly = typeof window !== 'undefined' && new URLSearchParams(window.location?.search).get('view') === 'settings';
+
   constructor() {
-    if (typeof window !== 'undefined' && window.vibeMeet?.workspaceState) {
+    if (!this.settingsOnly && typeof window !== 'undefined' && window.vibeMeet?.workspaceState) {
       void this.hydrateFromDisk();
     } else {
       this.hydrated = true;
@@ -165,7 +168,7 @@ class StageWindowStore {
 
   private persistWorkspace(): void {
     const api = typeof window !== 'undefined' ? window.vibeMeet?.workspaceState : undefined;
-    if (!api || !this.hydrated) return;
+    if (this.settingsOnly || !api || !this.hydrated) return;
     const windows = this.state.windows
       .filter((w) =>
         w.type === 'activity' ||

@@ -255,6 +255,7 @@ export function LocalToolsPage() {
         meta={metaById.get(row.tool.id) ?? null}
         platform={state.meta?.platform ?? null}
         terminalOpen={state.terminals[row.tool.id] ?? null}
+        manualTerminal={state.manualTerminals[row.tool.id] ?? null}
         busy={Boolean(state.busy[row.tool.id])}
         defaults={defaults}
         now={now}

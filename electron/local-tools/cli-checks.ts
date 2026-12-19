@@ -4,6 +4,7 @@
 // cached answers.
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { isAbsolute } from 'node:path';
 import { LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalToolId } from './catalog.js';
 import { CLI_ADAPTERS, parseVersion, VERSION_TIMEOUT_MS, type AuthFinding, type CheckIssue } from './cli-adapters.js';
 import { cleanToolEnv } from './clean-env.js';
@@ -112,15 +113,18 @@ function emptyVersion(id: LocalToolId): VersionCheck {
 /** What identifies the program a check ran against: the launch and the file's last change. */
 export function programKey(status: LocalToolStatus): string | null {
   if (!status.path) return null;
-  let stamp = '';
-  try {
-    const stat = statSync(status.path);
-    stamp = `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    stamp = 'unreadable';
-  }
-  const launch = status.launch ? [status.launch.file, ...status.launch.args].join('\u0001') : '';
-  return [status.path, launch, stamp].join('\u0000');
+  // An npm upgrade can replace the entry script without changing its shim.
+  const launch = status.launch ? [status.launch.file, ...status.launch.args] : [];
+  const files = new Set([status.path, ...launch.filter(isAbsolute)]);
+  const stamps = [...files].map(file => {
+    try {
+      const stat = statSync(file);
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+    } catch {
+      return 'unreadable';
+    }
+  });
+  return [status.path, ...launch, ...stamps].join('\u0000');
 }
 
 export class ToolChecksService {
@@ -189,16 +193,18 @@ export class ToolChecksService {
     for (const status of tools) {
       const entry = this.entries.get(status.id);
       if (!entry) continue;
-      const had = { version: entry.version.phase !== 'idle', auth: entry.auth?.phase !== 'idle' && entry.auth !== null };
-      const before = entry.key;
-      this.sync(status.id, status);
-      if (entry.key === before) continue;
-      // A new program: check it again the way it was checked before.
-      const kinds: CheckKind[] = [];
-      if (had.version) kinds.push('version');
-      if (had.auth) kinds.push('auth');
-      if (kinds.length) this.request([status.id], kinds, { manual: true });
+      this.reconcileProgram(status, entry);
     }
+  }
+
+  /** Only automatic checks may follow a changed file. Never transfer a manual request. */
+  private reconcileProgram(status: LocalToolStatus, entry: Entry): boolean {
+    const key = programKey(status);
+    if (key === entry.key) return false;
+    const kinds = (['version', 'auth'] as const).filter(kind => entry.slots[kind].phase !== 'idle');
+    this.invalidate(status.id, key);
+    if (status.path && kinds.length) this.request([status.id], kinds);
+    return true;
   }
 
   snapshot(ids: readonly LocalToolId[] = LOCAL_TOOL_IDS): ToolChecks[] {
@@ -270,7 +276,7 @@ export class ToolChecksService {
     const s = entry.slots[job.kind];
     const status = this.tools.get(job.id);
     const current = () => s.generation === job.generation && !this.disposed;
-    if (programKey(status) !== entry.key) return;
+    if (this.reconcileProgram(status, entry)) return;
     const controller = new AbortController();
     s.controller = controller;
     const isCli = isLocalCliId(job.id);
@@ -295,18 +301,19 @@ export class ToolChecksService {
       result = await attempt(timeoutMs);
       // A cold start (first run after boot, antivirus scan, app start-up load) can take several times
       // the usual time; one slower retry keeps that from reading as a broken CLI.
-      if (result.timedOut && !controller.signal.aborted && current()) {
+      if (result.timedOut && !controller.signal.aborted && current() && (job.kind !== 'auth' || adapter?.auth?.auto)) {
+        if (this.reconcileProgram(this.tools.get(job.id), entry)) return;
         const first = result.durationMs;
         result = await attempt(timeoutMs * RETRY_FACTOR);
         result = { ...result, durationMs: first + result.durationMs };
       }
     }
     if (s.controller === controller) s.controller = null;
-    if (!current()) return;
+    if (!current() || this.reconcileProgram(this.tools.get(job.id), entry)) return;
     const checkedAt = this.now();
     if (job.kind === 'version') {
       const parsed = parseVersion(result);
-      entry.version = { ...entry.version, phase: 'done', ...parsed, checkedAt, durationMs: result.durationMs };
+      entry.version = { ...entry.version, command: [status.command, ...args].join(' '), phase: 'done', ...parsed, checkedAt, durationMs: result.durationMs };
     } else if (entry.auth && adapter?.auth) {
       entry.auth = { ...entry.auth, phase: 'done', finding: adapter.auth.parse(result), checkedAt, durationMs: result.durationMs };
     }

@@ -7,7 +7,7 @@ import { dirname, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalCliId, type LocalToolId } from '../local-tools/catalog.js';
 import { CLI_ADAPTERS, TERMINAL_ACTIONS, maskEmail, terminalArgs, type TerminalAction } from '../local-tools/cli-adapters.js';
-import { ToolChecksService, type CheckKind, type ToolChecks } from '../local-tools/cli-checks.js';
+import { ToolChecksService, programKey, type CheckKind, type ToolChecks } from '../local-tools/cli-checks.js';
 import { CLI_GUIDES, RUNTIME_GUIDES, guidePlatform, guideUrl, type GuideCommand } from '../local-tools/cli-guides.js';
 import { cleanToolEnv } from '../local-tools/clean-env.js';
 import { LINUX_TERMINALS, openCleanTerminal, type TerminalOpened, type TerminalRequest } from '../local-tools/clean-terminal.js';
@@ -60,8 +60,8 @@ export interface LocalToolsIpcOptions {
   mcpServerReady?: () => boolean;
   /** Folder for the clean terminal's short-lived launch script. */
   terminalScriptDir?: string;
-  /** Codex account and usage through its app-server; absent where no catalog runs. */
-  codexAccount?: () => { readAccount(): Promise<CodexAccount>; readRateLimits(): Promise<CodexRateLimits> } | null;
+  /** Fresh short-lived catalog for a single account/usage read, independent of session catalogs. */
+  codexAccount?: () => { readAccount(): Promise<CodexAccount>; readRateLimits(): Promise<CodexRateLimits>; dispose?(): Promise<void> } | null;
   /** Test seams. */
   openTerminal?: (request: TerminalRequest) => TerminalOpened;
   openExternal?: (url: string) => Promise<void>;
@@ -76,11 +76,12 @@ const checkKind = z.enum(['version', 'auth']);
 
 export function summarizeLocalTools(
   tools: readonly LocalToolStatus[],
-  context: Pick<LocalToolsIpcOptions, 'drivers' | 'controlPlaneReady'>,
+  context: Pick<LocalToolsIpcOptions, 'drivers' | 'controlPlaneReady' | 'mcpServerReady'>,
 ): LocalToolSummary[] {
   const drivers = new Map(context.drivers().map((driver) => [driver.id, driver]));
   const node = tools.find((tool) => tool.id === 'node');
   const ready = context.controlPlaneReady();
+  const mcpServerReady = context.mcpServerReady?.() ?? true;
   return tools.map((tool) => {
     if (tool.kind !== 'cli') return { ...tool, uses: null, supports: null };
     const driver = drivers.get(tool.id);
@@ -89,7 +90,7 @@ export function summarizeLocalTools(
     return {
       ...tool,
       supports,
-      uses: toolUses(tool, { hasDriver: Boolean(driver), canOrchestrate: Boolean(driver?.capabilities.orchestration), node, controlPlaneReady: ready }),
+      uses: toolUses(tool, { hasDriver: Boolean(driver), canOrchestrate: Boolean(driver?.capabilities.orchestration), node, controlPlaneReady: ready, mcpServerReady }),
     };
   });
 }
@@ -109,8 +110,8 @@ export function localCliMeta(platform: NodeJS.Platform = process.platform): Loca
 }
 
 const NOTES: Record<TerminalAction, string> = {
-  open: '这是独立于 AhaStudio 的终端窗口。完成后关闭窗口，AhaStudio 会重新检查。',
-  login: '请按 CLI 的提示在浏览器或终端中完成登录。完成后关闭窗口，AhaStudio 会重新检查登录状态。',
+  open: '这是独立于 AhaStudio 的终端窗口。完成后可回到设置重新检查。',
+  login: '请按 CLI 的提示在浏览器或终端中完成登录。完成后请回到设置查看登录状态。',
   logout: '正在退出登录。这会影响本机所有使用该 CLI 的程序。完成后关闭窗口。',
   'switch-account': '请按 CLI 的提示登录要切换到的账号，原账号会被替换。完成后关闭窗口。',
   usage: '额度由 CLI 直接查询并显示在此窗口，AhaStudio 不会保存。查看后关闭窗口。',
@@ -156,17 +157,23 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
     }
   };
 
+  let lastMcpState: string | null = null;
   const environment = (snapshot: readonly ToolChecks[] = checks.snapshot(['git', 'node'])): EnvironmentItem[] => {
     const byId = new Map(snapshot.map((entry) => [entry.id, entry]));
     const versionOf = (id: 'git' | 'node') => byId.get(id)?.version ?? checks.snapshot([id])[0]!.version;
     const shellPath = options.shellPath?.() ?? null;
     const launchable = Boolean(shellPath && (isAbsolute(shellPath) ? isLaunchableFile(shellPath, platform) : service.findProgram(shellPath)));
+    const controlPlaneReady = options.controlPlaneReady();
+    const mcpServerReady = options.mcpServerReady?.() ?? true;
+    const mcpState = `${controlPlaneReady}:${mcpServerReady}`;
+    // A repaired or missing MCP file doesn't change any CLI paths. Refresh launchers too.
+    if (lastMcpState !== null && lastMcpState !== mcpState) broadcast('local-tools:changed', summaries());
+    lastMcpState = mcpState;
     return summarizeEnvironment({
       git: service.get('git'), node: service.get('node'),
       gitVersion: versionOf('git'), nodeVersion: versionOf('node'),
       shell: { path: shellPath, launchable },
-      controlPlaneReady: options.controlPlaneReady(),
-      mcpServerReady: options.mcpServerReady?.() ?? true,
+      controlPlaneReady, mcpServerReady,
     });
   };
 
@@ -212,6 +219,13 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
     }),
   });
 
+  let codexGeneration = 0;
+  let codexInflight: { key: string; read: Promise<CodexAccountSummary> } | null = null;
+  const invalidateAccount = () => {
+    codexGeneration++;
+    codexInflight = null;
+  };
+
   handleSecure('local-tools:checks', {
     schema: z.object({
       ids: z.array(toolId).max(LOCAL_TOOL_IDS.length).optional(),
@@ -222,7 +236,9 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
     authorize, authorizeError,
     handler: (input) => {
       const ids = (input.ids?.length ? input.ids : LOCAL_TOOL_IDS) as LocalToolId[];
-      checks.request(ids, (input.kinds ?? ['version', 'auth']) as CheckKind[], { force: input.force, manual: input.manual });
+      const manual = input.manual === true && ids.length === 1 && input.kinds?.length === 1 && input.kinds[0] === 'auth';
+      if (manual && ids[0] === 'codex') invalidateAccount();
+      checks.request(ids, (input.kinds ?? ['version', 'auth']) as CheckKind[], { force: input.force, manual });
       return { ok: true, checks: checks.snapshot(), revision: checks.revision() };
     },
   });
@@ -265,11 +281,15 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       if (!status.path) return { ok: false, error: status.problemText ?? `没有找到 ${LOCAL_TOOLS[id].label}。` };
       const hint = action === 'open' ? CLI_ADAPTERS[id].loginHint : null;
       const opened = openTerminal({ ...base, program: status.path, args, note: hint ? `${hint} ${NOTES.open}` : NOTES[action] });
-      broadcast('local-tools:terminal', { id, action, state: 'opened' });
+      if (id === 'codex') invalidateAccount();
+      const openedKey = programKey(status);
+      broadcast('local-tools:terminal', { id, action, state: opened.closed ? 'opened' : 'manual' });
       void opened.closed?.then(() => {
+        if (id === 'codex') invalidateAccount();
         broadcast('local-tools:terminal', { id, action, state: 'closed' });
-        // The window closing is not success: it only triggers a fresh look.
-        checks.request([id], action === 'open' ? ['version', 'auth'] : ['auth'], { force: true, manual: true });
+        // A terminal closing never grants permission to run an online status command.
+        if (programKey(service.get(id)) !== openedKey) return;
+        checks.request([id], action === 'open' ? ['version', 'auth'] : ['auth'], { force: true });
       });
       return { ok: true, tracksClose: opened.closed !== null };
     },
@@ -311,36 +331,53 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
     },
   });
 
-  let codexInflight: Promise<CodexAccountSummary> | null = null;
   handleSecure('local-tools:codex-account', {
     schema: z.object({}).strict(), authorize, authorizeError,
     handler: async () => {
-      const catalog = options.codexAccount?.() ?? null;
-      if (!catalog) return { ok: false, error: '当前环境无法读取 Codex 账号信息。' };
-      if (!service.get('codex').launch) return { ok: false, error: '没有可以启动的 Codex，无法读取账号信息。' };
-      codexInflight ??= (async (): Promise<CodexAccountSummary> => {
-        const [account, limits] = await Promise.allSettled([catalog.readAccount(), catalog.readRateLimits()]);
-        const acc = account.status === 'fulfilled' ? account.value : null;
-        return {
-          account: acc && acc.type !== 'none'
-            ? { type: acc.type, email: acc.email ? maskEmail(acc.email) : null, planType: acc.planType, workspaceName: acc.workspaceName }
-            : null,
-          accountError: account.status === 'rejected' ? describeCodexError(account.reason, '账号信息') : null,
-          limits: limits.status === 'fulfilled' ? limits.value : null,
-          // API key sign-ins have no ChatGPT usage limits; that is not a sign-in problem.
-          limitsError: limits.status === 'rejected'
-            ? acc?.type === 'apiKey' ? '使用 API Key 时没有 ChatGPT 额度信息。' : describeCodexError(limits.reason, '额度')
-            : null,
-          checkedAt: Date.now(),
-        };
-      })().finally(() => {
-        codexInflight = null;
-      });
-      return { ok: true, summary: await codexInflight };
+      const status = service.get('codex');
+      const key = programKey(status);
+      if (!status.launch || !key) return { ok: false, error: '没有可以启动的 Codex，无法读取账号信息。' };
+      const generation = codexGeneration;
+      const readAccount = async (): Promise<CodexAccountSummary> => {
+        const catalog = options.codexAccount?.();
+        if (!catalog) throw new Error('当前环境无法读取 Codex 账号信息。');
+        try {
+          const [account, limits] = await Promise.allSettled([catalog.readAccount(), catalog.readRateLimits()]);
+          const acc = account.status === 'fulfilled' ? account.value : null;
+          return {
+            account: acc && acc.type !== 'none'
+              ? { type: acc.type, email: acc.email ? maskEmail(acc.email) : null, planType: acc.planType, workspaceName: acc.workspaceName }
+              : null,
+            accountError: account.status === 'rejected' ? describeCodexError(account.reason, '账号信息') : null,
+            limits: limits.status === 'fulfilled' ? limits.value : null,
+            // API key sign-ins have no ChatGPT usage limits; that is not a sign-in problem.
+            limitsError: limits.status === 'rejected'
+              ? acc?.type === 'apiKey' ? '使用 API Key 时没有 ChatGPT 额度信息。' : describeCodexError(limits.reason, '额度')
+              : null,
+            checkedAt: Date.now(),
+          };
+        } finally {
+          await catalog.dispose?.();
+        }
+      };
+      // Two windows may share a read only while they refer to the same program and login.
+      if (codexInflight?.key !== key) codexInflight = { key, read: readAccount() };
+      const pending = codexInflight;
+      try {
+        const summary = await pending.read;
+        if (generation !== codexGeneration || key !== programKey(service.get('codex'))) {
+          return { ok: false, error: 'Codex 程序或登录状态已变更，请重新读取。' };
+        }
+        return { ok: true, summary };
+      } finally {
+        if (codexInflight === pending) codexInflight = null;
+      }
     },
   });
 
   const offTools = service.onChange((tools) => {
+    const codex = tools.find(tool => tool.id === 'codex');
+    if (codexInflight && codex && codexInflight.key !== programKey(codex)) invalidateAccount();
     broadcast('local-tools:changed', summaries(tools));
   });
   const offChecks = checks.onChange((snapshot, revision) => {

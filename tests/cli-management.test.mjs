@@ -361,6 +361,146 @@ test('checks: an npm shim in a folder with spaces and Chinese runs through the B
   assert.equal(entry.version.command, 'codex --version');
 });
 
+test('checks: replacing both queued and running programs drops stale results and settles both slots', async (t) => {
+  const root = await tempRoot(t, 'aha-b2-replace-');
+  const ids = ['codex', 'claude'];
+  const statuses = {};
+  for (const id of ids) statuses[id] = found(id, await program(root, programName(id)));
+  let release;
+  let calls = 0;
+  const checks = new ToolChecksService({ tools: fakeSource(statuses), concurrency: 1,
+    run: async () => ++calls === 1 ? new Promise(resolve => { release = resolve; }) : result('2.0.0') });
+  t.after(() => checks.dispose());
+  checks.request(ids, ['version']);
+  for (const id of ids) await writeFile(statuses[id].path, 'in-place update');
+  release(result('1.0.0'));
+  await waitFor(() => !checks.busy(), 'changed files');
+  assert.deepEqual(checks.snapshot(ids).map(x => [x.version.phase, x.version.version]), [['done', '2.0.0'], ['done', '2.0.0']]);
+  assert.equal(calls, 3);
+});
+
+test('checks: a manual online check does not authorize a new program or an automatic retry', async (t) => {
+  const root = await tempRoot(t, 'aha-b2-online-');
+  const statuses = { antigravity: found('antigravity', await program(root, programName('agy'))) };
+  const source = fakeSource(statuses);
+  let calls = 0;
+  const checks = new ToolChecksService({ tools: source, run: async () => {
+    calls++;
+    return result('Signed in as user@example.test (Google OAuth).');
+  } });
+  t.after(() => checks.dispose());
+  checks.request(['antigravity'], ['auth'], { manual: true });
+  await waitFor(() => !checks.busy(), 'manual check');
+  statuses.antigravity = found('antigravity', await program(root, programName('agy2')));
+  source.emit(['antigravity']);
+  await waitFor(() => !checks.busy(), 'changed program');
+  assert.equal(calls, 1);
+  assert.equal(checks.snapshot(['antigravity'])[0].auth.phase, 'idle');
+});
+
+test('parsers: inconclusive and mixed login results cannot assert an account state', () => {
+  assert.equal(parseAntigravityAuth(result('unrecognized response')).state, 'unknown');
+  assert.equal(parseAntigravityAuth(result('network error')).issue, 'network');
+  assert.equal(parseAntigravityAuth(result('Not signed in.', { exitCode: 1, stderr: 'request timed out' })).issue, 'timeout');
+  assert.equal(parseCodexAuth(result('Not logged in', { exitCode: 1, stderr: 'ENOTFOUND' })).issue, 'network');
+  assert.equal(parseClaudeAuth(result('{"loggedIn":false}', { exitCode: 1, stderr: 'quota exceeded' })).issue, 'quota');
+  assert.equal(parseOpenCodeAuth(result('[]', { stderr: 'ECONNRESET' })).state, 'unknown');
+  assert.equal(parseCodexAuth(result('Logged in using ChatGPT', { exitCode: 2 })).state, 'unknown');
+  assert.equal(parseAntigravityAuth(result('Not signed in.', { exitCode: 1, stderr: 'rate limit' })).issue, 'quota');
+});
+
+test('Qoder discovers qoder and qodercli in PATH order while keeping a missing choice blocked', async (t) => {
+  const root = await tempRoot(t, 'aha-b2-qoder-');
+  const first = join(root, 'first');
+  const last = join(root, 'last');
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [first, last]), probeNpmPrefix: false });
+  const old = await program(first, programName('qodercli'));
+  const current = await program(last, programName('qoder'));
+  assert.equal(service.get('qoder').path, old);
+  assert.equal(service.get('qoder').command, 'qodercli');
+  await rm(old);
+  await service.refresh(['qoder']);
+  assert.equal(service.get('qoder').path, current);
+  assert.equal(service.launchCommand('qodercli').file, current);
+  const preferred = await program(first, programName('qoder'));
+  await program(first, programName('qodercli'));
+  await service.refresh();
+  assert.equal(service.get('qoder').path, preferred);
+  await service.choose('qoder', current);
+  await rm(current);
+  for (const name of ['qoder', 'qodercli']) assert.throws(() => service.launchCommand(name), /已不存在/);
+  assert.equal((await service.reset('qoder')).path, preferred);
+});
+
+function ipcFixture(t, options = {}) {
+  const handlers = new Map();
+  const sent = [];
+  t.mock.method(ipcMain, 'handle', (name, fn) => handlers.set(name, fn));
+  t.mock.method(webContents, 'getAllWebContents', () => [{ id: 7, isDestroyed: () => false, send: (name, payload) => sent.push({ name, payload }) }]);
+  const statuses = { codex: found('codex', 'codex-A'), node: found('node', 'node'), antigravity: found('antigravity', 'agy') };
+  const service = fakeSource(statuses);
+  service.list = () => Object.values(statuses);
+  service.findProgram = () => null;
+  const runs = [];
+  const checks = new ToolChecksService({ tools: service, run: async command => { runs.push(command); return result('1.0.0'); } });
+  const ipc = registerLocalToolsIpc({
+    service, checks, drivers: () => [{ id: 'codex', capabilities: { orchestration: true } }],
+    controlPlaneReady: () => true, isPersonSender: id => id === 7, ...options,
+  });
+  t.after(() => { ipc.dispose(); checks.dispose(); });
+  const call = (name, payload = {}) => handlers.get('local-tools:' + name)({ sender: { id: 7 } }, payload);
+  return { call, statuses, service, runs, sent };
+}
+
+test('IPC: replacing Codex during an account read detaches the old query and rejects stale answers', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const closed = [];
+  const { call, statuses, service } = ipcFixture(t, { codexAccount: () => {
+    const source = statuses.codex.path;
+    return {
+      readAccount: async () => { if (source === 'codex-A') await gate; return { type: 'chatgpt', workspaceName: source }; },
+      readRateLimits: async () => null,
+      dispose: async () => { closed.push(source); },
+    };
+  } });
+  const first = call('codex-account');
+  await new Promise(resolve => setImmediate(resolve));
+  statuses.codex = found('codex', 'codex-B');
+  service.emit(['codex']);
+  const second = call('codex-account');
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.ok, false);
+  assert.equal(b.summary.account.workspaceName, 'codex-B');
+  assert.deepEqual(closed.sort(), ['codex-A', 'codex-B']);
+});
+
+test('IPC: missing MCP server disables orchestration only, and returns after repair', async t => {
+  let ready = false;
+  const { call, sent } = ipcFixture(t, { mcpServerReady: () => ready });
+  const uses = async () => (await call('list')).tools.find(tool => tool.id === 'codex').uses;
+  assert.equal((await call('environment')).environment.find(t => t.id === 'mcp').state, 'problem');
+  const current = await uses();
+  assert.deepEqual([current.desktop.ok, current.terminal.ok, current.orchestration.ok], [true, true, false]);
+  assert.match(current.orchestration.reason, /组件缺失/);
+  ready = true;
+  await call('environment');
+  const update = sent.filter(event => event.name === 'local-tools:changed').at(-1);
+  assert.equal(update.payload.find(tool => tool.id === 'codex').uses.orchestration.ok, true);
+  assert.equal((await uses()).orchestration.ok, true);
+});
+
+test('IPC: untracked terminals prompt for manual completion and tracked closes never grant online checks', async t => {
+  const { call, sent, runs } = ipcFixture(t, { openTerminal: request => ({ closed: request.program === 'agy' ? Promise.resolve() : null }) });
+  const opened = await call('open-terminal', { id: 'codex', action: 'login' });
+  assert.equal(opened.tracksClose, false);
+  assert.equal(sent.at(-1).payload.state, 'manual');
+  await call('open-terminal', { id: 'antigravity', action: 'open' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!runs.some(c => c.args.includes('--status')));
+});
+
 // ------------------------------------------------------------------ clean terminal
 
 test('terminal: Windows script is ASCII, calls the program (so the window stays), keeps paths and secrets out', async (t) => {
