@@ -2,9 +2,11 @@ import { ipcMain, webContents } from 'electron';
 import { handleStateWrite } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
+import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
 import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
+  getCliEnvSettings,
   getSettings,
   updateSettings,
   clearVoicePrint,
@@ -65,6 +67,13 @@ export function buildAgentPermissionsUpdate(
   value: unknown,
 ): { ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string } {
   const parsed = parseAgentPermissionsSettings(value);
+  return parsed.ok ? { ok: true, settings: parsed.value } : parsed;
+}
+
+export function buildCliEnvUpdate(
+  value: unknown,
+): { ok: true; settings: CliEnvSettings } | { ok: false; error: string } {
+  const parsed = parseCliEnvSettings(value);
   return parsed.ok ? { ok: true, settings: parsed.value } : parsed;
 }
 
@@ -230,6 +239,26 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     }
     for (const wc of webContents.getAllWebContents()) {
       if (isPerson(wc.id)) wc.send('settings:agent-permissions-changed', result.settings);
+    }
+    return { ok: true, settings: result.settings };
+  });
+
+  ipcMain.handle('settings:get-cli-env', async (event) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    return { ok: true, settings: getCliEnvSettings() };
+  });
+
+  handleStateWrite('settings:set-cli-env', async (event, value: unknown) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    const result = buildCliEnvUpdate(value);
+    if (!result.ok) return result;
+    try {
+      await updateSettings({ cliEnv: Object.keys(result.settings).length ? result.settings : undefined });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    for (const wc of webContents.getAllWebContents()) {
+      if (isPerson(wc.id)) wc.send('settings:cli-env-changed', result.settings);
     }
     return { ok: true, settings: result.settings };
   });

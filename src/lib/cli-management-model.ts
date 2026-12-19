@@ -4,6 +4,7 @@ import type {
   CliAuthState,
   CliCheckIssue,
   CliTerminalAction,
+  CliUpdateCheck,
   CliVersionCheck,
   CodexAccountSummary,
   LocalCliMeta,
@@ -73,6 +74,87 @@ export function versionText(tool: LocalToolSummary, check: CliVersionCheck | nul
   if (check.phase === 'checking') return { label: '正在检测版本…', tone: 'info', detail: null };
   const reason = check.issue ? ISSUE_TEXT[check.issue] : null;
   return { label: reason ? `版本未知（${reason}）` : '版本未知', tone: 'warn', detail: check.detail };
+}
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function parseSemverParts(raw: string | null | undefined) {
+  if (!raw) return null;
+  const match = SEMVER_RE.exec(raw.trim());
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre: match[4] ? match[4].split('.') : [] };
+}
+
+export function compareVersions(a: string | null | undefined, b: string | null | undefined): -1 | 0 | 1 | null {
+  const left = parseSemverParts(a);
+  const right = parseSemverParts(b);
+  if (!left || !right) return null;
+  for (const key of ['major', 'minor', 'patch'] as const) {
+    if (left[key] !== right[key]) return left[key] < right[key] ? -1 : 1;
+  }
+  if (!left.pre.length && !right.pre.length) return 0;
+  if (!left.pre.length) return 1;
+  if (!right.pre.length) return -1;
+  const len = Math.max(left.pre.length, right.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const aPart = left.pre[i];
+    const bPart = right.pre[i];
+    if (aPart === undefined) return -1;
+    if (bPart === undefined) return 1;
+    if (aPart === bPart) continue;
+    const aNum = /^\d+$/.test(aPart);
+    const bNum = /^\d+$/.test(bPart);
+    if (aNum && bNum) return Number(aPart) < Number(bPart) ? -1 : 1;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return aPart < bPart ? -1 : 1;
+  }
+  return 0;
+}
+
+export interface UpdateView extends StatusText {
+  status: CliUpdateCheck['status'];
+  latestVersion: string | null;
+  source: string | null;
+  checkedAt: number | null;
+}
+
+/** Combines the newest check result with the currently detected version so an upgrade clears outdated immediately. */
+export function updateView(
+  tool: LocalToolSummary,
+  version: CliVersionCheck | null | undefined,
+  update: CliUpdateCheck | null | undefined,
+): UpdateView {
+  if (!tool.path || !update || update.phase === 'idle') {
+    return { status: 'idle', label: '未检查', tone: 'muted', detail: null, latestVersion: null, source: null, checkedAt: null };
+  }
+  if (update.phase === 'checking' || update.status === 'checking') {
+    return { status: 'checking', label: '正在检查更新…', tone: 'info', detail: null, latestVersion: update.latestVersion, source: update.source, checkedAt: update.checkedAt };
+  }
+  if (!update.latestVersion) {
+    return { status: 'unknown', label: update.error ? `检查失败（${update.error}）` : '无法确认最新版', tone: 'warn', detail: update.error, latestVersion: null, source: update.source, checkedAt: update.checkedAt };
+  }
+  const cmp = compareVersions(version?.version ?? null, update.latestVersion);
+  if (cmp === null) {
+    return { status: 'unknown', label: `最新 ${update.latestVersion}（当前版本未知）`, tone: 'info', detail: null, latestVersion: update.latestVersion, source: update.source, checkedAt: update.checkedAt };
+  }
+  if (cmp < 0) {
+    return { status: 'outdated', label: `有新版本 ${update.latestVersion}`, tone: 'warn', detail: `当前 ${version?.version}，最新 ${update.latestVersion}`, latestVersion: update.latestVersion, source: update.source, checkedAt: update.checkedAt };
+  }
+  return { status: 'latest', label: '已是最新', tone: 'ok', detail: null, latestVersion: update.latestVersion, source: update.source, checkedAt: update.checkedAt };
+}
+
+/** Inline command preview for the CLI row: never includes env values, only variable names. */
+export function commandPreview(
+  tool: LocalToolSummary,
+  options: { permissionFlags?: readonly string[]; customArgs?: string; envKeys?: readonly string[] } = {},
+): string {
+  const base = tool.source === 'chosen' && tool.path ? tool.path : tool.command;
+  const parts = [base];
+  if (options.permissionFlags?.length) parts.push(...options.permissionFlags);
+  const custom = options.customArgs?.trim();
+  if (custom) parts.push(custom);
+  if (options.envKeys?.length) parts.push(...options.envKeys);
+  return parts.join(' ');
 }
 
 export type AuthViewState = 'not-installed' | 'unchecked' | 'checking' | CliAuthState;
@@ -180,15 +262,19 @@ export function defaultStatus(
   preferred: string | null,
   agents: readonly LauncherAgent[],
   tools: readonly LocalToolSummary[] = [],
+  disabledClis: readonly string[] = [],
 ): DefaultStatus {
-  const launchable = agents.filter((agent) => canLaunchAgent(agent, mode));
+  const isDisabled = (id: string) => disabledClis.includes(id);
+  const launchable = agents.filter((agent) => !isDisabled(agent.id) && canLaunchAgent(agent, mode));
   const effective = preferred && launchable.some((agent) => agent.id === preferred) ? preferred : launchable[0]?.id ?? null;
   let problem: string | null = null;
   if (preferred && preferred !== effective) {
     const agent = agents.find((entry) => entry.id === preferred);
-    const reason = agent
-      ? launchUnavailableReason(agent, mode) ?? '当前无法启动。'
-      : mode === 'orchestrator' ? '它不能作为编排 Agent。' : '没有找到这个程序。';
+    const reason = isDisabled(preferred)
+      ? '已在设置中停用'
+      : agent
+        ? launchUnavailableReason(agent, mode) ?? '当前无法启动。'
+        : mode === 'orchestrator' ? '它不能作为编排 Agent。' : '没有找到这个程序。';
     const fallback = effective ? `新会话会先使用 ${labelOf(effective, agents, tools)}` : '目前没有可用的替代工具';
     problem = `默认的 ${labelOf(preferred, agents, tools)} 暂不可用：${reason.replace(/[。.]$/, '')}。${fallback}；修复后会自动恢复你的选择。`;
   }
@@ -196,18 +282,25 @@ export function defaultStatus(
 }
 
 export function defaultStatuses(
-  prefs: Pick<LauncherPrefs, 'defaultOrchestratorCli' | 'defaultSessionCli'>,
+  prefs: Pick<LauncherPrefs, 'defaultOrchestratorCli' | 'defaultSessionCli'> & { disabledClis?: readonly string[] },
   agents: { session: readonly LauncherAgent[]; orchestrator: readonly LauncherAgent[] },
   tools: readonly LocalToolSummary[] = [],
 ): { session: DefaultStatus; orchestrator: DefaultStatus } {
+  const disabled = prefs.disabledClis ?? [];
   return {
-    session: defaultStatus('session', prefs.defaultSessionCli, agents.session, tools),
-    orchestrator: defaultStatus('orchestrator', prefs.defaultOrchestratorCli, agents.orchestrator, tools),
+    session: defaultStatus('session', prefs.defaultSessionCli, agents.session, tools, disabled),
+    orchestrator: defaultStatus('orchestrator', prefs.defaultOrchestratorCli, agents.orchestrator, tools, disabled),
   };
 }
 
 /** Whether `id` can become the default for `mode`, and why not. */
-export function canSetDefault(id: string, mode: LauncherMode, agents: readonly LauncherAgent[]): { ok: boolean; reason: string | null } {
+export function canSetDefault(
+  id: string,
+  mode: LauncherMode,
+  agents: readonly LauncherAgent[],
+  disabledClis: readonly string[] = [],
+): { ok: boolean; reason: string | null } {
+  if (disabledClis.includes(id)) return { ok: false, reason: '已停用，请先启用后再设为默认。' };
   const agent = agents.find((entry) => entry.id === id);
   if (!agent) return { ok: false, reason: mode === 'orchestrator' ? '这个 CLI 不能作为编排 Agent。' : '没有找到可以启动的程序。' };
   if (canLaunchAgent(agent, mode)) return { ok: true, reason: null };

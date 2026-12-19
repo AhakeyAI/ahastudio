@@ -480,3 +480,31 @@ test('Relay content drift marks status outdated and refreshRelayIfInstalled/IPC 
   assert.equal(statusRes.statuses.find((s) => s.cliId === 'claude')?.state, 'installed');
   assert.equal(readFileSync(installer.relayPath, 'utf8'), '// relay v3\n');
 });
+
+test('AgentHookInstaller resolves dynamic nodeCommand paths, quotes spaces, and marks changed Node outdated', (t) => {
+  const { home } = makeHome(t);
+  let nodePath = 'C:\\Program Files\\nodejs\\node.exe';
+  const installer = new AgentHookInstaller({
+    homeDir: home,
+    env: {},
+    relaySourcePath: RELAY_SOURCE,
+    nodeCommand: () => nodePath,
+  });
+  const claudeCmd = installer.commandFor('claude');
+  assert.match(claudeCmd, /^"C:\/Program Files\/nodejs\/node\.exe" ".+aha-agent-hook\.cjs" claude$/);
+  assert.equal(installer.install('claude').state, 'installed');
+
+  const agyCmd = installer.commandFor('antigravity', 'PreToolUse');
+  if (process.platform === 'win32') {
+    assert.match(agyCmd, /^powershell\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /);
+    const decoded = Buffer.from(agyCmd.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+    assert.ok(decoded.includes("C:\\Program Files\\nodejs\\node.exe"));
+  } else {
+    assert.match(agyCmd, /^'C:\/Program Files\/nodejs\/node\.exe'/);
+  }
+
+  // Changing the chosen Node path marks already-installed hooks outdated.
+  nodePath = 'C:\\Tools\\node\\node.exe';
+  assert.equal(installer.status('claude').state, 'outdated');
+  assert.equal(installer.install('claude').state, 'installed');
+});

@@ -177,7 +177,7 @@ export function AgentPermissionsSettingsSection({ model }: { model: AgentPermiss
     <section className="settings-card settings-perm-card">
       <div className="settings-card-title">
         <h3>Agent 权限</h3>
-        <p>新建对话和终端启动的 CLI 默认使用这里的权限；可以在下方「本机 CLI」里为单个 Agent 单独设置。</p>
+        <p>新建对话和终端启动的 CLI 默认使用这里的权限；可以在下方「本机 CLI」的详情里为单个 CLI 单独设置。</p>
       </div>
       {model.error && <div className="settings-error" role="alert">{model.error}</div>}
       <div className="settings-row">
@@ -237,7 +237,15 @@ export function AgentPermissionsSettingsSection({ model }: { model: AgentPermiss
 }
 
 /** One CLI's own permission and custom launch arguments, inside its 本机 CLI row. */
-export function AgentPermissionRow({ agent, model }: { agent: PermissionAgentId; model: AgentPermissionsModel }) {
+export function AgentPermissionRow({
+  agent,
+  model,
+  platform = typeof window !== 'undefined' ? window.vibeMeet?.windowControls?.platform : undefined,
+}: {
+  agent: PermissionAgentId;
+  model: AgentPermissionsModel;
+  platform?: string;
+}) {
   const { settings } = model;
   const support = agentPermissionSupport(agent);
   const savedArgs = settings?.customArgs[agent] ?? '';
@@ -245,7 +253,10 @@ export function AgentPermissionRow({ agent, model }: { agent: PermissionAgentId;
   const [draft, setDraft] = useState(savedArgs);
   useEffect(() => setDraft(savedArgs), [savedArgs]);
   const argsSetPermission = useMemo(() => agentArgsSetPermission(agent, savedArgs), [agent, savedArgs]);
-  const lift = useMemo(() => (argsSetPermission ? liftPermissionArgsFromCustomArgs(agent, savedArgs) : null), [agent, argsSetPermission, savedArgs]);
+  const lift = useMemo(
+    () => (argsSetPermission ? liftPermissionArgsFromCustomArgs(agent, savedArgs, platform) : null),
+    [agent, argsSetPermission, savedArgs, platform],
+  );
   if (!settings) return null;
   const override = settings.overrides[agent];
   const followed = resolveAgentPermission(agent, { ...settings, overrides: {} }, support.permissionModes.includes('auto')).choice;

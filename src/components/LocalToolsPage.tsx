@@ -1,24 +1,50 @@
 import { Check, ChevronDown, ChevronRight, Minus, RotateCw, X } from 'lucide-react';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import type { CliTerminalAction, EnvironmentItem, LocalToolSummary } from '../types';
+import type { CliEnvSettings, CliTerminalAction, CliUpdateCheck, EnvironmentItem, LocalToolSummary } from '../types';
+import {
+  PERMISSION_CHOICE_LABELS,
+  agentArgsSetPermission,
+  agentPermissionSupport,
+  isPermissionAgentId,
+  resolveAgentPermission,
+  terminalPermissionArgs,
+} from '../lib/agent-permissions';
+import { cliEnvKeyNames } from '../lib/cli-env';
+import { cliEnvClient } from '../lib/cli-env-client';
 import { localToolsStore } from '../lib/local-tools-store';
-import { launcherAgents, launcherCatalog, launcherPrefs } from '../lib/launcher-catalog';
+import {
+  isCliEnabled,
+  launcherAgents,
+  launcherCatalog,
+  launcherPrefs,
+  resolveSessionSurface,
+  withCliEnabled,
+  withDefaultSurface,
+  type SessionSurface,
+} from '../lib/launcher-catalog';
 import {
   GROUP_LABELS,
   cliRow,
+  commandPreview,
   confirmationText,
   defaultBadges,
   defaultStatuses,
   needsConfirmation,
+  updateView,
   type CliGroup,
   type CliRowModel,
   type Tone,
   type UsageMode,
 } from '../lib/cli-management-model';
+import {
+  AgentPermissionsSettingsSection,
+  useAgentPermissionsSettings,
+  type AgentPermissionsModel,
+} from './AgentPermissionsSettingsSection';
 import { BackendAvatar } from './BackendAvatar';
 import { CliToolDetail } from './CliToolDetail';
+import { Badge, SpinnerFrame, Switch } from './ui';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/Dialog';
-import { SpinnerFrame } from './ui';
 
 export function useLocalTools() {
   useEffect(() => localToolsStore.start(), []);
@@ -152,16 +178,57 @@ interface PendingConfirm {
   action: CliTerminalAction;
 }
 
+function SurfaceToggle({
+  label,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: SessionSurface;
+  disabled?: boolean;
+  onChange: (next: SessionSurface) => void;
+}) {
+  return (
+    <div className="cli-mgr-surface" role="group" aria-label={`${label} 默认打开方式`} data-disabled={disabled || undefined}>
+      <button
+        type="button"
+        className={value === 'desktop' ? 'is-active' : undefined}
+        aria-pressed={value === 'desktop'}
+        disabled={disabled}
+        onClick={() => onChange('desktop')}
+      >
+        桌面
+      </button>
+      <button
+        type="button"
+        className={value === 'terminal' ? 'is-active' : undefined}
+        aria-pressed={value === 'terminal'}
+        disabled={disabled}
+        onClick={() => onChange('terminal')}
+      >
+        终端
+      </button>
+    </div>
+  );
+}
+
 function CliRow({
   row,
+  update,
   defaults,
+  permissions,
+  cliEnv,
   expanded,
   onToggle,
   onTerminal,
   children,
 }: {
   row: CliRowModel;
+  update: CliUpdateCheck | null;
   defaults: DefaultAgents;
+  permissions: AgentPermissionsModel;
+  cliEnv: CliEnvSettings | null;
   expanded: boolean;
   onToggle: () => void;
   onTerminal: (action: CliTerminalAction) => void;
@@ -170,24 +237,73 @@ function CliRow({
   const { tool, install, version, auth } = row;
   const badges = defaultBadges(tool.id, defaults.statuses);
   const busy = Boolean(localToolsStore.getSnapshot().busy[tool.id]);
+  const enabled = isCliEnabled(tool.id, defaults.prefs);
   const detailId = `cli-mgr-detail-${tool.id}`;
+  const permSettings = permissions.settings;
+  const permAgentId = isPermissionAgentId(tool.id) ? tool.id : null;
+  const overrideChoice = permAgentId ? permSettings?.overrides[permAgentId] : undefined;
+  const customArgs = permAgentId ? permSettings?.customArgs[permAgentId] ?? '' : '';
+  const permFlags = useMemo(() => {
+    if (!permAgentId || !permSettings || agentArgsSetPermission(permAgentId, customArgs)) return [];
+    const supportsAuto = agentPermissionSupport(permAgentId).permissionModes.includes('auto');
+    const resolved = resolveAgentPermission(permAgentId, permSettings, supportsAuto);
+    return terminalPermissionArgs(permAgentId, { permissionMode: resolved.choice, readOnly: false });
+  }, [permAgentId, permSettings, customArgs]);
+  const envKeys = cliEnvKeyNames(cliEnv?.[tool.id]);
+  const preview = tool.path ? commandPreview(tool, { permissionFlags: permFlags, customArgs, envKeys }) : '';
+  const updateShown = Boolean(tool.path && update && (update.phase === 'checking' || update.phase === 'done'));
+  const sessionAgent = defaults.agents.session.find((agent) => agent.id === tool.id);
+  const canSwitchSurface = Boolean(sessionAgent?.desktop && sessionAgent?.terminal && sessionAgent?.driverId);
+  const currentSurface = sessionAgent ? resolveSessionSurface(sessionAgent, defaults.prefs) : 'terminal';
+
   return (
-    <li className="cli-mgr-row" data-tool-id={tool.id} data-group={row.group} data-expanded={expanded || undefined}>
+    <li
+      className="cli-mgr-row"
+      data-tool-id={tool.id}
+      data-group={row.group}
+      data-expanded={expanded || undefined}
+      data-disabled={!enabled || undefined}
+    >
       <div className="cli-mgr-row-head">
         <BackendAvatar iconId={tool.id} size={30} className="cli-mgr-avatar" />
         <div className="cli-mgr-row-info">
           <div className="cli-mgr-row-title">
             <strong>{tool.label}</strong>
             <TonePill tone={install.tone}>{install.label}</TonePill>
+            {!enabled && <TonePill tone="muted">已停用</TonePill>}
+            {updateShown && update && update.status !== 'idle' && (
+              <TonePill tone={update.status === 'checking' ? 'info' : update.status === 'outdated' ? 'warn' : update.status === 'latest' ? 'ok' : 'warn'}>
+                {update.phase === 'checking'
+                  ? '检查更新中…'
+                  : update.status === 'outdated' && update.latestVersion
+                    ? `有新版本 ${update.latestVersion}`
+                    : update.status === 'latest'
+                      ? '已是最新'
+                      : update.error
+                        ? `更新检查失败`
+                        : update.latestVersion
+                          ? `最新 ${update.latestVersion}`
+                          : '更新未知'}
+              </TonePill>
+            )}
             {badges.map((badge) => (
               <span key={badge.mode} className="cli-mgr-default" data-unavailable={badge.unavailable || undefined}>{badge.label}</span>
             ))}
+            {overrideChoice && (
+              <Badge tone="accent">{PERMISSION_CHOICE_LABELS[overrideChoice]}</Badge>
+            )}
           </div>
           {tool.path && (
             <div className="cli-mgr-row-meta">
               <span>版本 {version.label}</span>
               <span aria-hidden>·</span>
               <span>登录 <span className="cli-mgr-auth" data-tone={auth.tone}>{auth.label}</span></span>
+            </div>
+          )}
+          {preview && (
+            <div className="cli-mgr-cmd-preview" title={preview}>
+              <code>{preview}</code>
+              {envKeys.length > 0 && <span className="cli-mgr-env-badge" title={`已配置变量：${envKeys.join('、')}`}>{envKeys.length} 个环境变量</span>}
             </div>
           )}
           {install.detail && <p className="cli-mgr-problem">{install.detail}</p>}
@@ -204,6 +320,23 @@ function CliRow({
               登录
             </button>
           )}
+          {canSwitchSurface && (
+            <SurfaceToggle
+              label={tool.label}
+              value={currentSurface}
+              disabled={!enabled}
+              onChange={(next) => launcherPrefs.update(withDefaultSurface(defaults.prefs, tool.id, next))}
+            />
+          )}
+          {tool.path && (
+            <Switch
+              size="sm"
+              checked={enabled}
+              aria-label={`在启动菜单中启用 ${tool.label}`}
+              title={enabled ? '点击在启动菜单中隐藏（不影响已打开会话）' : '点击在启动菜单中重新显示'}
+              onCheckedChange={(checked) => launcherPrefs.update(withCliEnabled(defaults.prefs, tool.id, checked))}
+            />
+          )}
           <button type="button" className="settings-button" aria-expanded={expanded} aria-controls={detailId} onClick={onToggle}>
             详情
             {expanded ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
@@ -217,6 +350,8 @@ function CliRow({
 
 export function LocalToolsPage() {
   const state = useLocalTools();
+  const permissions = useAgentPermissionsSettings();
+  const cliEnv = useSyncExternalStore(cliEnvClient.subscribe, cliEnvClient.getSnapshot);
   const [refreshToken, setRefreshToken] = useState(0);
   const defaults = useDefaultAgents(state.tools);
   const now = useNow(30_000);
@@ -240,30 +375,47 @@ export function LocalToolsPage() {
     else void localToolsStore.openTerminal(tool.id, action);
   };
 
-  const renderRow = (row: CliRowModel) => (
-    <CliRow
-      key={row.tool.id}
-      row={row}
-      defaults={defaults}
-      expanded={expanded === row.tool.id}
-      onToggle={() => setExpanded((current) => (current === row.tool.id ? null : row.tool.id))}
-      onTerminal={(action) => runTerminal(row.tool, action)}
-    >
-      <CliToolDetail
+  const renderRow = (row: CliRowModel) => {
+    const check = state.checks[row.tool.id] ?? null;
+    const rawUpdate = state.updates[row.tool.id] ?? null;
+    // Re-evaluate status against the latest locally detected version so an upgrade clears outdated immediately.
+    const liveUpdate: CliUpdateCheck | null = rawUpdate
+      ? {
+          ...rawUpdate,
+          status: updateView(row.tool, check?.version, rawUpdate).status,
+        }
+      : null;
+    return (
+      <CliRow
+        key={row.tool.id}
         row={row}
-        checks={state.checks[row.tool.id] ?? null}
-        meta={metaById.get(row.tool.id) ?? null}
-        platform={state.meta?.platform ?? null}
-        terminalOpen={state.terminals[row.tool.id] ?? null}
-        manualTerminal={state.manualTerminals[row.tool.id] ?? null}
-        busy={Boolean(state.busy[row.tool.id])}
+        update={liveUpdate}
         defaults={defaults}
-        now={now}
-        refreshToken={refreshToken}
+        permissions={permissions}
+        cliEnv={cliEnv}
+        expanded={expanded === row.tool.id}
+        onToggle={() => setExpanded((current) => (current === row.tool.id ? null : row.tool.id))}
         onTerminal={(action) => runTerminal(row.tool, action)}
-      />
-    </CliRow>
-  );
+      >
+        <CliToolDetail
+          row={row}
+          checks={check}
+          update={liveUpdate}
+          meta={metaById.get(row.tool.id) ?? null}
+          platform={state.meta?.platform ?? null}
+          terminalOpen={state.terminals[row.tool.id] ?? null}
+          manualTerminal={state.manualTerminals[row.tool.id] ?? null}
+          busy={Boolean(state.busy[row.tool.id])}
+          defaults={defaults}
+          permissions={permissions}
+          cliEnv={cliEnv}
+          now={now}
+          refreshToken={refreshToken}
+          onTerminal={(action) => runTerminal(row.tool, action)}
+        />
+      </CliRow>
+    );
+  };
 
   const confirmText = confirm ? confirmationText(confirm.label, confirm.action) : null;
 
@@ -278,20 +430,40 @@ export function LocalToolsPage() {
 
       <EnvironmentSection items={state.environment} refreshing={state.refreshing} busy={state.busy} />
 
+      <AgentPermissionsSettingsSection model={permissions} />
+
       <section className="settings-card cli-mgr-list-card" aria-labelledby="cli-mgr-cli-title">
         <div className="settings-card-title settings-heading-with-action">
           <div>
             <h3 id="cli-mgr-cli-title">本机 CLI</h3>
             <p>
               {state.loaded
-                ? `已安装 ${groups.ready.length} 个 · 需要处理 ${groups.attention.length} 个 · 未安装 ${groups.missing.length} 个。各 CLI 继续使用自己的模型和登录配置。`
+                ? `已安装 ${groups.ready.length} 个 · 需要处理 ${groups.attention.length} 个 · 未安装 ${groups.missing.length} 个。只读检查更新不会自动下载或修改 PATH。`
                 : '正在查找本机 CLI…'}
             </p>
           </div>
-          <button type="button" className="settings-button" disabled={state.refreshing} onClick={() => void localToolsStore.refresh().then(() => setRefreshToken((n) => n + 1))}>
-            <SpinnerFrame spinning={state.refreshing}><RotateCw size={14} aria-hidden /></SpinnerFrame>
-            重新检测
-          </button>
+          <div className="cli-mgr-head-actions">
+            {window.vibeMeet?.localTools?.checkUpdates && groups.ready.length > 0 && (
+              <button
+                type="button"
+                className="settings-button"
+                disabled={state.checkingUpdates}
+                onClick={() => void localToolsStore.checkUpdates(undefined, true)}
+              >
+                <SpinnerFrame spinning={state.checkingUpdates}><RotateCw size={14} aria-hidden /></SpinnerFrame>
+                {state.checkingUpdates ? '检查中…' : '检查更新'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="settings-button"
+              disabled={state.refreshing}
+              onClick={() => void localToolsStore.refresh().then(() => setRefreshToken((n) => n + 1))}
+            >
+              <SpinnerFrame spinning={state.refreshing}><RotateCw size={14} aria-hidden /></SpinnerFrame>
+              重新检测
+            </button>
+          </div>
         </div>
         {(defaults.statuses.session.problem || defaults.statuses.orchestrator.problem) && (
           <div className="settings-warning cli-mgr-default-warning" role="status">

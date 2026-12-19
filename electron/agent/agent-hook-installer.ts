@@ -26,7 +26,7 @@ export interface AgentHookInstallerOptions {
   relayDir?: string;
   /** Source of the relay script shipped with the app. */
   relaySourcePath?: string;
-  nodeCommand?: string;
+  nodeCommand?: string | (() => string);
 }
 
 const LABELS: Record<AgentHookCliId, string> = {
@@ -128,14 +128,15 @@ export class AgentHookInstaller {
   private readonly env: NodeJS.ProcessEnv;
   private readonly relayDir: string;
   private readonly relaySourcePath: string;
-  private readonly nodeCommand: string;
+  private readonly nodeCommand: () => string;
 
   constructor(opts: AgentHookInstallerOptions = {}) {
     this.home = opts.homeDir ?? homedir();
     this.env = opts.env ?? process.env;
     this.relayDir = opts.relayDir ?? join(this.home, '.ahastudio', 'agent-hooks');
     this.relaySourcePath = opts.relaySourcePath ?? defaultRelaySource();
-    this.nodeCommand = opts.nodeCommand ?? 'node';
+    const nodeOpt = opts.nodeCommand;
+    this.nodeCommand = typeof nodeOpt === 'function' ? nodeOpt : () => nodeOpt ?? 'node';
   }
 
   get relayPath(): string {
@@ -160,23 +161,33 @@ export class AgentHookInstaller {
     return this.relayPath.replace(/\\/g, '/');
   }
 
+  private resolvedNode(): { raw: string; posix: string } {
+    const raw = (this.nodeCommand() || '').trim() || 'node';
+    return { raw, posix: raw.replace(/\\/g, '/') };
+  }
+
   commandFor(cliId: AgentHookCliId, eventName?: string): string {
     const suffix = eventName ? ` ${eventName}` : '';
     const relayArg = this.relayArgPath();
+    const node = this.resolvedNode();
+    const unsafe = /[\s"'&|<>()^;]/;
     if (cliId === 'antigravity') {
       // Antigravity tokenizes `hooks.json` command strings on whitespace without shell quote
       // stripping, so wrapping `relayArg` in `"` passes literal quotes to `node` on Windows.
-      if (!/[\s"'&|<>()^;]/.test(relayArg)) {
-        return `${this.nodeCommand} ${relayArg} antigravity${suffix}`;
+      if (!unsafe.test(relayArg) && !unsafe.test(node.posix)) {
+        return `${node.posix} ${relayArg} antigravity${suffix}`;
       }
       if (process.platform === 'win32') {
         const psLiteral = `'${this.relayPath.replace(/'/g, "''")}'`;
-        const psScript = `& '${this.nodeCommand.replace(/'/g, "''")}' ${psLiteral} antigravity${suffix}; exit $LASTEXITCODE # ${RELAY_FILE_NAME}`;
+        const psScript = `& '${node.raw.replace(/'/g, "''")}' ${psLiteral} antigravity${suffix}; exit $LASTEXITCODE # ${RELAY_FILE_NAME}`;
         const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
         return `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
       }
+      const quoteSh = (v: string) => (unsafe.test(v) ? `'${v.replace(/'/g, `'\\''`)}'` : v);
+      return `${quoteSh(node.posix)} ${quoteSh(relayArg)} antigravity${suffix}`;
     }
-    return `${this.nodeCommand} "${relayArg}" ${cliId}${suffix}`;
+    const nodeToken = unsafe.test(node.posix) ? `"${node.posix.replace(/"/g, '\\"')}"` : node.posix;
+    return `${nodeToken} "${relayArg}" ${cliId}${suffix}`;
   }
 
   private grokHomeDir(): string {

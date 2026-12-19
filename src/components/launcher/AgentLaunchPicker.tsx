@@ -8,6 +8,7 @@ import { RotateCw, Search, Star, SquareTerminal } from 'lucide-react';
 import {
   canLaunchAgent,
   filterLauncherAgents,
+  isCliEnabled,
   launcherAgents,
   launcherCatalog,
   launcherPrefs,
@@ -82,12 +83,15 @@ export function AgentLaunchPicker({
   }, []);
 
   const agents = useMemo(
-    () => filterLauncherAgents(launcherAgents(catalog, mode), query).filter((agent) => !exclude?.includes(agent.id)),
-    [catalog, mode, query, exclude],
+    () =>
+      filterLauncherAgents(launcherAgents(catalog, mode), query).filter(
+        (agent) => !exclude?.includes(agent.id) && isCliEnabled(agent.id, prefs),
+      ),
+    [catalog, mode, query, exclude, prefs],
   );
   const launchable = (agent: LauncherAgent) => (desktopOnly ? agent.desktop : canLaunchAgent(agent, mode));
   const preferred = mode === 'orchestrator' ? prefs.defaultOrchestratorCli : prefs.defaultSessionCli;
-  const defaultId = resolveDefaultAgent(preferred, launcherAgents(catalog, mode), mode);
+  const defaultId = resolveDefaultAgent(preferred, launcherAgents(catalog, mode).filter((agent) => isCliEnabled(agent.id, prefs)), mode);
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const enabled = agents.filter(launchable);

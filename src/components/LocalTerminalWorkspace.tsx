@@ -84,7 +84,7 @@ import { NewConversationModal, lastNewConversationTab } from './launcher/NewConv
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
 import { formatShortcut } from './ui';
-import { canLaunchAgent, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, type LauncherAgent } from '../lib/launcher-catalog';
+import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
@@ -829,15 +829,15 @@ export function LocalTerminalWorkspace({
     });
   };
 
-  const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session'));
+  const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
   const defaultSessionAgentId = resolveDefaultAgent(prefs.defaultSessionCli, sessionAgents, 'session');
   const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
 
   const quickChat = (agent: LauncherAgent, path: string) => {
     setActivityOpen(false);
     selectFolder(path, true);
-    const desktop = agent.desktop && agent.driverId && !(prefs.defaultSessionSurface === 'terminal' && agent.terminal);
-    if (desktop && agent.driverId) {
+    const surface = resolveSessionSurface(agent, prefs);
+    if (surface === 'desktop' && agent.driverId) {
       void launchDesktopSession({ provider: agent.driverId, cwd: path }).then((res) => {
         if (!res.ok) toast.error(res.error);
       });

@@ -2,7 +2,7 @@ import { agentSessionClient } from '../lib/agent-session-client';
 import { useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History, MessageSquarePlus, Search, SquareTerminal } from 'lucide-react';
 import type { StageWindow, StageWindowType, StageWindowOptions } from '../lib/stage-window-store';
-import { filterLauncherAgents, launcherAgents, launcherCatalog, type LauncherAgent } from '../lib/launcher-catalog';
+import { filterLauncherAgents, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { sessionTabStatus } from '../lib/session-tab-status';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
@@ -59,6 +59,7 @@ export function StageTabBar({
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   // The catalog is cached app-wide, so the menu opens with the last lists while a rescan runs.
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
+  const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
 
   const setOpen = (open: boolean) => {
     setMenuOpen(open);
@@ -75,7 +76,7 @@ export function StageTabBar({
   };
   const desktopAvailable = agentSessionClient.available();
   const sessionAgents = launcherAgents(catalog, 'session')
-    .filter((agent) => agent.installed && (agent.terminal || (desktopAvailable && agent.desktop)));
+    .filter((agent) => agent.installed && isCliEnabled(agent.id, prefs) && (agent.terminal || (desktopAvailable && agent.desktop)));
   const agents = filterLauncherAgents(sessionAgents, query);
   const shells = catalog.shells.filter((shell) => matchesQuery(`${shell.label} ${shell.command} ${shell.id}`, query));
   const showNew = Boolean(onNewConversation) && matchesQuery('新建对话 编排 workstream 单聊 new', query);
@@ -212,24 +213,27 @@ export function StageTabBar({
               )}
               {(agents.length > 0 || showHistory) && <div className="stm-section" role="presentation">Agent</div>}
               {agents.map((agent) => {
-                const desktop = desktopAvailable && agent.desktop;
+                const primarySurface = resolveSessionSurface(agent, prefs, desktopAvailable);
+                const desktop = primarySurface === 'desktop';
+                const canAlt = desktop ? agent.terminal : (desktopAvailable && agent.desktop);
                 return (
                   <div className="stm-agent" key={agent.id} role="none">
                     <button type="button" role="menuitem" data-menu-row className="stm-row"
-                      onClick={() => openAgent(agent, desktop ? 'desktop' : 'terminal')}>
+                      onClick={() => openAgent(agent, primarySurface)}>
                       <TerminalProfileIcon id={agent.id} />
                       <span className="stm-row-label">{agent.label}</span>
-                      {desktop ? <span className="stm-row-meta">桌面对话</span> : <Badge>仅终端</Badge>}
+                      {desktop ? <span className="stm-row-meta">桌面对话</span> : agent.desktop ? <span className="stm-row-meta">终端 CLI</span> : <Badge>仅终端</Badge>}
                     </button>
-                    {desktop && agent.terminal && (
+                    {canAlt && (
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <button type="button" role="menuitem" data-menu-row className="stm-row-action"
-                            aria-label={`在终端中打开 ${agent.label} CLI`} onClick={() => openAgent(agent, 'terminal')}>
-                            <SquareTerminal size={14} aria-hidden="true" />
+                            aria-label={desktop ? `在终端中打开 ${agent.label} CLI` : `以桌面对话打开 ${agent.label}`}
+                            onClick={() => openAgent(agent, desktop ? 'terminal' : 'desktop')}>
+                            {desktop ? <SquareTerminal size={14} aria-hidden="true" /> : <MessagesSquare size={14} aria-hidden="true" />}
                           </button>
                         </TooltipTrigger>
-                        <TooltipContent side="right">以终端 CLI 打开</TooltipContent>
+                        <TooltipContent side="right">{desktop ? '以终端 CLI 打开' : '以桌面对话打开'}</TooltipContent>
                       </Tooltip>
                     )}
                   </div>

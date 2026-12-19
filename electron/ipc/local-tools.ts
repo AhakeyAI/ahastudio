@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { LOCAL_CLI_IDS, LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalCliId, type LocalCliId, type LocalToolId } from '../local-tools/catalog.js';
 import { CLI_ADAPTERS, TERMINAL_ACTIONS, maskEmail, terminalArgs, type TerminalAction } from '../local-tools/cli-adapters.js';
 import { ToolChecksService, programKey, type CheckKind, type ToolChecks } from '../local-tools/cli-checks.js';
+import { CliUpdatesService } from '../local-tools/cli-updates.js';
 import { CLI_GUIDES, RUNTIME_GUIDES, guidePlatform, guideUrl, type GuideCommand } from '../local-tools/cli-guides.js';
 import { cleanToolEnv } from '../local-tools/clean-env.js';
 import { LINUX_TERMINALS, openCleanTerminal, type TerminalOpened, type TerminalRequest } from '../local-tools/clean-terminal.js';
@@ -54,6 +55,7 @@ export interface LocalToolsIpcOptions {
   controlPlaneReady: () => boolean;
   service?: LocalToolsService;
   checks?: ToolChecksService;
+  updates?: CliUpdatesService;
   /** The default shell the terminal opens. */
   shellPath?: () => string | null;
   /** The agent MCP server file is in place. */
@@ -133,6 +135,7 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
   const ownsChecks = !options.checks;
   const checks = options.checks ?? new ToolChecksService({ tools: service });
   const platform = options.platform ?? process.platform;
+  const updates = options.updates ?? new CliUpdatesService({ platform });
   const home = options.home ?? homedir;
   const authorize = (event: Electron.IpcMainInvokeEvent) => options.isPersonSender(event.sender.id);
   const authorizeError = 'Sender is not an authorized application window';
@@ -249,6 +252,32 @@ export function registerLocalToolsIpc(options: LocalToolsIpcOptions): { dispose(
       if (input.refresh) await service.refresh(['git', 'node']);
       checks.request(['git', 'node'], ['version'], { force: input.refresh });
       return { ok: true, environment: environment(), revision: checks.revision() };
+    },
+  });
+
+  handleSecure('local-tools:updates', {
+    schema: z.object({}).strict(), authorize, authorizeError,
+    handler: () => ({ ok: true, updates: updates.snapshot() }),
+  });
+
+  handleSecure('local-tools:check-updates', {
+    schema: z.object({
+      ids: z.array(cliId).max(LOCAL_CLI_IDS.length).optional(),
+      force: z.boolean().optional(),
+    }).strict(),
+    authorize, authorizeError,
+    handler: async (input) => {
+      const requested = (input.ids?.length ? input.ids : LOCAL_CLI_IDS) as LocalCliId[];
+      const installed = requested.filter((id) => Boolean(service.get(id).path));
+      if (installed.length === 0) return { ok: true, updates: updates.snapshot(requested) };
+      const checkById = new Map(checks.snapshot(installed).map((entry) => [entry.id, entry]));
+      const targets = installed.map((id) => ({
+        id,
+        installedVersion: checkById.get(id)?.version.version ?? null,
+        path: service.get(id).path,
+      }));
+      await updates.check(targets, { force: input.force });
+      return { ok: true, updates: updates.snapshot(LOCAL_CLI_IDS) };
     },
   });
 

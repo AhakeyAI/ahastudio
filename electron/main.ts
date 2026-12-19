@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AgentHookInstaller } from './agent/agent-hook-installer.js';
 import { AgentHookServer } from './agent/agent-hook-server.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
 import { registerActivityIpc } from './ipc/activity.js';
@@ -30,6 +31,7 @@ import {
 } from './renderer-security.js';
 import {
   getAgentPermissions,
+  getCliEnv,
   getSettings,
   installSettings,
   settingsSettled, searchSecrets, observeSearchSecrets,
@@ -51,6 +53,7 @@ import { agentScheduling, plainConversationAutoTeam } from './orchestration/orch
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
+import { safeCliEnvOverlay } from './local-tools/cli-env.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
 
@@ -866,20 +869,21 @@ async function startApp() {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp }) => {
+      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp, env }) => {
+        const userEnv = env && Object.keys(env).length ? { env } : {};
         if (workstreamId) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
-          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (swarmId || swarmLobby) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
-          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (brainMcp) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
-          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets, optional: true } });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets, optional: true } });
         }
-        return launchCodexPilot({ cwd, events });
+        return launchCodexPilot({ cwd, events, ...userEnv });
       },
     },
     ...nativeDriverEntries({
@@ -908,7 +912,11 @@ async function startApp() {
   };
   const agentSessions = new AgentSessionManager({
     brainPrompt,
-    launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
+    launch: (sessionId, cwd, events, options) => {
+      const cliEnv = options.executionScope === 'direct' ? safeCliEnvOverlay(getCliEnv(normalizeDriverId(options.provider))) : undefined;
+      const merged = cliEnv && Object.keys(cliEnv).length ? { ...options, env: cliEnv } : options;
+      return driverRegistry.launch(sessionId, cwd, events, merged);
+    },
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
@@ -1483,7 +1491,9 @@ async function startApp() {
     workstreamIpc?.dispose();
     swarmIpc.dispose();
   };
-  disposeAgentHooks = registerAgentHooksIpc().dispose;
+  disposeAgentHooks = registerAgentHooksIpc(
+    new AgentHookInstaller({ nodeCommand: () => localTools.nodePath() ?? 'node' }),
+  ).dispose;
   registerGitIpc(ipcCtx);
   app.on('browser-window-focus', (_event, win) => {
     if (win === ipcCtx.liveWindow()) notifyGitRefresh(ipcCtx);

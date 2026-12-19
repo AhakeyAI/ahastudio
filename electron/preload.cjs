@@ -94,6 +94,11 @@ const api = {
       ...(opts && opts.manual ? { manual: true } : {}),
     }),
     environment: (opts) => ipcRenderer.invoke('local-tools:environment', opts && opts.refresh ? { refresh: true } : {}),
+    updates: () => ipcRenderer.invoke('local-tools:updates', {}),
+    checkUpdates: (opts) => ipcRenderer.invoke('local-tools:check-updates', {
+      ...(opts && opts.ids ? { ids: opts.ids } : {}),
+      ...(opts && opts.force ? { force: true } : {}),
+    }),
     openTerminal: (opts) => ipcRenderer.invoke('local-tools:open-terminal', {
       id: opts.id, action: opts.action, ...(opts.confirmed ? { confirmed: true } : {}),
     }),
@@ -131,6 +136,16 @@ const api = {
       const listener = (_event, settings) => cb(settings);
       ipcRenderer.on('settings:agent-permissions-changed', listener);
       return () => ipcRenderer.removeListener('settings:agent-permissions-changed', listener);
+    },
+  },
+
+  cliEnv: {
+    get: () => ipcRenderer.invoke('settings:get-cli-env'),
+    set: (settings) => ipcRenderer.invoke('settings:set-cli-env', settings),
+    onChanged: (cb) => {
+      const listener = (_event, settings) => cb(settings);
+      ipcRenderer.on('settings:cli-env-changed', listener);
+      return () => ipcRenderer.removeListener('settings:cli-env-changed', listener);
     },
   },
 

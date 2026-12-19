@@ -4,7 +4,9 @@ import { homedir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { LOCAL_CLI_IDS, LOCAL_TOOLS, type LocalCliId } from './local-tools/catalog.js';
+import { safeCliEnvOverlay } from './local-tools/cli-env.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
+import { getCliEnv } from './store.js';
 import { resolveDefaultShell } from './pty-host.js';
 
 export { LOCAL_CLI_IDS, type LocalCliId };
@@ -215,6 +217,11 @@ export function resolveLocalTerminal(
     if (k.toUpperCase() !== 'PATH' && v !== undefined) env[k] = v;
   }
   env[pathKey] = localTools.augmentedPath();
+  if (cliId) {
+    for (const [k, v] of Object.entries(safeCliEnvOverlay(getCliEnv(cliId)))) {
+      env[k] = v;
+    }
+  }
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
   if (options?.appearance) {
