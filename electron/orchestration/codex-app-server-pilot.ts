@@ -35,6 +35,8 @@ const AUTO_SANDBOX_TIMEOUT_MS = 2_000;
  */
 export const CODEX_QUERY_METHODS = new Set([
   'model/list', 'skills/list', 'skills/config/write', 'plugin/installed', 'fuzzyFileSearch', 'account/rateLimits/read',
+  // Read-only, called with refreshToken: false so it never refreshes or rewrites the stored login.
+  'account/read',
   'thread/list', 'thread/read', 'thread/archive', 'thread/unarchive', 'feedback/upload', 'config/read', 'mcpServerStatus/list',
 ]);
 const OUTPUT_LIMIT = 512 * 1024;

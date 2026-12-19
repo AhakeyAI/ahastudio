@@ -86,6 +86,32 @@ const api = {
       ipcRenderer.on('local-tools:changed', listener);
       return () => ipcRenderer.removeListener('local-tools:changed', listener);
     },
+    meta: () => ipcRenderer.invoke('local-tools:meta', {}),
+    checks: (opts) => ipcRenderer.invoke('local-tools:checks', {
+      ...(opts && opts.ids ? { ids: opts.ids } : {}),
+      ...(opts && opts.kinds ? { kinds: opts.kinds } : {}),
+      ...(opts && opts.force ? { force: true } : {}),
+      ...(opts && opts.manual ? { manual: true } : {}),
+    }),
+    environment: (opts) => ipcRenderer.invoke('local-tools:environment', opts && opts.refresh ? { refresh: true } : {}),
+    openTerminal: (opts) => ipcRenderer.invoke('local-tools:open-terminal', {
+      id: opts.id, action: opts.action, ...(opts.confirmed ? { confirmed: true } : {}),
+    }),
+    openGuide: (opts) => ipcRenderer.invoke('local-tools:open-guide', { id: opts.id, link: opts.link }),
+    copy: (opts) => ipcRenderer.invoke('local-tools:copy', opts.what === 'path'
+      ? { id: opts.id, what: 'path' }
+      : { id: opts.id, what: opts.what, index: opts.index }),
+    codexAccount: () => ipcRenderer.invoke('local-tools:codex-account', {}),
+    onChecksChanged: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('local-tools:checks-changed', listener);
+      return () => ipcRenderer.removeListener('local-tools:checks-changed', listener);
+    },
+    onTerminal: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('local-tools:terminal', listener);
+      return () => ipcRenderer.removeListener('local-tools:terminal', listener);
+    },
   },
 
   orchestrationSettings: {

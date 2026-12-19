@@ -208,21 +208,25 @@ function knownLocations(name: string, ctx: SearchContext): string[] {
  * On Windows each folder is tried with the PATHEXT launcher extensions only, so npm's
  * extensionless Shell script beside `codex.cmd` is never picked.
  */
-export function findCommand(name: string, ctx: SearchContext = defaultSearchContext(), isLaunchable = isLaunchableFile): FoundCommand | null {
-  if (!COMMAND_NAME.test(name)) return null;
+export function findCommand(name: string, ctx: SearchContext = defaultSearchContext(), isLaunchable = isLaunchableFile, aliases: readonly string[] = []): FoundCommand | null {
+  const commands = [name, ...aliases];
+  if (commands.some(command => !COMMAND_NAME.test(command))) return null;
   const path = pathFor(ctx.platform);
   const extensions = ctx.platform === 'win32' ? windowsExtensions(ctx) : [''];
   for (const dir of ctx.dirs ?? searchDirs(ctx)) {
     const names = ctx.listing?.(dir);
     if (names === null) continue;
-    for (const ext of extensions) {
-      const file = name + ext.toLowerCase();
-      if (names && !names.has(ctx.platform === 'win32' ? file.toLowerCase() : file)) continue;
-      const candidate = path.join(dir, file);
-      if (isLaunchable(candidate, ctx.platform)) return { path: candidate, foundBy: 'path' };
+    // A legacy alias in an earlier PATH folder still wins over a later installation.
+    for (const command of commands) {
+      for (const ext of extensions) {
+        const file = command + ext.toLowerCase();
+        if (names && !names.has(ctx.platform === 'win32' ? file.toLowerCase() : file)) continue;
+        const candidate = path.join(dir, file);
+        if (isLaunchable(candidate, ctx.platform)) return { path: candidate, foundBy: 'path' };
+      }
     }
   }
-  for (const candidate of knownLocations(name, ctx)) {
+  for (const candidate of commands.flatMap(command => knownLocations(command, ctx))) {
     if (isLaunchable(candidate, ctx.platform)) return { path: candidate, foundBy: 'known-location' };
   }
   return null;

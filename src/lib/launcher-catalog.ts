@@ -388,9 +388,21 @@ export function resolveDefaultAgent(preferred: string | null, agents: readonly L
 
 type PrefsStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-export function createLauncherPrefsStore(storage: () => PrefsStorage | null) {
+/**
+ * `watch` reports writes made by another window of the app (the browser `storage` event), so the
+ * settings window and the main window's launch menus share one set of defaults.
+ */
+export function createLauncherPrefsStore(
+  storage: () => PrefsStorage | null,
+  watch?: (onExternalChange: (key: string | null) => void) => void,
+) {
   const listeners = new Set<() => void>();
   let cached: LauncherPrefs | null = null;
+  watch?.((key) => {
+    if (key !== null && key !== LAUNCHER_PREFS_KEY) return;
+    cached = null;
+    for (const listener of [...listeners]) listener();
+  });
   const read = () => {
     if (cached) return cached;
     let raw: string | null = null;
@@ -422,10 +434,16 @@ export function createLauncherPrefsStore(storage: () => PrefsStorage | null) {
   };
 }
 
-export const launcherPrefs = createLauncherPrefsStore(() => {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
-  } catch {
-    return null;
-  }
-});
+export const launcherPrefs = createLauncherPrefsStore(
+  () => {
+    try {
+      return typeof localStorage === 'undefined' ? null : localStorage;
+    } catch {
+      return null;
+    }
+  },
+  (onExternalChange) => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('storage', (event) => onExternalChange(event.key));
+  },
+);

@@ -22,7 +22,7 @@ import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
 import { mainWindowChromeOptions } from './window-chrome.js';
-import { getPtyHost } from './pty-host.js';
+import { getPtyHost, resolveDefaultShell } from './pty-host.js';
 import {
   buildRendererSecurityHeaders,
   resolveAppAssetPath,
@@ -564,6 +564,7 @@ async function startApp() {
       return source;
     }
   })();
+  const mcpServerReady = () => existsSync(agentMcpServerPath);
   const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
   // Same answer as settings and the launch menus: the CLI can start as a desktop process.
   const swarmAvailableClis = (): string[] => SWARM_CLIS.filter((cli) => localTools.get(cli).launch !== null);
@@ -826,6 +827,7 @@ async function startApp() {
   await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
     if (!workstreamService) throw new Error('Workstream 服务尚未就绪');
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
@@ -837,6 +839,7 @@ async function startApp() {
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
   const swarmCoordinatorMcp = (sessionId: string) => {
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
@@ -846,6 +849,7 @@ async function startApp() {
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
     const credentials = brainPlane.credentials(sessionId);
     return {
@@ -936,10 +940,10 @@ async function startApp() {
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
-    swarmLobby: () => swarmEndpointReady && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
+    swarmLobby: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
-    brainMcp: () => swarmEndpointReady && Boolean(localTools.nodePath()) && memoryEnabled(),
+    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1183,7 +1187,9 @@ async function startApp() {
     onRequest: async () => ({ decision: 'decline' as const }),
   };
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
-  const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  const codexCatalog = createCodexCatalog();
+  const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
@@ -1450,7 +1456,7 @@ async function startApp() {
       workstream: { service: workstreamService, store: workstreamStore },
       endpoint: controlPlane,
     });
-    return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped]).then(async results => {
+    return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped, ...Array.from(accountCatalogs, catalog => catalog.dispose())]).then(async results => {
       for (const result of results) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
       // Every timeline producer has stopped: hand over buffered output tails, then drain history.
       workstreamService?.flushTimelineHistory();
@@ -1493,6 +1499,20 @@ async function startApp() {
     isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
     drivers: () => driverRegistry.list(),
     controlPlaneReady: () => swarmEndpointReady,
+    shellPath: () => resolveDefaultShell(),
+    mcpServerReady,
+    terminalScriptDir: paths.terminalScripts,
+    codexAccount: () => {
+      const catalog = createCodexCatalog();
+      accountCatalogs.add(catalog);
+      return {
+        readAccount: () => catalog.readAccount(),
+        readRateLimits: () => catalog.readRateLimits(),
+        dispose: async () => {
+          try { await catalog.dispose(); } finally { accountCatalogs.delete(catalog); }
+        },
+      };
+    },
   }).dispose;
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({

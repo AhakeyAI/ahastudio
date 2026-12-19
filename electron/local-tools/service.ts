@@ -205,7 +205,7 @@ export class LocalToolsService {
   }
 
   /** Where `command` is found automatically; `fresh` skips a cached "not found". */
-  private find(command: string, fresh = false): FoundCommand | null {
+  private find(command: string, fresh = false, aliases?: readonly string[]): FoundCommand | null {
     const ctx = this.snapshot?.ctx ?? this.context();
     const fingerprint = this.snapshot?.fingerprint ?? this.fingerprint(ctx);
     const cached = this.cache.get(command);
@@ -216,7 +216,7 @@ export class LocalToolsService {
         return null;
       }
     }
-    const found = findCommand(command, ctx);
+    const found = findCommand(command, ctx, isLaunchableFile, aliases);
     this.cache.set(command, { found, fingerprint, checkedAt: this.now() });
     return found;
   }
@@ -241,7 +241,7 @@ export class LocalToolsService {
         problem = 'chosen-missing';
       }
     } else {
-      const found = this.find(spec.command, options.fresh);
+      const found = this.find(spec.command, options.fresh, spec.aliases);
       checkedAt = this.cache.get(spec.command)?.checkedAt ?? checkedAt;
       if (found) {
         path = found.path;
@@ -260,8 +260,10 @@ export class LocalToolsService {
         else problem = result.problem;
       }
     }
+    const executable = path && spec.aliases ? basename(path).replace(/\.(?:cmd|bat|exe|com)$/i, '').toLowerCase() : null;
     return {
-      id, kind: spec.kind, label: spec.label, command: spec.command,
+      id, kind: spec.kind, label: spec.label,
+      command: executable && spec.aliases?.includes(executable) ? executable : spec.command,
       path, source: chosenPath ? 'chosen' : 'auto', chosenPath, foundBy, launch,
       problem, problemText: problem ? problemText(spec, problem, chosenPath, path) : null, checkedAt,
     };
@@ -334,7 +336,7 @@ export class LocalToolsService {
         const command = LOCAL_TOOLS[id].command;
         this.batch(() => {
           const { ctx, fingerprint } = this.snapshot!;
-          this.cache.set(command, { found: findCommand(command, ctx), fingerprint, checkedAt: this.now() });
+          this.cache.set(command, { found: findCommand(command, ctx, isLaunchableFile, LOCAL_TOOLS[id].aliases), fingerprint, checkedAt: this.now() });
         }, listings);
       }
       this.emitIfChanged();
@@ -413,7 +415,7 @@ export class LocalToolsService {
 /** What a CLI can be used for right now, each with the reason when it cannot. */
 export function toolUses(
   status: LocalToolStatus,
-  context: { hasDriver: boolean; canOrchestrate: boolean; node: LocalToolStatus; controlPlaneReady: boolean },
+  context: { hasDriver: boolean; canOrchestrate: boolean; node: LocalToolStatus; controlPlaneReady: boolean; mcpServerReady?: boolean },
 ): ToolUses {
   const found = status.path !== null;
   const terminal: ToolUse = found ? { ok: true, reason: null } : { ok: false, reason: status.problemText };
@@ -424,6 +426,7 @@ export function toolUses(
   let orchestration: ToolUse;
   if (!context.canOrchestrate) orchestration = { ok: false, reason: `${status.label} 不能担任协调者。` };
   else if (!desktop.ok) orchestration = { ok: false, reason: desktop.reason };
+  else if (context.mcpServerReady === false) orchestration = { ok: false, reason: '协作服务组件缺失，请重新安装 AhaStudio。' };
   else if (!context.node.path) orchestration = { ok: false, reason: '协作功能需要 Node.js，但没有找到 Node.js。' };
   else if (!context.controlPlaneReady) orchestration = { ok: false, reason: '协作服务没有启动，请重启 AhaStudio 后再试。' };
   else orchestration = { ok: true, reason: null };
