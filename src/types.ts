@@ -485,8 +485,7 @@ export type MemoryAuthor =
   | { kind: 'person' }
   | { kind: 'agent'; sessionId: string }
   | { kind: 'undo'; of: string }
-  | { kind: 'tidy-up' }
-  | { kind: 'import' };
+  | { kind: 'tidy-up' };
 export interface MemoryLineChange { line: string; after: string | null }
 export interface MemoryHistoryRow {
   id: string;
@@ -1933,7 +1932,6 @@ export interface WorkstreamApi {
   deleteWorkstream?: (opts: { workstreamId: string; force?: boolean }) => Promise<WorkstreamDeleteResult>;
   bindRepo: (opts: { workstreamId: string; repoPath: string; label?: string }) => WorkstreamResult<{ repo: WorkstreamRepoBinding }>;
   unbindRepo: (opts: { workstreamId: string; repoId: string }) => WorkstreamResult<{ removed: boolean }>;
-  importLegacy: (opts: { directories: string[] }) => WorkstreamResult<{ workstreamId: string; imported: string[]; skipped: string[] }>;
   ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;

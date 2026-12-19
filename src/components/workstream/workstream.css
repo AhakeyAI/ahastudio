@@ -111,9 +111,6 @@
 /* Read-only peek drawer (task / doc / agent) until the W2b tabs. */
 .ws-peek { position: fixed; z-index: 40; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--ws-line-strong); border-radius: var(--radius-lg); background: var(--ws-raised); box-shadow: var(--shadow-floating); font-size: var(--fs-dense); }
 .ws-peek-close { position: absolute; top: 6px; right: 6px; }
-.ws-legacy-retry { margin: 0 0 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--status-warning) 40%, var(--ws-line)); border-radius: var(--ws-r); background: var(--status-warning-soft); color: var(--ws-ink); font-size: 11.5px; display: flex; flex-direction: column; gap: 6px; }
-.ws-legacy-retry > span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.45; }
-.ws-legacy-retry-actions { display: flex; gap: 6px; }
 
 /* Inter-agent message cards: SendMessage / SpawnAgent calls and messages received from other agents. */
 .ws-msgcard { display: flex; flex-direction: column; gap: 6px; margin: 4px 0; min-width: 0; font-size: var(--fs-dense); }

@@ -50,6 +50,49 @@ function authorityAccess(cmd: Command): Access | undefined {
   }
 }
 
+/**
+ * Puts both databases back to the pre-upgrade snapshot of an unfinished upgrade, in a worker of its
+ * own that holds the Profile lock only for this call. The Profile must not be open.
+ */
+export async function rollbackUpgrade(directory: string, options: { closeTimeoutMs?: number; worker?: () => Worker } = {}) {
+  const worker = options.worker?.() ?? new Worker(new URL('./worker.js', import.meta.url));
+  let exitCode: number | undefined;
+  const exited = new Promise<void>(resolve => worker.once('exit', code => { exitCode = code; resolve(); }));
+  const call = <T>(id: number, cmd: Command) => new Promise<T>((resolve, reject) => {
+    if (exitCode !== undefined) { reject(new StorageError('INTERNAL', `SQLite worker exited (${exitCode})`)); return; }
+    const done = () => { worker.off('message', onMessage); worker.off('error', onError); worker.off('exit', onExit); };
+    const onMessage = (message: { id: number; value?: T; error?: { code: StorageError['code']; message: string } }) => {
+      if (message.id !== id) return;
+      done();
+      if (message.error) reject(Object.assign(new StorageError(message.error.code, message.error.message), message.error));
+      else resolve(message.value as T);
+    };
+    const onError = (err: Error) => { done(); reject(new StorageError('INTERNAL', err.message)); };
+    // A worker that dies never answers: fail the request instead of waiting forever.
+    const onExit = (code: number) => { done(); reject(new StorageError('INTERNAL', `SQLite worker exited (${code})`)); };
+    worker.on('message', onMessage);
+    worker.on('error', onError);
+    worker.on('exit', onExit);
+    worker.postMessage({ id, cmd });
+  });
+  try {
+    return await call<Awaited<ReturnType<Profile['rollbackUpgrade']>>>(1, { type: 'rollbackUpgrade', directory });
+  } finally {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), options.closeTimeoutMs ?? 10_000); });
+    const closed = (async () => {
+      if (exitCode === undefined) await call<void>(2, { type: 'close' }).catch(() => undefined);
+      await exited;
+    })();
+    if (await Promise.race([closed, deadline]) === 'timeout') {
+      process.emitWarning('SQLite rollback worker did not exit; terminating it');
+      worker.unref();
+      await worker.terminate().catch(() => undefined);
+    }
+    clearTimeout(timer);
+  }
+}
+
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
   const worker = new Worker(new URL('./worker.js', import.meta.url));

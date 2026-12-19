@@ -24,6 +24,7 @@ import { DriverRegistry } from '../dist-electron/agent-drivers/driver-registry.j
 import { npmShimEntry, npmShimExecutable } from '../dist-electron/agent-drivers/agent-process.js';
 import { scoreWorkspacePath } from '../dist-electron/agent-drivers/workspace-file-search.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = (...parts) => join(here, 'fixtures', ...parts);
@@ -657,17 +658,16 @@ function fakeDriverLaunch(log) {
   };
 }
 
-test('manager: legacy saved sessions load as Codex with its capabilities; other drivers get trimmed controls', async (t) => {
+test('manager: a stored session with an unknown provider loads as Codex with its capabilities; other drivers get trimmed controls', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-drivers-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'agent-sessions.json');
-  const timeline = { workerHandle: 'x', providerSessionId: 'thread-1', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0, turns: [] };
-  writeFileSync(file, JSON.stringify({ version: 1, sessions: [{
+  const store = await sessionHistory();
+  await store.seed([{
     id: 'agent-session-00000000-0000-0000-0000-000000000001', provider: 'acp', title: 'old', cwd: dir, model: null, effort: null,
-    policy: 'workspace-write', network: true, orchestration: true, providerSessionId: 'thread-1', createdAt: 1, timeline,
-  }] }));
+    policy: 'workspace-write', network: true, orchestration: true, providerSessionId: 'thread-1', createdAt: 1,
+  }]);
   const log = [];
-  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), storageFile: () => file, swarmInstructions: () => 'rules' });
+  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), ...await store.start(), swarmInstructions: () => 'rules' });
   const [legacy] = manager.list();
   assert.equal(legacy.provider, 'codex');
   assert.equal(legacy.capabilities.goal, true);
@@ -852,7 +852,7 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
     await manager?.dispose();
     rmSync(dir, { recursive: true, force: true });
   });
-  const file = join(dir, 'agent-sessions.json');
+  const store = await sessionHistory();
   const catalog = [
     { id: 'gemini-4-neon', model: 'gemini-4-neon', displayName: 'Gemini 4 Neon', description: '', isDefault: true, efforts: [{ value: 'high', description: '' }, { value: 'xhigh', description: '' }], defaultEffort: 'high', images: true },
     { id: 'gemini-4-carbon', model: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', description: '', isDefault: false, efforts: [{ value: 'medium', description: '' }, { value: 'high', description: '' }], defaultEffort: 'high', images: true },
@@ -893,14 +893,14 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
   };
 
   // 1. Live Antigravity session populates and persists the provider model cache.
-  const first = manager = new AgentSessionManager({ launch, storageFile: () => file });
+  const first = manager = new AgentSessionManager({ launch, ...await store.start() });
   const created = await first.create({ cwd: dir, policy: 'workspace-write', provider: 'antigravity' });
   assert.equal((await first.send(created.id, { text: 'hello' })).status, 'accepted');
   await until(() => first.list()[0].status === 'idle');
   await first.dispose();
 
   // 2. After restart, the session is suspended (no live process) yet models() returns the cached list immediately.
-  const second = manager = new AgentSessionManager({ launch, storageFile: () => file });
+  const second = manager = new AgentSessionManager({ launch, ...await store.start() });
   const [suspended] = second.list();
   assert.equal(suspended.status, 'suspended');
   assert.deepEqual(second.models(suspended.id).map((m) => m.id), ['gemini-4-neon', 'gemini-4-carbon']);

@@ -142,7 +142,7 @@ test('memory SQL history: no legacy import, redaction, protected lines, Undo and
   const [row] = await m.history(key);
   assert.equal(row.by.kind, 'person');
   assert.equal(readdirSync(join(memory, key)).some(n => n.includes('imported')), false);
-  assert.ok(!existsSync(m.paths(key).history));
+  assert.ok(!existsSync(join(memory, key, 'auto-history.json')));
   const next = await reopen();
   const again = new AutoMemory(memory, { database: next, secrets: () => ['private-credential-123456'] });
   assert.ok(await again.undo(key, row.id));

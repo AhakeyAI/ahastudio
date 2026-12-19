@@ -8,13 +8,12 @@ import { sqliteMemory } from './sqlite-memory.js'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { nodeMemoryFilesystem, type MemoryFilesystem } from './memory-fs.js'
-import { createMemoryHistory, memoryHistoryFiles, type MemoryAuthor, type MemoryHistoryRow } from './memory-history.js'
-import { readLegacyBrainStatus, USER_LAYER_ID } from './memory-legacy-import.js'
+import type { MemoryAuthor, MemoryHistoryRow } from './memory-history.js'
 import { isProtectedMemoryFact } from './memory-line-kinds.js'
 import { lineCoverage } from './memory-line-words.js'
 import {
   countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_SEED_INTRO, memoryChange, memoryDate,
-  memoryFactKeys, memoryLineKey, parseMemoryFacts, type MemoryChange, type MemoryFact,
+  parseMemoryFacts, type MemoryChange, type MemoryFact,
 } from './memory-lines.js'
 import { quickAddMemoryChange } from './memory-quick-add.js'
 import { createMemoryRecord, type MemoryRecord } from './memory-record.js'
@@ -24,12 +23,11 @@ import { appendMemoryFile, MEMORY_ARCHIVE, MEMORY_TOPIC_NAME, memoryTopicPath } 
 
 /** The person's cross-project layer. */
 export const USER_MEMORY_KEY = 'user'
-export const LEGACY_IMPORT_MARKER = 'legacy-brain-imported.json'
 const TOPIC_READ_LIMIT = 12_000
 const SEARCH_LIMIT = 20
 
 export type MemoryKey = string
-export type MemoryPaths = { folder: string; file: string; history: string }
+export type MemoryPaths = { folder: string; file: string }
 
 export class MemoryProtected extends Error { constructor() { super('memory_protected') } }
 export class MemoryCredentialRejected extends Error { constructor() { super('memory_credential_rejected') } }
@@ -39,42 +37,40 @@ export function memoryKey(value: string): MemoryKey {
 }
 
 export interface AutoMemoryOptions {
-  database?: AppState
+  database: AppState
   fs?: MemoryFilesystem
   now?: () => number
   secrets?: () => readonly string[]
 }
 
 export class AutoMemory {
-  readonly database?: AppState
+  readonly database: AppState
   readonly record: MemoryRecord
   readonly fs: MemoryFilesystem
   private readonly now: () => number
   private readonly secrets: () => readonly string[]
   private readonly ensured = new Map<string, Promise<void>>()
 
-  constructor(private readonly root: string, options: AutoMemoryOptions = {}) {
+  constructor(private readonly root: string, options: AutoMemoryOptions) {
     this.now = options.now ?? Date.now
     this.secrets = options.secrets ?? (() => [])
     this.database = options.database
-    const fs = options.fs ?? nodeMemoryFilesystem
-    const sql = options.database && sqliteMemory(options.database, root, fs, this.now, this.secrets)
-    this.fs = sql?.fs ?? fs
-    const history = sql?.history ?? createMemoryHistory(memoryHistoryFiles(key => this.paths(key).history), { now: this.now, secrets: this.secrets })
-    this.record = createMemoryRecord(this.fs, history)
+    const sql = sqliteMemory(options.database, root, options.fs ?? nodeMemoryFilesystem, this.now, this.secrets)
+    this.fs = sql.fs
+    this.record = createMemoryRecord(this.fs, sql.history)
   }
 
   paths(key: MemoryKey): MemoryPaths {
     if (memoryKey(key) === USER_MEMORY_KEY) {
-      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md'), history: join(this.root, 'user-history.json') }
+      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md') }
     }
-    const folder = this.database ? join(this.root, key) : join(this.root, key, 'auto')
-    return { folder, file: join(folder, 'MEMORY.md'), history: join(this.root, key, 'auto-history.json') }
+    const folder = join(this.root, key)
+    return { folder, file: join(folder, 'MEMORY.md') }
   }
 
   private today() { return memoryDate(new Date(this.now())) }
 
-  /** Creates the memory file on first use, importing confirmed Project Brain entries once. */
+  /** Creates the memory file on first use. */
   ensure(key: MemoryKey): Promise<void> {
     let ready = this.ensured.get(key)
     if (!ready) {
@@ -86,51 +82,9 @@ export class AutoMemory {
 
   private async create(key: MemoryKey) {
     const { file } = this.paths(key)
-    const existing = await this.fs.readText(file)
-    if (this.database) {
-      if (existing === null) {
-        const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
-        await this.fs.writeText(file, `${title}\n\n${MEMORY_SEED_INTRO}\n`, { exclusive: true })
-      }
-      return
-    }
-    const legacyDir = join(this.root, key === USER_MEMORY_KEY ? USER_LAYER_ID : key)
-    const marker = join(legacyDir, LEGACY_IMPORT_MARKER)
-    const alreadyImported = await this.fs.readText(marker) !== null
-    if (existing !== null && alreadyImported) return
-
-    const legacy = alreadyImported
-      ? ({ status: 'missing' } as const)
-      : await readLegacyBrainStatus(join(legacyDir, 'brain.json'), this.now(), this.secrets())
-    const imported = legacy.status === 'ok' ? legacy.lines : []
-
-    if (existing === null) {
-      const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
-      const text = `${title}\n\n${MEMORY_SEED_INTRO}\n${imported.length > 0 ? `\n${imported.join('\n')}\n` : ''}`
-      if (!await this.fs.writeText(file, text, { exclusive: true })) return
-      if (legacy.status === 'ok') {
-        if (imported.length > 0) this.record.noted(key, { kind: 'import' }, memoryChange('', text))
-        await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))
-      }
-      return
-    }
-
-    // MEMORY.md already exists without a legacy import marker (e.g. a prior launch could not parse brain.json).
-    // Retry once brain.json is readable, merging missing lines without touching anything added since.
-    if (legacy.status !== 'ok') return
-    if (imported.length > 0) {
-      await this.record.change(key, file, { kind: 'import' }, current => {
-        const present = memoryFactKeys(current)
-        const added = imported
-          .filter(line => {
-            const factKey = memoryLineKey({ line, after: null })
-            return factKey ? !present.has(factKey) : true
-          })
-          .map(line => ({ line, after: null }))
-        return { added, removed: [] }
-      })
-    }
-    await this.fs.writeText(marker, JSON.stringify({ version: 1, importedAt: this.now(), count: imported.length }))
+    if (await this.fs.readText(file) !== null) return
+    const title = key === USER_MEMORY_KEY ? '# USER_MEMORY' : '# MEMORY'
+    await this.fs.writeText(file, `${title}\n\n${MEMORY_SEED_INTRO}\n`, { exclusive: true })
   }
 
   async read(key: MemoryKey) {

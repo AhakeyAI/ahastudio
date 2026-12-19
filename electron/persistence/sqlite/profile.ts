@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { backup, type DatabaseSync } from 'node:sqlite';
 import { writeFileDurableSync } from '../durable-file-write.js';
+import { runFileOperationWithWindowsRetry } from '../../shared/windows-retry-file-operations.js';
 import { checkIntegrity, configureWriter, connect, immediate, probe } from './kernel.js';
 import { StorageError } from './errors.js';
 import { appRepository, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
@@ -12,13 +13,32 @@ import { createOrchestrationTables, orchestrationRepository, verifyOrchestration
   type OrchestrationRepository } from './runtime-orchestration.js';
 import { RESTORE_MARKER } from './runtime-delivery.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
-  regular, restoreFiles, snapshotHashes, stage, stagingNames, verifySnapshot, type Kind, type Manifest } from './files.js';
+  regular, restoreFiles, snapshotHashes, stage, stagingNames, upgradeDirName, verifySnapshot, type Kind, type Manifest } from './files.js';
+import { checkPlan, runStep, SCHEMA_PLAN, verifySteps, type SchemaPlan } from './upgrade.js';
+import { isProfileContent } from './layout.js';
 
 import { createSearchChanges, verifySearchChanges } from './search-changes.js';
 
-const version = 1;
+type Identity = Pick<Manifest, 'profileId' | 'ids'>;
+const ready = (meta: Identity): Manifest => ({ profileId: meta.profileId, ids: meta.ids, state: 'ready' });
 
-function initialize(tmp: string, meta: Manifest, kind: Kind) {
+function verifyCurrent(db: DatabaseSync, meta: Identity, kind: Kind, plan: SchemaPlan, v: number) {
+  const identity = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
+  if (identity?.profile_id !== meta.profileId || identity.db_kind !== kind || identity.db_id !== meta.ids[kind]) {
+    throw new StorageError('INVALID_PROFILE', 'Database identity mismatch');
+  }
+  checkIntegrity(db);
+  if (kind === 'app-state') verifyAppTables(db);
+  if (kind === 'runtime') {
+    verifyOrchestrationTables(db);
+    verifyRuntimeTables(db);
+    if (!db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) throw new StorageError('CORRUPT', 'Default workstream missing');
+  }
+  verifySearchChanges(db, kind);
+  verifySteps(db, kind, plan, v);
+}
+
+function initialize(tmp: string, meta: Identity, kind: Kind, plan: SchemaPlan) {
   const db = connect(tmp, 'create');
   try {
     protect(tmp);
@@ -33,36 +53,27 @@ function initialize(tmp: string, meta: Manifest, kind: Kind) {
       if (kind === 'runtime') createOrchestrationTables(db);
       if (kind === 'runtime') createRuntimeTables(db);
       createSearchChanges(db, kind);
-      db.exec(`PRAGMA user_version=${version}`);
+      db.exec('PRAGMA user_version=1');
     });
+    // A new database takes the same steps as an upgraded one, before it is ever published.
+    for (const step of plan.steps) immediate(db, () => runStep(db, kind, step, d => verifyCurrent(d, meta, kind, plan, step.to)));
     checkIntegrity(db);
   } finally { db.close(); }
 }
 
-function inspectDb(db: DatabaseSync, meta: Manifest, kind: Kind) {
+function inspectDb(db: DatabaseSync, meta: Identity, kind: Kind, plan: SchemaPlan) {
   const v = db.prepare('PRAGMA user_version').get()?.user_version;
-  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < version) {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1) {
     throw new StorageError('INCOMPATIBLE', 'Unsupported schema; recovery required');
   }
-  if (v > version) return v; // Future layouts need not have schema_meta at all.
-  const identity = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
-  if (identity?.profile_id !== meta.profileId || identity.db_kind !== kind || identity.db_id !== meta.ids[kind]) {
-    throw new StorageError('INVALID_PROFILE', 'Database identity mismatch');
-  }
-  checkIntegrity(db);
-  if (kind === 'app-state') verifyAppTables(db);
-  if (kind === 'runtime') {
-    verifyOrchestrationTables(db);
-    verifyRuntimeTables(db);
-    if (!db.prepare('SELECT id FROM workstreams WHERE is_default=1').get()) throw new StorageError('CORRUPT', 'Default workstream missing');
-  }
-  verifySearchChanges(db, kind);
+  if (v > plan.target) return v; // Future layouts need not have schema_meta at all.
+  verifyCurrent(db, meta, kind, plan, v);
   return v;
 }
 
 // A normal read-only WAL connection may create -shm/-wal. With the profile lock held,
 // inspect a clean file as immutable, or replay crash journals on a private copy only.
-function inspect(dir: string, meta: Manifest, kind: Kind, standalone = false) {
+function inspect(dir: string, meta: Identity, kind: Kind, plan: SchemaPlan, standalone = false) {
   const path = file(dir, kind);
   if (!regular(path)) throw new StorageError('MISSING', 'Missing authoritative database');
   const journals = ['-wal', '-journal'].filter(suffix => regular(path + suffix)?.size);
@@ -75,7 +86,7 @@ function inspect(dir: string, meta: Manifest, kind: Kind, standalone = false) {
       for (const suffix of ['', ...journals]) copyFileSync(path + suffix, target + suffix, constants.COPYFILE_FICLONE);
     }
     const db = connect(target, scratch ? 'write' : 'immutable');
-    try { return inspectDb(db, meta, kind); } finally { db.close(); }
+    try { return inspectDb(db, meta, kind, plan); } finally { db.close(); }
   } finally {
     if (scratch) {
       try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
@@ -84,22 +95,25 @@ function inspect(dir: string, meta: Manifest, kind: Kind, standalone = false) {
   }
 }
 
-function hasFutureSchema(dir: string, meta: Manifest, present: readonly Kind[]) {
+/** A newer build's databases, or its unfinished upgrade, keep the whole group read-only. */
+function isFuture(dir: string, meta: Manifest, present: readonly Kind[], plan: SchemaPlan) {
+  if (meta.state === 'upgrading' && meta.upgrade.to > plan.target) return true;
   // A newer peer must not hide a missing or corrupt authoritative database.
-  const versions = present.map(kind => inspect(dir, meta, kind));
-  return versions.some(v => v > version);
+  const versions = present.map(kind => inspect(dir, meta, kind, plan));
+  return versions.some(v => v > plan.target);
 }
 
-async function validateSnapshot(source: string) {
+async function validateSnapshot(source: string, plan: SchemaPlan) {
   const meta = await verifySnapshot(source);
+  // Older snapshots are accepted and upgraded after the restore, behind a fresh pre-upgrade backup.
   for (const kind of kinds) {
-    if (inspect(source, meta, kind, true) !== version) throw new StorageError('INCOMPATIBLE', 'Incompatible snapshot');
+    if (inspect(source, meta, kind, plan, true) > plan.target) throw new StorageError('INCOMPATIBLE', 'Incompatible snapshot');
   }
   return meta;
 }
 
 function hasProfileContent(dir: string) {
-  return readdirSync(dir).some(n => n !== lockName && !descriptorTemp.test(n));
+  return readdirSync(dir).some(isProfileContent);
 }
 
 function startBatch(dir: string, restore?: Awaited<ReturnType<typeof validateSnapshot>>): Manifest {
@@ -116,17 +130,103 @@ function startBatch(dir: string, restore?: Awaited<ReturnType<typeof validateSna
   return meta;
 }
 
-async function prepare(dir: string, meta: Manifest, source?: string) {
+/**
+ * Standalone copies of both databases plus `profile.json` and `snapshot.json`. A restored copy must
+ * not revive the old run's authorizations: the first recovery after a restore sanitizes them.
+ */
+async function writeSnapshot(destination: string, meta: Identity, plan: SchemaPlan, source: (kind: Kind) => DatabaseSync) {
+  mkdirSync(destination, { mode: 0o700 });
+  for (const kind of kinds) {
+    const path = file(destination, kind);
+    await backup(source(kind), path);
+    protect(path);
+    const copy = connect(path, 'write');
+    try {
+      if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') {
+        throw new StorageError('INVALID_SNAPSHOT', 'Cannot produce standalone database');
+      }
+      if (kind === 'runtime') {
+        copy.prepare(`INSERT INTO domain_revisions VALUES (?,1) ON CONFLICT(domain) DO UPDATE SET revision=1`).run(RESTORE_MARKER);
+      }
+    } finally { copy.close(); }
+    inspect(destination, meta, kind, plan, true);
+  }
+  publish(destination, ready(meta));
+  checkSnapshotFiles(destination, false);
+  const hashes = await snapshotHashes(destination);
+  writeFileDurableSync(join(destination, '.snapshot.tmp'), join(destination, 'snapshot.json'), JSON.stringify(hashes), 0o600);
+  return hashes;
+}
+
+function upgradeFailure(kind: Kind, from: number, to: number, error: unknown): StorageError {
+  const reason = error instanceof Error ? error.message : String(error);
+  return new StorageError('UPGRADE_FAILED', `${kind}.db v${from}→v${to}: ${reason}`);
+}
+
+/**
+ * Backs up both databases, then runs each step as its own transaction until both reach the target.
+ * The manifest stays `upgrading` until then, so an interrupted or failed upgrade resumes from the
+ * versions the databases already committed, or is rolled back as a group from the backup.
+ */
+async function upgrade(dir: string, meta: Manifest, plan: SchemaPlan, versions: Map<Kind, number>) {
+  let current = meta;
+  if (current.state !== 'upgrading') {
+    const from = Math.min(...versions.values());
+    const name = `v${from}-${randomUUID()}`;
+    mkdirSync(join(dir, upgradeDirName), { recursive: true, mode: 0o700 });
+    const writers = new Map<Kind, DatabaseSync>();
+    let hashes;
+    try {
+      for (const kind of kinds) writers.set(kind, connect(file(dir, kind), 'write'));
+      hashes = await writeSnapshot(join(dir, upgradeDirName, name), current, plan, kind => writers.get(kind)!);
+    } finally {
+      for (const db of writers.values()) db.close();
+    }
+    current = { profileId: meta.profileId, ids: meta.ids, state: 'upgrading', upgrade: { from, to: plan.target, backup: name, hashes } };
+    publish(dir, current);
+  }
+  for (const step of plan.steps) {
+    for (const kind of kinds) {
+      if (versions.get(kind) !== step.to - 1) continue;
+      const db = connect(file(dir, kind), 'write');
+      try {
+        configureWriter(db);
+        immediate(db, () => runStep(db, kind, step, d => verifyCurrent(d, current, kind, plan, step.to)));
+      } catch (error) {
+        throw upgradeFailure(kind, step.to - 1, step.to, error);
+      } finally { db.close(); }
+      versions.set(kind, step.to);
+    }
+  }
+  for (const kind of kinds) {
+    const v = inspect(dir, current, kind, plan);
+    if (v !== plan.target) throw upgradeFailure(kind, v, plan.target, new Error('version not reached'));
+  }
+  publish(dir, ready(current));
+  // Keep only the snapshot taken before this upgrade; rollback leftovers stay for diagnosis.
+  const keep = current.state === 'upgrading' ? current.upgrade.backup : '';
+  let names: string[] = [];
+  try { names = readdirSync(join(dir, upgradeDirName)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  for (const name of names) {
+    if (/^v\d+-[0-9a-f-]{36}$/.test(name) && name !== keep) rmSync(join(dir, upgradeDirName, name), { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function prepare(dir: string, meta: Manifest, plan: SchemaPlan, source?: string) {
   const leftovers = stagingNames(dir, meta);
   if (meta.state === 'restoring' && source !== undefined) await restoreFiles(dir, source, meta);
   const missing = kinds.filter(k => !regular(file(dir, k)));
   if (missing.length && meta.state !== 'initializing') throw new StorageError('MISSING', 'Missing authoritative database');
-  if (hasFutureSchema(dir, meta, kinds.filter(k => !missing.includes(k)))) return false;
+  const present = kinds.filter(k => !missing.includes(k));
+  if (isFuture(dir, meta, present, plan)) return false;
+  const versions = new Map(present.map(kind => [kind, inspect(dir, meta, kind, plan)] as const));
   for (const kind of missing) {
-    await stage(dir, meta, kind, tmp => initialize(tmp, meta, kind));
-    inspect(dir, meta, kind);
+    await stage(dir, meta, kind, tmp => initialize(tmp, meta, kind, plan));
+    versions.set(kind, inspect(dir, meta, kind, plan));
   }
-  if (meta.state !== 'ready') publish(dir, { profileId: meta.profileId, ids: meta.ids, state: 'ready' });
+  if (meta.state === 'upgrading' || [...versions.values()].some(v => v < plan.target)) await upgrade(dir, meta, plan, versions);
+  else if (meta.state !== 'ready') publish(dir, ready(meta));
   for (const name of leftovers) rmSync(join(dir, name), { force: true });
   return true;
 }
@@ -139,6 +239,11 @@ export class Profile {
   private app?: AppRepository;
   private history?: HistoryRepository;
   private orchestration?: OrchestrationRepository;
+  private readonly plan: SchemaPlan;
+
+  constructor(plan: SchemaPlan = SCHEMA_PLAN) {
+    this.plan = checkPlan(plan);
+  }
 
   application({ method, args }: AppCall) {
     if (!this.app) throw new StorageError('READ_ONLY', 'No writable profile');
@@ -161,9 +266,19 @@ export class Profile {
     return run(...args);
   }
 
+  /** Holds the exclusive lock (never authorizing a write before the checks that follow). */
+  private acquire(dir: string) {
+    const lockPath = join(dir, lockName);
+    // Do not open/close a separate fd on the lock: POSIX close drops process-wide locks.
+    this.lock = connect(lockPath, 'create');
+    protect(lockPath);
+    // This empty database is never committed. Avoid even a transient rollback journal.
+    this.lock.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE');
+  }
+
   async open(directory: string, restoreFrom?: string) {
     if (this.lock) throw new StorageError('BUSY', 'Profile already open');
-    const restore = restoreFrom === undefined ? undefined : await validateSnapshot(restoreFrom);
+    const restore = restoreFrom === undefined ? undefined : await validateSnapshot(restoreFrom, this.plan);
     privateDir(directory);
     const dir = realpathSync(directory);
     const lockPath = join(dir, lockName);
@@ -172,22 +287,20 @@ export class Profile {
     // Never authorize writing on this preliminary check; repeat validation under the lock.
     if (!regular(lockPath) && hasProfileContent(dir)) {
       const current = readManifest(dir);
-      if (!restore && current.state === 'ready' && hasFutureSchema(dir, current, kinds)) {
-        return { profileId: current.profileId, readOnly: true };
+      if (!restore && (current.state === 'ready' || current.state === 'upgrading')) {
+        // A missing database is MISSING (still without a lock file), never hidden behind read-only.
+        if (!kinds.every(kind => regular(file(dir, kind)))) throw new StorageError('MISSING', 'Missing authoritative database');
+        if (isFuture(dir, current, kinds, this.plan)) return { profileId: current.profileId, readOnly: true };
       }
     }
-    // Do not open/close a separate fd on the lock: POSIX close drops process-wide locks.
-    this.lock = connect(lockPath, 'create');
     try {
-      protect(lockPath);
-      // This empty database is never committed. Avoid even a transient rollback journal.
-      this.lock.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE');
+      this.acquire(dir);
       const meta = startBatch(dir, restore);
-      if (!await prepare(dir, meta, restoreFrom)) {
+      if (!await prepare(dir, meta, this.plan, restoreFrom)) {
         this.close();
         return { profileId: meta.profileId, readOnly: true };
       }
-      this.meta = { profileId: meta.profileId, ids: meta.ids, state: 'ready' };
+      this.meta = ready(meta);
       for (const kind of kinds) {
         const path = file(dir, kind);
         protect(path);
@@ -207,6 +320,45 @@ export class Profile {
     }
   }
 
+  /**
+   * Puts both databases back to the verified pre-upgrade snapshot as one group. The databases the
+   * failed upgrade left (with their journals) move to `upgrade/failed-<id>/` and are never deleted.
+   */
+  async rollbackUpgrade(directory: string) {
+    if (this.lock) throw new StorageError('BUSY', 'Profile already open');
+    const dir = realpathSync(directory);
+    try {
+      this.acquire(dir);
+      const meta = readManifest(dir);
+      if (meta.state !== 'upgrading') throw new StorageError('INVALID_PROFILE', 'No unfinished upgrade to roll back');
+      // Only a build that understands the pre-upgrade version may put it back (and verify it).
+      if (meta.upgrade.from > this.plan.target) throw new StorageError('INCOMPATIBLE', 'The upgrade started from a newer Schema');
+      const source = join(dir, upgradeDirName, meta.upgrade.backup);
+      const snapshot = await verifySnapshot(source);
+      if (snapshot.profileId !== meta.profileId || JSON.stringify(snapshot.ids) !== JSON.stringify(meta.ids)
+        || JSON.stringify(snapshot.hashes) !== JSON.stringify(meta.upgrade.hashes)) {
+        throw new StorageError('INVALID_SNAPSHOT', 'Pre-upgrade backup does not belong to this upgrade');
+      }
+      for (const kind of kinds) {
+        if (inspect(source, meta, kind, this.plan, true) > this.plan.target) throw new StorageError('INCOMPATIBLE', 'Pre-upgrade backup is newer than this build');
+      }
+      const aside = join(dir, upgradeDirName, `failed-${randomUUID()}`);
+      mkdirSync(aside, { mode: 0o700 });
+      for (const kind of kinds) {
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          const path = file(dir, kind) + suffix;
+          if (regular(path)) runFileOperationWithWindowsRetry(() => renameSync(path, join(aside, basename(path))));
+        }
+      }
+      await restoreFiles(dir, source, { ids: meta.ids, hashes: meta.upgrade.hashes });
+      const versions = kinds.map(kind => inspect(dir, meta, kind, this.plan));
+      publish(dir, ready(meta));
+      return { versions: Object.fromEntries(kinds.map((kind, i) => [kind, versions[i]])), setAside: basename(aside) };
+    } finally {
+      this.close();
+    }
+  }
+
   probe() {
     const db = this.writers.get('runtime');
     if (!db) throw new StorageError('READ_ONLY', 'No writable profile');
@@ -215,27 +367,7 @@ export class Profile {
 
   async snapshot(destination: string) {
     if (!this.meta || this.writers.size !== kinds.length) throw new StorageError('READ_ONLY', 'No writable profile');
-    mkdirSync(destination, { mode: 0o700 });
-    for (const [kind, db] of this.writers) {
-      const path = file(destination, kind);
-      await backup(db, path);
-      protect(path);
-      const copy = connect(path, 'write');
-      try {
-        if (copy.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') {
-          throw new StorageError('INVALID_SNAPSHOT', 'Cannot produce standalone database');
-        }
-        // A restored copy must not revive the old run's authorizations: the first recovery sanitizes them.
-        if (kind === 'runtime') {
-          copy.prepare(`INSERT INTO domain_revisions VALUES (?,1) ON CONFLICT(domain) DO UPDATE SET revision=1`).run(RESTORE_MARKER);
-        }
-      } finally { copy.close(); }
-      inspect(destination, this.meta, kind, true);
-    }
-    publish(destination, this.meta);
-    checkSnapshotFiles(destination, false);
-    const hashes = await snapshotHashes(destination);
-    writeFileDurableSync(join(destination, '.snapshot.tmp'), join(destination, 'snapshot.json'), JSON.stringify(hashes), 0o600);
+    await writeSnapshot(destination, this.meta, this.plan, kind => this.writers.get(kind)!);
   }
 
   /**

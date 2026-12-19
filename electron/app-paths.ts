@@ -1,0 +1,31 @@
+import { join } from 'node:path';
+
+/**
+ * Every path the app owns under `<userData>`. Business data lives only in `profiles/default`;
+ * per-run files (discovery endpoints, PTY daemon, Chromium session data, launch shims) live in
+ * `runtime/`. Nothing else under `<userData>` is read, written, migrated or deleted, so files
+ * left there by retired builds stay exactly as they are.
+ */
+export function appPaths(userData: string) {
+  const profiles = join(userData, 'profiles');
+  const profile = join(profiles, 'default');
+  const runtime = join(userData, 'runtime');
+  return {
+    userData,
+    profiles,
+    profile,
+    memory: join(profile, 'memory'),
+    attachments: join(profile, 'attachments'),
+    backups: join(profile, 'backups'),
+    bootstrap: join(profile, 'bootstrap'),
+    runtime,
+    sessionData: join(runtime, 'session-data'),
+    gpuMarker: join(runtime, '.gpu-init-marker'),
+    paneKey: join(runtime, 'orchestration-pane.key'),
+    hookEndpoint: join(runtime, 'agent-hook-endpoint.json'),
+    terminalDaemon: join(runtime, 'terminal-daemon'),
+    agentRuntime: join(runtime, 'agent-runtime'),
+  };
+}
+
+export type AppPaths = ReturnType<typeof appPaths>;

@@ -20,6 +20,7 @@ import { createBrainMcp, MEMORY_FORGET, MEMORY_READ, MEMORY_REMEMBER } from '../
 import { AutoMemory } from '../dist-electron/project-brain/auto-memory.js'
 import { parseMemoryFacts } from '../dist-electron/project-brain/memory-lines.js'
 import { MemoryProjects } from '../dist-electron/project-brain/memory-projects.js'
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js'
 import { MemorySessionSync } from '../dist-electron/project-brain/memory-session-sync.js'
 import { tidyUpFormat } from '../dist-electron/project-brain/tidy-up-apply.js'
 import { runToollessTurn } from '../dist-electron/memory-tidy-up-cli.js'
@@ -64,9 +65,10 @@ async function fixture() {
   const cwd = join(dir, 'repo')
   mkdirSync(cwd)
   const git = initGitRepo(cwd)
-  const root = join(dir, 'project-brain')
-  const memory = new AutoMemory(root)
-  const projects = new MemoryProjects(root)
+  const profile = await openProfile(join(dir, 'profile'))
+  const root = join(dir, 'profile', 'memory')
+  const memory = new AutoMemory(root, { database: profile.appState })
+  const projects = await MemoryProjects.open(profile.appState)
   const key = await projects.bind(cwd)
   await memory.ensure(key)
   writeFileSync(memory.paths(key).file, `# MEMORY\n\n${SEED.join('\n')}\n`)
@@ -90,7 +92,7 @@ async function fixture() {
   await server.listen()
   const issue = caller => { const token = randomUUID(); tokens.set(token, caller); return token }
   const facts = () => parseMemoryFacts(readFileSync(memory.paths(key).file, 'utf8')).map(f => f.text)
-  const close = async () => { await server.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 4 }) }
+  const close = async () => { await server.close(); await profile.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 4 }) }
   return { dir, cwd, git, memory, key, server, issue, facts, notes, sync, close }
 }
 

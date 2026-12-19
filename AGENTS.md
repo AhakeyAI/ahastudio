@@ -84,10 +84,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   never a system or host-composed turn. Worktree boundaries and host-owned Git commands
   (`commit`/`reset`/`rebase`/`checkout`/`merge`/`push`/`stash`) are never grantable. Sub-agents
   inherit the coordinator / Orchestrator conversation's policy as a ceiling.
-- **Schema forward-safety & zero-touch legacy files:** AhaStudio completely ignores any leftover
-  `<userData>/orchestration-state.json` from the retired v1 runtime (never reads, writes, migrates,
-  or deletes it). Never import or dual-write legacy Workstream or Swarm JSON. Incompatible SQLite
-  layouts fail before service recovery. A failed orchestration commit fences subsequent writes.
+- **Schema forward-safety & zero-touch legacy files:** Business data lives only in
+  `<userData>/profiles/default/`; per-run files live in `<userData>/runtime/`. AhaStudio never reads, writes,
+  migrates, stats or deletes retired JSON stores (including `orchestration-state.json`, `brain.json`,
+  `swarm-state.json` and `agent-sessions.json`), and never imports or dual-writes them. An initialized Profile
+  missing either authoritative database refuses to start. A newer or unfinished-newer Schema keeps the whole
+  group read-only with no service or recovery side effects. A failed orchestration commit fences subsequent writes.
 
 ## Code map
 
@@ -105,8 +107,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `autoMemoryEnabled`, `memoryTidyUp`; the retired `brain*` switches are read and dropped),
     `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
-    capabilities, secret redaction), `electron/persistence/` (`AtomicSnapshotWriter`,
-    `VersionedSnapshotRepository`), and `electron/git/`.
+    capabilities, secret redaction), `electron/persistence/` (durable file publication, Profile backup/startup
+    recovery and the SQLite Profile under `sqlite/`), and `electron/git/`. `electron/app-paths.ts` is the
+    single map of Profile and per-run paths.
 - `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
   Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
   `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
@@ -162,19 +165,18 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `tests/swarm-view-model.test.mjs`; real-CLI acceptance: `node scripts/swarm-acceptance.mjs`
     (uses CLI quota).
 - `electron/project-brain/` + `electron/project-brain-mcp.ts` — Auto memory, ported 1:1 from Orca's bot memory: no
-  approval queue. Per repository (bound by Git `commonDir` in `projects.json`, shared by every worktree)
-  `<userData>/project-brain/<projectId>/auto/MEMORY.md` (+ `memory/<topic>.md`, `memory/archive.md`, `memory/journal/YYYY-MM.md`), and the
-  person's `<userData>/project-brain/USER_MEMORY.md`. `auto-memory.ts` is the facade; every write goes through `memory-record.ts`
-  (one queue per memory, guarded CAS writes, `removedSince`) and lands as one row in `memory-history.ts` (`<projectId>/auto-history.json`,
-  1000 rows / 90 days, outside the memory folder; a row that had to redact a secret is not undoable). Protected lines
+  approval queue. Per repository (bound by Git `commonDir` in the `memory_projects` table of `app-state.db`, shared by every
+  worktree) `<profile>/memory/<projectId>/MEMORY.md` (+ topic, archive and `journal/YYYY-MM.md` files in that folder), and the
+  person's `<profile>/memory/USER_MEMORY.md`. `auto-memory.ts` is the facade (it requires the Profile's `AppState`); every write goes through `memory-record.ts`
+  (one queue per memory, guarded CAS writes, `removedSince`) and lands as one row in the `memory_history` table (`memory-history.ts` keeps the schemas;
+  1000 rows / 90 days; a row that had to redact a secret is not undoable). Protected lines
   (`memory-line-kinds.ts`: undated, `Rule:/Prefers:/Decided:` or 规则/偏好/决策, standing words incl. Chinese) are never removed by
   `MemoryForget` or a tidy-up. MCP: `MemoryRemember` / `MemoryForget` / `MemoryRead` (descriptions < 1KB) on the Swarm, Workstream and
   `brain` planes; Swarm members only read. `memory-session-sync.ts` is the `BrainPromptLoader`: first 200 lines + USER_MEMORY.md at a
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
   `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
-  History row; 10 failures in a row turn the schedule off. Legacy `brain.json` (v1–v3) is read once, read-only, into the first
-  MEMORY.md (`memory-legacy-import.ts`, marker `legacy-brain-imported.json`) and never written. IPC `memory:*` in
+  History row; 10 failures in a row turn the schedule off. A retired `brain.json` is never read. IPC `memory:*` in
   `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
   (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine}.tsx`,
   `src/lib/memory-panel-model.ts`. Tests: `tests/auto-memory*.test.mjs`; acceptance: `node scripts/project-brain-acceptance.mjs`
@@ -233,6 +235,17 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     out of backups. Person-only `profile-search:*` IPC powers `ProfileSearchDialog`. The shared
     `TimelineJournal` pauses CLI stdout at 8 MiB and resumes at 4 MiB. Run `tests/sqlite-p5.test.mjs`,
     `node scripts/sqlite-p5-bench.mjs` and, after both builds, `node scripts/sqlite-p5-smoke.mjs`.
+  - SQLite P6 (`docs/sqlite-p6.md`). The formal Profile is `<userData>/profiles/default/`; `app-paths.ts`
+    keeps runtime discovery, Chromium session data and launch shims under `<userData>/runtime/`. Retired JSON
+    stores, importers and fallback switches are gone; `scripts/check-architecture.mjs` rejects their return.
+    Production remains Schema v1. `sqlite/upgrade.ts` and `Profile` run future v1→vN steps in order, each in
+    its own transaction after a verified whole-group pre-upgrade backup; an unfinished upgrade can resume or
+    roll back as a group, and a newer Profile is read-only with zero side effects. `profile-startup.ts` and
+    native startup dialogs provide first-start/new-workspace, explicit backup selection, retry, whole-group
+    rollback and diagnostics export without touching legacy paths. The search dialog's 存储 section exposes
+    backup/restore and unknown-outcome reviews through `ProfileBackupSection`. Run `tests/sqlite-p6.test.mjs`;
+    after `npm run build` and `npx electron-builder --win dir --x64 --publish never`, run
+    `node scripts/sqlite-p6-packaged-smoke.mjs` for the real app.asar smoke.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

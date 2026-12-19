@@ -4,7 +4,6 @@ import { ipcMain } from 'electron';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
-import * as settingsMigration from '../dist-electron/settings-migration.js';
 import * as localCli from '../dist-electron/local-cli.js';
 
 test('agent permission IPC denies every sender when no trust callback is configured', async () => {
@@ -58,7 +57,7 @@ test('CLI inventory includes unsupported or uninstalled entries with detection s
   }
 });
 
-test('orchestration settings validation and v2 migration preserve valid preferences', () => {
+test('orchestration settings validation preserves valid preferences', () => {
   assert.equal(typeof settingsIpc.buildOrchestrationSettingsUpdate, 'function');
   const updated = settingsIpc.buildOrchestrationSettingsUpdate({
     swarmAutoTeam: false,
@@ -82,11 +81,4 @@ test('orchestration settings validation and v2 migration preserve valid preferen
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
-
-  const migrated = settingsMigration.migrateSettings({
-    schemaVersion: 2,
-    orchestration: updated.settings,
-  });
-  assert.equal(migrated.changed, false);
-  assert.deepEqual(migrated.settings.orchestration, updated.settings);
 });

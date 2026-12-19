@@ -18,7 +18,7 @@ import {
 import { LocalTerminalSessions } from '../local-terminal-sessions.js';
 import { DaemonTerminalSessions } from '../daemon-terminal-sessions.js';
 import type { Snapshot } from '../terminal-daemon/protocol.js';
-import { getDefaultWorkspaceStateStore } from '../persistence/workspace-state-store.js';
+import { workspaceStateStore } from '../persistence/workspace-state-store.js';
 import { parseFileUriPathParts } from '../terminal-daemon/emulation/osc7-file-uri.js';
 import { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
 import { inspectLinkedFile } from './linked-file-inspection.js';
@@ -473,9 +473,10 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   handleSecure('workspace-state:get', {
     schema: z.object({}).strict(), authorize, authorizeError,
     handler: () => {
-      if (!ctx.userDataDir) return { ok: true, state: null };
+      const store = workspaceStateStore();
+      if (!store) return { ok: true, state: null };
       workspaceReadFailed = true;
-      const raw = getDefaultWorkspaceStateStore(ctx.userDataDir).read();
+      const raw = store.read();
       if (raw === null) {
         workspaceReadFailed = false;
         return { ok: true, state: null };
@@ -494,10 +495,11 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     stateWrite: true,
     schema: workspaceStateSetSchema, authorize, authorizeError,
     handler: async (payload) => {
-      if (!ctx.userDataDir) return { ok: true };
+      const store = workspaceStateStore();
+      if (!store) return { ok: true };
       try {
-        if (workspaceReadFailed) throw new Error('布局读取失败，请恢复原文件并重新打开窗口');
-        return await getDefaultWorkspaceStateStore(ctx.userDataDir).write(payload);
+        if (workspaceReadFailed) throw new Error('布局读取失败，请重新打开窗口');
+        return await store.write(payload);
       } catch (error) {
         console.error('[workspace-state] failed to write:', error);
         throw error;

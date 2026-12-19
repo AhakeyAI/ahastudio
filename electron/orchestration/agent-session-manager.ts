@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { waitForProcessExit } from './agent-session-driver.js';
@@ -14,7 +13,6 @@ import {
   planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
-import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { CodexModelOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
@@ -150,7 +148,6 @@ type MessageInput = {
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
 type SavedInfo = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext' | 'storageError'>
   & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; brainPending?: 'first' | 'compact' };
-type SavedSession = SavedInfo & { timeline: WorkerTimelineSnapshot };
 /** A session row's payload in durable history (its timeline lives in the history tables). */
 type StoredSession = SavedInfo & { hasTurns?: boolean };
 
@@ -247,18 +244,14 @@ export interface AgentSessionManagerDependencies {
   flushOrchestration?: (workstreamId: string, dispatchOrchestrator?: boolean) => Promise<void>;
   /** The Workstream a new or adopted session belongs to when none is given (D1: the active one). */
   defaultWorkstreamId?: () => string | null;
-  /** Pre-Workstream `agent-sessions.json`: read once, only when `storageFile` does not exist yet; never written. */
-  legacyStorageFile?: () => string;
   /**
    * The person's own message started a turn (any session); system wakes and host-composed text
    * never call this. `submittedAt` is when the person submitted it, not when the queue released it.
    */
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
-  /** Where sessions are kept across restarts; omitted keeps them in memory only. Ignored with `history`. */
-  storageFile?: () => string;
   /**
    * Durable conversation history (runtime.db): every session and its full timeline, with no cap on
-   * how many sessions or how much output is kept. Replaces `storageFile` / `legacyStorageFile`.
+   * how many sessions or how much output is kept. Omitted keeps sessions in memory only.
    */
   history?: {
     journal: TimelineJournal;
@@ -296,7 +289,6 @@ function approvalPresentation(request: AgentRuntimeRequest): WorkerTimelineAppro
     ...(request.personOnly ? { personOnly: true } : {}),
   };
 }
-const MAX_SAVED_SESSIONS = 20;
 export const MAX_QUEUED_MESSAGES = 10;
 const MAX_GOAL_OBJECTIVE_CHARS = 2_000;
 
@@ -330,13 +322,10 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
   private readonly openingTerminal = new Set<string>();
-  // Only the latest saved set retains detached archives. Session metadata is always read live.
-  private archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
   private readonly timelineListeners = new Set<(change: WorkerTimelineChange) => void>();
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
   private readonly now: () => number;
-  private readonly writer: AtomicSnapshotWriter | null;
   private readonly journal: TimelineJournal | null;
   private readonly offJournal: (() => void) | null;
   private disposing = false;
@@ -344,13 +333,12 @@ export class AgentSessionManager {
   constructor(private readonly deps: AgentSessionManagerDependencies) {
     this.now = deps.now ?? Date.now;
     this.journal = deps.history?.journal ?? null;
-    this.writer = deps.storageFile && !this.journal ? new AtomicSnapshotWriter(deps.storageFile, { skipUnchanged: true }) : null;
     this.offJournal = this.journal?.subscribe({
       failure: (failure) => this.storageFailed(failure),
       recovered: (ids) => this.storageRecovered(ids),
     }) ?? null;
     if (deps.history) this.loadHistory(deps.history.sessions);
-    else this.load();
+    else this.restoreModels(deps.modelCache?.initial ?? null);
   }
 
   onTimelineChange(listener: (change: WorkerTimelineChange) => void): () => void {
@@ -1608,14 +1596,6 @@ export class AgentSessionManager {
       }
       // The host closes the shared journal after every producer stopped; this only drains our part early.
       await this.journal.flush().catch((error) => console.warn('[agent-sessions] history not saved yet:', error));
-      return;
-    }
-    try {
-      this.writer?.writeSync(() => this.serialize());
-    } finally {
-      this.writer?.close();
-      // A superseded write can still be cleaning up its temp file.
-      await this.writer?.waitForPendingWrite().catch(() => {});
     }
   }
 
@@ -2014,35 +1994,6 @@ export class AgentSessionManager {
     }
   }
 
-  private load(): void {
-    const own = this.deps.storageFile?.();
-    // First start with Workstreams: import the pre-Workstream file read-only (it is never written).
-    const legacy = own && !existsSync(own) ? this.deps.legacyStorageFile?.() : undefined;
-    const importing = Boolean(legacy && existsSync(legacy));
-    const file = importing ? legacy : own;
-    let saved: SavedSession[] = [];
-    let savedModels: Record<string, unknown> | null = this.deps.modelCache?.initial ?? null;
-    if (file && existsSync(file)) try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
-        version?: number; sessions?: SavedSession[]; providerModels?: Record<string, unknown>;
-      };
-      if (parsed.version === 1 && Array.isArray(parsed.sessions)) saved = parsed.sessions;
-      if (!this.deps.modelCache && parsed.version === 1 && parsed.providerModels && typeof parsed.providerModels === 'object' && !Array.isArray(parsed.providerModels)) {
-        savedModels = parsed.providerModels;
-      }
-    } catch (error) {
-      console.warn('[agent-sessions] ignoring unreadable saved sessions:', error);
-    }
-    this.restoreModels(savedModels);
-    for (const entry of saved) {
-      if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
-      const { timeline, brainPending, ...rest } = entry;
-      const session = this.track(this.restoreInfo(rest), timeline);
-      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
-      session.timeline.setMeta({ alive: false });
-    }
-  }
-
   /** Open sessions from durable history; their turns stay in storage until a view asks for them. */
   private loadHistory(rows: readonly TimelineSessionRow[]): void {
     this.restoreModels(this.deps.modelCache?.initial ?? null);
@@ -2102,33 +2053,6 @@ export class AgentSessionManager {
     }
   }
 
-  private serialize(): string {
-    // Workstream Orchestrators are resident: they are always kept, outside the cap on other sessions.
-    const saved = [...this.sessions.values()]
-      .filter((session) => session.info.providerSessionId)
-      .sort((a, b) => b.info.createdAt - a.info.createdAt);
-    const plain = saved.filter((session) => session.info.sessionRole !== 'orchestrator').slice(0, MAX_SAVED_SESSIONS);
-    const archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
-    const sessions: SavedSession[] = saved
-      .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
-      .map(({ info, timeline, brainPending }) => {
-        const {
-          status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
-          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
-          brainContext: _brainContext, storageError: _storageError, ...rest
-        } = info;
-        const cached = this.archives.get(timeline);
-        const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();
-        archives.set(timeline, archive);
-        return { ...rest, timeline: archive, ...(brainPending ? { brainPending } : {}) };
-      });
-    this.archives = archives;
-    return JSON.stringify({
-      version: 1,
-      sessions,
-      ...(!this.deps.modelCache && this.providerModels.size > 0 ? { providerModels: Object.fromEntries(this.providerModels) } : {}),
-    });
-  }
 
   /** The durable row of a session; `key` identifies its content apart from the update time. */
   private sessionRow(session: Session, closedAt?: number): { record: TimelineSessionRecord; key: string } {
@@ -2200,13 +2124,7 @@ export class AgentSessionManager {
   }
 
   private sessionsChanged(): void {
-    if (this.journal) {
-      if (!this.disposing) for (const session of this.sessions.values()) this.recordSession(session);
-    } else if (!this.disposing) {
-      void this.writer?.write(() => this.serialize()).catch((error) => {
-        console.warn('[agent-sessions] failed to save sessions:', error);
-      });
-    }
+    if (this.journal && !this.disposing) for (const session of this.sessions.values()) this.recordSession(session);
     this.notifySessions();
   }
 

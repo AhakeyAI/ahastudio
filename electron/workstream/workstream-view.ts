@@ -1,4 +1,4 @@
-import type { SnapshotPersistenceHealth } from '../persistence/versioned-snapshot-repository.js';
+import type { PersistenceHealth } from '../persistence/persistence-health.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { listSwarmSummaries, type SwarmSummaryView } from '../swarm/swarm-view.js';
 import type { PendingPermissionRequest } from './workstream-agent-runner.js';
@@ -41,7 +41,7 @@ export interface WorkstreamSnapshotView {
   /** Installed headless sub-agent CLIs (targets of a cross-CLI handoff). */
   availableClis: string[];
   readOnly: boolean;
-  persistenceHealth: SnapshotPersistenceHealth | null;
+  persistenceHealth: PersistenceHealth | null;
 }
 
 export function summarizeWorkstream(service: WorkstreamService, workstreamId: string): WorkstreamSummaryCounts {

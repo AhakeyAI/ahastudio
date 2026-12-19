@@ -307,7 +307,6 @@ const api = {
     deleteWorkstream: (opts) => ipcRenderer.invoke('workstream:delete', opts),
     bindRepo: (opts) => ipcRenderer.invoke('workstream:bind-repo', opts),
     unbindRepo: (opts) => ipcRenderer.invoke('workstream:unbind-repo', opts),
-    importLegacy: (opts) => ipcRenderer.invoke('workstream:import-legacy', opts),
     ensureOrchestrator: (opts) => ipcRenderer.invoke('workstream:ensure-orchestrator', opts),
     sendToAgent: (opts) => ipcRenderer.invoke('workstream:send-to-agent', opts),
     interruptAgent: (opts) => ipcRenderer.invoke('workstream:interrupt-agent', opts),

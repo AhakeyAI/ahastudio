@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { writeFileDurableSync } from './durable-file-write.js';
+import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 
 // Whole-group Profile backup (P4, plan §7): one generation holds both standalone SQLite snapshots
 // (made by the worker with `backup()`, integrity-checked and stamped with the restore marker), the
@@ -39,7 +40,8 @@ export interface BackupManifest {
   id: string;
   createdAt: number;
   profileId: string;
-  schemaVersion: 1;
+  /** Schema version of the build that wrote the generation; older generations are upgraded after a restore. */
+  schemaVersion: number;
   /** False when a referenced asset could not be captured consistently; such a generation is not restorable by default. */
   complete: boolean;
   db: Record<typeof DB_FILES[number], string>;
@@ -210,7 +212,7 @@ async function backupOnce(source: BackupSource, opts: CreateBackupOptions): Prom
         const db = {} as BackupManifest['db'];
         for (const name of DB_FILES) db[name] = await digest(join(dbDir, name));
         manifest = {
-          format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: 1,
+          format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: SCHEMA_VERSION,
           complete: missing.length === 0, db, assets, missing,
           checks: { quickCheck: 'ok', foreignKeyCheck: 'ok', references: missing.length === 0 ? 'ok' : 'incomplete' },
           excludes: ['Git worktrees and repositories', 'CLI-owned conversation history', 'search.db and caches'],
@@ -324,7 +326,7 @@ export interface OpenForRestore {
  * live one): the worker validates the snapshot and publishes the databases, then the assets are
  * copied and re-hashed. Returns the prepared directory; `requestRestore` arms the switch.
  */
-export function prepareRestore(input: { generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean }) {
+export function prepareRestore(input: PrepareInput) {
   return withExclusive('restore', () => prepareOnce(input));
 }
 
@@ -338,9 +340,46 @@ async function armedTarget(profilesRoot: string): Promise<string | null> {
   }
 }
 
-async function prepareOnce(input: { generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean }) {
+interface PrepareInput {
+  generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean;
+  /** Startup recovery only (the Profile is closed): first drop a pending restore the next start can never apply. */
+  discardStale?: boolean;
+}
+
+/** The armed restore, or null when none is armed; a marker or prepared copy that cannot be applied throws. */
+async function pendingRestore(profilesRoot: string) {
+  let text: string;
+  try {
+    text = await readFile(join(profilesRoot, PENDING_RESTORE_FILE), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new BackupError('INVALID_BACKUP', `Unreadable pending restore marker: ${(error as Error).message}`);
+  }
+  let marker: { target?: unknown; generation?: unknown };
+  try { marker = JSON.parse(text); } catch { throw new BackupError('INVALID_BACKUP', 'Corrupt pending restore marker'); }
+  if (typeof marker?.target !== 'string' || !/^\.restore-[0-9a-f-]{36}$/.test(marker.target)) {
+    throw new BackupError('INVALID_BACKUP', 'Invalid pending restore marker');
+  }
+  const prepared = join(profilesRoot, marker.target);
+  const exists = Boolean(await lstat(prepared).catch(() => null));
+  if (exists && !(await lstat(join(prepared, 'profile.json')).catch(() => null))) throw new BackupError('INVALID_BACKUP', 'Prepared restore is incomplete');
+  return { target: marker.target, generation: typeof marker.generation === 'string' ? marker.generation : null, prepared, exists };
+}
+
+/** Removes a marker that can never be applied; its prepared copy becomes an orphan that `prepareOnce` removes. */
+async function discardStaleRestore(profilesRoot: string) {
+  try {
+    await pendingRestore(profilesRoot);
+  } catch (error) {
+    if (!(error instanceof BackupError)) throw error;
+    await rm(join(profilesRoot, PENDING_RESTORE_FILE), { force: true });
+  }
+}
+
+async function prepareOnce(input: PrepareInput) {
   const manifest = await verifyBackup(input.generationDir);
   if (!manifest.complete && !input.allowIncomplete) throw new BackupError('INCOMPLETE_BACKUP', 'This generation is incomplete; restoring it needs explicit consent');
+  if (input.discardStale) await discardStaleRestore(input.profilesRoot);
   const armed = await armedTarget(input.profilesRoot);
   if (armed) throw new BackupError('RESTORE_CONFLICT', `A restore is already armed for the next start: ${armed}`);
   // Isolated copies no marker refers to are leftovers of an interrupted preparation (never used): remove them.
@@ -386,20 +425,13 @@ async function latestPreserved(profilesRoot: string, name: string): Promise<stri
  */
 export async function applyPendingRestore(profilesRoot: string, name = 'default', at = Date.now()): Promise<{ applied: boolean; preservedAs: string | null; generation: string | null }> {
   const markerPath = join(profilesRoot, PENDING_RESTORE_FILE);
-  let marker: { target: string; generation: string };
-  try {
-    marker = JSON.parse(await readFile(markerPath, 'utf8'));
-  } catch {
-    return { applied: false, preservedAs: null, generation: null };
-  }
-  if (typeof marker?.target !== 'string' || !/^\.restore-[0-9a-f-]{36}$/.test(marker.target)) {
-    throw new BackupError('INVALID_BACKUP', 'Invalid pending restore marker');
-  }
-  const prepared = join(profilesRoot, marker.target);
+  // Only an absent marker means "nothing armed"; a truncated or unreadable one must stop the start.
+  const pending = await pendingRestore(profilesRoot);
+  if (!pending) return { applied: false, preservedAs: null, generation: null };
+  const { prepared } = pending;
   const live = join(profilesRoot, name);
   let preservedAs: string | null = null;
-  if (await lstat(prepared).catch(() => null)) {
-    if (!(await lstat(join(prepared, 'profile.json')).catch(() => null))) throw new BackupError('INVALID_BACKUP', 'Prepared restore is incomplete');
+  if (pending.exists) {
     if (await lstat(live).catch(() => null)) {
       preservedAs = join(profilesRoot, `${name}.before-restore-${new Date(at).toISOString().replace(/[-:.]/g, '')}`);
       await rename(live, preservedAs);
@@ -412,5 +444,5 @@ export async function applyPendingRestore(profilesRoot: string, name = 'default'
     await rename(join(previous, 'backups'), join(live, 'backups'));
   }
   await rm(markerPath, { force: true });
-  return { applied: true, preservedAs, generation: marker.generation };
+  return { applied: true, preservedAs, generation: pending.generation };
 }

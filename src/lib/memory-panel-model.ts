@@ -3,7 +3,7 @@
 // See THIRD_PARTY_NOTICES.md. How the memory panel words facts, History rows, receipts and tidy-ups.
 import type { MemoryHistoryRow, MemoryLineChange, MemoryTidyUpSummary } from '../types';
 
-export type MemoryHistoryKind = 'tidy-up' | 'undo' | 'edit' | 'forget' | 'add' | 'import';
+export type MemoryHistoryKind = 'tidy-up' | 'undo' | 'edit' | 'forget' | 'add';
 
 const DATED = /^\s*[-*]\s+(?:\d{4}-\d{2}-\d{2}(?:\s*[:\u2013\u2014-]\s*|\s+))?/;
 const SOURCE = ' · from: ';
@@ -22,7 +22,6 @@ export function memoryHistoryLine({ line }: MemoryLineChange): string {
 
 export function memoryHistoryKind({ by, change }: Pick<MemoryHistoryRow, 'by' | 'change'>): MemoryHistoryKind {
   if (by.kind === 'tidy-up') return 'tidy-up';
-  if (by.kind === 'import') return 'import';
   if (by.kind === 'undo' || by.kind === 'kept') return 'undo';
   if (change.added.length > 0 && change.removed.length > 0) return 'edit';
   return change.removed.length > 0 ? 'forget' : 'add';
@@ -31,7 +30,6 @@ export function memoryHistoryKind({ by, change }: Pick<MemoryHistoryRow, 'by' | 
 export function memoryHistorySummary({ by, change }: Pick<MemoryHistoryRow, 'by' | 'change'>): string {
   const { added, removed } = change;
   if (by.kind === 'tidy-up') return `整理了 ${added.length + removed.length} 行`;
-  if (by.kind === 'import') return `从旧项目记忆导入 ${added.length} 条`;
   if (by.kind === 'kept') return added.length === 1 ? '保留了被另一会话覆盖的一行' : `保留了被其他会话覆盖的 ${added.length} 行`;
   if (by.kind === 'undo') return `撤回了 ${added.length + removed.length} 处修改`;
   if (added.length === 1 && removed.length <= 1) {
@@ -53,7 +51,6 @@ export function memoryHistoryAuthor(row: Pick<MemoryHistoryRow, 'by' | 'chat' | 
       case 'agent': return `模型，在${named}`;
       case 'undo': return '撤回';
       case 'tidy-up': return '定期整理 · 撤回会还原它对 MEMORY.md 的全部修改';
-      case 'import': return '旧项目记忆（brain.json）';
     }
   })();
   return row.undoable ? author : `${author} · 含敏感值，不能撤回`;

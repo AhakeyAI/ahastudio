@@ -1,22 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { tmpdir } from 'node:os'
-import { AutoMemory, USER_MEMORY_KEY, LEGACY_IMPORT_MARKER } from '../dist-electron/project-brain/auto-memory.js'
+import { AutoMemory, USER_MEMORY_KEY } from '../dist-electron/project-brain/auto-memory.js'
 import { addMemoryFact, applyMemoryChange, memoryChange, parseMemoryFacts } from '../dist-electron/project-brain/memory-lines.js'
 import { isProtectedMemoryFact } from '../dist-electron/project-brain/memory-line-kinds.js'
-import { createMemoryHistory } from '../dist-electron/project-brain/memory-history.js'
 import { linesToKeepOut, readdGuard } from '../dist-electron/project-brain/memory-readd-guard.js'
-import { USER_LAYER_ID } from '../dist-electron/project-brain/memory-legacy-import.js'
+import { memoryProfile } from './helpers/memory-profile.mjs'
 
 const PROJECT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 
-function fixture(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'aha-auto-memory-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+async function fixture(t, options = {}) {
+  const { root, database } = await memoryProfile(t, 'aha-auto-memory-')
   let now = Date.parse('2026-12-15T10:00:00')
-  const memory = new AutoMemory(root, { now: () => now, secrets: () => ['runtime-credential-xyz'], ...options })
+  const memory = new AutoMemory(root, { database, now: () => now, secrets: () => ['runtime-credential-xyz'], ...options })
   return { root, memory, file: memory.paths(PROJECT).file, advance: ms => { now += ms }, now: () => now }
 }
 
@@ -52,7 +50,7 @@ test('a forged source separator in a fact is defused and the source mark stays t
 })
 
 test('first use creates MEMORY.md; quick add dedupes; agents cannot forget protected lines; the person can', async t => {
-  const { memory, file } = fixture(t)
+  const { memory, file } = await fixture(t)
   await memory.quickAdd(PROJECT, 'Rule: 禁止宿主自动合并', { dated: false })
   const first = await memory.quickAdd(PROJECT, 'Lesson: run typecheck before push')
   assert.equal(first.stated, false)
@@ -64,7 +62,7 @@ test('first use creates MEMORY.md; quick add dedupes; agents cannot forget prote
 })
 
 test('concurrent changes are serialized and a write made outside in between is kept (guarded CAS)', async t => {
-  const { memory, file } = fixture(t)
+  const { memory, file } = await fixture(t)
   await memory.ensure(PROJECT)
   await Promise.all(Array.from({ length: 12 }, (_, i) => memory.quickAdd(PROJECT, `Fact: parallel ${i}`)))
   writeFileSync(file, readFileSync(file, 'utf8').replace('# MEMORY\n', '# MEMORY\n- edited outside by hand\n'))
@@ -76,7 +74,7 @@ test('concurrent changes are serialized and a write made outside in between is k
 })
 
 test('undo puts back exactly what a row changed and never overrides a later change', async t => {
-  const { memory, file } = fixture(t)
+  const { memory, file } = await fixture(t)
   await memory.quickAdd(PROJECT, 'Fact: alpha')
   await memory.quickAdd(PROJECT, 'Fact: beta')
   let [fact] = (await memory.read(PROJECT)).facts.filter(f => f.text === 'Fact: alpha')
@@ -95,7 +93,7 @@ test('undo puts back exactly what a row changed and never overrides a later chan
 })
 
 test('credentials are refused on write; a history row that had to redact one cannot be undone', async t => {
-  const { memory, file } = fixture(t)
+  const { memory, file } = await fixture(t)
   await assert.rejects(memory.quickAdd(PROJECT, 'deploy token ghp_abcdefghijklmnopqrstuvwxyz0123'), /memory_credential_rejected/)
   await assert.rejects(memory.remember(PROJECT, 's1', 'key is runtime-credential-xyz'), /memory_credential_rejected/)
   // A secret pasted straight into the file by an editor is redacted in history and marked not undoable.
@@ -106,27 +104,10 @@ test('credentials are refused on write; a history row that had to redact one can
   assert.equal(row.undoable, false)
   assert.ok(!JSON.stringify(row).includes('sk-abcdefghijklmnopqrstuvwxyz'))
   await assert.rejects(memory.undo(PROJECT, row.id), /memory_undo_refused/)
-  assert.ok(!readFileSync(memory.paths(PROJECT).history, 'utf8').includes('sk-abcdef'))
-})
-
-test('history keeps at most 1000 rows and drops rows older than 90 days', async () => {
-  let now = 0
-  let stored = null
-  const io = { read: async () => stored, write: async (_k, text) => { stored = text } }
-  const history = createMemoryHistory(io, { now: () => now })
-  const change = i => ({ added: [{ line: `- f${i}`, after: null }], removed: [] })
-  for (let i = 0; i < 1005; i++) await history.append('k', { kind: 'person' }, change(i))
-  let rows = await history.list('k')
-  assert.equal(rows.length, 1000)
-  assert.equal(rows[0].change.added[0].line, '- f1004')
-  now = 91 * 24 * 60 * 60 * 1000
-  await history.append('k', { kind: 'person' }, change('new'))
-  rows = await history.list('k')
-  assert.deepEqual(rows.map(r => r.change.added[0].line), ['- fnew'])
 })
 
 test('readd guard: a line a tidy-up moved out within 14 days is archived first, then kept out', async t => {
-  const { memory, root, now, advance } = fixture(t)
+  const { memory, root, now, advance } = await fixture(t)
   const line = '- 2026-12-01 Fact: PR #4417 waiting on review'
   const rows = [{ id: 'r', at: now(), by: { kind: 'tidy-up' }, change: { added: [], removed: [{ line, after: null }] }, undoable: true }]
   assert.deepEqual(linesToKeepOut([line], rows, '', now()), [line])
@@ -148,49 +129,8 @@ test('applyMemoryChange puts a removed fact back after the line it followed', ()
   assert.equal(applyMemoryChange(after, { added: lost, removed: [] }), before)
 })
 
-test('legacy brain.json is imported once into MEMORY.md and USER_MEMORY.md and never modified', async t => {
-  const { root, memory, file } = fixture(t)
-  const entry = (over) => ({ id: over.id, revision: 1, status: 'confirmed', kind: 'decision', title: 't', body: 'b',
-    hardConstraint: false, createdAt: 1, revisedAt: Date.parse('2026-03-02T10:00:00'), confirmedAt: Date.parse('2026-03-02T10:00:00'), ...over })
-  const legacy = {
-    version: 1, projectId: PROJECT, revision: 5, isolated: false, proposals: [],
-    entries: [
-      entry({ id: 'e1', title: 'D7', body: '禁止宿主自动合并', hardConstraint: true }),
-      entry({ id: 'e2', title: 'Use zod', body: 'for all IPC' }),
-      entry({ id: 'e3', title: 'old', status: 'superseded' }), entry({ id: 'e3', revision: 2, title: 'new wording', body: '' }),
-      entry({ id: 'e4', title: 'pending one', status: 'pending' }),
-      entry({ id: 'e5', title: 'secret', body: 'token=ghp_abcdefghijklmnopqrstuvwxyz0123' }),
-    ],
-  }
-  mkdirSync(join(root, PROJECT), { recursive: true })
-  const brain = join(root, PROJECT, 'brain.json')
-  const bytes = JSON.stringify(legacy)
-  writeFileSync(brain, bytes)
-  mkdirSync(join(root, USER_LAYER_ID), { recursive: true })
-  writeFileSync(join(root, USER_LAYER_ID, 'brain.json'), JSON.stringify({ ...legacy, projectId: USER_LAYER_ID,
-    entries: [entry({ id: 'u1', kind: 'preference', title: '回复用中文', body: '' })] }))
-
-  const { facts } = await memory.read(PROJECT)
-  assert.deepEqual(facts.map(f => [f.date, f.text]), [
-    [null, 'Rule: D7 — 禁止宿主自动合并'],
-    ['2026-03-02', 'Decided: Use zod — for all IPC'],
-    ['2026-03-02', 'Decided: new wording'],
-  ])
-  assert.equal(readFileSync(brain, 'utf8'), bytes)
-  assert.ok(existsSync(join(root, PROJECT, LEGACY_IMPORT_MARKER)))
-  assert.equal((await memory.history(PROJECT))[0].by.kind, 'import')
-  const user = await memory.read(USER_MEMORY_KEY)
-  assert.deepEqual(user.facts.map(f => f.text), ['Prefers: 回复用中文'])
-
-  // Deleting MEMORY.md never imports again.
-  rmSync(file)
-  const fresh = new AutoMemory(root, { now: () => Date.now() })
-  assert.deepEqual((await fresh.read(PROJECT)).facts, [])
-  assert.equal(readFileSync(brain, 'utf8'), bytes)
-})
-
 test('remember writes topic details to memory/<topic>.md, and search finds them with Han text', async t => {
-  const { memory } = fixture(t)
+  const { memory } = await fixture(t)
   await memory.remember(PROJECT, 's1', 'Windows 删除工作树前先 rmdir node_modules', 'windows')
   await assert.rejects(memory.remember(PROJECT, 's1', 'x', '../escape'), /memory_topic_invalid/)
   await assert.rejects(memory.remember(PROJECT, 's1', 'x', 'archive'), /memory_topic_invalid/)
@@ -200,7 +140,7 @@ test('remember writes topic details to memory/<topic>.md, and search finds them 
 })
 
 test('an agent cannot forget a protected line by spelling it with a source mark or a dated prefix', async t => {
-  const { memory, file } = fixture(t)
+  const { memory, file } = await fixture(t)
   await memory.quickAdd(PROJECT, 'Rule: D7 禁止宿主自动合并', { dated: false })
   await memory.quickAdd(PROJECT, 'Prefers: 中文回复')
   const before = readFileSync(file, 'utf8')
@@ -212,11 +152,10 @@ test('an agent cannot forget a protected line by spelling it with a source mark 
 })
 
 test('a re-added line is kept out only once the archive took it; the person\'s layer takes no topic files', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'aha-auto-memory-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { root, database } = await memoryProfile(t, 'aha-auto-memory-')
   const { nodeMemoryFilesystem } = await import('../dist-electron/project-brain/memory-fs.js')
-  const fs = { ...nodeMemoryFilesystem, makeDirectory: async path => { if (path.endsWith('memory')) throw new Error('disk full'); return nodeMemoryFilesystem.makeDirectory(path) } }
-  const memory = new AutoMemory(root, { fs })
+  const fs = { ...nodeMemoryFilesystem, makeDirectory: async path => { if (path.endsWith(`${PROJECT}${sep}memory`)) throw new Error('disk full'); return nodeMemoryFilesystem.makeDirectory(path) } }
+  const memory = new AutoMemory(root, { database, fs })
   await memory.ensure(PROJECT)
   const line = `- ${new Date().toISOString().slice(0, 10)} Fact: PR #4417 waiting on review`
   memory.record.noted(PROJECT, { kind: 'tidy-up' }, { added: [], removed: [{ line, after: null }] })
@@ -227,7 +166,7 @@ test('a re-added line is kept out only once the archive took it; the person\'s l
 })
 
 test('rollover briefing keeps the full 16 KB budget and delivery.report lists only loaded files', async t => {
-  const { root, memory } = fixture(t)
+  const { root, memory } = await fixture(t)
   const { MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
   const projects = { bind: async () => PROJECT }
   const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
@@ -271,7 +210,6 @@ test('AgentSessionManager skips brainPrompt on ordinary follow-up turns while de
   )
   const manager = new AgentSessionManager({
     brainPrompt,
-    storageFile: () => join(root, 'sessions.json'),
     launch: (_id, _cwd, events) => {
       let alive = false
       return {
@@ -314,7 +252,7 @@ function assertBalancedFences(text) {
 }
 
 test('P1-1: oversized project MEMORY.md never drops USER_MEMORY.md, closes all fences, and reports actual loaded lines', async t => {
-  const { root, memory } = fixture(t)
+  const { root, memory } = await fixture(t)
   const { BRIEFING_LIMIT, MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
   const projects = { bind: async () => PROJECT }
   const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
@@ -335,7 +273,7 @@ test('P1-1: oversized project MEMORY.md never drops USER_MEMORY.md, closes all f
 })
 
 test('P1-2: incremental sync (correction) enforces the 16 KiB budget on 90+ KB outside edits and keeps fences intact', async t => {
-  const { root, memory, file } = fixture(t)
+  const { root, memory, file } = await fixture(t)
   const { BRIEFING_LIMIT, MemorySessionSync } = await import('../dist-electron/project-brain/memory-session-sync.js')
   const projects = { bind: async () => PROJECT }
   const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => root })
@@ -365,41 +303,4 @@ test('P1-2: incremental sync (correction) enforces the 16 KiB budget on 90+ KB o
     assert.ok(Buffer.byteLength(corr2.text, 'utf8') <= BRIEFING_LIMIT)
     assertBalancedFences(corr2.text)
   }
-})
-
-test('P1-3: broken legacy brain.json retries import after repair without losing facts added meanwhile', async t => {
-  const { root, memory, file } = fixture(t)
-  mkdirSync(join(root, PROJECT), { recursive: true })
-  const brain = join(root, PROJECT, 'brain.json')
-  writeFileSync(brain, '{ broken json', 'utf8')
-
-  // First startup: brain.json is temporarily unreadable/invalid -> empty MEMORY.md created, NO marker written.
-  assert.deepEqual((await memory.read(PROJECT)).facts, [])
-  assert.equal(existsSync(file), true)
-  assert.equal(existsSync(join(root, PROJECT, LEGACY_IMPORT_MARKER)), false)
-
-  // User adds a new fact before repairing brain.json.
-  await memory.quickAdd(PROJECT, 'Fact: 修复前新增的事实')
-
-  // Repair brain.json and simulate restart with a fresh AutoMemory instance.
-  writeFileSync(brain, JSON.stringify({
-    version: 1, projectId: PROJECT, revision: 2, isolated: false, proposals: [],
-    entries: [
-      { id: 'e1', revision: 1, status: 'confirmed', kind: 'decision', title: 'D7', body: '禁止自动合并', hardConstraint: true, createdAt: 1, revisedAt: 1, confirmedAt: 1 },
-      { id: 'e2', revision: 1, status: 'confirmed', kind: 'preference', title: '使用 pnpm', body: '', hardConstraint: false, createdAt: 1, revisedAt: Date.parse('2026-03-02T10:00:00'), confirmedAt: Date.parse('2026-03-02T10:00:00') },
-    ],
-  }), 'utf8')
-
-  const restarted = new AutoMemory(root, { now: () => Date.parse('2026-12-16T10:00:00') })
-  const { facts } = await restarted.read(PROJECT)
-  assert.ok(facts.some(f => f.text === 'Fact: 修复前新增的事实'))
-  assert.ok(facts.some(f => f.text === 'Rule: D7 — 禁止自动合并'))
-  assert.ok(facts.some(f => f.text === 'Prefers: 使用 pnpm'))
-  assert.equal(existsSync(join(root, PROJECT, LEGACY_IMPORT_MARKER)), true)
-  assert.equal((await restarted.history(PROJECT))[0].by.kind, 'import')
-
-  // Once marked imported, deleting MEMORY.md still never re-imports.
-  rmSync(file)
-  const third = new AutoMemory(root, { now: () => Date.parse('2026-12-16T11:00:00') })
-  assert.deepEqual((await third.read(PROJECT)).facts, [])
 })

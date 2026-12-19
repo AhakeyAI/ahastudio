@@ -310,7 +310,9 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   await orch.call('CreateTask', { title: 'Fix with recovery', repoId: ws.primaryRepoId });
   const spawnedFixer = await orch.call('SpawnAgent', { handle: 'fixer', cli: 'codex', taskId: 'TASK-3', brief: 'fix' });
   const fixerWorktree = spawnedFixer.worktreePath;
-  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.status === 'running', { label: 'fixer running' });
+  // Interrupt mid-turn (after its first write), not in the dispatch window behind the durable `running`.
+  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.status === 'running'
+    && existsSync(join(fixerWorktree, 'fix.js')), { label: 'fixer running' });
   await orch.call('InterruptAgent', { sessionId: 'fixer', force: true });
   assert.equal(store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.lastOutcomeUnknown, true);
 

@@ -396,7 +396,6 @@ test('P0-6: AgentSessionManager.wakeSession relaunches when a mid-turn permissio
 
   let activeDriver = null;
   const manager = new AgentSessionManager({
-    workstreamsEnabled: () => true,
     workstreamInstructions: () => 'orchestrator rules',
     launch: (_id, _cwd, events, options) => {
       launches.push(options);

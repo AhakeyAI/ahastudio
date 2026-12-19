@@ -4,7 +4,6 @@
 // and one across the host, never while the machine sleeps. The reply is checked and written through
 // the memory record, memory/ files first, as one History row whose Undo puts MEMORY.md back. Ten
 // failures in a row turn the schedule off for that project until the person turns it on again.
-import { join } from 'node:path'
 import { z } from 'zod'
 import type { AutoMemory } from './auto-memory.js'
 import { memoryDate } from './memory-lines.js'
@@ -15,7 +14,6 @@ import {
   type TidyUpSummary,
 } from './tidy-up.js'
 
-const MAX_RUNS = 30
 
 export interface TidyUpRunnerDeps {
   memory: AutoMemory
@@ -54,26 +52,15 @@ export class TidyUpRunner {
     this.now = deps.now ?? Date.now
   }
 
-  private statePath(key: string) { return join(this.deps.memory.paths(key).folder, '..', 'tidy-up-state.json') }
-
   async state(key: string): Promise<TidyUpState> {
-    const db = this.deps.memory.database
-    if (db) return tidyUpState.parse((await db.readTidy(key)).state)
-    const text = await this.deps.memory.fs.readText(this.statePath(key)).catch(() => null)
-    if (!text) return { runs: [] }
-    try { return tidyUpState.parse(JSON.parse(text)) } catch { return { runs: [] } }
+    return tidyUpState.parse((await this.deps.memory.database.readTidy(key)).state)
   }
 
   private async update(key: string, next: (state: TidyUpState) => TidyUpState) {
     const db = this.deps.memory.database
     const write = this.updates.then(async () => {
-      if (db) {
-        const { state, revision } = await db.readTidy(key)
-        await db.saveTidy({ scope: key, revision, state: next(tidyUpState.parse(state)) })
-      } else {
-        const state = next(await this.state(key))
-        await this.deps.memory.fs.writeText(this.statePath(key), JSON.stringify({ ...state, runs: state.runs.slice(-MAX_RUNS) }))
-      }
+      const { state, revision } = await db.readTidy(key)
+      await db.saveTidy({ scope: key, revision, state: next(tidyUpState.parse(state)) })
     })
     this.updates = write.catch(() => undefined)
     await write

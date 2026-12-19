@@ -14,6 +14,7 @@ import {
   computeContextUsage, contextOccupancy, contextUsageFromSample, resolveModelContextWindow,
 } from '../dist-electron/orchestration/context-watermark.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import {
   buildWorkstreamRolloverHeader, rolloverDisplayPrompt, truncateUtf8, WORKSTREAM_ROLLOVER_HEADER_MAX_BYTES, WorkstreamRolloverController,
@@ -295,7 +296,6 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
       );
     },
     workstreamInstructions: (_id, wsId) => `[workstream ${wsId}]`,
-    storageFile: () => join(dir, 'agent-sessions.json'),
     onPersonTurn: (id, at) => personTurns.push({ id, at }),
     onSessionIdle: (id) => idles.push(id),
     ...deps,
@@ -320,7 +320,8 @@ function managerHarness(t, { window = 1000, deps = {} } = {}) {
 const orchestrator = (manager) => manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_w3a01', sessionRole: 'orchestrator' });
 
 test('manager: Codex last-call usage + modelContextWindow becomes runtime-only contextUsage (never persisted)', async (t) => {
-  const h = managerHarness(t, { window: 20 });
+  const store = await sessionHistory();
+  const h = managerHarness(t, { window: 20, deps: await store.start() });
   const session = await orchestrator(h.manager);
   assert.equal(h.info(session.id).contextUsage, null);
   assert.equal((await h.manager.send(session.id, { text: 'hello' })).status, 'accepted');
@@ -334,9 +335,10 @@ test('manager: Codex last-call usage + modelContextWindow becomes runtime-only c
   assert.equal(state.idle, true);
   assert.equal(state.supportsCompact, true);
   assert.equal(state.regularTurns, 1);
-  await waitFor(() => existsSync(join(h.dir, 'agent-sessions.json')), { label: 'saved' });
   await h.manager.dispose();
-  assert.doesNotMatch(readFileSync(join(h.dir, 'agent-sessions.json'), 'utf8'), /contextUsage|usedTokens/);
+  const saved = (await store.start()).history.sessions;
+  assert.equal(saved.length, 1);
+  assert.doesNotMatch(JSON.stringify(saved), /contextUsage|usedTokens/);
 });
 
 test('manager: an armed briefing prefixes the next provider prompt once; the timeline shows only the person text', async (t) => {
