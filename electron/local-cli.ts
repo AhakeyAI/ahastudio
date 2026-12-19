@@ -3,11 +3,11 @@
 import { homedir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
-import { augmentedPath, resolveBinaryFromPath } from './bin-resolve.js';
+import { LOCAL_CLI_IDS, LOCAL_TOOLS, type LocalCliId } from './local-tools/catalog.js';
+import { localTools, requireMcpNode } from './local-tools/service.js';
 import { resolveDefaultShell } from './pty-host.js';
 
-export const LOCAL_CLI_IDS = ['codex', 'claude', 'opencode', 'qoder', 'kimi', 'qwen', 'pi', 'antigravity', 'grok', 'gemini'] as const;
-export type LocalCliId = typeof LOCAL_CLI_IDS[number];
+export { LOCAL_CLI_IDS, type LocalCliId };
 export const ORCHESTRATION_CLI_IDS = LOCAL_CLI_IDS;
 export type OrchestrationCliId = typeof ORCHESTRATION_CLI_IDS[number];
 export const LOCAL_SHELL_IDS = ['default', 'pwsh', 'powershell', 'cmd', 'git-bash'] as const;
@@ -28,28 +28,14 @@ export interface ResolveMcpLaunchArgsOptions {
   enabled?: boolean;
 }
 
-const ALL_COMMANDS: Record<OrchestrationCliId, { label: string; command: string }> = {
-  codex: { label: 'Codex', command: 'codex' },
-  claude: { label: 'Claude Code', command: 'claude' },
-  gemini: { label: 'Gemini CLI', command: 'gemini' },
-  opencode: { label: 'OpenCode', command: 'opencode' },
-  qoder: { label: 'Qoder CLI', command: 'qodercli' },
-  kimi: { label: 'Kimi', command: 'kimi' },
-  qwen: { label: 'Qwen Code', command: 'qwen' },
-  pi: { label: 'Pi', command: 'pi' },
-  antigravity: { label: 'Antigravity', command: 'agy' },
-  grok: { label: 'Grok', command: 'grok' },
-};
-
 export function isOrchestrationCliId(value: string): value is OrchestrationCliId {
   return (ORCHESTRATION_CLI_IDS as readonly string[]).includes(value);
 }
 
 export function listLocalCliInventory(): LocalCliInventoryEntry[] {
   return LOCAL_CLI_IDS.map((id) => {
-    const entry = ALL_COMMANDS[id];
-    const binaryPath = resolveBinaryFromPath(entry.command);
-    return { id, ...entry, binaryPath, installed: binaryPath !== null };
+    const { label, command, path: binaryPath } = localTools.get(id);
+    return { id, label, command, binaryPath, installed: binaryPath !== null };
   });
 }
 
@@ -75,7 +61,7 @@ export function resolveMcpLaunchArgs(
   if (cliId === 'codex') {
     const serverPath = opts?.mcpServerPath?.trim();
     if (!serverPath) return [];
-    const nodeCommand = opts?.nodeCommand?.trim() || 'node';
+    const nodeCommand = opts?.nodeCommand?.trim() || requireMcpNode();
     const normalizedServerPath = serverPath.replace(/\\/g, '/');
     return [
       '-c',
@@ -91,9 +77,8 @@ export function resolveMcpLaunchArgs(
 
 export function listLocalClis() {
   return LOCAL_CLI_IDS.flatMap((id) => {
-    const entry = ALL_COMMANDS[id];
-    const binaryPath = resolveBinaryFromPath(entry.command);
-    return binaryPath ? [{ id, ...entry, binaryPath }] : [];
+    const { label, command, path: binaryPath } = localTools.get(id);
+    return binaryPath ? [{ id, label, command, binaryPath }] : [];
   });
 }
 
@@ -102,10 +87,10 @@ export function listLocalShells() {
   const entries = [{ id: 'default', label: `默认终端 · ${basename(defaultPath).replace(/\.exe$/i, '')}`, command: 'shell', binaryPath: defaultPath }];
   if (process.platform !== 'win32') return entries;
   for (const [id, label] of [['pwsh', 'PowerShell 7'], ['powershell', 'Windows PowerShell'], ['cmd', '命令提示符']] as const) {
-    const binaryPath = resolveBinaryFromPath(id);
+    const binaryPath = localTools.findProgram(id);
     if (binaryPath) entries.push({ id, label, command: id, binaryPath });
   }
-  const git = resolveBinaryFromPath('git');
+  const git = localTools.gitPath();
   const gitBash = [
     ...(git ? [join(dirname(git), '..', 'bin', 'bash.exe')] : []),
     join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe'),
@@ -218,15 +203,18 @@ export function resolveLocalTerminal(
   extraArgs?: readonly string[],
   options?: { appearance?: 'light' | 'dark' },
 ) {
-  const file = cliId ? resolveBinaryFromPath(ALL_COMMANDS[cliId].command)
+  const cli = cliId ? localTools.get(cliId, { fresh: true }) : null;
+  // A missing chosen program is reported as such; the terminal never falls back to another copy on PATH.
+  if (cli?.problem === 'chosen-missing') throw new Error(cli.problemText ?? `你选择的 ${LOCAL_TOOLS[cli.id].label} 程序已不存在。`);
+  const file = cli ? cli.path
     : shellId === 'default' ? resolveDefaultShell() : listLocalShells().find((shell) => shell.id === shellId)?.binaryPath;
-  if (!file) throw new Error(`未找到本机 ${cliId ? ALL_COMMANDS[cliId].label : 'Shell'}，请检查安装和 PATH 后重试。`);
+  if (!file) throw new Error(`未找到本机 ${cliId ? LOCAL_TOOLS[cliId].label : 'Shell'}，请检查安装和 PATH 后重试。`);
   const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (k.toUpperCase() !== 'PATH' && v !== undefined) env[k] = v;
   }
-  env[pathKey] = augmentedPath();
+  env[pathKey] = localTools.augmentedPath();
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
   if (options?.appearance) {

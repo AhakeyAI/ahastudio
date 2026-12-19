@@ -25,6 +25,8 @@ export function appPaths(userData: string) {
     hookEndpoint: join(runtime, 'agent-hook-endpoint.json'),
     terminalDaemon: join(runtime, 'terminal-daemon'),
     agentRuntime: join(runtime, 'agent-runtime'),
+    /** Programs the person chose in Settings (CLI, Node.js, Git); a per-machine choice, not Profile data. */
+    localTools: join(runtime, 'local-tools.json'),
   };
 }
 

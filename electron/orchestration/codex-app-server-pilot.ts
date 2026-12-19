@@ -1,11 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
 import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { localTools, requireMcpNode } from '../local-tools/service.js';
 import { appClientInfo } from '../app-identity.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
@@ -414,24 +412,22 @@ export function launchCodexPilot(options: {
   };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
-  const codex = resolveBinaryFromPath('codex');
-  if (!codex) throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
-  const wrapper = /\.(cmd|bat)$/i.test(codex);
-  const node = wrapper || options.mcp ? resolveBinaryFromPath('node') : null;
-  if ((wrapper || options.mcp) && !node) throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
-  const entry = join(dirname(codex), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-  if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
+  const codex = localTools.get('codex', { fresh: true });
+  if (codex.problem === 'not-found') throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
+  if (codex.problem === 'node-missing') throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
+  if (!codex.launch) throw new Error(codex.problemText ?? '无法启动 Codex');
+  const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];
   }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ASAR;
   Object.assign(env, options.env);
-  const executable = wrapper ? node! : codex;
-  const argv = wrapper ? [entry, ...args] : args;
+  const executable = codex.launch.file;
+  const argv = [...codex.launch.args, ...args];
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));

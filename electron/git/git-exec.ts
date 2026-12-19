@@ -3,7 +3,8 @@ import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
 import { execFile, spawn } from 'node:child_process';
 import { killProcessTree, markProcessGroupLeader, SPAWN_AGENT_PROCESS_GROUP } from '../agent-drivers/process-tree.js';
 import { basename, join, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { augmentedPath } from '../bin-resolve.js';
+import { localTools } from '../local-tools/service.js';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -11,13 +12,9 @@ const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const WINDOWS_DEVICE_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
 const WINDOWS_DRIVE_ABS_RE = /^[a-zA-Z]:[\\/]/;
 
-let cachedGitBinary: string | null | undefined;
-
-function getGitBinary(): string {
-  if (cachedGitBinary === undefined) {
-    cachedGitBinary = resolveBinaryFromPath('git');
-  }
-  return cachedGitBinary ?? 'git';
+/** The Git program every host Git command runs (a program the person chose wins). */
+export function gitBinary(): string {
+  return localTools.requireRuntimePath('git');
 }
 
 export function hasWindowsReservedDeviceSegment(candidate: string): boolean {
@@ -62,9 +59,9 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
   const network = ['fetch', 'pull', 'push', 'ls-remote'].includes(args[0]);
   const timeoutMs = opts.timeoutMs ?? (network ? 120_000 : args[0] === 'commit' ? 60_000 : DEFAULT_TIMEOUT_MS);
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-  const gitBin = getGitBinary();
 
   return new Promise((resolvePromise, rejectPromise) => {
+    const gitBin = gitBinary();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: augmentedPath(),
@@ -178,8 +175,8 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
 }
 
 const probes = new Map<string, Promise<{ version: string; mergeTree: boolean }>>();
-export function gitCapabilities(cwd: string) {
-  const bin = getGitBinary();
+export async function gitCapabilities(cwd: string) {
+  const bin = gitBinary();
   let probe = probes.get(bin);
   if (!probe) {
     probe = Promise.all([['--version'], ['merge-tree', '-h']].map(args => runGitCommand(args, { cwd, readOnly: true })))

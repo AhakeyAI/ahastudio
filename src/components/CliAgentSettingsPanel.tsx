@@ -1,7 +1,8 @@
 import { RotateCw } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import type {
   LocalCliInventoryEntry,
+  LocalToolSummary,
   OrchestrationSettings,
   OrchestrationSettingsPatch,
 } from '../types';
@@ -17,8 +18,65 @@ import { SpinnerFrame } from './ui';
  * publication / verification settings are retired with the runtime (W4b / ADR D7): the host
  * never verifies, merges, or publishes, so there is nothing left to configure for it.
  */
+function toolStatus(tool: LocalToolSummary): { text: string; ok: boolean } {
+  if (tool.problem === 'chosen-missing') return { text: '所选程序不存在', ok: false };
+  if (tool.problem === 'not-found') return { text: '未找到', ok: false };
+  if (tool.problem) return { text: '无法启动', ok: false };
+  return { text: '可用', ok: true };
+}
+
+function LocalToolRow({
+  tool,
+  busy,
+  onChoose,
+  onReset,
+  children,
+}: {
+  tool: LocalToolSummary;
+  busy: boolean;
+  onChoose: () => void;
+  onReset: () => void;
+  children?: ReactNode;
+}) {
+  const status = toolStatus(tool);
+  const shownPath = tool.path ?? tool.chosenPath;
+  return (
+    <div className="settings-cli-row" data-tool-id={tool.id}>
+      <div className="settings-cli-row-header">
+        <div className="settings-cli-info">
+          <div className="settings-cli-name">
+            <strong>{tool.label}</strong>
+            <span className={status.ok ? 'settings-status is-ok' : 'settings-status'}>{status.text}</span>
+            {(tool.source === 'chosen' || tool.path) && (
+              <span className="settings-tool-source">{tool.source === 'chosen' ? '你选择的' : '自动找到'}</span>
+            )}
+          </div>
+          <div className="settings-path" title={shownPath ?? tool.command}>
+            {shownPath ?? `命令：${tool.command}`}
+          </div>
+          {tool.problemText && <div className="settings-tool-problem">{tool.problemText}</div>}
+        </div>
+        <div className="settings-cli-controls">
+          <button type="button" className="settings-button" disabled={busy} onClick={onChoose}>
+            选择程序
+          </button>
+          {tool.source === 'chosen' && (
+            <button type="button" className="settings-button" disabled={busy} onClick={onReset}>
+              恢复自动查找
+            </button>
+          )}
+        </div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 export function CliAgentSettingsPanel() {
   const orchApi = window.vibeMeet.orchestrationSettings;
+  const toolsApi = window.vibeMeet.localTools;
+  const [tools, setTools] = useState<LocalToolSummary[] | null>(null);
+  const [busyTool, setBusyTool] = useState<string | null>(null);
   const [clis, setClis] = useState<LocalCliInventoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -46,9 +104,15 @@ export function CliAgentSettingsPanel() {
     setLoading(true);
     setError(null);
     try {
-      const result = await window.vibeMeet.cliInventory.list();
-      if (result.ok) setClis(result.clis);
-      else setError(result.error);
+      if (toolsApi) {
+        const result = await toolsApi.refresh();
+        if (result.ok) setTools(result.tools);
+        else setError(result.error);
+      } else {
+        const result = await window.vibeMeet.cliInventory.list();
+        if (result.ok) setClis(result.clis);
+        else setError(result.error);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -56,11 +120,36 @@ export function CliAgentSettingsPanel() {
     }
     await loadOrchestrationSettings();
     setRefreshToken((n) => n + 1);
-  }, [loadOrchestrationSettings]);
+  }, [loadOrchestrationSettings, toolsApi]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!toolsApi) return;
+    return toolsApi.onChanged((next) => setTools(next));
+  }, [toolsApi]);
+
+  const changeTool = useCallback(
+    async (id: string, action: 'choose' | 'reset') => {
+      if (!toolsApi) return;
+      setBusyTool(id);
+      setError(null);
+      try {
+        const result = action === 'choose' ? await toolsApi.choose(id) : await toolsApi.reset(id);
+        if (result.ok) setTools(result.tools);
+        else setError(result.error);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        setBusyTool(null);
+      }
+    },
+    [toolsApi],
+  );
+  const cliTools = tools?.filter((tool) => tool.kind === 'cli') ?? [];
+  const runtimeTools = tools?.filter((tool) => tool.kind === 'runtime') ?? [];
 
   useEffect(() => {
     if (!orchApi?.onChanged) return;
@@ -130,7 +219,23 @@ export function CliAgentSettingsPanel() {
             {error}
           </div>
         )}
-        {!error && clis.length === 0 && loading && <p className="settings-muted">正在检测…</p>}
+        {!error && (tools ? tools.length === 0 : clis.length === 0) && loading && <p className="settings-muted">正在检测…</p>}
+        {tools && (
+          <div className="settings-cli-list">
+            {cliTools.map((tool) => (
+              <LocalToolRow
+                key={tool.id}
+                tool={tool}
+                busy={busyTool !== null}
+                onChoose={() => void changeTool(tool.id, 'choose')}
+                onReset={() => void changeTool(tool.id, 'reset')}
+              >
+                {isPermissionAgentId(tool.id) && <AgentPermissionRow agent={tool.id} model={permissions} />}
+              </LocalToolRow>
+            ))}
+          </div>
+        )}
+        {!tools && (
         <div className="settings-cli-list">
           {clis.map((cli) => (
             <div className="settings-cli-row" key={cli.id}>
@@ -151,7 +256,28 @@ export function CliAgentSettingsPanel() {
             </div>
           ))}
         </div>
+        )}
       </section>
+
+      {runtimeTools.length > 0 && (
+        <section className="settings-card">
+          <div className="settings-card-title">
+            <h3>运行环境</h3>
+            <p>协作功能和部分 CLI 需要 Node.js；Git 用于工作区和代码变更。</p>
+          </div>
+          <div className="settings-cli-list">
+            {runtimeTools.map((tool) => (
+              <LocalToolRow
+                key={tool.id}
+                tool={tool}
+                busy={busyTool !== null}
+                onChoose={() => void changeTool(tool.id, 'choose')}
+                onReset={() => void changeTool(tool.id, 'reset')}
+              />
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="settings-card settings-hooks-card">
         <AgentHooksPanel />

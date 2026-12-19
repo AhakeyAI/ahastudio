@@ -53,6 +53,33 @@ export interface LocalCliInfo {
   binaryPath: string;
 }
 
+// Mirrors LocalToolSummary in electron/ipc/local-tools.ts.
+export type LocalToolSource = 'auto' | 'chosen';
+export type LocalToolProblem = 'not-found' | 'chosen-missing' | 'node-missing' | 'launcher-unsupported';
+
+export interface LocalToolUse {
+  ok: boolean;
+  reason: string | null;
+}
+
+export interface LocalToolSummary {
+  id: string;
+  kind: 'cli' | 'runtime';
+  label: string;
+  command: string;
+  path: string | null;
+  source: LocalToolSource;
+  chosenPath: string | null;
+  foundBy: 'path' | 'known-location' | 'chosen' | null;
+  launch: { file: string; args: string[] } | null;
+  problem: LocalToolProblem | null;
+  problemText: string | null;
+  checkedAt: number;
+  uses: { terminal: LocalToolUse; desktop: LocalToolUse; orchestration: LocalToolUse } | null;
+}
+
+export type LocalToolsResult = { ok: true; tools: LocalToolSummary[] } | { ok: false; error: string };
+
 export interface DirListEntry {
   name: string;
   path: string;
@@ -572,6 +599,15 @@ export interface VibeMeetApi {
 
   cliInventory: {
     list: () => Promise<{ ok: true; clis: LocalCliInventoryEntry[] } | { ok: false; error: string }>;
+  };
+
+  /** Where each local CLI / runtime is and what it can be used for; the person may choose a program. */
+  localTools?: {
+    list: () => Promise<LocalToolsResult>;
+    refresh: (ids?: string[]) => Promise<LocalToolsResult>;
+    choose: (id: string) => Promise<({ ok: true; canceled: boolean; tools: LocalToolSummary[] }) | { ok: false; error: string }>;
+    reset: (id: string) => Promise<LocalToolsResult>;
+    onChanged: (cb: (tools: LocalToolSummary[]) => void) => () => void;
   };
 
   asrAvailable: () => Promise<{ ok: boolean; available: boolean; error?: string; reason?: string }>;

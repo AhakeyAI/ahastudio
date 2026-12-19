@@ -1,47 +1,20 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { win32 } from 'node:path';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { toolIdForCommand } from '../local-tools/catalog.js';
+import { localTools } from '../local-tools/service.js';
 import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from './process-tree.js';
 import { StreamingSecretRedactor } from './secret-redaction.js';
 
+export { npmShimEntry, npmShimExecutable } from '../local-tools/launch-plan.js';
+
 export type AgentChild = ChildProcessWithoutNullStreams;
 
-// Both dp0 spellings (npm's `%dp0%\`, Pi's managed installer's `%~dp0`), as Orca's process-host
-// windows-cmd-shim-resolution.ts reads them.
-const DP0 = String.raw`(?:%~dp0|%dp0%)\\?`;
-const SHIM_SCRIPT = new RegExp(`"${DP0}([^"%]+\\.(?:c|m)?js)"`, 'iu');
-const SHIM_NATIVE = new RegExp(`"${DP0}(node_modules\\\\[^"%]+\\.exe)"`, 'iu');
-
-/** The JavaScript entry an npm `.cmd` shim runs, so it can be started with node and no shell. */
-export function npmShimEntry(shimPath: string, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): string | null {
-  let text: string;
-  try {
-    text = read(shimPath);
-  } catch {
-    return null;
-  }
-  const match = SHIM_SCRIPT.exec(text);
-  return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
-}
-
-/** The native executable an npm `.cmd` shim runs (Claude Code ships `bin/claude.exe`), so it starts without a shell. */
-export function npmShimExecutable(shimPath: string, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): string | null {
-  let text: string;
-  try {
-    text = read(shimPath);
-  } catch {
-    return null;
-  }
-  // Only a package's own binary: shims also name `%dp0%\node.exe`, the interpreter for a JS entry.
-  const match = SHIM_NATIVE.exec(text);
-  return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
-}
-
-/** Where a CLI resolves on this machine, or null when it is not installed. */
+/** Where a CLI starts from on this machine (a program the person chose wins), or null when it cannot start. */
 export function resolveAgentCommand(command: string): string | null {
-  return resolveBinaryFromPath(command);
+  const id = toolIdForCommand(command);
+  if (!id) return localTools.resolveCommand(command);
+  const status = localTools.get(id);
+  return status.launch ? status.path : null;
 }
 
 /** Environment for an agent process: the person's own, minus AhaStudio's terminal and token plumbing. */
@@ -49,7 +22,7 @@ export function agentEnvironment(
   extra: Readonly<Record<string, string>> = {},
   envToDelete: readonly string[] = [],
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   const drop = new Set(envToDelete.map((key) => key.toUpperCase()));
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
@@ -72,23 +45,10 @@ export function spawnAgentProcess(input: {
   command: string; args: readonly string[]; cwd: string; env?: Readonly<Record<string, string>>;
   envToDelete?: readonly string[];
 }): AgentChild {
-  const resolved = resolveAgentCommand(input.command);
-  if (!resolved) throw new Error(`没有找到 ${input.command} 命令，请先安装并登录对应 CLI`);
-  let file = resolved;
-  let args = [...input.args];
-  if (/\.(cmd|bat)$/iu.test(resolved)) {
-    // A JS entry wins: it is what shims of JS CLIs (Codex, Pi) run; a native exe is the fallback.
-    const entry = npmShimEntry(resolved);
-    const native = entry && existsSync(entry) ? null : npmShimExecutable(resolved);
-    if (native && existsSync(native)) {
-      file = native;
-    } else {
-      const node = resolveBinaryFromPath('node');
-      if (!entry || !existsSync(entry) || !node) throw new Error(`无法解析 ${input.command} 的启动脚本`);
-      file = node;
-      args = [entry, ...args];
-    }
-  }
+  // npm shims run through node (or the package's own exe) so no shell sits between us and the CLI.
+  const launch = localTools.launchCommand(input.command);
+  const file = launch.file;
+  const args = [...launch.args, ...input.args];
   const env = agentEnvironment(input.env, input.envToDelete);
   return process.platform === 'win32'
     ? spawnWindowsCodexJob(file, args, input.cwd, env)

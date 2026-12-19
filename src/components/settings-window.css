@@ -405,6 +405,26 @@
   color: var(--success);
 }
 
+.settings-cli-row[data-tool-id] .settings-cli-name {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.settings-cli-row[data-tool-id] .settings-cli-name > * {
+  white-space: nowrap;
+}
+
+.settings-tool-source {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.settings-tool-problem {
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: 12px;
+}
+
 .settings-path {
   margin-top: 5px;
   overflow: hidden;

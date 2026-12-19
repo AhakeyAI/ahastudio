@@ -247,7 +247,7 @@ export class DriverRegistry {
     return AGENT_DRIVER_IDS.flatMap((id) => {
       const entry = this.entries.get(id);
       if (!entry) return [];
-      return [{ id, label: entry.label, command: entry.command, installed: Boolean(this.resolve(entry.command)), capabilities: entry.capabilities }];
+      return [{ id, label: entry.label, command: entry.command, installed: this.resolve(entry.command) !== null, capabilities: entry.capabilities }];
     });
   }
 }

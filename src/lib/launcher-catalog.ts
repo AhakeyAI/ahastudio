@@ -1,6 +1,6 @@
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentDriverSummary, AgentPermissionState, AgentPermissionsSettings, AgentSessionPolicy,
-  LocalCliInfo,
+  LocalCliInfo, LocalToolSummary, LocalToolsResult,
 } from '../types';
 import { clampPermissionChoice, resolveAgentPermission, sessionPermissionSupport, toLegacySessionPolicy } from './agent-permissions';
 import { DRIVER_LABELS, SESSION_DRIVER_IDS, initialPolicy } from './session-capabilities';
@@ -15,6 +15,8 @@ export interface LauncherCatalogApi {
   listClis: () => Promise<{ ok: true; clis: LocalCliInfo[] } | { ok: false; error: string }>;
   listShells: () => Promise<{ ok: true; shells: LocalCliInfo[]; defaultCwd: string } | { ok: false; error: string }>;
   drivers?: () => Promise<{ ok: true; drivers: AgentDriverSummary[] } | { ok: false; error: string }>;
+  /** Where each CLI is and what it can be used for; absent on hosts without the local-tools service. */
+  tools?: () => Promise<LocalToolsResult>;
 }
 
 export interface LauncherCatalogState {
@@ -24,6 +26,7 @@ export interface LauncherCatalogState {
   clis: LocalCliInfo[];
   shells: LocalCliInfo[];
   drivers: AgentDriverSummary[];
+  tools: LocalToolSummary[];
   defaultCwd: string | null;
   error: string | null;
   loadedAt: number | null;
@@ -32,11 +35,13 @@ export interface LauncherCatalogState {
 export const LAUNCHER_CATALOG_STALE_MS = 30_000;
 
 const EMPTY_STATE: LauncherCatalogState = {
-  loaded: false, refreshing: false, clis: [], shells: [], drivers: [], defaultCwd: null, error: null, loadedAt: null,
+  loaded: false, refreshing: false, clis: [], shells: [], drivers: [], tools: [], defaultCwd: null, error: null, loadedAt: null,
 };
 
 export interface LauncherCatalogDeps {
   api: () => LauncherCatalogApi | undefined;
+  /** Subscribes to host-side tool changes (a chosen program, a fresh scan); returns the unsubscribe. */
+  watch?: (onChange: (tools: LocalToolSummary[]) => void) => (() => void) | undefined;
   now?: () => number;
 }
 
@@ -44,14 +49,28 @@ export function createLauncherCatalog(deps: LauncherCatalogDeps) {
   const now = deps.now ?? Date.now;
   let state: LauncherCatalogState = EMPTY_STATE;
   let inflight: Promise<LauncherCatalogState> | null = null;
+  let rescanAfterInflight = false;
+  let watching = false;
   const listeners = new Set<() => void>();
   const set = (patch: Partial<LauncherCatalogState>) => {
     state = { ...state, ...patch };
     for (const listener of [...listeners]) listener();
   };
 
+  const startWatching = () => {
+    if (watching || !deps.watch) return;
+    watching = true;
+    deps.watch((tools) => {
+      set({ tools });
+      // CLI rows and driver install state come from other sources; rescan so they agree with the tools.
+      if (inflight) rescanAfterInflight = true;
+      else void scan();
+    });
+  };
+
   const scan = (): Promise<LauncherCatalogState> => {
     if (inflight) return inflight;
+    startWatching();
     const api = deps.api();
     if (!api) {
       set({ loaded: true, refreshing: false, error: null, loadedAt: now() });
@@ -63,8 +82,8 @@ export function createLauncherCatalog(deps: LauncherCatalogDeps) {
         (value) => ({ value, error: null as string | null }),
         (error: unknown) => ({ value: undefined, error: error instanceof Error ? error.message : String(error) }),
       );
-    inflight = Promise.all([settle(api.listClis()), settle(api.listShells()), settle(api.drivers?.())])
-      .then(([cliRes, shellRes, driverRes]) => {
+    inflight = Promise.all([settle(api.listClis()), settle(api.listShells()), settle(api.drivers?.()), settle(api.tools?.())])
+      .then(([cliRes, shellRes, driverRes, toolRes]) => {
         const errors: string[] = [];
         // A failed source keeps its previous list: a transient scan error must not blank the menu.
         const patch: Partial<LauncherCatalogState> = {};
@@ -81,11 +100,18 @@ export function createLauncherCatalog(deps: LauncherCatalogDeps) {
         const drivers = driverRes.value;
         if (drivers?.ok) patch.drivers = drivers.drivers;
         else if (driverRes.error || (drivers && !drivers.ok)) errors.push(driverRes.error ?? (drivers && !drivers.ok ? drivers.error : ''));
+        const tools = toolRes.value;
+        if (tools?.ok) patch.tools = tools.tools;
+        else if (toolRes.error || (tools && !tools.ok)) errors.push(toolRes.error ?? (tools && !tools.ok ? tools.error : ''));
         set({ ...patch, loaded: true, refreshing: false, error: errors.filter(Boolean).join('；') || null, loadedAt: now() });
         return state;
       })
       .finally(() => {
         inflight = null;
+        if (rescanAfterInflight) {
+          rescanAfterInflight = false;
+          void scan();
+        }
       });
     return inflight;
   };
@@ -122,11 +148,17 @@ export const launcherCatalog: LauncherCatalog = createLauncherCatalog({
     const pty = window.vibeMeet?.shellPty;
     if (!pty) return undefined;
     const sessions = window.vibeMeet?.agentSessions;
+    const localTools = window.vibeMeet?.localTools;
     return {
       listClis: () => pty.listClis(),
       listShells: () => pty.listShells(),
       ...(sessions?.drivers ? { drivers: () => sessions.drivers!() } : {}),
+      ...(localTools ? { tools: () => localTools.list() } : {}),
     };
+  },
+  watch: (onChange) => {
+    if (typeof window === 'undefined') return undefined;
+    return window.vibeMeet?.localTools?.onChanged(onChange);
   },
 });
 
@@ -148,6 +180,13 @@ export interface LauncherAgent {
   terminal: boolean;
   /** May be a Workstream Orchestrator. */
   orchestration: boolean;
+  /**
+   * The host can run it as an Orchestrator right now (Node.js, the collaboration service). Absent
+   * when the host did not report tool status, which keeps the older capability-only behavior.
+   */
+  orchestrationReady?: boolean;
+  /** Why each surface cannot be used, in the person's words; null when it can. */
+  reasons?: { terminal: string | null; desktop: string | null; orchestration: string | null };
   driverId: AgentDriverId | null;
   capabilities: AgentDriverCapabilities | null;
   command: string | null;
@@ -161,15 +200,43 @@ const isDriverId = (id: string): id is AgentDriverId => (SESSION_DRIVER_IDS as r
  * `orchestrator` mode only drivers that may orchestrate are listed (installed or not, so the
  * person sees why one is unavailable).
  */
-export function launcherAgents(state: Pick<LauncherCatalogState, 'clis' | 'drivers'>, mode: LauncherMode): LauncherAgent[] {
+export function launcherAgents(
+  state: Pick<LauncherCatalogState, 'clis' | 'drivers'> & { tools?: readonly LocalToolSummary[] },
+  mode: LauncherMode,
+): LauncherAgent[] {
   const rows: LauncherAgent[] = [];
   const cliById = new Map(state.clis.map((cli) => [cli.id, cli]));
+  const toolById = new Map((state.tools ?? []).map((tool) => [tool.id, tool]));
   for (const id of SESSION_DRIVER_IDS) {
     const driver = state.drivers.find((entry) => entry.id === id);
     const cli = cliById.get(id);
     const capabilities = driver?.capabilities ?? null;
     const orchestration = capabilities ? capabilities.orchestration : ORCHESTRATOR_DRIVER_IDS.includes(id);
     if (mode === 'orchestrator' && !orchestration) continue;
+    const tool = toolById.get(id);
+    if (tool?.uses) {
+      const desktop = tool.uses.desktop.ok && (driver ? driver.installed : true);
+      const terminal = tool.uses.terminal.ok;
+      rows.push({
+        id,
+        label: DRIVER_LABELS[id],
+        installed: desktop || terminal,
+        desktop,
+        terminal,
+        orchestration,
+        orchestrationReady: tool.uses.orchestration.ok,
+        reasons: {
+          terminal: tool.uses.terminal.reason,
+          desktop: desktop ? null : tool.uses.desktop.reason ?? `${DRIVER_LABELS[id]} 暂时无法打开桌面会话。`,
+          orchestration: tool.uses.orchestration.reason,
+        },
+        driverId: id,
+        capabilities,
+        command: tool.command,
+        binaryPath: tool.path,
+      });
+      continue;
+    }
     const desktop = driver ? driver.installed : Boolean(cli);
     rows.push({
       id,
@@ -192,13 +259,36 @@ export function launcherAgents(state: Pick<LauncherCatalogState, 'clis' | 'drive
         driverId: null, capabilities: null, command: cli.command, binaryPath: cli.binaryPath,
       });
     }
+    // Tool-reported CLIs that are not found still get a row, so the person sees why.
+    for (const tool of state.tools ?? []) {
+      if (tool.kind !== 'cli' || isDriverId(tool.id) || cliById.has(tool.id) || !tool.uses || tool.uses.terminal.ok) continue;
+      if (tool.source !== 'chosen') continue;
+      rows.push({
+        id: tool.id, label: tool.label, installed: false, desktop: false, terminal: false, orchestration: false,
+        reasons: { terminal: tool.uses.terminal.reason, desktop: null, orchestration: null },
+        driverId: null, capabilities: null, command: tool.command, binaryPath: null,
+      });
+    }
   }
   return rows;
 }
 
 /** True when the row can be launched in the given mode (orchestrators must run natively). */
 export function canLaunchAgent(agent: LauncherAgent, mode: LauncherMode): boolean {
-  return mode === 'orchestrator' ? agent.orchestration && agent.desktop : agent.installed;
+  return mode === 'orchestrator'
+    ? agent.orchestration && agent.desktop && agent.orchestrationReady !== false
+    : agent.installed;
+}
+
+/** Why the row cannot be launched in the given mode, or null when it can (or the host gave no reason). */
+export function launchUnavailableReason(agent: LauncherAgent, mode: LauncherMode, desktopOnly = false): string | null {
+  if (desktopOnly) return agent.desktop ? null : agent.reasons?.desktop ?? null;
+  if (canLaunchAgent(agent, mode)) return null;
+  if (mode === 'orchestrator') {
+    if (!agent.desktop) return agent.reasons?.desktop ?? agent.reasons?.orchestration ?? null;
+    return agent.reasons?.orchestration ?? null;
+  }
+  return agent.reasons?.terminal ?? agent.reasons?.desktop ?? null;
 }
 
 /** Case-insensitive match on name, id and command; an empty query keeps every row. */
