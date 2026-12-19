@@ -489,6 +489,21 @@
 
 .wl-shortcuts li { display: inline-flex; align-items: center; gap: 6px; }
 
+.wl-quick-start { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 0; color: var(--ink-muted); font-size: var(--fs-meta); }
+
+.wl-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.wl-link:hover { text-decoration: underline; }
+
+.wl-link:focus-visible { border-radius: var(--radius-xs); outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
 /* ----------------------------------------------------------- QuickJumpPalette */
 
 .qjp.aha-ui-dialog {

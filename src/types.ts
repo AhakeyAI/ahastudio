@@ -17,6 +17,15 @@ export interface VoiceLockEnrollState {
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
 
+/** Mirrors electron/onboarding.ts. */
+export type OnboardingStatus = 'pending' | 'skipped' | 'completed';
+export type OnboardingOutcome = 'skipped' | 'chat' | 'workstream' | 'terminal';
+export type OnboardingReport = OnboardingOutcome | 'dismissed';
+export interface OnboardingSnapshot {
+  autoShow: boolean;
+  status: OnboardingStatus | null;
+}
+
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
   voicePolishApiKeyConfigured: boolean;
@@ -824,6 +833,11 @@ export interface VibeMeetApi {
   agent?: AgentApi;
   activity?: ActivityApi;
   agentHooks?: AgentHooksApi;
+  onboarding?: {
+    get: () => Promise<({ ok: true } & OnboardingSnapshot) | { ok: false; error: string }>;
+    report: (outcome: OnboardingReport) => Promise<({ ok: true } & OnboardingSnapshot) | { ok: false; error: string }>;
+    onChanged: (cb: (snapshot: OnboardingSnapshot) => void) => () => void;
+  };
   orchestrationSettings?: {
     get: () => Promise<OrchestrationSettings>;
     set: (

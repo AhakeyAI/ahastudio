@@ -1,10 +1,11 @@
 import { Check, ChevronDown, ChevronRight, Minus, RotateCw, X } from 'lucide-react';
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { CliTerminalAction, EnvironmentItem, LocalToolSummary } from '../types';
 import { localToolsStore } from '../lib/local-tools-store';
 import { launcherAgents, launcherCatalog, launcherPrefs } from '../lib/launcher-catalog';
 import {
   GROUP_LABELS,
+  cliGroup,
   cliRow,
   confirmationText,
   defaultBadges,
@@ -215,13 +216,25 @@ function CliRow({
   );
 }
 
-export function LocalToolsPage() {
+export function LocalToolsPage({ focusTool }: { focusTool?: string } = {}) {
   const state = useLocalTools();
   const [refreshToken, setRefreshToken] = useState(0);
   const defaults = useDefaultAgents(state.tools);
   const now = useNow(30_000);
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(focusTool ?? null);
   const [showMissing, setShowMissing] = useState(false);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    // Once the list arrived: open the missing group if needed, then bring the row into view.
+    if (!focusTool || focusedRef.current || !state.loaded) return;
+    const tool = state.tools.find((entry) => entry.id === focusTool);
+    if (!tool) return;
+    focusedRef.current = true;
+    if (cliGroup(tool) === 'missing') setShowMissing(true);
+    window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(`.cli-mgr-row[data-tool-id="${CSS.escape(focusTool)}"]`)?.scrollIntoView({ block: 'start' });
+    });
+  }, [focusTool, state.loaded, state.tools]);
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null);
 
   const rows = useMemo(

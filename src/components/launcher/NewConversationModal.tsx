@@ -73,6 +73,8 @@ export interface NewConversationModalProps {
   onOpenOrchestrator: (sessionId: string, cwd: string, cliId?: string, workstreamId?: string) => void;
   /** A single-agent conversation, terminal or shell opened in `cwd`. */
   onLaunched?: (cwd: string | undefined) => void;
+  /** A Workstream was created from this request. */
+  onWorkstreamCreated?: (request: NewConversationRequest) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -106,6 +108,7 @@ function NewConversationBody({
   pickFolder,
   onOpenOrchestrator,
   onLaunched,
+  onWorkstreamCreated,
   onNotify,
 }: NewConversationModalProps & { request: NewConversationRequest }) {
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
@@ -145,7 +148,7 @@ function NewConversationBody({
   const [goalOpen, setGoalOpen] = useState(false);
   const [goal, setGoal] = useState('');
   const orchestratorAgents = launcherAgents(catalog, 'orchestrator');
-  const [orchestratorPick, setOrchestratorPick] = useState<string | null>(null);
+  const [orchestratorPick, setOrchestratorPick] = useState<string | null>(request.orchestratorCli ?? null);
   const orchestratorCli = orchestratorPick ?? resolveDefaultAgent(prefs.defaultOrchestratorCli, orchestratorAgents, 'orchestrator');
   const conflicts = repoConflicts(repos, workstreams);
   const finalTitle = workstreamTitle(title, repos);
@@ -198,11 +201,13 @@ function NewConversationBody({
       const orchestrator = await transport.ensureOrchestrator({ workstreamId: res.workstream.id });
       if (!orchestrator.ok) {
         onNotify?.(`已创建 Workstream「${res.workstream.title}」，但编排对话没有启动：${orchestrator.error}`);
+        onWorkstreamCreated?.(request);
         return onClose();
       }
       composerFocusRequests.request(orchestrator.sessionId);
       onOpenOrchestrator(orchestrator.sessionId, res.workstream.orchestratorCwd, orchestratorCli, res.workstream.id);
       onNotify?.(`已创建 Workstream「${res.workstream.title}」`);
+      onWorkstreamCreated?.(request);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

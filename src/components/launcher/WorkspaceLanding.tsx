@@ -18,6 +18,10 @@ export interface WorkspaceLandingProps {
   onNewWorkstream: () => void;
   onNewSession: () => void;
   onAddFolder: () => void;
+  /** Reopens the quick start; absent where there is none. */
+  onQuickStart?: () => void;
+  /** First-run setup never finished: offer to continue it instead of a plain link. */
+  setupPending?: boolean;
 }
 
 function LandingAction({ icon, title, detail, shortcut, onClick }: {
@@ -53,6 +57,8 @@ export function WorkspaceLanding({
   onNewWorkstream,
   onNewSession,
   onAddFolder,
+  onQuickStart,
+  setupPending = false,
 }: WorkspaceLandingProps) {
   return (
     <div className="wl" role="region" aria-label="开始工作">
@@ -91,6 +97,15 @@ export function WorkspaceLanding({
             onClick={onAddFolder}
           />
         </div>
+
+        {onQuickStart && (
+          <p className="wl-quick-start">
+            <span>{setupPending ? '还没有完成首次设置。' : '想重新检查本机工具或换个起点？'}</span>
+            <button type="button" className="wl-link" onClick={onQuickStart}>
+              {setupPending ? '继续设置' : '打开快速开始'}
+            </button>
+          </p>
+        )}
 
         <ul className="wl-shortcuts" aria-label="快捷键">
           {SHORTCUTS.map((item) => (

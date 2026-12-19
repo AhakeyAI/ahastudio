@@ -131,9 +131,10 @@ const KEEP = 'AhaStudio 不会用空数据库覆盖你的工作区，也不会�
 export function describeStartup(kind: StartupProblem | 'first-start' | 'newer'): ProblemText {
   switch (kind) {
     case 'first-start': return {
-      title: 'AhaStudio', message: '没有找到工作区数据',
-      detail: '如果这是第一次使用，请新建工作区。如果你之前用过 AhaStudio 而数据目录被移走或丢失，请选择已有备份恢复；'
-        + 'AhaStudio 无法自动区分这两种情况。' + BACKUP_SCOPE_NOTE,
+      title: '欢迎使用 AhaStudio', message: '欢迎使用 AhaStudio',
+      detail: '这台电脑上还没有 AhaStudio 的本机工作区。第一次使用请选择「新建工作区」，它只用来保存设置、对话和任务等数据；'
+        + '新建时不会在磁盘上创建代码项目或 Git 仓库，也不会改动你的任何文件。\n\n'
+        + '如果你之前用过 AhaStudio，但当前找不到原来的数据，请选择从备份恢复；AhaStudio 无法自动区分这两种情况。' + BACKUP_SCOPE_NOTE,
     };
     case 'newer': return {
       title: 'AhaStudio', message: '工作区由更高版本的 AhaStudio 创建',
@@ -171,7 +172,11 @@ export function describeStartup(kind: StartupProblem | 'first-start' | 'newer'):
 export interface StartupError { code?: string; message: string }
 
 export type StartupResult<P> =
-  | { kind: 'opened'; profile: P; restored: Awaited<ReturnType<typeof applyPendingRestore>> }
+  | {
+    kind: 'opened'; profile: P; restored: Awaited<ReturnType<typeof applyPendingRestore>>;
+    /** This call created the Profile: the person chose a new workspace and the directory was empty. */
+    created: boolean;
+  }
   | { kind: 'first-start'; diagnostics: ProfileDiagnostics }
   | { kind: 'newer'; diagnostics: ProfileDiagnostics }
   | { kind: 'failed'; problem: StartupProblem; error: StartupError; diagnostics: ProfileDiagnostics };
@@ -209,7 +214,7 @@ export async function startProfile<P extends { readOnly: boolean; close(): Promi
     await profile.close();
     return { kind: 'newer', diagnostics: await diagnoseProfile(input.profileRoot, backupsRoot) };
   }
-  return { kind: 'opened', profile, restored };
+  return { kind: 'opened', profile, restored, created: Boolean(input.create) && before.empty && !restored.applied };
 }
 
 /**

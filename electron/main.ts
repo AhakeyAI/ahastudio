@@ -32,6 +32,7 @@ import {
   getAgentPermissions,
   getSettings,
   installSettings,
+  updateSettings,
   settingsSettled, searchSecrets, observeSearchSecrets,
   normalizeOrchestrationSettings,
 } from './store.js';
@@ -52,6 +53,8 @@ import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
+import { registerOnboardingIpc } from './ipc/onboarding.js';
+import { createOnboardingHost } from './onboarding.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -97,6 +100,10 @@ localTools.configure({ configFile: paths.localTools });
 app.setPath('sessionData', paths.sessionData);
 const profileRoot = paths.profile;
 let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
+const onboarding = createOnboardingHost({
+  read: () => getSettings().onboarding,
+  write: (record) => updateSettings({ onboarding: record }),
+});
 let platformReady = false;
 
 if (process.platform === 'linux') {
@@ -264,13 +271,13 @@ if (gotLock) {
 
 type StartupChoice = 'retry' | 'create' | 'quit' | 'again';
 
-type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean };
+type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean; title?: string };
 
 /** The last button cancels. Confirmations of a change default to it, so a stray Enter changes nothing. */
 async function askIndex(options: AskOptions) {
   const cancelId = options.buttons.length - 1;
   const { response } = await dialog.showMessageBox({
-    type: options.type ?? 'warning', title: 'AhaStudio', message: options.message, detail: options.detail,
+    type: options.type ?? 'warning', title: options.title ?? 'AhaStudio', message: options.message, detail: options.detail,
     buttons: options.buttons, defaultId: options.confirm ? cancelId : 0, cancelId, noLink: true,
   });
   return response;
@@ -342,8 +349,9 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
   const restore = '从备份恢复…', exportLabel = '导出诊断与数据库副本…', folder = '打开数据目录', quit = '退出';
   if (result.kind === 'first-start') {
     const text = describeStartup('first-start');
-    const choice = await ask({ type: 'info', message: text.message, detail: text.detail, buttons: ['新建工作区', restore, quit] });
-    if (choice === '新建工作区') return 'create';
+    const create = '新建工作区';
+    const choice = await ask({ type: 'info', title: text.title, message: text.message, detail: text.detail, buttons: [create, restore, quit] });
+    if (choice === create) return 'create';
     if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
     return choice === quit ? 'quit' : 'retry';
   }
@@ -383,7 +391,7 @@ async function openProfileAtStartup() {
     const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
     if (result.kind === 'opened') {
       if (result.restored.applied) console.info('[profile] restored backup generation', result.restored.generation, 'previous Profile kept at', result.restored.preservedAs);
-      return result.profile;
+      return { profile: result.profile, created: result.created };
     }
     if (quitting) return undefined;
     const next = await recoverAtStartup(result);
@@ -393,17 +401,22 @@ async function openProfileAtStartup() {
 }
 
 async function startApp() {
-  const profile = await openProfileAtStartup();
-  if (!profile) {
+  const started = await openProfileAtStartup();
+  if (!started) {
     if (!quitting) app.quit();
     return;
   }
+  const { profile } = started;
   appProfile = profile;
   if (quitting) return;
   const db = profile.appState;
   const memoryRoot = paths.memory;
   const workspace = await installWorkspaceState(db);
   if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
+  if (started.created) {
+    // Only a Profile this run created opens the quick start; a failed write just leaves it closed.
+    await onboarding.profileCreated().catch((error) => console.warn('[onboarding] could not record first start:', error));
+  }
   await initializeMemoryState(db, memoryRoot);
   const deferred = new Set<string>();
   const conflicts = await recoverMemory(db, memoryRoot, async (file, missing) => {
@@ -1495,6 +1508,10 @@ async function startApp() {
     isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
   });
   registerSettingsWindowIpc();
+  registerOnboardingIpc({
+    host: onboarding,
+    isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+  });
   disposeLocalTools = registerLocalToolsIpc({
     isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
     drivers: () => driverRegistry.list(),

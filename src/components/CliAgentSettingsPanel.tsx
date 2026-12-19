@@ -16,6 +16,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/Tabs';
  */
 export type CliAgentTab = 'tools' | 'collaboration' | 'hooks';
 
+/** A deep link from the quick start; `nonce` remounts the panel for each request. */
+export interface CliAgentFocus {
+  tab: 'tools' | 'collaboration';
+  toolId?: string;
+  nonce: number;
+}
+
 function PermissionsAndCollaboration() {
   const orchApi = window.vibeMeet.orchestrationSettings;
   const tools = useLocalTools();
@@ -113,13 +120,28 @@ function PermissionsAndCollaboration() {
   );
 }
 
-export function CliAgentSettingsPanel({ initialTab = 'tools' }: { initialTab?: CliAgentTab }) {
+export function CliAgentSettingsPanel({
+  initialTab = 'tools',
+  focusTool,
+  onOpenQuickStart,
+}: {
+  initialTab?: CliAgentTab;
+  /** Expands and scrolls to this CLI on the tools tab. */
+  focusTool?: string;
+  /** Only inside the main window, where the quick start lives. */
+  onOpenQuickStart?: () => void;
+}) {
   const [tab, setTab] = useState<CliAgentTab>(initialTab);
   return (
     <div className="settings-panel cli-agent-panel">
-      <div className="settings-panel-heading">
-        <h2>CLI 与 Agent</h2>
-        <p>管理本机的编程 CLI、权限与协作方式，以及状态上报集成。</p>
+      <div className="settings-panel-heading settings-heading-with-action">
+        <div>
+          <h2>CLI 与 Agent</h2>
+          <p>管理本机的编程 CLI、权限与协作方式，以及状态上报集成。</p>
+        </div>
+        {onOpenQuickStart && (
+          <button type="button" className="settings-button" onClick={onOpenQuickStart}>快速开始</button>
+        )}
       </div>
       <Tabs value={tab} onValueChange={(value) => setTab(value as CliAgentTab)}>
         <TabsList aria-label="CLI 与 Agent" className="cli-agent-tabs">
@@ -128,7 +150,7 @@ export function CliAgentSettingsPanel({ initialTab = 'tools' }: { initialTab?: C
           <TabsTrigger value="hooks">状态上报</TabsTrigger>
         </TabsList>
         <TabsContent value="tools" className="cli-agent-tab-panel">
-          <LocalToolsPage />
+          <LocalToolsPage {...(focusTool ? { focusTool } : {})} />
         </TabsContent>
         <TabsContent value="collaboration" className="cli-agent-tab-panel">
           <PermissionsAndCollaboration />
