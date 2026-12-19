@@ -258,3 +258,85 @@ test('Workstream: a blocked task cannot be dispatched, and closing its blocker w
   assert.match(notices().at(-1), new RegExp(`\\[blocked\\] ${third.id}.*${next.id} 已取消`));
   assert.deepEqual(service.updateTaskReply(user, { taskId: third.id, blockedBy: [] }).task.fields ?? {}, {});
 });
+
+test('Workstream: only coordinators set priority; task-agents and listeners cannot raise it through fields.priority', async (t) => {
+  const { service, ws, user } = await runtime(t, {});
+  const task = service.createTask(user, { title: 'work' });
+  const taskAgent = { ...user, role: 'task-agent', handle: 'dev', agentId: 'wsa_dev', taskId: task.id };
+  const listener = { ...user, role: 'listener', handle: 'watch', agentId: 'wsa_watch', taskId: null };
+  const denied = (fn, label) => assert.throws(fn, (error) => {
+    assert.equal(error.code, 'permission_denied', label);
+    assert.match(error.message, /priority/, label);
+    return true;
+  });
+  denied(() => service.updateTaskReply(taskAgent, { taskId: task.id, fields: { priority: 'urgent' } }), 'task-agent fields.priority');
+  denied(() => service.updateTaskReply(taskAgent, { taskId: task.id, fields: { priority: null } }), 'task-agent clears fields.priority');
+  denied(() => service.updateTaskReply(taskAgent, { taskId: task.id, priority: 'urgent' }), 'task-agent priority argument');
+  denied(() => service.updateTaskReply(listener, { taskId: task.id, fields: { priority: 'high', severity: 'high' } }), 'listener fields.priority');
+  denied(() => service.updateTaskReply(listener, { taskId: task.id, removeFields: ['priority'] }), 'listener removes priority');
+  denied(() => service.createTask(listener, { title: 'alert', fields: { priority: 'urgent' } }), 'listener creates with fields.priority');
+  assert.equal(taskPriorityRank(service.readTask(user, { taskId: task.id })), 2, 'nothing above changed the start order');
+
+  // Other fields still go through, and a listener records its alert level as severity.
+  assert.equal(service.updateTaskReply(taskAgent, { taskId: task.id, fields: { progress: 50 } }).task.fields.progress, 50);
+  assert.equal(service.updateTaskReply(listener, { taskId: task.id, fields: { severity: 'high', repeats: 2 } }).task.fields.severity, 'high');
+  const alert = service.createTask(listener, { title: 'alert', fields: { severity: 'critical' } });
+  assert.deepEqual([alert.fields.severity, alert.fields.priority, taskPriorityRank(alert)], ['critical', undefined, 2]);
+
+  // The Orchestrator and the person keep both forms.
+  const orch = { ...user, role: 'orchestrator', handle: 'orchestrator', agentId: ws.orchestratorAgentId };
+  assert.equal(service.updateTaskReply(orch, { taskId: task.id, priority: 'urgent' }).task.fields.priority, 'urgent');
+  assert.equal(taskPriorityRank(service.readTask(user, { taskId: task.id })), 0);
+  assert.equal(service.updateTaskReply(user, { taskId: task.id, fields: { priority: 'high' } }).task.fields.priority, 'high');
+  assert.equal(taskPriorityRank(service.readTask(user, { taskId: task.id })), 1);
+  assert.equal(service.createTask(orch, { title: 'hot', fields: { priority: 'urgent' } }).fields.priority, 'urgent');
+});
+
+test('Workstream: deleting a blocker drops it from blockedBy and wakes [unblocked] only for tasks nothing else blocks', async (t) => {
+  const { service, store, ws, user, notices } = await runtime(t, { dev: async () => 'done' });
+  const a = service.createTask(user, { title: 'A' });
+  const c = service.createTask(user, { title: 'C' });
+  const b = service.createTask(user, { title: 'B', blockedBy: [a.id] });
+  const d = service.createTask(user, { title: 'D', blockedBy: [a.id, c.id] });
+  const before = notices().length;
+  const res = service.deleteTask(user, { taskId: a.id });
+  assert.equal(res.deleted, true);
+  assert.deepEqual([...res.removedFromBlockedBy].sort(), [b.id, d.id].sort());
+  assert.equal(service.readTask(user, { taskId: b.id }).fields?.blockedBy, undefined, 'no dangling blocker id stays on B');
+  assert.equal(service.readTask(user, { taskId: d.id }).fields.blockedBy, c.id, 'D keeps only its live blocker');
+  assert.deepEqual(service.taskBlockInfo(service.readTask(user, { taskId: d.id })), { blockedBy: [c.id], openBlockers: [c.id] });
+  const fresh = notices().slice(before);
+  assert.equal(fresh.length, 1, `exactly one wake: ${JSON.stringify(fresh)}`);
+  assert.match(fresh[0], new RegExp(`^\\[unblocked\\] ${b.id}「B」的前置任务 ${a.id}「A」已被删除`));
+  assert.ok(!fresh.some((text) => text.includes(`${d.id}「D」`)), 'D is still blocked by C: no [unblocked]');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.taskId === b.id && /已被删除/.test(e.summary)), 'the board shows why B was released');
+  const spawned = await service.spawnAgent(user, { handle: 'dev', cli: 'codex', readOnly: true, brief: 'build B', taskId: b.id });
+  await waitFor(() => store.getAgent(ws.id, spawned.agentId).turnCount === 1);
+
+  // A deleted task is gone for DeleteTask too; nothing wakes again.
+  const count = notices().length;
+  assert.throws(() => service.deleteTask(user, { taskId: a.id }), (error) => error.code === 'not_found');
+  assert.equal(notices().length, count);
+
+  // A blocker that was already done unblocked its dependents when it closed: deleting it later only cleans up.
+  const e = service.createTask(user, { title: 'E' });
+  const f = service.createTask(user, { title: 'F', blockedBy: [e.id] });
+  service.updateTaskReply(user, { taskId: e.id, status: 'done' });
+  assert.match(notices().at(-1), new RegExp(`\\[unblocked\\] ${f.id}`));
+  const afterDone = notices().length;
+  service.deleteTask(user, { taskId: e.id });
+  assert.equal(notices().length, afterDone, 'no second [unblocked] for a done blocker');
+  assert.equal(service.readTask(user, { taskId: f.id }).fields?.blockedBy, undefined);
+
+  // A canceled blocker left its dependent blocked for good; deleting it releases the dependent.
+  const g = service.createTask(user, { title: 'G' });
+  const h = service.createTask(user, { title: 'H', blockedBy: [g.id] });
+  service.updateTaskReply(user, { taskId: g.id, status: 'canceled' });
+  assert.match(notices().at(-1), new RegExp(`\\[blocked\\] ${h.id}`));
+  service.deleteTask(user, { taskId: g.id });
+  assert.match(notices().at(-1), new RegExp(`\\[unblocked\\] ${h.id}「H」的前置任务 ${g.id}「G」已被删除`));
+
+  // D's remaining blocker closes normally.
+  service.updateTaskReply(user, { taskId: c.id, status: 'done' });
+  assert.match(notices().at(-1), new RegExp(`\\[unblocked\\] ${d.id}「D」的前置任务已全部完成`));
+});

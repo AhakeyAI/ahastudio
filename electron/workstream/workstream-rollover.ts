@@ -310,7 +310,7 @@ export class WorkstreamRolloverController {
     if (!sessionId) return false;
     const state = this.stateFor(workstreamId, sessionId);
     if (state.inFlight) return false;
-    void this.refreshDocs(workstreamId, state);
+    // The doc index feeds only the briefing; `run` refreshes it once a compact or rollover actually starts.
     const facts = sessions.state(sessionId);
     const ratio = facts?.contextUsage?.ratio;
     if (!facts || !facts.idle || typeof ratio !== 'number' || !Number.isFinite(ratio)) return false;

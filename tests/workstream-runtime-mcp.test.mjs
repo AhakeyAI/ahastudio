@@ -262,6 +262,9 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'done' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
+  // A3: priority is a reserved scheduling field in either form.
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { priority: 'urgent' } }, 403);
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { note: 'ok' } }, 200);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
   for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'WithdrawAskUser', 'ReadAgentTranscript', 'StartTaskSwarm', 'CreateTask']) {
     await expectStatus('task-agent', tool, {}, 403);
@@ -276,6 +279,8 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('listener', 'CreateTask', { title: 'alert', assigneeAgentId: taskAgent.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', status: 'done' }, 403);
   await expectStatus('listener', 'SendMessage', { sessionId: 'dev', message: 'x' }, 403);
+  await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #13', fields: { priority: 'urgent' } }, 403);
+  await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', fields: { priority: 'high' } }, 403);
   assert.equal((await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #12', fields: { severity: 'high' } }, 200)).result.task.status, 'todo');
   assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
   await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
@@ -1900,4 +1905,123 @@ test('moving the task to in_review counts as the turn report; a turn the CLI int
   assert.equal(notices.length, 1);
   assert.match(notices[0], /@dev TASK-1 \[interrupted\]/);
   assert.doesNotMatch(notices[0], /\[failed\]/);
+});
+
+test('B2: archiving frees the runner timeline maps; a revived agent keeps its seqs rising; deleting the Workstream forgets them', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let turns = 0;
+  const rt = await makeRuntime(t, { root, repo, behaviors: { keeper: async () => { turns += 1; return `turn ${turns}`; } } });
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const runner = service.runner;
+  const spawned = await service.spawnAgent(user, { handle: 'keeper', cli: 'codex', readOnly: true, brief: 'first' });
+  const id = spawned.agentId;
+  const idleAfter = (n) => waitFor(() => store.getAgent(ws.id, id)?.turnCount === n && store.getAgent(ws.id, id).status === 'idle'
+    && !runner.isRunning(id), { label: `turn ${n} idle` });
+  await idleAfter(1);
+  const live = runner.agentTimeline(id);
+  assert.equal(live.turns.length, 1);
+  assert.equal(runner.timelineFootprint(id).live, true);
+  assert.ok(runner.timelineFootprint(id).recent > 0);
+
+  await service.archiveAgent(user, { sessionId: id, keepWorkspace: true });
+  const releasedSeq = runner.timelineSeq(id);
+  assert.ok(releasedSeq > 0);
+  assert.deepEqual(runner.timelineFootprint(id), { live: false, recent: 0, seq: true, released: true },
+    'the live timeline and recent lines are freed; only the two seq numbers stay');
+  assert.equal(runner.agentTimeline(id), null);
+  const measured = await runner.measureOutcome(store.getAgent(ws.id, id));
+  assert.equal(measured.snapshot.timelineSeq, releasedSeq, 'the outcome seq ackTokens bind does not restart at 0 after archive');
+
+  // The archived transcript is rebuilt from durable history, after the header seq the renderer already saw.
+  const reloaded = await service.loadedAgentTimeline({ workstreamId: ws.id, id });
+  assert.equal(reloaded.turns.length, 1);
+  assert.equal(reloaded.turns[0].key, live.turns[0].key);
+  assert.ok(reloaded.seq > live.seq, `rebuilt header seq ${reloaded.seq} must exceed the released ${live.seq}`);
+  assert.equal(runner.timelineFootprint(id).released, false, 'the rebuilt timeline carries the seq now');
+
+  const revived = await service.sendMessage(user, { sessionId: id, message: 'second' });
+  assert.equal(revived.revived, true);
+  await idleAfter(2);
+  const after = runner.agentTimeline(id);
+  assert.deepEqual(after.turns.map((turn) => turn.key).slice(0, 1), [live.turns[0].key], 'earlier turns stay in front');
+  assert.equal(after.turns.length, 2);
+  assert.ok(after.turns[1].generation > after.turns[0].generation, 'new turn keys continue after the stored ones');
+  assert.ok(after.seq > reloaded.seq);
+  assert.ok(runner.timelineSeq(id) > releasedSeq, 'the outcome seq keeps rising across the revival');
+
+  await service.deleteWorkstream(ws.id, { force: true });
+  assert.deepEqual(runner.timelineFootprint(id), { live: false, recent: 0, seq: false, released: false }, 'a deleted Workstream leaves nothing behind');
+});
+
+test('A6: wake overflow is written only to an idle target, under one deterministic path per wake', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { store, ws, service, wakes, wakeResult, busy } = await makeRuntime(t, { root, repo });
+
+  // 1. A busy target gets no overflow write at all.
+  let orchBusy = true;
+  let busyAfterNextWrite = false;
+  const keys = [];
+  let delivered = 0;
+  const q = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => orchBusy,
+    persistOverflow: async ({ key }) => {
+      keys.push(key);
+      if (busyAfterNextWrite) {
+        busyAfterNextWrite = false;
+        orchBusy = true;
+      }
+      return `system/overflow/${key.replace(/[^a-z0-9]/gi, '_').slice(0, 40)}.md`;
+    },
+    deliverWake: async () => { delivered += 1; return { status: 'accepted' }; },
+    maxEventBytes: 300,
+    windowMs: 5,
+  });
+  t.after(() => q.close());
+  q.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: 'A'.repeat(600) });
+  q.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: 'B'.repeat(600) });
+  assert.deepEqual(await q.flush(ws.id), { status: 'busy' });
+  assert.equal(keys.length, 0, 'no overflow document is written for a busy target');
+
+  // 2. The target turns busy after the first event document: the second one is not written this attempt.
+  orchBusy = false;
+  busyAfterNextWrite = true;
+  assert.deepEqual(await q.flush(ws.id), { status: 'busy' });
+  assert.equal(keys.length, 1, 'stops before the next overflow write');
+  assert.equal(q.pending(ws.id).length, 2, 'the batch goes back untouched');
+  assert.equal(delivered, 0);
+
+  // 3. The retry derives the same keys from the same events.
+  orchBusy = false;
+  const firstKey = keys[0];
+  keys.length = 0;
+  const ok = await q.flush(ws.id);
+  assert.equal(ok.status, 'accepted');
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], firstKey, 'the same event persists under the same key on retry');
+  assert.match(firstKey, /^event:/);
+  assert.notEqual(keys[0], keys[1]);
+
+  // 4. End to end: a refused delivery is retried with the same overflow document, never a second one.
+  const overflowDocs = async () => (await service.space.listDocs(ws.id)).filter((d) => d.path.startsWith('system/overflow/'));
+  const docsBefore = (await overflowDocs()).length;
+  wakeResult.value = { status: 'not_accepted', reason: 'driver not ready' };
+  busy.value = false;
+  service.wakeQueue.enqueue(ws.id, { priority: 'P0', kind: 'doc-comment', text: `LONG_${'Z'.repeat(6_000)}_END` });
+  await waitFor(() => wakes.length >= 1, { label: 'first (refused) wake' });
+  wakeResult.value = { status: 'accepted' };
+  service.wakeQueue.notifySessionIdle(ws.id);
+  await waitFor(() => wakes.length >= 2, { label: 'retried wake' });
+  const link = (prompt) => /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(prompt)?.[1];
+  assert.ok(link(wakes[0]), wakes[0]);
+  assert.equal(link(wakes[1]), link(wakes[0]), 'the retry links the same overflow document');
+  assert.match(link(wakes[0]), /^system\/overflow\/wake-[A-Za-z0-9_-]+-[0-9a-f]{24}\.md$/);
+  const docs = await overflowDocs();
+  assert.equal(docs.length, docsBefore + 1, 'one overflow document per wake event, however often it is retried');
+  assert.equal(docs.find((d) => d.path === link(wakes[0])).version, 1, 'identical bytes are not rewritten');
+  const saved = await service.space.getDoc(ws.id, link(wakes[0]));
+  assert.match(saved.content.toString('utf8'), /LONG_Z+_END/);
 });

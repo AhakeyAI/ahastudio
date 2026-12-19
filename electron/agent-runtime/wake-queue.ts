@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 /**
  * The one system-turn wake queue for every coordinating conversation (U3): Workstream Orchestrators
@@ -52,6 +52,18 @@ export interface WakeOverflowRetry {
   attempt: number;
   /** Delay until the automatic retry, or null once the bounded backoff is exhausted. */
   retryInMs: number | null;
+}
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/** Stable overflow key for one event: its durable id (kept across a restart), else its text. */
+export function wakeEventOverflowKey(event: WakeEvent): string {
+  return `event:${event.id ?? `text-${sha256(event.text.trim())}`}`;
+}
+
+/** Stable overflow key for a batch: the ids of its events in delivery order. */
+export function wakeBatchOverflowKey(batch: readonly WakeEvent[]): string {
+  return `batch:${sha256(batch.map((event) => event.id ?? `text-${sha256(event.text.trim())}`).join('\n'))}`;
 }
 
 /** Bounded backoff for failed overflow persistence; after the last delay the queue waits for the next trigger. */
@@ -231,8 +243,12 @@ export interface WakeTarget {
   isBusy(): boolean;
   /** Starts one system turn. A throw counts as `unknown_acceptance` unless it carries `status: 'not_accepted'`. */
   deliver(prompt: string, events: readonly WakeEvent[]): Promise<WakeDeliveryResult>;
-  /** Saves an over-budget batch or event and returns its document path; absent: over-budget batches are refused. */
-  persistOverflow?(content: string): Promise<string | null>;
+  /**
+   * Saves an over-budget batch or event and returns its document path; absent: over-budget batches are refused.
+   * `key` is stable for the same wake events across retries and restarts: a target that derives the path
+   * from it rewrites one document instead of leaving a new one behind on every attempt.
+   */
+  persistOverflow?(content: string, opts?: { key: string }): Promise<string | null>;
   /** A batch may already be running (`unknown_acceptance`): the target pauses further system wakes (I4). */
   onUnknownOutcome?(reason: string): void;
   onFlushed?(result: WakeFlushResult): void;
@@ -495,8 +511,17 @@ export class SystemWakeQueue {
       state.events = [...batch, ...state.events];
       return { status: 'not_accepted', events: batch.length, reason: 'overflow_persist_unavailable' };
     }
+    // Every overflow write is preceded by a fresh check of the target: one that turned busy (or was
+    // suspended or closed) while an earlier document was saved gets no further writes for this attempt.
+    const requeueIfBlocked = (): WakeFlushResult | null => {
+      const status = this.closed ? 'closed' : target.isSuspended() ? 'suspended' : target.isBusy() ? 'busy' : null;
+      if (!status) return null;
+      state.inFlight = null;
+      if (status !== 'closed') state.events = [...batch, ...state.events];
+      return { status };
+    };
     if (batchOverBudget) {
-      overflowPath = await persist!(rawPrompt).catch(() => null);
+      overflowPath = await persist!(rawPrompt, { key: wakeBatchOverflowKey(batch) }).catch(() => null);
       if (!overflowPath) return this.overflowPersistFailed(key, state, batch);
     } else if (hasOversizedEvent) {
       // Persist oversized individual wake events (e.g. long doc-comment / swarm-post / notice) so nothing is silently truncated.
@@ -507,7 +532,9 @@ export class SystemWakeQueue {
           nextEvents.push(ev);
           continue;
         }
-        const evPath = await persist!(`# Overflow Wake Event (${ev.kind})\n\n${flat}\n`).catch(() => null);
+        const blocked = requeueIfBlocked();
+        if (blocked) return blocked;
+        const evPath = await persist!(`# Overflow Wake Event (${ev.kind})\n\n${flat}\n`, { key: wakeEventOverflowKey(ev) }).catch(() => null);
         if (!evPath) return this.overflowPersistFailed(key, state, batch);
         nextEvents.push({
           ...ev,

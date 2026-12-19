@@ -153,6 +153,7 @@ function controllerHarness({ ratio = 0.8, supportsCompact = true, idle = true, d
   const facts = { contextUsage: ratio === null ? null : { ratio, usedTokens: Math.round(ratio * 1000), contextWindow: 1000 }, regularTurns: 0, supportsCompact, idle };
   const calls = [];
   let armed = null;
+  let docReads = 0;
   const settled = [];
   const port = {
     sessionFor: (id) => (id === workstream.id ? 'agent-session-orch' : null),
@@ -171,12 +172,12 @@ function controllerHarness({ ratio = 0.8, supportsCompact = true, idle = true, d
     },
     tasks: { listTasks: () => [taskFacts(1)] },
     askUser: { listPending: () => [] },
-    space: { listDocs: async () => [{ path: 'plan.md', version: 2 }], collectSetupNotes: () => '' },
+    space: { listDocs: async () => { docReads += 1; return [{ path: 'plan.md', version: 2 }]; }, collectSetupNotes: () => '' },
     sessions: () => port,
     onSettledIdle: (id) => settled.push(id),
   });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
-  return { controller, facts, calls, armedPrefix: () => armed, settled, settle, workstream };
+  return { controller, facts, calls, armedPrefix: () => armed, settled, settle, workstream, docReads: () => docReads };
 }
 
 test('controller: below 78% nothing; at 78% one /compact and a one-shot briefing armed for the next turn; cooldown holds', async () => {
@@ -208,6 +209,38 @@ test('controller: below 78% nothing; at 78% one /compact and a one-shot briefing
   assert.deepEqual(h.calls.map((c) => c[0]), ['compact', 'compact']);
 });
 
+test('controller: the doc index is read only when a compact or rollover actually starts (B5)', async () => {
+  const h = controllerHarness({ ratio: 0.5 });
+  for (let i = 0; i < 5; i += 1) assert.equal(h.controller.onOrchestratorIdle('ws_abc'), false);
+  await h.settle();
+  assert.equal(h.docReads(), 0, 'an idle Orchestrator below the line never lists the Shared File Space');
+  h.facts.idle = false;
+  h.facts.contextUsage.ratio = 0.95;
+  assert.equal(h.controller.onOrchestratorIdle('ws_abc'), false);
+  await h.settle();
+  assert.equal(h.docReads(), 0, 'a busy Orchestrator does not list it either');
+
+  h.facts.idle = true;
+  h.facts.contextUsage.ratio = 0.8;
+  assert.equal(h.controller.onOrchestratorIdle('ws_abc'), true);
+  await h.settle();
+  assert.deepEqual(h.calls.map((c) => c[0]), ['compact']);
+  assert.equal(h.docReads(), 1, 'an accepted compact refreshes the index for its briefing');
+  assert.match(h.armedPrefix()(), /plan\.md v2/);
+
+  h.facts.contextUsage.ratio = 0.86;
+  h.facts.regularTurns = 2;
+  assert.equal(h.controller.onOrchestratorIdle('ws_abc'), true);
+  await h.settle();
+  assert.equal(h.calls[1][0], 'rollover');
+  assert.equal(h.docReads(), 2, 'a rollover reads the index before building its briefing');
+  assert.match(h.calls[1][2], /plan\.md v2/);
+  // Back under the line: idles read nothing again.
+  h.facts.contextUsage.ratio = 0.2;
+  for (let i = 0; i < 3; i += 1) assert.equal(h.controller.onOrchestratorIdle('ws_abc'), false);
+  await h.settle();
+  assert.equal(h.docReads(), 2);
+});
 test('controller: a compacted thread still at >=85% rolls over statelessly with the full briefing', async () => {
   const h = controllerHarness({ ratio: 0.8 });
   assert.equal(h.controller.onOrchestratorIdle('ws_abc'), true);

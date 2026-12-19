@@ -48,8 +48,11 @@ export interface WorkstreamWakeTargetDeps {
   isBusy: (workstreamId: string) => boolean;
   /** Starts one system turn on the Orchestrator conversation. A throw counts as `unknown_acceptance` unless it carries `status: 'not_accepted'`. */
   deliverWake: (workstreamId: string, prompt: string, events: readonly WakeEvent[]) => Promise<WakeDeliveryResult>;
-  /** Persists an over-budget wake batch to `system/overflow/<timestamp>-<agentId>.md` and returns its space path (§5.2.2). */
-  persistOverflow?: (input: { workstreamId: string; agentId: string; content: string }) => Promise<string | null>;
+  /**
+   * Persists an over-budget wake batch or event under `system/overflow/` and returns its space path (§5.2.2).
+   * With `key` (stable for the same wake events) the path is derived from it, so retries reuse one document.
+   */
+  persistOverflow?: (input: { workstreamId: string; agentId: string; content: string; key?: string }) => Promise<string | null>;
   onFlushed?: (workstreamId: string, result: WakeFlushResult) => void;
   /** The Orchestrator conversation's generation, recorded with each persisted delivery. */
   generation?: (workstreamId: string) => string | null;
@@ -72,7 +75,7 @@ export function workstreamWakeResolver(deps: WorkstreamWakeTargetDeps): (key: st
       isBusy: () => deps.isBusy(workstreamId),
       deliver: (prompt, events) => deps.deliverWake(workstreamId, prompt, events),
       generation: () => deps.generation?.(workstreamId) ?? null,
-      ...(deps.persistOverflow ? { persistOverflow: (content: string) => deps.persistOverflow!({ workstreamId, agentId, content }) } : {}),
+      ...(deps.persistOverflow ? { persistOverflow: (content: string, opts?: { key: string }) => deps.persistOverflow!({ workstreamId, agentId, content, ...(opts?.key ? { key: opts.key } : {}) }) } : {}),
       onUnknownOutcome: (reason) => {
         const orchestratorId = deps.store.getWorkstream(workstreamId)?.orchestratorAgentId;
         if (orchestratorId) deps.store.markAgentOutcomeUnknown(workstreamId, orchestratorId, `系统唤醒投递结果未知：${reason}`);

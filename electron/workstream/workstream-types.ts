@@ -192,7 +192,7 @@ export interface WorkstreamTask {
   status: WorkstreamTaskStatus;
   /** Optional free-form stage label, e.g. "scoping" | "implementing" | "verifying". */
   stage?: string;
-  /** Extra structured fields such as priority, severity, dedupeKey, sourceAlertId. */
+  /** Extra structured fields such as severity, dedupeKey, sourceAlertId; `priority` and `blockedBy` are reserved for scheduling. */
   fields?: Record<string, WorkstreamTaskFieldValue>;
   executionMode: 'standalone' | 'swarm';
   repoId: string | null;
