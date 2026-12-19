@@ -76,6 +76,18 @@ const api = {
     list: () => ipcRenderer.invoke('settings:list-cli-inventory'),
   },
 
+  localTools: {
+    list: () => ipcRenderer.invoke('local-tools:list', {}),
+    refresh: (ids) => ipcRenderer.invoke('local-tools:refresh', ids ? { ids } : {}),
+    choose: (id) => ipcRenderer.invoke('local-tools:choose', { id }),
+    reset: (id) => ipcRenderer.invoke('local-tools:reset', { id }),
+    onChanged: (cb) => {
+      const listener = (_, tools) => cb(tools);
+      ipcRenderer.on('local-tools:changed', listener);
+      return () => ipcRenderer.removeListener('local-tools:changed', listener);
+    },
+  },
+
   orchestrationSettings: {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),

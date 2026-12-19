@@ -134,7 +134,7 @@ export interface WorkstreamDriverLaunchSpec {
 export type WorkstreamDriverLauncher = (spec: WorkstreamDriverLaunchSpec) => AgentSessionDriver;
 
 /** Real-CLI launcher for Workstream sub-agents on the shared agent launcher (Workstream plane). */
-export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): WorkstreamDriverLauncher {
+export function createWorkstreamDriverLauncher(opts: { mcpServerPath: string; nodePath: string | (() => string); userDataDir?: string }): WorkstreamDriverLauncher {
   return (spec) => {
     const driver = launchAgentDriver(opts, spec);
     if (!driver) throw new WorkstreamError('invalid_argument', `${spec.cliId} 不能作为 Workstream 子 Agent 运行。`);

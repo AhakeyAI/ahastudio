@@ -11,6 +11,7 @@ import {
   launcherAgents,
   launcherCatalog,
   launcherPrefs,
+  launchUnavailableReason,
   resolveDefaultAgent,
   type LauncherAgent,
   type LauncherMode,
@@ -175,6 +176,7 @@ export function AgentLaunchPicker({
           const selected = value === agent.id;
           const isDefault = defaultId === agent.id && can;
           const showTerminal = Boolean(onLaunchTerminal && !desktopOnly && agent.terminal && agent.desktop);
+          const unavailable = can ? null : launchUnavailableReason(agent, mode, desktopOnly);
           return (
             <div
               key={agent.id}
@@ -185,6 +187,7 @@ export function AgentLaunchPicker({
               aria-disabled={!can || undefined}
               data-active={active?.id === agent.id || undefined}
               className="alp-row"
+              title={unavailable ?? undefined}
               onMouseMove={() => { if (can && activeId !== agent.id) setActiveId(agent.id); }}
             >
               <button

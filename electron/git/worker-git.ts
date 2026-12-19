@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { runGitCommand } from './git-exec.js';
+import { gitBinary, runGitCommand } from './git-exec.js';
 import { parseWorktreeListPorcelain } from './porcelain-parser.js';
 
 let standaloneDataDir: string | undefined;
@@ -23,7 +23,7 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
   }
   let count = Math.max(0, Number.parseInt(process.env.GIT_CONFIG_COUNT ?? '', 10) || 0);
   const env: Record<string, string> = { GIT_CONFIG_COUNT: String(count) };
-  const git = (args: string[]) => spawnSync('git', args, {
+  const git = (args: string[]) => spawnSync(gitBinary(), args, {
     cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env, LC_ALL: 'C' },
   });
   const remotes = git(['remote']);

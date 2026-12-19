@@ -50,6 +50,8 @@ import { resolveDriverPermission, snapshotRunningPermission } from './orchestrat
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
+import { localTools } from './local-tools/service.js';
+import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -91,6 +93,7 @@ app.setName(APP_NAME);
 if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId(APP_ID);
 const paths = appPaths(app.getPath('userData'));
 mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
+localTools.configure({ configFile: paths.localTools });
 app.setPath('sessionData', paths.sessionData);
 const profileRoot = paths.profile;
 let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
@@ -121,6 +124,7 @@ let agentHookServer: AgentHookServer | null = null;
 let disposeAgentIpc: (() => void) | null = null;
 let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
+let disposeLocalTools: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopPlatform: (() => Promise<void>) | undefined;
 let startup: Promise<void> | undefined;
@@ -481,10 +485,8 @@ async function startApp() {
   disposeActivityIpc = registerActivityIpc(ipcCtx).dispose;
 
   const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
-  const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
+  const { DriverRegistry, nativeDriverEntries } =
     await import('./agent-drivers/driver-registry.js');
-  const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
-  const { resolveBinaryFromPath } = await import('./bin-resolve.js');
   const { dispatchCompanionHttpAction } = await import(
     './orchestration/companion-cli-router.js'
   );
@@ -561,13 +563,8 @@ async function startApp() {
     }
   })();
   const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
-  let swarmCliCache: { at: number; clis: string[] } | null = null;
-  const swarmAvailableClis = (): string[] => {
-    if (swarmCliCache && Date.now() - swarmCliCache.at < 30_000) return swarmCliCache.clis;
-    const clis = SWARM_CLIS.filter((cli) => resolveAgentCommand(cli === 'codex' ? 'codex' : headlessWorkerCommand(cli)) !== null);
-    swarmCliCache = { at: Date.now(), clis };
-    return clis;
-  };
+  // Same answer as settings and the launch menus: the CLI can start as a desktop process.
+  const swarmAvailableClis = (): string[] => SWARM_CLIS.filter((cli) => localTools.get(cli).launch !== null);
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
@@ -679,7 +676,7 @@ async function startApp() {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: () => localTools.nodePath() ?? 'node' }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -760,7 +757,7 @@ async function startApp() {
     brainPrompt,
     outbox: deliveryLedger.outbox(),
     store: swarmStore,
-    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: () => localTools.nodePath() ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
@@ -813,7 +810,7 @@ async function startApp() {
   await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
-    const node = resolveBinaryFromPath('node');
+    const node = localTools.nodePath();
     if (!node || !workstreamService) throw new Error('Workstream MCP Server needs node on PATH');
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
@@ -824,7 +821,7 @@ async function startApp() {
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
   const swarmCoordinatorMcp = (sessionId: string) => {
-    const node = resolveBinaryFromPath('node');
+    const node = localTools.nodePath();
     if (!node) throw new Error('Swarm MCP Server needs node on PATH');
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
@@ -834,7 +831,7 @@ async function startApp() {
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
-    const node = resolveBinaryFromPath('node');
+    const node = localTools.nodePath();
     if (!node) throw new Error('Project memory MCP Server needs node on PATH');
     const credentials = brainPlane.credentials(sessionId);
     return {
@@ -925,10 +922,10 @@ async function startApp() {
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
-    swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && plainConversationAutoTeam(swarmSettings()),
+    swarmLobby: () => swarmEndpointReady && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
-    brainMcp: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && memoryEnabled(),
+    brainMcp: () => swarmEndpointReady && Boolean(localTools.nodePath()) && memoryEnabled(),
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1473,6 +1470,11 @@ async function startApp() {
     isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
   });
   registerSettingsWindowIpc();
+  disposeLocalTools = registerLocalToolsIpc({
+    isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
+    drivers: () => driverRegistry.list(),
+    controlPlaneReady: () => swarmEndpointReady,
+  }).dispose;
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
@@ -1559,6 +1561,8 @@ app.on('before-quit', (event) => {
   try {
     disposeAgentHooks?.();
     disposeAgentHooks = null;
+    disposeLocalTools?.();
+    disposeLocalTools = null;
   } catch { /* ignore */ }
   try {
     disposeAgentIpc?.();
