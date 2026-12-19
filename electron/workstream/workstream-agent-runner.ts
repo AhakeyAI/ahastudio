@@ -402,6 +402,8 @@ export class WorkstreamAgentRunner {
   private readonly grants = new Map<string, Set<string>>();
   private readonly timelineSeqs = new Map<string, number>();
   private readonly timelines = new Map<string, string[]>();
+  /** Header seq of a released live timeline, so a rebuilt one keeps the renderer's patch order. */
+  private readonly releasedTimelineSeqs = new Map<string, number>();
   /** Lifecycle holds (archive, interrupt): no message is queued and no turn starts meanwhile. */
   private readonly holds = new Map<string, string>();
   private readonly turnWaiters = new Map<string, Array<() => void>>();
@@ -1193,6 +1195,7 @@ export class WorkstreamAgentRunner {
         ...(this.deps.history?.bind({
           id: handle, kind: 'workstream-agent', workstreamId: agent.workstreamId, agentId: agent.id, swarmId: null, cliId: agent.cliId,
         }, agent.providerSessionId ?? null) ?? {}),
+        ...(this.releasedTimelineSeqs.has(agent.id) ? { seqBase: this.releasedTimelineSeqs.get(agent.id) } : {}),
         redact: (text) => this.runtimes.get(agent.id)?.driver.redactText(text) ?? text,
         now: () => this.now(),
         onPatch: (change) => {
@@ -1203,6 +1206,7 @@ export class WorkstreamAgentRunner {
           }
         },
       });
+      this.releasedTimelineSeqs.delete(agent.id);
       timeline.setMeta({ alive: this.runtimes.has(agent.id), providerSessionId: agent.providerSessionId });
       this.workerTimelines.set(agent.id, timeline);
     }
@@ -1232,6 +1236,39 @@ export class WorkstreamAgentRunner {
   /** Hands every buffered output tail to durable history (before the app drains it on exit). */
   flushHistory(): void {
     for (const timeline of this.workerTimelines.values()) timeline.flushHistory();
+  }
+
+  /**
+   * Frees an agent's in-memory timelines once its process is stopped, after handing buffered output
+   * to durable history. An archived agent (`forget: false`) can be revived: its outcome seq is kept
+   * (ackTokens bind it, so it must never move backwards) and a rebuilt live timeline continues from
+   * the released header seq and reloads its turns from durable history. `forget: true` (the agent
+   * or its Workstream is gone) drops every trace. Without durable history the live timeline is the
+   * only transcript, so an archived agent keeps it.
+   */
+  releaseAgentTimeline(agentId: string, opts: { forget?: boolean } = {}): void {
+    if (!opts.forget && !this.deps.history) return;
+    const timeline = this.workerTimelines.get(agentId);
+    if (timeline) {
+      timeline.flushHistory();
+      this.workerTimelines.delete(agentId);
+      if (!opts.forget) this.releasedTimelineSeqs.set(agentId, timeline.getHeader().seq);
+    }
+    this.timelines.delete(agentId);
+    if (opts.forget) {
+      this.timelineSeqs.delete(agentId);
+      this.releasedTimelineSeqs.delete(agentId);
+    }
+  }
+
+  /** Test and diagnostics view of what the runner still holds in memory for one agent. */
+  timelineFootprint(agentId: string): { live: boolean; recent: number; seq: boolean; released: boolean } {
+    return {
+      live: this.workerTimelines.has(agentId),
+      recent: this.timelines.get(agentId)?.length ?? 0,
+      seq: this.timelineSeqs.has(agentId),
+      released: this.releasedTimelineSeqs.has(agentId),
+    };
   }
 
   // Timeline bookkeeping (in memory; the inspection token is bound to it) -------------------------
@@ -1825,7 +1862,7 @@ export function buildTaskAgentPreamble(
     'How to work:',
     '- Work silently. Report to @orchestrator with SendMessage only when you are done, blocked, or produced something others depend on; include evidence (what changed, how you checked it).',
     ...(listener ? [
-      '- You may only create new proposal/alert tasks and append notes, fields or links to existing ones; never close or reassign tasks.',
+      '- You may only create new proposal/alert tasks and append notes, fields or links to existing ones; never close or reassign tasks. Record an alert level as fields.severity: fields.priority and fields.blockedBy are reserved for the orchestrator\'s scheduling and are refused.',
     ] : [
       '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask and tell @orchestrator. Only the orchestrator marks tasks done.',
     ]),

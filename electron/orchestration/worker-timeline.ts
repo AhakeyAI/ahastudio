@@ -525,6 +525,8 @@ export interface WorkerTimelineOptions {
   generationBase?: number;
   /** Durable history holds turns that are not loaded into this timeline. */
   olderHistory?: boolean;
+  /** Header seq to continue from when this timeline replaces a released one for the same handle (patch consumers drop seqs they already saw). */
+  seqBase?: number;
 }
 
 /** One mutation's effect; item and turn are live references, cloned when a patch is flushed. */
@@ -560,7 +562,7 @@ export class WorkerTimeline {
       ...(options.policy !== undefined ? { policy: options.policy } : {}),
       ...(options.network !== undefined ? { network: options.network } : {}),
       alive: true,
-      seq: 0,
+      seq: Math.max(0, options.seqBase ?? 0),
       ...(options.olderHistory ? { olderHistory: true } : {}),
     };
     this.redact = options.redact ?? ((text) => text);

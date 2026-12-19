@@ -1,11 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { describeAdmissionBlock, type AgentAdmission } from '../agent-runtime/admission.js';
 import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
-import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
+import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, PRIORITY_FIELD, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -148,7 +148,13 @@ const MAX_UI_IMAGE_BINARY = 10 * 1024 * 1024;
 export const DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES = 4 * 1024;
 /** Read-only Shared File Space prefix where host-managed overflow payloads are stored (§5.2.2). */
 export const SYSTEM_OVERFLOW_PREFIX = 'system/overflow/';
+
+/** File name of a wake overflow document: one per stable wake key, so retries never add documents. */
+export function wakeOverflowFileName(safeAgentId: string, key: string): string {
+  return `wake-${safeAgentId}-${createHash('sha256').update(key).digest('hex').slice(0, 24)}.md`;
+}
 const TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'in_progress', 'in_review', 'done', 'canceled']);
+const OPEN_TASK_STATUSES: ReadonlySet<WorkstreamTaskStatus> = new Set(['todo', 'in_progress', 'in_review']);
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
@@ -274,7 +280,7 @@ export class WorkstreamService {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
-      persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
+      persistOverflow: ({ workstreamId, agentId, content, key }) => this.saveOverflowDocument(workstreamId, agentId, content, key),
       generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
@@ -758,6 +764,7 @@ export class WorkstreamService {
       if (agent) {
         try {
           this.store.deleteAgent(ws.id, agent.id);
+          this.runner.releaseAgentTimeline(agent.id, { forget: true });
         } catch (rollback) {
           problems.push(`未能删除 Agent 记录：${rollback instanceof Error ? rollback.message : String(rollback)}`);
         }
@@ -1328,7 +1335,10 @@ export class WorkstreamService {
           warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;
         }
       }
-      return { archived: this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true }), state, warning };
+      const archived = this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true });
+      // The process exit is confirmed above; a revival rebuilds the live timeline from durable history.
+      this.runner.releaseAgentTimeline(agent.id);
+      return { archived, state, warning };
     });
     this.git.pruneAgentApprovals(ws.id, agent.id, `@${agent.handle} 已归档`);
     this.store.appendBoardEvent(ws.id, {
@@ -1391,16 +1401,20 @@ export class WorkstreamService {
 
   // Tasks ------------------------------------------------------------------------------------------
 
-  /** `blockedBy` (tool argument or the reserved field) and `priority` (tool argument) as validated field changes; coordinators only. */
+  /**
+   * `blockedBy` (tool argument or the reserved field) and `priority` (tool argument) as validated field changes.
+   * Both reserved fields drive scheduling, so only coordinators may set them, in either form.
+   */
   private dependencyPatch(caller: WorkstreamCaller, taskId: string | null, args: Record<string, unknown>): ReturnType<typeof dependencyFieldPatch> {
     const raw = args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields) ? args.fields as Record<string, unknown> : {};
     const blockedBy = args.blockedBy !== undefined ? args.blockedBy : raw[BLOCKED_BY_FIELD];
-    // A free-form `fields.priority` (e.g. a listener's alert severity) stays as written; only the tool argument is validated.
+    // A coordinator's raw `fields.priority` stays as written (taskPriorityRank ignores unknown values); only the tool argument is validated.
     const priority = args.priority;
     const removed = Array.isArray(args.removeFields) ? args.removeFields.map(String) : [];
-    const touches = blockedBy !== undefined || priority !== undefined || removed.includes(BLOCKED_BY_FIELD);
+    const touches = blockedBy !== undefined || priority !== undefined || raw[PRIORITY_FIELD] !== undefined
+      || removed.includes(BLOCKED_BY_FIELD) || removed.includes(PRIORITY_FIELD);
     if (touches && caller.role !== 'orchestrator' && caller.role !== 'user') {
-      throw new WorkstreamError('permission_denied', '只有 Orchestrator 或人可以设置任务的依赖（blockedBy）。', { reason: 'permission_denied' });
+      throw new WorkstreamError('permission_denied', '只有 Orchestrator 或人可以设置任务的依赖（blockedBy）和优先级（priority）；告警级别请用 fields.severity。', { reason: 'permission_denied' });
     }
     return dependencyFieldPatch(taskId, { blockedBy, priority }, (id) => this.tasks.readTask(caller.workstreamId, id));
   }
@@ -1478,7 +1492,38 @@ export class WorkstreamService {
     // A deleted task ends its nested Swarm the same way a canceled one does.
     const removed = this.tasks.readTask(caller.workstreamId, task.id, { includeDeleted: true });
     if (removed) this.bridge.taskChanged(removed);
-    return { deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。' };
+    const released = this.releaseDependents(caller.workstreamId, task);
+    return {
+      deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。',
+      ...(released.length ? { removedFromBlockedBy: released } : {}),
+    };
+  }
+
+  /**
+   * A task was deleted: drop its id from every live task's `blockedBy` so no dangling reference stays,
+   * and tell the Orchestrator about open tasks this unblocked. A deleted blocker that was already done
+   * unblocked them when it closed, so it wakes nobody now.
+   */
+  private releaseDependents(workstreamId: string, deleted: WorkstreamTask): string[] {
+    const read = (id: string) => this.tasks.readTask(workstreamId, id);
+    const released: string[] = [];
+    for (const task of this.tasks.listTasks(workstreamId)) {
+      const ids = taskBlockerIds(task);
+      if (!ids.includes(deleted.id)) continue;
+      const rest = ids.filter((id) => id !== deleted.id);
+      const cleaned = this.tasks.updateTask(workstreamId, task.id, rest.length
+        ? { fields: { [BLOCKED_BY_FIELD]: rest.join(',') } }
+        : { removeFields: [BLOCKED_BY_FIELD] });
+      released.push(task.id);
+      if (deleted.status === 'done' || !OPEN_TASK_STATUSES.has(cleaned.status) || openBlockers(cleaned, read).length) continue;
+      const text = `[unblocked] ${cleaned.id}「${cleaned.title}」的前置任务 ${deleted.id}「${deleted.title}」已被删除（不是完成），其余前置任务均已完成，可以派发了；如果它确实依赖被删除任务的产出，请先调整。`;
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'task-transition', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: cleaned.id, summary: text,
+        refs: [{ type: 'task', value: cleaned.id }, { type: 'task', value: deleted.id }],
+      });
+      this.notifyOrchestrator(workstreamId, { priority: 'P1', kind: 'notice', text });
+    }
+    return released;
   }
 
   /** RenameAgent: the person's title wins; once they renamed an agent the Orchestrator may not overwrite it. */
@@ -1674,12 +1719,19 @@ export class WorkstreamService {
 
   // Shared File Space (I8) ------------------------------------------------------------------------
 
-  /** Saves an over-budget payload under `system/overflow/<timestamp>-<agentId>.md` (§5.2.2). */
-  private async saveOverflowDocument(workstreamId: string, agentId: string, content: string): Promise<string | null> {
+  /**
+   * Saves an over-budget payload under `system/overflow/` (§5.2.2): `<timestamp>-<agentId>.md`, or with a
+   * stable wake `key` `wake-<agentId>-<sha256(key)[:24]>.md`, written idempotently.
+   */
+  private async saveOverflowDocument(workstreamId: string, agentId: string, content: string, key?: string): Promise<string | null> {
     if (this.store.isWorkstreamReadOnly(workstreamId)) return null;
-    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
     const safeAgent = (agentId || 'host').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'host';
     const bytes = Buffer.from(content, 'utf8');
+    if (key) {
+      const path = `${SYSTEM_OVERFLOW_PREFIX}${wakeOverflowFileName(safeAgent, key)}`;
+      return this.writeOverflowIdempotent(workstreamId, path, bytes);
+    }
+    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const suffix = attempt === 0 ? '' : `-${randomBytes(4).toString('hex')}`;
       const path = `${SYSTEM_OVERFLOW_PREFIX}${stamp}-${safeAgent}${suffix}.md`;
@@ -1703,6 +1755,27 @@ export class WorkstreamService {
       }
     }
     return null;
+  }
+
+  /**
+   * Writes one overflow document at a fixed path: the same bytes already there are reused as is,
+   * different bytes replace them. The current version is read first, because a version conflict
+   * would leave a copy under `.conflicts/` on every retry.
+   */
+  private async writeOverflowIdempotent(workstreamId: string, path: string, bytes: Buffer): Promise<string | null> {
+    try {
+      const existing = await this.space.getDoc(workstreamId, path);
+      if (existing && existing.content.equals(bytes)) return existing.doc.path;
+      const res = await this.space.writeDoc({
+        workstreamId, path, content: bytes, mime: 'text/markdown', actor: 'host', expectedVersion: existing?.doc.version ?? 0,
+      });
+      if (!res.ok) return null;
+      this.store.notifyChanged(workstreamId, 'doc:overflow', res.doc.path);
+      return res.doc.path;
+    } catch (error) {
+      console.warn('[workstream] overflow document persistence failed:', error);
+      return null;
+    }
   }
 
   /** Full document read for the desktop UI (no 24 KiB MCP context cap; includes localPath and text version history). */
@@ -2170,6 +2243,7 @@ export class WorkstreamService {
       throw error;
     }
     this.deps.timelineHistory?.confirmDetach(ws.id);
+    for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);
     for (const agent of agents) {
       if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;

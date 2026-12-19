@@ -18,7 +18,7 @@ const LINK_SCHEMA = {
   required: ['kind'],
 };
 
-const FIELDS_SCHEMA = { type: 'object', description: 'Structured fields (string | number | boolean | null), e.g. priority, severity, dedupeKey.' };
+const FIELDS_SCHEMA = { type: 'object', description: 'Structured fields (string | number | boolean | null), e.g. severity, dedupeKey. priority and blockedBy are reserved scheduling fields (Orchestrator only).' };
 const STATUS_SCHEMA = { type: 'string', enum: ['todo', 'in_progress', 'in_review', 'done', 'canceled'] };
 
 /** Workstream MCP tools (Orchestrators, sub-agents, the person): names must equal WORKSTREAM_TOOL_NAMES. */
