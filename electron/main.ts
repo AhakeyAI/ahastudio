@@ -52,7 +52,7 @@ import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
-import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
+import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveBootstrapUserData } from './app-identity.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -77,21 +77,16 @@ protocol.registerSchemesAsPrivileged([
 // ADR-01: the app owns only profiles/ and runtime/ under <userData>. Chromium session data moves
 // into runtime/ too, so nothing a retired build left in <userData> is ever read or rewritten.
 // The root is settled before anything reads userData or takes the single-instance lock, which is keyed by it.
-const electronDefaultUserData = join(app.getPath('appData'), app.getName());
-const electronDefaultExisted = existsSync(electronDefaultUserData);
-const userDataRoot = resolveUserDataDir({
-  appData: app.getPath('appData'),
-  current: app.getPath('userData'),
-  electronDefault: electronDefaultUserData,
-  packaged: app.isPackaged,
-  explicitSwitch: app.commandLine.hasSwitch('user-data-dir'),
-});
-discardUnusedDefaultDir(electronDefaultUserData, electronDefaultExisted, userDataRoot);
+const bootstrapUserData = resolveBootstrapUserData(app);
+const userDataRoot = bootstrapUserData.userDataRoot;
+if (bootstrapUserData.electronDefault) {
+  discardUnusedDefaultDir(bootstrapUserData.electronDefault, bootstrapUserData.electronDefaultExisted, userDataRoot);
+}
 app.setPath('userData', userDataRoot);
 app.setName(APP_NAME);
 // Matches the AUMID electron-builder gives the installed shortcuts, so Windows attributes notifications to AhaStudio.
 if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId(APP_ID);
-const paths = appPaths(app.getPath('userData'));
+const paths = appPaths(userDataRoot);
 mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
 localTools.configure({ configFile: paths.localTools });
 app.setPath('sessionData', paths.sessionData);

@@ -163,6 +163,8 @@ function SwarmSwitcher({ items, currentId, onChoose, label }: {
 }
 
 export function SwarmPanel({
+  mode = 'workstream',
+  workstreamId,
   cwd,
   activeSessionId,
   requestedSwarmId,
@@ -178,6 +180,8 @@ export function SwarmPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  mode?: 'workstream' | 'project';
+  workstreamId?: string | null;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
@@ -196,9 +200,6 @@ export function SwarmPanel({
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
 
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
-  if (!wsState.loaded || !wsState.available) {
-    return <div className="swarm-panel"><div className="swarm-empty">{wsState.error ?? '正在加载工作流…'}</div></div>;
-  }
   const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
   const selected = swarmState.swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
   if (selected && !nested.has(selected.id)) {
@@ -212,8 +213,15 @@ export function SwarmPanel({
       />
     );
   }
+  if (mode === 'project') {
+    return <div className="swarm-panel"><div className="swarm-empty">当前会话没有活跃的 Swarm</div></div>;
+  }
+  if (!wsState.loaded || !wsState.available) {
+    return <div className="swarm-panel"><div className="swarm-empty">{wsState.error ?? '正在加载工作流…'}</div></div>;
+  }
   return (
     <WorkstreamFusedPanel
+      workstreamId={workstreamId}
       snapshot={wsState.snapshot}
       spaces={wsState.spaces}
       error={wsState.error}
@@ -234,6 +242,7 @@ export function SwarmPanel({
 }
 
 function WorkstreamFusedPanel({
+  workstreamId,
   snapshot,
   spaces,
   error,
@@ -250,6 +259,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  workstreamId?: string | null;
   snapshot: WorkstreamSnapshot | null;
   spaces: Readonly<Record<string, WorkstreamSnapshot>>;
   error: string | null;
@@ -293,13 +303,17 @@ function WorkstreamFusedPanel({
     setRequestedDoc((prev) => consumeRequestedDoc(prev, nonce));
   }, []);
 
-  const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
+  const activeWorkstreamId = workstreamId ?? snapshot?.activeWorkstreamId ?? null;
   // Scope rendered board/graph events strictly to the active Workstream (P1-06: zero cross-space leak).
   const boardEvents = activeWorkstreamId && boardState.workstreamId === activeWorkstreamId ? boardState.events : [];
-  const activeSpace = snapshot ?? (activeWorkstreamId ? spaces[activeWorkstreamId] : null);
+  const activeSpace = activeWorkstreamId
+    ? (spaces[activeWorkstreamId] ?? (snapshot?.activeWorkstreamId === activeWorkstreamId ? snapshot : null))
+    : null;
   const activeWorkstream: Workstream | null = useMemo(
-    () => (activeWorkstreamId && activeSpace ? activeSpace.workstreams.find((w) => w.id === activeWorkstreamId) ?? null : null),
-    [activeWorkstreamId, activeSpace],
+    () => (activeWorkstreamId && (activeSpace ?? snapshot)
+      ? (activeSpace ?? snapshot)!.workstreams.find((w) => w.id === activeWorkstreamId) ?? null
+      : null),
+    [activeWorkstreamId, activeSpace, snapshot],
   );
 
   // Follow external tab / document navigation requests (e.g. clicking a `document://` chip).

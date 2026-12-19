@@ -43,6 +43,12 @@ import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
 import { clampRightPanelWidth, type BrainPanelRequest, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import {
+  readRightPanelTabForMode,
+  sanitizeViewForMode,
+  writeRightPanelTabForMode,
+  type RightPanelMode,
+} from '../lib/right-panel-tabs-model';
 import { onOpenBrain } from '../lib/brain-panel-events';
 import { OPEN_SWARM_EVENT, swarmClient } from '../lib/swarm-client';
 import { memberActivity } from '../lib/swarm-view-model';
@@ -146,13 +152,6 @@ function readDirectories(): string[] {
   }
 }
 
-function readRightPanelTab(): RightPanelTab {
-  const value = localStorage.getItem('aha.rightPanel.tab');
-  // The v1 `board` tab was replaced in place by Swarm (Phase S2).
-  if (value === 'board') return 'swarm';
-  return value === 'files' || value === 'worktrees' || value === 'memory' || value === 'swarm' ? value : 'changes';
-}
-
 function paneCwd(win: { cwd?: string; panes?: Record<string, { cwd?: string }> }, leafId: string) {
   return terminalSessionStore.getState(leafId).cwd ?? win.panes?.[leafId]?.cwd ?? win.cwd;
 }
@@ -219,7 +218,8 @@ export function LocalTerminalWorkspace({
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [brainRequest, setBrainRequest] = useState<BrainPanelRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
-  const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
+  const [workstreamRightTab, setWorkstreamRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'workstream'));
+  const [projectRightTab, setProjectRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'project'));
   const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [landingBusy, setLandingBusy] = useState(false);
@@ -308,6 +308,31 @@ export function LocalTerminalWorkspace({
   const stageContext = resolveStageContext({ activeWindowId: active?.id ?? null, orchestratorWorkstreamOf, state: stageTabs });
   const stageEntry = contextTabs(stageTabs, stageContext?.key);
   const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
+  const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId : null;
+  const rightPanelMode: RightPanelMode = stageWorkstreamId ? 'workstream' : 'project';
+  const nestedSwarmIds = useMemo(
+    () => new Set(workstreamSnapshot?.workstreams.flatMap((ws) => ws.swarmSessionIds) ?? []),
+    [workstreamSnapshot],
+  );
+  const activeStandaloneSwarmId = !stageWorkstreamId && activeIsSession && active?.workerId
+    ? swarmState.swarms.find((sw) => sw.coordinatorSessionId === active.workerId && !nestedSwarmIds.has(sw.id))?.id ?? null
+    : null;
+  const hasStandaloneSwarm = Boolean(
+    activeStandaloneSwarmId || (swarmRequest?.swarmId && !nestedSwarmIds.has(swarmRequest.swarmId)),
+  );
+  const rightTab: RightPanelTab = sanitizeViewForMode(
+    rightPanelMode === 'workstream' ? workstreamRightTab : projectRightTab,
+    rightPanelMode,
+    { hasSwarm: hasStandaloneSwarm },
+  );
+  const rightPanelModeRef = useRef<RightPanelMode>(rightPanelMode);
+  rightPanelModeRef.current = rightPanelMode;
+  useEffect(() => {
+    if (!stageWorkstreamId || !workstreamSnapshot) return;
+    if (workstreamSnapshot.activeWorkstreamId === stageWorkstreamId) return;
+    if (!workstreamSnapshot.workstreams.some((ws) => ws.id === stageWorkstreamId)) return;
+    void workstreamClient.setActive(stageWorkstreamId);
+  }, [stageWorkstreamId, workstreamSnapshot?.activeWorkstreamId, workstreamSnapshot?.workstreams]);
   // Event listeners and the right panel call this before the implementation below is (re)assigned.
   const openAgentInStageImpl = useRef<(target: StageAgentTarget) => void>(() => {});
   const openAgentInStage = useStableCallback((target: StageAgentTarget) => openAgentInStageImpl.current(target));
@@ -442,9 +467,11 @@ export function LocalTerminalWorkspace({
     });
   }, []);
 
-  const changeRightTab = useCallback((tab: RightPanelTab) => {
-    localStorage.setItem('aha.rightPanel.tab', tab);
-    setRightTab(tab);
+  const changeRightTab = useCallback((tab: RightPanelTab, targetMode?: RightPanelMode) => {
+    const mode = targetMode ?? rightPanelModeRef.current;
+    writeRightPanelTabForMode(localStorage, mode, tab);
+    if (mode === 'workstream') setWorkstreamRightTab(tab);
+    else setProjectRightTab(tab);
   }, []);
 
   const changeRightWidth = useCallback((width: number, persist: boolean) => {
@@ -563,7 +590,7 @@ export function LocalTerminalWorkspace({
       } else {
         return;
       }
-      changeRightTab('swarm');
+      changeRightTab('swarm', 'workstream');
       toggleRightPanel(true);
     };
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
@@ -1710,6 +1737,8 @@ export function LocalTerminalWorkspace({
       />
       <WorkspaceRightPanelHost
         open={rightPanel}
+        mode={rightPanelMode}
+        workstreamId={stageWorkstreamId}
         swarmRequest={swarmRequest}
         onConsumeSwarmRequest={consumeSwarmRequest}
         workstreamNavRequest={workstreamNavRequest}
