@@ -35,6 +35,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- After the whole team has finished and you have checked the results, call `swarm(action="complete")`. This keeps all worktrees and closes the team to further work.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',
+    '- The host caps how many member turns run at once and pauses a CLI that reported a usage limit (`[limit]`); waiting members start on their own, so do not re-post because a member has not started. `[stalled]` means a member\'s running turn produced nothing for a while (look before you kill it); `[overlap]` means two writers changed the same files: settle who owns them before integrating.',
     '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
     ...(teamwork ? [
       '',
@@ -93,7 +94,7 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
     return {
       priority: 'P1' as const,
       kind: 'swarm-post' as const,
-      text: `${opts.prefixTitle ? `[Swarm ${session.title}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${text}`,
+      text: `${opts.prefixTitle ? `[Swarm ${session.title} · ${session.id}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${text}`,
       dedupeKey: `swarm:${session.id}:${post.seq}`,
       consume: () => service.markCoordinatorSeen(session.id, post.seq),
       stale: () => {

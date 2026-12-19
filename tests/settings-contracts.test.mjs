@@ -82,3 +82,14 @@ test('orchestration settings validation preserves valid preferences', () => {
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
 });
+
+test('agent scheduling settings accept bounded integers and store only non-default values', () => {
+  const build = settingsIpc.buildOrchestrationSettingsUpdate;
+  const updated = build({ maxRunningAgents: 8, maxRunningAgentsPerCli: 0, agentStallWarningMinutes: 10 });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(updated.settings, { maxRunningAgents: 8, maxRunningAgentsPerCli: 0 });
+  assert.deepEqual(build({ maxRunningAgents: 4 }, updated.settings).settings, { maxRunningAgentsPerCli: 0 });
+  for (const patch of [{ maxRunningAgents: -1 }, { maxRunningAgents: 1.5 }, { maxRunningAgentsPerCli: 99 }, { agentStallWarningMinutes: '10' }]) {
+    assert.equal(build(patch).ok, false);
+  }
+});

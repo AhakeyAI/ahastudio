@@ -42,6 +42,9 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
+import { AgentAdmission } from '../agent-runtime/admission.js';
+import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn-failure.js';
+import { changedFilesSince, describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
@@ -112,6 +115,10 @@ export interface SwarmServiceDeps {
   startFromLobby?: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
   /** `settings.swarmAutoCleanup` (default on): killing a member removes its clean worktree; off keeps it for later inspection. */
   autoCleanup?: () => boolean;
+  /** Turn admission (running caps, usage-limit cool-downs) shared with Workstream sub-agents; absent: no cap. */
+  admission?: AgentAdmission;
+  /** Changed-file bookkeeping shared with Workstream sub-agents; absent: no overlap warnings. */
+  overlaps?: FileOverlapTracker;
   peerWakeLimit?: number;
   maxTurnsWarning?: number;
   /** Bounded wait for the OS exit confirmation after `close()` (default `EXIT_CONFIRM_MS`). */
@@ -158,6 +165,8 @@ interface MemberRuntime {
   network: boolean;
   /** Provider turn id of the running turn (from its `turn_started` event); the fence for a live steer. */
   activeTurnId: string | null;
+  /** When the running turn last produced a timeline event (stall warning). */
+  lastActivity: number;
   /** Approval requests waiting on `onMemberRequest` (the person): the turn is paused and never steered. */
   pendingRequests: number;
 }
@@ -242,6 +251,9 @@ export class SwarmService {
   /** One Swarm MCP token per main conversation (lobby until a Swarm is bound to it). */
   private readonly sessionTokens = new Map<string, string>();
   private readonly delivering = new Set<string>();
+  readonly admission: AgentAdmission;
+  /** Turn keys already reported as stalled. */
+  private readonly stalled = new Set<string>();
   private readonly adding = new Map<string, number>();
   /** Members with a live steer in flight: no new turn starts until it settles (no post is shown twice). */
   private readonly steering = new Map<string, Promise<void>>();
@@ -277,6 +289,7 @@ export class SwarmService {
       now: () => this.iso(),
     });
     this.tokens = deps.tokens ?? new AgentTokenTable().scope<SwarmTokenEntry>('swarm');
+    this.admission = deps.admission ?? new AgentAdmission({ limits: () => ({ maxRunning: 0, maxRunningPerCli: 0 }) });
     this.runtime = new WriterFence<MemberRuntime>({
       ...(deps.exitConfirmMs === undefined ? {} : { exitConfirmMs: deps.exitConfirmMs }),
       unconfirmedError: (closeError) => {
@@ -909,6 +922,44 @@ export class SwarmService {
     return member;
   }
 
+  /** Whether the member could start a queued turn right now (admission asks before holding others back for it). */
+  private mayDeliver(memberId: string): boolean {
+    const member = this.store.getMember(memberId);
+    if (this.disposed || !member || this.gitHeld.has(memberId) || this.steering.has(memberId)) return false;
+    if (member.lastOutcomeUnknown || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return false;
+    const session = this.store.getSession(member.swarmId);
+    return Boolean(session && session.phase !== 'completed' && this.store.canDispatch(session.id) && !this.git.integrationHalt(session, member));
+  }
+
+  /**
+   * Posts `@coordinator [stalled]` once for each running turn that produced nothing for `limitMs`.
+   * A member waiting for the host to answer a request is not stalled. Never stops the turn.
+   */
+  sweepStalled(limitMs: number): string[] {
+    const found: string[] = [];
+    const live = new Set<string>();
+    for (const [memberId, rt] of this.runtime.entries()) {
+      const turnKey = rt.turnKey;
+      if (!turnKey) continue;
+      live.add(turnKey);
+      if (!(limitMs > 0) || rt.stopping || this.stalled.has(turnKey)) continue;
+      if (rt.pendingRequests > 0) {
+        rt.lastActivity = this.now();
+        continue;
+      }
+      const idleMs = this.now() - rt.lastActivity;
+      const member = this.store.getMember(memberId);
+      const session = member ? this.store.getSession(member.swarmId) : undefined;
+      if (idleMs < limitMs || !member || !session || member.state !== 'working' || this.store.isReadOnly()) continue;
+      this.stalled.add(turnKey);
+      found.push(member.name);
+      this.hostPost(session, `@coordinator [stalled] @${member.name} 的回合已 ${Math.round(idleMs / 60_000)} 分钟没有任何输出，宿主没有中断它。先看它的时间线；确实卡住再 kill 或换一个成员接手。`);
+    }
+    for (const key of this.stalled) if (!live.has(key)) this.stalled.delete(key);
+    this.admission.poke();
+    return found;
+  }
+
   /** `swarm(action="kill")`: ends the member for good; its worktree goes unless it still holds unmerged work. */
   async killMember(swarmIdValue: string, name: string, opts: { force?: boolean } = {}): Promise<void> {
     const member = this.requireMember(swarmIdValue, name);
@@ -1029,7 +1080,9 @@ export class SwarmService {
 
   /** Marks a member killed without touching Git. */
   async retireMember(member: SwarmMember, reason: string): Promise<void> {
+    this.deps.overlaps?.forget(member.id);
     await this.stopRuntime(member.id);
+    this.admission.forget(member.id);
     this.store.runMutation(() => {
       member.state = 'killed';
       member.killedAt = this.iso();
@@ -1207,6 +1260,13 @@ export class SwarmService {
         member.updatedAt = post.createdAt;
       }
       session.updatedAt = post.createdAt;
+      if (caller.role === 'user') {
+        // The person asked for these members directly: do not hold them behind a usage-limit cool-down.
+        for (const name of allowed) {
+          const woken = this.store.findMember(session.id, name);
+          if (woken) this.admission.clearCooldown(woken.cliId);
+        }
+      }
       for (const name of allowed) this.enqueueWake(session.id, name, post.seq);
       this.notifyWaiters(post);
       if (tripped.length > 0) {
@@ -1495,6 +1555,9 @@ export class SwarmService {
     let seqs: number[] = [];
     let failed = false;
     let retry = false;
+    /** Held back by admission: the wakes stay pending and admission pumps the member again. */
+    let gated = false;
+    let admitted = false;
     let outboxId: string | null = null;
     /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
     let sent = false;
@@ -1510,6 +1573,16 @@ export class SwarmService {
         retry = await this.stopForRelaunch(memberId);
         return;
       }
+      if (!this.admission.admit({
+        id: memberId, cliId: member.cliId,
+        eligible: () => this.mayDeliver(memberId),
+        running: () => this.delivering.has(memberId) || this.store.getMember(memberId)?.state === 'working',
+        pump: () => this.pump(memberId),
+      })) {
+        gated = true;
+        return;
+      }
+      admitted = true;
       const policy = this.driverPolicy(session, member);
       const permission = this.driverPermission(session, member);
       const unsupported = policy === 'read-only' ? headlessWorkerSupportError(member.cliId, policy) : null;
@@ -1554,6 +1627,7 @@ export class SwarmService {
         member.updatedAt = this.iso();
       });
       rt.turnKey = turnKey;
+      rt.lastActivity = this.now();
       rt.activeTurnId = null;
       rt.needsPreamble = false;
       const timeline = this.timelineFor(member);
@@ -1635,7 +1709,8 @@ export class SwarmService {
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
       if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
-      if (fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
+      if (!gated && fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
+      if (admitted) this.admission.poke();
     }
   }
 
@@ -1685,7 +1760,8 @@ export class SwarmService {
         return hardBoundaryProblem(facts, this.boundaryScope(latestSession, latestMember))
           ?? networkBoundaryProblem(facts, memberNetwork(latestSession, latestMember));
       },
-      onTimeline: (_live, turnKey, event) => {
+      onTimeline: (live, turnKey, event) => {
+        live.lastActivity = this.now();
         const timeline = this.timelines.get(member.id);
         if (timeline?.activeTurn?.dispatchId === turnKey) timeline.apply(event);
       },
@@ -1709,7 +1785,7 @@ export class SwarmService {
       this.tokens.revoke(token);
       throw error;
     }
-    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0, stopping: false };
+    rt = { driver, token, turnKey: null, needsPreamble: true, policy, permission, network, activeTurnId: null, pendingRequests: 0, stopping: false, lastActivity: this.now() };
     this.runtime.register(member.id, rt);
     return rt;
   }
@@ -1840,11 +1916,34 @@ export class SwarmService {
       this.store.runMutation(() => { session.budget.warnedAt = this.iso(); });
       this.hostPost(session, `@coordinator [budget] 本 Swarm 已累计 ${session.budget.totalTurns} 轮（软预算 ${session.budget.maxTurnsWarning}）。请主动收敛：收尾剩余工作并向人汇报，由人在「变更 / 工作树」里审阅合并。`);
     }
+    this.stalled.delete(turnKey);
+    const failure = classifyTurnFailure(result);
+    if (failure?.kind === 'usage-limit') {
+      const cooldownMs = usageLimitCooldownMs(failure);
+      this.admission.noteLimit(member.cliId, this.now() + cooldownMs, result.error ?? result.stopReason);
+      this.hostPost(session, `@coordinator [limit] @${member.name} 的 ${member.cliId} 报告了用量限额，约 ${Math.max(1, Math.ceil(cooldownMs / 60_000))} 分钟内宿主不再给这个 CLI 的成员开新回合；待投的唤醒届时自动继续，也可以改用其他 CLI 的成员。`);
+    }
+    this.checkOverlap(session, member);
     this.changed(session.id, 'member:turn-completed');
+    this.admission.poke();
     this.pump(memberId);
   }
 
+  /** Compares what this writer changed with the other live writers of the same repository (warning only). */
+  private checkOverlap(session: SwarmSession, member: SwarmMember): void {
+    const tracker = this.deps.overlaps;
+    if (!tracker || member.readOnly || !member.worktreePath || member.integrationId || member.state === 'killed') return;
+    void changedFilesSince(member.worktreePath, member.baseCommit).then((files) => {
+      const live = this.store.getMember(member.id);
+      const current = this.store.getSession(session.id);
+      if (this.disposed || !files || !live || live.state === 'killed' || !current || current.phase === 'completed' || this.store.isReadOnly()) return;
+      const found = tracker.update({ id: member.id, scope: current.repoRootPath, label: `@${member.name}`, files });
+      if (found.length) this.hostPost(current, `@coordinator ${describeOverlap(`@${member.name}`, found)}`);
+    }).catch(error => console.warn('[swarm] overlap check failed:', error));
+  }
+
   private onDriverExitBookkeeping(memberId: string, rt: MemberRuntime, reason: string): void {
+    this.admission.poke();
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
     exitedTimeline?.setMeta({ alive: false });

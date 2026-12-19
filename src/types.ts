@@ -1220,6 +1220,12 @@ export interface OrchestrationSettings {
   autoMemoryEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
   memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
+  /** Sub-agent turns running at once (default 4; 0 = no cap). */
+  maxRunningAgents?: number;
+  /** Sub-agent turns running at once on one CLI (default 2; 0 = no cap). */
+  maxRunningAgentsPerCli?: number;
+  /** Minutes a running sub-agent turn may stay silent before its coordinator is told (default 10; 0 = never). */
+  agentStallWarningMinutes?: number;
 }
 
 export interface PermissionPolicySettings {
@@ -1234,6 +1240,9 @@ export interface OrchestrationSettingsPatch {
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
   memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
+  maxRunningAgents?: number;
+  maxRunningAgentsPerCli?: number;
+  agentStallWarningMinutes?: number;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';

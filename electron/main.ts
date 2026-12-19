@@ -47,7 +47,7 @@ import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
-import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
+import { agentScheduling, plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
@@ -523,6 +523,8 @@ async function startApp() {
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { swarmControlMount } = await import('./swarm/swarm-http.js');
   const { AgentControlPlaneServer } = await import('./agent-runtime/control-plane.js');
+  const { AgentAdmission } = await import('./agent-runtime/admission.js');
+  const { FileOverlapTracker } = await import('./agent-runtime/file-overlap.js');
   const { AgentTokenTable } = await import('./agent-runtime/token-table.js');
   const { agentMcpEnv } = await import('./agent-runtime/driver-launcher.js');
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
@@ -647,7 +649,19 @@ async function startApp() {
   ]);
   const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
   const attachmentsRoot = paths.attachments;
+  // One admission table and one changed-file table for every sub-agent, Workstream or Swarm.
+  const agentAdmission = new AgentAdmission({
+    limits: () => {
+      const scheduling = agentScheduling(swarmSettings());
+      return { maxRunning: scheduling.maxRunningAgents, maxRunningPerCli: scheduling.maxRunningAgentsPerCli };
+    },
+  });
+  const agentOverlaps = new FileOverlapTracker();
+  const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
   const workstreamService = new WorkstreamService({
+    admission: agentAdmission,
+    overlaps: agentOverlaps,
+    stallWarningMs: agentStallWarningMs,
     assertDeletable: id => {
       if (ensuringOrchestrator.has(id) || agentSessions.list().some(s => s.workstreamId === id && s.sessionRole !== 'orchestrator')) {
         throw new Error('请先关闭工作流中的普通会话，并等待协调器启动完成。');
@@ -770,6 +784,8 @@ async function startApp() {
       return swarmSessionHost.start(sessionId, input);
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
+    admission: agentAdmission,
+    overlaps: agentOverlaps,
     history: subAgentTimelines,
     historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
@@ -1405,6 +1421,11 @@ async function startApp() {
   const stopReceiptRetention = deliveryLedger.startRetention();
   const swarmIdleSweep = setInterval(() => {
     void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
+    try {
+      swarmService.sweepStalled(agentStallWarningMs());
+    } catch (error) {
+      console.warn('[swarm] stall sweep failed:', error);
+    }
   }, 60_000);
   swarmIdleSweep.unref?.();
   stopPlatform = () => {

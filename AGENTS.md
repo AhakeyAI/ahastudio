@@ -138,6 +138,19 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   nested Swarms share the owning Workstream record. When only unverified isolation blocks a sub-agent's `GitCommit` / `GitPush`,
   `git-delivery-approvals.ts` holds an in-memory person ASK approval (allow once / trust session / deny). Tests:
   `tests/git-m2-{policy,engine,regressions,runtime,ask-approval}.test.mjs`.
+- Sub-agent scheduling (shared by Workstream agents and Swarm members, wired once in `main.ts`):
+  `agent-runtime/admission.ts` (`AgentAdmission`: running-turn caps overall and per CLI, waiters started by task
+  priority then age, usage-limit cool-downs; in memory only), `turn-failure.ts` (classifies a failed turn from the
+  driver's `stopReason` / `error` only), `file-overlap.ts` (`FileOverlapTracker`: after-the-fact `[overlap]`
+  warning when two live writers changed the same file; never blocks). The gate sits in
+  `WorkstreamAgentRunner.deliver` and `SwarmService.deliver`: a refused agent keeps its durable queue and is
+  pumped again by the admission table. `sweepStalled` (runner sweep timer, Swarm idle sweep) reports a silent
+  running turn once and never stops it. Task order lives in two reserved task fields, `blockedBy` and
+  `priority` (`workstream/workstream-task-deps.ts`, no schema change): a blocked task cannot be dispatched and
+  closing a blocker wakes the Orchestrator (`[unblocked]` / `[blocked]`). An Orchestrator coordinating several
+  unfinished nested Swarms must pass `swarmId` to the Swarm tools. Settings: `maxRunningAgents` (4),
+  `maxRunningAgentsPerCli` (2), `agentStallWarningMinutes` (10); 0 turns each off. Services built without an
+  admission table (tests) have no cap. Tests: `tests/agent-scheduling.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,

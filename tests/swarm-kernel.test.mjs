@@ -134,7 +134,7 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, brainPrompt }) {
+async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, brainPrompt, extra = {} }) {
   const drivers = [];
   const store = new SwarmStore();
   store.load();
@@ -146,6 +146,7 @@ async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'gr
     endpointUrl: () => http.url,
     availableClis: () => availableClis,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
+    ...extra,
   });
   http = new SwarmHttpServer(service);
   await http.listen();
@@ -620,4 +621,45 @@ test('a legacy plaintext-key grant request still matches the next identical requ
     cwd: member.cwd, signal: new AbortController().signal,
   });
   assert.equal(again.decision, 'accept', 'the next identical request matches the migrated grant');
+});
+
+test('members share the turn admission: over the cap they wait, a usage limit cools the CLI down, a silent turn is reported as stalled', async (t) => {
+  const { AgentAdmission } = await import('../dist-electron/agent-runtime/admission.js');
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const order = [];
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  const { service, store } = await makeSwarm(t, {
+    repo, extra: { admission },
+    behaviors: {
+      one: async () => { order.push('one'); await hold; throw new Error('usage limit reached, try again in 3 minutes'); },
+      two: async () => { order.push('two'); return 'read'; },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'cap', objective: 'read', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'one', cli: 'codex', readOnly: true, brief: 'first' });
+  await waitFor(() => order.length === 1);
+  await service.addMember(coordinator, { name: 'two', cli: 'claude', readOnly: true, brief: 'second' });
+  const two = store.findMember(swarm.id, 'two');
+  await waitFor(() => admission.waitReason(two.id) === 'capacity');
+  assert.equal(two.state, 'waiting');
+  assert.equal(two.pendingWakeSeqs.length, 1, 'the wake stays pending');
+
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(service.sweepStalled(20), ['one']);
+  assert.deepEqual(service.sweepStalled(20), [], 'one notice per turn');
+  assert.ok(posts(service, swarm.id).some((p) => /@coordinator \[stalled\] @one/.test(p.text)));
+
+  release();
+  await waitFor(() => order.length === 2 && store.findMember(swarm.id, 'two').turnCount === 1);
+  assert.ok(posts(service, swarm.id).some((p) => /@coordinator \[limit\] @one 的 codex 报告了用量限额，约 3 分钟/.test(p.text)));
+  service.postMessage(coordinator, { text: '@one again' });
+  const one = store.findMember(swarm.id, 'one');
+  await waitFor(() => admission.waitReason(one.id) === 'cooldown');
+  assert.equal(one.turnCount, 1);
+  // The person asking for the member directly lifts the cool-down.
+  service.postMessage({ swarmId: swarm.id, role: 'user', name: 'user', memberId: null }, { text: '@one please retry' });
+  await waitFor(() => store.findMember(swarm.id, 'one').turnCount === 2);
 });

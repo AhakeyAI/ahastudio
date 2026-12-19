@@ -198,7 +198,7 @@ test('StartTaskSwarm hot-binds the same Orchestrator token; posts project once, 
 
   // The @coordinator post reaches the Orchestrator through the unified wake queue (P1 window) and commits the cursor.
   await waitFor(() => wakes.some((w) => w.includes('[done] fixed add')), { timeoutMs: 15_000, label: 'coordinator wake' });
-  assert.match(wakes.find((w) => w.includes('[done] fixed add')), /\[P1\]\[swarm-post\] \[Swarm Fix add\]/);
+  assert.match(wakes.find((w) => w.includes('[done] fixed add')), /\[P1\]\[swarm-post\] \[Swarm Fix add · sw_[0-9a-f]+\]/);
   const donePost = swarm.store.listPosts(swarmId).find((p) => p.text.includes('[done] fixed add'));
   assert.ok(swarm.requireSession(swarmId).coordinatorSeenSeq >= donePost.seq);
   await waitFor(() => mirror(store, ws.id, backend.id).status === 'idle', { label: 'mirror idle' });
@@ -269,7 +269,15 @@ test('with autoTeamForComplexTasks off the Orchestrator may not start a Swarm on
   rt.systemTurn();
   const byPerson = await user.call('StartTaskSwarm', { mode: 'swarm', objective: 'Second team' });
   assert.notEqual(byPerson.swarmId, teamwork.swarmId);
-  assert.equal((await orch.call('swarm', { action: 'status' })).id, byPerson.swarmId, 'the Orchestrator token is re-pointed in place');
+  // Two unfinished teams on one Orchestrator: a call without swarmId is never routed to the latest one.
+  await assert.rejects(orch.call('swarm', { action: 'status' }), (error) => {
+    assert.equal(error.data.reason, 'swarm_ambiguous');
+    assert.deepEqual([...error.data.candidates].sort(), [teamwork.swarmId, byPerson.swarmId].sort());
+    return true;
+  });
+  assert.equal((await orch.call('swarm', { action: 'status', swarmId: byPerson.swarmId })).id, byPerson.swarmId);
+  assert.equal((await orch.call('swarm', { action: 'status', swarmId: teamwork.swarmId })).id, teamwork.swarmId);
+  assert.match(byPerson.note ?? '', /swarmId/);
 });
 
 test('/teamwork approve_plan and grant need a later person turn; a killed member is archived as computer-deleted', async (t) => {

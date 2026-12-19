@@ -45,6 +45,9 @@ import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-ru
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
+import { AgentAdmission } from '../agent-runtime/admission.js';
+import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn-failure.js';
+import { changedFilesSince, type FileOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { workstreamToolsForRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, ORCHESTRATOR_FORBIDDEN_CLIS, type NewAgentInput, type WorkstreamStore } from './workstream-store.js';
@@ -237,6 +240,16 @@ export interface WorkstreamAgentRunnerDeps {
   history?: DurableTimelines;
   /** Interval for the idle-dormancy sweep (0/undefined: no timer; call `stopIdleAgents` yourself). */
   dormancySweepMs?: number;
+  /** Turn admission shared with Swarm members; absent: no cap and no cool-down bookkeeping across services. */
+  admission?: AgentAdmission;
+  /** Start order when turns wait for a slot (lower first). */
+  turnPriority?: (agent: WorkstreamAgent) => number;
+  /** A running turn that produced nothing for this long is reported once through `onTurnStalled` (0: off). */
+  stallWarningMs?: () => number;
+  onTurnStalled?: (agent: WorkstreamAgent, idleMs: number) => void;
+  /** Changed-file bookkeeping shared with Swarm members; absent: no overlap warnings. */
+  overlaps?: FileOverlapTracker;
+  onFileOverlap?: (agent: WorkstreamAgent, overlaps: FileOverlap[]) => void;
   /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
   lstat?: typeof lstatSync;
   now?: () => number;
@@ -394,6 +407,9 @@ export class WorkstreamAgentRunner {
   /** Handoff briefs (autoStart=false) prepended to the next delivered turn of the new CLI. */
   private readonly pendingBriefs = new Map<string, QueuedMessage>();
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
+  readonly admission: AgentAdmission;
+  /** Turn keys already reported as stalled. */
+  private readonly stalled = new Set<string>();
   private closed = false;
 
   constructor(private readonly deps: WorkstreamAgentRunnerDeps) {
@@ -408,6 +424,7 @@ export class WorkstreamAgentRunner {
         else this.queueFor(workstreamId, agentId).messages.push({ id, text });
       }
     }
+    this.admission = deps.admission ?? new AgentAdmission({ limits: () => ({ maxRunning: 0, maxRunningPerCli: 0 }) });
     const sweep = deps.dormancySweepMs ?? 0;
     this.sweepTimer = sweep > 0 ? setInterval(() => { void this.sweepDormancy(); }, sweep) : null;
     this.sweepTimer?.unref?.();
@@ -687,6 +704,7 @@ export class WorkstreamAgentRunner {
     if (this.closed || this.delivering.has(agentId) || this.runtimes.get(agentId)?.turnKey) return;
     if (!this.queues.get(agentId)?.messages.length) return;
     this.delivering.add(agentId);
+    let admitted = false;
     try {
       // Single-writer fence: a host stop in flight (dormancy, interrupt, archive) finishes first.
       await this.settleStop(agentId);
@@ -703,6 +721,15 @@ export class WorkstreamAgentRunner {
       const { workstreamId } = queue;
       await this.deps.store.flushWorkstreamDurable(workstreamId);
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId)) return;
+      const gated = this.deps.store.getAgent(workstreamId, agentId)!;
+      // Messages stay queued; the gate pumps this agent again when a slot frees or the cool-down ends.
+      if (!this.admission.admit({
+        id: agentId, cliId: gated.cliId, priority: this.deps.turnPriority?.(gated),
+        eligible: () => this.mayStart(agentId) && !this.runtimes.get(agentId)?.turnKey && !this.integrationHalt(workstreamId, agentId),
+        running: () => this.delivering.has(agentId) || Boolean(this.runtimes.get(agentId)?.turnKey),
+        pump: () => this.pump(agentId),
+      })) return;
+      admitted = true;
       const workstream = this.deps.store.getWorkstream(workstreamId)!;
       const agent = this.deps.store.getAgent(workstreamId, agentId)!;
       let rt: AgentRuntime;
@@ -888,6 +915,7 @@ export class WorkstreamAgentRunner {
     } finally {
       this.delivering.delete(agentId);
       this.release(this.deliverWaiters, agentId);
+      if (admitted) this.admission.poke();
     }
   }
 
@@ -1040,12 +1068,62 @@ export class WorkstreamAgentRunner {
       }).catch(error => console.warn('[workstream] turn audit failed:', error)).finally(() => this.audits.delete(agentId));
       this.audits.set(agentId, audit);
     }
+    this.stalled.delete(turnKey);
+    const failure = classifyTurnFailure(result);
+    if (failure?.kind === 'usage-limit') {
+      this.admission.noteLimit(agent.cliId, this.now() + usageLimitCooldownMs(failure), result.error ?? result.stopReason);
+    }
+    this.checkOverlap(updated);
     try {
       this.deps.onTurnEnded?.(updated, result, Boolean(rt.reported));
     } catch (error) {
       console.warn('[workstream] turn listener failed:', error);
     }
     this.pump(agentId);
+    this.admission.poke();
+  }
+
+  /** Compares what this writer changed with the other live writers of the same repository (warning only). */
+  private checkOverlap(agent: WorkstreamAgent): void {
+    const tracker = this.deps.overlaps;
+    if (!tracker || agent.readOnly || agent.workspaceMode !== 'worktree' || !agent.worktreePath || agent.integrationId) return;
+    void changedFilesSince(agent.worktreePath, agent.baseCommit).then((files) => {
+      const live = this.deps.store.getAgent(agent.workstreamId, agent.id);
+      const workstream = this.deps.store.getWorkstream(agent.workstreamId);
+      if (this.closed || !files || !live || live.archived || !workstream || this.deps.store.isWorkstreamReadOnly(workstream.id)) return;
+      const found = tracker.update({ id: agent.id, scope: this.repoRoot(workstream, live.repoId), label: `@${live.handle}`, files });
+      if (found.length) this.deps.onFileOverlap?.(live, found);
+    }).catch(error => console.warn('[workstream] overlap check failed:', error));
+  }
+
+  /** Reports each running turn once when it produced nothing for `stallWarningMs`; never stops it. */
+  sweepStalled(): string[] {
+    const limit = this.deps.stallWarningMs?.() ?? 0;
+    const found: string[] = [];
+    const live = new Set<string>();
+    for (const [agentId, rt] of this.runtimes.entries()) {
+      const turnKey = rt.turnKey;
+      if (!turnKey) continue;
+      live.add(turnKey);
+      if (!(limit > 0) || rt.stopping || this.stalled.has(turnKey) || !this.runtimes.isCurrent(agentId, rt)) continue;
+      const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
+      // Waiting for an approval is not a stall, and the clock restarts when it is answered.
+      if (!agent || agent.waitingOn || [...this.held.values()].some((h) => h.record.agentId === agentId)) {
+        rt.lastActivity = this.now();
+        continue;
+      }
+      const idleMs = this.now() - rt.lastActivity;
+      if (idleMs < limit) continue;
+      this.stalled.add(turnKey);
+      found.push(agentId);
+      try {
+        this.deps.onTurnStalled?.(agent, idleMs);
+      } catch (error) {
+        console.warn('[workstream] stall listener failed:', error);
+      }
+    }
+    for (const key of this.stalled) if (!live.has(key)) this.stalled.delete(key);
+    return found;
   }
 
   /**
@@ -1070,6 +1148,7 @@ export class WorkstreamAgentRunner {
     const midTurn = rt.turnKey !== null;
     rt.turnKey = null;
     rt.activeTurnId = null;
+    this.admission.poke();
     const timeline = this.workerTimelines.get(agentId);
     if (midTurn) timeline?.endActiveTurn('failed', reason);
     timeline?.setMeta({ alive: false });
@@ -1486,7 +1565,9 @@ export class WorkstreamAgentRunner {
     if (brief) this.discardMessages(agentId, [brief.id], 'agent_stopped');
     this.pendingBriefs.delete(agentId);
     this.grants.delete(agentId);
+    this.deps.overlaps?.forget(agentId);
     await this.stopRuntime(agentId);
+    this.admission.forget(agentId);
   }
 
   /**
@@ -1644,6 +1725,8 @@ export class WorkstreamAgentRunner {
 
   private async sweepDormancy(): Promise<void> {
     await this.stopIdleAgents().catch(() => undefined);
+    this.sweepStalled();
+    this.admission.poke();
   }
 
   async close(): Promise<void> {
@@ -1709,6 +1792,10 @@ export function buildWorkstreamOrchestratorInstructions(
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
     '- HandoffAgent(sessionId, targetCli, reason?) hands an idle sub-agent over to another installed CLI on the same worktree and branch, keeping its uncommitted changes, task and timeline (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). The host stops the old process, waits for its exit, and starts the new CLI with a handoff brief (task, git status / diff --stat, last turns, your reason, any queued messages). Interrupt a running agent first; an unknown outcome needs acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
+    '- Scheduling is the host\'s job: it caps how many sub-agent turns run at once (overall and per CLI) and pauses a CLI that reported a usage limit. Extra agents stay pending and start on their own, urgent / high priority tasks first; ListAgents shows `queuedFor` and `capacity`. Do not re-send or re-spawn because an agent is pending.',
+    '- Task order: CreateTask / UpdateTask take `blockedBy` (task ids that must be done first) and `priority` (urgent | high | normal | low). A blocked task cannot be dispatched; you are woken with `[unblocked]` once its prerequisites are done, or `[blocked]` when one was canceled.',
+    '- Host notices that wake you: `[silent]` / `[failed]` (a sub-agent turn ended without a report, or with an error), `[exited]` (outcome unknown), `[stalled]` (a running turn produced nothing for a while: read its transcript before interrupting) and `[overlap]` (two writers changed the same files: settle who owns them before merging).',
+    '- When you coordinate several nested Swarms at once, pass `swarmId` to swarm / post_message / read_board / board_wait.',
     '- Git delivery (D7.1) follows the person\'s delivery ceiling for this Workstream (keep-changes for Workstreams saved before it existed). The host never merges into the main checkout, never verifies or reviews for you, and pushes only through GitPush within the allowed remotes and branches. Under keep-changes agents leave their changes in their own worktree and branch and the person reviews and merges them in the Changes / Worktrees tabs. With local-commit or higher, task agents commit with GitCommit; you compare branches with GitMergePreview(sources) and integrate them with GitMerge(prepare → merge one source at a time) in a host-owned aha/integration/<id> worktree. On a conflict, SpawnAgent(integration=true) a temporary agent to resolve it, ArchiveAgent it, then GitMerge(continue, resolvedFiles) or abort. finalize (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target; GitCleanup removes finished worktrees only when proven safe. A paused or person-taken-over integration waits for the person. Ask a reviewer agent for a review only when the person wants one.',
     ...setupNotesSection(opts.setupNotes),
   ].join('\n');

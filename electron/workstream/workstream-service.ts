@@ -3,6 +3,9 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync 
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
+import { describeAdmissionBlock, type AgentAdmission } from '../agent-runtime/admission.js';
+import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
+import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
@@ -113,6 +116,12 @@ export interface WorkstreamServiceDeps {
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
   dormancySweepMs?: number;
+  /** Turn admission (running caps, usage-limit cool-downs) shared with the Swarm service. */
+  admission?: AgentAdmission;
+  /** Changed-file bookkeeping shared with the Swarm service (overlap warnings). */
+  overlaps?: FileOverlapTracker;
+  /** How long a running sub-agent turn may stay silent before the Orchestrator is told (0: never). */
+  stallWarningMs?: () => number;
   /** The Orchestrator conversations, for idle context maintenance (W3a); late-bound, null until wired. */
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
@@ -283,6 +292,12 @@ export class WorkstreamService {
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       availableClis: deps.availableClis,
       dormancySweepMs: deps.dormancySweepMs,
+      ...(deps.admission ? { admission: deps.admission } : {}),
+      ...(deps.overlaps ? { overlaps: deps.overlaps } : {}),
+      ...(deps.stallWarningMs ? { stallWarningMs: deps.stallWarningMs } : {}),
+      turnPriority: (agent) => taskPriorityRank(agent.taskId ? this.tasks.readTask(agent.workstreamId, agent.taskId) : null),
+      onTurnStalled: (agent, idleMs) => this.hostNotice(agent, `[stalled] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 的回合已 ${Math.round(idleMs / 60_000)} 分钟没有任何输出，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`),
+      onFileOverlap: (agent, overlaps) => this.hostNotice(agent, describeOverlap(`@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}`, overlaps)),
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
@@ -296,7 +311,11 @@ export class WorkstreamService {
         if (this.closed || (!failed && (reported || agent.role === 'listener'))) return;
         const status = failed ? `[failed] 本轮异常结束（${excerpt(result.error || result.stopReason, 500)}）` : '[silent] 本轮结束但没有汇报';
         const tail = excerpt(agent.lastTurnText?.slice(-600) ?? '', 600);
-        const text = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} ${status}。${tail ? '末尾输出：' + tail : ''}`;
+        const cooldown = failed ? this.runner.admission.cooldown(agent.cliId) : null;
+        const limited = cooldown
+          ? ` ${agent.cliId} 报告了用量限额，约 ${Math.max(1, Math.ceil((cooldown.until - now()) / 60_000))} 分钟内宿主不再给它开新回合；排队的消息届时自动继续，也可以 HandoffAgent 换到其他 CLI。`
+          : '';
+        const text = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} ${status}。${tail ? '末尾输出：' + tail : ''}${limited}`;
         this.store.appendBoardEvent(agent.workstreamId, {
           kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: text,
         });
@@ -543,6 +562,15 @@ export class WorkstreamService {
   }
 
   // Wakes ------------------------------------------------------------------------------------------
+
+  /** A host observation about a sub-agent: kept on the board and sent to the Orchestrator as one P1 wake. */
+  private hostNotice(agent: WorkstreamAgent, text: string): void {
+    if (this.closed || this.store.isWorkstreamReadOnly(agent.workstreamId)) return;
+    this.store.appendBoardEvent(agent.workstreamId, {
+      kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: excerpt(text, 8_000),
+    });
+    this.notifyOrchestrator(agent.workstreamId, { priority: 'P1', kind: 'notice', text });
+  }
 
   private notifyOrchestrator(workstreamId: string, event: WorkstreamWakeEvent): void {
     if (!this.closed) this.wakeQueue.enqueue(workstreamId, event);
@@ -898,9 +926,18 @@ export class WorkstreamService {
 
   listAgents(caller: WorkstreamCaller, args: Record<string, unknown> = {}): Record<string, unknown> {
     const requests = this.runner.listPermissionRequests(caller.workstreamId);
+    const capacity = this.runner.admission.snapshot();
+    const at = this.deps.now?.() ?? Date.now();
     return {
-      agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true })
-        .map((a) => workstreamAgentView(a, requests.filter((r) => r.agentId === a.id))),
+      agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true }).map((a) => {
+        const block = this.runner.admission.waitReason(a.id);
+        return { ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)), ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}) };
+      }),
+      capacity: {
+        maxRunning: capacity.limits.maxRunning, maxRunningPerCli: capacity.limits.maxRunningPerCli,
+        running: capacity.running, runningByCli: capacity.runningByCli, waiting: capacity.waiting.length,
+        cooldowns: capacity.cooldowns.map((c) => ({ cli: c.cliId, minutesLeft: Math.max(1, Math.ceil((c.until - at) / 60_000)), reason: c.reason })),
+      },
     };
   }
 
@@ -1133,6 +1170,7 @@ export class WorkstreamService {
     if (this.tasks.isTaskReadOnly(workstreamId, task.id)) throw new WorkstreamError('state_read_only', `${task.id} 由更新版本写入，只能查看，不能${verb}。`);
     if (task.status === 'done' || task.status === 'canceled') throw new WorkstreamError('operation_rejected', `${task.id} 已关闭，不能再${verb}。`);
     if (task.executionMode === 'swarm') throw new WorkstreamError('operation_rejected', `${task.id} 由嵌套 Swarm 交付，不能${verb}给独立 Agent。`);
+    assertTaskUnblocked(task, (id) => this.tasks.readTask(workstreamId, id), verb);
     return task;
   }
 
@@ -1350,7 +1388,54 @@ export class WorkstreamService {
 
   // Tasks ------------------------------------------------------------------------------------------
 
+  /** `blockedBy` (tool argument or the reserved field) and `priority` (tool argument) as validated field changes; coordinators only. */
+  private dependencyPatch(caller: WorkstreamCaller, taskId: string | null, args: Record<string, unknown>): ReturnType<typeof dependencyFieldPatch> {
+    const raw = args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields) ? args.fields as Record<string, unknown> : {};
+    const blockedBy = args.blockedBy !== undefined ? args.blockedBy : raw[BLOCKED_BY_FIELD];
+    // A free-form `fields.priority` (e.g. a listener's alert severity) stays as written; only the tool argument is validated.
+    const priority = args.priority;
+    const removed = Array.isArray(args.removeFields) ? args.removeFields.map(String) : [];
+    const touches = blockedBy !== undefined || priority !== undefined || removed.includes(BLOCKED_BY_FIELD);
+    if (touches && caller.role !== 'orchestrator' && caller.role !== 'user') {
+      throw new WorkstreamError('permission_denied', '只有 Orchestrator 或人可以设置任务的依赖（blockedBy）。', { reason: 'permission_denied' });
+    }
+    return dependencyFieldPatch(taskId, { blockedBy, priority }, (id) => this.tasks.readTask(caller.workstreamId, id));
+  }
+
+  /** What still blocks a task, for ReadTask / ListTasks replies. */
+  taskBlockInfo(task: WorkstreamTask): { blockedBy?: string[]; openBlockers?: string[] } {
+    const ids = taskBlockerIds(task);
+    if (!ids.length) return {};
+    const open = openBlockers(task, (id) => this.tasks.readTask(task.workstreamId, id)).map((t) => t.id);
+    return { blockedBy: ids, ...(open.length ? { openBlockers: open } : {}) };
+  }
+
+  /** A task closed: tell the Orchestrator which open tasks it unblocked, or left blocked for good. */
+  private notifyDependents(closed: WorkstreamTask): void {
+    const read = (id: string) => this.tasks.readTask(closed.workstreamId, id);
+    for (const task of this.tasks.listTasks(closed.workstreamId, { statuses: ['todo', 'in_progress', 'in_review'] })) {
+      if (!taskBlockerIds(task).includes(closed.id)) continue;
+      const open = openBlockers(task, read);
+      const text = closed.status === 'canceled'
+        ? `[blocked] ${task.id}「${task.title}」依赖的 ${closed.id} 已取消，它不会自动解除阻塞：用 UpdateTask(blockedBy=[...]) 调整依赖，或取消它。`
+        : open.length
+          ? null
+          : `[unblocked] ${task.id}「${task.title}」的前置任务已全部完成，可以派发了。`;
+      if (!text) continue;
+      this.store.appendBoardEvent(closed.workstreamId, {
+        kind: 'task-transition', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: task.id, summary: text, refs: [{ type: 'task', value: task.id }],
+      });
+      this.notifyOrchestrator(closed.workstreamId, { priority: 'P1', kind: 'notice', text });
+    }
+  }
+
   createTask(caller: WorkstreamCaller, args: Record<string, unknown>): WorkstreamTask {
+    const deps = this.dependencyPatch(caller, null, args);
+    if (args.fields !== undefined || Object.keys(deps.fields).length) {
+      const merged: Record<string, unknown> = { ...(args.fields as Record<string, unknown> | undefined), ...deps.fields };
+      for (const key of deps.removeFields) delete merged[key];
+      args = { ...args, fields: merged };
+    }
     return this.tasks.createTask(caller.workstreamId, {
       title: args.title as string,
       ...(args.notes !== undefined ? { notes: args.notes as string } : {}),
@@ -1367,7 +1452,7 @@ export class WorkstreamService {
 
   listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): ListTasksPageResult {
     const statuses = Array.isArray(args.statuses) ? args.statuses.filter((s): s is WorkstreamTaskStatus => TASK_STATUSES.has(String(s))) : undefined;
-    return this.tasks.listTasksPage(caller.workstreamId, {
+    const page = this.tasks.listTasksPage(caller.workstreamId, {
       ...(statuses ? { statuses } : {}),
       ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
       ...(str(args.stage) ? { stage: str(args.stage) } : {}),
@@ -1377,6 +1462,8 @@ export class WorkstreamService {
       ...(args.cursor !== undefined && args.cursor !== null ? { cursor: String(args.cursor) } : {}),
       ...(args.includeNotes !== undefined ? { includeNotes: args.includeNotes === true } : {}),
     });
+    // SAFETY: the block info only adds keys to each returned row.
+    return { ...page, tasks: page.tasks.map((task) => ({ ...task, ...this.taskBlockInfo(task as WorkstreamTask) })) as ListTasksPageResult['tasks'] };
   }
 
   /** DeleteTask: soft delete (hidden, number never reused). Only for tasks created by mistake or duplicates. */
@@ -1451,6 +1538,8 @@ export class WorkstreamService {
   async personSendToAgent(workstreamId: string, agentId: string, text: string, opts: { taskId?: string } = {}): Promise<Record<string, unknown>> {
     const caller = this.personCaller(workstreamId);
     const agent = this.resolveAgent(workstreamId, agentId);
+    // The person asked for this agent directly: do not hold the turn behind a usage-limit cool-down.
+    if (agent.role !== 'orchestrator') this.runner.admission.clearCooldown(agent.cliId);
     const result = await this.sendMessage(caller, { sessionId: agent.id, message: text, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
     if (agent.role !== 'orchestrator') {
       this.notifyOrchestrator(workstreamId, {
@@ -1489,6 +1578,7 @@ export class WorkstreamService {
     const taskId = String(args.taskId ?? '');
     const current = this.readTask(caller, { taskId });
     const from = caller.role === 'user' ? 'user' : caller.handle;
+    const deps = this.dependencyPatch(caller, taskId, args);
     const append = str(args.appendNotes);
     if (append && args.notes !== undefined) throw new WorkstreamError('invalid_argument', 'notes 与 appendNotes 不能同时使用。');
     const patch: UpdateTaskPatch = {
@@ -1497,8 +1587,10 @@ export class WorkstreamService {
       ...(append ? { notes: `${current.notes}${current.notes ? '\n\n' : ''}[@${from} ${new Date(this.deps.now?.() ?? Date.now()).toISOString()}] ${append}` } : {}),
       ...(args.status !== undefined ? { status: args.status as WorkstreamTaskStatus } : {}),
       ...(args.stage !== undefined ? { stage: args.stage as string | null } : {}),
-      ...(args.fields !== undefined ? { fields: args.fields as WorkstreamTask['fields'] } : {}),
-      ...(Array.isArray(args.removeFields) ? { removeFields: args.removeFields.map(String) } : {}),
+      ...(args.fields !== undefined || Object.keys(deps.fields).length
+        ? { fields: { ...(args.fields as WorkstreamTask['fields']), ...deps.fields } } : {}),
+      ...(Array.isArray(args.removeFields) || deps.removeFields.length
+        ? { removeFields: [...(Array.isArray(args.removeFields) ? args.removeFields.map(String) : []), ...deps.removeFields] } : {}),
       ...(args.executionMode !== undefined ? { executionMode: args.executionMode as WorkstreamTask['executionMode'] } : {}),
       ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
       ...(args.assigneeAgentId !== undefined ? { assigneeAgentId: args.assigneeAgentId as string | null } : {}),
@@ -1508,6 +1600,7 @@ export class WorkstreamService {
     };
     const updated = this.tasks.updateTask(caller.workstreamId, taskId, patch);
     if (updated.status !== current.status) this.bridge.taskChanged(updated);
+    if (updated.status !== current.status && (updated.status === 'done' || updated.status === 'canceled')) this.notifyDependents(updated);
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
       this.notifyOrchestrator(caller.workstreamId, {
         priority: 'P1', kind: 'task-in-review',
