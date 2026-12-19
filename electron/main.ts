@@ -54,6 +54,7 @@ import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
+import { setLocalCliEnvProvider } from './local-cli.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
 
@@ -97,6 +98,7 @@ if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId(APP_ID
 const paths = appPaths(app.getPath('userData'));
 mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
 localTools.configure({ configFile: paths.localTools });
+setLocalCliEnvProvider(getCliEnv);
 app.setPath('sessionData', paths.sessionData);
 const profileRoot = paths.profile;
 let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;

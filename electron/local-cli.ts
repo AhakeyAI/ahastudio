@@ -6,8 +6,14 @@ import { basename, delimiter, dirname, join } from 'node:path';
 import { LOCAL_CLI_IDS, LOCAL_TOOLS, type LocalCliId } from './local-tools/catalog.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
-import { getCliEnv } from './store.js';
 import { resolveDefaultShell } from './pty-host.js';
+
+let cliEnvProvider: ((cliId: LocalCliId) => Record<string, string>) | null = null;
+
+/** Registers the host's per-CLI default env reader so `local-cli` stays headless and free of Electron imports. */
+export function setLocalCliEnvProvider(provider: ((cliId: LocalCliId) => Record<string, string>) | null): void {
+  cliEnvProvider = provider;
+}
 
 export { LOCAL_CLI_IDS, type LocalCliId };
 export const ORCHESTRATION_CLI_IDS = LOCAL_CLI_IDS;
@@ -217,8 +223,8 @@ export function resolveLocalTerminal(
     if (k.toUpperCase() !== 'PATH' && v !== undefined) env[k] = v;
   }
   env[pathKey] = localTools.augmentedPath();
-  if (cliId) {
-    for (const [k, v] of Object.entries(safeCliEnvOverlay(getCliEnv(cliId)))) {
+  if (cliId && cliEnvProvider) {
+    for (const [k, v] of Object.entries(safeCliEnvOverlay(cliEnvProvider(cliId)))) {
       env[k] = v;
     }
   }
