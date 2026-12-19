@@ -28,6 +28,19 @@ async function until(read, timeout = 5_000) {
   assert.fail('expected state did not appear')
 }
 
+async function waitForDarwinWatch(folder, events) {
+  if (process.platform !== 'darwin') return
+  const probe = join(folder, '.watch-ready')
+  const before = events.length
+  const deadline = Date.now() + 5_000
+  while (events.length === before && Date.now() < deadline) {
+    writeFileSync(probe, String(Date.now()))
+    await delay(50)
+  }
+  assert.ok(events.length > before, 'watcher did not become ready')
+  await delay(150)
+}
+
 async function fixture(t, lines, options = {}) {
   const { root, database } = await memoryProfile(t, 'aha-mem-p1-')
   const memory = new AutoMemory(root, { database, now: () => Date.parse('2026-12-15T10:00:00'), ...options })
@@ -153,13 +166,15 @@ test('an edit made outside lands in History as the person\'s and refreshes the p
   t.after(() => watcher.close())
   watcher.refresh()
   assert.deepEqual(watcher.watching(), [PROJECT])
+  await waitForDarwinWatch(memory.paths(PROJECT).folder, changed)
+  const before = changed.length
   writeFileSync(file, `${text}- 2026-12-15 Fact: from my editor\n`)
   const rows = await until(async () => {
     const list = await memory.history(PROJECT)
     return list.some(row => row.by.kind === 'person' && row.change.added.some(l => l.line.includes('from my editor'))) && list
   })
   assert.equal(rows.filter(row => row.by.kind === 'person').length, 1)
-  await until(() => changed.length >= 2)
+  await until(() => changed.length >= before + 2)
   // memory/ files refresh the panel too.
   mkdirSync(join(memory.paths(PROJECT).folder, 'memory'), { recursive: true })
   const seen = changed.length
@@ -171,9 +186,11 @@ test('an outside change made during a running turn waits for it; one made before
   let turnAt = null
   const { memory, file, seed } = await fixture(t, ['- 2026-01-01 Fact: first'], { turnSince: () => turnAt })
   const text = await seed()
-  const watcher = new MemoryWatcher({ memory, userKey: USER_MEMORY_KEY, keys: () => [PROJECT], changed: () => {}, debounceMs: 20, retryMs: 40 })
+  const changed = []
+  const watcher = new MemoryWatcher({ memory, userKey: USER_MEMORY_KEY, keys: () => [PROJECT], changed: key => changed.push(key), debounceMs: 20, retryMs: 40 })
   t.after(() => watcher.close())
   watcher.refresh()
+  await waitForDarwinWatch(memory.paths(PROJECT).folder, changed)
   turnAt = Date.now() - 50
   writeFileSync(file, `${text}- 2026-12-15 Fact: during the turn\n`)
   await delay(400)
