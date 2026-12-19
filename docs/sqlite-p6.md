@@ -104,6 +104,28 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 ELECTRON_RUN_AS_NODE=1 ./node_modules/electron/dist/electron.exe --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tests/sqlite-p*.test.mjs tests/timeline-history-model.test.mjs
 ```
 
-Windows 另运行 `node scripts/sqlite-p1-smoke.mjs`、`node scripts/sqlite-p5-smoke.mjs` 与上面的 packaged smoke。PowerShell 直接启动 GUI 子系统 Electron 不会等待测试进程，双运行时复验需用 Node `spawnSync` 等待并检查退出码（本次使用临时 wrapper，参数与上面相同）。P6 专测当前为 15 项。提交前最终复测（Windows）：`npm run typecheck`、`npm run build` 通过；`npm test` 共 1044 项，1038 通过、0 失败、6 跳过；上述 SQLite 集合在 Node 26.12.1 与 Electron 45.3.1（Node 24.22.2）下各 149/149 通过；P1、P5 与 packaged smoke 均通过。
+Windows 另运行 `node scripts/sqlite-p1-smoke.mjs`、`node scripts/sqlite-p5-smoke.mjs` 与上面的 packaged smoke。PowerShell 直接启动 GUI 子系统 Electron 不会等待测试进程，双运行时复验需用 Node `spawnSync` 等待并检查退出码（本次使用临时 wrapper，参数与上面相同）。P6 专测当前为 22 项（含第 7 节的 7 项复核回归）。第一轮复核修复后最终复测（Windows）：`npm run typecheck`、`npm run build` 通过；`npm test` 共 1051 项，1045 通过、0 失败、6 跳过；上述 SQLite 集合在 Node 26.12.1 与 Electron 45.3.1（Node 24.22.2）下各 156/156 通过；重新打包 Windows `dir` 包后 `node scripts/sqlite-p6-packaged-smoke.mjs` 通过。
 
 `docs/sqlite-p0.md`–`docs/sqlite-p5.md` 记录各阶段当时的设计和预览路径；其中 `sqlite-preview`、旧 JSON 只读导入、`AtomicSnapshotWriter`、`VersionedSnapshotRepository` 等描述均已被本阶段取代，不是现行操作指引。`docs/workstream-swarm-unification.md`、`swarm-v2-architecture.md`、`project-brain-v1-design.md` 及 orchestration roadmap 中的同类内容同样是历史设计记录；现行规则以本文件、P0–P5 的 SQLite 实现和 `AGENTS.md` 的 P6 段落为准。旧文件本身不因此获得任何读取或迁移权限。
+
+## 7. 第一轮独立复核修复记录
+
+基于 `02c9e4b` 的独立复核发现 7 项问题，均已修复；`tests/sqlite-p6.test.mjs` 新增 7 项回归用例，修复前在同一构建方式下 7/7 失败，修复后通过。
+
+| 编号 | 问题 | 修复 | 回归用例 |
+| --- | --- | --- | --- |
+| C1 | `Profile.rollbackUpgrade()` 不拒绝 `upgrade.from > plan.target` 的升级，且忽略快照 `inspect` 结果；`inspectDb` 对更高版本跳过身份、完整性与表校验，旧版构建会移走 `v2→v3` 未完成升级的库，并用未经校验的 v2 快照写回 `ready`。 | 改动任何文件前要求 `upgrade.from <= plan.target`，且快照两库 `inspect(..., true) <= plan.target`，否则抛 `INCOMPATIBLE`，不产生任何文件副作用。 | v1 构建对 `v2→v3` 失败升级回滚报 `INCOMPATIBLE`、目录树不变；v2 构建可正常整组回滚到 v2。 |
+| H1 | `applyPendingRestore()` 吞掉所有异常，截断的 `restore-pending.json` 被忽略后直接启动旧 Profile；失效标记指向不完整的 `.restore-*` 时，启动恢复里重新选择备份会被 `RESTORE_CONFLICT` 永久挡住。 | 只有 `ENOENT` 视为"没有待恢复"，其他读取/解析/校验错误抛 `INVALID_BACKUP`（启动归类为 `restore`）。关闭态的 `restoreAtStartup()` 先校验所选备份，再显式丢弃永远无法应用的标记（孤立的 `.restore-*` 由准备流程清除），然后准备并切换；运行期 `prepareRestore` 的互斥和 `RESTORE_CONFLICT` 不变。 | 截断标记启动失败为 `restore`/`INVALID_BACKUP`，之后可从备份恢复；指向不完整副本的标记可被启动恢复脱困，恢复后任务数据完整。 |
+| H2 | `recoverAtStartup()` 回滚成功后返回 `retry`，同一新版程序立即对回滚好的旧库重跑同一失败升级。 | 新增 `rollbackUpgradeAtStartup()`：回滚后返回 `quit` 和提示文案（失败副本保留在 `upgrade/failed-*`，请用旧版本打开）；`main.ts` 弹窗后退出。 | 真实回滚后返回 `next: 'quit'` 及提示；`main.ts` 使用该决定。 |
+| H3 | 无锁预检中，`isFuture()` 对 `upgrading` 且 `to > target` 直接返回只读，掩盖缺库。 | 预检先确认两库都存在，缺库时进入持锁检查并报 `MISSING`。 | 删除锁文件和 `runtime.db` 后打开报 `MISSING`，不创建空库。 |
+| H4 | 回滚中途崩溃（库已移到 `failed-*`、快照未拷回）停在 `upgrading` 且缺库，被归为 `missing`，隐藏了"整组回滚到升级前"。 | `upgrading` 且 `to <= SCHEMA_VERSION`，或 `from <= SCHEMA_VERSION` 且升级前备份仍在 `upgrade/` 时，`MISSING` 也归为 `upgrade-failed`；更高版本的升级缺库、或缺少备份时仍为 `missing`。 | 模拟中途崩溃后归为 `upgrade-failed`，回滚完成且数据完整；分类边界单独断言。 |
+| M1 | 客户端 `rollbackUpgrade()` 不监听 Worker `exit`、没有超时，Worker 异常退出后 `finally` 中的 `close` 请求永久挂起。 | 在途请求在 `exit` 时立即失败，已退出就跳过 `close`；关闭和退出等待有超时（默认 10 秒），超时后 `terminate()`。回滚本身不设超时，不会中途杀掉拷贝。 | Worker 收到请求即退出时立即报 `INTERNAL`；Worker 不响应 `close`、不退出时，200 ms 后被终止，原错误照常抛出。 |
+| M2 | 升级步骤写连接没有确认 `synchronous=FULL`；`ready` 后清理 `upgrade/` 时不能容忍目录缺失；启动恢复按按钮文字查找备份，同一秒的两代备份会撞车。 | 步骤连接先调用 `configureWriter(db)`（WAL + `synchronous=FULL` 等设置校验）；清理时忽略 `ENOENT`；`main.ts` 改为按对话框按钮下标定位备份。 | 由现有升级、续升与恢复用例覆盖。 |
+
+`tests/fixtures/sqlite-schema-v2.mjs` 增加仅用于测试的 `schemaV3`（v2 之上再加一步，可注入失败）和 `schemaPlan` 选择器。客户端 `rollbackUpgrade(directory, { closeTimeoutMs, worker })` 的第二个参数只用于测试注入，生产调用不传。
+
+### 复验中发现的测试时序问题
+
+全量复测时 `W2a: InterruptAgent ...` 和 `E2E star flow ...` 偶发失败。根因在测试：Runner 先持久化 `running`，再等一次 `flushWorkstreamDurable`，然后才把回合交给 driver。测试一看到 `running` 就中断、模拟断连或读回合内写入的文档，落在这段派发窗口时，回合尚未开始（中断返回 `via: 'none'`、丢弃排队消息，文档尚不存在）。这是 Runner 的既定行为（派发前的中断只取消派发），不是产品缺陷。
+
+在 `flushWorkstreamDurable` 前注入 100 ms 延迟可稳定复现：修复前 3/3 失败，修复后 3/3 通过。修复只改测试的等待条件，改为等 driver 真正进入回合（`busy`/`hung`、回合内的首个写入或文档写入信号）。涉及 `tests/workstream-runtime-mcp.test.mjs`（InterruptAgent、人工接管、star flow）、`tests/driver-exit-confirmation.test.mjs` 和 `tests/workstream-swarm-git-e2e.test.mjs`。

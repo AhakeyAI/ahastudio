@@ -105,8 +105,13 @@ export function classifyStartupError(error: unknown, diagnostics?: ProfileDiagno
   if (error instanceof BackupError) return 'restore';
   const code = (error as { code?: unknown })?.code;
   if (code === 'BUSY') return 'busy';
-  const upgrading = diagnostics?.manifest && 'state' in diagnostics.manifest && diagnostics.manifest.state === 'upgrading';
-  if (code === 'UPGRADE_FAILED' || (upgrading && code !== 'MISSING')) return 'upgrade-failed';
+  const manifest = diagnostics?.manifest && 'state' in diagnostics.manifest ? diagnostics.manifest : undefined;
+  const upgrading = manifest?.state === 'upgrading';
+  // A database missing mid-upgrade (or mid-rollback) is still rolled back as a group, when this build
+  // can verify the pre-upgrade backup; one missing under a newer build's upgrade stays `missing`.
+  const rollbackable = upgrading && manifest.upgrade !== undefined && (manifest.upgrade.to <= SCHEMA_VERSION
+    || (manifest.upgrade.from <= SCHEMA_VERSION && diagnostics!.upgrade.includes(manifest.upgrade.backup)));
+  if (code === 'UPGRADE_FAILED' || (upgrading && (code !== 'MISSING' || rollbackable))) return 'upgrade-failed';
   switch (code) {
     case 'MISSING': return 'missing';
     case 'CORRUPT': return 'corrupt';
@@ -213,12 +218,28 @@ export async function startProfile<P extends { readOnly: boolean; close(): Promi
 export async function restoreAtStartup(input: {
   generationDir: string; profilesRoot: string; profileRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean;
 }): Promise<{ manifest: BackupManifest; preservedAs: string | null }> {
+  // The Profile is closed here, so a pending restore that can never be applied may be dropped explicitly.
   const prepared = await prepareRestore({
     generationDir: input.generationDir, profilesRoot: input.profilesRoot, openProfile: input.openProfile, allowIncomplete: input.allowIncomplete,
+    discardStale: true,
   });
   requestRestore(input.profilesRoot, prepared);
   const applied = await applyPendingRestore(input.profilesRoot, basename(input.profileRoot));
   return { manifest: prepared.manifest, preservedAs: applied.preservedAs };
+}
+
+/**
+ * Rolls an unfinished upgrade back as a group while the Profile is closed. Afterwards the app must
+ * quit: starting again in this (newer) build would rerun the same failed upgrade on the restored group.
+ */
+export async function rollbackUpgradeAtStartup<R>(profileRoot: string, rollback: (directory: string) => Promise<R>): Promise<{ next: 'quit'; result: R; notice: ProblemText }> {
+  const result = await rollback(profileRoot);
+  return {
+    next: 'quit', result,
+    notice: { title: 'AhaStudio', message: '已把两个数据库整组回滚到升级前',
+      detail: '升级失败留下的数据库保留在 upgrade/failed-*，没有删除。AhaStudio 现在会退出；请用升级前的旧版本打开工作区，'
+        + '直接用此版本再次启动会重新执行同一升级。' },
+  };
 }
 
 /**

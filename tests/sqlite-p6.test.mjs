@@ -3,9 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -16,9 +16,8 @@ import { openProfile, rollbackUpgrade } from '../dist-electron/persistence/sqlit
 import { Profile } from '../dist-electron/persistence/sqlite/profile.js';
 import { SCHEMA_VERSION } from '../dist-electron/persistence/sqlite/schema-version.js';
 import { createProfileBackup } from '../dist-electron/persistence/profile-backup.js';
-import {
-  classifyStartupError, describeStartup, exportDiagnostics, restoreAtStartup, startProfile,
-} from '../dist-electron/persistence/profile-startup.js';
+import * as startup from '../dist-electron/persistence/profile-startup.js';
+const { classifyStartupError, describeStartup, exportDiagnostics, restoreAtStartup, startProfile } = startup;
 import { schemaV2 } from './fixtures/sqlite-schema-v2.mjs';
 
 const profileUrl = new URL('../dist-electron/persistence/sqlite/profile.js', import.meta.url).href;
@@ -30,14 +29,14 @@ function fixture(t) {
   return { root, dir: join(root, 'profile') };
 }
 
-/** Opens `dir` in an isolated worker with the v2 fixture plan (`plan: null` = this build's plan). */
-async function openWith(dir, { plan = {}, source } = {}) {
+/** Opens `dir` (or rolls its upgrade back) in an isolated worker with a fixture plan (`plan: null` = this build's plan). */
+async function openWith(dir, { plan = {}, source, op = 'open' } = {}) {
   const worker = new Worker(`
-    const { parentPort, workerData: { dir, plan, source, profileUrl, planUrl } } = require('node:worker_threads');
-    Promise.all([import(profileUrl), import(planUrl)]).then(async ([{ Profile }, { schemaV2 }]) => {
-      const p = new Profile(plan === null ? undefined : schemaV2(plan));
+    const { parentPort, workerData: { dir, plan, source, op, profileUrl, planUrl } } = require('node:worker_threads');
+    Promise.all([import(profileUrl), import(planUrl)]).then(async ([{ Profile }, { schemaPlan }]) => {
+      const p = new Profile(plan === null ? undefined : schemaPlan(plan));
       try {
-        const info = await p.open(dir, source);
+        const info = op === 'rollback' ? await p.rollbackUpgrade(dir) : await p.open(dir, source);
         let services = true;
         try { p.application({ method: 'readSettings', args: [] }); } catch { services = false; }
         p.close();
@@ -48,7 +47,7 @@ async function openWith(dir, { plan = {}, source } = {}) {
         parentPort.postMessage({ error: { code: error.code, message: error.message }, services });
       }
     }).catch(error => parentPort.postMessage({ error: { code: 'LOAD', message: String(error) } }));`,
-  { eval: true, workerData: { dir, plan, source, profileUrl, planUrl } });
+  { eval: true, workerData: { dir, plan, source, op, profileUrl, planUrl } });
   try { return (await once(worker, 'message'))[0]; } finally { await worker.terminate(); }
 }
 
@@ -424,4 +423,177 @@ test('startup recovery: export diagnostics, then restore an existing backup chos
     assert.deepEqual(tasks.map(task => task.title), ['缺库前的任务']);
   } finally { await back.profile.close(); }
   assert.equal(readdirSync(join(dir, 'backups')).filter(name => !name.startsWith('.')).length, 1, 'generations carried over');
+});
+
+// ------------------------------------------------------------------------------------------------
+// First-round review fixes (C1, H1–H4, M1).
+
+const pendingMarker = root => join(root, 'profiles', 'restore-pending.json');
+const sidecars = ['', '-wal', '-shm', '-journal'];
+
+/** A v1 Profile under `<root>/profiles/default` whose v1 -> v2 upgrade failed (state `upgrading`). */
+async function failedUpgrade(t) {
+  const { root, dir } = await initialized(t);
+  const failed = await openWith(dir, { plan: { failRuntime: true } });
+  assert.equal(failed.error?.code, 'UPGRADE_FAILED');
+  return { root, dir };
+}
+
+async function closeIfOpened(result) {
+  if (result.kind === 'opened') await result.profile.close();
+}
+
+test('C1: an older build refuses to roll back an upgrade that started from a newer Schema, touching no file', async t => {
+  const { dir } = fixture(t);
+  await seedV1(dir);
+  assert.equal((await openWith(dir)).info?.readOnly, false);
+  const failed = await openWith(dir, { plan: { v3: true, failV3: true } });
+  assert.equal(failed.error?.code, 'UPGRADE_FAILED');
+  const meta = manifest(dir);
+  assert.deepEqual([meta.state, meta.upgrade.from, meta.upgrade.to], ['upgrading', 2, 3]);
+
+  const before = tree(dir);
+  await assert.rejects(rollbackUpgrade(dir), { code: 'INCOMPATIBLE' });
+  assert.deepEqual(tree(dir), before);
+  assert.equal(manifest(dir).state, 'upgrading');
+
+  // The v2 build understands the v2 snapshot and rolls the group back.
+  const rolled = await openWith(dir, { op: 'rollback' });
+  assert.equal(rolled.error, undefined, JSON.stringify(rolled.error));
+  assert.deepEqual(rolled.info.versions, { 'app-state': 2, runtime: 2 });
+  assert.equal(manifest(dir).state, 'ready');
+});
+
+test('H1: a truncated pending-restore marker stops the start instead of opening the old Profile', async t => {
+  const { root, dir } = await initialized(t);
+  const opened = await startWith(root);
+  assert.equal(opened.kind, 'opened');
+  try {
+    await createProfileBackup(opened.profile, { profileRoot: dir, backupsRoot: join(dir, 'backups') });
+  } finally { await opened.profile.close(); }
+  writeFileSync(pendingMarker(root), '{"target":".restore-');
+  const before = tree(dir);
+  const result = await startWith(root);
+  await closeIfOpened(result);
+  assert.deepEqual([result.kind, result.problem, result.error?.code], ['failed', 'restore', 'INVALID_BACKUP']);
+  assert.deepEqual(tree(dir), before);
+
+  const restored = await restoreAtStartup({
+    generationDir: result.diagnostics.backups[0].dir, profilesRoot: join(root, 'profiles'), profileRoot: dir, openProfile,
+  });
+  assert.match(basename(restored.preservedAs), /^default\.before-restore-/);
+  assert.ok(!readdirSync(join(root, 'profiles')).includes('restore-pending.json'));
+  const back = await startWith(root);
+  assert.equal(back.kind, 'opened');
+  await back.profile.close();
+});
+
+test('H1: a marker pointing at an incomplete prepared copy no longer blocks restoring another backup at startup', async t => {
+  const { root, dir } = await initialized(t);
+  const opened = await startWith(root);
+  assert.equal(opened.kind, 'opened');
+  try {
+    await createProfileBackup(opened.profile, { profileRoot: dir, backupsRoot: join(dir, 'backups') });
+  } finally { await opened.profile.close(); }
+  const stale = `.restore-${randomUUID()}`;
+  mkdirSync(join(root, 'profiles', stale));
+  writeFileSync(join(root, 'profiles', stale, 'app-state.db'), 'half copied');
+  writeFileSync(pendingMarker(root), JSON.stringify({ target: stale, generation: 'gone', profileId: 'x', at: 1 }));
+  const failed = await startWith(root);
+  await closeIfOpened(failed);
+  assert.deepEqual([failed.kind, failed.problem], ['failed', 'restore']);
+
+  const restored = await restoreAtStartup({
+    generationDir: failed.diagnostics.backups[0].dir, profilesRoot: join(root, 'profiles'), profileRoot: dir, openProfile,
+  });
+  assert.ok(restored.preservedAs);
+  const left = readdirSync(join(root, 'profiles'));
+  assert.ok(!left.includes(stale), 'the stale prepared copy is removed');
+  assert.ok(!left.includes('restore-pending.json'));
+  const back = await startWith(root);
+  assert.equal(back.kind, 'opened');
+  try {
+    const { tasks } = await back.profile.orchestration.listTasks({ workstreamId: 'ws_default' });
+    assert.deepEqual(tasks.map(task => task.title), ['缺库前的任务']);
+  } finally { await back.profile.close(); }
+});
+
+test('H2: a startup rollback ends with a notice and quits instead of rerunning the failed upgrade', async t => {
+  const { dir } = await failedUpgrade(t);
+  assert.equal(typeof startup.rollbackUpgradeAtStartup, 'function');
+  const rolled = await startup.rollbackUpgradeAtStartup(dir, rollbackUpgrade);
+  assert.equal(rolled.next, 'quit');
+  assert.deepEqual(rolled.result.versions, { 'app-state': 1, runtime: 1 });
+  assert.match(rolled.notice.detail, /upgrade\/failed-\*/);
+  assert.match(rolled.notice.detail, /旧版本/);
+  assert.equal(manifest(dir).state, 'ready');
+  // main.ts returns that decision rather than 'retry' after a successful rollback.
+  const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
+  assert.match(main, /rollbackUpgradeAtStartup\(profileRoot, rollbackUpgrade\)[\s\S]{0,400}?return rolled\.next;/);
+});
+
+test('H3: without a lock file, an unfinished newer upgrade missing a database reports MISSING, not read-only', async t => {
+  const { dir } = fixture(t);
+  await seedV1(dir);
+  assert.equal((await openWith(dir, { plan: { failRuntime: true } })).error?.code, 'UPGRADE_FAILED');
+  rmSync(join(dir, '.profile.lock.db'));
+  rmSync(join(dir, 'runtime.db'));
+  const before = tree(dir);
+  let p;
+  await assert.rejects((async () => { p = await openProfile(dir); })(), { code: 'MISSING' });
+  await p?.close();
+  // No empty database and no lock file appear on this diagnostic open.
+  assert.deepEqual(tree(dir), before);
+});
+
+test('H4: a database missing mid-rollback is still classified upgrade-failed and the rollback completes', async t => {
+  const { root, dir } = await failedUpgrade(t);
+  // Crash after the first rollback step: both databases already moved aside, nothing copied back yet.
+  const aside = join(dir, 'upgrade', `failed-${randomUUID()}`);
+  mkdirSync(aside);
+  for (const kind of ['app-state', 'runtime']) {
+    for (const suffix of sidecars) {
+      const path = join(dir, `${kind}.db${suffix}`);
+      try { renameSync(path, join(aside, basename(path))); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  }
+  const failed = await startWith(root);
+  await closeIfOpened(failed);
+  assert.deepEqual([failed.kind, failed.error?.code, failed.problem], ['failed', 'MISSING', 'upgrade-failed']);
+
+  const rolled = await rollbackUpgrade(dir);
+  assert.deepEqual(rolled.versions, { 'app-state': 1, runtime: 1 });
+  const back = await startWith(root);
+  assert.equal(back.kind, 'opened');
+  try {
+    const { tasks } = await back.profile.orchestration.listTasks({ workstreamId: 'ws_default' });
+    assert.deepEqual(tasks.map(task => task.title), ['缺库前的任务']);
+  } finally { await back.profile.close(); }
+
+  // A newer build's upgrade (or one without its backup) missing a database stays `missing`.
+  const upgrading = (from, to, upgrade) => ({ manifest: { state: 'upgrading', upgrade: { from, to, backup: 'v9-x' } }, upgrade });
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(2, 3, ['v9-x'])), 'missing');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 2, [])), 'missing');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 2, ['v9-x'])), 'upgrade-failed');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 1, [])), 'upgrade-failed');
+});
+
+test('M1: the rollback client fails fast when its worker dies and terminates a worker that never exits', { timeout: 20000 }, async t => {
+  const { dir } = fixture(t);
+  mkdirSync(dir);
+  const dying = () => new Worker("require('node:worker_threads').parentPort.once('message', () => process.exit(3))", { eval: true });
+  await assert.rejects(rollbackUpgrade(dir, { worker: dying }), { code: 'INTERNAL', message: /exited \(3\)/ });
+
+  let stuck;
+  const script = [
+    "const { parentPort } = require('node:worker_threads');",
+    "parentPort.on('message', ({ id, cmd }) => {",
+    "  if (cmd.type === 'rollbackUpgrade') parentPort.postMessage({ id, error: { code: 'IO', message: 'boom' } });",
+    '});',
+  ].join('\n');
+  const hanging = () => (stuck = new Worker(script, { eval: true }));
+  const started = Date.now();
+  await assert.rejects(rollbackUpgrade(dir, { worker: hanging, closeTimeoutMs: 200 }), { code: 'IO' });
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(stuck.threadId, -1, 'the stuck worker was terminated');
 });

@@ -107,6 +107,8 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const repo = makeRepo(root);
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
+  let drafted;
+  const draftWritten = new Promise((resolve) => { drafted = resolve; });
   const rt = await makeRuntime(t, {
     root, repo,
     behaviors: {
@@ -115,6 +117,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
         if (!prompt.includes('Windows section')) {
           assert.match(prompt, /You are @writer/);
           await call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: '# Env\n\nNode 22.\n' });
+          drafted();
           await gate;
           await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in docs/env.md' });
           await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: docs/env.md v1' });
@@ -159,6 +162,8 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P0\]\[ask-user-answer\].*文档语言：A/);
 
   // Shared File Space: optimistic edit, refused stale whole-doc write (kept as a conflict copy), comment.
+  // The writer drafts the doc inside its turn; `running` alone does not mean the write has landed.
+  await draftWritten;
   const read = await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
   assert.equal(read.doc.version, 1);
   assert.equal(read.content, '# Env\n\nNode 22.\n');
@@ -1170,7 +1175,10 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   await orch.tools();
 
   await orch.call('SpawnAgent', { handle: 'soft', cli: 'codex', brief: 'long job' });
-  await waitFor(() => agentByHandle(store, ws.id, 'soft')?.status === 'running', { label: 'soft running' });
+  // `running` is durable before the dispatch hands the turn over; an interrupt in that window only
+  // cancels the dispatch (nothing reached the provider). Interrupt once the driver holds the turn.
+  await waitFor(() => agentByHandle(store, ws.id, 'soft')?.status === 'running'
+    && drivers.find((d) => d.spec.handle === 'soft')?.busy, { label: 'soft turn started' });
   const soft = drivers.find((d) => d.spec.handle === 'soft');
   const softResult = await orch.call('InterruptAgent', { sessionId: 'soft' });
   assert.deepEqual([softResult.interrupted, softResult.via], [true, 'turn']);
@@ -1181,7 +1189,8 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.equal((await orch.call('InterruptAgent', { sessionId: 'soft' })).interrupted, false, 'idempotent when idle');
 
   const spawned = await orch.call('SpawnAgent', { handle: 'hard', cli: 'codex', brief: 'stuck job' });
-  await waitFor(() => agentByHandle(store, ws.id, 'hard')?.status === 'running', { label: 'hard running' });
+  await waitFor(() => agentByHandle(store, ws.id, 'hard')?.status === 'running'
+    && drivers.find((d) => d.spec.handle === 'hard')?.hung, { label: 'hard turn started' });
   const hard = drivers.find((d) => d.spec.handle === 'hard');
   const hardResult = await orch.call('InterruptAgent', { sessionId: 'hard' });
   assert.deepEqual([hardResult.interrupted, hardResult.via], [true, 'process']);
@@ -1243,7 +1252,9 @@ test('W2a: a person taking over a sub-agent (message or stop) sends the Orchestr
   const dev = agentByHandle(store, ws.id, 'dev');
   await service.personSendToAgent(ws.id, dev.id, 'please hold on and use plan B');
   await waitFor(() => wakes.some((w) => /\[P1\]\[notice\] \[human-takeover\] 人直接给 @dev/.test(w)), { timeoutMs: 10_000, label: 'takeover sync' });
-  await waitFor(() => agentByHandle(store, ws.id, 'dev').status === 'running', { label: 'running' });
+  // `running` is durable before the turn is handed over; stop once the driver is inside the turn.
+  await waitFor(() => agentByHandle(store, ws.id, 'dev').status === 'running'
+    && rt.drivers.some((d) => d.spec.handle === 'dev' && d.hung), { label: 'running' });
   const stopped = await service.personInterruptAgent(ws.id, dev.id);
   assert.equal(stopped.interrupted, true);
   assert.equal(stopped.lastOutcomeUnknown, true, 'the scripted driver cannot stop a turn: force-killed, outcome unknown');

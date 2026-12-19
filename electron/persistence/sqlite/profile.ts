@@ -190,6 +190,7 @@ async function upgrade(dir: string, meta: Manifest, plan: SchemaPlan, versions: 
       if (versions.get(kind) !== step.to - 1) continue;
       const db = connect(file(dir, kind), 'write');
       try {
+        configureWriter(db);
         immediate(db, () => runStep(db, kind, step, d => verifyCurrent(d, current, kind, plan, step.to)));
       } catch (error) {
         throw upgradeFailure(kind, step.to - 1, step.to, error);
@@ -204,7 +205,10 @@ async function upgrade(dir: string, meta: Manifest, plan: SchemaPlan, versions: 
   publish(dir, ready(current));
   // Keep only the snapshot taken before this upgrade; rollback leftovers stay for diagnosis.
   const keep = current.state === 'upgrading' ? current.upgrade.backup : '';
-  for (const name of readdirSync(join(dir, upgradeDirName))) {
+  let names: string[] = [];
+  try { names = readdirSync(join(dir, upgradeDirName)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  for (const name of names) {
     if (/^v\d+-[0-9a-f-]{36}$/.test(name) && name !== keep) rmSync(join(dir, upgradeDirName, name), { recursive: true, force: true, maxRetries: 5 });
   }
 }
@@ -283,8 +287,10 @@ export class Profile {
     // Never authorize writing on this preliminary check; repeat validation under the lock.
     if (!regular(lockPath) && hasProfileContent(dir)) {
       const current = readManifest(dir);
-      if (!restore && (current.state === 'ready' || current.state === 'upgrading') && isFuture(dir, current, kinds, this.plan)) {
-        return { profileId: current.profileId, readOnly: true };
+      if (!restore && (current.state === 'ready' || current.state === 'upgrading')) {
+        // A missing database is MISSING (still without a lock file), never hidden behind read-only.
+        if (!kinds.every(kind => regular(file(dir, kind)))) throw new StorageError('MISSING', 'Missing authoritative database');
+        if (isFuture(dir, current, kinds, this.plan)) return { profileId: current.profileId, readOnly: true };
       }
     }
     try {
@@ -325,13 +331,17 @@ export class Profile {
       this.acquire(dir);
       const meta = readManifest(dir);
       if (meta.state !== 'upgrading') throw new StorageError('INVALID_PROFILE', 'No unfinished upgrade to roll back');
+      // Only a build that understands the pre-upgrade version may put it back (and verify it).
+      if (meta.upgrade.from > this.plan.target) throw new StorageError('INCOMPATIBLE', 'The upgrade started from a newer Schema');
       const source = join(dir, upgradeDirName, meta.upgrade.backup);
       const snapshot = await verifySnapshot(source);
       if (snapshot.profileId !== meta.profileId || JSON.stringify(snapshot.ids) !== JSON.stringify(meta.ids)
         || JSON.stringify(snapshot.hashes) !== JSON.stringify(meta.upgrade.hashes)) {
         throw new StorageError('INVALID_SNAPSHOT', 'Pre-upgrade backup does not belong to this upgrade');
       }
-      for (const kind of kinds) inspect(source, meta, kind, this.plan, true);
+      for (const kind of kinds) {
+        if (inspect(source, meta, kind, this.plan, true) > this.plan.target) throw new StorageError('INCOMPATIBLE', 'Pre-upgrade backup is newer than this build');
+      }
       const aside = join(dir, upgradeDirName, `failed-${randomUUID()}`);
       mkdirSync(aside, { mode: 0o700 });
       for (const kind of kinds) {

@@ -26,3 +26,24 @@ export function schemaV2({ failRuntime = false } = {}) {
     }],
   };
 }
+
+// A hypothetical Schema v3 on top of v2 (app-state.db gains a second note); `failV3` fails its runtime step.
+export function schemaV3({ failV3 = false } = {}) {
+  const [v2] = schemaV2().steps;
+  return {
+    target: 3,
+    steps: [v2, {
+      to: 3,
+      migrate: {
+        'app-state': db => { db.exec("INSERT INTO upgrade_notes(note) VALUES ('v3')"); },
+        runtime: db => {
+          db.exec("ALTER TABLE workstreams ADD COLUMN v3_label TEXT NOT NULL DEFAULT 'v3'");
+          if (failV3) throw new Error('injected v3 runtime step failure');
+        },
+      },
+    }],
+  };
+}
+
+/** Test-side plan selector: `{ v3: true, ... }` is Schema v3, anything else Schema v2. */
+export const schemaPlan = (options = {}) => (options.v3 ? schemaV3(options) : schemaV2(options));

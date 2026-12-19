@@ -119,7 +119,8 @@ test('runner: a transport loss mid-turn marks the outcome unknown and blocks ins
   const { service, store, ws } = rt;
   const user = service.personCaller(ws.id);
   await service.spawnAgent(user, { handle: 'lost', cli: 'codex', readOnly: true, brief: 'x' });
-  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'lost')?.status === 'running', { label: 'running' });
+  // The transport loss must hit a turn in flight, not the durable `running` marker before dispatch.
+  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'lost')?.status === 'running' && drivers[0]?.hung, { label: 'running' });
   const agent = store.listAgents(ws.id).find((a) => a.handle === 'lost');
   drivers[0].spec.events.onExit('stdout closed', null);
   await waitFor(() => store.getAgent(ws.id, agent.id).lastOutcomeUnknown, { label: 'unknown' });

@@ -39,7 +39,7 @@ import { installWorkspaceState } from './persistence/workspace-state-store.js';
 import { openProfile, rollbackUpgrade } from './persistence/sqlite/client.js';
 import { createProfileBackup, listBackups, prepareRestore, requestRestore, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
 import {
-  BACKUP_SCOPE_NOTE, describeStartup, exportDiagnostics, restoreAtStartup, startProfile,
+  BACKUP_SCOPE_NOTE, describeStartup, exportDiagnostics, restoreAtStartup, rollbackUpgradeAtStartup, startProfile,
   type ProfileDiagnostics, type StartupError, type StartupResult,
 } from './persistence/profile-startup.js';
 import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
@@ -243,14 +243,20 @@ if (gotLock) {
 
 type StartupChoice = 'retry' | 'create' | 'quit';
 
+type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean };
+
 /** The last button cancels. Confirmations of a change default to it, so a stray Enter changes nothing. */
-async function ask(options: { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean }) {
+async function askIndex(options: AskOptions) {
   const cancelId = options.buttons.length - 1;
   const { response } = await dialog.showMessageBox({
     type: options.type ?? 'warning', title: 'AhaStudio', message: options.message, detail: options.detail,
     buttons: options.buttons, defaultId: options.confirm ? cancelId : 0, cancelId, noLink: true,
   });
-  return options.buttons[response];
+  return response;
+}
+
+async function ask(options: AskOptions) {
+  return options.buttons[await askIndex(options)];
 }
 
 async function exportStartupDiagnostics(diagnostics: ProfileDiagnostics, error?: StartupError) {
@@ -275,14 +281,15 @@ async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Prom
   const shown = diagnostics.backups.slice(0, 3);
   const label = (b: (typeof shown)[number]) => `${new Date(b.createdAt).toLocaleString()}${b.complete ? '' : '（不完整）'}`;
   const buttons = [...shown.map(label), '选择备份文件夹…', '取消'];
-  const choice = await ask({
+  // Two generations of the same second share a label: pick by button index, never by text.
+  const index = await askIndex({
     type: 'question', message: '从备份恢复',
     detail: (shown.length ? '选择一个备份，或选择其他位置的备份文件夹（包含 manifest.json）。' : '此工作区下没有找到备份。请选择备份文件夹（包含 manifest.json）。')
       + BACKUP_SCOPE_NOTE,
     buttons,
   });
-  let generationDir: string | undefined = shown[buttons.indexOf(choice)]?.dir;
-  if (choice === '选择备份文件夹…') {
+  let generationDir: string | undefined = shown[index]?.dir;
+  if (index === shown.length) {
     const picked = await dialog.showOpenDialog({ title: '选择备份文件夹', properties: ['openDirectory'] });
     generationDir = picked.canceled ? undefined : picked.filePaths[0];
   }
@@ -336,8 +343,10 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
       detail: '会用升级前自动备份的两个数据库替换当前数据库；升级留下的数据库移到 upgrade/failed-* 保留，不会删除。', buttons: ['回滚', '取消'], confirm: true });
     if (confirm === '回滚') {
       try {
-        const rolled = await rollbackUpgrade(profileRoot);
-        console.info('[profile] upgrade rolled back', rolled);
+        const rolled = await rollbackUpgradeAtStartup(profileRoot, rollbackUpgrade);
+        console.info('[profile] upgrade rolled back', rolled.result);
+        await ask({ type: 'info', message: rolled.notice.message, detail: rolled.notice.detail, buttons: ['退出'] });
+        return rolled.next;
       } catch (err) {
         dialog.showErrorBox('回滚失败', err instanceof Error ? err.message : String(err));
       }
