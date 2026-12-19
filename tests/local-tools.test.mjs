@@ -55,7 +55,7 @@ test('resolver: PATH order wins, launcher extensions follow PATHEXT, npm\'s exte
   await program(first, 'codex', '#!/bin/sh\nexec node codex.js\n');
   const exe = await program(second, 'codex.exe');
   const cmd = await program(second, 'codex.cmd', '@echo off\r\n');
-  const ctx = (pathext, dirs = [`"${first}"`, second]) => ({ env: { ...isolatedEnv(root, []), PATH: dirs.join(';'), PATHEXT: pathext }, platform: 'win32' });
+  const ctx = (pathext, dirs = [`"${first}"`, second]) => ({ env: { ...isolatedEnv(root, []), PATH: dirs.join(';'), PATHEXT: pathext }, platform: 'win32', systemLocations: false });
 
   assert.deepEqual(findCommand('codex', ctx('.COM;.EXE;.BAT;.CMD')), { path: exe, foundBy: 'path' });
   assert.deepEqual(findCommand('codex', ctx('.CMD;.EXE')), { path: cmd, foundBy: 'path' }, 'PATHEXT order decides inside one folder');
@@ -75,7 +75,7 @@ test('resolver: PATH order wins and files without execute permission are skipped
   const second = join(root, 'second');
   await program(first, 'codex', '#!/bin/sh\n', 0o644);
   const runnable = await program(second, 'codex');
-  const ctx = { env: isolatedEnv(root, [first, second]), platform: process.platform };
+  const ctx = { env: isolatedEnv(root, [first, second]), platform: process.platform, systemLocations: false };
   assert.deepEqual(findCommand('codex', ctx), { path: runnable, foundBy: 'path' });
   const earlier = await program(join(root, 'earlier'), 'codex');
   assert.deepEqual(findCommand('codex', { ...ctx, env: isolatedEnv(root, [join(root, 'earlier'), second]) }), { path: earlier, foundBy: 'path' });
@@ -109,7 +109,7 @@ test('service: a chosen program wins, survives a restart, and a missing one is r
   const chosen = await program(join(root, '我的 程序'), programName('my-codex'));
   const configFile = join(root, 'runtime', 'local-tools.json');
   const env = isolatedEnv(root, [autoDir]);
-  const service = new LocalToolsService({ env: () => env, probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => env, probeNpmPrefix: false, systemLocations: false });
   service.configure({ configFile });
 
   const before = service.get('codex');
@@ -125,7 +125,7 @@ test('service: a chosen program wins, survives a restart, and a missing one is r
   assert.equal(events[0].path, chosen);
   assert.deepEqual(JSON.parse(await readFile(configFile, 'utf8')), { version: 1, chosen: { codex: chosen } });
 
-  const restarted = new LocalToolsService({ env: () => env, probeNpmPrefix: false });
+  const restarted = new LocalToolsService({ env: () => env, probeNpmPrefix: false, systemLocations: false });
   restarted.configure({ configFile });
   assert.equal(restarted.get('codex').path, chosen, 'the choice survives a restart');
 
@@ -195,7 +195,7 @@ for (const action of ['choose', 'reset']) {
     const configFile = join(root, 'tools.json');
     const first = await program(root, programName('first'));
     const second = await program(root, programName('second'));
-    const service = new LocalToolsService({ env: () => isolatedEnv(root, [root]), probeNpmPrefix: false });
+    const service = new LocalToolsService({ env: () => isolatedEnv(root, [root]), probeNpmPrefix: false, systemLocations: false });
     service.configure({ configFile });
     await service.choose('claude', first);
     const events = [];
@@ -222,7 +222,7 @@ for (const action of ['choose', 'reset']) {
 test('service: unreadable or foreign config is ignored rather than trusted', async (t) => {
   const root = await tempRoot(t, 'aha-local-tools-');
   const configFile = join(root, 'local-tools.json');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, []), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, []), probeNpmPrefix: false, systemLocations: false });
   await writeFile(configFile, '{not json');
   service.configure({ configFile });
   assert.equal(service.get('codex').source, 'auto');
@@ -240,7 +240,7 @@ test('service: found programs are rechecked on every read; missing ones after 30
   await mkdir(dir, { recursive: true });
   let now = 1_000;
   const env = isolatedEnv(root, [dir]);
-  const service = new LocalToolsService({ env: () => env, now: () => now, probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => env, now: () => now, probeNpmPrefix: false, systemLocations: false });
 
   assert.equal(service.get('codex').problem, 'not-found');
   assert.match(service.get('codex').problemText, /没有找到 Codex/);
@@ -264,7 +264,7 @@ test('service: refresh shares concurrent identical runs, notices new installs an
   const root = await tempRoot(t, 'aha-local-tools-');
   const dir = join(root, 'bin');
   await mkdir(dir, { recursive: true });
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [dir]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [dir]), probeNpmPrefix: false, systemLocations: false });
   let events = 0;
   service.onChange(() => { events += 1; });
 
@@ -292,7 +292,7 @@ test('service: a cached shim launch plan is dropped when its entry disappears or
   await program(nodeDir, 'node.exe');
   const shim = await program(npm, 'pi.cmd', '"%dp0%\\node_modules\\pi\\cli.js" %*\r\n');
   const entry = await program(join(npm, 'node_modules', 'pi'), 'cli.js', '');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [npm, nodeDir]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [npm, nodeDir]), probeNpmPrefix: false, systemLocations: false });
   assert.deepEqual(service.get('pi').launch, { file: join(nodeDir, 'node.exe'), args: [entry] });
   assert.deepEqual(service.list().find((tool) => tool.id === 'pi').launch, { file: join(nodeDir, 'node.exe'), args: [entry] });
   await rm(entry);
@@ -339,7 +339,7 @@ test('ipc: only the person\'s windows may list, choose or reset; the dialog pick
   const nodeFile = await program(join(root, 'node'), programName('node'));
   const chosen = await program(join(root, 'picked'), programName('codex'));
   const configFile = join(root, 'local-tools.json');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir, join(root, 'node')]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir, join(root, 'node')]), probeNpmPrefix: false, systemLocations: false });
   service.configure({ configFile });
 
   const handlers = new Map();
@@ -406,9 +406,23 @@ test('ipc: only the person\'s windows may list, choose or reset; the dialog pick
 });
 
 test('summaries: CLIs without a desktop driver are terminal-only', () => {
-  const service = new LocalToolsService({ env: () => ({ PATH: '' }), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => ({ PATH: '' }), probeNpmPrefix: false, systemLocations: false });
   const tools = summarizeLocalTools(service.list(), { drivers: () => [], controlPlaneReady: () => true });
   const kimi = tools.find((tool) => tool.id === 'kimi');
   assert.equal(kimi.uses.desktop.ok, false);
   assert.equal(tools.find((tool) => tool.id === 'git').uses, null);
+});
+
+test('resolver: systemLocations: false skips hardcoded host paths while keeping PATH and HOME locations', () => {
+  const macEnv = { PATH: '/tmp/custom-bin', HOME: '/tmp/home' };
+  assert.ok(searchDirs({ env: macEnv, platform: 'darwin' }).includes('/opt/homebrew/bin'));
+  assert.ok(!searchDirs({ env: macEnv, platform: 'darwin', systemLocations: false }).includes('/opt/homebrew/bin'));
+  assert.ok(!searchDirs({ env: macEnv, platform: 'darwin', systemLocations: false }).includes('/usr/local/bin'));
+  assert.ok(searchDirs({ env: macEnv, platform: 'darwin', systemLocations: false }).includes('/tmp/home/.local/bin'));
+  const hitOnHost = (file) => file === '/opt/homebrew/bin/git' || file === 'C:\\Program Files\\git\\git.exe';
+  assert.equal(findCommand('git', { env: macEnv, platform: 'darwin' }, hitOnHost)?.path, '/opt/homebrew/bin/git');
+  assert.equal(findCommand('git', { env: macEnv, platform: 'darwin', systemLocations: false }, hitOnHost), null);
+  const winEnv = { PATH: 'C:\\custom', HOME: 'C:\\home', APPDATA: 'C:\\appdata', LOCALAPPDATA: 'C:\\local' };
+  assert.equal(findCommand('git', { env: winEnv, platform: 'win32' }, hitOnHost)?.path, 'C:\\Program Files\\git\\git.exe');
+  assert.equal(findCommand('git', { env: winEnv, platform: 'win32', systemLocations: false }, hitOnHost), null);
 });

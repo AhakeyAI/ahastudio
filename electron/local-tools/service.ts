@@ -51,6 +51,7 @@ export interface LocalToolsServiceOptions {
   now?: () => number;
   /** Ask npm for its global prefix in the background (POSIX only; Windows reads %APPDATA%\npm). */
   probeNpmPrefix?: boolean;
+  systemLocations?: boolean;
 }
 
 interface CacheEntry {
@@ -89,6 +90,7 @@ export class LocalToolsService {
   private readonly env: () => NodeJS.ProcessEnv;
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
+  private readonly systemLocations: boolean;
   private readonly cache = new Map<string, CacheEntry>();
   private chosen = new Map<LocalToolId, string>();
   private readonly listeners = new Set<(tools: LocalToolStatus[]) => void>();
@@ -106,6 +108,7 @@ export class LocalToolsService {
     this.env = options.env ?? (() => process.env);
     this.platform = options.platform ?? process.platform;
     this.now = options.now ?? Date.now;
+    this.systemLocations = options.systemLocations ?? true;
     this.npmProbe = options.probeNpmPrefix === false || this.platform === 'win32' ? 'done' : 'idle';
   }
 
@@ -133,7 +136,7 @@ export class LocalToolsService {
 
   private context(): SearchContext {
     if (this.npmProbe === 'idle') this.startNpmProbe();
-    return { env: this.env(), platform: this.platform, npmPrefix: this.npmPrefix };
+    return { env: this.env(), platform: this.platform, npmPrefix: this.npmPrefix, systemLocations: this.systemLocations };
   }
 
   private fingerprint(ctx: SearchContext): string {
@@ -194,7 +197,7 @@ export class LocalToolsService {
   private startNpmProbe(): void {
     this.npmProbe = 'running';
     const env = { ...this.env() };
-    env.PATH = augmentedPathFor({ env, platform: this.platform, npmPrefix: null });
+    env.PATH = augmentedPathFor({ env, platform: this.platform, npmPrefix: null, systemLocations: this.systemLocations });
     execFile('npm', ['config', 'get', 'prefix'], { encoding: 'utf8', timeout: 5_000, env, windowsHide: true }, (error, stdout) => {
       this.npmProbe = 'done';
       const prefix = error ? '' : String(stdout).trim();

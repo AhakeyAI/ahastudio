@@ -8,6 +8,7 @@ export interface SearchContext {
   platform: NodeJS.Platform;
   /** npm's global prefix when it was learned from `npm config get prefix`. */
   npmPrefix?: string | null;
+  systemLocations?: boolean;
   /** Precomputed `searchDirs` for a batch of lookups. */
   dirs?: readonly string[];
   /**
@@ -78,6 +79,7 @@ function npmGlobalBins(ctx: SearchContext): string[] {
 export function standardBinDirs(ctx: SearchContext): string[] {
   const home = homeOf(ctx);
   const grokHome = envValue(ctx.env, 'GROK_HOME', ctx.platform);
+  const includeSystem = ctx.systemLocations !== false;
   if (ctx.platform === 'win32') {
     const appData = envValue(ctx.env, 'APPDATA', ctx.platform);
     const localAppData = envValue(ctx.env, 'LOCALAPPDATA', ctx.platform);
@@ -86,12 +88,12 @@ export function standardBinDirs(ctx: SearchContext): string[] {
       ...(localAppData ? [`${localAppData}\\agy\\bin`] : []),
       ...(grokHome ? [`${grokHome}\\bin`] : []),
       ...(home ? [`${home}\\.grok\\bin`, `${home}\\scoop\\shims`] : []),
-      'C:\\ProgramData\\chocolatey\\bin',
+      ...(includeSystem ? ['C:\\ProgramData\\chocolatey\\bin'] : []),
       ...npmGlobalBins(ctx),
     ];
   }
   return [
-    '/usr/local/bin', '/opt/homebrew/bin',
+    ...(includeSystem ? ['/usr/local/bin', '/opt/homebrew/bin'] : []),
     ...(grokHome ? [`${grokHome}/bin`] : []),
     ...(home ? [`${home}/.local/bin`, `${home}/.bin`, `${home}/bin`, `${home}/.grok/bin`, `${home}/.kimi-code/bin`, `${home}/.npm-global/bin`] : []),
     ...npmGlobalBins(ctx),
@@ -171,12 +173,15 @@ export function isLaunchableFile(file: string, platform: NodeJS.Platform = proce
 function knownLocations(name: string, ctx: SearchContext): string[] {
   const home = homeOf(ctx);
   const grokHome = envValue(ctx.env, 'GROK_HOME', ctx.platform);
+  const includeSystem = ctx.systemLocations !== false;
   if (ctx.platform === 'win32') {
     const local = envValue(ctx.env, 'LOCALAPPDATA', ctx.platform);
     const appData = envValue(ctx.env, 'APPDATA', ctx.platform);
     return [
-      `C:\\Program Files\\${name}\\${name}.exe`,
-      `C:\\Program Files (x86)\\${name}\\${name}.exe`,
+      ...(includeSystem ? [
+        `C:\\Program Files\\${name}\\${name}.exe`,
+        `C:\\Program Files (x86)\\${name}\\${name}.exe`,
+      ] : []),
       ...(local ? [
         `${local}\\${name}\\${name}.exe`, `${local}\\${name}\\bin\\${name}.exe`,
         `${local}\\Programs\\${name}\\${name}.exe`, `${local}\\Programs\\${name}\\bin\\${name}.exe`,
@@ -187,19 +192,21 @@ function knownLocations(name: string, ctx: SearchContext): string[] {
         `${home}\\.kimi-code\\bin\\${name}.exe`, `${home}\\.grok\\bin\\${name}.exe`,
       ] : []),
       ...(grokHome ? [`${grokHome}\\bin\\${name}.exe`] : []),
-      `C:\\ProgramData\\chocolatey\\bin\\${name}.exe`,
+      ...(includeSystem ? [`C:\\ProgramData\\chocolatey\\bin\\${name}.exe`] : []),
     ];
   }
   return [
-    `/usr/local/bin/${name}`, `/opt/homebrew/bin/${name}`,
+    ...(includeSystem ? [`/usr/local/bin/${name}`, `/opt/homebrew/bin/${name}`] : []),
     ...(home ? [`${home}/.local/bin/${name}`, `${home}/.bin/${name}`, `${home}/bin/${name}`, `${home}/.grok/bin/${name}`,
       `${home}/.kimi-code/bin/${name}`, `${home}/.npm-global/bin/${name}`] : []),
     ...(grokHome ? [`${grokHome}/bin/${name}`] : []),
-    `/opt/homebrew/lib/node_modules/${name}/bin/${name}`,
-    `/usr/local/lib/node_modules/${name}/bin/${name}`,
-    `/usr/lib/node_modules/${name}/bin/${name}`,
+    ...(includeSystem ? [
+      `/opt/homebrew/lib/node_modules/${name}/bin/${name}`,
+      `/usr/local/lib/node_modules/${name}/bin/${name}`,
+      `/usr/lib/node_modules/${name}/bin/${name}`,
+    ] : []),
     ...(home ? [`${home}/.npm-global/lib/node_modules/${name}/bin/${name}`] : []),
-    `/snap/bin/${name}`,
+    ...(includeSystem ? [`/snap/bin/${name}`] : []),
   ];
 }
 

@@ -347,7 +347,7 @@ test('checks: an npm shim in a folder with spaces and Chinese runs through the B
   await program(npmDir, 'codex.cmd', shim);
   await program(join(npmDir, 'node_modules', '@openai', 'codex', 'bin'), 'codex.js',
     'const a = process.argv.slice(2).join(" ");\nif (a === "--version") console.log("codex-cli 9.8.7");\nelse if (a === "login status") console.log("Logged in using ChatGPT");\nelse process.exit(3);\n');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [npmDir, dirname(process.execPath)]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [npmDir, dirname(process.execPath)]), probeNpmPrefix: false, systemLocations: false });
   const status = service.get('codex');
   assert.equal(status.path, join(npmDir, 'codex.cmd'));
   assert.equal(status.launch.file.toLowerCase(), process.execPath.toLowerCase(), 'the shim runs as node + entry, no shell');
@@ -413,7 +413,7 @@ test('Qoder discovers qoder and qodercli in PATH order while keeping a missing c
   const root = await tempRoot(t, 'aha-b2-qoder-');
   const first = join(root, 'first');
   const last = join(root, 'last');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [first, last]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [first, last]), probeNpmPrefix: false, systemLocations: false });
   const old = await program(first, programName('qodercli'));
   const current = await program(last, programName('qoder'));
   assert.equal(service.get('qoder').path, old);
@@ -603,7 +603,7 @@ test('service: a failed config write keeps the old choice', async (t) => {
   const auto = await program(autoDir, programName('codex'));
   const chosen = await program(join(root, 'picked'), programName('codex'));
   const blocker = await program(root, 'not-a-folder', 'x');
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir]), probeNpmPrefix: false, systemLocations: false });
   service.configure({ configFile: join(blocker, 'local-tools.json') });
   await assert.rejects(service.choose('codex', chosen));
   const after = service.get('codex');
@@ -618,7 +618,7 @@ test('ipc: new channels are person-only, strictly validated, and the renderer ne
   await program(autoDir, programName('codex'));
   await program(autoDir, programName('pi'));
   await program(join(root, 'node'), programName('node'));
-  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir, join(root, 'node')]), probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => isolatedEnv(root, [autoDir, join(root, 'node')]), probeNpmPrefix: false, systemLocations: false });
   service.configure({ configFile: join(root, 'local-tools.json') });
 
   const handlers = new Map();
