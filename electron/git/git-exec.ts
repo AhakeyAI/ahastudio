@@ -14,7 +14,7 @@ const WINDOWS_DRIVE_ABS_RE = /^[a-zA-Z]:[\\/]/;
 
 /** The Git program every host Git command runs (a program the person chose wins). */
 export function gitBinary(): string {
-  return localTools.gitPath() ?? 'git';
+  return localTools.requireRuntimePath('git');
 }
 
 export function hasWindowsReservedDeviceSegment(candidate: string): boolean {
@@ -59,9 +59,9 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
   const network = ['fetch', 'pull', 'push', 'ls-remote'].includes(args[0]);
   const timeoutMs = opts.timeoutMs ?? (network ? 120_000 : args[0] === 'commit' ? 60_000 : DEFAULT_TIMEOUT_MS);
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-  const gitBin = gitBinary();
 
   return new Promise((resolvePromise, rejectPromise) => {
+    const gitBin = gitBinary();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: augmentedPath(),
@@ -175,7 +175,7 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
 }
 
 const probes = new Map<string, Promise<{ version: string; mergeTree: boolean }>>();
-export function gitCapabilities(cwd: string) {
+export async function gitCapabilities(cwd: string) {
   const bin = gitBinary();
   let probe = probes.get(bin);
   if (!probe) {

@@ -2,14 +2,20 @@
 // plans, the person's chosen program (never replaced by a PATH hit, never silently dropped), the
 // lookup cache, background refresh, change events, what each CLI can be used for, and the IPC.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BrowserWindow, dialog, ipcMain, webContents } from 'electron';
 import { findCommand, searchDirs } from '../dist-electron/local-tools/resolver.js';
 import { launchPlanFor } from '../dist-electron/local-tools/launch-plan.js';
-import { LocalToolsService, toolUses } from '../dist-electron/local-tools/service.js';
+import { gitBinary, gitCapabilities, runGitCommand } from '../dist-electron/git/git-exec.js';
+import { workerGitEnvironment } from '../dist-electron/git/worker-git.js';
+import { resolveMcpLaunchArgs } from '../dist-electron/local-cli.js';
+import { WorkspaceFileSearch } from '../dist-electron/agent-drivers/workspace-file-search.js';
+import { createSwarmDriverLauncher } from '../dist-electron/swarm/swarm-drivers.js';
+import { createWorkstreamDriverLauncher } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { LocalToolsService, localTools, requireMcpNode, toolUses } from '../dist-electron/local-tools/service.js';
 import { registerLocalToolsIpc, summarizeLocalTools } from '../dist-electron/ipc/local-tools.js';
 
 const isWin = process.platform === 'win32';
@@ -139,6 +145,79 @@ test('service: a chosen program wins, survives a restart, and a missing one is r
   assert.deepEqual([reset.path, reset.source, reset.chosenPath, reset.problem], [auto, 'auto', null, null]);
   assert.deepEqual(JSON.parse(await readFile(configFile, 'utf8')), { version: 1, chosen: {} });
 });
+
+test('missing chosen Git rejects commands, capabilities and worker setup even with Git on PATH', async (t) => {
+  const root = await tempRoot(t, 'aha-local-git-');
+  localTools.configure({ configFile: join(root, 'tools.json') });
+  t.after(() => localTools.configure({ configFile: null }));
+  const opts = { cwd: root, readOnly: true };
+  assert.match((await runGitCommand(['--version'], opts)).stdout, /git version/);
+  const chosen = await program(root, programName('chosen-git'));
+  await localTools.choose('git', chosen);
+  assert.equal(gitBinary(), chosen);
+  await rm(chosen);
+  const missing = (error) => error.message.includes(chosen) && error.message.includes('已不存在');
+  await assert.rejects(runGitCommand(['--version'], opts), missing);
+  await assert.rejects(gitCapabilities(root), missing);
+  assert.throws(() => workerGitEnvironment(root, root), missing);
+  await assert.rejects(new WorkspaceFileSearch().search(root, ''), missing);
+  await localTools.reset('git');
+  assert.match((await runGitCommand(['--version'], opts)).stdout, /git version/);
+});
+
+test('MCP launch requires the selected Node on every launch, until explicitly reset', async (t) => {
+  const root = await tempRoot(t, 'aha-local-node-');
+  localTools.configure({ configFile: join(root, 'tools.json') });
+  t.after(() => localTools.configure({ configFile: null }));
+  const automatic = localTools.nodePath();
+  assert.ok(automatic);
+  const chosen = await program(root, programName('chosen-node'));
+  const opts = { mcpServerPath: join(root, 'proxy.cjs'), nodePath: requireMcpNode, userDataDir: root };
+  const launchers = [createWorkstreamDriverLauncher(opts), createSwarmDriverLauncher(opts)];
+  await localTools.choose('node', chosen);
+  const args = () => resolveMcpLaunchArgs('codex', { mcpServerPath: join(root, 'proxy.cjs') });
+  assert.ok(args().includes('mcp_servers.aha.command=' + JSON.stringify(chosen)));
+  await rm(chosen);
+  assert.throws(args, (error) => error.message.includes(chosen));
+  // Never launch the machine's real CLI, even if the runtime guard regresses.
+  const stub = await program(root, programName('claude'));
+  await localTools.choose('claude', stub);
+  await rm(stub);
+  const spec = { cliId: 'claude', cwd: root, credentials: { url: 'http://127.0.0.1:1', token: 'test' }, approvedTools: [] };
+  for (const launch of launchers) assert.throws(() => launch(spec), error => error.message.includes(chosen));
+  await localTools.reset('node');
+  assert.ok(args().includes('mcp_servers.aha.command=' + JSON.stringify(automatic)));
+});
+
+for (const action of ['choose', 'reset']) {
+  test('failed ' + action + ' never changes the active program or leaks into later writes', async (t) => {
+    const root = await tempRoot(t, 'aha-local-write-');
+    const configFile = join(root, 'tools.json');
+    const first = await program(root, programName('first'));
+    const second = await program(root, programName('second'));
+    const service = new LocalToolsService({ env: () => isolatedEnv(root, [root]), probeNpmPrefix: false });
+    service.configure({ configFile });
+    await service.choose('claude', first);
+    const events = [];
+    service.onChange(tools => events.push(tools.find(tool => tool.id === 'claude').path));
+
+    // A directory at the destination makes the atomic rename fail, even as an admin.
+    await rename(configFile, configFile + '.bak');
+    await mkdir(configFile);
+    const pending = action === 'choose' ? service.choose('claude', second) : service.reset('claude');
+    const during = service.get('claude').path;
+    await assert.rejects(pending);
+    assert.equal(service.launchCommand('claude').file, first);
+    assert.equal(during, first);
+    assert.deepEqual(events, []);
+
+    await rm(configFile, { recursive: true });
+    await rename(configFile + '.bak', configFile);
+    await Promise.all([service.choose('pi', second), service.choose('codex', first)]);
+    assert.deepEqual(JSON.parse(await readFile(configFile, 'utf8')).chosen, { claude: first, pi: second, codex: first });
+    assert.deepEqual(events, [first, first]);
+  });
+}
 
 test('service: unreadable or foreign config is ignored rather than trusted', async (t) => {
   const root = await tempRoot(t, 'aha-local-tools-');

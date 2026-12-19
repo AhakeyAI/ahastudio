@@ -6,7 +6,7 @@ import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute } from 'node:path';
 import {
   LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalToolId, toolIdForCommand,
-  type LocalToolId, type LocalToolSpec,
+  type LocalToolId, type LocalToolSpec, type RuntimeToolId,
 } from './catalog.js';
 import { launchPlanFor, type LaunchPlanResult, type LaunchProblem } from './launch-plan.js';
 import {
@@ -90,7 +90,7 @@ export class LocalToolsService {
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
   private readonly cache = new Map<string, CacheEntry>();
-  private readonly chosen = new Map<LocalToolId, string>();
+  private chosen = new Map<LocalToolId, string>();
   private readonly listeners = new Set<(tools: LocalToolStatus[]) => void>();
   private readonly inflight = new Map<string, Promise<LocalToolStatus[]>>();
   private configFile: string | null = null;
@@ -294,6 +294,13 @@ export class LocalToolsService {
     return { file: result.plan.file, args: [...result.plan.args] };
   }
 
+  /** Required launches must never let the OS substitute another copy for a missing selection. */
+  requireRuntimePath(id: RuntimeToolId): string {
+    const status = this.get(id, { fresh: true });
+    if (!status.path) throw new Error(status.problemText ?? `无法启动 ${status.label}`);
+    return status.path;
+  }
+
   nodePath(): string | null {
     return this.get('node').path;
   }
@@ -343,18 +350,27 @@ export class LocalToolsService {
         ? '请选择可以直接运行的程序（.exe、.cmd、.bat 或 .com）。'
         : '请选择可以直接运行的程序文件（需要可执行权限）。');
     }
-    this.chosen.set(id, file);
-    await this.persist();
-    this.emitIfChanged();
-    return this.get(id);
+    return this.updateChoice(id, file);
   }
 
-  async reset(id: LocalToolId): Promise<LocalToolStatus> {
-    this.chosen.delete(id);
-    this.cache.delete(LOCAL_TOOLS[id].command);
-    await this.persist();
-    this.emitIfChanged();
-    return this.get(id, { fresh: true });
+  reset(id: LocalToolId): Promise<LocalToolStatus> {
+    return this.updateChoice(id, null);
+  }
+
+  /** Serialize the whole change so a failed write can neither become visible nor leak into the next one. */
+  private updateChoice(id: LocalToolId, path: string | null): Promise<LocalToolStatus> {
+    const update = this.writes.then(async () => {
+      const next = new Map(this.chosen);
+      if (path === null) next.delete(id);
+      else next.set(id, path);
+      await this.persist(next);
+      this.chosen = next;
+      if (path === null) this.cache.delete(LOCAL_TOOLS[id].command);
+      this.emitIfChanged();
+      return this.get(id);
+    });
+    this.writes = update.then(() => {}, () => {});
+    return update;
   }
 
   onChange(listener: (tools: LocalToolStatus[]) => void): () => void {
@@ -378,24 +394,19 @@ export class LocalToolsService {
     }
   }
 
-  private persist(): Promise<void> {
+  private async persist(choices: ReadonlyMap<LocalToolId, string>): Promise<void> {
     const file = this.configFile;
-    const body = `${JSON.stringify({ version: CONFIG_VERSION, chosen: Object.fromEntries(this.chosen) }, null, 2)}\n`;
-    const write = async () => {
-      if (!file) return;
-      await mkdir(dirname(file), { recursive: true });
-      const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      try {
-        await writeFile(temp, body, 'utf8');
-        await rename(temp, file);
-      } catch (error) {
-        await rm(temp, { force: true }).catch(() => {});
-        throw error;
-      }
-    };
-    const next = this.writes.then(write, write);
-    this.writes = next.catch(() => {});
-    return next;
+    if (!file) return;
+    const body = `${JSON.stringify({ version: CONFIG_VERSION, chosen: Object.fromEntries(choices) }, null, 2)}\n`;
+    await mkdir(dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await writeFile(temp, body, 'utf8');
+      await rename(temp, file);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 }
 
@@ -421,3 +432,8 @@ export function toolUses(
 
 /** The app-wide instance; main configures its chosen-path file at start-up. */
 export const localTools = new LocalToolsService();
+
+/** Resolve on each MCP launch, including launches by an already running coordinator. */
+export function requireMcpNode(): string {
+  return localTools.requireRuntimePath('node');
+}

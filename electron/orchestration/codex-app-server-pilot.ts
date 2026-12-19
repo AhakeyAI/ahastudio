@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { localTools } from '../local-tools/service.js';
+import { localTools, requireMcpNode } from '../local-tools/service.js';
 import { appClientInfo } from '../app-identity.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
@@ -416,8 +416,7 @@ export function launchCodexPilot(options: {
   if (codex.problem === 'not-found') throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
   if (codex.problem === 'node-missing') throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
   if (!codex.launch) throw new Error(codex.problemText ?? '无法启动 Codex');
-  const node = options.mcp ? localTools.nodePath() : null;
-  if (options.mcp && !node) throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
+  const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };

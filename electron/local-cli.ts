@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { LOCAL_CLI_IDS, LOCAL_TOOLS, type LocalCliId } from './local-tools/catalog.js';
-import { localTools } from './local-tools/service.js';
+import { localTools, requireMcpNode } from './local-tools/service.js';
 import { resolveDefaultShell } from './pty-host.js';
 
 export { LOCAL_CLI_IDS, type LocalCliId };
@@ -61,7 +61,7 @@ export function resolveMcpLaunchArgs(
   if (cliId === 'codex') {
     const serverPath = opts?.mcpServerPath?.trim();
     if (!serverPath) return [];
-    const nodeCommand = opts?.nodeCommand?.trim() || 'node';
+    const nodeCommand = opts?.nodeCommand?.trim() || requireMcpNode();
     const normalizedServerPath = serverPath.replace(/\\/g, '/');
     return [
       '-c',

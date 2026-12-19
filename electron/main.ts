@@ -50,7 +50,7 @@ import { resolveDriverPermission, snapshotRunningPermission } from './orchestrat
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { appPaths } from './app-paths.js';
-import { localTools } from './local-tools/service.js';
+import { localTools, requireMcpNode } from './local-tools/service.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveUserDataDir } from './app-identity.js';
 
@@ -676,7 +676,7 @@ async function startApp() {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: () => localTools.nodePath() ?? 'node' }), { propose: true }),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -757,7 +757,7 @@ async function startApp() {
     brainPrompt,
     outbox: deliveryLedger.outbox(),
     store: swarmStore,
-    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: () => localTools.nodePath() ?? 'node' })),
+    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
@@ -810,8 +810,8 @@ async function startApp() {
   await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
-    const node = localTools.nodePath();
-    if (!node || !workstreamService) throw new Error('Workstream MCP Server needs node on PATH');
+    const node = requireMcpNode();
+    if (!workstreamService) throw new Error('Workstream 服务尚未就绪');
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
@@ -821,8 +821,7 @@ async function startApp() {
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
   const swarmCoordinatorMcp = (sessionId: string) => {
-    const node = localTools.nodePath();
-    if (!node) throw new Error('Swarm MCP Server needs node on PATH');
+    const node = requireMcpNode();
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
@@ -831,8 +830,7 @@ async function startApp() {
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
-    const node = localTools.nodePath();
-    if (!node) throw new Error('Project memory MCP Server needs node on PATH');
+    const node = requireMcpNode();
     const credentials = brainPlane.credentials(sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],

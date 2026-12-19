@@ -3,6 +3,7 @@
 // "张伟决定" reads as the person deciding. From the account's full name (macOS) and git's global
 // user.name, every word of each; none when neither is set, and then only the generic words count.
 import { execFile } from 'node:child_process'
+import { localTools } from '../local-tools/service.js'
 
 let names: Promise<string[]> | null = null
 
@@ -31,9 +32,10 @@ export function ownerNameWords(full: string): string[] {
 /** Read once per process. Logs which sources gave names, never the names. */
 export function hostOwnerNames(): Promise<string[]> {
   names ??= (async () => {
+    const git = localTools.gitPath()
     const sources = {
       account: process.platform === 'darwin' ? await output('/usr/bin/id', ['-F']) : null,
-      git: await output('git', ['config', '--global', 'user.name']),
+      git: git ? await output(git, ['config', '--global', 'user.name']) : null,
     }
     const words = Object.values(sources).flatMap(full => (full ? ownerNameWords(full) : []))
     const found = Object.entries(sources).flatMap(([source, full]) => (full ? [source] : []))
