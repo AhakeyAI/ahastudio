@@ -77,7 +77,7 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
 /** Opens the memory tool, optionally on one entry or queue; `nonce` repeats a request. */
-export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; nonce: number }
+export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; salvage?: true; nonce: number }
 
 export interface WorkstreamRightNavRequest {
   kind: 'task' | 'doc' | 'agent';

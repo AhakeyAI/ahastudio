@@ -478,7 +478,16 @@ export interface MemoryOverview {
   project: MemoryFileView | null;
   user: MemoryFileView;
   tidyUp: MemoryTidyUpView | null;
+  /** Status lines a tidy-up moved out that read as the person's decisions, offered back. */
+  salvage?: MemorySalvageView | null;
 }
+export interface MemorySalvageView {
+  id: string;
+  at: number;
+  expiresAt: number;
+  lines: { n: number; line: string; note: string | null }[];
+}
+export interface MemorySalvageAnswer { kept: number; already: number; declined: number; unrestorable: number }
 export type MemoryAuthor =
   | { kind: 'chat'; sessionId: string; source: string | null }
   | { kind: 'kept'; sessionId: string }
@@ -505,8 +514,9 @@ export interface MemoryApi {
   forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
   undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
   open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
-  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' }>;
+  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' | 'busy' | 'closing' }>;
   command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
+  salvageAnswer: (opts: { target: BrainTarget; id: string; text: string }) => MemoryResult<{ answered: MemorySalvageAnswer }>;
   onChanged: (cb: (change: { key?: string }) => void) => () => void;
   onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
@@ -1197,7 +1207,7 @@ export interface OrchestrationSettings {
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
   autoMemoryEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
-  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' };
+  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
 }
 
 export interface PermissionPolicySettings {
@@ -1211,7 +1221,7 @@ export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
-  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
+  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1296,7 +1306,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[] } })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';
@@ -1509,6 +1519,41 @@ export interface GitDeliverySnapshot {
   issues?: GitDeliveryIssue[];
   /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
   recentActivity?: GitDeliveryActivity[];
+  /** Sub-agent GitCommit / GitPush requests waiting for the person (blocked only by unverified isolation). */
+  approvals?: GitDeliveryApprovalView[];
+  /** The person trusted managed commits / pushes for this session (in memory; ends on restart). */
+  sessionTrusted?: boolean;
+  sessionTrustedAt?: number | null;
+}
+export type GitApprovalDecision = 'allow-once' | 'allow-session' | 'deny';
+/** One pending ASK approval: the exact operation the person allows or denies. */
+export interface GitDeliveryApprovalView {
+  id: string;
+  tool: 'GitCommit' | 'GitPush';
+  actorId: string | null;
+  actorLabel: string;
+  role: string;
+  plane: 'workstream' | 'swarm';
+  swarmId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  headOid: string | null;
+  paths: string[];
+  message: string | null;
+  sourceOid: string | null;
+  remote: string | null;
+  remoteUrl: string | null;
+  targetRef: string | null;
+  payloadHash: string;
+  requiredLevel: GitDeliveryCeiling;
+  driver: { cliId: string; platform: string; mode?: string | null } | null;
+  reason: string;
+  requestedAt: string;
+}
+export interface GitApprovalOutcome {
+  approvalId: string;
+  decision: GitApprovalDecision;
+  result: Record<string, unknown> | null;
 }
 export interface GitDeliveryIssue {
   kind: 'auth_failed' | 'setup_trust' | 'recovery_failed' | string;
@@ -1664,6 +1709,8 @@ export interface SwarmApi {
   takeoverIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
   settlePendingGitAction: (opts: { swarmId: string; memberId?: string; mode: GitSettleMode }) => SwarmResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { swarmId: string; approvalId: string; decision: GitApprovalDecision }) => SwarmResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { swarmId: string }) => SwarmResult<{ revoked: boolean }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1964,6 +2011,8 @@ export interface WorkstreamApi {
   takeoverIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   resumeIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
   settlePendingGitAction: (opts: { workstreamId: string; agentId?: string; mode: GitSettleMode }) => WorkstreamResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { workstreamId: string; approvalId: string; decision: GitApprovalDecision }) => WorkstreamResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { workstreamId: string }) => WorkstreamResult<{ revoked: boolean }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }

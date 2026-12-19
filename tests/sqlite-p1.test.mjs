@@ -209,10 +209,10 @@ test('tidy failure ceiling and resumption survive process restarts without a JSO
     run: async () => { throw new Error('offline'); },
   });
   for (let i = 0; i < 10; i++) {
-    assert.ok(runner.tidyNow(key).started);
+    assert.ok((await runner.tidyNow(key)).started);
     for (let n = 0; n < 100 && (await runner.view(key)).running; n++) await new Promise(r => setTimeout(r, 10));
   }
-  await runner.stop();
+  await runner.close();
   assert.ok((await runner.state(key)).turnedOff);
   const next = await reopen();
   const restarted = new TidyUpRunner({ memory: new AutoMemory(memory, { database: next }) });

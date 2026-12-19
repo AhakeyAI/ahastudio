@@ -3,6 +3,7 @@ import type {
   AgentSessionInfo,
   AgentSessionQuestion,
   AskUserQueueItem,
+  GitDeliveryApprovalView,
   GitDeliverySnapshot,
   WorkerTimelineItem,
   WorkerTimelineSnapshot,
@@ -12,7 +13,7 @@ import type {
 } from '../types';
 import { approvalCardModel } from './agent-permissions';
 import { agentDisplayName, agentStatusLabel } from './agent-status-view';
-import { STOPPING_STUCK_MS, integrationControls, pendingKindLabel, pendingSteps } from './git-delivery-ui-model';
+import { STOPPING_STUCK_MS, gitApprovalTitle, integrationControls, pendingKindLabel, pendingSteps } from './git-delivery-ui-model';
 
 /**
  * The global activity center: every desktop conversation, terminal agent pane and Workstream
@@ -81,7 +82,12 @@ export type ActivityDetail =
   | { kind: 'error'; message: string | null }
   | { kind: 'running'; current: string | null }
   | { kind: 'done'; summary: string | null; interrupted: boolean }
-  | { kind: 'git-delivery'; issue: GitDeliveryIssueKind; message: string; operationId: string | null; conflictFiles: string[]; scopeLabel: string };
+  | { kind: 'git-delivery'; issue: GitDeliveryIssueKind; message: string; operationId: string | null; conflictFiles: string[]; scopeLabel: string }
+  | {
+      kind: 'git-approval'; approval: GitDeliveryApprovalView; scopeLabel: string; readOnly: boolean;
+      /** Where the person's answer goes (a nested Swarm's request is answered in its Workstream's queue either way). */
+      scope: { kind: 'workstream' | 'swarm'; id: string };
+    };
 
 export interface ActivityItem {
   /** Stable for the agent / pane / question, whatever state it moves through. */
@@ -539,6 +545,33 @@ export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, p
     });
   };
 
+  // ASK approvals: one row per request id, so a nested Swarm's request listed by both scopes shows once.
+  for (const approval of snapshot.approvals ?? []) {
+    const id = `git-approval:${approval.id}`;
+    if (byId.has(id)) continue;
+    byId.set(id, {
+      id,
+      group: 'needs',
+      statusLabel: '等待 Git 审批',
+      title: gitApprovalTitle(approval),
+      projectKey: project.key,
+      projectLabel: project.label,
+      agentLabel: `@${approval.actorLabel} · ${approval.tool}`,
+      cliId: approval.driver?.cliId ?? null,
+      at: parseTime(approval.requestedAt, now),
+      cwd: approval.worktreePath ?? input.repoRootPath,
+      branch: approval.branch,
+      workstreamId,
+      workstreamTitle: scope.kind === 'workstream' ? scope.title : null,
+      detail: {
+        kind: 'git-approval', approval, scopeLabel: scope.title, readOnly: snapshot.readOnly,
+        scope: scope.kind === 'workstream' ? { kind: 'workstream', id: scope.workstreamId } : { kind: 'swarm', id: scope.swarmId },
+      },
+      target,
+      signature: `git-approval:${approval.id}`,
+    });
+  }
+
   // Host-reported problems first: for the same operation they say more than a generic paused / stuck row.
   for (const issue of snapshot.issues ?? []) {
     const kind = gitIssueKind(issue.kind);
@@ -877,7 +910,9 @@ export function isHighRiskApproval(item: ActivityItem): boolean {
 
 /** Requests the center can allow or deny in place. */
 export const isDecidable = (item: ActivityItem): boolean =>
-  item.detail.kind === 'approval' || (item.detail.kind === 'agent-permission' && !item.detail.readOnly);
+  item.detail.kind === 'approval'
+  || (item.detail.kind === 'agent-permission' && !item.detail.readOnly)
+  || (item.detail.kind === 'git-approval' && !item.detail.readOnly);
 
 /** Rows worth a system notification: new requests the center can act on (terminal panes notify on their own). */
 export function attentionKeys(items: readonly ActivityItem[]): Map<string, ActivityItem> {

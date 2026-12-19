@@ -274,9 +274,9 @@ export interface ControlledCommitInput {
   noVerify?: unknown;
 }
 
-export async function controlledGitCommit(input: ControlledCommitInput): Promise<
-  { ok: true; commitOid: string; parentOid: string; branch: string; files: string[] } | ControlledCommitFailure
-> {
+type NormalizedCommit = { message: string; paths: string[]; expectedHead: string; cwd: string; commonDir: string };
+
+async function normalizeCommitInput(input: ControlledCommitInput): Promise<NormalizedCommit | ControlledCommitFailure> {
   if (input.gitArgs !== undefined && !(Array.isArray(input.gitArgs) && input.gitArgs.length === 0)) return fail('invalid_input', '不接受任意 Git 参数');
   if (input.amend) return fail('invalid_input', '不允许 amend');
   if (input.noVerify) return fail('invalid_input', '不允许跳过 Hook');
@@ -290,7 +290,6 @@ export async function controlledGitCommit(input: ControlledCommitInput): Promise
   const repo = await inspectGitRepo(input.worktreePath).catch(() => null);
   if (!repo || !repo.ok || !repo.rootPath || !repo.commonDir) return fail('not_repo', '不是 Git 工作树');
   const cwd = repo.rootPath;
-  const commonDir = repo.commonDir;
   const paths: string[] = [];
   for (const raw of input.paths) {
     if (typeof raw !== 'string' || raw.startsWith('-') || raw.startsWith(':')) return fail('invalid_input', `无效的文件路径: ${String(raw)}`);
@@ -300,77 +299,146 @@ export async function controlledGitCommit(input: ControlledCommitInput): Promise
     if (isSensitiveCommitPath(rel)) return fail('sensitive_path', `疑似凭据文件: ${rel}`, { paths: [rel] });
     if (!paths.includes(rel)) paths.push(rel);
   }
-  const expectedHead = input.expectedHeadOid.toLowerCase();
+  return { message, paths, expectedHead: input.expectedHeadOid.toLowerCase(), cwd, commonDir: repo.commonDir };
+}
+
+/** Every check a controlled commit runs before it touches the index; the caller holds the Git locks. */
+async function verifyCommit(input: ControlledCommitInput, n: NormalizedCommit): Promise<{ blobs: Map<string, string | null> } | ControlledCommitFailure> {
+  const { cwd, commonDir, paths, expectedHead } = n;
+  let writer = false;
+  try { writer = (await input.assertWriter()) === true; } catch { writer = false; }
+  if (!writer) return fail('not_writer', '调用者不是该工作树的当前写入者');
+  const branch = await symbolicBranch(cwd);
+  if (!branch || branch !== input.expectedBranch || input.baseline.branch !== input.expectedBranch) {
+    return fail('branch_mismatch', '当前分支与分配的分支不一致');
+  }
+  if (await headOf(cwd) !== expectedHead) return fail('head_mismatch', 'HEAD 已变化，请刷新');
+  // The baseline must describe this worktree of this repository at or before the current HEAD;
+  // a baseline from elsewhere would let pre-existing edits pass as the agent's output.
+  const baseline = input.baseline;
+  if (typeof baseline.worktreePath !== 'string' || !(await sameDir(baseline.worktreePath, cwd))) {
+    return fail('baseline_mismatch', '基线不属于该工作树');
+  }
+  if (typeof baseline.repoIdentity !== 'string' || baseline.repoIdentity !== await repoIdentityOf(commonDir)) {
+    return fail('baseline_mismatch', '基线不属于该仓库');
+  }
+  if (!FULL_GIT_OID.test(baseline.headOid ?? '') || (await isAncestor(cwd, baseline.headOid.toLowerCase(), expectedHead)) !== true) {
+    return fail('baseline_mismatch', '基线的 HEAD 不是当前 HEAD 的祖先');
+  }
+  const ops = await inProgressGitOperations(cwd);
+  if (!ops) return fail('unknown', '无法检查进行中的 Git 操作');
+  if (ops.length) return fail('operation_in_progress', '工作树有进行中的 Git 操作：' + ops.join(', '));
+
+  for (const rel of paths) {
+    const problem = await pathProblem(cwd, rel);
+    if (problem) return fail('path_escape', problem, { paths: [rel] });
+  }
+
+  const entries = await statusEntries(cwd);
+  if (!entries) return fail('unknown', '无法读取工作树状态');
+  const byPath = new Map(entries.map((e) => [e.path, e]));
+  const unrelated = entries.filter((e) => e.staged && !paths.includes(e.path)).map((e) => e.path);
+  if (unrelated.length) return fail('unrelated_staged', '暂存区有清单之外的文件，无法安全隔离', { paths: unrelated });
+  const partial = paths.filter((p) => { const e = byPath.get(p); return !!e && e.staged && e.unstaged; });
+  if (partial.length) return fail('partial_staging', '文件部分暂存，无法安全隔离', { paths: partial });
+  const unchanged = paths.filter((p) => !byPath.has(p));
+  if (unchanged.length) return fail('no_changes', '文件没有可提交的修改', { paths: unchanged });
+  const setup = paths.filter((p) => input.baseline.setupArtifacts.includes(p));
+  if (setup.length) return fail('setup_artifact', '文件是工作树初始化产物', { paths: setup });
+
+  const blobs = await hashFiles(cwd, paths);
+  if (!blobs) return fail('unknown', '无法计算文件内容摘要');
+  const preexisting: string[] = [];
+  const mixed: string[] = [];
+  for (const p of paths) {
+    const before = input.baseline.entries[p];
+    if (!before) continue;
+    if (before.blob === (blobs.get(p) ?? null)) preexisting.push(p);
+    else mixed.push(p);
+  }
+  if (preexisting.length) return fail('preexisting_change', '文件修改在分配前就已存在', { paths: preexisting });
+  if (mixed.length) return fail('mixed_edit', '文件混合了分配前的修改，请先拆分', { paths: mixed });
+  if (input.expectedBlobs) {
+    const changed = paths.filter((p) => p in input.expectedBlobs! && (input.expectedBlobs![p] ?? null) !== (blobs.get(p) ?? null));
+    const unreviewed = paths.filter((p) => !(p in input.expectedBlobs!));
+    if (changed.length || unreviewed.length) return fail('content_changed', '文件内容与核对时不一致', { paths: [...changed, ...unreviewed] });
+  }
+  const leaked: string[] = [];
+  for (const p of paths) {
+    const st = await lstat(join(cwd, p)).catch(() => null);
+    if (!st || !st.isFile() || st.size > MAX_SCAN_BYTES) continue;
+    const text = await readFile(join(cwd, p), 'utf8').catch(() => '');
+    if (!text.includes('\0') && containsSecretLike(text)) leaked.push(p);
+  }
+  if (leaked.length) return fail('secret_content', '文件疑似包含凭据', { paths: leaked });
+  return { blobs };
+}
+
+/**
+ * Dry run of `controlledGitCommit`: every check, no index or working-tree change. Used before a
+ * person is asked to approve a commit, so an invalid request fails at once instead of waiting.
+ */
+export async function precheckControlledCommit(input: ControlledCommitInput): Promise<
+  { ok: true; paths: string[]; headOid: string; branch: string; blobs: Record<string, string | null> } | ControlledCommitFailure
+> {
+  const normalized = await normalizeCommitInput(input);
+  if ('ok' in normalized) return normalized;
+  try {
+    return await withGitLocks(normalized.commonDir, [normalized.cwd], async () => {
+      const verified = await verifyCommit(input, normalized);
+      if ('ok' in verified) return verified;
+      return {
+        ok: true as const, paths: normalized.paths, headOid: normalized.expectedHead, branch: input.expectedBranch,
+        blobs: Object.fromEntries(normalized.paths.map((p) => [p, verified.blobs.get(p) ?? null])),
+      };
+    });
+  } catch (error) {
+    return fail('unknown', safeGitError(error));
+  }
+}
+
+/** Exact state of a commit's paths: HEAD, branch, each file's bytes / kind / mode, and their index entries. */
+export interface CommitContentFingerprint {
+  headOid: string | null;
+  branch: string | null;
+  files: Array<{ path: string; kind: 'file' | 'symlink' | 'missing' | 'other'; mode: number | null; blob: string | null }>;
+  /** `ls-files -s` records of the paths (staged state), sorted. */
+  index: string[];
+}
+
+/** Null when the worktree or any path cannot be read: an approval is never bound to unknown content. */
+export async function commitContentFingerprint(worktreePath: string, paths: readonly string[]): Promise<CommitContentFingerprint | null> {
+  const sorted = [...paths].sort();
+  const blobs = await hashFiles(worktreePath, sorted);
+  if (!blobs) return null;
+  const files: CommitContentFingerprint['files'] = [];
+  for (const path of sorted) {
+    const st = await lstat(join(worktreePath, path)).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? null : undefined));
+    if (st === undefined) return null;
+    const kind = !st ? 'missing' : st.isSymbolicLink() ? 'symlink' : st.isFile() ? 'file' : 'other';
+    files.push({ path, kind, mode: st ? st.mode : null, blob: blobs.get(path) ?? null });
+  }
+  const listed = sorted.length
+    ? await runGitCommand(['-c', 'core.quotePath=false', 'ls-files', '-s', '-z', '--', ...sorted.map((p) => `:(literal)${p}`)], { cwd: worktreePath, readOnly: true }).catch(() => null)
+    : null;
+  if (sorted.length && (!listed || listed.exitCode !== 0 || listed.truncated)) return null;
+  const index = listed ? listed.stdout.split('\0').filter(Boolean).sort() : [];
+  return { headOid: await headOf(worktreePath), branch: await symbolicBranch(worktreePath), files, index };
+}
+
+export async function controlledGitCommit(input: ControlledCommitInput): Promise<
+  { ok: true; commitOid: string; parentOid: string; branch: string; files: string[] } | ControlledCommitFailure
+> {
+  const normalized = await normalizeCommitInput(input);
+  if ('ok' in normalized) return normalized;
+  const { cwd, commonDir, paths, expectedHead, message } = normalized;
 
   try {
     return await withGitLocks(commonDir, [cwd], async () => {
       try {
-        let writer = false;
-        try { writer = (await input.assertWriter()) === true; } catch { writer = false; }
-        if (!writer) return fail('not_writer', '调用者不是该工作树的当前写入者');
-        const branch = await symbolicBranch(cwd);
-        if (!branch || branch !== input.expectedBranch || input.baseline.branch !== input.expectedBranch) {
-          return fail('branch_mismatch', '当前分支与分配的分支不一致');
-        }
-        if (await headOf(cwd) !== expectedHead) return fail('head_mismatch', 'HEAD 已变化，请刷新');
-        // The baseline must describe this worktree of this repository at or before the current HEAD;
-        // a baseline from elsewhere would let pre-existing edits pass as the agent's output.
-        const baseline = input.baseline;
-        if (typeof baseline.worktreePath !== 'string' || !(await sameDir(baseline.worktreePath, cwd))) {
-          return fail('baseline_mismatch', '基线不属于该工作树');
-        }
-        if (typeof baseline.repoIdentity !== 'string' || baseline.repoIdentity !== await repoIdentityOf(commonDir)) {
-          return fail('baseline_mismatch', '基线不属于该仓库');
-        }
-        if (!FULL_GIT_OID.test(baseline.headOid ?? '') || (await isAncestor(cwd, baseline.headOid.toLowerCase(), expectedHead)) !== true) {
-          return fail('baseline_mismatch', '基线的 HEAD 不是当前 HEAD 的祖先');
-        }
-        const ops = await inProgressGitOperations(cwd);
-        if (!ops) return fail('unknown', '无法检查进行中的 Git 操作');
-        if (ops.length) return fail('operation_in_progress', '工作树有进行中的 Git 操作：' + ops.join(', '));
-
-        for (const rel of paths) {
-          const problem = await pathProblem(cwd, rel);
-          if (problem) return fail('path_escape', problem, { paths: [rel] });
-        }
-
-        const entries = await statusEntries(cwd);
-        if (!entries) return fail('unknown', '无法读取工作树状态');
-        const byPath = new Map(entries.map((e) => [e.path, e]));
-        const unrelated = entries.filter((e) => e.staged && !paths.includes(e.path)).map((e) => e.path);
-        if (unrelated.length) return fail('unrelated_staged', '暂存区有清单之外的文件，无法安全隔离', { paths: unrelated });
-        const partial = paths.filter((p) => { const e = byPath.get(p); return !!e && e.staged && e.unstaged; });
-        if (partial.length) return fail('partial_staging', '文件部分暂存，无法安全隔离', { paths: partial });
-        const unchanged = paths.filter((p) => !byPath.has(p));
-        if (unchanged.length) return fail('no_changes', '文件没有可提交的修改', { paths: unchanged });
-        const setup = paths.filter((p) => input.baseline.setupArtifacts.includes(p));
-        if (setup.length) return fail('setup_artifact', '文件是工作树初始化产物', { paths: setup });
-
-        const blobs = await hashFiles(cwd, paths);
-        if (!blobs) return fail('unknown', '无法计算文件内容摘要');
-        const preexisting: string[] = [];
-        const mixed: string[] = [];
-        for (const p of paths) {
-          const before = input.baseline.entries[p];
-          if (!before) continue;
-          if (before.blob === (blobs.get(p) ?? null)) preexisting.push(p);
-          else mixed.push(p);
-        }
-        if (preexisting.length) return fail('preexisting_change', '文件修改在分配前就已存在', { paths: preexisting });
-        if (mixed.length) return fail('mixed_edit', '文件混合了分配前的修改，请先拆分', { paths: mixed });
-        if (input.expectedBlobs) {
-          const changed = paths.filter((p) => p in input.expectedBlobs! && (input.expectedBlobs![p] ?? null) !== (blobs.get(p) ?? null));
-          const unreviewed = paths.filter((p) => !(p in input.expectedBlobs!));
-          if (changed.length || unreviewed.length) return fail('content_changed', '文件内容与核对时不一致', { paths: [...changed, ...unreviewed] });
-        }
-        const leaked: string[] = [];
-        for (const p of paths) {
-          const st = await lstat(join(cwd, p)).catch(() => null);
-          if (!st || !st.isFile() || st.size > MAX_SCAN_BYTES) continue;
-          const text = await readFile(join(cwd, p), 'utf8').catch(() => '');
-          if (!text.includes('\0') && containsSecretLike(text)) leaked.push(p);
-        }
-        if (leaked.length) return fail('secret_content', '文件疑似包含凭据', { paths: leaked });
+        const verified = await verifyCommit(input, normalized);
+        if ('ok' in verified) return verified;
+        const { blobs } = verified;
 
         const added = await runGitCommand(['--literal-pathspecs', 'add', '-A', '--', ...paths], { cwd });
         if (added.exitCode !== 0) return fail('unknown', safeGitError(added.stderr || '暂存失败'), { stagedPreserved: true });

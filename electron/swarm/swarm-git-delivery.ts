@@ -26,8 +26,12 @@ import {
   type GitDeliverySource,
   type GitIntegrationRecord,
 } from '../agent-runtime/git-delivery-tools.js';
+import { GitDeliveryApprovals, type GitApprovalDecision, type GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import {
+  gitDeliveryRank,
   isGitDeliveryCeiling,
+  LEGACY_GIT_DELIVERY_CEILING,
+  lowerGitDelivery,
   readGitDeliveryConfig,
   shortBranchName,
   type DriverIsolationCapability,
@@ -50,6 +54,8 @@ export interface SwarmGitOwnerSettings {
   scopeKey?: string;
   /** The owner's issue view: a nested Swarm's auth / recovery problems show on its Workstream. */
   issues?: GitDeliveryIssueSink;
+  /** The owner's approval queue and session trust (keyed by `scopeKey`): nested members ask the same person queue. */
+  approvals?: GitDeliveryApprovals;
 }
 
 /** What the Swarm Git plane needs from `SwarmService` (identity, liveness and the single-writer fence). */
@@ -68,8 +74,12 @@ export interface SwarmGitHost {
   terminalsAt?(path: string): boolean;
   /** Something the person sees changed without a store write (runtime issues, recent activity). */
   changed?(swarmId: string, reason: string): void;
+  /** Delivers a host notice to a member (the outcome of its Git approval request). */
+  notifyMember?(memberId: string, text: string): void;
   now(): string;
 }
+
+const SWARM_SCOPE_PREFIX = 'swarm:';
 
 /** Engine refusals become Swarm errors (permission → HTTP 403 through `data.reason`). */
 export function swarmGitError(error: unknown): unknown {
@@ -104,9 +114,19 @@ export async function captureMemberBaseline(worktreePath: string | null | undefi
 export class SwarmGitDelivery {
   /** Runtime issues and recent managed steps of standalone Swarms (nested ones report to their Workstream). */
   private readonly board: GitDeliveryBoard;
+  /** Approvals of standalone Swarms; a nested Swarm uses its Workstream's (`ownerSettings().approvals`). */
+  private readonly ownApprovals: GitDeliveryApprovals;
 
   constructor(private readonly host: SwarmGitHost) {
     this.board = new GitDeliveryBoard((swarmId) => this.host.changed?.(swarmId, 'swarm:git-delivery'));
+    this.ownApprovals = new GitDeliveryApprovals((scope) => {
+      if (scope.startsWith(SWARM_SCOPE_PREFIX)) this.host.changed?.(scope.slice(SWARM_SCOPE_PREFIX.length), 'swarm:git-approval');
+    });
+  }
+
+  /** The approval queue a Swarm's requests go to (its Workstream's when nested). */
+  approvalsFor(swarmId: string): GitDeliveryApprovals {
+    return this.owner(swarmId)?.approvals ?? this.ownApprovals;
   }
 
   /** Where a Swarm's issues go: its owning Workstream when nested, else its own board. */
@@ -265,6 +285,23 @@ export class SwarmGitDelivery {
       scopeKey: () => this.scopeKey(swarmId),
       now: () => this.host.now(),
       ...this.issueSink(swarmId),
+      approvals: {
+        trusted: () => this.approvalsFor(swarmId).isTrusted(this.scopeKey(swarmId)),
+        request: (input) => this.approvalsFor(swarmId).request(this.scopeKey(swarmId), {
+          view: { ...input.view, plane: 'swarm', swarmId },
+          execute: async () => {
+            this.requireSession(swarmId);
+            try {
+              return await input.execute();
+            } finally {
+              this.host.changed?.(swarmId, 'swarm:git-approval');
+            }
+          },
+          notify: (text) => {
+            if (caller.memberId) this.host.notifyMember?.(caller.memberId, text);
+          },
+        }),
+      },
     };
   }
 
@@ -357,7 +394,53 @@ export class SwarmGitDelivery {
       if (update.config !== undefined) s.gitDeliveryConfig = update.config === null ? null : readGitDeliveryConfig({ ...(current ?? {}), ...update.config });
       if (update.goal !== undefined) s.gitDeliveryGoal = update.goal;
     });
-    return this.requireSession(swarmId);
+    const next = this.requireSession(swarmId);
+    const after = persistedGitDeliveryConfig(next.gitDeliveryConfig);
+    const scope = this.scopeKey(swarmId);
+    const center = this.approvalsFor(swarmId);
+    // A lowered ceiling, or a ceiling / goal that leaves only keep-changes, ends session trust;
+    // requests the new ceiling / goal no longer allow are withdrawn.
+    const goal = isGitDeliveryCeiling(next.gitDeliveryGoal) ? next.gitDeliveryGoal : null;
+    const cap = lowerGitDelivery(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING, goal ?? 'local-commit');
+    if (gitDeliveryRank(after?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING) < gitDeliveryRank(current?.ceiling ?? LEGACY_GIT_DELIVERY_CEILING) || cap === 'keep-changes') center.revokeTrust(scope);
+    center.pruneAbove(scope, cap, '人降低了交付级别');
+    return next;
+  }
+
+  /** The person answers one pending Git approval (IPC only); a nested Swarm answers in its Workstream's queue. */
+  async respondApproval(swarmId: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    this.requireSession(swarmId);
+    if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });
+    const outcome = await this.approvalsFor(swarmId).respond(this.scopeKey(swarmId), approvalId, decision);
+    if (!outcome) throw new OrchestrationError('not_found', `没有编号为 ${approvalId} 的 Git 审批请求（可能已处理或已撤回）。`);
+    this.host.changed?.(swarmId, 'swarm:git-approval');
+    return outcome;
+  }
+
+  /** The person ends session trust (IPC only); for a nested Swarm this is its Workstream's trust. */
+  revokeSessionTrust(swarmId: string): { revoked: boolean } {
+    this.requireSession(swarmId);
+    const revoked = this.approvalsFor(swarmId).revokeTrust(this.scopeKey(swarmId));
+    this.host.changed?.(swarmId, 'swarm:git-approval');
+    return { revoked };
+  }
+
+  /** A killed member's pending requests are withdrawn (it can no longer act on the outcome). */
+  pruneMemberApprovals(swarmId: string, memberId: string, why: string): number {
+    return this.approvalsFor(swarmId).pruneActor(this.scopeKey(swarmId), { actorId: memberId, plane: 'swarm' }, why);
+  }
+
+  /**
+   * A Swarm ends: a standalone Swarm's requests and trust disappear without running; a nested Swarm's
+   * requests leave its Workstream's queue (the Workstream's trust is not the Swarm's to end).
+   */
+  clearApprovals(swarmId: string): void {
+    const owner = this.owner(swarmId);
+    if (!owner) {
+      this.ownApprovals.clear(this.scopeKey(swarmId));
+      return;
+    }
+    (owner.approvals ?? this.ownApprovals).pruneSwarm(this.scopeKey(swarmId), swarmId, '这个 Swarm 已移除');
   }
 
   snapshot(swarmId: string): Record<string, unknown> {
@@ -375,6 +458,7 @@ export class SwarmGitDelivery {
       // A nested Swarm's issues live on its Workstream's snapshot.
       issues: this.owner(session.id) ? [] : gitDeliveryIssuesFor(this.board, session.id, integration).map(({ actorId, ...issue }) => ({ ...issue, memberId: actorId })),
       recentActivity: this.owner(session.id) ? [] : this.board.recent(session.id).map(({ actorId, ...entry }) => ({ ...entry, memberId: actorId })),
+      ...this.approvalsFor(session.id).snapshot(this.scopeKey(session.id)),
       members: this.store.listMembers(session.id)
         .filter((m) => m.gitPendingAction || m.integrationId)
         .map((m) => ({ memberId: m.id, name: m.name, pendingAction: m.gitPendingAction ?? null, integrationId: m.integrationId ?? null })),
@@ -384,6 +468,8 @@ export class SwarmGitDelivery {
   /** The person takes the integration over: durable pause first, then every integration member is retired behind its OS exit. */
   async takeover(swarmId: string, retire: (member: SwarmMember) => Promise<void>): Promise<GitIntegrationRecord> {
     const session = this.requireSession(swarmId);
+    // Taking over always ends session trust, even when the takeover itself cannot finish.
+    this.approvalsFor(swarmId).revokeTrust(this.scopeKey(swarmId));
     const record = this.integration(session);
     if (!record) throw new OrchestrationError('not_found', '这个 Swarm 没有进行中的整合。');
     if (this.store.isSessionReadOnly(swarmId)) throw new OrchestrationError('operation_rejected', 'Swarm 快照只读。', { reason: 'state_read_only' });

@@ -310,6 +310,29 @@ export function addMemoryFact(text: string, fact: string, date: string | null): 
   return `${body}${body === '' ? '' : `${eol}${eol}`}${line}${eol}`
 }
 
+/** The line facts added newest first go after, where `addMemoryFact` puts them: the last non-blank
+ *  line above the first fact (a heading, the intro), null when a fact opens the file; with no fact,
+ *  the last non-blank line. As `after` in a change, it keeps put-back lines out of the heading. */
+export function memoryAddAnchor(text: string): string | null {
+  const { lines } = splitLines(text)
+  const facts = lineFacts(lines)
+  const first = lines.findIndex((raw, index) => FACT_LINE.test(raw) && facts[index] !== null)
+  for (let index = (first === -1 ? lines.length : first) - 1; index >= 0; index -= 1) {
+    if (lines[index].trim() !== '') return lines[index]
+  }
+  return null
+}
+
+/** `lines` as added facts in order, the first where `addMemoryFact` puts one, each next after the last. */
+export function chainedBelow(text: string, lines: readonly string[]): MemoryLine[] {
+  let after = memoryAddAnchor(text)
+  return lines.map(line => {
+    const added = { line, after }
+    after = line
+    return added
+  })
+}
+
 /** Local calendar date as `YYYY-MM-DD`. */
 export function memoryDate(now: Date): string {
   const pad = (value: number): string => String(value).padStart(2, '0')

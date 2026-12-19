@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleHelp,
+  GitCommitHorizontal,
   GitMerge,
   Inbox,
   KeyRound,
@@ -50,6 +51,10 @@ import {
   type ActivityItem,
 } from '../../lib/activity-center-model';
 import { agentStatusDetail } from '../../lib/agent-status-view';
+import { gitDeliveryClient } from '../../lib/git-delivery-client';
+import { GIT_APPROVAL_DECISION_LABELS, gitApprovalOutcomeText } from '../../lib/git-delivery-ui-model';
+import type { GitApprovalDecision } from '../../types';
+import { GitApprovalFacts } from '../GitDeliveryBars';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { workstreamClient } from '../../lib/workstream-client';
 import { isRecommendedOption } from '../../lib/workstream-ui-model';
@@ -149,6 +154,8 @@ function RowIcon({ item }: { item: ActivityItem }) {
     case 'git-delivery':
       return item.group === 'running' ? <LoadingSpinner size={size} />
         : item.detail.issue === 'auth_failed' ? <KeyRound size={size} /> : <GitMerge size={size} />;
+    case 'git-approval':
+      return <GitCommitHorizontal size={size} />;
   }
 }
 
@@ -160,14 +167,15 @@ function openLabel(item: ActivityItem): string {
     case 'ask-user': return '前往拍板';
     case 'terminal': return '前往终端';
     case 'outcome-unknown': return '查看 Agent';
-    case 'git-delivery': return '打开 Worktrees';
+    case 'git-delivery':
+    case 'git-approval': return '打开 Worktrees';
     default:
       return item.target.kind === 'pane' ? '前往终端' : item.target.kind === 'workstream-agent' ? '查看 Agent' : '打开会话';
   }
 }
 
 type ActResult = { ok: boolean; error?: string } | undefined;
-type Act = (item: ActivityItem, run: () => Promise<ActResult>, success: string) => Promise<void>;
+type Act = (item: ActivityItem, run: () => Promise<ActResult>, success: string | (() => string)) => Promise<void>;
 
 export interface ActivityCenterProps {
   feed: ActivityFeed;
@@ -355,8 +363,9 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
         onNotify(res?.error ?? '操作失败，请在会话中重试');
         return;
       }
-      onNotify(success);
-      setAnnouncement(success);
+      const message = typeof success === 'function' ? success() : success;
+      onNotify(message);
+      setAnnouncement(message);
       setSettling({ id: item.id, signature: item.signature, at: Date.now() });
     } catch (error) {
       onNotify(error instanceof Error ? error.message : String(error));
@@ -368,6 +377,19 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
   const isLocked = (item: ActivityItem) =>
     busy === item.id || (settling?.id === item.id && settling.signature === item.signature);
 
+  /** A sub-agent's managed GitCommit / GitPush: the host re-verifies and runs it, then tells the agent. */
+  const respondGit = useCallback((item: ActivityItem, decision: GitApprovalDecision) => {
+    const detail = item.detail;
+    if (detail.kind !== 'git-approval' || detail.readOnly) return Promise.resolve();
+    let outcome = '';
+    return act(item, async () => {
+      const res = await gitDeliveryClient.respondApproval(detail.scope, detail.approval.id, decision);
+      if (!res.ok) return { ok: false, error: res.error };
+      outcome = gitApprovalOutcomeText(res.outcome);
+      return { ok: true };
+    }, () => `${GIT_APPROVAL_DECISION_LABELS[decision]}：${outcome}`);
+  }, [act]);
+
   const decide = useCallback((item: ActivityItem, allow: boolean, reason = '') => {
     const detail = item.detail;
     const why = !allow && reason.trim() ? { reason: reason.trim() } : {};
@@ -375,6 +397,9 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
     if (detail.kind === 'approval') {
       const sessions = window.vibeMeet?.agentSessions;
       return act(item, async () => sessions?.respond({ id: detail.sessionId, requestId: detail.approval.approvalId, allow, ...why }), message);
+    }
+    if (detail.kind === 'git-approval' && !detail.readOnly) {
+      return respondGit(item, allow ? 'allow-once' : 'deny');
     }
     if (detail.kind === 'agent-permission' && !detail.readOnly) {
       return act(item, async () => {
@@ -386,7 +411,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
       }, message);
     }
     return Promise.resolve();
-  }, [act]);
+  }, [act, respondGit]);
 
   /** Allow, asking for a second press first when the request bypasses the sandbox or is person-only. */
   const allow = useCallback((item: ActivityItem) => {
@@ -692,6 +717,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
             decide={decide}
             allow={allow}
             denyAll={denyAll}
+            respondGit={respondGit}
           />
         ) : (
           <div className="activity-detail-empty">
@@ -861,7 +887,7 @@ function TerminalTail({ ptyId, live }: { ptyId: string; live: boolean }) {
   );
 }
 
-function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed, onOpen, act, decide, allow, denyAll }: {
+function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed, onOpen, act, decide, allow, denyAll, respondGit }: {
   item: ActivityItem;
   feed: ActivityFeed;
   now: number;
@@ -874,6 +900,7 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
   decide: (item: ActivityItem, allow: boolean, reason?: string) => Promise<void>;
   allow: (item: ActivityItem) => void;
   denyAll: (item: ActivityItem, reason?: string) => void;
+  respondGit: (item: ActivityItem, decision: GitApprovalDecision) => Promise<void>;
 }) {
   const [reason, setReason] = useState('');
   // The next queued request of the same agent keeps the row; its deny reason starts empty.
@@ -1064,6 +1091,27 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
       description = detail.interrupted ? '这一轮被中断了。' : '这一轮已完成。';
       body = detail.summary ? <p className="activity-summary">{detail.summary}</p> : null;
       break;
+    case 'git-approval': {
+      const view = detail.approval;
+      description = `${item.agentLabel.split(' · ')[0]} 请求${view.tool === 'GitCommit' ? '受控提交' : '受控推送'}。宿主只因 CLI 隔离未验证而停下，其余限制均已通过。`;
+      body = <GitApprovalFacts view={view} variant="activity" />;
+      actions = detail.readOnly ? (
+        <p className="activity-note-text">这个 Workstream / Swarm 当前只读，无法在这里处理。</p>
+      ) : (
+        <div className="activity-actions activity-git-approval-actions">
+          <button type="button" className="activity-btn" disabled={locked} onClick={() => void respondGit(item, 'deny')}>
+            {GIT_APPROVAL_DECISION_LABELS.deny} <kbd>N</kbd>
+          </button>
+          <button type="button" className="activity-btn" disabled={locked} onClick={() => void respondGit(item, 'allow-session')}>
+            {GIT_APPROVAL_DECISION_LABELS['allow-session']}
+          </button>
+          <button type="button" className="activity-btn is-primary" disabled={locked} onClick={() => void respondGit(item, 'allow-once')}>
+            {GIT_APPROVAL_DECISION_LABELS['allow-once']} <kbd>Y</kbd>
+          </button>
+        </div>
+      );
+      break;
+    }
     case 'git-delivery':
       description = detail.message;
       body = detail.conflictFiles.length ? (

@@ -1,7 +1,7 @@
 // Ported from stablyai/orca (9632b2a32d1) src/shared/bots/bot-memory-history-copy.ts,
 // bot-memory-updated-note.ts and the tidy-up summary copy in BotTidyUpReview.tsx — MIT.
 // See THIRD_PARTY_NOTICES.md. How the memory panel words facts, History rows, receipts and tidy-ups.
-import type { MemoryHistoryRow, MemoryLineChange, MemoryTidyUpSummary } from '../types';
+import type { MemoryHistoryRow, MemoryLineChange, MemorySalvageAnswer, MemoryTidyUpSummary } from '../types';
 
 export type MemoryHistoryKind = 'tidy-up' | 'undo' | 'edit' | 'forget' | 'add';
 
@@ -116,15 +116,19 @@ export function memoryReceiptValue(value: string): string {
   return /\[redacted[^\]]*\]|<redacted>/i.test(value) ? '内容已隐藏' : value;
 }
 
-export function memoryUpdatedRows(note: { added: string[]; removed: string[]; topics: string[] }) {
-  const rows = (change: 'added' | 'removed' | 'noteChanged', lines: string[]) =>
+type MemoryUpdatedNote = { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] };
+
+export function memoryUpdatedRows(note: MemoryUpdatedNote) {
+  const rows = (change: 'added' | 'removed' | 'noteChanged' | 'restored' | 'keptOut', lines: string[]) =>
     lines.map((line, index) => ({ change, key: `${change}:${index}`, text: change === 'noteChanged' ? line : memoryReceiptValue(memoryLineText(line)) }));
-  return [...rows('added', note.added), ...rows('removed', note.removed), ...rows('noteChanged', note.topics)];
+  return [...rows('added', note.added), ...rows('removed', note.removed), ...rows('noteChanged', note.topics),
+    ...rows('restored', note.restored ?? []), ...rows('keptOut', note.keptOut ?? [])];
 }
 
-export function memoryUpdatedSummary(note: { added: string[]; removed: string[]; topics: string[] }): string {
+export function memoryUpdatedSummary(note: MemoryUpdatedNote): string {
   const parts = [note.added.length && `新增 ${note.added.length} 条`, note.removed.length && `移出 ${note.removed.length} 条`,
-    note.topics.length && `${note.topics.length} 个主题文件`].filter(Boolean);
+    note.topics.length && `${note.topics.length} 个主题文件`, note.restored?.length && `放回 ${note.restored.length} 条`,
+    note.keptOut?.length && `拦下 ${note.keptOut.length} 条`].filter(Boolean);
   return `记忆已更新${parts.length ? ` · ${parts.join('，')}` : ''}`;
 }
 
@@ -136,3 +140,18 @@ export function memoryFactHasWords(text: string): boolean {
 export const MEMORY_KIND_LABELS: Record<string, string> = {
   rule: '规则', preference: '偏好', decision: '决策', lesson: '经验', fact: '事实',
 };
+
+/** The toast after the person answered a salvage proposal. */
+export function salvageAnswerSummary(answered: MemorySalvageAnswer): string {
+  const parts = [answered.kept > 0 ? `已放回 ${answered.kept} 条` : '没有放回任何一条'];
+  if (answered.already > 0) parts.push(`${answered.already} 条已在记忆中`);
+  if (answered.unrestorable > 0) parts.push(`${answered.unrestorable} 条太长或含敏感信息，没有放回`);
+  if (answered.declined > 0) parts.push(`${answered.declined} 条不再提起`);
+  return parts.join('，');
+}
+
+/** How long a salvage proposal stays open. */
+export function salvageDueLabel(expiresAt: number, now = Date.now()): string {
+  const days = Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000));
+  return days <= 0 ? '今天过期' : days === 1 ? '明天过期' : `${days} 天后过期`;
+}

@@ -16,6 +16,8 @@ import { TIDY_UP_FAILURES, TIDY_UP_OPS_LINES, tidyUpPrompt, type TidyUpApplied, 
 export type TidyUpApplyDeps = {
   record: Pick<MemoryRecord, 'change'>
   fs: Pick<MemoryFilesystem, 'readText' | 'writeText' | 'replaceText' | 'makeDirectory'>
+  /** Where the status move's lines MEMORY.md really lost are noted, for salvage. */
+  moved?: (key: string, month: string, lines: string[]) => Promise<void>
 }
 export type TidyUpRun = { key: string; folder: string; file: string; reply: string; signal?: AbortSignal }
 export type TidyUpOutcome = { error: string } | (TidyUpApplied & { opsFailed?: string })
@@ -25,7 +27,11 @@ const secretLine = ({ line, after }: MemoryLine) => looksSecret(line) || (after 
 
 /** Which reply the run asks for: the whole new MEMORY.md for a moderate file, or, past
  *  `TIDY_UP_OPS_LINES`, the status move then ops on numbered lines. */
-export function tidyUpFormat(input: { memory: string; files: readonly TidyUpMemoryFile[]; chats: readonly TidyUpChat[]; today: string }) {
+export function tidyUpFormat(input: {
+  memory: string; files: readonly TidyUpMemoryFile[]; chats: readonly TidyUpChat[]; today: string
+  /** Lines the status move leaves in MEMORY.md and no op may touch (the person's decisions). */
+  exempt?: (text: string) => boolean
+}) {
   const { memory, files, chats, today } = input
   const ops = countMemoryLines(memory) > TIDY_UP_OPS_LINES && memoryFitsOps(memory)
   if (!ops) {
@@ -35,12 +41,12 @@ export function tidyUpFormat(input: { memory: string; files: readonly TidyUpMemo
       apply: (deps: TidyUpApplyDeps, run: TidyUpRun) => applyTidyUpDraft(deps, { ...run, memory, today }),
     }
   }
-  const migration = statusMigrationPlan(memory, today)
+  const migration = statusMigrationPlan(memory, today, input.exempt)
   const shown = migration ? applyMemoryChange(memory, migration.change) : memory
   return {
     mode: 'ops' as const,
-    prompt: tidyUpOpsPrompt({ snapshot: memorySnapshot(shown), files, chats }),
-    apply: (deps: TidyUpApplyDeps, run: TidyUpRun) => applyTidyUpOps(deps, { ...run, memory: shown, today, migration }),
+    prompt: tidyUpOpsPrompt({ snapshot: memorySnapshot(shown), files, chats, keep: input.exempt }),
+    apply: (deps: TidyUpApplyDeps, run: TidyUpRun) => applyTidyUpOps(deps, { ...run, memory: shown, today, migration, exempt: input.exempt }),
   }
 }
 
@@ -57,17 +63,34 @@ export async function applyTidyUpDraft(deps: TidyUpApplyDeps, run: TidyUpRun & {
 
 /** Ops on `memory` (as the snapshot showed it, after `migration`), applied with the migration as one
  *  change. An unreadable reply applies only the migration. */
-export async function applyTidyUpOps(deps: TidyUpApplyDeps, run: TidyUpRun & { memory: string; today: string; migration: TidyUpPlan | null }): Promise<TidyUpOutcome> {
+export async function applyTidyUpOps(deps: TidyUpApplyDeps,
+  run: TidyUpRun & { memory: string; today: string; migration: TidyUpPlan | null; exempt?: (text: string) => boolean }): Promise<TidyUpOutcome> {
   const ops = parseTidyUpOps(run.reply)
-  const checked = ops ? checkTidyUpOps(run.memory, ops) : null
+  const checked = ops ? checkTidyUpOps(run.memory, ops, run.exempt) : null
   const asked = checked?.plan.change
   const realSkips = checked?.skipped.filter(why => !why.endsWith(TIDY_UP_KEEP_SKIP)) ?? []
   const failed = !checked ? TIDY_UP_FAILURES.noOps
     : asked?.removed.length === 0 && realSkips.length > 0 ? `${TIDY_UP_FAILURES.allSkipped}（${realSkips[0]}）` : null
   if (failed && !run.migration) return { error: failed }
   const plan = joinedPlans(run.migration, failed ? null : checked?.plan ?? null)
-  const applied = await applyTidyUpPlan(deps, run, plan)
-  return 'error' in applied ? applied : { ...applied, skipped: checked?.skipped ?? [], ...(failed ? { opsFailed: failed } : {}) }
+  let made: MemoryChange | null = null
+  const applied = await applyTidyUpPlan(deps, run, plan, change => { made = change })
+  if ('error' in applied) return applied
+  if (run.migration && made) await recordMoved(deps, run, run.migration, made)
+  return { ...applied, skipped: checked?.skipped ?? [], ...(failed ? { opsFailed: failed } : {}) }
+}
+
+/** The status move's lines MEMORY.md really lost, which the journal now holds, for salvage. A
+ *  record that fails leaves those lines unoffered, never the tidy-up undone. */
+async function recordMoved(deps: TidyUpApplyDeps, run: TidyUpRun & { today: string }, migration: TidyUpPlan, made: MemoryChange) {
+  const moved = new Set(migration.change.removed.map(({ line }) => line.trimEnd()))
+  const lines = made.removed.map(({ line }) => line.trimEnd()).filter(line => moved.has(line))
+  if (lines.length === 0 || !deps.moved || run.signal?.aborted) return
+  try {
+    await deps.moved(run.key, run.today.slice(0, 7), lines)
+  } catch (error) {
+    console.warn('[memory] salvage could not record moved lines', error)
+  }
 }
 
 function joinedPlans(first: TidyUpPlan | null, then: TidyUpPlan | null): TidyUpPlan {
@@ -84,7 +107,8 @@ function joinedPlans(first: TidyUpPlan | null, then: TidyUpPlan | null): TidyUpP
   }
 }
 
-async function applyTidyUpPlan(deps: TidyUpApplyDeps, run: TidyUpRun & { today: string }, plan: TidyUpPlan): Promise<TidyUpOutcome> {
+async function applyTidyUpPlan(deps: TidyUpApplyDeps, run: TidyUpRun & { today: string }, plan: TidyUpPlan,
+  onMade?: (made: MemoryChange) => void): Promise<TidyUpOutcome> {
   let asked: MemoryChange = NO_MEMORY_CHANGE
   const written = new Map<string, number>()
   try {
@@ -96,6 +120,7 @@ async function applyTidyUpPlan(deps: TidyUpApplyDeps, run: TidyUpRun & { today: 
         if (willMake.removed.some(secretLine)) throw new TidyUpRefused(TIDY_UP_FAILURES.changed)
         await writeTidyUpFiles(deps.fs, run.folder, plan, willMake, run.today, written, run.signal)
       }, run.signal)
+    onMade?.(made)
     return tidyUpSummaryOf(plan, asked, made, written)
   } catch (error) {
     if (run.signal?.aborted) return { error: TIDY_UP_FAILURES.timedOut }

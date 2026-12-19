@@ -12,6 +12,7 @@ import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
 import { composerDrafts } from '../lib/composer-drafts';
 import { TidyUpLine } from './agent-session/TidyUpLine';
+import { SalvageLine } from './agent-session/SalvageLine';
 import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
@@ -818,6 +819,7 @@ export function AgentSessionView({
             </div>
           )}
           {direct && sessionId && <TidyUpLine target={{ kind: 'session', id: sessionId }} />}
+          {direct && sessionId && <SalvageLine target={{ kind: 'session', id: sessionId }} />}
           <SessionComposer
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}

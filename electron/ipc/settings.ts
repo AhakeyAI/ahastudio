@@ -122,7 +122,7 @@ export function buildOrchestrationSettingsUpdate(
     if (fields.on !== undefined && typeof fields.on !== 'boolean') return { ok: false, error: 'memoryTidyUp.on must be a boolean' };
     if (fields.every !== undefined && fields.every !== 'night' && fields.every !== 'week') return { ok: false, error: 'memoryTidyUp.every is invalid' };
     if (fields.at !== undefined && (typeof fields.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(fields.at))) return { ok: false, error: 'memoryTidyUp.at is invalid' };
-    if (fields.cli !== undefined && fields.cli !== 'codex' && fields.cli !== 'claude') return { ok: false, error: 'memoryTidyUp.cli is invalid' };
+    if (fields.cli !== undefined && fields.cli !== 'codex' && fields.cli !== 'claude' && fields.cli !== 'pi') return { ok: false, error: 'memoryTidyUp.cli is invalid' };
     next.memoryTidyUp = { ...(next.memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP), ...fields } as MemoryTidyUpSettings;
   }
 

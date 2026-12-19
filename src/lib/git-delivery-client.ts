@@ -1,4 +1,4 @@
-import type { GitDeliveryCeiling, GitDeliverySnapshot, GitDeliveryTargetConfig, GitIntegrationRecord, GitSettleMode, GitSettleResult } from '../types';
+import type { GitApprovalDecision, GitApprovalOutcome, GitDeliveryCeiling, GitDeliverySnapshot, GitDeliveryTargetConfig, GitIntegrationRecord, GitSettleMode, GitSettleResult } from '../types';
 
 /**
  * Managed Git delivery snapshots per Workstream / Swarm and the person's actions on them. Reads go
@@ -150,6 +150,19 @@ class GitDeliveryClient {
     return this.act(scope, () => (scope.kind === 'workstream'
       ? window.vibeMeet.workstream?.settlePendingGitAction({ workstreamId: scope.id, mode, ...(actorId ? { agentId: actorId } : {}) })
       : window.vibeMeet.swarm?.settlePendingGitAction({ swarmId: scope.id, mode, ...(actorId ? { memberId: actorId } : {}) })));
+  }
+
+  /** The person's answer to a sub-agent's managed GitCommit / GitPush request. */
+  respondApproval(scope: GitScopeId, approvalId: string, decision: GitApprovalDecision): Promise<Reply<{ outcome: GitApprovalOutcome }>> {
+    return this.act(scope, () => (scope.kind === 'workstream'
+      ? window.vibeMeet.workstream?.respondGitApproval({ workstreamId: scope.id, approvalId, decision })
+      : window.vibeMeet.swarm?.respondGitApproval({ swarmId: scope.id, approvalId, decision })));
+  }
+
+  revokeTrust(scope: GitScopeId): Promise<Reply<{ revoked: boolean }>> {
+    return this.act(scope, () => (scope.kind === 'workstream'
+      ? window.vibeMeet.workstream?.revokeGitSessionTrust({ workstreamId: scope.id })
+      : window.vibeMeet.swarm?.revokeGitSessionTrust({ swarmId: scope.id })));
   }
 }
 

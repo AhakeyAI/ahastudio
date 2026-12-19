@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { loadBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { waitForProcessExit } from './agent-session-driver.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
@@ -22,7 +22,7 @@ import type {
 import { contextUsageFromSample } from './context-watermark.js';
 import {
   WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
-  type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
+  type WorkerTimelineItem, type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
@@ -33,6 +33,17 @@ const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更�
  */
 const BRAIN_DISTILL_RATIO = 0.6;
 const BRAIN_DISTILL_RESET_RATIO = 0.4;
+/** How long a turn waits for the last turn's end hook before it reads memory anyway. */
+const TURN_END_WAIT_MS = 2_000;
+
+function settledWithin(done: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    const finish = () => { clearTimeout(timer); resolve(); };
+    done.then(finish, finish);
+  });
+}
 export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 MemoryRemember 各记一条，最多 3 条；没有就不要记。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
@@ -161,6 +172,8 @@ interface PendingRequest {
 interface Session {
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
+  /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
+  turnEnding?: Promise<unknown>;
   toolReloading?: boolean;
   info: AgentSessionInfo;
   driver: AgentSessionDriver | null;
@@ -262,6 +275,13 @@ export interface AgentSessionManagerDependencies {
     attachmentKey?: (path: string) => string | null;
   };
   modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
+  /**
+   * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
+   * message starts, so work it queues runs ahead of that turn's own start.
+   * A returned promise holds the session's next turn (up to `turnEndWaitMs`) before it reads memory.
+   */
+  onTurnEnded?: (sessionId: string, turn: { key: string; origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void | Promise<unknown> | null;
+  turnEndWaitMs?: number;
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
   agentPermissions?: () => AgentPermissionsSettings | null;
   /** Whether the host runs as POSIX root (Claude refuses bypass as root outside a sandbox). */
@@ -319,6 +339,11 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
  * Conversations a person drives directly. The
  * person in the session is the only writer and the only one who answers its approvals and questions.
  */
+function mergedLines(field: 'restored' | 'keptOut', previous: WorkerTimelineMemoryNote | undefined, note: WorkerTimelineMemoryNote) {
+  const lines = [...new Set([...(previous?.[field] ?? []), ...(note[field] ?? [])])];
+  return lines.length ? { [field]: lines } : {};
+}
+
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
   private readonly openingTerminal = new Set<string>();
@@ -749,22 +774,28 @@ export class AgentSessionManager {
     }
   }
 
-  /** The conversation changed its project memory in this turn: one collapsed receipt per turn, merged. */
-  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote) {
+  /** The conversation changed its project memory in this turn (or in the turn `turnKey`, already
+   *  ended, from its turn end): one collapsed receipt per turn, merged. */
+  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote, turnKey?: string) {
     const session = this.sessions.get(id);
-    const turn = session?.timeline.activeTurn;
+    const turn = turnKey ? session?.timeline.turnByKey(turnKey) : session?.timeline.activeTurn;
     if (!session || !turn) return;
     const noticeId = `memory:${turn.key}`;
     const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
-    const merged = {
+    const merged: WorkerTimelineMemoryNote = {
       // A line added then forgotten in the same turn (or the reverse) nets out of the receipt.
       added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
       removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
       topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+      ...mergedLines('restored', previous, note),
+      ...mergedLines('keptOut', previous, note),
     };
     const parts = [merged.added.length && `新增 ${merged.added.length} 条`, merged.removed.length && `移出 ${merged.removed.length} 条`,
-      merged.topics.length && `${merged.topics.length} 个主题文件`].filter(Boolean);
-    session.timeline.apply({ type: 'notice', id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+      merged.topics.length && `${merged.topics.length} 个主题文件`, merged.restored?.length && `放回 ${merged.restored.length} 条`,
+      merged.keptOut?.length && `拦下 ${merged.keptOut.length} 条`].filter(Boolean);
+    session.timeline.noticeOnTurn(turn.key, { id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+    // A receipt on an ended turn is saved now; a running turn's is saved with the turn.
+    if (turn.status !== 'running') this.sessionsChanged();
   }
 
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
@@ -848,17 +879,22 @@ export class AgentSessionManager {
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
-    if (budget && this.deps.brainPrompt) {
+    const brainPrompt = budget ? this.deps.brainPrompt : undefined;
+    // The last turn's memory turn end may still be writing the file this turn hears from and starts at (Orca's
+    // createBotTurnEndWait): wait for it, but never past the bound.
+    const ending = this.deps.brainPrompt ? session.turnEnding : undefined;
+    if ((budget && brainPrompt) || ending) {
       // Reserve the turn before the first await so permission changes abort cleanly before dispatch.
       const controller = new AbortController();
       const generation = session.generation;
       session.preparingBrain = controller;
       info.status = 'starting';
       this.sessionsChanged();
-      const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
+      if (ending) await settledWithin(ending, this.deps.turnEndWaitMs ?? TURN_END_WAIT_MS);
+      const prepared = budget && brainPrompt ? await loadBrainPrompt(brainPrompt, {
         target: { kind: 'session', id: info.id }, text: prefix ? `${text}\n${prefix}` : text, budget, delivery: exposure,
         hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
-      });
+      }) : '';
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
           session.driver !== driver || !driver.alive || info.status !== 'starting') {
@@ -874,7 +910,7 @@ export class AgentSessionManager {
         return { status: 'not_accepted', reason };
       }
       memory = prepared;
-      loadedBrain = true;
+      loadedBrain = Boolean(budget && brainPrompt);
     }
     const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id);
     if (correction) memory = correction.text + memory;
@@ -1795,6 +1831,13 @@ export class AgentSessionManager {
         return;
       }
       info.providerSessionId = openedId;
+      // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
+      if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
+      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+        await driver.close(true).catch(() => {});
+        if (session.driver === driver) session.driver = null;
+        return;
+      }
       if (!driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
       if (!rejoin && session.generation === generation) {
         this.deps.brainPrompt?.reset?.(info.id);
@@ -1910,6 +1953,7 @@ export class AgentSessionManager {
         if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
           session.brainPending = 'compact';
         }
+        const ended = timeline.activeTurn;
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -1925,6 +1969,18 @@ export class AgentSessionManager {
           }
         }
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
+        if (ended) {
+          try {
+            const ending = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            if (ending && typeof ending.then === 'function') {
+              session.turnEnding = ending;
+              const clear = () => { if (session.turnEnding === ending) session.turnEnding = undefined; };
+              ending.then(clear, clear);
+            }
+          } catch (error) {
+            console.warn('[agent-session] turn end hook failed:', error);
+          }
+        }
         this.sessionsChanged();
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
       },

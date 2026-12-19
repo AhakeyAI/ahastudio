@@ -5,6 +5,7 @@ import type { SwarmCaller } from '../swarm/swarm-types.js';
 import { buildSwarmSnapshot, listSwarmSummaries } from '../swarm/swarm-view.js';
 import type { IpcContext } from './context.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy } from './validators.js';
+import { GIT_APPROVAL_DECISIONS, GIT_APPROVAL_ID } from '../agent-runtime/git-delivery-approvals.js';
 
 const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
@@ -13,7 +14,10 @@ const CHANGE_THROTTLE_MS = 120;
 const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant',
   'git-delivery-update', 'git-integration-takeover', 'git-integration-resume', 'git-pending-settle',
+  'git-approval-respond', 'git-session-trust-revoke',
 ]);
+/** An ASK approval id (`gap_` + 16 hex), shared with the Workstream channel. */
+export const gitApprovalId = z.string().regex(GIT_APPROVAL_ID);
 const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
 const gitNames = z.array(z.string().trim().min(1).max(256)).max(32);
 /** The person's D7.1 delivery settings (agents never reach this channel). */
@@ -125,6 +129,10 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   }).strict(), async (input) => ({
     result: await service.settlePendingGitAction(input.swarmId, { memberId: input.memberId ?? null, mode: input.mode }),
   }));
+  secure('git-approval-respond', z.object({
+    swarmId, approvalId: gitApprovalId, decision: z.enum(GIT_APPROVAL_DECISIONS),
+  }).strict(), async (input) => ({ outcome: await service.respondGitApproval(input.swarmId, input.approvalId, input.decision) }));
+  secure('git-session-trust-revoke', z.object({ swarmId }).strict(), (input) => service.revokeGitSessionTrust(input.swarmId));
   secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), async (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');

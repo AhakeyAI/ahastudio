@@ -2,6 +2,7 @@
 // at once with no approval queue. Every change runs through the record (one queue per memory, guarded
 // writes) and lands as one row in a history kept outside the memory folder, so any change can be undone.
 // Undated lines and the person's rule/preference/decision lines are never removed by an agent.
+import { statSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import type { AppState } from '../persistence/sqlite/client.js'
 import { sqliteMemory } from './sqlite-memory.js'
@@ -19,7 +20,9 @@ import { quickAddMemoryChange } from './memory-quick-add.js'
 import { createMemoryRecord, type MemoryRecord } from './memory-record.js'
 import { fileKeptOutLines, linesToKeepOut } from './memory-readd-guard.js'
 import { looksSecret } from './memory-secrets.js'
-import { appendMemoryFile, MEMORY_ARCHIVE, MEMORY_TOPIC_NAME, memoryTopicPath } from './memory-topics.js'
+import {
+  appendMemoryFile, MEMORY_ARCHIVE, MEMORY_JOURNAL_NAME, MEMORY_JOURNAL_PREFIX, MEMORY_TOPIC_NAME, memoryReadPath, memoryTopicPath,
+} from './memory-topics.js'
 
 /** The person's cross-project layer. */
 export const USER_MEMORY_KEY = 'user'
@@ -27,7 +30,7 @@ const TOPIC_READ_LIMIT = 12_000
 const SEARCH_LIMIT = 20
 
 export type MemoryKey = string
-export type MemoryPaths = { folder: string; file: string }
+export type MemoryPaths = { folder: string; file: string; salvage: string }
 
 export class MemoryProtected extends Error { constructor() { super('memory_protected') } }
 export class MemoryCredentialRejected extends Error { constructor() { super('memory_credential_rejected') } }
@@ -41,31 +44,41 @@ export interface AutoMemoryOptions {
   fs?: MemoryFilesystem
   now?: () => number
   secrets?: () => readonly string[]
+  /** When the earliest turn still running that may write `key` started, null for none. An outside
+   *  change made since then waits for that turn's end, which attributes what the turn wrote first. */
+  turnSince?: (key: MemoryKey) => number | null
 }
 
 export class AutoMemory {
   readonly database: AppState
   readonly record: MemoryRecord
   readonly fs: MemoryFilesystem
+  /** Underlying atomic filesystem for auxiliary non-Markdown state files (salvage/journal watermark). */
+  readonly rawFs: MemoryFilesystem
   private readonly now: () => number
   private readonly secrets: () => readonly string[]
+  private readonly turnSince: (key: MemoryKey) => number | null
   private readonly ensured = new Map<string, Promise<void>>()
 
   constructor(private readonly root: string, options: AutoMemoryOptions) {
     this.now = options.now ?? Date.now
     this.secrets = options.secrets ?? (() => [])
+    this.turnSince = options.turnSince ?? (() => null)
     this.database = options.database
-    const sql = sqliteMemory(options.database, root, options.fs ?? nodeMemoryFilesystem, this.now, this.secrets)
+    this.rawFs = options.fs ?? nodeMemoryFilesystem
+    const sql = sqliteMemory(options.database, root, this.rawFs, this.now, this.secrets)
     this.fs = sql.fs
     this.record = createMemoryRecord(this.fs, sql.history)
   }
 
   paths(key: MemoryKey): MemoryPaths {
-    if (memoryKey(key) === USER_MEMORY_KEY) {
-      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md') }
+    const normalized = memoryKey(key)
+    const salvage = join(this.root, 'salvage', `${normalized}.json`)
+    if (normalized === USER_MEMORY_KEY) {
+      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md'), salvage }
     }
-    const folder = join(this.root, key)
-    return { folder, file: join(folder, 'MEMORY.md') }
+    const folder = join(this.root, normalized)
+    return { folder, file: join(folder, 'MEMORY.md'), salvage }
   }
 
   private today() { return memoryDate(new Date(this.now())) }
@@ -178,12 +191,15 @@ export class AutoMemory {
   }
 
   /** The file as read now, when it differs from the record: an edit made outside the host (the
-   *  person's editor), recorded as the person's change so History shows it and Undo can revert it. */
-  noteOutside(key: MemoryKey, text: string) {
+   *  person's editor), recorded as the person's change so History shows it and Undo can revert it.
+   *  True when there is nothing new, false while a running turn may have made it (ask again after
+   *  that turn ends), else settles once recorded. */
+  noteOutside(key: MemoryKey, text: string): boolean | Promise<void> {
     const known = this.record.text(key)
-    if (known === null) { this.record.started(key, text); return }
-    if (known === text) return
-    void this.record.after(key, async record => {
+    if (known === null) { this.record.started(key, text); return true }
+    if (known === text) return true
+    if (this.madeInTurn(key)) return false
+    return this.record.after(key, async record => {
       if (record === null || record === text) return undefined
       if (await this.fs.readText(this.paths(key).file) !== text) return undefined
       await this.record.noted(key, { kind: 'person' }, memoryChange(record, text))
@@ -191,22 +207,40 @@ export class AutoMemory {
     }).catch(() => {})
   }
 
+  /** Whether the file changed after a running turn on it began; one changed earlier (while the app
+   *  was closed, or before the turn) is no turn's and is recorded at once. */
+  private madeInTurn(key: MemoryKey): boolean {
+    const since = this.turnSince(key)
+    if (since === null) return false
+    try { return statSync(this.paths(key).file).mtimeMs >= since - 1_000 } catch { return false }
+  }
+
   history(key: MemoryKey): Promise<MemoryHistoryRow[]> {
     return this.record.history(key)
   }
 
-  /** memory/*.md, the archive last, with line counts. */
+  /** memory/*.md, then memory/journal/YYYY-MM.md (as `journal/YYYY-MM`, newest first), the archive
+   *  last, with line counts. */
   async topics(key: MemoryKey) {
     const dir = join(this.paths(key).folder, 'memory')
     let names: string[]
     try { names = await readdir(dir) } catch { return [] }
-    const topics = await Promise.all(names.filter(name => name.endsWith('.md') && MEMORY_TOPIC_NAME.test(name.slice(0, -3)))
-      .map(async name => ({ topic: name.slice(0, -3), path: join(dir, name), lines: countMemoryLines(await this.fs.readText(join(dir, name)) ?? '') })))
-    return topics.sort((a, b) => Number(a.topic + '.md' === MEMORY_ARCHIVE) - Number(b.topic + '.md' === MEMORY_ARCHIVE) || a.topic.localeCompare(b.topic))
+    let months: string[] = []
+    try { months = await readdir(join(dir, 'journal')) } catch { /* No journal yet. */ }
+    const entries = [
+      ...names.filter(name => name.endsWith('.md') && MEMORY_TOPIC_NAME.test(name.slice(0, -3)))
+        .map(name => ({ topic: name.slice(0, -3), path: join(dir, name) })),
+      ...months.filter(name => name.endsWith('.md') && MEMORY_JOURNAL_NAME.test(name.slice(0, -3)))
+        .map(name => ({ topic: `${MEMORY_JOURNAL_PREFIX}${name.slice(0, -3)}`, path: join(dir, 'journal', name) })),
+    ]
+    const topics = await Promise.all(entries.map(async entry => ({ ...entry, lines: countMemoryLines(await this.fs.readText(entry.path) ?? '') })))
+    const rank = (topic: string) => topic + '.md' === MEMORY_ARCHIVE ? 2 : topic.startsWith(MEMORY_JOURNAL_PREFIX) ? 1 : 0
+    return topics.sort((a, b) => rank(a.topic) - rank(b.topic)
+      || (rank(a.topic) === 1 ? b.topic.localeCompare(a.topic) : a.topic.localeCompare(b.topic)))
   }
 
   async readTopic(key: MemoryKey, topic: string) {
-    const path = memoryTopicPath(this.paths(key).folder, topic)
+    const path = memoryReadPath(this.paths(key).folder, topic)
     if (!path) throw new Error('memory_topic_invalid')
     const text = await this.fs.readText(path)
     return text === null ? null : text.length > TOPIC_READ_LIMIT ? `${text.slice(0, TOPIC_READ_LIMIT)}\n…` : text

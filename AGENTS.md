@@ -133,7 +133,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `electron/git/git-{push,compare,merge,controlled-commit}.ts`; the unified cleanup proof is `git-merge-proof.ts`
   (re-exported from `agent-runtime/worktree.ts`). `workstream/workstream-git-delivery.ts` and
   `swarm/swarm-git-delivery.ts` bind host identity, durable stores, WriterFence and person-only takeover / resume;
-  nested Swarms share the owning Workstream record. Tests: `tests/git-m2-{policy,engine,regressions,runtime}.test.mjs`.
+  nested Swarms share the owning Workstream record. When only unverified isolation blocks a sub-agent's `GitCommit` / `GitPush`,
+  `git-delivery-approvals.ts` holds an in-memory person ASK approval (allow once / trust session / deny). Tests:
+  `tests/git-m2-{policy,engine,regressions,runtime,ask-approval}.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
   `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
@@ -176,9 +178,19 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
   `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
-  History row; 10 failures in a row turn the schedule off. A retired `brain.json` is never read. IPC `memory:*` in
+  History row; ops never retire or demote protected, kept or salvage-left lines (`exempt`); 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
+  Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream
+  task or task-less completed Swarm to `memory/journal/YYYY-MM.md`, catching up after restart (`<profile>/memory/journal-state.json`). `memory-watcher.ts`
+  watches the memory files so outside edits land in History and the panel at once; a change made during a running conversation turn
+  waits for that turn's end (`AutoMemory` `turnSince`). `memory-turn-end.ts` runs at a conversation's turn end only when its tool items
+  reached the memory file (`AgentSessionManager` `onTurnEnded`; provably read-only commands and read tools do not count, and the next turn waits up to 2s for it before reading memory): puts back lost facts, keeps out re-added lines, records `chat` / `kept` rows,
+  and merges its receipt (put back / kept out) into that turn's `memory:<turnKey>` notice (`noteMemoryUpdate`). Salvage (`memory-salvage*.ts`,
+  `memory-owner-names.ts`, `<profile>/memory/salvage/<projectId>.json`): the status move leaves lines that read as the person deciding (English and Chinese
+  patterns, git user.name) and lines the person kept; the lines it moved are recorded, and once a week up to 20 candidates are proposed in
+  the panel's `SalvageSection` (14-day expiry, answered only in its reply box: all / none / numbers, `memory:salvage-answer`), restored word
+  for word below the heading and intro as one undoable `person` History row; `SalvageLine` points to it above the composer. A retired `brain.json` is never read. IPC `memory:*` in
   `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
-  (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine}.tsx`,
+  (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`, `SalvageSection`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine,SalvageLine}.tsx`,
   `src/lib/memory-panel-model.ts`. Tests: `tests/auto-memory*.test.mjs`; acceptance: `node scripts/project-brain-acceptance.mjs`
   (offline by default; `--live codex|claude` uses CLI quota).
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=facts|edit|history|user|review|receipt|empty&w=340&theme=dark`)

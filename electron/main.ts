@@ -582,14 +582,25 @@ async function startApp() {
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
   const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
-  const [{ AutoMemory }, { MemoryProjects }, { MemorySessionSync }] = await Promise.all([
+  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }] = await Promise.all([
     import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
+    import('./project-brain/memory-turn-end.js'),
   ]);
-  const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets() });
+  let memoryTurnSince: (key: string) => number | null = () => null;
+  const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets(), turnSince: (key) => memoryTurnSince(key) });
   const memoryProjects = await MemoryProjects.open(db);
   let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
   const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
   let notifyMemoryChanged: (key?: string) => void = () => {};
+  const memoryTurnEnd = new MemoryTurnEnd({
+    memory: autoMemory,
+    keyOf: (sessionId) => memorySync.cachedKey(sessionId),
+    versionAtStart: (sessionId, key) => memorySync.versionAtStart(sessionId, key),
+    selfChanged: (sessionId, key, change) => memorySync.selfChanged(sessionId, key, change),
+    changed: (key) => notifyMemoryChanged(key),
+    noted: (sessionId, turnKey, note) => agentSessions.noteMemoryUpdate(sessionId, note, turnKey),
+    secrets: () => agentTokens.redactionSecrets(),
+  });
   // P2: every conversation and sub-agent timeline lives in runtime.db; no session JSON is read or written.
   const { TimelineJournal, DurableTimelines } = await import('./agent-runtime/timeline-journal.js');
   const { attachmentKey } = await import('./agent-runtime/attachment-gc.js');
@@ -737,6 +748,7 @@ async function startApp() {
   }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
+  brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
   controlPlane.useReceipts(deliveryLedger.receipts());
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
@@ -892,8 +904,22 @@ async function startApp() {
       }
     },
     defaultWorkstreamId: () => workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId(),
+    // A turn that edited its memory file with its own tools gets the record's turn end (put back, keep out, attribute).
+    // Returned so the session's next turn reads memory only after it (bounded).
+    onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
+  // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
+  memoryTurnSince = (key) => {
+    let since: number | null = null;
+    for (const info of agentSessions.list()) {
+      if (info.status !== 'running' && info.status !== 'starting') continue;
+      if (key !== USER_MEMORY_KEY && memorySync.cachedKey(info.id) !== key) continue;
+      const at = agentSessions.activeTurnOrigin(info.id)?.startedAt;
+      if (at !== undefined && (since === null || at < since)) since = at;
+    }
+    return since;
+  };
   // A new plain-conversation Swarm belongs to the Workstream of the conversation that coordinates it.
   swarmOwnerSessions = (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
   workstreamSessions = {
@@ -1130,43 +1156,137 @@ async function startApp() {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
-  const [{ registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP }] = await Promise.all([
+  const [
+    { registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP },
+    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose }, { MemorySalvage }, { hostOwnerNames },
+  ] = await Promise.all([
     import('./ipc/project-brain.js'),
     import('./project-brain/tidy-up-runner.js'),
     import('./project-brain/tidy-up-chats.js'),
     import('./memory-tidy-up-cli.js'),
     import('./orchestration/orchestration-settings.js'),
+    import('./project-brain/memory-watcher.js'),
+    import('./project-brain/memory-journal.js'),
+    import('./memory-journal-host.js'),
+    import('./project-brain/memory-salvage-store.js'),
+    import('./project-brain/memory-owner-names.js'),
   ]);
   const sendMemory = (channel: string, payload: unknown) => {
     const win = ipcCtx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  notifyMemoryChanged = (key) => sendMemory('memory:changed', { ...(key ? { key } : {}) });
+  // Outside edits (the person's editor) reach History and the panel at once, not at the next turn.
+  const memoryWatcher = new MemoryWatcher({
+    memory: autoMemory,
+    userKey: USER_MEMORY_KEY,
+    keys: () => (memoryEnabled() ? [USER_MEMORY_KEY, ...memoryProjects.list().map((p) => p.projectId)] : []),
+    changed: (key) => notifyMemoryChanged(key),
+  });
+  notifyMemoryChanged = (key) => {
+    sendMemory('memory:changed', { ...(key ? { key } : {}) });
+    // A memory written for the first time has a folder to watch now.
+    memoryWatcher.refresh();
+  };
+  memoryWatcher.refresh();
+  // One journal line per closed task (or task-less completed Swarm), in its repository's memory.
+  const memoryJournal = new MemoryJournal({
+    fs: autoMemory.fs,
+    stateFs: autoMemory.rawFs,
+    memoryOf: async (cwd) => {
+      if (!memoryEnabled()) return null;
+      const key = await memoryProjects.bind(cwd).catch(() => null);
+      if (!key) return null;
+      await autoMemory.ensure(key);
+      return { key, folder: autoMemory.paths(key).folder };
+    },
+    changed: (key) => notifyMemoryChanged(key),
+    statePath: join(memoryRoot, 'journal-state.json'),
+  });
+  const swarmHasTask = (swarmId: string) => Boolean(workstreamService && workstreamStore?.listWorkstreams()
+    .some((ws) => workstreamService.tasks.listTasks(ws.id, { includeDeleted: true }).some((task) => task.swarmSessionId === swarmId)));
+  const swarmJournalClose = (session: import('./swarm/swarm-types.js').SwarmSession) =>
+    (session.phase === 'completed' && !swarmHasTask(session.id) ? swarmSessionClose(session) : null);
+  const offJournalTasks = workstreamStore && workstreamService ? workstreamStore.onChanged((workstreamId, reason, entityId) => {
+    if ((reason !== 'task:updated' && reason !== 'task:created') || !entityId) return;
+    const ws = workstreamStore.getWorkstream(workstreamId);
+    const task = ws ? workstreamService.tasks.readTask(workstreamId, entityId) : null;
+    const close = ws && task ? workstreamTaskClose(ws, task) : null;
+    if (close) void memoryJournal.note(close);
+  }) : () => {};
+  const journalSwarmChange = (swarmId: string) => {
+    const session = swarmStore.getSession(swarmId);
+    const close = session ? swarmJournalClose(session) : null;
+    if (close) void memoryJournal.note(close);
+  };
+  swarmChangeListeners.add(journalSwarmChange);
+  try {
+    const closes = [
+      ...(workstreamStore && workstreamService ? workstreamStore.listWorkstreams().flatMap((ws) => workstreamService.tasks.listTasks(ws.id)
+        .flatMap((task) => workstreamTaskClose(ws, task) ?? [])) : []),
+      ...swarmStore.listSessions().flatMap((session) => swarmJournalClose(session) ?? []),
+    ];
+    void memoryJournal.catchUp(closes);
+  } catch (error) {
+    console.warn('[memory] journal catch-up skipped:', error);
+  }
   // Never in a sleeping machine: a run cut short by sleep is recorded as missed and tried again.
   let machineAwake = true;
-  powerMonitor.on('suspend', () => { machineAwake = false; });
+  let lastSuspendAt = 0;
+  powerMonitor.on('suspend', () => { machineAwake = false; lastSuspendAt = Date.now(); });
   powerMonitor.on('resume', () => { machineAwake = true; });
+  // A project is busy while any conversation or Workstream agent working in one of its checkouts runs a turn.
+  const memoryProjectBusy = async (key: string) => {
+    const cwds = new Set(agentSessions.list().filter((s) => s.status === 'running' || s.status === 'starting').map((s) => s.cwd));
+    for (const ws of workstreamService?.store.listWorkstreams() ?? []) {
+      if (ws.status === 'archived') continue;
+      for (const agent of workstreamService!.store.listAgents(ws.id)) {
+        if (agent.status === 'running') cwds.add(agent.worktreePath ?? agent.cwd);
+      }
+    }
+    // With Workstreams off, Swarm members live only in the Swarm store (with them on, these are the agents above).
+    for (const session of swarmStore.listSessions()) {
+      for (const member of swarmStore.listMembers(session.id)) {
+        if (member.state === 'working') cwds.add(member.worktreePath ?? member.cwd);
+      }
+    }
+    for (const cwd of cwds) if (await memoryProjects.bind(cwd, false).catch(() => null) === key) return true;
+    return false;
+  };
   const tidyUpSetting = () => {
     const stored = swarmSettings().memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP;
     return { on: memoryEnabled() && stored.on, every: stored.every, at: stored.at };
   };
+  const memorySalvage = new MemorySalvage({
+    memory: autoMemory,
+    ownerNames: hostOwnerNames,
+    changed: (key) => notifyMemoryChanged(key),
+    secrets: () => agentTokens.redactionSecrets(),
+  });
+  const memoryProjectKeys = () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file));
   const memoryTidyUp = new TidyUpRunner({
     memory: autoMemory,
-    projects: () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file)),
+    projects: memoryProjectKeys,
+    salvage: { exempt: (key) => memorySalvage.exempt(key), recordMoved: (key, month, lines) => memorySalvage.recordMoved(key, month, lines) },
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
       sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
     }, key, since),
     run: async (prompt, signal) => {
       const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);
-      if (!cli) throw new Error('需要安装 Codex 或 Claude Code');
+      if (!cli) throw new Error('需要安装 Codex、Claude Code 或 Pi');
       return runToollessTurn({ cli, prompt, signal });
     },
     awake: () => machineAwake,
+    sleptSince: (at) => lastSuspendAt >= at,
+    busy: memoryProjectBusy,
     changed: (key) => notifyMemoryChanged(key),
     applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
   });
-  const memoryTidyTimer = setInterval(() => { void memoryTidyUp.tick().catch(error => console.warn('[memory] tick failed', error)); }, 60_000);
+  const memoryTidyTimer = setInterval(() => {
+    void memoryTidyUp.tick().catch(error => console.warn('[memory] tick failed', error));
+    if (memoryEnabled()) void memorySalvage.tick(memoryProjectKeys()).catch(error => console.warn('[memory] salvage tick failed', error));
+    memoryWatcher.refresh();
+  }, 60_000);
   memoryTidyTimer.unref?.();
   let tidyWasOn = tidyUpSetting().on;
   const offMemorySettings = onOrchestrationSettingsChanged(() => {
@@ -1179,7 +1299,7 @@ async function startApp() {
     notifyMemoryChanged();
   });
   const disposeBrain = registerBrainIpc(ipcCtx, {
-    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, salvage: memorySalvage, enabled: memoryEnabled,
     changed: (key) => notifyMemoryChanged(key),
   });
   const profilesRoot = paths.profiles;
@@ -1210,6 +1330,8 @@ async function startApp() {
           await workstreamStore.flushDurable();
           await timelineJournal.flush();
           await autoMemory.record.historySettled();
+          await memoryJournal.settled();
+          await memorySalvage.settled();
         } catch (error) {
           release();
           throw error;
@@ -1249,7 +1371,11 @@ async function startApp() {
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(memoryTidyTimer);
-    const tidyStopped = memoryTidyUp.stop();
+    memoryWatcher.close();
+    offJournalTasks();
+    swarmChangeListeners.delete(journalSwarmChange);
+    // The run in flight is cut off first, so its History row (if any) is among those flushed.
+    const tidyStopped = memoryTidyUp.close();
     const setupStopped = setup.stop();
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
@@ -1271,7 +1397,10 @@ async function startApp() {
       } catch (error) {
         console.warn('[shutdown] session history not fully saved:', error);
       }
-      const writes = await Promise.allSettled([workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped]);
+      const writes = await Promise.allSettled([
+        workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped,
+        memoryJournal.settled(), memorySalvage.settled(),
+      ]);
       for (const result of writes) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
       await autoMemory.record.historySettled();
     });

@@ -64,6 +64,14 @@
 .mp-link:hover { color: var(--workspace-ink-strong); }
 .mp-hint { margin: 0; color: var(--workspace-muted); font-size: 11px; line-height: 1.55; }
 .mp-error { color: var(--danger); }
+.mp-salvage-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.mp-salvage-list li { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.5; }
+.mp-salvage-list li > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mp-salvage-n { flex: none; min-width: 16px; color: var(--workspace-muted); text-align: right; }
+.mp-salvage-line { color: var(--workspace-ink); overflow-wrap: anywhere; }
+.mp-salvage-note { color: var(--workspace-muted); font-size: 11px; overflow-wrap: anywhere; }
+.mp-salvage-reply { height: 30px; }
+.mp-salvage-quick { display: flex; gap: 6px; }
 .mp-groups { display: flex; flex-direction: column; gap: 14px; }
 .mp-history-row { padding: 8px 10px; }
 .mp-history-head { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }

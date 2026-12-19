@@ -8,8 +8,8 @@ export interface MemoryTidyUpSettings {
   every: 'night' | 'week';
   /** Local start time, "HH:MM". */
   at: string;
-  /** The tool-less CLI a tidy-up runs on; absent picks Codex, else Claude Code. */
-  cli?: 'codex' | 'claude';
+  /** The tool-less CLI a tidy-up runs on; absent picks Codex, then Claude Code, then Pi. */
+  cli?: 'codex' | 'claude' | 'pi';
 }
 
 export const DEFAULT_MEMORY_TIDY_UP: MemoryTidyUpSettings = { on: true, every: 'night', at: '03:00' };
@@ -21,7 +21,7 @@ export function normalizeMemoryTidyUp(raw: unknown): MemoryTidyUpSettings | unde
     on: typeof value.on === 'boolean' ? value.on : true,
     every: value.every === 'week' ? 'week' : 'night',
     at: typeof value.at === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value.at) ? value.at : '03:00',
-    ...(value.cli === 'codex' || value.cli === 'claude' ? { cli: value.cli } : {}),
+    ...(value.cli === 'codex' || value.cli === 'claude' || value.cli === 'pi' ? { cli: value.cli } : {}),
   };
 }
 

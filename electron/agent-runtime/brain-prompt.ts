@@ -19,6 +19,13 @@ export type BrainPromptLoader = ((request: {
 }) => Promise<string>) & {
   reset?: (sessionId: string) => void
   correction?: (sessionId: string) => { text: string; accepted(): void } | undefined
+  /** Readies `correction` for a thread rejoined without an opening briefing (e.g. after a restart). */
+  prepare?: (target: BrainTarget) => Promise<void>
+}
+
+/** Fail open: a thread that cannot be readied just hears no memory changes. */
+export async function prepareBrainPrompt(load: BrainPromptLoader | undefined, target: BrainTarget) {
+  try { await load?.prepare?.(target) } catch { /* Never block a turn on memory. */ }
 }
 
 /** Fail open so memory loading never blocks a turn or exposes stored text. */

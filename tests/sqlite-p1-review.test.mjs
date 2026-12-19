@@ -135,9 +135,9 @@ test('normal shutdown after nine failures is unfinished, not a timeout or tenth 
   const runner = new TidyUpRunner({ memory: memory(), awake: () => true, chats: async () => [],
     run: async (_, signal) => { ready.resolve(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))); },
   });
-  runner.tidyNow(scope);
+  await runner.tidyNow(scope);
   await ready.promise;
-  await runner.stop();
+  await runner.close();
   const state = await runner.state(scope);
   assert.equal(state.runs.at(-1).error, TIDY_UP_FAILURES.unfinished);
   assert.equal(state.turnedOff, undefined);
@@ -154,10 +154,10 @@ test('a real timer expiry still counts as a failure even when stop immediately f
   const runner = new TidyUpRunner({ memory: memory(), awake: () => true, chats: async () => [], now: () => 42,
     run: async (_, signal) => { ready.resolve(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))); },
   });
-  runner.tidyNow(scope);
+  await runner.tidyNow(scope);
   await ready.promise;
   t.mock.timers.tick(TIDY_UP_RUN_LIMIT_MS);
-  await runner.stop();
+  await runner.close();
   t.mock.timers.reset();
   const state = await runner.state(scope);
   assert.equal(state.runs.length, 10);

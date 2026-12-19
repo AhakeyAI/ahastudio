@@ -422,6 +422,30 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
 .gdb-pending-row + .gdb-pending-row { padding-top: 6px; border-top: 1px solid var(--wrp-line); }
 .gdb-pending-row .gdb-row > svg { color: var(--wrp-warn-ink); flex: none; }
 .gdb-outcome { margin: 0; padding: 4px 8px; border-radius: var(--radius-xs); background: var(--wrp-chip-bg); color: var(--wrp-ink-soft); font-size: var(--fs-label); }
+/* ASK approvals (sub-agent GitCommit / GitPush waiting on the person) and the session-trust pill. */
+.gdb-approvals { display: flex; flex-direction: column; gap: 6px; margin: 0 8px 8px; font-size: var(--fs-meta); }
+.gdb-approval-card {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--status-warning) 55%, transparent);
+  border-radius: var(--radius-sm); background: var(--wrp-surface-tint);
+}
+.gdb-approval-card > .gdb-row > svg { flex: none; color: var(--wrp-warn-ink); }
+.gdb-approval-card .gdb-progress-label { white-space: normal; overflow-wrap: anywhere; }
+.gdb-trust-pill {
+  display: flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 999px;
+  background: var(--wrp-ok-bg); color: var(--wrp-ok-ink); font-size: var(--fs-label); line-height: 1.4;
+}
+.gdb-trust-pill > svg { flex: none; }
+.gdb-trust-pill > span { flex: 1; min-width: 0; }
+.gdb-trust-pill .wrp-btn { height: 22px; padding: 0 8px; border-radius: 999px; font-size: var(--fs-label); }
+.gda-facts.is-panel { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-label); }
+.gda-facts.is-panel dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; }
+.gda-facts.is-panel .gda-fact { display: contents; }
+.gda-facts.is-panel dt { color: var(--wrp-muted); }
+.gda-facts.is-panel dd { margin: 0; min-width: 0; color: var(--wrp-ink-soft); overflow-wrap: anywhere; }
+.gda-facts.is-panel dd.is-mono, .gda-facts.is-panel code { font-family: var(--wrp-mono); font-size: 10.5px; }
+.gda-facts.is-panel .gda-paths > span { color: var(--wrp-muted); }
+.gda-facts.is-panel .gda-paths ul { margin: 2px 0 0; padding-left: 16px; max-height: 120px; overflow: auto; color: var(--wrp-ink-soft); }
+.gda-facts.is-panel .gda-hint { margin: 0; color: var(--wrp-muted); line-height: 1.5; }
 
 .wrp-wt-item.is-branch-only { border-style: dashed; background: var(--wrp-surface-tint); }
 .wrp-wt-expand { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin-left: -4px; padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--wrp-muted); cursor: pointer; flex: none; }
