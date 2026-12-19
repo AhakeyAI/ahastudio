@@ -1820,7 +1820,7 @@ test('standalone turn wakes distinguish reports, silent turns, failures and a lo
   const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
     probe: async ({ turn, call, driver }) => {
       if (turn === 1 || turn === 3) await call('SendMessage', { sessionId: 'orchestrator', message: 'report ' + turn });
-      if (turn === 3) throw new Error('quota exceeded');
+      if (turn === 3) throw new Error('model crashed');
       if (turn === 4) {
         driver.hung = true;
         driver.spec.events.onExit('transport lost');
@@ -1843,7 +1843,7 @@ test('standalone turn wakes distinguish reports, silent turns, failures and a lo
   }
   assert.equal(notices().length, 3);
   assert.match(notices()[0], /\[silent\].*tail 2/);
-  assert.match(notices()[1], /\[failed\].*quota exceeded/);
+  assert.match(notices()[1], /\[failed\].*model crashed/);
   assert.match(notices()[2], /\[exited\].*probe.*InspectAgentOutcome/);
   assert.equal(service.wakeQueue.pending(ws.id).filter(e => e.kind === 'agent-message').length, 2);
   assert.ok(store.listBoardEvents(ws.id).some(e => e.to?.includes('orchestrator') && e.summary.includes('结果未知')));

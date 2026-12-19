@@ -2,7 +2,7 @@ import { ipcMain, webContents } from 'electron';
 import { handleStateWrite } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
-import { DEFAULT_MEMORY_TIDY_UP, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
+import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
   getSettings,
@@ -78,6 +78,9 @@ export interface OrchestrationSettingsPatch {
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
   memoryTidyUp?: Partial<MemoryTidyUpSettings>;
+  maxRunningAgents?: number;
+  maxRunningAgentsPerCli?: number;
+  agentStallWarningMinutes?: number;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -85,6 +88,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'swarmAutoCleanup',
   'autoMemoryEnabled',
   'memoryTidyUp',
+  ...AGENT_SCHEDULING_KEYS,
 ]);
 
 export function buildOrchestrationSettingsUpdate(
@@ -110,6 +114,13 @@ export function buildOrchestrationSettingsUpdate(
     if (key === 'swarmAutoTeam') next.swarmAutoTeam = patchObj[key] as boolean;
     else if (patchObj[key]) delete next[key];
     else next[key] = false;
+  }
+
+  for (const key of AGENT_SCHEDULING_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
+    const value = patchObj[key];
+    if (!isAgentSchedulingValue(key, value)) return { ok: false, error: `${key} must be an integer from 0 to ${AGENT_SCHEDULING_MAX[key]}` };
+    next[key] = value;
   }
 
   if (Object.prototype.hasOwnProperty.call(patchObj, 'memoryTidyUp')) {

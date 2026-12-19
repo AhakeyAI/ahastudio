@@ -31,7 +31,10 @@ export async function dispatchWorkstreamTool(
   switch (tool) {
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);
-    case 'ReadTask': return { task: service.readTask(caller, args) };
+    case 'ReadTask': {
+      const task = service.readTask(caller, args);
+      return { task, ...service.taskBlockInfo(task) };
+    }
     case 'UpdateTask': return service.updateTaskReply(caller, args);
     case 'DeleteTask': return service.deleteTask(caller, args);
     case 'SpawnAgent': return service.spawnAgent(caller, args);

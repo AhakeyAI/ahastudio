@@ -36,6 +36,8 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         deliveryTarget: { type: 'string', enum: ['local-main', 'pr-only', 'none'] },
         stage: { type: 'string' },
         fields: FIELDS_SCHEMA,
+        blockedBy: { type: 'array', items: { type: 'string' }, description: 'Task ids that must be done first (e.g. ["TASK-2"]). The host refuses to dispatch a blocked task and wakes you when it is unblocked. [] clears it.' },
+        priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'], description: 'Start order when sub-agent turns wait for a free slot (default normal).' },
         links: { type: 'array', items: LINK_SCHEMA },
       },
       required: ['title'],
@@ -58,7 +60,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   ReadTask: {
-    description: 'Read one task with its notes, fields, links and landing gate.',
+    description: 'Read one task with its notes, fields and links; blockedBy / openBlockers list its prerequisite tasks and the ones not done yet.',
     inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
   },
   UpdateTask: {
@@ -73,6 +75,8 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         appendNotes: { type: 'string', description: 'Appends a dated note.' },
         stage: { type: 'string' },
         fields: FIELDS_SCHEMA,
+        blockedBy: { type: 'array', items: { type: 'string' }, description: 'Task ids that must be done first (e.g. ["TASK-2"]). The host refuses to dispatch a blocked task and wakes you when it is unblocked. [] clears it.' },
+        priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'], description: 'Start order when sub-agent turns wait for a free slot (default normal).' },
         removeFields: { type: 'array', items: { type: 'string' } },
         repoId: { type: 'string' },
         assigneeAgentId: { type: 'string' },
@@ -114,7 +118,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   ListAgents: {
-    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags.',
+    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags. `queuedFor` says why a pending agent has not started; `capacity` shows the running-turn caps, what is running per CLI and CLIs cooling down after a usage limit.',
     inputSchema: { type: 'object', properties: { includeArchived: { type: 'boolean' } } },
   },
   ReadAgentTranscript: {
@@ -268,6 +272,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'complete', 'title', 'models', 'model', 'channel'] },
+        swarmId: { type: 'string', description: 'Which nested Swarm, when you coordinate several at once (from StartTaskSwarm). Optional with one.' },
         request: { type: 'string' },
         name: { type: 'string' },
         cli: { type: 'string' },
@@ -298,6 +303,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       type: 'object',
       properties: {
         text: { type: 'string' }, channel: { type: 'string' }, replyTo: { type: 'integer' },
+        swarmId: { type: 'string', description: 'Which nested Swarm, when you coordinate several at once (from StartTaskSwarm). Optional with one.' },
         steer: { type: 'boolean', description: 'Coordinator only: also inject this post into the running turn of each @mentioned member (result.steered); idle or non-steerable members get it as a normal wake (result.queued); result.steerUnknown lists members that may already have it and are not woken again.' },
       },
       required: ['text'],
@@ -307,14 +313,14 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     description: 'Read nested Swarm board history: channel ("*" for all), since, seqs, limit.',
     inputSchema: {
       type: 'object',
-      properties: { channel: { type: 'string' }, since: { type: 'integer' }, seqs: { type: 'array', items: { type: 'integer' } }, limit: { type: 'integer' } },
+      properties: { swarmId: { type: 'string' }, channel: { type: 'string' }, since: { type: 'integer' }, seqs: { type: 'array', items: { type: 'integer' } }, limit: { type: 'integer' } },
     },
   },
   board_wait: {
     description: 'Wait at no cost until a nested Swarm post after `since` concerns you.',
     inputSchema: {
       type: 'object',
-      properties: { since: { type: 'integer' }, channel: { type: 'string' }, mentions_only: { type: 'boolean' }, timeoutMs: { type: 'integer' } },
+      properties: { swarmId: { type: 'string' }, since: { type: 'integer' }, channel: { type: 'string' }, mentions_only: { type: 'boolean' }, timeoutMs: { type: 'integer' } },
       required: ['since'],
     },
   },

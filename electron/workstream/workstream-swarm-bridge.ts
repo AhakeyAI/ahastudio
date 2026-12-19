@@ -10,6 +10,7 @@ import { gitScopeKey, type GitDeliveryIssueSink } from '../agent-runtime/git-del
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
 import { WorkstreamError, type WorkstreamTask } from './workstream-types.js';
+import { assertTaskUnblocked } from './workstream-task-deps.js';
 import type { SystemWakeQueue } from '../agent-runtime/wake-queue.js';
 import type { GitDeliveryApprovals } from '../agent-runtime/git-delivery-approvals.js';
 
@@ -276,6 +277,7 @@ export class WorkstreamSwarmBridge {
       this.sync(existing.id);
       return this.startResult(existing, task, true);
     }
+    if (task) assertTaskUnblocked(task, (id) => this.host.tasks.readTask(workstreamId, id), '拉起 Swarm');
     const repoId = str(args.repoId) ?? task?.repoId ?? workstream.primaryRepoId;
     const repo = workstream.repos.find((r) => r.repoId === repoId);
     if (!repo) throw new WorkstreamError('invalid_argument', repoId ? `仓库未绑定：${repoId}` : '嵌套 Swarm 需要绑定仓库（repoId）。');
@@ -324,18 +326,40 @@ export class WorkstreamSwarmBridge {
 
   private startResult(session: SwarmSession, task: WorkstreamTask, reused: boolean): Record<string, unknown> {
     const service = this.requireService();
+    const others = this.activeSwarms(task.workstreamId, session.coordinatorSessionId ?? null).filter((id) => id !== session.id);
     return {
       swarmId: session.id, taskId: task.id, mode: session.mode, phase: session.phase, reused,
+      ...(others.length ? { note: `你同时还在协调 ${others.join('、')}：调用 swarm / post_message / read_board / board_wait 时用 swarmId 指明团队。` } : {}),
       instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis()),
     };
   }
 
   // Swarm primitives -------------------------------------------------------------------------------
 
+  /** Unfinished nested Swarms of the Workstream that `sessionId` coordinates. */
+  private activeSwarms(workstreamId: string, sessionId: string | null): string[] {
+    const service = this.service;
+    const workstream = this.host.store.getWorkstream(workstreamId);
+    if (!service || !workstream) return [];
+    return workstream.swarmSessionIds.filter((id) => {
+      const session = service.store.getSession(id);
+      return Boolean(session && session.phase !== 'completed' && (!sessionId || session.coordinatorSessionId === sessionId));
+    });
+  }
+
   private swarmCallerFor(caller: WorkstreamCaller, args: Record<string, unknown>): SwarmCaller {
     const service = this.requireService();
     if (caller.role === 'orchestrator' || caller.role === 'user') {
-      const swarmId = caller.swarmId ?? (caller.role === 'user' ? str(args.swarmId) ?? null : null);
+      const explicit = str(args.swarmId) ?? null;
+      if (caller.role === 'orchestrator' && !explicit) {
+        // Several teams at once: never route a call to whichever was started last.
+        const active = this.activeSwarms(caller.workstreamId, caller.sessionId ?? null);
+        if (active.length > 1) {
+          const list = active.map((id) => `${id}（${service.store.getSession(id)?.title ?? ''}）`).join('、');
+          throw new WorkstreamError('operation_rejected', `你同时协调着 ${active.length} 个嵌套 Swarm，请用 swarmId 指明是哪一个：${list}。`, { reason: 'swarm_ambiguous', candidates: active });
+        }
+      }
+      const swarmId = explicit ?? caller.swarmId ?? null;
       if (!swarmId) throw new WorkstreamError('operation_rejected', '还没有挂载嵌套 Swarm：先调用 StartTaskSwarm。', { reason: 'no_swarm' });
       if (this.workstreamForSwarm(swarmId) !== caller.workstreamId) throw new WorkstreamError('permission_denied', `Swarm ${swarmId} 不属于这个 Workstream。`, { reason: 'permission_denied' });
       return caller.role === 'orchestrator'
