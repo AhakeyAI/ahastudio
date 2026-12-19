@@ -314,7 +314,6 @@ export class MemorySessionSync {
   }): Promise<string> => {
     if (!this.options.enabled()) return ''
     const key = await this.keyOf(request.target)
-    // Both, so a first conversation already carries what the one-time Project Brain import brings in.
     await Promise.all([key ? this.memory.ensure(key) : null, this.memory.ensure(USER_MEMORY_KEY)].map(ready => ready?.catch(() => {})))
     if (request.signal?.aborted) return ''
     const fresh = request.budget?.kind === 'first' || request.budget?.kind === 'rollover'

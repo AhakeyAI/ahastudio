@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AGENT_SESSION_ID, AgentSessionManager, MAX_QUEUED_MESSAGES } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot, coordinatorApprovedMcpTools } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 
 test('tool reload stays in one thread and rejects concurrent reload/send without stopping the driver', async t => {
   const { manager, sent } = setup(t);
@@ -83,7 +84,7 @@ async function until(read, timeout = 4_000) {
   assert.fail('Expected session state did not appear');
 }
 
-function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-session-test-')), persist = false } = {}) {
+function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-session-test-')), start } = {}) {
   const trace = join(dir, 'rpc.jsonl');
   const manager = new AgentSessionManager({
     launch: (_id, workdir, events) => new CodexAppServerPilot(
@@ -92,7 +93,7 @@ function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-ses
       }),
       events, 850, [], null,
     ),
-    ...(persist ? { storageFile: () => join(dir, 'agent-sessions.json') } : {}),
+    ...(start ?? {}),
   });
   t.after(async () => {
     await manager.dispose();
@@ -149,7 +150,6 @@ function orchSetup(t, { dir = mkdtempSync(join(cwd, '.agent-session-test-')), fa
       );
     },
     swarmInstructions: (_id, swarmId) => `[swarm ${swarmId}]`,
-    storageFile: () => join(dir, 'agent-sessions.json'),
   });
   t.after(async () => {
     await manager.dispose();
@@ -274,8 +274,9 @@ test('a session opens without Aha MCP and runs turns one at a time with the chos
 });
 
 test('a rename keeps the title here and names the Codex thread, now or once it resumes', async (t) => {
-  const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
-  const { manager, sent, status } = setup(t, 'normal', { dir, persist: true });
+  const store = await sessionHistory();
+  const start = await store.start();
+  const { manager, sent, status } = setup(t, 'normal', { start });
   const session = await manager.create({ cwd, policy: 'workspace-write' });
   assert.deepEqual(await manager.rename(session.id, '  拆分\n登录   重构 '), { ok: true, synced: true });
   assert.equal(manager.list()[0].title, '拆分 登录 重构');
@@ -286,10 +287,9 @@ test('a rename keeps the title here and names the Codex thread, now or once it r
   assert.equal(manager.list()[0].title, '拆分 登录 重构', 'the first message does not replace a chosen title');
   assert.deepEqual(await manager.rename(session.id, '   '), { ok: false, error: '标题不能为空' });
   assert.deepEqual(await manager.rename('agent-session-00000000-0000-0000-0000-000000000000', 'x'), { ok: false, error: '会话不存在' });
-  await until(() => {
-    try { return /拆分 登录 重构/.test(readFileSync(join(dir, 'agent-sessions.json'), 'utf8')); }
-    catch { return false; }
-  });
+  await start.history.journal.flush();
+  const [row] = await store.profile.history.historySessions({ kind: 'direct' });
+  assert.equal(row.payload.title, '拆分 登录 重构');
 });
 
 test('an approval waits in the timeline for the person and is delivered once', async (t) => {
@@ -354,12 +354,13 @@ test('a session that cannot start reports why and closing forgets it', async (t)
 
 test('sessions survive a restart with their history and resume the same thread on the next message', async (t) => {
   const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
+  const store = await sessionHistory();
   const before = new AgentSessionManager({
     launch: (_id, workdir, events) => new CodexAppServerPilot(
       spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), 'normal', join(dir, 'before.jsonl')], {
         cwd: workdir, stdio: 'pipe', windowsHide: true,
       }), events, 850, [], null),
-    storageFile: () => join(dir, 'agent-sessions.json'),
+    ...await store.start(),
   });
   const session = await before.create({ cwd, policy: 'workspace-write', network: true });
   await before.send(session.id, { text: 'first question' });
@@ -368,14 +369,14 @@ test('sessions survive a restart with their history and resume the same thread o
   await before.close(gone.id);
   await before.dispose();
 
-  const after = setup(t, 'normal', { dir, persist: true });
+  const after = setup(t, 'normal', { dir, start: await store.start() });
   const [restored] = after.manager.list();
   assert.equal(after.manager.list().length, 1, 'a closed session is forgotten');
   assert.deepEqual(
     [restored.id, restored.status, restored.title, restored.policy, restored.network],
     [session.id, 'suspended', 'first question', 'workspace-write', true],
   );
-  const history = after.manager.getTimeline(session.id);
+  const history = await after.manager.timeline(session.id);
   assert.equal(history.alive, false);
   assert.equal(history.turns[0].items.find((item) => item.kind === 'message').text, '模拟输出 1');
 
@@ -389,7 +390,7 @@ test('sessions survive a restart with their history and resume the same thread o
   assert.deepEqual(after.sent('thread/name/set'), [{ threadId: 'mock-thread-id', name: '改过的标题' }], 'named once it resumed');
   assert.equal(after.sent('thread/start').length, 0);
   assert.equal(after.sent('turn/start')[0].sandboxPolicy.networkAccess, true);
-  const turns = after.turns(session.id);
+  const turns = (await after.manager.timeline(session.id)).turns;
   assert.deepEqual(turns.map((turn) => [turn.generation, turn.prompt]), [[1, 'first question'], [2, 'second question']]);
   assert.equal(after.manager.getTimeline(session.id).alive, true);
 });
@@ -511,19 +512,21 @@ test('queued messages can be removed, are capped, and never send after the sessi
 
 test('queued messages are process-local and are empty after a restart', async (t) => {
   const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
-  const before = setup(t, 'normal', { dir, persist: true });
+  const store = await sessionHistory();
+  const before = setup(t, 'normal', { dir, start: await store.start() });
   const session = await before.manager.create({ cwd, policy: 'workspace-write' });
   await before.manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' });
   await before.manager.enqueue(session.id, { text: 'do not restore me' });
   await before.manager.dispose();
 
-  const saved = JSON.parse(readFileSync(join(dir, 'agent-sessions.json'), 'utf8'));
-  assert.equal(saved.sessions.length, 1);
-  assert.equal('queued' in saved.sessions[0], false);
-  assert.equal('queuePaused' in saved.sessions[0], false);
+  const next = await store.start();
+  const saved = next.history.sessions;
+  assert.equal(saved.length, 1);
+  assert.equal('queued' in saved[0].payload, false);
+  assert.equal('queuePaused' in saved[0].payload, false);
   assert.doesNotMatch(JSON.stringify(saved), /do not restore me/);
 
-  const after = setup(t, 'normal', { dir, persist: true });
+  const after = setup(t, 'normal', { dir, start: next });
   const [restored] = after.manager.list();
   assert.equal(restored.status, 'suspended');
   assert.deepEqual(restored.queued, []);

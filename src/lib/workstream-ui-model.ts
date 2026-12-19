@@ -327,21 +327,12 @@ export function activeNestedSwarmId(swarms: Readonly<Record<string, { phase: str
   return live.length === 1 ? live[0]! : null;
 }
 
-// Sidebar: Workstream folders and the legacy import ---------------------------------------------------
+// Sidebar: Workstream folders ----------------------------------------------------------------------------
 
 /** Windows paths (drive letter or UNC) compare case-insensitively; POSIX paths keep their case. */
 export function normPath(path: string): string {
   const slashed = path.replace(/\\/g, '/').replace(/\/+$/, '');
   return /^[A-Za-z]:\//.test(slashed) || slashed.startsWith('//') ? slashed.toLowerCase() : slashed;
-}
-
-export const LEGACY_IMPORT_BATCH = 50;
-
-/** Splits the legacy folders into IPC-sized batches (the host accepts at most 50 per call). */
-export function legacyImportBatches(directories: readonly string[], size = LEGACY_IMPORT_BATCH): string[][] {
-  const batches: string[][] = [];
-  for (let i = 0; i < directories.length; i += size) batches.push(directories.slice(i, i + size));
-  return batches;
 }
 
 export function isPathWithin(root: string, path: string): boolean {
@@ -352,8 +343,7 @@ export function isPathWithin(root: string, path: string): boolean {
 
 /**
  * Folders the sidebar shows for the active Workstream: its repos (in binding order) plus known folders
- * inside them. The built-in default Workstream also keeps every folder no other Workstream owns, so
- * legacy directories stay visible without changing their data (D1 / I10).
+ * inside them. The built-in default Workstream also keeps every folder no other Workstream owns (D1 / I10).
  */
 export function workstreamFolders(folders: readonly string[], active: Workstream | null, all: readonly Workstream[]): string[] {
   if (!active) return [...folders];
@@ -365,56 +355,6 @@ export function workstreamFolders(folders: readonly string[], active: Workstream
     else if (active.isDefault && !all.some((ws) => !ws.isDefault && ws.id !== active.id && owned(folder, ws))) result = add(result, folder);
   }
   return result;
-}
-
-export const LEGACY_DIRECTORIES_KEY = 'aha.terminal.directories';
-export const LEGACY_IMPORT_MARKER_KEY = 'aha.workstreams.legacyImported';
-
-/** Parses `localStorage['aha.terminal.directories']` (absolute paths, de-duplicated, order kept). */
-export function readLegacyDirectories(raw: string | null | undefined): string[] {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw ?? '[]');
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'string' || !/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(entry)) continue;
-    const key = normPath(entry);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(entry);
-  }
-  return result;
-}
-
-/** Directories the one-time import still has to bind into the default Workstream. */
-export function planLegacyImport(directories: readonly string[], defaultWorkstream: Workstream | null): string[] {
-  if (!defaultWorkstream) return [];
-  return directories.filter((dir) => !defaultWorkstream.repos.some((repo) => normPath(repo.rootPath) === normPath(dir)));
-}
-
-/**
- * Guards automatic legacy-directory import so a failed IPC never triggers an endless re-render
- * retry loop (N-4): automatic import runs at most once per startup; retries are explicit user clicks.
- */
-export function shouldAutoAttemptLegacyImport(input: {
-  hasDefaultWorkstream: boolean;
-  readOnly: boolean;
-  inFlight: boolean;
-  attemptedThisLaunch: boolean;
-  markerPresent: boolean;
-}): boolean {
-  return (
-    input.hasDefaultWorkstream &&
-    !input.readOnly &&
-    !input.inFlight &&
-    !input.attemptedThisLaunch &&
-    !input.markerPresent
-  );
 }
 
 // SendMessage / SpawnAgent cards and received inter-agent messages ------------------------------

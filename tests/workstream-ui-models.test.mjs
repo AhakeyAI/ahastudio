@@ -120,7 +120,7 @@ test('chips: TASK-N becomes task:// links outside code and links; document:// pa
   assert.equal(m.isWorkstreamHref('document://a.md'), true);
 });
 
-test('sidebar: Workstream folders follow its repos; the default one keeps unowned legacy folders; the legacy import is read-only and idempotent', () => {
+test('sidebar: Workstream folders follow its repos; the default one keeps unowned folders', () => {
   const ws = (id, repos, isDefault = false) => ({ id, title: id, isDefault, repos: repos.map((rootPath, i) => ({ repoId: `r${i}`, label: 'r', rootPath, defaultBranch: 'main', hostId: 'local', addedAt: '' })) });
   const core = ws('ws_core', ['C:\\code\\app', 'C:\\code\\docs']);
   const uncategorized = ws('ws_default', ['C:\\code\\old'], true);
@@ -129,40 +129,18 @@ test('sidebar: Workstream folders follow its repos; the default one keeps unowne
   assert.deepEqual(m.workstreamFolders(folders, core, all), ['C:\\code\\app', 'C:\\code\\docs', 'C:\\code\\app\\packages\\ui']);
   assert.deepEqual(m.workstreamFolders(folders, uncategorized, all), ['C:\\code\\old', 'C:\\code\\scratch']);
   assert.deepEqual(m.workstreamFolders(folders, null, all), folders);
-
-  const raw = JSON.stringify(['C:\\code\\old', 'c:\\code\\OLD', 'relative/path', 42, '/home/me/repo', 'C:\\code\\new']);
-  const legacy = m.readLegacyDirectories(raw);
-  assert.deepEqual(legacy, ['C:\\code\\old', '/home/me/repo', 'C:\\code\\new']);
-  assert.deepEqual(m.readLegacyDirectories('not json'), []);
-  assert.deepEqual(m.planLegacyImport(legacy, uncategorized), ['/home/me/repo', 'C:\\code\\new'], 'already-bound folders are skipped');
-  assert.deepEqual(m.planLegacyImport(legacy, null), []);
-  assert.equal(raw, JSON.stringify(['C:\\code\\old', 'c:\\code\\OLD', 'relative/path', 42, '/home/me/repo', 'C:\\code\\new']), 'the stored list is never rewritten');
-  assert.equal(m.LEGACY_DIRECTORIES_KEY, 'aha.terminal.directories');
 });
 
 
-test('W2a.1: nested Swarm dock resolution, batched legacy import and platform-aware path comparison', () => {
+test('W2a.1: nested Swarm dock resolution and platform-aware path comparison', () => {
   assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'executing' }, sw_b: { phase: 'completed' } }), 'sw_a');
   assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'scoping' }, sw_b: { phase: 'executing' } }), null, 'two live Swarms: no guess');
   assert.equal(m.activeNestedSwarmId(null), null);
-  const many = Array.from({ length: 120 }, (_, i) => `/home/me/repo${i}`);
-  assert.deepEqual(m.legacyImportBatches(many).map((b) => b.length), [50, 50, 20], 'no folder is cut off by the per-call cap');
   assert.equal(m.normPath('C:\\Code\\App\\'), 'c:/code/app');
   assert.equal(m.normPath('/home/Me/Repo'), '/home/Me/Repo', 'POSIX paths keep their case');
-  assert.deepEqual(m.readLegacyDirectories(JSON.stringify(['/home/me/Repo', '/home/me/repo'])), ['/home/me/Repo', '/home/me/repo'], 'distinct POSIX folders stay distinct');
 });
 
-test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
-  }), true);
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: true, markerPresent: false,
-  }), false, 'a failed first attempt never auto-loops in the same launch');
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: true, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
-  }), false);
-
+test('W2b N-6: WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
   // Transpile workstream-transport + workstream-client into the temp dir (rewriting relative import extension).
   const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },

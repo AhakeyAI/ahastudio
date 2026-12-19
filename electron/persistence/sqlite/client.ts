@@ -50,6 +50,33 @@ function authorityAccess(cmd: Command): Access | undefined {
   }
 }
 
+/**
+ * Puts both databases back to the pre-upgrade snapshot of an unfinished upgrade, in a worker of its
+ * own that holds the Profile lock only for this call. The Profile must not be open.
+ */
+export async function rollbackUpgrade(directory: string) {
+  const worker = new Worker(new URL('./worker.js', import.meta.url));
+  const exited = new Promise<number>(resolve => worker.once('exit', resolve));
+  const call = <T>(id: number, cmd: Command) => new Promise<T>((resolve, reject) => {
+    const onMessage = (message: { id: number; value?: T; error?: { code: StorageError['code']; message: string } }) => {
+      if (message.id !== id) return;
+      worker.off('message', onMessage);
+      worker.off('error', reject);
+      if (message.error) reject(Object.assign(new StorageError(message.error.code, message.error.message), message.error));
+      else resolve(message.value as T);
+    };
+    worker.on('message', onMessage);
+    worker.once('error', reject);
+    worker.postMessage({ id, cmd });
+  });
+  try {
+    return await call<Awaited<ReturnType<Profile['rollbackUpgrade']>>>(1, { type: 'rollbackUpgrade', directory });
+  } finally {
+    await call<void>(2, { type: 'close' }).catch(() => undefined);
+    await exited;
+  }
+}
+
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
 export async function openProfile(directory: string, restoreFrom?: string) {
   const worker = new Worker(new URL('./worker.js', import.meta.url));

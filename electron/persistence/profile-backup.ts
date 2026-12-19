@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { writeFileDurableSync } from './durable-file-write.js';
+import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 
 // Whole-group Profile backup (P4, plan §7): one generation holds both standalone SQLite snapshots
 // (made by the worker with `backup()`, integrity-checked and stamped with the restore marker), the
@@ -39,7 +40,8 @@ export interface BackupManifest {
   id: string;
   createdAt: number;
   profileId: string;
-  schemaVersion: 1;
+  /** Schema version of the build that wrote the generation; older generations are upgraded after a restore. */
+  schemaVersion: number;
   /** False when a referenced asset could not be captured consistently; such a generation is not restorable by default. */
   complete: boolean;
   db: Record<typeof DB_FILES[number], string>;
@@ -210,7 +212,7 @@ async function backupOnce(source: BackupSource, opts: CreateBackupOptions): Prom
         const db = {} as BackupManifest['db'];
         for (const name of DB_FILES) db[name] = await digest(join(dbDir, name));
         manifest = {
-          format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: 1,
+          format: BACKUP_FORMAT, version: BACKUP_VERSION, id, createdAt: now(), profileId: source.profileId, schemaVersion: SCHEMA_VERSION,
           complete: missing.length === 0, db, assets, missing,
           checks: { quickCheck: 'ok', foreignKeyCheck: 'ok', references: missing.length === 0 ? 'ok' : 'incomplete' },
           excludes: ['Git worktrees and repositories', 'CLI-owned conversation history', 'search.db and caches'],

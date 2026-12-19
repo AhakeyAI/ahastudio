@@ -1,7 +1,7 @@
 // Run with Node after build:electron. Exercise early quit, then real main/preload against a blank
 // local page so no CLI, remote content, or real renderer workspace is launched.
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ try {
   cpSync(join(root, 'dist-electron'), join(dir, 'dist-electron'), { recursive: true });
   writeFileSync(join(data, 'settings.json'), '{invalid-legacy');
   writeFileSync(join(dir, 'dist/index.html'), '<!doctype html><title>SQLite IPC smoke</title>');
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'aha-sqlite-preview-probe', type: 'module', main: 'boot.mjs' }));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'aha-sqlite-p1-probe', type: 'module', main: 'boot.mjs' }));
   writeFileSync(join(dir, 'boot.mjs'), `
     import { app, dialog } from 'electron';
     import { Worker } from 'node:worker_threads';
@@ -26,6 +26,12 @@ try {
     app.setPath('sessionData', ${JSON.stringify(data)});
     app.disableHardwareAcceleration();
     dialog.showErrorBox = (title, text) => { console.error(title, text); app.exit(2); };
+    // Only the first start may ask anything: choose a new workspace.
+    dialog.showMessageBox = async options => {
+      if (options?.buttons?.[0] !== '新建工作区') { console.error('unexpected dialog', options?.message, options?.detail); app.exit(4); }
+      console.log('P1 first start');
+      return { response: 0 };
+    };
     // Observe the real worker close, not just a process exit that also frees OS locks.
     const post = Worker.prototype.postMessage;
     Worker.prototype.postMessage = function (message, ...args) {
@@ -76,10 +82,11 @@ try {
     const marker = { early: /P1 early quit/, drain: /P1 quit during accepted IPC/ }[phase] ?? /P1 IPC OK/;
     assert.match(child.stdout, marker, child.stderr);
     assert.match(child.stdout, /P1 worker closed 0/, child.stderr);
+    assert.equal(/P1 first start/.test(child.stdout), phase === 'early', 'only the first start asks');
   }
-  const preview = join(data, 'sqlite-preview');
-  assert.ok(existsSync(join(preview, 'profiles/default/app-state.db')));
-  for (const name of ['workspace-state.json', 'settings.json', 'worktree-setup', 'project-brain']) assert.ok(!existsSync(join(preview, name)), name);
+  assert.ok(existsSync(join(data, 'profiles/default/app-state.db')));
+  assert.equal(readFileSync(join(data, 'settings.json'), 'utf8'), '{invalid-legacy', 'a retired settings.json is never touched');
+  for (const name of ['workspace-state.json', 'worktree-setup', 'project-brain', 'sqlite-preview']) assert.ok(!existsSync(join(data, name)), name);
 } finally {
   await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
 }

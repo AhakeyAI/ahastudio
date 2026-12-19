@@ -36,8 +36,12 @@ import {
   normalizeOrchestrationSettings,
 } from './store.js';
 import { installWorkspaceState } from './persistence/workspace-state-store.js';
-import { openProfile } from './persistence/sqlite/client.js';
-import { applyPendingRestore, createProfileBackup, listBackups, prepareRestore, requestRestore, type BackupGeneration } from './persistence/profile-backup.js';
+import { openProfile, rollbackUpgrade } from './persistence/sqlite/client.js';
+import { createProfileBackup, listBackups, prepareRestore, requestRestore, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
+import {
+  BACKUP_SCOPE_NOTE, describeStartup, exportDiagnostics, restoreAtStartup, startProfile,
+  type ProfileDiagnostics, type StartupError, type StartupResult,
+} from './persistence/profile-startup.js';
 import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
 import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
@@ -45,6 +49,7 @@ import { recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { appPaths } from './app-paths.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -66,12 +71,13 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-// P1 is an isolated preview. Unswitchable P2/P3 stores must never discover a real legacy root.
-const previewRoot = join(app.getPath('userData'), 'sqlite-preview');
-mkdirSync(previewRoot, { recursive: true, mode: 0o700 });
-app.setPath('userData', previewRoot);
-const profileRoot = join(previewRoot, 'profiles', 'default');
-let previewProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
+// ADR-01: the app owns only profiles/ and runtime/ under <userData>. Chromium session data moves
+// into runtime/ too, so nothing a retired build left in <userData> is ever read or rewritten.
+const paths = appPaths(app.getPath('userData'));
+mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
+app.setPath('sessionData', paths.sessionData);
+const profileRoot = paths.profile;
+let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
 let platformReady = false;
 
 if (process.platform === 'linux') {
@@ -79,11 +85,10 @@ if (process.platform === 'linux') {
 }
 
 try {
-  const marker = join(app.getPath('userData'), '.gpu-init-marker');
+  const marker = paths.gpuMarker;
   if (existsSync(marker)) {
     app.disableHardwareAcceleration();
   }
-  mkdirSync(app.getPath('userData'), { recursive: true });
   writeFileSync(marker, String(Date.now()), 'utf8');
   app.once('browser-window-created', () => {
     setTimeout(() => {
@@ -236,16 +241,137 @@ if (gotLock) {
   app.quit();
 }
 
-async function startPreview() {
-  // A restore the person confirmed last time switches in by renames before anything opens the Profile.
-  const restore = await applyPendingRestore(join(previewRoot, 'profiles'));
-  if (restore.applied) console.info('[profile] restored backup generation', restore.generation, 'previous Profile kept at', restore.preservedAs);
-  const profile = await openProfile(profileRoot);
-  previewProfile = profile;
+type StartupChoice = 'retry' | 'create' | 'quit';
+
+/** The last button cancels. Confirmations of a change default to it, so a stray Enter changes nothing. */
+async function ask(options: { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean }) {
+  const cancelId = options.buttons.length - 1;
+  const { response } = await dialog.showMessageBox({
+    type: options.type ?? 'warning', title: 'AhaStudio', message: options.message, detail: options.detail,
+    buttons: options.buttons, defaultId: options.confirm ? cancelId : 0, cancelId, noLink: true,
+  });
+  return options.buttons[response];
+}
+
+async function exportStartupDiagnostics(diagnostics: ProfileDiagnostics, error?: StartupError) {
+  const picked = await dialog.showOpenDialog({ title: '选择导出位置', properties: ['openDirectory', 'createDirectory'] });
+  if (picked.canceled || !picked.filePaths[0]) return;
+  try {
+    const dir = await exportDiagnostics({ diagnostics, error, destination: picked.filePaths[0],
+      versions: { app: app.getVersion(), electron: process.versions.electron, node: process.versions.node } });
+    shell.showItemInFolder(join(dir, 'diagnostics.json'));
+  } catch (err) {
+    dialog.showErrorBox('导出失败', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function openDataFolder() {
+  const target = [paths.profile, paths.profiles].find(dir => existsSync(dir)) ?? paths.userData;
+  void shell.openPath(target);
+}
+
+/** Lets the person pick a backup generation (this Profile's or any folder) and switches it in. */
+async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Promise<boolean> {
+  const shown = diagnostics.backups.slice(0, 3);
+  const label = (b: (typeof shown)[number]) => `${new Date(b.createdAt).toLocaleString()}${b.complete ? '' : '（不完整）'}`;
+  const buttons = [...shown.map(label), '选择备份文件夹…', '取消'];
+  const choice = await ask({
+    type: 'question', message: '从备份恢复',
+    detail: (shown.length ? '选择一个备份，或选择其他位置的备份文件夹（包含 manifest.json）。' : '此工作区下没有找到备份。请选择备份文件夹（包含 manifest.json）。')
+      + BACKUP_SCOPE_NOTE,
+    buttons,
+  });
+  let generationDir: string | undefined = shown[buttons.indexOf(choice)]?.dir;
+  if (choice === '选择备份文件夹…') {
+    const picked = await dialog.showOpenDialog({ title: '选择备份文件夹', properties: ['openDirectory'] });
+    generationDir = picked.canceled ? undefined : picked.filePaths[0];
+  }
+  if (!generationDir) return false;
+  let manifest: BackupManifest;
+  try { manifest = await verifyBackup(generationDir); } catch (err) {
+    dialog.showErrorBox('备份无效', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  const confirm = await ask({
+    message: `恢复到 ${new Date(manifest.createdAt).toLocaleString()} 的备份？`,
+    detail: (manifest.complete ? '' : `此备份不完整：${manifest.missing.map(m => m.path).join('、')}。\n`)
+      + '当前工作区目录会原样保留为 default.before-restore-*，不会删除。' + BACKUP_SCOPE_NOTE
+      + '恢复后不会自动重发任何未确认的外部调用，旧的一次性授权需要重新确认。',
+    buttons: [manifest.complete ? '恢复' : '仍然恢复', '取消'], confirm: true,
+  });
+  if (confirm === '取消') return false;
+  try {
+    const result = await restoreAtStartup({ generationDir, profilesRoot: paths.profiles, profileRoot, openProfile, allowIncomplete: !manifest.complete });
+    console.info('[profile] restored backup generation', result.manifest.id, 'previous Profile kept at', result.preservedAs);
+    return true;
+  } catch (err) {
+    dialog.showErrorBox('恢复失败', `${err instanceof Error ? err.message : String(err)}\n当前工作区目录保持不变。`);
+    return false;
+  }
+}
+
+async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 'opened' }>): Promise<StartupChoice> {
+  const restore = '从备份恢复…', exportLabel = '导出诊断与数据库副本…', folder = '打开数据目录', quit = '退出';
+  if (result.kind === 'first-start') {
+    const text = describeStartup('first-start');
+    const choice = await ask({ type: 'info', message: text.message, detail: text.detail, buttons: ['新建工作区', restore, quit] });
+    if (choice === '新建工作区') return 'create';
+    if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
+    return choice === quit ? 'quit' : 'retry';
+  }
+  const text = describeStartup(result.kind === 'newer' ? 'newer' : result.problem);
+  const error = result.kind === 'failed' ? result.error : undefined;
+  const detail = error ? `${text.detail}\n\n${error.code ? `[${error.code}] ` : ''}${error.message}` : text.detail;
+  const actions = result.kind === 'newer' ? [exportLabel, folder, quit]
+    : result.problem === 'upgrade-failed' ? ['重试升级', '整组回滚到升级前', restore, exportLabel, folder, quit]
+      : ['busy', 'permission', 'disk-full', 'io'].includes(result.problem) ? ['重试', exportLabel, folder, quit]
+        : [restore, '重试', exportLabel, folder, quit];
+  const choice = await ask({ type: result.kind === 'newer' ? 'info' : 'error', message: text.message, detail, buttons: actions });
+  if (choice === quit) return 'quit';
+  if (choice === exportLabel) await exportStartupDiagnostics(result.diagnostics, error);
+  else if (choice === folder) openDataFolder();
+  else if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
+  else if (choice === '整组回滚到升级前') {
+    const confirm = await ask({ message: '把两个数据库整组回滚到升级前？',
+      detail: '会用升级前自动备份的两个数据库替换当前数据库；升级留下的数据库移到 upgrade/failed-* 保留，不会删除。', buttons: ['回滚', '取消'], confirm: true });
+    if (confirm === '回滚') {
+      try {
+        const rolled = await rollbackUpgrade(profileRoot);
+        console.info('[profile] upgrade rolled back', rolled);
+      } catch (err) {
+        dialog.showErrorBox('回滚失败', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+  return 'retry';
+}
+
+/** Opens the Profile, asking the person how to proceed on first start or any failure. */
+async function openProfileAtStartup() {
+  let create = false;
+  for (;;) {
+    const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
+    if (result.kind === 'opened') {
+      if (result.restored.applied) console.info('[profile] restored backup generation', result.restored.generation, 'previous Profile kept at', result.restored.preservedAs);
+      return result.profile;
+    }
+    if (quitting) return undefined;
+    const next = await recoverAtStartup(result);
+    if (next === 'quit' || quitting) return undefined;
+    create = next === 'create';
+  }
+}
+
+async function startApp() {
+  const profile = await openProfileAtStartup();
+  if (!profile) {
+    if (!quitting) app.quit();
+    return;
+  }
+  appProfile = profile;
   if (quitting) return;
-  if (profile.readOnly) throw new Error('工作区由更高版本创建，请使用新版打开。');
   const db = profile.appState;
-  const memoryRoot = join(profileRoot, 'memory');
+  const memoryRoot = paths.memory;
   const workspace = await installWorkspaceState(db);
   if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
   const conflicts = await recoverMemory(db, memoryRoot);
@@ -275,11 +401,11 @@ async function startPreview() {
   const agentStatusStore = new AgentStatusStore();
   agentHookServer = new AgentHookServer(agentStatusStore);
   try {
-    agentHookServer.setPaneKeyFile(join(app.getPath('userData'), 'orchestration-pane.key'));
+    agentHookServer.setPaneKeyFile(paths.paneKey);
   } catch (error) {
     console.warn('[orchestration] could not retain pane identities across restarts:', error);
   }
-  agentHookServer.setEndpointFile(join(app.getPath('userData'), 'agent-hook-endpoint.json'));
+  agentHookServer.setEndpointFile(paths.hookEndpoint);
 
   try {
     await agentHookServer.start();
@@ -291,10 +417,10 @@ async function startPreview() {
     liveWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     getCurrentCwd: () => currentCwd,
     daemon: {
-      dataDir: join(app.getPath('userData'), 'terminal-daemon'),
+      dataDir: paths.terminalDaemon,
       runtimePath: process.execPath,
     },
-    userDataDir: () => app.getPath('userData'),
+    userDataDir: () => paths.runtime,
     agentStatusStore,
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
@@ -380,14 +506,14 @@ async function startPreview() {
     start: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
   } | null = null;
   const { registerSwarmIpc } = await import('./ipc/swarm.js');
-  // External node cannot read inside app.asar, so the stateless agent MCP server runs from userData.
+  // External node cannot read inside app.asar, so the stateless agent MCP server runs from runtime/.
   const agentMcpServerPath = (() => {
     const source = join(__dirname, 'agent-runtime', 'agent-mcp-server.cjs');
     try {
-      const target = join(app.getPath('userData'), 'agent-runtime', 'agent-mcp-server.cjs');
+      const target = join(paths.agentRuntime, 'agent-mcp-server.cjs');
       const text = readFileSync(source, 'utf8');
       if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
-        mkdirSync(join(app.getPath('userData'), 'agent-runtime'), { recursive: true });
+        mkdirSync(paths.agentRuntime, { recursive: true });
         writeFileSync(target, text, 'utf8');
       }
       return target;
@@ -472,7 +598,7 @@ async function startPreview() {
     sessionHistory.historySessions({ kind: 'swarm-member', includeClosed: true }),
   ]);
   const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
-  const attachmentsRoot = join(profileRoot, 'attachments');
+  const attachmentsRoot = paths.attachments;
   const workstreamService = new WorkstreamService({
     assertDeletable: id => {
       if (ensuringOrchestrator.has(id) || agentSessions.list().some(s => s.workstreamId === id && s.sessionRole !== 'orchestrator')) {
@@ -505,7 +631,7 @@ async function startPreview() {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -572,7 +698,7 @@ async function startPreview() {
     brainPrompt,
     outbox: deliveryLedger.outbox(),
     store: swarmStore,
-    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
@@ -1047,8 +1173,8 @@ async function startPreview() {
     ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, enabled: memoryEnabled,
     changed: (key) => notifyMemoryChanged(key),
   });
-  const profilesRoot = join(previewRoot, 'profiles');
-  const backupsRoot = join(profileRoot, 'backups');
+  const profilesRoot = paths.profiles;
+  const backupsRoot = paths.backups;
   const summary = (g: BackupGeneration) => ({ id: g.id, createdAt: g.manifest.createdAt, complete: g.manifest.complete,
     assets: g.manifest.assets.length, missing: g.manifest.missing });
   // The optional index never participates in the startup or durability barrier.
@@ -1165,7 +1291,7 @@ async function startPreview() {
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
-    userDataDir: () => app.getPath('userData'),
+    bootstrapDir: () => paths.bootstrap,
   });
   // The renderer draws the Windows/Linux titlebar; the native File/Edit/View bar must not reappear
   // (Alt) or steal terminal keys. macOS keeps its standard app menu for Cmd+C/V/X/A/Z/Q.
@@ -1195,14 +1321,14 @@ async function startPreview() {
 
 void app.whenReady().then(() => {
   if (!gotLock || quitting) return;
-  startup = startPreview().catch(error => {
+  startup = startApp().catch(error => {
     if (quitting) return;
-    dialog.showErrorBox('无法打开 SQLite 预览工作区', error instanceof Error ? error.message : String(error));
+    dialog.showErrorBox('无法打开工作区', error instanceof Error ? error.message : String(error));
     app.quit();
   });
 });
 
-async function shutdownPreview() {
+async function shutdownApp() {
   // Fence admission synchronously, before waiting for startup or any producer to stop.
   const accepted = stopStateIpc();
   try {
@@ -1212,7 +1338,7 @@ async function shutdownPreview() {
     await stopPlatform?.();
   } finally {
     // Also covers quit during openProfile, partial startup and failed initialization.
-    await previewProfile?.close();
+    await appProfile?.close();
   }
 }
 
@@ -1222,7 +1348,7 @@ app.on('before-quit', (event) => {
     if (quitting) return;
     quitting = true;
     platformReady = false;
-    void shutdownPreview().catch(error => console.warn('[shutdown]', error)).finally(() => {
+    void shutdownApp().catch(error => console.warn('[shutdown]', error)).finally(() => {
       drained = true;
       app.quit();
     });

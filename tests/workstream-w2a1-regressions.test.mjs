@@ -1,5 +1,5 @@
 // W2a.1 review fixes: Orchestrator turns persisted for crash recovery (P1-3), read-only gates (P1-5),
-// D1 ownership + read-only legacy session import (P1-7), the workstreamsEnabled rollback (P1-8),
+// D1 ownership (P1-7), Orchestrators never acting as a Swarm lobby (P1-8),
 // shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10),
 // and busy / cross-repo re-assignment (P2-2).
 import assert from 'node:assert/strict';
@@ -96,48 +96,14 @@ test('P1-10: host-composed text runs as a system turn and is never a person turn
   await manager.interrupt(session.id);
 });
 
-test('P1-7: sessions belong to the active Workstream; the legacy agent-sessions.json is imported read-only and never written', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-agent-session-legacy-'));
-  // Runs last (after both managers are disposed) and waits out any pending snapshot write.
-  t.after(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 100 });
-  });
-  const legacy = join(dir, 'agent-sessions.json');
-  const legacyBody = JSON.stringify({
-    version: 1,
-    sessions: [{
-      id: 'agent-session-00000000-0000-4000-8000-000000000001', provider: 'codex', title: 'old chat', cwd, model: null, effort: null,
-      policy: 'workspace-write', network: false, orchestration: false, providerSessionId: 'thread-old', createdAt: 1,
-      timeline: { header: { workerHandle: 'x', providerSessionId: 'thread-old', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0 }, turns: [] },
-    }],
-  });
-  writeFileSync(legacy, legacyBody);
-  mkdirSync(join(dir, 'workstreams'));
-  const own = join(dir, 'workstreams', 'agent-sessions.json');
-  const { manager } = mockManager(t, {
-    storageFile: () => own, legacyStorageFile: () => legacy, workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_default01',
-  });
-  const imported = manager.list().find((s) => s.providerSessionId === 'thread-old');
-  assert.ok(imported, 'the legacy session is imported');
-  assert.deepEqual([imported.workstreamId, imported.sessionRole], ['ws_default01', 'standalone']);
+test('P1-7: every new session belongs to the active Workstream', async (t) => {
+  const { manager } = mockManager(t, { defaultWorkstreamId: () => 'ws_default01' });
   const fresh = await manager.create({ cwd, policy: 'workspace-write' });
   assert.deepEqual([fresh.workstreamId, fresh.sessionRole], ['ws_default01', 'standalone'], 'D1: every new session has a Workstream');
-  assert.equal((await manager.send(fresh.id, { text: 'hello' })).status, 'accepted');
-  await waitFor(() => existsSync(own) && readFileSync(own, 'utf8').includes(fresh.id), { label: 'new store written' });
-  await manager.dispose();
-  assert.equal(readFileSync(legacy, 'utf8'), legacyBody, 'the legacy file is byte-for-byte unchanged');
-  // A restart reads the Workstream-owned file, not the legacy one.
-  const { manager: again } = mockManager(t, {
-    storageFile: () => own, legacyStorageFile: () => legacy, workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_default01',
-  });
-  assert.ok(again.list().some((s) => s.id === fresh.id));
-  assert.ok(again.list().every((s) => s.workstreamId === 'ws_default01'));
-  assert.equal(readFileSync(legacy, 'utf8'), legacyBody);
 });
 
-test('retired rollback preference cannot turn an Orchestrator into a lobby', async (t) => {
-  const { manager, launches } = mockManager(t, { workstreamsEnabled: () => false });
+test('an Orchestrator never becomes a Swarm lobby', async (t) => {
+  const { manager, launches } = mockManager(t);
   const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_toggle01', sessionRole: 'orchestrator' });
   assert.deepEqual([launches.at(-1).workstreamId, launches.at(-1).swarmLobby], ['ws_toggle01', undefined]);
   assert.equal((await manager.setSwarm(session.id, 'sw_fallback')).ok, false);
@@ -518,7 +484,6 @@ test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle
   };
   const manager = new AgentSessionManager({
     launch: (_sid, _cwd, events) => { driverEvents = events; return fakeDriver; },
-    workstreamsEnabled: () => true,
     workstreamInstructions: () => 'orchestrator rules',
     onSessionIdle: () => { idleSignals += 1; },
   });

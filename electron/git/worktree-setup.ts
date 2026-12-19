@@ -1,15 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import type { AppState } from '../persistence/sqlite/client.js';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { augmentedPath } from '../bin-resolve.js';
 import { PendingTasks } from '../shared/pending-tasks.js';
 import { z } from 'zod';
 import { killProcessTree, markProcessGroupLeader, SPAWN_AGENT_PROCESS_GROUP } from '../agent-drivers/process-tree.js';
-import { writeFileAtomically } from '../persistence/atomic-file-publication.js';
 import { FULL_GIT_OID, runGitCommand } from './git-exec.js';
 
 export const setupCommand = z.string().trim().max(2048).regex(/^[^\x00-\x1f\x7f]*$/);
@@ -87,31 +85,20 @@ export class WorktreeSetup {
     this.controller.abort();
     return this.operations.settled();
   }
-  constructor(private directory: string | AppState, private prompt: Prompt) {}
+  constructor(private db: AppState, private prompt: Prompt) {}
 
   private dbOp<T>(work: () => Promise<T>): Promise<T> {
     if (this.controller.signal.aborted) return Promise.reject(new Error('应用正在退出'));
     return this.operations.track(work());
   }
 
-  private async file(commonDir: string) {
-    const canonical = await realpath(commonDir);
-    if (typeof this.directory !== 'string') return canonical;
-    const key = createHash('sha256').update(canonical).digest('hex');
-    return join(this.directory, key + '.json');
+  private file(commonDir: string) {
+    return realpath(commonDir);
   }
 
   private async load(file: string) {
-    if (typeof this.directory !== 'string') {
-      const db = this.directory;
-      const value = await this.dbOp(() => db.readSetup(file));
-      return value && config.parse(value);
-    }
-    try { return config.parse(JSON.parse(readFileSync(file, 'utf8'))); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw new Error('无法读取本机工作树初始化配置，请重新保存。');
-    }
+    const value = await this.dbOp(() => this.db.readSetup(file));
+    return value && config.parse(value);
   }
 
   async command(commonDir: string) {
@@ -125,10 +112,7 @@ export class WorktreeSetup {
   private async saveCommand(commonDir: string, value: string) {
     const file = await this.file(commonDir);
     const command = setupCommand.parse(value);
-    if (typeof this.directory !== 'string') return this.directory.saveSetup({ commonDir: file, command, revision: randomUUID() });
-    if (!command) return rm(file, { force: true });
-    await mkdir(dirname(file), { recursive: true });
-    writeFileAtomically(file, JSON.stringify({ command, trustedHead: null, revision: randomUUID() }), { mode: 0o600 });
+    return this.db.saveSetup({ commonDir: file, command, revision: randomUUID() });
   }
 
   prepare(commonDir: string, cwd: string) {
@@ -163,14 +147,9 @@ export class WorktreeSetup {
           .then(async (allowed) => {
             if (allowed) {
               await current();
-              if (typeof this.directory === 'string') {
-                writeFileAtomically(file, JSON.stringify({ ...saved, trustedHead: head }), { mode: 0o600 });
-              } else {
-                const db = this.directory;
-                const rev = saved.revision;
-                if (!rev) throw new Error('初始化设置已改变');
-                await this.dbOp(() => db.trustSetup({ commonDir: file, revision: rev, head }));
-              }
+              const rev = saved.revision;
+              if (!rev) throw new Error('初始化设置已改变');
+              await this.dbOp(() => this.db.trustSetup({ commonDir: file, revision: rev, head }));
             }
             return allowed;
           })

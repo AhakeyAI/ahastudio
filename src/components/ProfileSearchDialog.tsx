@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Database, Search } from 'lucide-react';
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input } from './ui';
 import type { ProfileSearchResult, ProfileUsage } from '../types';
+import { ProfileBackupSection } from './ProfileBackupSection';
 import './profile-search.css';
 
 const labels = {
@@ -76,7 +77,7 @@ export function ProfileSearchDialog({ onClose }: { onClose(): void }) {
     <DialogContent size="lg" className="profile-search">
       <DialogHeader>
         <DialogTitle>全局搜索</DialogTitle>
-        <DialogDescription>搜索当前个人空间内的消息、任务、看板、记忆和共享文档。多个词需同时匹配。</DialogDescription>
+        <DialogDescription>搜索当前个人空间内的消息、任务、看板、记忆和共享文档。多个词需同时匹配。“存储”里可以备份、恢复工作区。</DialogDescription>
       </DialogHeader>
       <div className="profile-search-bar">
         <Search size={16} aria-hidden />
@@ -93,6 +94,7 @@ export function ProfileSearchDialog({ onClose }: { onClose(): void }) {
         <Button size="sm" variant="outline" disabled={busy} onClick={() => maintain('clear-cache')}>清理模型缓存</Button>
         <Button size="sm" variant="secondary" disabled={busy || usage.rebuilding} onClick={() => maintain('rebuild')}>重建索引</Button>
       </section>}
+      {storage && <ProfileBackupSection />}
       {results && <div className="profile-search-list" aria-live="polite">
         <span>{results.hits.length === 50 ? '显示前 50 条' : results.hits.length ? `找到 ${results.hits.length} 条` : '没有匹配的内容'}
           {results.truncated && ' · 已达候选上限，请增加关键词'}</span>

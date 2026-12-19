@@ -16,7 +16,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `src/lib/session-turn-model.ts`, `src/lib/session-work-log-model.ts`, `src/lib/session-file-link-checker.ts` (live turn activity and status helpers, live reasoning disclosure, semantic tool-run summaries, and batched file-link existence adapted from `src/shared/native-chat/**`)
   - `src/hooks/useSharedNow.ts` (visibility-gated shared second clock adapted from `use-native-chat-elapsed-seconds.ts`)
   - `src/components/agent-session/session-disclosure-store.tsx`, `useSessionPacedText.ts`, `SessionPacedMarkdown.tsx`, `SessionTurnChrome.tsx`, `SessionTurnView.tsx`, `SessionMarkdown.tsx`, `SessionCode.tsx`, `SessionWorkLog.tsx`, `src/components/AgentSessionView.tsx`, `src/components/agent-session-view.css` (paced streaming text reveal, word-fade settling, inline workspace file path references, streaming bounded reasoning disclosure, semantic tool runs, file target pills, notice cards, and restrained assistant controls adapted from `src/renderer/src/components/native-chat/**` and `comment-markdown/**`)
-  - `electron/persistence/atomic-file-publication.ts`, `atomic-snapshot-writer.ts`, `durable-file-write.ts`, `permission-errors.ts`
+  - `electron/persistence/atomic-file-publication.ts`, `durable-file-write.ts`, `permission-errors.ts`
   - `electron/terminal-daemon/emulation/*`, `electron/terminal-daemon/protocol/terminal-modes.ts`, `electron/terminal-daemon/protocol/terminal-snapshot.ts`, `electron/terminal-daemon/windows-conpty-warmup.ts`
   - `electron/shell-integration/bash-prompt-command-composition.ts`, `electron/shell-integration/powershell-bootstrap.ts`
   - `electron/ipc/launchable-file-type.ts`, `electron/ipc/linked-file-inspection.ts`

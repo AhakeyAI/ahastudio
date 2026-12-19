@@ -2,15 +2,15 @@
 // persisted canvas colors used as the native backgroundColor (no white/black flash on start).
 
 import { BrowserWindow, ipcMain, nativeTheme, type IpcMainInvokeEvent } from 'electron';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeCanvasColors, resolveCanvasBackground, type CanvasColors } from '../window-chrome.js';
 
 const CANVAS_FILE = 'window-canvas.json';
 
-export function readSavedCanvasColors(userDataDir: string): CanvasColors | null {
+export function readSavedCanvasColors(bootstrapDir: string): CanvasColors | null {
   try {
-    const file = join(userDataDir, CANVAS_FILE);
+    const file = join(bootstrapDir, CANVAS_FILE);
     if (!existsSync(file)) return null;
     return normalizeCanvasColors(JSON.parse(readFileSync(file, 'utf8')));
   } catch {
@@ -20,11 +20,12 @@ export function readSavedCanvasColors(userDataDir: string): CanvasColors | null 
 
 export interface WindowControlsDeps {
   mainWindow: () => BrowserWindow | null;
-  userDataDir: () => string;
+  /** The Profile's `bootstrap/`: small first-frame caches that may be discarded. */
+  bootstrapDir: () => string;
 }
 
 export function registerWindowControlsIpc(deps: WindowControlsDeps): { canvasColor: (dark: boolean) => string; attach: (win: BrowserWindow) => void } {
-  let saved = readSavedCanvasColors(deps.userDataDir());
+  let saved = readSavedCanvasColors(deps.bootstrapDir());
 
   // Only the main window's own renderer may drive its frame.
   const ownWindow = (event: IpcMainInvokeEvent): BrowserWindow | null => {
@@ -61,7 +62,8 @@ export function registerWindowControlsIpc(deps: WindowControlsDeps): { canvasCol
     if (!colors) return { ok: false, error: 'invalid canvas colors' };
     saved = colors;
     try {
-      writeFileSync(join(deps.userDataDir(), CANVAS_FILE), JSON.stringify(colors), 'utf8');
+      mkdirSync(deps.bootstrapDir(), { recursive: true });
+      writeFileSync(join(deps.bootstrapDir(), CANVAS_FILE), JSON.stringify(colors), 'utf8');
     } catch (error) {
       console.warn('[window-chrome] could not persist canvas colors:', error);
     }

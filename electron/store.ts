@@ -1,13 +1,5 @@
-import { app, safeStorage } from 'electron';
+import { safeStorage } from 'electron';
 import type { AppState } from './persistence/sqlite/client.js';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
-import { durableWriteTempPath, writeFileDurableSync } from './persistence/durable-file-write.js';
-import { migrateSettings, type LegacySettings } from './settings-migration.js';
 import {
   normalizeOrchestrationSettings,
   type OrchestrationSettings,
@@ -86,10 +78,6 @@ export async function installSettings(db: AppState): Promise<boolean> {
 
 export function settingsSettled() { return pending; }
 
-function settingsFilePath(): string {
-  return join(app.getPath('userData'), 'settings.json');
-}
-
 function requireEncryption() {
   if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text')) {
     throw new Error('Settings encryption is unavailable');
@@ -125,12 +113,8 @@ function decodeLoadedSettings(raw: Settings): Settings {
   return out;
 }
 
-function encodeSettingsForDisk(settings: LegacySettings): LegacySettings {
+function encodeSettingsForDisk(settings: Settings): Settings {
   const disk = { ...settings };
-  if (disk.anthropicApiKey) {
-    disk.anthropicApiKeyEncrypted = encryptString(disk.anthropicApiKey);
-    delete disk.anthropicApiKey;
-  }
   // patchedSettings invalidates ciphertext only for credentials the caller changed.
   if (!disk.voicePolishApiKeyEncrypted && disk.voicePolishApiKey) {
     disk.voicePolishApiKeyEncrypted = encryptString(disk.voicePolishApiKey);
@@ -144,58 +128,9 @@ function encodeSettingsForDisk(settings: LegacySettings): LegacySettings {
   return disk;
 }
 
-function writeSettingsFile(file: string, settings: LegacySettings): void {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileDurableSync(durableWriteTempPath(file), file, JSON.stringify(settings, null, 2), 0o600);
-}
-
-function protectLegacyBackup(file: string, original?: LegacySettings): void {
-  const backup = `${file}.v1.bak`;
-  const existing = existsSync(backup);
-  let legacy: LegacySettings | undefined = original;
-  if (existing) {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(backup, 'utf8'));
-      legacy = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? parsed as LegacySettings
-        : undefined;
-    } catch (error) {
-      console.warn('[settings] failed to read legacy backup; leaving it untouched:', error);
-      return;
-    }
-  }
-  if (!legacy || (existing && !legacy.anthropicApiKey && !legacy.voicePolishApiKey && !legacy.xfyunAsr)) return;
-  try {
-    writeSettingsFile(backup, encodeSettingsForDisk(legacy));
-  } catch (error) {
-    if (!existing) throw error;
-    console.warn('[settings] could not protect existing legacy backup:', error);
-  }
-}
-
+/** Defaults until the Profile's app-state.db is open; the SQLite Profile is the only settings store. */
 export function getSettings(): Settings {
-  if (cachedSettings) return cachedSettings;
-  const file = settingsFilePath();
-  if (!existsSync(file)) {
-    protectLegacyBackup(file);
-    cachedSettings = { schemaVersion: 2 };
-    return cachedSettings;
-  }
-
-  const raw = JSON.parse(readFileSync(file, 'utf8')) as LegacySettings;
-  const migration = migrateSettings(raw ?? {});
-  if (migration.settings.orchestration !== undefined) {
-    migration.settings.orchestration = normalizeOrchestrationSettings(migration.settings.orchestration);
-  }
-  const loadedPermissions = (migration.settings as Settings).agentPermissions;
-  if (loadedPermissions !== undefined) {
-    (migration.settings as Settings).agentPermissions = normalizeAgentPermissionsSettings(loadedPermissions);
-  }
-  protectLegacyBackup(file, migration.changed ? raw : undefined);
-  if (migration.changed) {
-    writeSettingsFile(file, encodeSettingsForDisk(migration.settings));
-  }
-  cachedSettings = decodeLoadedSettings(migration.settings);
+  cachedSettings ??= { schemaVersion: 2 };
   return cachedSettings;
 }
 
@@ -221,12 +156,7 @@ function patchedSettings(patch: Partial<Settings>): Settings {
 export function updateSettings(update: Partial<Settings> | ((current: Settings) => Partial<Settings>)) {
   const nextSettings = () => patchedSettings(typeof update === 'function' ? update(getSettings()) : update);
   const db = database;
-  if (!db) {
-    const next = nextSettings();
-    writeSettingsFile(settingsFilePath(), encodeSettingsForDisk(next));
-    cachedSettings = next;
-    return next;
-  }
+  if (!db) return Promise.reject(new Error('Settings storage is not open'));
   const run = pending.then(async () => {
     const next = nextSettings();
     const { voicePolishApiKeyEncrypted, xfyunAsrEncrypted, ...document } = encodeSettingsForDisk(next);

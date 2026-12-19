@@ -229,30 +229,6 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('unbind-repo', z.object({ workstreamId, repoId: z.string().min(1).max(120) }).strict(), (input) => ({
     removed: service.store.unbindRepo(input.workstreamId, input.repoId),
   }));
-  // D1: read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」 (the old data stays as it is).
-  secure('import-legacy', z.object({ directories: z.array(absolutePath).max(50) }).strict(), async (input) => {
-    const defaultId = service.store.getDefaultWorkstreamId();
-    const ws = defaultId ? service.store.getWorkstream(defaultId) : undefined;
-    if (!ws) throw new WorkstreamError('not_found', '默认的「未分类 Workstream」不存在。');
-    const imported: string[] = [];
-    const skipped: string[] = [];
-    for (const path of input.directories) {
-      const repo = host.resolveRepo ? await host.resolveRepo(path).catch(() => null) : { rootPath: path, defaultBranch: 'main' };
-      const bound = service.store.getWorkstream(ws.id)!.repos;
-      const same = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
-      if (!repo || bound.some((r) => same(r.rootPath, repo.rootPath))) {
-        skipped.push(path);
-        continue;
-      }
-      try {
-        service.store.bindRepo(ws.id, { rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
-        imported.push(repo.rootPath);
-      } catch {
-        skipped.push(path);
-      }
-    }
-    return { workstreamId: ws.id, imported, skipped };
-  });
   secure('ensure-orchestrator', z.object({ workstreamId }).strict(), async (input) => {
     // Starting the Orchestrator CLI is a side effect: refused on a read-only Workstream (I10).
     writable(input.workstreamId);

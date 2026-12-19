@@ -15,7 +15,7 @@ const data = join(dir,'data');
 try {
   for (const folder of [home,data]) mkdirSync(folder, { mode: 0o700 });
   for (const name of ['dist-electron','dist']) cpSync(join(root,name),join(dir,name), { recursive:true });
-  const p = await openProfile(join(data,'sqlite-preview','profiles','default'));
+  const p = await openProfile(join(data,'profiles','default'));
   try {
     await p.orchestration.createTask({ workstreamId:'ws_default', title:'修复数据库迁移失败', at: 1 });
   } finally { await p.close(); }
@@ -114,5 +114,13 @@ async function exercise(enterText) {
   await wait(() => document.querySelector('.profile-search-list article')?.innerText.includes('修复数据库迁移失败'));
   const api = window.vibeMeet.profileSearch;
   if ((await api.query('数据库')).value?.hits.length !== 1) throw new Error('query after rebuild failed');
-  return (await api.usage()).value;
+  const usage = (await api.usage()).value;
+  // P6 entry points: whole-group backup and the unknown-outcome review list.
+  const section = label => document.querySelector(`section[aria-label="${label}"]`)?.innerText ?? '';
+  await wait(() => section('待确认的外部调用').includes('没有待确认的调用'));
+  await wait(() => section('备份与恢复').includes('还没有备份'));
+  await click('立即备份');
+  await wait(() => section('备份与恢复').includes('备份完成'));
+  await wait(() => document.querySelectorAll('section[aria-label="备份与恢复"] li').length === 1 && section('备份与恢复').includes('完整'));
+  return usage;
 }

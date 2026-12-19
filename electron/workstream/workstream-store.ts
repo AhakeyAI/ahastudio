@@ -4,7 +4,7 @@ import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-c
 import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
-import type { SnapshotPersistenceHealth } from '../persistence/versioned-snapshot-repository.js';
+import type { PersistenceHealth } from '../persistence/persistence-health.js';
 import type { AgentInput, AgentPatch, BoardEventRecord, BoardInput, OrchestrationState, RuntimeEdit, WorkstreamPatch } from '../persistence/sqlite/client.js';
 import { newProjectGitDeliveryConfig, type GitDeliveryCeiling, type GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
 import {
@@ -367,7 +367,7 @@ export class WorkstreamStore {
     this.submit();
     await this.tail.catch(() => undefined);
   }
-  getPersistenceHealth(): SnapshotPersistenceHealth | null {
+  getPersistenceHealth(): PersistenceHealth | null {
     if (this.failed) {
       return { status: 'write_failed', detail: this.failed.message, supportedVersion: 1, since: this.failedAt };
     }

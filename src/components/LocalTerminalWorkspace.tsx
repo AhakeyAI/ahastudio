@@ -77,12 +77,6 @@ import { gitDeliveryClient } from '../lib/git-delivery-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
-  LEGACY_DIRECTORIES_KEY,
-  LEGACY_IMPORT_MARKER_KEY,
-  legacyImportBatches,
-  planLegacyImport,
-  readLegacyDirectories,
-  shouldAutoAttemptLegacyImport,
   workstreamFolders,
   workstreamLifecycleActions,
 } from '../lib/workstream-ui-model';
@@ -930,65 +924,6 @@ export function LocalTerminalWorkspace({
   const consumeBrainRequest = useCallback((nonce: number) => setBrainRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
   const closeRightPanel = useCallback(() => toggleRightPanel(false), [toggleRightPanel]);
 
-  // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
-  // (D1 / I10): automatic import tries at most once per launch to avoid high-frequency IPC retry loops;
-  // on failure a manual retry entry is shown in the sidebar.
-  const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
-  const legacyImporting = useRef(false);
-  const legacyImportAttempted = useRef(false);
-  const [legacyImportError, setLegacyImportError] = useState<string | null>(null);
-  const [legacyImportBusy, setLegacyImportBusy] = useState(false);
-
-  const runLegacyImport = useCallback(async (target: NonNullable<typeof defaultWorkstream>) => {
-    if (legacyImporting.current || workstreamSnapshot?.readOnly) return;
-    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), target);
-    if (!pending.length) {
-      localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-      setLegacyImportError(null);
-      return;
-    }
-    legacyImporting.current = true;
-    setLegacyImportBusy(true);
-    setLegacyImportError(null);
-    let anySucceeded = false;
-    let firstError: string | null = null;
-    try {
-      for (const batch of legacyImportBatches(pending)) {
-        const res = await getWorkstreamTransport().importLegacy({ directories: batch });
-        if (res.ok) {
-          anySucceeded = true;
-        } else {
-          firstError = res.error || '导入旧项目目录失败';
-          break;
-        }
-      }
-      if (!firstError) {
-        localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-        setLegacyImportError(null);
-      } else {
-        setLegacyImportError(firstError);
-      }
-      if (anySucceeded) void workstreamClient.refresh();
-    } catch (error) {
-      setLegacyImportError(error instanceof Error ? error.message : String(error));
-    } finally {
-      legacyImporting.current = false;
-      setLegacyImportBusy(false);
-    }
-  }, [workstreamSnapshot?.readOnly]);
-
-  useEffect(() => {
-    if (!shouldAutoAttemptLegacyImport({
-      hasDefaultWorkstream: Boolean(defaultWorkstream),
-      readOnly: Boolean(workstreamSnapshot?.readOnly),
-      inFlight: legacyImporting.current,
-      attemptedThisLaunch: legacyImportAttempted.current,
-      markerPresent: Boolean(localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)),
-    })) return;
-    legacyImportAttempted.current = true;
-    void runLegacyImport(defaultWorkstream!);
-  }, [defaultWorkstream, workstreamSnapshot?.readOnly, runLegacyImport]);
-
   const openOrchestratorSession = (sessionId: string, orchestratorCwd: string, cliId?: string, workstreamId?: string) => {
     const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
     // The tab icon is the Orchestrator's real driver, not a Codex default. Callers often just
@@ -1714,13 +1649,6 @@ export function LocalTerminalWorkspace({
           }}
           archivedWindows={archivedWindows}
           windowActions={sidebarWindowActions}
-          legacyImport={{
-            error: legacyImportError,
-            busy: legacyImportBusy,
-            visible: Boolean(defaultWorkstream && !workstreamSnapshot?.readOnly),
-            onRetry: () => { if (defaultWorkstream) void runLegacyImport(defaultWorkstream); },
-            onDismiss: () => setLegacyImportError(null),
-          }}
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
         />

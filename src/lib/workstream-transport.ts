@@ -48,7 +48,6 @@ export interface WorkstreamTransport {
   deleteWorkstream(input: { workstreamId: string; force?: boolean }): Promise<WorkstreamDeleteResult>;
   bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
   unbindRepo(input: { workstreamId: string; repoId: string }): Promise<TransportResult<{ removed: boolean }>>;
-  importLegacy(input: { directories: string[] }): Promise<TransportResult<{ workstreamId: string; imported: string[]; skipped: string[] }>>;
   ensureOrchestrator(input: { workstreamId: string }): Promise<TransportResult<{ sessionId: string }>>;
 
   // Conversation, tasks and decisions
@@ -119,7 +118,6 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   deleteWorkstream: via('deleteWorkstream') as WorkstreamTransport['deleteWorkstream'],
   bindRepo: via('bindRepo'),
   unbindRepo: via('unbindRepo'),
-  importLegacy: via('importLegacy'),
   ensureOrchestrator: via('ensureOrchestrator'),
   sendToAgent: via('sendToAgent'),
   interruptAgent: via('interruptAgent'),

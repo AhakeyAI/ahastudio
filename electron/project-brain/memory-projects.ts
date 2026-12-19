@@ -1,16 +1,14 @@
 // Binds a checkout to its project memory by the Git common directory, so every worktree of a
-// repository shares one MEMORY.md. SQLite bindings are isolated from the file-backed registry.
+// repository shares one MEMORY.md. Bindings live in the Profile's app-state.db.
 import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
-import { join } from 'node:path'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
 import { PendingTasks } from '../shared/pending-tasks.js'
-import { BrainSnapshot } from './snapshot.js'
 import type { AppState } from '../persistence/sqlite/client.js'
 
 const registry = z.object({
-  version: z.literal(1), revision: z.int().nonnegative(), isolated: z.boolean().default(false),
+  version: z.literal(1), revision: z.int().nonnegative(),
   projects: z.array(z.object({
     projectId: z.uuid(), commonDir: z.string().min(1), identity: z.string().min(1), lastActive: z.int().nonnegative(),
   }).passthrough()),
@@ -27,9 +25,8 @@ export function projectLocation(directory: string): Location | null {
   } catch { return null }
 }
 
-function decodeRegistry(raw: unknown, backup: boolean): Registry {
+function decodeRegistry(raw: unknown): Registry {
   const data = registry.parse(raw)
-  data.isolated ||= backup
   for (const key of ['projectId', 'identity', 'commonDir'] as const) {
     if (new Set(data.projects.map(p => p[key])).size !== data.projects.length) throw new Error('memory_duplicate_binding')
   }
@@ -38,38 +35,28 @@ function decodeRegistry(raw: unknown, backup: boolean): Registry {
 
 export class MemoryProjects {
   private readonly bindings = new PendingTasks()
-  private readonly db: { data: Registry; locked: boolean; write: (value: Registry, project: Registry['projects'][number]) => void | Promise<void> }
   private pending = Promise.resolve()
 
-  constructor(root: string, private readonly clock: () => number = Date.now, sql?: { db: AppState; data: Registry }) {
-    if (sql) {
-      this.db = { data: sql.data, locked: false, write: async (next, project) => {
-        await sql.db.saveProject(project)
-        this.db.data = next
-      } }
-    } else {
-      const file = new BrainSnapshot<Registry>(join(root, 'projects.json'),
-        { version: 1, revision: 0, projects: [], isolated: false }, decodeRegistry)
-      this.db = { get data() { return file.data }, get locked() { return file.locked }, write: next => file.write(next) }
-    }
-  }
+  private constructor(private readonly db: AppState, private data: Registry, private readonly clock: () => number) {}
 
   settled() { return this.bindings.settled() }
 
-  static async open(db: AppState) {
-    const data = decodeRegistry({ version: 1, revision: 0, projects: await db.projects() }, false)
-    return new MemoryProjects('', Date.now, { db, data })
+  static async open(db: AppState, clock: () => number = Date.now) {
+    const data = decodeRegistry({ version: 1, revision: 0, projects: await db.projects() })
+    return new MemoryProjects(db, data, clock)
   }
 
-  /** Writable only when the registry was read cleanly (not from a backup, not from a newer build). */
-  get ready() { return !this.db.locked && !this.db.data.isolated }
+  private async write(next: Registry, project: Registry['projects'][number]) {
+    await this.db.saveProject(project)
+    this.data = next
+  }
 
   list() {
-    return this.db.data.projects.map(({ projectId, commonDir, lastActive }) => ({ projectId, commonDir, lastActive }))
+    return this.data.projects.map(({ projectId, commonDir, lastActive }) => ({ projectId, commonDir, lastActive }))
   }
 
   commonDir(projectId: string) {
-    return this.db.data.projects.find(p => p.projectId === projectId)?.commonDir ?? null
+    return this.data.projects.find(p => p.projectId === projectId)?.commonDir ?? null
   }
 
   /** The project of `cwd`'s repository; registered on first use unless `register` is false. */
@@ -88,23 +75,23 @@ export class MemoryProjects {
   }
 
   private async register(target: Location, register: boolean) {
-    const { projects, revision } = this.db.data
+    const { projects, revision } = this.data
     const existing = projects.find(p => p.commonDir === target.commonDir || p.identity === target.identity)
     if (existing) {
       if (existing.commonDir !== target.commonDir || existing.identity !== target.identity) return null
       const now = this.clock()
-      if (register && this.ready && now - existing.lastActive >= 60_000) {
+      if (register && now - existing.lastActive >= 60_000) {
         try {
           const updated = { ...existing, lastActive: now }
-          await this.db.write({ ...this.db.data, revision: revision + 1, projects: projects.map(p => p === existing ? updated : p) }, updated)
+          await this.write({ ...this.data, revision: revision + 1, projects: projects.map(p => p === existing ? updated : p) }, updated)
         } catch { /* Activity stamps are best effort. */ }
       }
       return existing.projectId
     }
-    if (!register || !this.ready) return null
+    if (!register) return null
     const projectId = randomUUID()
     const project = { ...target, projectId, lastActive: this.clock() }
-    await this.db.write({ ...this.db.data, revision: revision + 1, projects: [...projects, project] }, project)
+    await this.write({ ...this.data, revision: revision + 1, projects: [...projects, project] }, project)
     return projectId
   }
 }

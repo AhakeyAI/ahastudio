@@ -11,30 +11,6 @@ const { outputText } = ts.transpileModule(source, {
 });
 const { applyWorkerTimelinePatch: merge } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
-test('saving reuses only unchanged archives, keeps metadata fresh and drops excluded sessions', async t => {
-  const manager = new AgentSessionManager({});
-  const save = () => JSON.parse(manager.serialize()).sessions;
-  const add = id => manager.track({ id, provider: 'codex', providerSessionId: id, createdAt: Number(id) });
-  const a = add('1');
-  const b = add('2');
-  const countA = t.mock.method(a.timeline, 'archive').mock;
-  const countB = t.mock.method(b.timeline, 'archive').mock;
-  save();
-  await manager.rename('1', 'updated');
-  assert.equal(save().find(session => session.id === '1').title, 'updated');
-  assert.equal(countA.callCount(), 1);
-  a.timeline.beginTurn({ dispatchId: 'd', prompt: 'hello' });
-  assert.equal(save().find(session => session.id === '1').timeline.turns[0].prompt, 'hello');
-  assert.equal(countA.callCount(), 2);
-  assert.equal(countB.callCount(), 1);
-  b.timeline.setMeta({ alive: false });
-  assert.equal(save().find(session => session.id === '2').timeline.alive, false);
-  assert.equal(countB.callCount(), 2);
-  manager.sessions.delete('2');
-  assert.equal(save().length, 1);
-  assert.equal(manager.archives.has(b.timeline), false);
-});
-
 function stream(t) {
   let snapshot = null;
   let last;

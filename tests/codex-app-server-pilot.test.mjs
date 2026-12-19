@@ -9,6 +9,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
 import { CodexAppServerPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 
@@ -175,24 +176,18 @@ test('an older Codex without approveGuardianDeniedAction refuses the approval ho
   assert.ok(info(session.id).autoReviewDenial, 'the denial stays visible');
 });
 
-test('saved legacy sessions migrate to the 5-choice state on load', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'codex-permission-load-'));
-  const file = join(dir, 'agent-sessions.json');
-  const timeline = { workerHandle: 'x', providerSessionId: 't', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0, turns: [] };
+test('stored sessions with only a policy tier load as the 5-choice state', async (t) => {
+  const store = await sessionHistory();
   const entry = (n, extra) => ({
     id: `agent-session-00000000-0000-0000-0000-00000000000${n}`, title: 'x', cwd, model: null, effort: null, network: false,
-    providerSessionId: `t${n}`, createdAt: n, timeline, ...extra,
+    providerSessionId: `t${n}`, createdAt: n, ...extra,
   });
-  const { writeFileSync } = await import('node:fs');
-  writeFileSync(file, JSON.stringify({ version: 1, sessions: [
+  await store.seed([
     entry(1, { policy: 'read-only' }), entry(2, { policy: 'workspace-write' }), entry(3, { policy: 'full-auto' }),
     entry(4, { policy: 'workspace-write', permission: S('auto') }), entry(5, { provider: 'pi', policy: 'workspace-write' }),
-  ] }));
-  const manager = new AgentSessionManager({ launch: () => { throw new Error('not launched'); }, storageFile: () => file });
-  t.after(() => {
-    manager.dispose();
-    rmSync(dir, { force: true, recursive: true });
-  });
+  ]);
+  const manager = new AgentSessionManager({ launch: () => { throw new Error('not launched'); }, ...await store.start() });
+  t.after(() => manager.dispose());
   const byId = Object.fromEntries(manager.list().map((session) => [session.id.at(-1), [session.permission, session.policy]]));
   assert.deepEqual(byId, {
     1: [S('ask', true), 'read-only'],

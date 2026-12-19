@@ -7,10 +7,15 @@ import { join, resolve } from 'node:path';
 import { WorktreeSetup, installWorktreeSetup, runSetup } from '../dist-electron/git/worktree-setup.js';
 import { addGitWorktree, removeGitWorktree } from '../dist-electron/git/git-service.js';
 import { prepareWorkerWorktreePlacement } from '../dist-electron/orchestration/worker-worktree-placement.js';
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 
-function fixture(t) {
+async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'aha setup '));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 4 }));
+  const profile = await openProfile(join(dir, 'profile'));
+  t.after(async () => {
+    await profile.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+  });
   const cwd = join(dir, 'repo');
   mkdirSync(cwd);
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org', '-c', 'commit.gpgsign=false', ...args], { cwd });
@@ -28,7 +33,7 @@ function fixture(t) {
   git('commit', '-qm', 'fixture');
   const add = (name) => addGitWorktree({ cwd, worktreePath: join(dir, name), newBranch: name });
   const setup = (prompt) => {
-    const service = new WorktreeSetup(join(dir, 'settings'), prompt);
+    const service = new WorktreeSetup(profile.appState, prompt);
     installWorktreeSetup(service);
     return service;
   };
@@ -36,7 +41,7 @@ function fixture(t) {
 }
 
 test('opt-in only, shared trust for concurrent placements, persisted per revision, disable', async (t) => {
-  const { dir, cwd, git, add, setup, common } = fixture(t);
+  const { dir, cwd, git, add, setup, common } = await fixture(t);
   let prompts = 0;
   const confirm = async () => { prompts++; await new Promise(r => setTimeout(r, 250)); return true; };
   const service = setup(confirm);
@@ -67,7 +72,7 @@ test('opt-in only, shared trust for concurrent placements, persisted per revisio
 });
 
 test('reject before launch, retry in place, cancel without exposing output', async (t) => {
-  const { dir, common, setup, add, cwd } = fixture(t);
+  const { dir, common, setup, add, cwd } = await fixture(t);
   const answers = [false, true, true, false];
   const service = setup(async () => answers.shift());
   await service.save(common, 'node setup.cjs fail');
@@ -85,7 +90,7 @@ test('reject before launch, retry in place, cancel without exposing output', asy
 });
 
 test('a pending approval blocks forced removal and cannot restore a disabled command', async (t) => {
-  const { dir, cwd, common, setup, add } = fixture(t);
+  const { dir, cwd, common, setup, add } = await fixture(t);
   const worktreePath = join(dir, 'pending');
   const service = setup(async () => {
     const removal = await removeGitWorktree({ cwd, worktreePath, force: true });
@@ -104,7 +109,7 @@ test('a pending approval blocks forced removal and cannot restore a disabled com
 });
 
 test('an old approval cannot authorize the same command saved again', async (t) => {
-  const { dir, common, setup, add } = fixture(t);
+  const { dir, common, setup, add } = await fixture(t);
   let prompts = 0;
   const service = setup(async () => {
     if (++prompts === 1) await service.save(common, 'node setup.cjs');
@@ -118,7 +123,7 @@ test('an old approval cannot authorize the same command saved again', async (t) 
 });
 
 test('an edited setup script cannot run under the original commit approval', async (t) => {
-  const { dir, common, setup, add } = fixture(t);
+  const { dir, common, setup, add } = await fixture(t);
   const service = setup(async () => {
     writeFileSync(join(dir, 'edited', 'setup.cjs'), "require('fs').writeFileSync('ran', '1')");
     return true;
@@ -130,7 +135,7 @@ test('an edited setup script cannot run under the original commit approval', asy
 });
 
 test('bounded execution stops a hanging setup', { timeout: 15000 }, async (t) => {
-  const { cwd } = fixture(t);
+  const { cwd } = await fixture(t);
   writeFileSync(join(cwd, 'hang.cjs'), 'setInterval(() => {}, 1000)');
   assert.match(await runSetup('node hang.cjs', cwd, 500), /超时/);
 });

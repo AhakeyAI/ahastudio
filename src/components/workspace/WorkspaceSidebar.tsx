@@ -140,13 +140,6 @@ export interface WorkspaceSidebarProps {
     onNotify: (message: string) => void;
     activeSessionId: string | undefined;
   };
-  legacyImport: {
-    error: string | null;
-    busy: boolean;
-    visible: boolean;
-    onRetry: () => void;
-    onDismiss: () => void;
-  };
   /** Bottom-left utility bar (settings and voice controls). */
   footer?: ReactNode;
   /** Archived standalone conversations / terminals, listed in the collapsible 「已归档」 section. */
@@ -162,7 +155,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
-    sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
+    sidebarWidth, resizeTarget, onCommitWidth, switcher, footer,
     archivedWindows = [], windowActions, activity,
   } = props;
   const [query, setQuery] = useState('');
@@ -268,17 +261,6 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         activeSessionId={switcher.activeSessionId}
         query={query}
       />
-      {legacyImport.visible && legacyImport.error && (
-        <div className="ws-ui ws-legacy-retry" role="status">
-          <span title={legacyImport.error}>旧目录导入失败：{legacyImport.error}</span>
-          <div className="ws-legacy-retry-actions">
-            <button type="button" className="ws-btn" disabled={legacyImport.busy} onClick={legacyImport.onRetry}>
-              {legacyImport.busy ? '重试中…' : '重试导入'}
-            </button>
-            <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={legacyImport.onDismiss}>忽略</button>
-          </div>
-        </div>
-      )}
       <div className="terminal-directory-heading">
         <span>项目</span>
         <TipButton label="添加项目目录" onClick={onAddFolder}>

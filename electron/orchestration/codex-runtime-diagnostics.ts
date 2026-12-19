@@ -129,7 +129,7 @@ export async function inspectCodexRuntime(cwd: string, probe: boolean, launch: (
   return report;
 }
 
-export function resolveRuntimeCwd(store: WorkspaceStateStore, home: string): string {
+export function resolveRuntimeCwd(store: Pick<WorkspaceStateStore, 'read'>, home: string): string {
   try {
     const state = store.read();
     const windows = Array.isArray(state?.windows) ? state.windows : [];

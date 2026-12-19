@@ -6,17 +6,22 @@ import { z } from 'zod';
 import { publishFileDurableSync, writeFileDurableSync } from '../durable-file-write.js';
 import { grantDirAcl } from '../windows-directory-acl.js';
 import { StorageError } from './errors.js';
+import { descriptorTemp, kinds, lockName, upgradeDirName, uuidPattern as uuid, type Kind } from './layout.js';
 
-export const kinds = ['app-state', 'runtime'] as const;
-export type Kind = typeof kinds[number];
+export { descriptorTemp, kinds, lockName, upgradeDirName, type Kind };
 export const file = (dir: string, kind: Kind) => join(dir, `${kind}.db`);
-export const lockName = '.profile.lock.db';
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
 const hashes = z.strictObject({ app: sha, runtime: sha, profile: sha });
 const identity = { profileId: z.uuid(), ids: z.strictObject({ 'app-state': z.uuid(), runtime: z.uuid() }) };
+const version = z.int().min(1);
 const manifest = z.discriminatedUnion('state', [
   z.strictObject({ ...identity, state: z.enum(['initializing', 'ready']) }),
   z.strictObject({ ...identity, state: z.literal('restoring'), hashes }),
+  // Both databases are being moved from `from` to `to`; `backup` names the verified pre-upgrade
+  // snapshot under `upgrade/`. Each database's own user_version records the steps it completed.
+  z.strictObject({ ...identity, state: z.literal('upgrading'), upgrade: z.strictObject({
+    from: version, to: version, backup: z.string().regex(/^v\d+-[0-9a-f-]{36}$/), hashes,
+  }) }),
 ]);
 export type Manifest = z.infer<typeof manifest>;
 
@@ -54,14 +59,12 @@ export function publish(dir: string, meta: Manifest) {
   writeFileDurableSync(join(dir, `.profile-${randomUUID()}.tmp`), join(dir, 'profile.json'), JSON.stringify(meta), 0o600);
 }
 
-const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
-export const descriptorTemp = new RegExp(`^\\.profile-${uuid}\\.tmp$`);
 export function stagingNames(dir: string, meta: Manifest) {
   const tmp = new RegExp(`^\\.(?:${meta.ids.runtime}|${meta.ids['app-state']})-${uuid}\\.tmp(?:-journal)?$`);
   const names = readdirSync(dir);
   const staging = names.filter(n => descriptorTemp.test(n) || tmp.test(n));
-  if (meta.state !== 'ready') {
-    const allowed = new Set([lockName, 'profile.json', ...kinds.map(k => `${k}.db`), ...staging]);
+  if (meta.state === 'initializing' || meta.state === 'restoring') {
+    const allowed = new Set([lockName, 'profile.json', upgradeDirName, ...kinds.map(k => `${k}.db`), ...staging]);
     if (names.some(n => !allowed.has(n))) throw new StorageError('INVALID_PROFILE', 'Unknown initialization content');
   }
   return staging;
@@ -69,7 +72,7 @@ export function stagingNames(dir: string, meta: Manifest) {
 
 // Both initialization and restore publish only complete files. On interruption the manifest
 // identifies the batch, and another invocation can verify/reuse already published files.
-export async function stage(dir: string, meta: Manifest, kind: Kind, build: (tmp: string) => Promise<void> | void) {
+export async function stage(dir: string, meta: Pick<Manifest, 'ids'>, kind: Kind, build: (tmp: string) => Promise<void> | void) {
   const tmp = join(dir, `.${meta.ids[kind]}-${randomUUID()}.tmp`);
   try {
     await build(tmp);
@@ -113,7 +116,7 @@ export async function verifySnapshot(dir: string) {
   return { ...meta, state: 'restoring' as const, hashes: actual };
 }
 
-export async function restoreFiles(dir: string, source: string, meta: Extract<Manifest, { state: 'restoring' }>) {
+export async function restoreFiles(dir: string, source: string, meta: Pick<Manifest, 'ids'> & { hashes: z.infer<typeof hashes> }) {
   for (const kind of kinds) {
     const expected = kind === 'runtime' ? meta.hashes.runtime : meta.hashes.app;
     const verify = async (path: string) => {

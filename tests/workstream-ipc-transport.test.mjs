@@ -219,13 +219,8 @@ test('IPC: the full transport surface acts as the person (AskUser, permissions, 
   const acked = await invoke('acknowledge-unknown-outcome', { workstreamId: ws.id, agentId: crashed.id });
   assert.equal(acked.agent.lastOutcomeUnknown, false);
 
-  // Legacy sidebar folders are imported read-only into the built-in 「未分类 Workstream」.
-  const uncategorized = store.ensureUncategorizedWorkstream({ orchestratorCwd: repo });
-  const imported = await invoke('import-legacy', { directories: [repo, repo, join(rt.root, 'other')] });
-  assert.equal(imported.workstreamId, uncategorized.id);
-  assert.equal(imported.imported.length, 2);
-  assert.equal(imported.skipped.length, 1, 'a folder already bound is skipped');
-  assert.equal(store.getWorkstream(uncategorized.id).repos.length, 2);
+  // The retired legacy sidebar-folder import is gone from the IPC surface.
+  assert.equal(rt.handlers.has('workstream:import-legacy'), false);
 
   // No Swarm engine attached / W4 surfaces: clear refusals, not crashes.
   const swarm = await invoke('start-swarm', { workstreamId: ws.id, mode: 'swarm', objective: 'team up' });
