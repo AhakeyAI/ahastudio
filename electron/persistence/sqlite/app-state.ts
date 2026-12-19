@@ -13,7 +13,10 @@ type WorkspaceWrite = { revision: number; document: Json; windows: Json[] };
 type Setup = { revision: string; command: string; trustedHead: string | null };
 type Project = { projectId: string; commonDir: string; identity: string; lastActive: number };
 type History = { id: string; at: number; undoable: boolean; by: { kind: string; of?: string } };
-type Operation = { id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
+type SalvageWrite = { revision: number; document: Json };
+const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
+const journalDomain = 'memory:journal';
+type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
 
@@ -97,6 +100,12 @@ export function appRepository(db: DatabaseSync, root: string) {
       revision=excluded.revision,payload=excluded.payload`).run(domain, revision + 1, JSON.stringify(doc));
     return revision + 1;
   };
+  // A pending publication reserves its salvage revision until reconciled.
+  const checkSalvage = (scope: string, revision: number) => {
+    if (read(salvageDomain(scope)).revision !== revision ||
+        db.prepare(`SELECT 1 FROM file_operations WHERE json_extract(payload,'$.scope')=?
+          AND json_extract(payload,'$.salvage') IS NOT NULL`).get(scope)) conflict();
+  };
   const history = (scope: string, row: History) => {
     if (row.by.kind === 'undo' && row.by.of) {
       const result = db.prepare('UPDATE memory_history SET undone_at=? WHERE scope=? AND id=? AND undoable=1 AND undone_at IS NULL')
@@ -163,13 +172,41 @@ export function appRepository(db: DatabaseSync, root: string) {
       db.prepare(`INSERT INTO memory_projects VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET last_active=excluded.last_active`)
         .run(p.projectId, p.commonDir, p.identity, p.lastActive);
     },
-    appendHistory({ scope, row }: { scope: string; row: History }) { immediate(db, () => history(scope, row)); },
+    readSalvage(scope: string) { return read(salvageDomain(scope)); },
+    readJournal() {
+      const { document, revision } = read(journalDomain);
+      if (!revision) return undefined;
+      if (!document || (document.since !== null && !Number.isSafeInteger(document.since))) {
+        throw new StorageError('CORRUPT', 'Invalid memory journal watermark');
+      }
+      return document.since as number | null;
+    },
+    initializeMemory({ since, records }: { since: number | null; records: { scope: string; document: Json }[] }) {
+      immediate(db, () => {
+        // The first journal row also marks the atomic adoption of both Profile v1 sidecars.
+        save(journalDomain, 0, { since });
+        for (const { scope, document } of records) save(salvageDomain(scope), 0, document);
+      });
+    },
+    saveJournal(since: number) {
+      immediate(db, () => save(journalDomain, read(journalDomain).revision, { since }));
+    },
+    appendHistory({ scope, row, salvage }: { scope: string; row: History | null; salvage?: SalvageWrite }) {
+      immediate(db, () => {
+        if (salvage) {
+          checkSalvage(scope, salvage.revision);
+          save(salvageDomain(scope), salvage.revision, salvage.document);
+        }
+        if (row) history(scope, row);
+      });
+    },
     history({ scope, before }: { scope: string; before?: number }) {
       return db.prepare('SELECT seq,payload FROM memory_history WHERE scope=? AND seq<? ORDER BY seq DESC LIMIT 100')
         .all(scope, before ?? Number.MAX_SAFE_INTEGER).map(row => ({ seq: Number(row.seq), row: parse<unknown>(row.payload) }));
     },
     pendingFiles() { return db.prepare('SELECT payload FROM file_operations').all().map(r => parse<Operation>(r.payload)); },
     beginFile(op: Operation) {
+      if (op.salvage) checkSalvage(op.scope, op.salvage.revision);
       const result = db.prepare('INSERT INTO file_operations VALUES (?,?,?) ON CONFLICT DO NOTHING')
         .run(op.id, process.platform === 'win32' ? op.path.toLowerCase() : op.path, JSON.stringify(op));
       if (!result.changes) conflict();
@@ -179,6 +216,7 @@ export function appRepository(db: DatabaseSync, root: string) {
         const pending = db.prepare('SELECT payload FROM file_operations WHERE id=?').get(id);
         if (!pending) conflict();
         const op = parse<Operation>(pending.payload);
+        if (applied && op.salvage) save(salvageDomain(op.scope), op.salvage.revision, op.salvage.document);
         if (applied && op.row) history(op.scope, op.row);
         db.prepare('DELETE FROM file_operations WHERE id=?').run(id);
       });

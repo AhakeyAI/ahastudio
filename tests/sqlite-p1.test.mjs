@@ -13,7 +13,7 @@ import { getSettings, installSettings, updateSettings } from '../dist-electron/s
 import { WorktreeSetup } from '../dist-electron/git/worktree-setup.js';
 import { AutoMemory } from '../dist-electron/project-brain/auto-memory.js';
 import { MemoryProjects } from '../dist-electron/project-brain/memory-projects.js';
-import { recoverMemory } from '../dist-electron/project-brain/sqlite-memory.js';
+import { initializeMemoryState, recoverMemory } from '../dist-electron/project-brain/sqlite-memory.js';
 import { TidyUpRunner } from '../dist-electron/project-brain/tidy-up-runner.js';
 import { TIDY_UP_FAILURES } from '../dist-electron/project-brain/tidy-up.js';
 
@@ -184,6 +184,85 @@ test('file intents recover exactly one receipt, preserve conflicts, and mark int
   assert.deepEqual(await recoverMemory(next, memory), [op.path]);
   assert.equal(readFileSync(join(memory, op.path), 'utf8'), 'hello');
   assert.equal((await next.pendingFiles()).length, 1);
+});
+
+test('accepting an external edit clears only the reviewed intent and re-enables quick add after restart', async t => {
+  const { memory, db, reopen } = await fixture(t);
+  mkdirSync(memory);
+  const path = 'USER_MEMORY.md';
+  const file = join(memory, path);
+  const row = { id: randomUUID(), at: 100, by: { kind: 'person' }, undoable: true, change: { added: [], removed: [] } };
+  await db.beginFile({ id: randomUUID(), scope: 'user', path, before: null, after: 'unpublished', row });
+  writeFileSync(file, '# outside\n');
+  let next = await reopen();
+  assert.deepEqual(await recoverMemory(next, memory, async () => false), [path]);
+  await assert.rejects(new AutoMemory(memory, { database: next }).quickAdd('user', 'blocked'), { code: 'CONFLICT' });
+  next = await reopen();
+  assert.deepEqual(await recoverMemory(next, memory, async () => {
+    writeFileSync(file, '# changed again\n');
+    return true;
+  }), [path], 'changed during confirmation');
+  assert.deepEqual(await recoverMemory(next, memory, async (name, missing) => name === path && !missing), []);
+  assert.equal(readFileSync(file, 'utf8'), '# changed again\n');
+  assert.deepEqual(await next.history({ scope: 'user' }), []);
+  assert.deepEqual(await next.pendingFiles(), []);
+  await new AutoMemory(memory, { database: next }).quickAdd('user', 'works again');
+  assert.match(readFileSync(file, 'utf8'), /works again/);
+  assert.equal((await (await reopen()).history({ scope: 'user' })).length, 1);
+});
+
+test('Profile v1 Memory sidecars are adopted together once, leaving originals alone', async t => {
+  const { memory, db, reopen } = await fixture(t);
+  const scope = randomUUID();
+  mkdirSync(join(memory, 'salvage'), { recursive: true });
+  const path = join(memory, 'salvage', `${scope}.json`);
+  const journal = join(memory, 'journal-state.json');
+  writeFileSync(journal, '{"version":1,"since":1234}');
+  writeFileSync(path, '{broken');
+  await assert.rejects(initializeMemoryState(db, memory), /salvage/);
+  assert.equal(await db.readJournal(), undefined);
+  const source = { line: '- 2026-01-01 Fact: keep this', month: '2026-01', movedAt: 123, state: 'kept', expiries: 0 };
+  const text = JSON.stringify({ sources: { key: source }, proposal: null });
+  const held = randomUUID();
+  writeFileSync(join(memory, 'salvage', `${held}.json.aha-guarded`), text);
+  writeFileSync(path, text);
+  await initializeMemoryState(db, memory);
+  assert.equal(readFileSync(path, 'utf8'), text);
+  assert.equal(await db.readJournal(), 1234);
+  assert.deepEqual((await db.readSalvage(held)).document.sources.key, source);
+  await db.saveJournal(5678);
+  writeFileSync(path, '{broken again');
+  const next = await reopen();
+  await initializeMemoryState(next, memory);
+  assert.equal(await next.readJournal(), 5678);
+  assert.deepEqual((await next.readSalvage(scope)).document.sources.key, source);
+  assert.equal(readFileSync(journal, 'utf8'), '{"version":1,"since":1234}');
+});
+
+test('file recovery commits salvage and history once, rejects stale ticks and discards both on conflict', async t => {
+  const { memory, db, reopen } = await fixture(t);
+  const scope = randomUUID();
+  mkdirSync(join(memory, scope), { recursive: true });
+  const path = join(scope, 'MEMORY.md');
+  const row = { id: randomUUID(), at: 100, by: { kind: 'tidy-up' }, undoable: true, change: { added: [], removed: [] } };
+  const salvage = { revision: 0, document: { sources: {}, legacyChecked: true } };
+  const op = { id: randomUUID(), scope, path, before: null, after: createHash('sha256').update('published').digest('hex'), row, salvage };
+  await db.beginFile(op);
+  await assert.rejects(db.appendHistory({ scope, row: null, salvage }), { code: 'CONFLICT' });
+  assert.equal((await db.readSalvage(scope)).revision, 0);
+  writeFileSync(join(memory, path), 'published');
+  const next = await reopen();
+  await recoverMemory(next, memory);
+  await recoverMemory(next, memory);
+  assert.deepEqual(await next.readSalvage(scope), { ...salvage, revision: 1 });
+  assert.deepEqual((await next.history({ scope })).map(h => h.row), [row]);
+  await assert.rejects(next.beginFile(op), { code: 'CONFLICT' });
+  await next.beginFile({ ...op, id: randomUUID(), salvage: { ...salvage, revision: 1 } });
+  writeFileSync(join(memory, path), 'external');
+  await recoverMemory(next, memory, async () => true);
+  assert.deepEqual(await next.pendingFiles(), []);
+  assert.equal((await next.readSalvage(scope)).revision, 1);
+  assert.equal((await next.history({ scope })).length, 1);
 });
 
 test('history pagination retains more than 1000 old rows even at equal timestamps', async t => {

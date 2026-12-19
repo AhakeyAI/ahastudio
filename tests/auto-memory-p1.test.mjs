@@ -75,15 +75,14 @@ test('a close is journaled once per date, a reopened close again, and a once-clo
 })
 
 test('the journal runtime writes into the bound memory, once per close, and catches up from its watermark', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'aha-journal-rt-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { root, database } = await memoryProfile(t, 'aha-journal-rt-')
   let now = Date.parse('2026-12-15T10:00:00')
   const changed = []
   const make = () => new MemoryJournal({
     fs: nodeMemoryFilesystem,
     memoryOf: async cwd => (cwd === '/repo' ? { key: PROJECT, folder: join(root, 'auto') } : null),
     changed: key => changed.push(key),
-    statePath: join(root, 'journal-state.json'),
+    database,
     now: () => now,
   })
   const journal = make()
@@ -97,11 +96,33 @@ test('the journal runtime writes into the bound memory, once per close, and catc
   assert.equal(changed.length, 1)
   now += 60_000
   await journal.note(close(4, now))
+  assert.equal(await database.readJournal(), now)
+  assert.equal(existsSync(join(root, 'journal-state.json')), false)
   // A restart sees only what closed after the last finished write.
   now += 60_000
   await make().catchUp([close(4, now - 60_000), close(5, now - 10)])
   assert.deepEqual(readFileSync(file, 'utf8').split('\n').filter(l => l.startsWith('- ')).map(l => l.split(' | ')[1]),
     ['ws_a/TASK-2', 'ws_a/TASK-4', 'ws_a/TASK-5'])
+})
+
+test('a failed catch-up read prevents later notes from advancing the journal past an unseen close', async t => {
+  const { root, database } = await memoryProfile(t, 'aha-journal-retry-')
+  const now = Date.parse('2026-12-15T10:00:00')
+  const close = n => ({ ref: `ws_a/TASK-${n}`, title: 'done', status: 'done', closedAt: now - 3000 + n, cwd: '/repo' })
+  await database.saveJournal(now - 4000)
+  const journal = new MemoryJournal({
+    fs: nodeMemoryFilesystem, database,
+    memoryOf: async () => ({ key: PROJECT, folder: root }), changed: () => {}, now: () => now,
+  })
+  const read = database.readJournal
+  database.readJournal = async () => { throw new Error('simulated unavailable watermark') }
+  try { await journal.catchUp([close(1)]) } finally { database.readJournal = read }
+  await journal.note(close(2))
+  assert.equal(await read(), now - 4000)
+  await journal.catchUp([close(1), close(2)])
+  assert.equal(await read(), now)
+  const file = readFileSync(join(root, 'memory', 'journal', '2026-12.md'), 'utf8')
+  assert.deepEqual(file.match(/TASK-\d/g).sort(), ['TASK-1', 'TASK-2'])
 })
 
 test('task and Swarm closes map to their repository checkout', () => {

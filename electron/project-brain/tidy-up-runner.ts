@@ -5,6 +5,7 @@
 // the memory record, memory/ files first, as one History row whose Undo puts MEMORY.md back. Ten
 // failures in a row turn the schedule off for that project until the person turns it on again.
 import { z } from 'zod'
+import type { MemorySalvage } from './memory-salvage-store.js'
 import type { AutoMemory } from './auto-memory.js'
 import { memoryDate } from './memory-lines.js'
 import { MEMORY_JOURNAL_PREFIX } from './memory-topics.js'
@@ -38,10 +39,7 @@ export interface TidyUpRunnerDeps {
   /** Runs at once across projects (default `TIDY_UP_CONCURRENCY`). */
   concurrency?: number
   /** Salvage: which status lines stay (the person's decisions), and where the moved ones are noted. */
-  salvage?: {
-    exempt: (key: string) => Promise<(text: string) => boolean>
-    recordMoved: (key: string, month: string, lines: readonly string[]) => Promise<void>
-  }
+  salvage?: Pick<MemorySalvage, 'prepareTidy'>
 }
 
 export type TidyUpView = {
@@ -241,8 +239,8 @@ export class TidyUpRunner {
     let mode: 'draft' | 'ops' = 'draft'
     try {
       const { text: memory } = await this.deps.memory.read(key)
-      const exempt = await this.deps.salvage?.exempt(key).catch(() => undefined)
-      const format = tidyUpFormat({ memory, files: await this.readFiles(key), chats, today: memoryDate(new Date(this.now())), exempt })
+      const salvage = await this.deps.salvage?.prepareTidy(key)
+      const format = tidyUpFormat({ memory, files: await this.readFiles(key), chats, today: memoryDate(new Date(this.now())), exempt: salvage?.exempt })
       mode = format.mode
       controller.signal.throwIfAborted()
       const reply = await this.deps.run(format.prompt, controller.signal).catch((error: unknown) => {
@@ -252,9 +250,7 @@ export class TidyUpRunner {
       })
       if (reply !== null) {
         const paths = this.deps.memory.paths(key)
-        const salvage = this.deps.salvage
-        const moved = salvage ? (k: string, month: string, lines: readonly string[]) => salvage.recordMoved(k, month, lines) : undefined
-        outcome = await format.apply({ record: this.deps.memory.record, fs: this.deps.memory.fs, moved },
+        outcome = await format.apply({ record: this.deps.memory.record, fs: this.deps.memory.fs, moved: salvage?.moved },
           { key, folder: paths.folder, file: paths.file, reply, signal: controller.signal })
       }
     } catch (error) {

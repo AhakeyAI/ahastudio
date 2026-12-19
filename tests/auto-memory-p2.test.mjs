@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
+import { recoverMemory } from '../dist-electron/project-brain/sqlite-memory.js'
 import { AutoMemory } from '../dist-electron/project-brain/auto-memory.js'
 import { TidyUpSlots, TIDY_UP_CONCURRENCY } from '../dist-electron/project-brain/tidy-up-slots.js'
 import { TidyUpRunner } from '../dist-electron/project-brain/tidy-up-runner.js'
@@ -243,25 +244,25 @@ async function salvageFixture(t, options = {}) {
   const changed = []
   const salvage = new MemorySalvage({ memory: base.memory, ownerNames: async () => ['Dana'], now: base.now,
     changed: key => changed.push(key), ...options })
-  const record = () => JSON.parse(readFileSync(base.memory.paths(PROJECT).salvage, 'utf8'))
+  const record = async () => (await base.memory.database.readSalvage(PROJECT)).document
   return { ...base, salvage, changed, record }
 }
 
 test('salvage: moved decisions are proposed, answered by number, restored word for word with an undoable History row', async t => {
   const { memory, seed, salvage, changed, record, advance } = await salvageFixture(t)
-  assert.notEqual(memory.paths(PROJECT).salvage, memory.paths(KEYS[0]).salvage, 'each project keeps its own salvage record')
   await seed(PROJECT, ['- 2026-01-01 Fact: x', '- 2026-03-03 Dana picked TASK-7 path, waiting'])
   const moved = ['- 2026-03-01 Dana picked CSV for TASK-12, in_progress', '- 2026-03-02 PR #4417 waiting on review round 2',
     '- 2026-03-03 Dana picked TASK-7 path, waiting', '- 2026-03-04 the owner approved PR #99 waiting']
   await salvage.recordMoved(PROJECT, '2026-12', moved)
   await salvage.recordMoved(PROJECT, '2026-12', moved.slice(0, 1))
-  assert.equal(Object.keys(record().sources).length, 4)
+  assert.equal(Object.keys((await record()).sources).length, 4)
+  assert.equal((await memory.database.readSalvage(KEYS[0])).document, null, 'each project keeps its own salvage record')
   assert.equal(await salvage.view(PROJECT), null)
   await salvage.tick([PROJECT])
   const view = await salvage.view(PROJECT)
   assert.deepEqual(view.lines.map(l => l.line), [moved[0], moved[3]])
   assert.equal(view.expiresAt - view.at, SALVAGE.expiresMs)
-  const states = Object.values(record().sources).map(s => s.state).sort()
+  const states = Object.values((await record()).sources).map(s => s.state).sort()
   assert.deepEqual(states, ['kept-already-present', 'non-candidate', 'proposed', 'proposed'])
   assert.deepEqual(changed, [PROJECT])
   // A second tick inside the week does nothing new.
@@ -279,13 +280,37 @@ test('salvage: moved decisions are proposed, answered by number, restored word f
   const row = (await memory.history(PROJECT)).find(r => r.by.kind === 'person' && r.change.added.some(l => l.line === moved[0]))
   assert.ok(row?.undoable)
   // A kept line is exempt from later status moves, even when it no longer reads as a decision.
-  const exempt = await salvage.exempt(PROJECT)
+  const { exempt } = await salvage.prepareTidy(PROJECT)
   assert.equal(exempt('Dana picked CSV for TASK-12, in_progress'), true)
   assert.equal(exempt('PR #4417 waiting on review round 2'), false)
   // Declined lines are never offered again.
   advance(8 * DAY)
   await salvage.tick([PROJECT])
   assert.equal(await salvage.view(PROJECT), null)
+})
+
+test('salvage: interruption after publishing an answer recovers the decision and one receipt', async t => {
+  const { memory, root, seed, salvage, record } = await salvageFixture(t)
+  const line = '- 2026-03-01 Dana picked CSV for TASK-12, in_progress'
+  await seed(PROJECT, ['- 2026-01-01 Fact: x'])
+  await salvage.recordMoved(PROJECT, '2026-12', [line])
+  await salvage.tick([PROJECT])
+  const proposal = await salvage.view(PROJECT)
+  const db = memory.database
+  const finish = db.finishFile
+  db.finishFile = async () => { throw new Error('interrupted before SQL commit') }
+  try {
+    await assert.rejects(salvage.answer(PROJECT, proposal.id, 'all'), /interrupted/)
+  } finally { db.finishFile = finish }
+  assert.ok(readFileSync(memory.paths(PROJECT).file, 'utf8').includes(line))
+  assert.equal((await record()).proposal.id, proposal.id)
+  assert.equal((await memory.history(PROJECT)).length, 0)
+  await recoverMemory(db, root)
+  await recoverMemory(db, root)
+  assert.equal((await record()).proposal, null)
+  assert.equal(Object.values((await record()).sources)[0].state, 'kept')
+  assert.deepEqual((await memory.history(PROJECT)).map(row => row.by.kind), ['person'])
+  assert.deepEqual(await db.pendingFiles(), [])
 })
 
 test('salvage: an unanswered proposal expires after 14 days, is offered once more, then settles', async t => {
@@ -301,11 +326,11 @@ test('salvage: an unanswered proposal expires after 14 days, is offered once mor
   await salvage.tick([PROJECT])
   const second = await salvage.view(PROJECT)
   assert.notEqual(second.id, first.id)
-  assert.equal(Object.values(record().sources)[0].expiries, 1)
+  assert.equal(Object.values((await record()).sources)[0].expiries, 1)
   advance(SALVAGE.expiresMs)
   await salvage.tick([PROJECT])
   assert.equal(await salvage.view(PROJECT), null)
-  assert.deepEqual(Object.values(record().sources).map(s => [s.state, s.expiries]), [['expired', 2]])
+  assert.deepEqual(Object.values((await record()).sources).map(s => [s.state, s.expiries]), [['expired', 2]])
   advance(30 * DAY)
   await salvage.tick([PROJECT])
   assert.equal(await salvage.view(PROJECT), null)
@@ -326,21 +351,18 @@ test('salvage: lines older versions moved are read once from under the status he
 test('salvage: an unreadable record is left alone; secret lines are hidden and never restored', async t => {
   const { memory, seed, salvage, record } = await salvageFixture(t, { secrets: () => ['sk-test-SECRETVALUE123'] })
   await seed(PROJECT, ['- 2026-01-01 Fact: x'])
-  const path = memory.paths(PROJECT).salvage
-  mkdirSync(join(path, '..'), { recursive: true })
-  writeFileSync(path, '{not json')
-  await salvage.recordMoved(PROJECT, '2026-12', ['- 2026-03-01 Dana picked CSV for TASK-12, in_progress'])
-  await salvage.tick([PROJECT])
-  assert.equal(readFileSync(path, 'utf8'), '{not json')
-  assert.equal(await salvage.view(PROJECT), null)
-  rmSync(path)
+  const broken = { sources: 'not a record' }
+  await memory.database.appendHistory({ scope: KEYS[0], row: null, salvage: { revision: 0, document: broken } })
+  await assert.rejects(salvage.recordMoved(KEYS[0], '2026-12', ['- 2026-03-01 Dana picked CSV for TASK-12, in_progress']))
+  await assert.rejects(salvage.prepareTidy(KEYS[0]))
+  assert.deepEqual((await memory.database.readSalvage(KEYS[0])).document, broken)
   await salvage.recordMoved(PROJECT, '2026-12', ['- 2026-03-01 Dana picked key sk-test-SECRETVALUE123 for TASK-12, waiting'])
   await salvage.tick([PROJECT])
   const view = await salvage.view(PROJECT)
   assert.deepEqual(view.lines.map(l => l.line), ['内容已隐藏'])
   assert.deepEqual(await salvage.answer(PROJECT, view.id, 'all'), { kept: 0, already: 0, declined: 0, unrestorable: 1 })
   assert.ok(!readFileSync(memory.paths(PROJECT).file, 'utf8').includes('SECRETVALUE'))
-  assert.equal(Object.values(record().sources)[0].state, 'unrestorable')
+  assert.equal(Object.values((await record()).sources)[0].state, 'unrestorable')
 })
 
 test('a tidy-up status move keeps the person\'s decisions and records the lines it moved for salvage', async t => {
@@ -350,7 +372,7 @@ test('a tidy-up status move keeps the person\'s decisions and records the lines 
   const runner = new TidyUpRunner({
     memory, projects: () => [PROJECT], setting: () => ({ on: true, every: 'night', at: '03:00' }),
     chats: async () => [], run: async () => '[]', awake: () => true,
-    salvage: { exempt: key => salvage.exempt(key), recordMoved: (key, month, lines) => salvage.recordMoved(key, month, lines) },
+    salvage,
   })
   t.after(() => runner.close(1_000))
   assert.deepEqual(await runner.tidyNow(PROJECT), { started: true })
@@ -359,7 +381,7 @@ test('a tidy-up status move keeps the person\'s decisions and records the lines 
   const text = readFileSync(memory.paths(PROJECT).file, 'utf8')
   assert.ok(!text.includes('PR #4417'))
   assert.ok(text.includes('Dana picked TASK-12 path'))
-  assert.deepEqual(Object.values(record().sources).map(s => [s.line, s.state, s.month]),
+  assert.deepEqual(Object.values((await record()).sources).map(s => [s.line, s.state, s.month]),
     [['- 2026-03-01 PR #4417 waiting on review round 2', 'moved', '2026-12']])
 })
 

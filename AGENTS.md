@@ -171,7 +171,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   worktree) `<profile>/memory/<projectId>/MEMORY.md` (+ topic, archive and `journal/YYYY-MM.md` files in that folder), and the
   person's `<profile>/memory/USER_MEMORY.md`. `auto-memory.ts` is the facade (it requires the Profile's `AppState`); every write goes through `memory-record.ts`
   (one queue per memory, guarded CAS writes, `removedSince`) and lands as one row in the `memory_history` table (`memory-history.ts` keeps the schemas;
-  1000 rows / 90 days; a row that had to redact a secret is not undoable). Protected lines
+  paged reads, no count or age pruning; a row that had to redact a secret is not undoable). Protected lines
   (`memory-line-kinds.ts`: undated, `Rule:/Prefers:/Decided:` or 规则/偏好/决策, standing words incl. Chinese) are never removed by
   `MemoryForget` or a tidy-up. MCP: `MemoryRemember` / `MemoryForget` / `MemoryRead` (descriptions < 1KB) on the Swarm, Workstream and
   `brain` planes; Swarm members only read. `memory-session-sync.ts` is the `BrainPromptLoader`: first 200 lines + USER_MEMORY.md at a
@@ -180,15 +180,17 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
   History row; ops never retire or demote protected, kept or salvage-left lines (`exempt`); 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
   Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream
-  task or task-less completed Swarm to `memory/journal/YYYY-MM.md`, catching up after restart (`<profile>/memory/journal-state.json`). `memory-watcher.ts`
+  task or task-less completed Swarm to `memory/journal/YYYY-MM.md`, catching up after restart (`app-state.db` → `state_documents`, domain `memory:journal`). `memory-watcher.ts`
   watches the memory files so outside edits land in History and the panel at once; a change made during a running conversation turn
   waits for that turn's end (`AutoMemory` `turnSince`). `memory-turn-end.ts` runs at a conversation's turn end only when its tool items
   reached the memory file (`AgentSessionManager` `onTurnEnded`; provably read-only commands and read tools do not count, and the next turn waits up to 2s for it before reading memory): puts back lost facts, keeps out re-added lines, records `chat` / `kept` rows,
   and merges its receipt (put back / kept out) into that turn's `memory:<turnKey>` notice (`noteMemoryUpdate`). Salvage (`memory-salvage*.ts`,
-  `memory-owner-names.ts`, `<profile>/memory/salvage/<projectId>.json`): the status move leaves lines that read as the person deciding (English and Chinese
+  `memory-owner-names.ts`, `app-state.db` → `state_documents`, domain `memory:salvage:<projectId>`): the status move leaves lines that read as the person deciding (English and Chinese
   patterns, git user.name) and lines the person kept; the lines it moved are recorded, and once a week up to 20 candidates are proposed in
   the panel's `SalvageSection` (14-day expiry, answered only in its reply box: all / none / numbers, `memory:salvage-answer`), restored word
-  for word below the heading and intro as one undoable `person` History row; `SalvageLine` points to it above the composer. A retired `brain.json` is never read. IPC `memory:*` in
+  for word below the heading and intro as one undoable `person` History row; `SalvageLine` points to it above the composer. Salvage changes for Markdown
+  publications travel in the same file intent and commit with History. Only the two former in-Profile v1
+  Memory sidecars are adopted once (`initializeMemoryState`). A retired `brain.json` is never read. IPC `memory:*` in
   `electron/ipc/project-brain.ts` (strict zod, person only; `/memory` and `/brain` commands). Renderer: `src/components/brain/`
   (`MemoryPanel` 2 tabs, `TidyUpSection`, `TidyUpReviewDialog`, `SalvageSection`), `src/components/agent-session/{MemoryUpdatedRow,TidyUpLine,SalvageLine}.tsx`,
   `src/lib/memory-panel-model.ts`. Tests: `tests/auto-memory*.test.mjs`; acceptance: `node scripts/project-brain-acceptance.mjs`

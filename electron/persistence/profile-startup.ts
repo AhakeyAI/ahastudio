@@ -99,7 +99,7 @@ export async function diagnoseProfile(profileRoot: string, backupsRoot = join(pr
 }
 
 export type StartupProblem = 'missing' | 'corrupt' | 'invalid' | 'incompatible' | 'upgrade-failed' | 'busy' | 'permission'
-  | 'disk-full' | 'io' | 'restore' | 'unknown';
+  | 'disk-full' | 'io' | 'restore' | 'initialization' | 'unknown';
 
 export function classifyStartupError(error: unknown, diagnostics?: ProfileDiagnostics): StartupProblem {
   if (error instanceof BackupError) return 'restore';
@@ -159,6 +159,8 @@ export function describeStartup(kind: StartupProblem | 'first-start' | 'newer'):
       detail: `请释放磁盘空间后重试。${KEEP}` };
     case 'io': return { title: 'AhaStudio', message: '读写工作区时出错',
       detail: `可能是磁盘或网络盘故障。${KEEP}请检查后重试，或导出诊断信息。` };
+    case 'initialization': return { title: 'AhaStudio', message: '工作区数据加载失败',
+      detail: '数据库已打开，但工作区初始化没有完成。可以重启重试、从备份恢复，或导出诊断与数据库副本。' + BACKUP_SCOPE_NOTE };
     case 'restore': return { title: 'AhaStudio', message: '无法完成上次确认的恢复',
       detail: `待恢复的标记或准备好的副本无效。原工作区目录保持不变。可以重新选择备份，或导出诊断信息。` };
     default: return { title: 'AhaStudio', message: '无法打开工作区',
@@ -174,7 +176,7 @@ export type StartupResult<P> =
   | { kind: 'newer'; diagnostics: ProfileDiagnostics }
   | { kind: 'failed'; problem: StartupProblem; error: StartupError; diagnostics: ProfileDiagnostics };
 
-function startupError(error: unknown): StartupError {
+export function startupError(error: unknown): StartupError {
   const code = (error as { code?: unknown })?.code;
   return { ...(typeof code === 'string' ? { code } : {}), message: error instanceof Error ? error.message : String(error) };
 }

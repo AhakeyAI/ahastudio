@@ -39,13 +39,13 @@ import { installWorkspaceState } from './persistence/workspace-state-store.js';
 import { openProfile, rollbackUpgrade } from './persistence/sqlite/client.js';
 import { createProfileBackup, listBackups, prepareRestore, requestRestore, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
 import {
-  BACKUP_SCOPE_NOTE, describeStartup, exportDiagnostics, restoreAtStartup, rollbackUpgradeAtStartup, startProfile,
+  BACKUP_SCOPE_NOTE, describeStartup, diagnoseProfile, exportDiagnostics, startupError, restoreAtStartup, rollbackUpgradeAtStartup, startProfile,
   type ProfileDiagnostics, type StartupError, type StartupResult,
 } from './persistence/profile-startup.js';
 import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
 import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
-import { recoverMemory } from './project-brain/sqlite-memory.js';
+import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
@@ -108,6 +108,7 @@ let disposeAgentHooks: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopPlatform: (() => Promise<void>) | undefined;
 let startup: Promise<void> | undefined;
+let initializationFailure: StartupError | undefined;
 let quitting = false;
 let drained = false;
 
@@ -241,7 +242,7 @@ if (gotLock) {
   app.quit();
 }
 
-type StartupChoice = 'retry' | 'create' | 'quit';
+type StartupChoice = 'retry' | 'create' | 'quit' | 'again';
 
 type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean };
 
@@ -337,7 +338,7 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
   if (choice === quit) return 'quit';
   if (choice === exportLabel) await exportStartupDiagnostics(result.diagnostics, error);
   else if (choice === folder) openDataFolder();
-  else if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
+  else if (choice === restore) return await restoreFromBackupAtStartup(result.diagnostics) ? 'retry' : 'again';
   else if (choice === '整组回滚到升级前') {
     const confirm = await ask({ message: '把两个数据库整组回滚到升级前？',
       detail: '会用升级前自动备份的两个数据库替换当前数据库；升级留下的数据库移到 upgrade/failed-* 保留，不会删除。', buttons: ['回滚', '取消'], confirm: true });
@@ -352,7 +353,7 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
       }
     }
   }
-  return 'retry';
+  return choice === exportLabel || choice === folder ? 'again' : 'retry';
 }
 
 /** Opens the Profile, asking the person how to proceed on first start or any failure. */
@@ -383,9 +384,21 @@ async function startApp() {
   const memoryRoot = paths.memory;
   const workspace = await installWorkspaceState(db);
   if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
-  const conflicts = await recoverMemory(db, memoryRoot);
+  await initializeMemoryState(db, memoryRoot);
+  const deferred = new Set<string>();
+  const conflicts = await recoverMemory(db, memoryRoot, async (file, missing) => {
+    if (quitting) return false;
+    const choice = await askIndex({
+      message: '记忆文件与上次未完成的写入冲突',
+      detail: `${file}\n${missing ? '文件已不存在。' : '文件已被外部修改。'}保留现状会放弃这次未确认的写入，不会覆盖文件或记录为已应用。继续暂停会在下次启动时再次询问，期间备份会标记为不完整。`,
+      buttons: ['保留现状并恢复写入', '继续暂停'], confirm: true,
+    });
+    if (choice !== 0) deferred.add(file);
+    return !quitting && choice === 0;
+  });
   if (quitting) return;
-  if (conflicts.length) dialog.showErrorBox('记忆文件有外部修改', `已保留原文件，暂停写入以下文件：\n${conflicts.join('\n')}`);
+  const changed = conflicts.filter(file => !deferred.has(file));
+  if (changed.length) dialog.showErrorBox('记忆文件再次变化', `以下文件仍暂停写入，下次启动时会再次询问。\n${changed.join('\n')}`);
   registerAppProtocol();
 
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
@@ -574,7 +587,6 @@ async function startApp() {
     console.info('[delivery] recovery', JSON.stringify(deliveryReport));
   }
   systemWakes.attachJournal(deliveryLedger.wakeJournal());
-  const stopReceiptRetention = deliveryLedger.startRetention();
   const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
     .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
   await workstreamStore.load({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
@@ -659,6 +671,20 @@ async function startApp() {
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
   });
+  // Install a partial shutdown as soon as a service exists. A failed startup can
+  // spend time in recovery dialogs and must not leave timers or writers running.
+  const partial: Parameters<typeof shutdownAgentPlatform>[0] = {
+    workstream: { service: workstreamService, store: workstreamStore }, endpoint: controlPlane,
+  };
+  let stopPartialSessions: (() => Promise<void>) | undefined;
+  stopPlatform = async () => {
+    stoppingAgents = true;
+    setAgentOutputPaused(false);
+    swarmWakes?.dispose();
+    systemWakes.close();
+    await Promise.allSettled([stopPartialSessions?.(), shutdownAgentPlatform(partial)]);
+    await timelineJournal.close();
+  };
   await workstreamService.recoverSpace();
   const orchestrationToggleDefaults = () => {
     const settings = swarmSettings();
@@ -731,6 +757,8 @@ async function startApp() {
     history: subAgentTimelines,
     historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
+  partial.swarm = swarmService;
+  partial.swarmStore = swarmStore;
   const brainDeps: import('./project-brain-host.js').BrainHostDeps = {
     root: memoryRoot, sessions: { list: () => agentSessions.list() },
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
@@ -800,10 +828,6 @@ async function startApp() {
       requiredTool: null, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
-  const swarmIdleSweep = setInterval(() => {
-    void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
-  }, 60_000);
-  swarmIdleSweep.unref?.();
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
   const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
   const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
@@ -909,6 +933,7 @@ async function startApp() {
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
+  stopPartialSessions = () => agentSessions.dispose();
   // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
   memoryTurnSince = (key) => {
     let since: number | null = null;
@@ -1191,7 +1216,7 @@ async function startApp() {
   // One journal line per closed task (or task-less completed Swarm), in its repository's memory.
   const memoryJournal = new MemoryJournal({
     fs: autoMemory.fs,
-    stateFs: autoMemory.rawFs,
+    database: db,
     memoryOf: async (cwd) => {
       if (!memoryEnabled()) return null;
       const key = await memoryProjects.bind(cwd).catch(() => null);
@@ -1200,7 +1225,6 @@ async function startApp() {
       return { key, folder: autoMemory.paths(key).folder };
     },
     changed: (key) => notifyMemoryChanged(key),
-    statePath: join(memoryRoot, 'journal-state.json'),
   });
   const swarmHasTask = (swarmId: string) => Boolean(workstreamService && workstreamStore?.listWorkstreams()
     .some((ws) => workstreamService.tasks.listTasks(ws.id, { includeDeleted: true }).some((task) => task.swarmSessionId === swarmId)));
@@ -1266,7 +1290,7 @@ async function startApp() {
   const memoryTidyUp = new TidyUpRunner({
     memory: autoMemory,
     projects: memoryProjectKeys,
-    salvage: { exempt: (key) => memorySalvage.exempt(key), recordMoved: (key, month, lines) => memorySalvage.recordMoved(key, month, lines) },
+    salvage: memorySalvage,
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
       sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
@@ -1360,6 +1384,11 @@ async function startApp() {
       agentId: r.agentId, target: r.target, reason: r.reason, createdAt: r.createdAt })),
     resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
   });
+  const stopReceiptRetention = deliveryLedger.startRetention();
+  const swarmIdleSweep = setInterval(() => {
+    void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
+  }, 60_000);
+  swarmIdleSweep.unref?.();
   stopPlatform = () => {
     // Interrupt acknowledgements share stdout with streamed output. Keep the pipes
     // flowing even if final journal writes cross the high water mark again.
@@ -1461,7 +1490,8 @@ void app.whenReady().then(() => {
   if (!gotLock || quitting) return;
   startup = startApp().catch(error => {
     if (quitting) return;
-    dialog.showErrorBox('无法打开工作区', error instanceof Error ? error.message : String(error));
+    if (appProfile) initializationFailure = startupError(error);
+    else dialog.showErrorBox('无法打开工作区', startupError(error).message);
     app.quit();
   });
 });
@@ -1473,10 +1503,23 @@ async function shutdownApp() {
     await startup;
     await accepted;
     try { disposeOrchestration?.(); } catch (error) { console.warn('[shutdown]', error); }
-    await stopPlatform?.();
+    await stopPlatform?.().catch(error => console.warn('[shutdown] platform', error));
   } finally {
     // Also covers quit during openProfile, partial startup and failed initialization.
     await appProfile?.close();
+  }
+  // Never run startApp twice in one process: protocol, IPC and service registration
+  // may already have happened. Only offer a directory switch after confirmed close.
+  if (initializationFailure) {
+    for (;;) {
+      const next = await recoverAtStartup({
+        kind: 'failed', problem: 'initialization', error: initializationFailure,
+        diagnostics: await diagnoseProfile(profileRoot, paths.backups),
+      });
+      if (next === 'again') continue;
+      if (next === 'retry') app.relaunch();
+      break;
+    }
   }
 }
 
@@ -1486,7 +1529,10 @@ app.on('before-quit', (event) => {
     if (quitting) return;
     quitting = true;
     platformReady = false;
-    void shutdownApp().catch(error => console.warn('[shutdown]', error)).finally(() => {
+    void shutdownApp().catch(error => {
+      console.warn('[shutdown]', error);
+      if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
+    }).finally(() => {
       drained = true;
       app.quit();
     });

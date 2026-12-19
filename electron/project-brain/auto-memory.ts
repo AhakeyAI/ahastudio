@@ -30,7 +30,7 @@ const TOPIC_READ_LIMIT = 12_000
 const SEARCH_LIMIT = 20
 
 export type MemoryKey = string
-export type MemoryPaths = { folder: string; file: string; salvage: string }
+export type MemoryPaths = { folder: string; file: string }
 
 export class MemoryProtected extends Error { constructor() { super('memory_protected') } }
 export class MemoryCredentialRejected extends Error { constructor() { super('memory_credential_rejected') } }
@@ -53,8 +53,6 @@ export class AutoMemory {
   readonly database: AppState
   readonly record: MemoryRecord
   readonly fs: MemoryFilesystem
-  /** Underlying atomic filesystem for auxiliary non-Markdown state files (salvage/journal watermark). */
-  readonly rawFs: MemoryFilesystem
   private readonly now: () => number
   private readonly secrets: () => readonly string[]
   private readonly turnSince: (key: MemoryKey) => number | null
@@ -65,20 +63,18 @@ export class AutoMemory {
     this.secrets = options.secrets ?? (() => [])
     this.turnSince = options.turnSince ?? (() => null)
     this.database = options.database
-    this.rawFs = options.fs ?? nodeMemoryFilesystem
-    const sql = sqliteMemory(options.database, root, this.rawFs, this.now, this.secrets)
+    const sql = sqliteMemory(options.database, root, options.fs ?? nodeMemoryFilesystem, this.now, this.secrets)
     this.fs = sql.fs
     this.record = createMemoryRecord(this.fs, sql.history)
   }
 
   paths(key: MemoryKey): MemoryPaths {
     const normalized = memoryKey(key)
-    const salvage = join(this.root, 'salvage', `${normalized}.json`)
     if (normalized === USER_MEMORY_KEY) {
-      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md'), salvage }
+      return { folder: join(this.root, 'user-memory'), file: join(this.root, 'USER_MEMORY.md') }
     }
     const folder = join(this.root, normalized)
-    return { folder, file: join(folder, 'MEMORY.md'), salvage }
+    return { folder, file: join(folder, 'MEMORY.md') }
   }
 
   private today() { return memoryDate(new Date(this.now())) }

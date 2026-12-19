@@ -8,7 +8,8 @@
 // Usage: npm run build && npx electron-builder --win dir --x64 --publish never
 //        node scripts/sqlite-p6-packaged-smoke.mjs [path-to-exe]
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -79,7 +80,7 @@ function watchDialog(label, index, timeoutSec = 90) {
     $A = [System.Windows.Automation.AutomationElement]
     [Console]::Out.WriteLine('READY'); [Console]::Out.Flush()
     while ((Get-Date) -lt $deadline) {
-      $ours = @(Get-Process -Name ${JSON.stringify(basename(exe, '.exe'))} -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+      $ours = @(Get-Process -Name ${JSON.stringify(basename(exe, '.exe'))} -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq '${exe.replace(/'/g, "''")}' } | ForEach-Object { $_.Id })
       foreach ($w in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
         if ($ours -notcontains $w.Current.ProcessId -or $w.Current.ClassName -ne '#32770') { continue }
         $names = @($w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name })
@@ -203,10 +204,19 @@ try {
   // 2. Seed a task offline, then search it inside the packaged app (search worker + FTS5 from app.asar).
   const { openProfile } = await import('../dist-electron/persistence/sqlite/client.js');
   const seed = await openProfile(profile);
-  try { await seed.orchestration.createTask({ workstreamId: 'ws_default', title: '打包冒烟任务', at: Date.now() }); }
-  finally { await seed.close(); }
+  try {
+    await seed.orchestration.createTask({ workstreamId: 'ws_default', title: '打包冒烟任务', at: Date.now() });
+    await seed.appState.beginFile({ id: randomUUID(), scope: 'user', path: 'USER_MEMORY.md',
+      before: null, after: createHash('sha256').update('pending').digest('hex'), row: null });
+    mkdirSync(join(profile, 'memory'), { recursive: true });
+    writeFileSync(join(profile, 'memory', 'USER_MEMORY.md'), '# external edit');
+  } finally { await seed.close(); }
 
+  const conflict = watchDialog('保留现状并恢复写入', 0);
+  await conflict.ready;
   app = launch('backup');
+  results.conflict = (await conflict.done).clicked;
+  assert.equal(readFileSync(join(profile, 'memory', 'USER_MEMORY.md'), 'utf8'), '# external edit');
   page = await connect();
   await page.until(SEARCH_READY);
   results.search = await page.until(`window.vibeMeet.profileSearch.query('打包冒烟').then(r => r.ok && r.value.hits.length ? r.value.hits.map(h => h.label) : null)`);
@@ -238,7 +248,32 @@ try {
   assert.ok(results.profiles.some(name => name.startsWith('default.before-restore-')), results.profiles.join());
   page.ws.close();
 
-  // 4. Clean exit: no process left, no handle on the Profile directory.
+  await closeApp();
+  await allExited();
+
+  // 4. Logical damage passes SQLite integrity checks but fails installWorkspaceState.
+  const broken = new DatabaseSync(join(profile, 'app-state.db'));
+  try {
+    broken.prepare(`INSERT INTO state_documents VALUES ('workspace',1,?) ON CONFLICT(domain)
+      DO UPDATE SET payload=excluded.payload`).run('{bad-json');
+    assert.equal(broken.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+  } finally { broken.close(); }
+  const recovery = watchDialog('工作区数据加载失败', 0);
+  await recovery.ready;
+  app = launch('logical-damage');
+  const failure = await recovery.done;
+  assert.ok(failure.texts.some(text => text.includes('导出诊断')));
+  results.postOpenRecovery = failure.clicked;
+  await watchDialog('选择备份文件夹', 0).done;
+  await watchDialog('恢复到 ', 0).done;
+  assert.equal((await app.exited).code, 0);
+  page = await connect(90000);
+  await page.until(SEARCH_READY, 90000);
+  assert.equal(await page.evaluate(`window.vibeMeet.profileSearch.query('打包冒烟').then(r => r.value.hits.length)`), 1);
+  assert.equal(readdirSync(join(userData, 'profiles')).filter(name => name.startsWith('default.before-restore-')).length, 2);
+  page.ws.close();
+
+  // 5. Clean exit: no process left, no handle on the Profile directory.
   await closeApp();
   await allExited();
   renameSync(profile, `${profile}.handle-check`);

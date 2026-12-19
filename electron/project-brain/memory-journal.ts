@@ -3,6 +3,7 @@
 // The journal AhaStudio keeps for a project: one line in memory/journal/YYYY-MM.md each time one of
 // its Workstream tasks closes (or a Swarm with no task completes), with its PRs by number. No model
 // writes it and no agent needs to, so finished work stays findable after its status leaves MEMORY.md.
+import type { AppState } from '../persistence/sqlite/client.js'
 import { join } from 'node:path'
 import type { MemoryFilesystem } from './memory-fs.js'
 import { memoryDate } from './memory-lines.js'
@@ -97,13 +98,10 @@ export async function appendJournalLines(fs: JournalFilesystem, folder: string, 
 
 export interface MemoryJournalOptions {
   fs: JournalFilesystem
-  /** Filesystem for the JSON watermark (`statePath`); defaults to `fs`. */
-  stateFs?: Pick<MemoryFilesystem, 'readText' | 'writeText'>
+  database: Pick<AppState, 'readJournal' | 'saveJournal'>
   /** The memory a checkout's closes go into; null when it has none (not a Git repository, memory off). */
   memoryOf: (cwd: string) => Promise<{ key: string; folder: string } | null>
   changed: (key: string) => void
-  /** Where the last finished pass is kept, so a restart journals what closed while it was down. */
-  statePath: string
   now?: () => number
 }
 
@@ -133,7 +131,7 @@ export class MemoryJournal {
     if (this.seen.has(id)) return this.queue.then(() => {})
     this.seen.add(id)
     return this.enqueue(async () => {
-      if (await this.write([close]) && !this.behind) await this.saveSince(this.now())
+      if (await this.write([close]) && !this.behind) await this.options.database.saveJournal(this.now())
     })
   }
 
@@ -141,12 +139,13 @@ export class MemoryJournal {
   catchUp(closes: readonly JournalClose[]): Promise<void> {
     return this.enqueue(async () => {
       const startedAt = this.now()
-      const since = await this.readSince() ?? startedAt - JOURNAL_FIRST_LOOKBACK_MS
+      this.behind = true
+      const since = await this.options.database.readJournal() ?? startedAt - JOURNAL_FIRST_LOOKBACK_MS
       const fresh = closes.filter(close => close.closedAt >= since && !this.seen.has(this.id(close)))
       for (const close of fresh) this.seen.add(this.id(close))
       const wrote = await this.write(fresh)
       if (wrote) this.behind = false
-      if (wrote) await this.saveSince(startedAt)
+      if (wrote) await this.options.database.saveJournal(startedAt)
     })
   }
 
@@ -166,20 +165,6 @@ export class MemoryJournal {
       }
     }
     return ok
-  }
-
-  private async readSince(): Promise<number | null> {
-    try {
-      const text = await (this.options.stateFs ?? this.options.fs).readText(this.options.statePath)
-      const since = text === null ? null : (JSON.parse(text) as { since?: unknown }).since
-      return typeof since === 'number' && Number.isFinite(since) ? since : null
-    } catch { return null }
-  }
-
-  private async saveSince(since: number) {
-    try {
-      await (this.options.stateFs ?? this.options.fs).writeText(this.options.statePath, JSON.stringify({ version: 1, since }))
-    } catch (error) { console.warn('[memory] journal watermark not saved:', error) }
   }
 
   /** Everything queued so far has landed; for quit. */

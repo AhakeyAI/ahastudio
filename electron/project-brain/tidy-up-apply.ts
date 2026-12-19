@@ -6,6 +6,7 @@
 import { dirname, join } from 'node:path'
 import type { MemoryFilesystem } from './memory-fs.js'
 import { applyMemoryChange, countMemoryLines, MEMORY_INDEX_LINE_CAP, NO_MEMORY_CHANGE, type MemoryChange, type MemoryLine } from './memory-lines.js'
+import type { SalvageWrite } from './memory-history.js'
 import type { MemoryRecord } from './memory-record.js'
 import { looksSecret } from './memory-secrets.js'
 import { memoryFileText } from './memory-topics.js'
@@ -17,7 +18,7 @@ export type TidyUpApplyDeps = {
   record: Pick<MemoryRecord, 'change'>
   fs: Pick<MemoryFilesystem, 'readText' | 'writeText' | 'replaceText' | 'makeDirectory'>
   /** Where the status move's lines MEMORY.md really lost are noted, for salvage. */
-  moved?: (key: string, month: string, lines: string[]) => Promise<void>
+  moved?: (month: string, lines: string[]) => SalvageWrite
 }
 export type TidyUpRun = { key: string; folder: string; file: string; reply: string; signal?: AbortSignal }
 export type TidyUpOutcome = { error: string } | (TidyUpApplied & { opsFailed?: string })
@@ -73,24 +74,10 @@ export async function applyTidyUpOps(deps: TidyUpApplyDeps,
     : asked?.removed.length === 0 && realSkips.length > 0 ? `${TIDY_UP_FAILURES.allSkipped}（${realSkips[0]}）` : null
   if (failed && !run.migration) return { error: failed }
   const plan = joinedPlans(run.migration, failed ? null : checked?.plan ?? null)
-  let made: MemoryChange | null = null
-  const applied = await applyTidyUpPlan(deps, run, plan, change => { made = change })
+  const moved = new Set(run.migration?.change.removed.map(({ line }) => line.trimEnd()))
+  const applied = await applyTidyUpPlan(deps, run, plan, moved)
   if ('error' in applied) return applied
-  if (run.migration && made) await recordMoved(deps, run, run.migration, made)
   return { ...applied, skipped: checked?.skipped ?? [], ...(failed ? { opsFailed: failed } : {}) }
-}
-
-/** The status move's lines MEMORY.md really lost, which the journal now holds, for salvage. A
- *  record that fails leaves those lines unoffered, never the tidy-up undone. */
-async function recordMoved(deps: TidyUpApplyDeps, run: TidyUpRun & { today: string }, migration: TidyUpPlan, made: MemoryChange) {
-  const moved = new Set(migration.change.removed.map(({ line }) => line.trimEnd()))
-  const lines = made.removed.map(({ line }) => line.trimEnd()).filter(line => moved.has(line))
-  if (lines.length === 0 || !deps.moved || run.signal?.aborted) return
-  try {
-    await deps.moved(run.key, run.today.slice(0, 7), lines)
-  } catch (error) {
-    console.warn('[memory] salvage could not record moved lines', error)
-  }
 }
 
 function joinedPlans(first: TidyUpPlan | null, then: TidyUpPlan | null): TidyUpPlan {
@@ -108,7 +95,7 @@ function joinedPlans(first: TidyUpPlan | null, then: TidyUpPlan | null): TidyUpP
 }
 
 async function applyTidyUpPlan(deps: TidyUpApplyDeps, run: TidyUpRun & { today: string }, plan: TidyUpPlan,
-  onMade?: (made: MemoryChange) => void): Promise<TidyUpOutcome> {
+  moved?: Set<string>): Promise<TidyUpOutcome> {
   let asked: MemoryChange = NO_MEMORY_CHANGE
   const written = new Map<string, number>()
   try {
@@ -119,8 +106,9 @@ async function applyTidyUpPlan(deps: TidyUpApplyDeps, run: TidyUpRun & { today: 
         // A secret-looking line (added since the run read the file) would make the row non-undoable.
         if (willMake.removed.some(secretLine)) throw new TidyUpRefused(TIDY_UP_FAILURES.changed)
         await writeTidyUpFiles(deps.fs, run.folder, plan, willMake, run.today, written, run.signal)
+        const lines = willMake.removed.map(({ line }) => line.trimEnd()).filter(line => moved?.has(line))
+        if (lines.length) return deps.moved?.(run.today.slice(0, 7), lines)
       }, run.signal)
-    onMade?.(made)
     return tidyUpSummaryOf(plan, asked, made, written)
   } catch (error) {
     if (run.signal?.aborted) return { error: TIDY_UP_FAILURES.timedOut }

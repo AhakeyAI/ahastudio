@@ -17,7 +17,7 @@ import {
   type MemoryLine,
 } from './memory-lines.js'
 import type { MemoryFilesystem } from './memory-fs.js'
-import { NO_MEMORY_HISTORY, type MemoryAuthor, type MemoryHistory } from './memory-history.js'
+import { NO_MEMORY_HISTORY, type MemoryAuthor, type MemoryHistory, type SalvageWrite } from './memory-history.js'
 
 const REWRITE_ATTEMPTS = 3
 /** Lines a key's removals are remembered for; the oldest goes first. */
@@ -101,7 +101,7 @@ export function createMemoryRecord(
     path: string,
     by: MemoryAuthor,
     make: (file: string, record: string | null) => MemoryChange | Promise<MemoryChange>,
-    beforeWrite?: (made: MemoryChange) => Promise<void>,
+    beforeWrite?: (made: MemoryChange) => Promise<void | SalvageWrite>,
     signal?: AbortSignal,
   ): Promise<MemoryChange> => {
     signal?.throwIfAborted()
@@ -121,19 +121,19 @@ export function createMemoryRecord(
         const recorded = text === null ? next : applyMemoryChange(text, asked)
         unreadable = current === null
         const fromFile = memoryChange(base, next)
-        await beforeWrite?.(fromFile)
+        const salvage = await beforeWrite?.(fromFile) || undefined
         signal?.throwIfAborted()
         const fromRecord = text === null ? NO_MEMORY_CHANGE : memoryChange(text, recorded)
         const receipt = mergeMemoryChanges(fromFile, fromRecord)
         const publish = history.publish && next !== base ? history.publish : null
         let wrote: boolean
-        if (publish) wrote = await publish(key, path, current, next, by, receipt)
+        if (publish) wrote = await publish(key, path, current, next, by, receipt, salvage)
         else if (current === null) wrote = isEmptyMemoryChange(fromFile) || await fs.writeText(path, next, { exclusive: true })
         else wrote = next === current || await fs.replaceText(path, current, next)
         if (wrote) {
           made = receipt
           if (keys.get(key) === owner) {
-            if (!publish) await noted(key, by, made)
+            if (!publish) await history.append(key, by, made, salvage)
             const removed = [...fromFile.removed, ...fromRecord.removed]
             if (removed.length > 0) {
               // A version of its own: a turn starting after it may add the line again.

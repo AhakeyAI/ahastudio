@@ -1,6 +1,6 @@
 # SQLite P6 退场与发布
 
-基于 `feat/sqlite-v3@fe9849f`，在 `feat/sqlite-p6` 完成 `database_upgrade_plan.md` 第 2、2.1、7、8、8.1、8.2 节的退场与发布阶段。生产 Schema 仍为 **v1**；本阶段不导入、不迁移、不双写、不自动删除任何旧业务 JSON，也不把旧文件当作兜底来源。
+基于 `feat/sqlite-v3@fe9849f`，在 `feat/sqlite-p6` 完成 `database_upgrade_plan.md` 第 2、2.1、7、8、8.1、8.2 节的退场与发布阶段。生产 Schema 仍为 **v1**；不导入、不迁移、不双写、不自动删除 SQLite Profile 之前的旧业务 JSON，也不把这些文件当作兜底来源。
 
 ## 1. 清理清单与正式目录
 
@@ -38,6 +38,13 @@
 
 PTY 守护进程发现文件不属于 Profile 资产。除了上述 `profiles/` 和 `runtime/`，AhaStudio 不读取、写入、迁移、`stat` 或删除 `<userData>` 下退休构建留下的文件；`orchestration-state.json` 也在禁止访问之列。
 
+### Memory 状态与崩溃恢复
+
+- 整理移出的行、保留决定和待答提案按项目存入 `app-state.db` 的 `state_documents`（`memory:salvage:<projectId>`）。任务日志的补写时间存入同表的 `memory:journal`。Markdown 正文仍在文件中。日志先按日期和任务引用去重写入，成功后再推进时间，崩溃后可重复补写。
+- 首次打开尚无 `memory:journal` 记录的可写 v1 Profile 时，只接收该 Profile 内原来仍在用的 `memory/salvage/<projectId>.json` 和 `memory/journal-state.json`。若原写入在替换过程中中断，正式文件缺失时读取同名的 `.aha-guarded` 原件。全部校验成功后在一个事务中写入，原件保留，之后不再用作状态来源。任一文件不可读或格式错误时不提交，提示修复后重试或恢复备份。不会访问 Profile 外已退役的存储。
+- 整理移出或本人恢复行时，`file_operations` 同时保存文件哈希、历史收据和对应的 salvage 变更。发布前核对版本，待确认期间禁止其他操作覆盖该版本。先刷新临时文件，再用硬链接发布，尽可能同步目录（部分系统不支持），最后在同一事务中提交历史、salvage 和清除意图。`memory_history` 分页读取，不按时间或条数裁剪。
+- 启动核对时，文件与写后内容一致就补记收据，与写前内容一致就放弃未生效的操作。两者均不匹配时逐文件询问，默认“继续暂停”，下次启动再问，期间备份标为不完整。“保留现状并恢复写入”只放弃对应未确认操作，不改文件、不补记成功。确认期间文件又变化则维持暂停。
+
 ## 2. 启动、诊断与恢复
 
 `electron/persistence/profile-startup.ts` 在不使用 SQLite 的主进程中读取 Profile 自身描述、数据库文件头（含 `user_version`）和备份清单，输出诊断，不创建或修复目录。`main.ts` 用原生对话框串起恢复动作，所有改变数据的确认默认按钮为“取消”。
@@ -45,6 +52,7 @@ PTY 守护进程发现文件不属于 Profile 资产。除了上述 `profiles/` 
 - **空 Profile**：只显示“新建工作区 / 从备份恢复… / 退出”。在用户明确选择前不创建数据库。全部文件丢失与首次安装无法可靠区分，因此始终提供显式“选择已有备份”入口，不声称能自动辨别。
 - **已初始化 V3 Profile 缺库**：与空 Profile 分开处理。`app-state.db` 或 `runtime.db` 任一缺失都报 `MISSING`，拒绝启动，不创建空库、不覆盖另一库；缺 `profile.json` 或目录有不明内容同样拒绝初始化。
 - **损坏、权限、锁、磁盘满、I/O、格式不兼容**：分类显示原因，保留原数据库、WAL/SHM 和诊断信息，提供重试、恢复、打开数据目录或导出诊断；不静默删除、不用旧 JSON 或空库兜底。
+- **打开数据库后加载失败**：包括工作区布局、记忆恢复、交付记录或工作流加载失败。停止已启动的服务并关闭 Profile 后，提供重试、从备份恢复、打开目录和导出诊断。重试或恢复成功会重启应用，避免在原进程重复注册 IPC 或启动服务。
 - **更高版本或目标版本更高的未完成升级**：整组只读，禁止 DDL、自修复、唤醒、CLI 重启、记忆整理和文件回收；只提供诊断、导出副本、打开目录和退出。
 - **升级失败**：可重试（从各库已提交的版本继续），或整组回滚到升级前备份。回滚把失败留下的数据库及 sidecar 移到 `upgrade/failed-<uuid>/`，不删除。
 - **恢复**：`prepareRestore` 在隔离目录验证整组备份，`requestRestore` 记录下次启动切换，`applyPendingRestore` 只用 rename 切换；原目录保留为 `default.before-restore-*`，不会删除。恢复不会自动重发未确认的外部调用，旧一次性授权需要重新确认。
@@ -88,6 +96,8 @@ node scripts/sqlite-p6-packaged-smoke.mjs
 
 - 空 Profile 弹出首次启动页，选择“新建工作区”后才创建两库；
 - `worker.js`、`search-worker.js` 从 app.asar 加载，`node:sqlite`、FTS5 中文查询命中 `任务 TASK-1`；
+- 外部改动和待处理意图冲突时，选择“保留现状并恢复写入”，外部改动保留，下一份备份完整；
+- 工作区布局损坏但 `quick_check` 仍通过时，启动恢复对话框能从备份恢复，应用重启后搜索可用，保留损坏的原目录；
 - 渲染器创建完整整组备份，确认“恢复并重启”后新进程读到恢复前状态，备份后写入的语音凭据不再存在，旧目录保留；
 - 退出码为 0，应用进程全部退出，Profile 目录可重命名（无残留句柄）；
 - 六种旧路径样本字节和内容不变；不需要新增 `asarUnpack`。

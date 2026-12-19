@@ -6,10 +6,9 @@
 // hand never is. Orca defines the proposal, answer and expiry rules without running them; here the
 // tidy-up timer runs them and the person answers in the proposal's own reply box in the Memory panel.
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
 import { z } from 'zod'
 import type { AutoMemory, MemoryKey } from './auto-memory.js'
-import type { MemoryFilesystem } from './memory-fs.js'
+import type { SalvageWrite } from './memory-history.js'
 import { chainedBelow, memoryFactKeys, memoryLineKey, parseMemoryFacts } from './memory-lines.js'
 import { looksSecret } from './memory-secrets.js'
 import { MEMORY_JOURNAL_PREFIX } from './memory-topics.js'
@@ -29,8 +28,8 @@ const sourceSchema = z.object({
   expiries: z.number().default(0),
 })
 const proposalSchema = z.object({ id: z.string(), at: z.number(), hashes: z.array(z.string()), notes: z.array(z.string().nullable()) })
-const fileSchema = z.object({
-  sources: z.record(z.string(), sourceSchema).default({}),
+export const salvageSchema = z.object({
+  sources: z.record(z.string(), sourceSchema),
   proposal: proposalSchema.nullable().default(null),
   lastProposalAt: z.number().optional(),
   /** Lines older versions moved, read once from the journal files. */
@@ -38,7 +37,7 @@ const fileSchema = z.object({
 })
 
 export type SalvageSource = z.infer<typeof sourceSchema>
-type SalvageFile = z.infer<typeof fileSchema>
+type SalvageFile = z.infer<typeof salvageSchema>
 
 /** The heading the status move writes over the lines it files into a month's journal. */
 export const STATUS_MOVED_HEADING = '# Status moved out of MEMORY.md'
@@ -58,7 +57,7 @@ export type SalvageAnswer =
   | { kept: number; already: number; declined: number; unrestorable: number }
 
 export interface MemorySalvageDeps {
-  memory: Pick<AutoMemory, 'fs' | 'paths' | 'record' | 'ensure' | 'topics'> & { rawFs?: MemoryFilesystem }
+  memory: Pick<AutoMemory, 'fs' | 'paths' | 'record' | 'ensure' | 'topics' | 'database'>
   ownerNames: () => Promise<string[]>
   now?: () => number
   changed?: (key: MemoryKey) => void
@@ -88,31 +87,13 @@ export class MemorySalvage {
     this.now = deps.now ?? Date.now
   }
 
-  private path(key: MemoryKey) {
-    const paths = this.deps.memory.paths(key)
-    return paths.salvage ?? join(paths.folder, '..', 'salvage', `${key}.json`)
+  private async load(key: MemoryKey) {
+    const { revision, document } = await this.deps.memory.database.readSalvage(key)
+    return { revision, data: salvageSchema.parse(revision ? document : { sources: {} }) }
   }
 
-  private get stateFs() {
-    return this.deps.memory.rawFs ?? this.deps.memory.fs
-  }
-
-  /** The record; null when the file is unreadable, which is never written over: what it held may
-   *  be the only record of a move. Only a missing file is an empty record. */
-  private async load(key: MemoryKey): Promise<SalvageFile | null> {
-    let text: string | null
-    try { text = await this.stateFs.readText(this.path(key)) } catch { return null }
-    if (text === null) return fileSchema.parse({})
-    try { return fileSchema.parse(JSON.parse(text)) } catch (error) {
-      console.warn('[memory] salvage record unreadable; leaving it as it is', error)
-      return null
-    }
-  }
-
-  private async save(key: MemoryKey, data: SalvageFile) {
-    const path = this.path(key)
-    await this.stateFs.makeDirectory(join(path, '..'))
-    if (!await this.stateFs.writeText(path, JSON.stringify(data))) throw new Error('salvage record not written')
+  private async save(key: MemoryKey, revision: number, data: SalvageFile) {
+    await this.deps.memory.database.appendHistory({ scope: key, row: null, salvage: { revision, document: data } })
   }
 
   /** One step at a time per project; the next waits for this one, never for its failure. */
@@ -131,21 +112,29 @@ export class MemorySalvage {
    *  state, so a line moved again after a restore is still the restored one. */
   recordMoved(key: MemoryKey, month: string, lines: readonly string[]): Promise<void> {
     return this.serial(key, async () => {
-      const data = await this.load(key)
-      if (!data) return
-      if (addMoved(data, month, lines, this.now()) > 0) await this.save(key, data)
+      const { revision, data } = await this.load(key)
+      if (addMoved(data, month, lines, this.now()) > 0) await this.save(key, revision, data)
     })
   }
 
   /** What the status move leaves in MEMORY.md: lines that read as the person deciding, and lines the
    *  person kept from a proposal, which would otherwise be moved straight out again. */
-  async exempt(key: MemoryKey): Promise<(text: string) => boolean> {
+  async prepareTidy(key: MemoryKey) {
     const names = await this.deps.ownerNames().catch(() => [])
     const test = salvageCandidateTest(names)
-    const data = await this.serial(key, () => this.load(key)).catch(() => null)
-    const kept = new Set(Object.values(data?.sources ?? {}).filter(source => source.state === 'kept' || source.state === 'kept-already-present')
+    const { data, revision } = await this.serial(key, () => this.load(key))
+    const kept = new Set(Object.values(data.sources).filter(source => source.state === 'kept' || source.state === 'kept-already-present')
       .map(source => keyOfText(factText(source.line))))
-    return text => test(text) || kept.has(keyOfText(text))
+    return {
+      exempt: (text: string) => test(text) || kept.has(keyOfText(text)),
+      // Build a fresh update on every file CAS attempt. The worker checks the revision
+      // before publication, including answers made while the model was running.
+      moved: (month: string, lines: string[]): SalvageWrite => {
+        const document = { ...data, sources: { ...data.sources } }
+        addMoved(document, month, lines, this.now())
+        return { revision, document }
+      },
+    }
   }
 
   /** Called from the tidy-up timer: reads lines older versions moved (once), expires a proposal left
@@ -157,8 +146,7 @@ export class MemorySalvage {
   }
 
   private async tickOne(key: MemoryKey) {
-    const data = await this.load(key)
-    if (!data) return
+    const { data, revision } = await this.load(key)
     const now = this.now()
     let dirty = false
     if (!data.legacyChecked) {
@@ -187,7 +175,7 @@ export class MemorySalvage {
       }
     }
     if (!dirty) return
-    await this.save(key, data)
+    await this.save(key, revision, data)
     this.deps.changed?.(key)
   }
 
@@ -245,14 +233,14 @@ export class MemorySalvage {
   }
 
   async view(key: MemoryKey): Promise<SalvageView> {
-    const data = await this.serial(key, () => this.load(key)).catch(() => null)
-    const proposal = data?.proposal
-    if (!proposal) return null
+    const snapshot = await this.serial(key, () => this.load(key)).catch(() => null)
+    const proposal = snapshot?.data.proposal
+    if (!proposal || !snapshot) return null
     const secrets = this.deps.secrets?.() ?? []
     const shown = (line: string) => looksSecret(line, secrets) ? '内容已隐藏' : line
     return {
       id: proposal.id, at: proposal.at, expiresAt: proposal.at + SALVAGE.expiresMs,
-      lines: proposal.hashes.map((hash, index) => ({ n: index + 1, line: shown(data.sources[hash]?.line ?? ''),
+      lines: proposal.hashes.map((hash, index) => ({ n: index + 1, line: shown(snapshot.data.sources[hash]?.line ?? ''),
         note: proposal.notes[index] ? shown(proposal.notes[index]!) : null })),
     }
   }
@@ -262,9 +250,9 @@ export class MemorySalvage {
    *  restores nothing and leaves the proposal open. */
   answer(key: MemoryKey, id: string, text: string): Promise<SalvageAnswer> {
     return this.serial(key, async () => {
-      const data = await this.load(key)
-      const proposal = data?.proposal
-      if (!data || !proposal || proposal.id !== id) return { gone: true as const }
+      const { data, revision } = await this.load(key)
+      const proposal = data.proposal
+      if (!proposal || proposal.id !== id) return { gone: true as const }
       const picks = parseSalvageAnswer(text, proposal.hashes.length)
       if (picks === null) return { unreadable: true as const }
       const chosen = new Set(picks.map(n => proposal.hashes[n - 1]!))
@@ -274,6 +262,20 @@ export class MemorySalvage {
         return chosen.has(hash) && line.length <= SALVAGE.lineChars && !looksSecret(line, secrets)
       })
       const restored = new Set<string>()
+      let counts = { kept: 0, already: 0, declined: 0, unrestorable: 0 }
+      const answer = (): SalvageWrite => {
+        counts = { kept: 0, already: 0, declined: 0, unrestorable: 0 }
+        for (const hash of proposal.hashes) {
+          const source = data.sources[hash]
+          if (!source) continue
+          const state = !chosen.has(hash) ? 'declined' : !restore.includes(hash) ? 'unrestorable'
+            : restored.has(hash) ? 'kept' : 'kept-already-present'
+          counts[state === 'kept' ? 'kept' : state === 'kept-already-present' ? 'already' : state]++
+          data.sources[hash] = { ...source, state }
+        }
+        data.proposal = null
+        return { revision, document: data }
+      }
       if (restore.length > 0) {
         await this.deps.memory.ensure(key)
         const { file } = this.deps.memory.paths(key)
@@ -286,19 +288,11 @@ export class MemorySalvage {
           restored.clear()
           for (const hash of added) restored.add(hash)
           return { added: chainedBelow(current, added.map(hash => data.sources[hash]!.line)), removed: [] }
-        })
+        }, async () => answer())
+      } else {
+        answer()
+        await this.save(key, revision, data)
       }
-      const counts = { kept: 0, already: 0, declined: 0, unrestorable: 0 }
-      for (const hash of proposal.hashes) {
-        const source = data.sources[hash]
-        if (!source) continue
-        const state = !chosen.has(hash) ? 'declined' : !restore.includes(hash) ? 'unrestorable'
-          : restored.has(hash) ? 'kept' : 'kept-already-present'
-        counts[state === 'kept' ? 'kept' : state === 'kept-already-present' ? 'already' : state]++
-        data.sources[hash] = { ...source, state }
-      }
-      data.proposal = null
-      await this.save(key, data)
       this.deps.changed?.(key)
       return counts
     })

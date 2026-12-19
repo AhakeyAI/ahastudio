@@ -25,7 +25,7 @@ type Access = { domain: Domain; write: boolean };
 // cache update, a successful read or a write to the other file proves nothing.
 const appWrites = new Set<keyof AppState>([
   'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
-  'beginFile', 'finishFile', 'saveTidy', 'recoverTidy',
+  'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
 ]);
 const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
 const orchestrationWrites = new Set<keyof OrchestrationState>([
@@ -171,6 +171,8 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       projects: operation('projects'), saveProject: operation('saveProject'),
       history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),
       beginFile: operation('beginFile'), finishFile: operation('finishFile'),
+      readSalvage: operation('readSalvage'), readJournal: operation('readJournal'),
+      initializeMemory: operation('initializeMemory'), saveJournal: operation('saveJournal'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),
     };

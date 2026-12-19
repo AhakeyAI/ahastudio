@@ -126,7 +126,8 @@ function attemptGuardedAtomicWrite(
   const heldPath = getGuardedOperationHeldPath(targetPath)
   recoverInterruptedGuardedOperation(heldPath, targetPath)
   try {
-    writeFileSync(tmpPath, contents, { encoding: 'utf-8', mode: options?.mode })
+    // Flush the inode before either the exclusive or replacement hard link can expose it.
+    writeFileSync(tmpPath, contents, { encoding: 'utf-8', mode: options?.mode, flag: 'wx', flush: true })
     if (expectedContents === null) {
       return publishFileWithoutOverwrite(tmpPath, targetPath)
     }
