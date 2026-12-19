@@ -1,0 +1,102 @@
+(footprint "SolderWirePads_1x02_P2mm"
+	(version 20241229)
+	(generator "voicekey_generate")
+	(generator_version "9.0")
+	(layer "F.Cu")
+	(descr "2 hand-solder wire pads, 2mm pitch")
+	(tags "wire solder pads")
+	(property "Reference" "REF**"
+		(at 0 -1.8 0)
+		(layer "F.SilkS")
+		(uuid "b4e324c2-64ef-5406-ac10-3d9ae03c8726")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Value" "SolderWirePads_1x02_P2mm"
+		(at 0 3.8 0)
+		(layer "F.Fab")
+		(uuid "afd66d4c-c343-5301-b3a2-893d632f19a6")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "42ef27bc-7e4c-56bf-8f2a-66553a3eb5ef")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(property "Description" "2 hand-solder wire pads, 2mm pitch"
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "8037e7be-b94b-572b-9422-dd0d4cbee9fb")
+		(effects
+			(font
+				(size 0.8 0.8)
+				(thickness 0.12)
+			)
+		)
+	)
+	(attr smd)
+	(fp_rect
+		(start -1.25 -0.85)
+		(end 1.25 2.85)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+		(uuid "13e8a1bb-0da6-5028-a4c4-63be49792413")
+	)
+	(fp_rect
+		(start -1 -0.6)
+		(end 1 2.6)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.Fab")
+		(uuid "2a62343a-0100-5da7-9584-171471bbb6a8")
+	)
+	(fp_line
+		(start -1.5 -0.6)
+		(end -1.5 0.6)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "8ec82a4c-680a-5854-a25b-2952e15a5022")
+	)
+	(pad "1" smd roundrect
+		(at 0 0)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "9bb2cf24-eac0-5550-9627-822e57f5b3e8")
+	)
+	(pad "2" smd roundrect
+		(at 0 2)
+		(size 2 1.2)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25)
+		(uuid "052324b5-d123-5956-82dc-062d06075be7")
+	)
+	(embedded_fonts no)
+)
