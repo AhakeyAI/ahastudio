@@ -1,4 +1,5 @@
-import { readFileSync, rmdirSync } from 'node:fs';
+import { existsSync, readFileSync, rmdirSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,6 +39,111 @@ function samePath(a: string, b: string): boolean {
 export function resolveUserDataDir(inputs: UserDataInputs): string {
   if (inputs.explicitSwitch || !samePath(inputs.current, inputs.electronDefault)) return inputs.current;
   return join(inputs.appData, inputs.packaged ? APP_DATA_DIR_NAME : DEV_APP_DATA_DIR_NAME);
+}
+
+export interface AppDataFallbackInputs {
+  platform?: NodeJS.Platform;
+  env?: Readonly<Record<string, string | undefined>>;
+  homeDir?: string;
+  tempDir?: string;
+}
+
+/**
+ * Fallback application-data root when Electron's `app.getPath('appData')` throws (for example on
+ * Windows when `APPDATA` / `USERPROFILE` is stripped from a child environment or KnownFolder lookup fails).
+ */
+export function fallbackAppDataDir(inputs: AppDataFallbackInputs = {}): string {
+  const platform = inputs.platform ?? process.platform;
+  const env = inputs.env ?? process.env;
+  const resolveHome = (): string => {
+    if (inputs.homeDir !== undefined) return inputs.homeDir;
+    try {
+      return homedir();
+    } catch {
+      return '';
+    }
+  };
+  const home = resolveHome();
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim();
+    if (appData) return appData;
+    const profile = env.USERPROFILE?.trim() || home;
+    if (profile) return join(profile, 'AppData', 'Roaming');
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) return localAppData;
+  } else if (platform === 'darwin') {
+    if (home) return join(home, 'Library', 'Application Support');
+  } else {
+    const xdg = env.XDG_CONFIG_HOME?.trim();
+    if (xdg) return xdg;
+    if (home) return join(home, '.config');
+  }
+  return join(inputs.tempDir ?? tmpdir(), APP_SLUG);
+}
+
+export interface BootstrapUserDataAppApi {
+  getPath(name: 'appData' | 'userData'): string;
+  getName(): string;
+  isPackaged: boolean;
+  commandLine: {
+    hasSwitch(name: string): boolean;
+    getSwitchValue?(name: string): string;
+  };
+}
+
+export interface BootstrapUserDataResult {
+  userDataRoot: string;
+  electronDefault: string | null;
+  electronDefaultExisted: boolean;
+}
+
+/**
+ * Resolves the startup `userData` directory safely without crashing when `app.getPath('appData')`
+ * or `app.getPath('userData')` fails, while preserving `existsSync` checks before Electron creates
+ * its default directory on the first `userData` read.
+ */
+export function resolveBootstrapUserData(
+  api: BootstrapUserDataAppApi,
+  fallbackInputs?: AppDataFallbackInputs,
+): BootstrapUserDataResult {
+  const explicitSwitch = api.commandLine.hasSwitch('user-data-dir');
+  const explicitValue = explicitSwitch ? api.commandLine.getSwitchValue?.('user-data-dir')?.trim() ?? '' : '';
+
+  let electronAppData: string | null = null;
+  try {
+    electronAppData = api.getPath('appData') || null;
+  } catch {
+    electronAppData = null;
+  }
+
+  const effectiveAppData = electronAppData ?? fallbackAppDataDir(fallbackInputs);
+  const electronDefault = electronAppData ? join(electronAppData, api.getName()) : null;
+  // Probe before reading `userData`, which creates Electron's default folder on demand.
+  const electronDefaultExisted = electronDefault ? existsSync(electronDefault) : true;
+
+  let currentUserData: string | null = null;
+  try {
+    currentUserData = api.getPath('userData') || null;
+  } catch {
+    currentUserData = null;
+  }
+
+  const effectiveDefault = electronDefault ?? join(effectiveAppData, api.getName());
+  if (explicitSwitch) {
+    const userDataRoot = currentUserData
+      || explicitValue
+      || join(effectiveAppData, api.isPackaged ? APP_DATA_DIR_NAME : DEV_APP_DATA_DIR_NAME);
+    return { userDataRoot, electronDefault, electronDefaultExisted };
+  }
+
+  const userDataRoot = resolveUserDataDir({
+    appData: effectiveAppData,
+    current: currentUserData ?? effectiveDefault,
+    electronDefault: effectiveDefault,
+    packaged: api.isPackaged,
+    explicitSwitch: false,
+  });
+  return { userDataRoot, electronDefault, electronDefaultExisted };
 }
 
 /**
