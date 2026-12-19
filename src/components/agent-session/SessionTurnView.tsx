@@ -334,7 +334,7 @@ const TimelineItem = memo(function TimelineItem({
 });
 
 /**
- * A turn AhaStation started (Worker news, stall reminder): shown apart from what the person typed.
+ * A turn AhaStudio started (Worker news, stall reminder): shown apart from what the person typed.
  * Agent messages inside a Workstream wake get the same card as the message the sender wrote.
  */
 function SystemWakeRow({ text, generation }: { text: string; generation: number }) {

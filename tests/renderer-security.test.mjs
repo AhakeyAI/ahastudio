@@ -19,7 +19,7 @@ test('packaged renderer enables local ONNX/VAD execution and cross-origin isolat
 });
 
 test('app protocol only serves files inside the renderer bundle', () => {
-  const root = resolve('Applications', 'AhaStation', 'dist');
+  const root = resolve('Applications', 'AhaStudio', 'dist');
   assert.equal(
     resolveAppAssetPath(root, 'app://bundle/assets/app.js'),
     join(root, 'assets', 'app.js'),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -17,6 +17,7 @@ import {
   resolveReleasePlan,
 } from '../scripts/verify-release-version.mjs';
 import { stageReleaseArtifacts } from '../scripts/stage-release-artifacts.mjs';
+import { macAppPath, readBuilderConfig, releaseDir, winUnpackedExePath } from '../scripts/packaged-app.mjs';
 import ghTestReporter from '../scripts/gh-test-reporter.mjs';
 
 test('run-tests splits fast suite from long real-Git E2E and applies Windows concurrency default', () => {
@@ -139,23 +140,23 @@ test('stage-release-artifacts copies installers with spaces and ignores unpacked
   const releaseDir = join(root, 'release');
   const outputDir = join(root, 'release-artifacts');
   mkdirSync(join(releaseDir, 'win-unpacked'), { recursive: true });
-  writeFileSync(join(releaseDir, 'win-unpacked', 'AhaStation.exe'), 'unpacked');
+  writeFileSync(join(releaseDir, 'win-unpacked', 'AhaStudio.exe'), 'unpacked');
   writeFileSync(join(releaseDir, 'builder-debug.yml'), 'debug: true\n');
-  writeFileSync(join(releaseDir, 'AhaStation Local CLI Setup 0.1.0.exe'), 'installer-binary');
-  writeFileSync(join(releaseDir, 'AhaStation Local CLI Setup 0.1.0.exe.blockmap'), 'blockmap-data');
+  writeFileSync(join(releaseDir, 'AhaStudio-0.1.0-win-x64.exe'), 'installer-binary');
+  writeFileSync(join(releaseDir, 'AhaStudio-0.1.0-win-x64.exe.blockmap'), 'blockmap-data');
 
   const staged = stageReleaseArtifacts({ releaseDir, outputDir });
   assert.deepEqual(
     staged.map((f) => f.name),
     [
-      'AhaStation Local CLI Setup 0.1.0.exe',
-      'AhaStation Local CLI Setup 0.1.0.exe.blockmap',
+      'AhaStudio-0.1.0-win-x64.exe',
+      'AhaStudio-0.1.0-win-x64.exe.blockmap',
     ],
   );
   assert.equal(existsSync(join(outputDir, 'builder-debug.yml')), false);
   assert.equal(existsSync(join(outputDir, 'win-unpacked')), false);
   assert.equal(
-    readFileSync(join(outputDir, 'AhaStation Local CLI Setup 0.1.0.exe'), 'utf8'),
+    readFileSync(join(outputDir, 'AhaStudio-0.1.0-win-x64.exe'), 'utf8'),
     'installer-binary',
   );
 
@@ -168,6 +169,22 @@ test('stage-release-artifacts copies installers with spaces and ignores unpacked
   );
 });
 
+test('packaged-app paths follow electron-builder productName and output directory', () => {
+  const config = readBuilderConfig();
+  assert.equal(config.productName, 'AhaStudio');
+  assert.equal(config.appId, 'com.ahastudio.desktop');
+  for (const key of ['nsis', 'dmg', 'appImage']) {
+    assert.match(config[key].artifactName, /^\$\{productName\}-\$\{version\}-(win|mac|linux)-\$\{arch\}\.\$\{ext\}$/, key);
+  }
+  assert.equal(winUnpackedExePath({ config }), join(releaseDir(config), 'win-unpacked', 'AhaStudio.exe'));
+  assert.equal(macAppPath({ config }), join(releaseDir(config), 'mac-arm64', 'AhaStudio.app'));
+
+  const custom = { productName: 'Other Name', directories: { output: 'out' } };
+  const fakeRoot = resolve(tmpdir(), 'aha-fake-repo');
+  assert.equal(winUnpackedExePath({ config: custom, root: fakeRoot }), join(fakeRoot, 'out', 'win-unpacked', 'Other Name.exe'));
+  assert.equal(macAppPath({ config: custom, root: fakeRoot, outputDirName: 'mac' }), join(fakeRoot, 'out', 'mac', 'Other Name.app'));
+  assert.throws(() => winUnpackedExePath({ config: {} }), /productName/);
+});
 test('gh-test-reporter emits GitHub Actions annotations for leaf failures and skips aggregate wrappers', async () => {
   async function* events() {
     yield { type: 'test:pass', data: { name: 'ok' } };

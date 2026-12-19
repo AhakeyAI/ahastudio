@@ -1,4 +1,6 @@
 import { app, clipboard, ipcMain, nativeTheme, webContents } from 'electron';
+import { release } from 'node:os';
+import { APP_NAME } from '../app-identity.js';
 import { requestMicrophoneAccess } from '../microphone-access.js';
 import { handleStateWrite } from './validators.js';
 import { getSettings, updateSettings, type Settings } from '../store.js';
@@ -25,6 +27,14 @@ export function buildUiPreferencesUpdate(
 
 export function registerDesktopIpc(): void {
   ipcMain.handle('app:version', () => app.getVersion());
+  ipcMain.handle('app:info', () => ({
+    name: APP_NAME,
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    node: process.versions.node,
+    os: `${process.platform} ${release()} ${process.arch}`,
+  }));
 
   ipcMain.handle('clipboard:read', async () => {
     const [text, hasPng, hasJpeg] = await Promise.all([

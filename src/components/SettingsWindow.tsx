@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
+import { SettingsAppInfo } from './SettingsAppInfo';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
 import './settings-window.css';
@@ -45,6 +46,7 @@ export function SettingsWindow() {
               {section.label}
             </button>
           ))}
+          <SettingsAppInfo />
         </nav>
         <main className="settings-content">
           {activeSection === 'appearance' && <AppearanceSettingsPanel />}

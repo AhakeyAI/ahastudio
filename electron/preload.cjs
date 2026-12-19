@@ -118,6 +118,7 @@ const api = {
   },
 
   appVersion: () => ipcRenderer.invoke('app:version'),
+  appInfo: () => ipcRenderer.invoke('app:info'),
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:write-text', text),
   relaunchApp: () => ipcRenderer.invoke('app:relaunch'),

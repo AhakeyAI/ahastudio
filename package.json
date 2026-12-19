@@ -1,8 +1,8 @@
 {
-  "name": "ahastation-local-cli",
+  "name": "ahastudio",
   "version": "0.1.0",
   "private": true,
-  "description": "Standalone Local CLI Workspace with Voice ASR Input extracted from AhaStation",
+  "description": "AhaStudio：在一个工作台里使用本机 AI 编程工具",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {

@@ -14,16 +14,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { winUnpackedExePath } from './packaged-app.mjs';
 
 if (process.platform !== 'win32') {
   console.log('sqlite-p6-packaged-smoke: Windows only (see docs/sqlite-p6.md for macOS / Linux)');
   process.exit(0);
 }
 
-const root = fileURLToPath(new URL('../', import.meta.url));
-const exe = resolve(process.argv[2] ?? join(root, 'release', 'win-unpacked', 'AhaStation Local CLI.exe'));
+const exe = process.argv[2] ? resolve(process.argv[2]) : winUnpackedExePath();
 const resources = join(dirname(exe), 'resources');
 assert.ok(existsSync(exe), `missing packaged app: ${exe}`);
 assert.ok(statSync(join(resources, 'app.asar')).isFile(), 'app.asar missing');

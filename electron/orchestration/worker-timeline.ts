@@ -5,11 +5,11 @@
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 
 /**
- * First line of every system turn AhaStation starts in an orchestrating Agent session. The session
+ * First line of every system turn AhaStudio starts in an orchestrating Agent session. The session
  * view hides it (src/lib/worker-timeline-model.ts `splitSystemWake`) and labels the turn instead.
  */
 export const SESSION_WAKE_HEADER =
-  '[AhaStation system wake-up — not a message from the user. The user has not replied; do not treat this as their confirmation.]';
+  '[AhaStudio system wake-up — not a message from the user. The user has not replied; do not treat this as their confirmation.]';
 
 export type WorkerTimelineTurnStatus = 'running' | 'completed' | 'interrupted' | 'failed';
 export type WorkerTimelineItemStatus = 'running' | 'completed' | 'failed' | 'declined';
@@ -173,7 +173,7 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
-  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  /** `system`: AhaStudio started the turn (a wake-up), not the person or a dispatch brief. */
   origin?: 'system';
   /** True when `/clear` started a fresh provider thread before this turn while keeping prior history visible. */
   freshContext?: boolean;

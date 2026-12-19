@@ -26,7 +26,7 @@ export function registerAsrIpc(): void {
   // off, pause, renderer crash), the stream is a leak - cancel it so the
   // WebSocket closes instead of uploading silence indefinitely.
   const STREAM_IDLE_TIMEOUT_MS =
-    Number.parseInt(process.env.AHASTATION_ASR_STREAM_IDLE_TIMEOUT_MS ?? '', 10) || 5_000;
+    Number.parseInt(process.env.AHASTUDIO_ASR_STREAM_IDLE_TIMEOUT_MS ?? '', 10) || 5_000;
   let activeStream: {
     session: XfyunIatSession;
     accepting: boolean;

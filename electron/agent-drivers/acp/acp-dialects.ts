@@ -224,7 +224,7 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
 // --- Grok (`grok agent stdio`) ---
 
 const GROK_PLAN_SHOWN =
-  'AhaStation showed your plan to the user. Stop here and wait for their feedback or a request to implement it in a later turn.';
+  'AhaStudio showed your plan to the user. Stop here and wait for their feedback or a request to implement it in a later turn.';
 
 function grokQuestions(params: unknown): AcpQuestionPresentation {
   const asked = (Array.isArray(object(params).questions) ? object(params).questions as unknown[] : []).map(object)

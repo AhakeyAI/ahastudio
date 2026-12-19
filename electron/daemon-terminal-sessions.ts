@@ -22,7 +22,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function toDaemonUuid(rawId: string): string {
   if (UUID_RE.test(rawId)) return rawId.toLowerCase();
   const bytes = Buffer.from(
-    createHash('sha256').update(`ahastation-terminal:${rawId}`).digest().subarray(0, 16)
+    createHash('sha256').update(`ahastudio-terminal:${rawId}`).digest().subarray(0, 16)
   );
   // Set RFC 4122 version 5 + variant 1 bits so Zod z.string().uuid() always accepts it.
   bytes[6] = (bytes[6]! & 0x0f) | 0x50;

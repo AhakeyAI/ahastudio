@@ -1505,7 +1505,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
           hookEventName: 'PreToolUse',
           permissionDecision: decision,
           permissionDecisionReason: decision === 'allow'
-            ? 'AhaStation orchestration tool for this role.'
+            ? 'AhaStudio orchestration tool for this role.'
             : AHA_TOOL_DENIED,
         },
       };
@@ -1537,7 +1537,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             permissionDecision: 'ask',
-            permissionDecisionReason: 'Read-only mode: AhaStation checks this command.',
+            permissionDecisionReason: 'Read-only mode: AhaStudio checks this command.',
           },
         };
       }

@@ -109,7 +109,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (durable file publication, Profile backup/startup
     recovery and the SQLite Profile under `sqlite/`), and `electron/git/`. `electron/app-paths.ts` is the
-    single map of Profile and per-run paths.
+    single map of Profile and per-run paths; `electron/app-identity.ts` holds the product name, app ID,
+    package version and the `<userData>` root (`AhaStudio`, dev `AhaStudio-dev`, explicit `--user-data-dir` wins).
+    Packaging scripts derive app paths from `electron-builder.json` via `scripts/packaged-app.mjs`.
 - `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
   Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
   `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and

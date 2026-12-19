@@ -239,7 +239,7 @@ const SPEC_OPEN_RE = /^=== (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 const SPEC_CLOSE_RE = /^=== END (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 
 // The header line electron/orchestration/coordinator-prompt.ts puts on a session wake-up.
-const SYSTEM_WAKE_HEAD_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+const SYSTEM_WAKE_HEAD_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake-up prompt into the messages it carries and the header meant for the agent. */
 export function splitSystemWake(prompt: string): { body: string; header: string | null } {

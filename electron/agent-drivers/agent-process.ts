@@ -44,7 +44,7 @@ export function resolveAgentCommand(command: string): string | null {
   return resolveBinaryFromPath(command);
 }
 
-/** Environment for an agent process: the person's own, minus AhaStation's terminal and token plumbing. */
+/** Environment for an agent process: the person's own, minus AhaStudio's terminal and token plumbing. */
 export function agentEnvironment(
   extra: Readonly<Record<string, string>> = {},
   envToDelete: readonly string[] = [],

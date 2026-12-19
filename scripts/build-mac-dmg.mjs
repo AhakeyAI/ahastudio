@@ -7,6 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { macAppPath } from './packaged-app.mjs';
 import { verifyMacApp } from './verify-macos-signing.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,7 +51,7 @@ export function buildMacInstaller({ arch = process.arch } = {}) {
   if (built.error) throw built.error;
   if (built.status !== 0) throw new Error(`electron-builder exited with status ${built.status ?? 1}`);
 
-  const appPath = join(root, 'release', appOutputDirName(arch), 'AhaStation Local CLI.app');
+  const appPath = macAppPath({ outputDirName: appOutputDirName(arch) });
   verifyMacApp(appPath, { allowAdhoc: !useCertificate });
 }
 

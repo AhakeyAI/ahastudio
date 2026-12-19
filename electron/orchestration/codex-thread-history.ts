@@ -27,7 +27,7 @@ const textOrNull = (value: unknown): string | null => (typeof value === 'string'
 const seconds = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value * 1000 : null);
 const millis = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
 
-// Every Worker brief starts with this header (see the dispatch prompt), and AhaStation starts all
+// Every Worker brief starts with this header (see the dispatch prompt), and AhaStudio starts all
 // Worker threads, so this is how a Worker conversation is told apart from one a person had.
 const WORKER_BRIEF = /^\s*\[Worker @/u;
 const firstLine = (value: string) => value.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? '';
