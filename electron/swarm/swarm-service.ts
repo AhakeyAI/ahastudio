@@ -877,6 +877,13 @@ export class SwarmService {
 
   private async killMemberHeld(swarmIdValue: string, member: SwarmMember, opts: { force?: boolean }): Promise<void> {
     await this.stopRuntime(member.id);
+    // The process is gone (OS exit confirmed); clear `working` before the cleanup proof inspects activity.
+    if (member.state === 'working') {
+      this.store.runMutation(() => {
+        member.state = 'stopped';
+        member.updatedAt = this.iso();
+      });
+    }
     // An integration member works in the host-owned integration worktree: kill never removes it.
     if (member.worktreePath && !member.integrationId) {
       if (opts.force === true) {
@@ -1475,9 +1482,9 @@ export class SwarmService {
       }
       if (!this.store.canDispatch(session.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state === 'killed') return;
-      rt ??= await this.startDriver(session, member);
+      rt ??= await this.startDriver(session, member) ?? undefined;
       // A kill that began while the driver was starting owns the worktree now.
-      if (this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
+      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
         retry = await this.stopForRelaunch(memberId);
@@ -1511,7 +1518,7 @@ export class SwarmService {
         target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
         text: `${member.brief}\n${session.objective}`, budget: { kind: 'first' }, hasQuery: true,
       }) : '';
-      if (this.disposed || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
+      if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
         settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
         return;
@@ -1545,6 +1552,7 @@ export class SwarmService {
       }
       failed = true;
       timeline.endActiveTurn('failed', delivery.reason);
+      if (this.disposed || this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       const lost = delivery.status === 'unknown_acceptance';
       if (!lost) rt.needsPreamble = freshThread;
       this.store.runMutation(() => {
@@ -1563,7 +1571,7 @@ export class SwarmService {
       // Thrown before the provider was called: the dispatch intent is canceled, never left "sending"
       // (a restart would read it as unknown and lock the member), and the wake seqs stay pending.
       if (!sent && outboxId) settleOutbox({ state: 'cancelled', reason: `failed_before_send: ${reason}`.slice(0, 500) });
-      if (this.store.isReadOnly() || !this.store.getMember(memberId)) return;
+      if (this.store.isReadOnly() || this.gitHeld.has(memberId) || !this.store.getMember(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       const runtime = this.runtime.get(memberId);
       if (!sent && runtime?.turnKey && seqs.length) runtime.turnKey = null;
       this.store.runMutation(() => {
@@ -1664,7 +1672,7 @@ export class SwarmService {
    * Starts the member's process on the shared resume-or-fresh path: a stored conversation is
    * rejoined; if that fails, the resuming process is stopped and a fresh one opens a new conversation.
    */
-  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime> {
+  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime | null> {
     const developerInstructions = this.memberInstructions(session, member);
     // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
     const launchId = this.deps.outbox?.begin({ kind: 'cli-launch', agentId: member.id, target: `@${member.name} (${member.cliId})`,
@@ -1673,6 +1681,10 @@ export class SwarmService {
     const settleLaunch = (outcome: OutboxOutcome) => {
       if (launchId && !this.store.isReadOnly()) this.deps.outbox!.settle(launchId, outcome);
     };
+    if (this.disposed || this.gitHeld.has(member.id) || member.state === 'killed' || !this.store.canDispatch(session.id)) {
+      settleLaunch({ state: 'cancelled', reason: 'launch_aborted_before_start' });
+      return null;
+    }
     let started: Awaited<ReturnType<typeof startAgentProcess<MemberRuntime>>>;
     try {
       started = await startAgentProcess<MemberRuntime>({
@@ -1693,6 +1705,10 @@ export class SwarmService {
       throw error;
     }
     settleLaunch({ state: 'acked', externalRef: started.sessionId });
+    if (this.disposed || this.gitHeld.has(member.id) || this.store.getMember(member.id)?.state === 'killed') {
+      if (this.runtime.isCurrent(member.id, started.rt)) await this.stopRuntime(member.id).catch(() => undefined);
+      return null;
+    }
     if (started.resumed) started.rt.needsPreamble = false;
     else this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {

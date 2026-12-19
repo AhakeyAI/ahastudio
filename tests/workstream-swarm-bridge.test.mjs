@@ -304,7 +304,10 @@ test('/teamwork approve_plan and grant need a later person turn; a killed member
   assert.match((await orch.call('swarm', { action: 'grant', name: 'helper', request: 'g1' })).granted, /npm install zod/);
   assert.ok(swarm.store.findMember(swarmId, 'helper').grants.some((key) => key.startsWith('sha256:') && !key.includes('npm install')), 'the approved legacy key is stored hashed');
 
-  await waitFor(() => !swarm.isMemberBusy(swarm.store.findMember(swarmId, 'helper')), { label: 'helper idle again' });
+  await waitFor(() => {
+    const current = swarm.store.findMember(swarmId, 'helper');
+    return current && current.pendingWakeSeqs.length === 0 && !swarm.isMemberBusy(current);
+  }, { label: 'helper idle again' });
   // Force discards work: only the person may force (IPC), never an agent tool call.
   await assert.rejects(orch.call('swarm', { action: 'kill', name: 'helper', force: true }), (error) => error.data?.reason === 'permission_denied');
   await orch.call('swarm', { action: 'kill', name: 'helper' });

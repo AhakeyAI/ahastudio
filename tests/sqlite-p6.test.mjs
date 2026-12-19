@@ -370,7 +370,8 @@ test('a Profile without its manifest, or with only assets, is never treated as a
   assert.deepEqual(tree(dir), before);
 
   const other = fixture(t).root;
-  mkdirSync(join(other, 'profiles', 'default', 'memory'), { recursive: true });
+  mkdirSync(join(other, 'profiles', 'default'), { recursive: true, mode: 0o700 });
+  mkdirSync(join(other, 'profiles', 'default', 'memory'), { mode: 0o700 });
   const assetsOnly = await startWith(other, true);
   assert.deepEqual([assetsOnly.kind, assetsOnly.problem], ['failed', 'invalid']);
   assert.deepEqual(readdirSync(join(other, 'profiles', 'default')), ['memory']);
