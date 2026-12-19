@@ -51,8 +51,8 @@ test('fresh install: only the run that created the Profile opens the guide; a la
   const created = await run(root, { create: true });
   assert.equal(created.result.created, true);
   assert.deepEqual(created.host.snapshot(), { autoShow: true, status: 'pending' });
-  // A reload of the main window asks again in the same run: still open, still one Profile.
-  assert.deepEqual(created.host.snapshot(), { autoShow: true, status: 'pending' });
+  assert.deepEqual(created.host.takeInitialSnapshot(), { autoShow: true, status: 'pending' });
+  assert.deepEqual(created.host.takeInitialSnapshot(), { autoShow: false, status: 'pending' });
   await created.close();
 
   // Mid-exit: the person quit with the guide open. The next start opens the existing Profile.
@@ -181,6 +181,7 @@ test('ipc: only the main window reads or reports; the input is strictly validate
   assert.equal(stored.status, 'pending');
 
   assert.deepEqual(await call('onboarding:get', {}), { ok: true, autoShow: true, status: 'pending' });
+  assert.deepEqual(await call('onboarding:get', {}), { ok: true, autoShow: false, status: 'pending' }, 'reload while open');
   assert.equal((await call('onboarding:get', { autoShow: true })).ok, false, 'unknown fields are refused');
   assert.equal((await call('onboarding:report', { outcome: 'completed' })).ok, false);
   assert.equal((await call('onboarding:report', { outcome: 'chat', at: 1 })).ok, false);

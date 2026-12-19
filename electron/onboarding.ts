@@ -71,6 +71,12 @@ export function createOnboardingHost(deps: OnboardingHostDeps) {
       });
     },
     snapshot,
+    /** Only the authorized main window consumes the one-shot invitation. */
+    takeInitialSnapshot(): OnboardingSnapshot {
+      const initial = snapshot();
+      if (initial.autoShow) dismissedThisRun = true;
+      return initial;
+    },
     /**
      * Records how the guide ended. Completion is reported only after the work it started succeeded;
      * a skip ends it too. Nothing overwrites an earlier completion, and a dismissal records nothing.

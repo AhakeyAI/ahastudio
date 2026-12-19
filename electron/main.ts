@@ -1063,7 +1063,7 @@ async function startApp() {
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
       workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
-      const info = await agentSessions.create({
+      const info = await agentSessions.createReady({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,

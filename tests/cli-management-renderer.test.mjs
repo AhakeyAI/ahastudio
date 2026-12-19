@@ -164,6 +164,22 @@ test('store: an untracked terminal can be completed without waiting for a close 
   store.dispose();
 });
 
+test('store: repair and recheck failures stay visible and are not reported as success', async () => {
+  const bridge = fakeHost().bridge();
+  const store = storeMod.createLocalToolsStore(() => bridge);
+  const failure = { ok: false, error: '无法读取检测结果' };
+  bridge.checks = async () => failure;
+  for (const action of ['choose', 'reset', 'recheck', 'refresh']) {
+    store.clearError();
+    assert.deepEqual(await store[action]('codex'), failure);
+    assert.equal(store.getSnapshot().error, failure.error);
+  }
+  bridge.refresh = async () => ({ ok: false, error: '未能重新查找程序' });
+  assert.equal((await store.recheck('codex')).error, '未能重新查找程序');
+  bridge.environment = async () => failure;
+  assert.deepEqual(await store.refreshEnvironment(), failure);
+});
+
 function fakeHost() {
   const windows = new Set();
   const host = {

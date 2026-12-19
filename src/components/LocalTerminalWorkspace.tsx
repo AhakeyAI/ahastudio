@@ -1777,6 +1777,7 @@ export function LocalTerminalWorkspace({
             onClose={quickStart.onClose}
             onStarted={(outcome, path) => {
               if (path) selectFolder(path);
+              else if (defaultCwd) setCwd(defaultCwd);
               quickStart.onFinished(outcome);
             }}
             onOpenWorkstream={({ cwd: path, orchestratorCli }) =>

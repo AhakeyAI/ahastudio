@@ -425,6 +425,16 @@ export class AgentSessionManager {
     return session.loading;
   }
 
+  /** New interactive launches must not open a tab for a failed driver. Keep create()'s
+   * inspection contract for callers that manage failed sessions themselves. */
+  async createReady(input: Parameters<AgentSessionManager['create']>[0]): Promise<AgentSessionInfo> {
+    const info = await this.create(input);
+    if (info.status === 'idle') return info;
+    const reason = info.error || '会话启动未完成，请重试。';
+    if (info.status === 'failed') await this.close(info.id, { requireExit: true });
+    throw new Error(reason);
+  }
+
   async create(input: {
     cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';

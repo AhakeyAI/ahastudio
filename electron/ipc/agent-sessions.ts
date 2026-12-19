@@ -277,7 +277,7 @@ export function registerAgentSessionsIpc(
       throw new Error('这台电脑没有安装对应的 CLI');
     }
     return {
-      session: await manager.create({
+      session: await manager.createReady({
         cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
         ...(input.permission ? { permission: input.permission } : {}),
         ...(input.provider ? { provider: input.provider } : {}),

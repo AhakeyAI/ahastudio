@@ -9,10 +9,11 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { ipcMain, webContents } from 'electron';
 import { ToolChecksService } from '../dist-electron/local-tools/cli-checks.js';
-import { LocalToolsService } from '../dist-electron/local-tools/service.js';
+import { LocalToolsService, localTools } from '../dist-electron/local-tools/service.js';
 import { registerLocalToolsIpc } from '../dist-electron/ipc/local-tools.js';
 import { inspectGitRepo } from '../dist-electron/git/git-service.js';
 
@@ -89,7 +90,7 @@ async function machine(t, { programs = [], outputs = {}, shell = true, controlPl
   if (shellPath) await writeFile(shellPath, isWin ? '' : '#!/bin/sh\n', { mode: 0o755 });
   const home = join(root, 'home');
   const env = { PATH: bin, PATHEXT: '.COM;.EXE;.BAT;.CMD', APPDATA: join(root, 'appdata'), LOCALAPPDATA: join(root, 'localappdata'), HOME: home, USERPROFILE: home };
-  const service = new LocalToolsService({ env: () => env, probeNpmPrefix: false });
+  const service = new LocalToolsService({ env: () => env, probeNpmPrefix: false, systemLocations: false });
   const runs = [];
   const held = [];
   const run = async (command) => {
@@ -229,6 +230,11 @@ test('sign-in problems: signed out and expired need a login, are never started, 
   assert.deepEqual([codex.readiness, codex.status.label, codex.detail], ['needs-login', '需要登录', '还没有登录，登录后即可使用。']);
   assert.deepEqual([claude.readiness, claude.detail], ['needs-login', '登录已失效，重新登录后即可使用。']);
   assert.equal(qs.chatGate(codex, null).reason, '请先登录 Codex。');
+  for (const agent of [codex, claude]) {
+    assert.equal(agent.orchestrationReady, false);
+    assert.equal(qs.workstreamOrchestrator(agent), null);
+  }
+  assert.match(qs.workstreamGate({ available: true, readOnly: false, project: null, environment, orchestrators: agents }).reason, /先登录/);
   assert.deepEqual(qs.recommendAgent(agents, null), { id: 'codex', reason: 'needs-login' });
   assert.deepEqual(qs.recommendAgent(agents, 'claude'), { id: 'codex', reason: 'needs-login' }, 'a saved default that needs a login is not "ready"');
   assert.equal(qs.environmentHeadline({ loaded: true, agents, environment }).title, '找到 2 个编程工具，登录后即可开始对话。');
@@ -259,7 +265,7 @@ test('missing Node.js: conversations still start, orchestration and Workstreams 
   const m = await machine(t, { programs: ['codex', 'git'], outputs: { codex: AUTH.codexChatGpt } });
   const { agents, environment } = await m.read();
   const codex = byId(agents, 'codex');
-  assert.equal(qs.chatGate(codex, null).ok, true);
+  assert.equal(qs.chatGate(codex, { kind: 'folder' }).ok, true);
   assert.equal(codex.orchestrationReady, false);
   const notes = qs.environmentHeadline({ loaded: true, agents, environment }).notes;
   assert.deepEqual(notes.map((note) => note.id), ['node'], 'the MCP note is folded into the Node.js note');
@@ -274,12 +280,12 @@ test('missing Git, shell or collaboration service each block only what needs the
   let { agents, environment } = await noGit.read();
   assert.deepEqual(qs.environmentHeadline({ loaded: true, agents, environment }).notes.map((note) => note.id), ['git']);
   assert.match(qs.workstreamGate({ available: true, readOnly: false, project, environment, orchestrators: agents }).reason, /需要 Git/);
-  assert.equal(qs.chatGate(byId(agents, 'codex'), null).ok, true);
+  assert.equal(qs.chatGate(byId(agents, 'codex'), project).ok, true);
 
   const noShell = await machine(t, { programs: ['codex', 'node', 'git'], outputs: { codex: AUTH.codexChatGpt }, shell: false });
   ({ agents, environment } = await noShell.read());
   assert.equal(qs.terminalGate(environment, null).ok, false);
-  assert.equal(qs.chatGate(byId(agents, 'codex'), null).ok, true);
+  assert.equal(qs.chatGate(byId(agents, 'codex'), project).ok, true);
 
   const noMcp = await machine(t, { programs: ['codex', 'node', 'git'], outputs: { codex: AUTH.codexChatGpt }, mcpServer: false });
   ({ agents, environment } = await noMcp.read());
@@ -373,12 +379,28 @@ test('project: a real Git repository, a plain folder and a missing folder', asyn
   assert.equal(ws(folder).reason, '「plain」不是 Git 仓库，Workstream 需要 Git 仓库。');
   assert.equal(ws(null).reason, '先选择一个 Git 仓库。');
   assert.equal(qs.chatGate(agent, folder).ok, true, 'a plain folder is fine for a conversation');
-  assert.equal(qs.chatGate(agent, null).ok, true, 'no project is fine for a conversation');
+  assert.match(qs.chatGate(agent, null).reason, /选择项目文件夹/);
+  assert.equal(qs.terminalGate(env, null).ok, true);
+  assert.equal(qs.terminalGate(env, { ...folder, kind: 'checking' }).ok, false);
   assert.match(qs.chatGate(agent, gone).reason, /无法访问「gone」/);
   assert.match(qs.terminalGate(env, gone).reason, /无法访问/);
   assert.equal(qs.chatGate(agent, { ...folder, kind: 'checking' }).reason, '正在检查项目文件夹…');
   assert.equal(qs.PROJECT_KIND_LABELS.git, 'Git 仓库');
   assert.equal(qs.projectName('C:\\work\\demo\\'), 'demo');
+});
+
+test('Git missing: verify the directory before permitting desktop and terminal launches', async (t) => {
+  const get = localTools.get.bind(localTools);
+  t.mock.method(localTools, 'get', (id, opts) => id === 'git' ? { path: null, problemText: 'Git unavailable' } : get(id, opts));
+  const result = await inspectGitRepo(dir);
+  assert.equal(result.code, 'git-unavailable');
+  const folder = qs.projectFromInspect(dir, result);
+  assert.equal(folder.kind, 'folder');
+  assert.equal(qs.chatGate({ readiness: 'ready', surface: 'desktop' }, folder).ok, true);
+  assert.equal(qs.terminalGate(null, folder).ok, true);
+  for (const bad of [join(dir, 'gone'), join(dir, 'quick-start-model.mjs')]) {
+    assert.equal(qs.projectFromInspect(bad, await inspectGitRepo(bad)).kind, 'inaccessible');
+  }
 });
 
 // ---------------------------------------------------------------- Permission
@@ -410,6 +432,34 @@ test('permission line reports the stored choice clamped to the surface and never
   const codexAsk = qs.permissionLine(agents[0], { defaultChoice: 'ask', withoutAutoChoice: 'ask', overrides: {}, customArgs: {} });
   assert.equal(codexAsk.label, '逐项确认');
   assert.equal(qs.permissionLine({ id: 'codex', surface: null, launcher: null }, null), null);
+});
+
+test('terminal launch waits for a PTY, reuses its id, and cleans up after a tab failure', async () => {
+  const source = readFileSync(new URL('../src/lib/launch-actions.ts', import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+  const windows = [], killed = [], calls = [];
+  let result = { ok: false, error: 'shell missing' };
+  const shellPty = { create: async input => { calls.push(input); return result; }, kill: async id => killed.push(id) };
+  const stageWindowStore = { createWindow: async (_, opts) => windows.push(opts) };
+  const exports = {};
+  runInNewContext(outputText, {
+    exports, crypto, window: { vibeMeet: { shellPty } },
+    require: () => ({ stageWindowStore, launcherCatalog: { ready: async () => ({ defaultCwd: dir }) },
+      terminalSessionStore: { getAppearance: () => ({}) } }),
+  });
+  await assert.rejects(exports.launchReadyTerminal(null), /shell missing/);
+  result = { ok: true, exited: true, ptyId: 'ended' };
+  await assert.rejects(exports.launchReadyTerminal(null), /已退出/);
+  assert.equal(windows.length, 0);
+  result = { ok: true, ptyId: 'live' };
+  await exports.launchReadyTerminal(null);
+  assert.equal(calls.at(-1).cwd, dir);
+  assert.equal(windows[0].windowId, calls.at(-1).terminalId);
+  assert.equal(windows[0].shellId, 'default');
+  stageWindowStore.createWindow = async () => { throw Error('tab failed'); };
+  await assert.rejects(exports.launchReadyTerminal({ id: 'kimi', label: 'Kimi' }, dir), /tab failed/);
+  assert.equal(calls.at(-1).cliId, 'kimi');
+  assert.deepEqual(killed, ['live']);
 });
 
 // ------------------------------------------------------------- Start guard

@@ -343,6 +343,12 @@ test('a crash or unknown delivery fails the session; the next message resumes th
   assert.equal(hanging.sent('turn/start').length, 1, 'the message is not sent a second time');
 });
 
+test('interactive launch rejects a failed handshake without leaving a session to duplicate on retry', async (t) => {
+  const { manager } = setup(t, 'initialize-error');
+  await assert.rejects(manager.createReady({ cwd, policy: 'read-only' }), /mock initialization rejected/);
+  assert.deepEqual(manager.list(), []);
+});
+
 test('a session that cannot start reports why and closing forgets it', async (t) => {
   const { manager } = setup(t, 'initialize-error');
   const session = await manager.create({ cwd, policy: 'read-only' });

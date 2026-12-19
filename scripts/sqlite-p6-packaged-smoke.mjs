@@ -32,8 +32,14 @@ const dir = mkdtempSync(join(tmpdir(), 'aha-p6-packaged-'));
 const userData = join(dir, 'userData');
 const profile = join(userData, 'profiles', 'default');
 const port = 9400 + Math.floor(Math.random() * 500);
-const env = { ...process.env };
-for (const key of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'NODE_OPTIONS']) delete env[key];
+// First-run detection must not use the person's CLI configuration or account.
+const home = join(dir, 'home');
+const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'Roaming'), LOCALAPPDATA: join(home, 'Local') };
+for (const path of [env.APPDATA, env.LOCALAPPDATA]) mkdirSync(path, { recursive: true });
+for (const key of Object.keys(env)) {
+  if (/^(ELECTRON_RUN_AS_NODE|VITE_DEV_SERVER_URL|NODE_OPTIONS|CODEX_HOME|CLAUDE_CONFIG_DIR|GROK_HOME|PATH)$/i.test(key) || /^npm_/i.test(key)) delete env[key];
+}
+env.PATH = [join(env.SystemRoot, 'System32'), env.SystemRoot, join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0')].join(';');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const log = [];
 
@@ -185,6 +191,8 @@ try {
   let app = launch('first');
   const first = await firstDialog.done;
   assert.ok(first.texts.some(t => t.includes('没有找到工作区数据')), JSON.stringify(first));
+  assert.ok(first.texts.some(t => t.includes('欢迎使用 AhaStudio')), JSON.stringify(first));
+  assert.ok(first.texts.some(t => t.includes('从备份恢复')), JSON.stringify(first));
   results.firstStartDialog = first.texts.find(t => t.includes('没有找到工作区数据'));
   let page = await connect();
   results.firstStart = await page.evaluate(`(async () => {

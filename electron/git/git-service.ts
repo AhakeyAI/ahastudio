@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { localTools } from '../local-tools/service.js';
 import { gitChanged, gitError, reserveSetup, withGitLocks } from './git-lock.js';
 import { worktreeSetup } from './worktree-setup.js';
 import { lstat, mkdir, readlink, realpath, stat } from 'node:fs/promises';
@@ -258,6 +259,10 @@ export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | Gi
   if (!cwdStat.isDirectory()) {
     return { ok: false, error: '工作目录不是文件夹' };
   }
+
+  // Only report a missing runtime after validating the actual directory and symlinks.
+  const git = localTools.get('git', { fresh: true });
+  if (!git.path) return { ok: false, code: 'git-unavailable', error: git.problemText ?? 'Git 不可用' };
 
   let revRes = await runGitCommand(
     ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir'],

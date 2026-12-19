@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, FolderOpen, FolderPlus, Layers, MessageSquar
 import { requestHideBrowser } from '../../lib/browser-store';
 import { agentPermissionsClient } from '../../lib/agent-permissions-client';
 import { canSetDefault, TERMINAL_ACTION_LABELS } from '../../lib/cli-management-model';
-import { launchDesktopSession, launchShell, launchTerminalAgent } from '../../lib/launch-actions';
+import { launchDesktopSession, launchReadyTerminal } from '../../lib/launch-actions';
 import { launcherAgents, launcherCatalog, launcherPrefs } from '../../lib/launcher-catalog';
 import { localToolsStore } from '../../lib/local-tools-store';
 import {
@@ -65,12 +65,14 @@ export interface QuickStartViewProps {
 
 type StartKind = 'chat' | 'workstream' | 'terminal';
 
+let inspection = 0;
 function inspectProject(path: string): void {
+  const generation = ++inspection;
   quickStartDraft.update({ project: { path, name: projectName(path), kind: 'checking', root: null, error: null } });
   const inspect = window.vibeMeet?.git?.inspect;
   const apply = (project: QuickStartProject) => {
     // A newer pick replaced this one while the answer was on its way.
-    if (quickStartDraft.getSnapshot().project?.path !== path) return;
+    if (generation !== inspection || quickStartDraft.getSnapshot().project?.path !== path) return;
     quickStartDraft.update({ project });
   };
   if (!inspect) {
@@ -132,7 +134,7 @@ function AgentDetail({
   const local = useSyncExternalStore(localToolsStore.subscribe, localToolsStore.getSnapshot);
   const [checking, setChecking] = useState(false);
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const meta = local.meta?.clis.find((entry) => entry.id === agent.id) ?? null;
   const loginOpen = local.terminals[agent.id] === 'login';
   const manualOpen = local.manualTerminals[agent.id] ?? null;
@@ -347,12 +349,12 @@ export function QuickStartView({
             const res = await launchDesktopSession({ provider: selected.launcher.driverId, ...(cwd ? { cwd } : {}) });
             return res.ok ? { ok: true as const, cwd: res.cwd ?? cwd } : { ok: false as const, error: res.error };
           }
-          await launchTerminalAgent({ id: selected.id, label: selected.label }, cwd);
+          await launchReadyTerminal({ id: selected.id, label: selected.label }, cwd);
           return { ok: true as const, cwd };
         }
         if (kind === 'terminal') {
           if (!terminal.ok) return { ok: false as const, error: terminal.reason ?? '暂时无法打开终端。' };
-          await launchShell({ id: 'default', label: '终端' }, project?.path);
+          await launchReadyTerminal(null, project?.path);
           return { ok: true as const, cwd: project?.path };
         }
         if (!workstream.ok || !project) return { ok: false as const, error: workstream.reason ?? '暂时无法新建 Workstream。' };
@@ -381,10 +383,20 @@ export function QuickStartView({
       setShowMissing(false);
       return;
     }
-    onClose('dismiss');
+    if (!guard.current.running) onClose('dismiss');
   };
 
-  const recheckAll = () => void localToolsStore.refresh();
+  const gitState = local.environment?.find(item => item.id === 'git')?.state;
+  useEffect(() => {
+    const current = quickStartDraft.getSnapshot().project;
+    if (current && !hidden) inspectProject(current.path);
+  }, [gitState, hidden]);
+
+  const recheckAll = async () => {
+    await localToolsStore.refresh();
+    const current = quickStartDraft.getSnapshot().project;
+    if (current && mounted.current) inspectProject(current.path);
+  };
   const isDefaultAgent = (id: string) => prefs.defaultSessionCli === id;
 
   return (
@@ -404,7 +416,7 @@ export function QuickStartView({
             <h1 className="qs-title">{firstRun ? '欢迎使用 AhaStudio' : '快速开始'}</h1>
             <p className="qs-subtitle">选一个编程工具和项目文件夹即可开始。各工具沿用自己的登录和配置。</p>
           </div>
-          <Button variant="ghost" size="icon" aria-label="关闭快速开始 (Esc)" title="关闭 (Esc)" onClick={() => onClose('dismiss')}>
+          <Button variant="ghost" size="icon" disabled={busy !== null} aria-label="关闭快速开始 (Esc)" title="关闭 (Esc)" onClick={() => onClose('dismiss')}>
             <X size={16} />
           </Button>
         </header>
@@ -437,6 +449,7 @@ export function QuickStartView({
           )}
         </section>
 
+        {local.error && <p role="alert" className="qs-error">{local.error} <button type="button" className="qs-link" onClick={() => localToolsStore.clearError()}>关闭提示</button></p>}
         <section className="qs-section" aria-labelledby="qs-agents-title">
           <div className="qs-section-head">
             <h2 id="qs-agents-title">编程工具</h2>
@@ -512,7 +525,7 @@ export function QuickStartView({
             ) : (
               <span className="qs-project-text">
                 <span className="qs-project-name">未选择</span>
-                <span className="qs-project-path">对话和终端会在主目录中打开</span>
+                <span className="qs-project-path">桌面对话需要选择项目，终端可在主目录中打开</span>
               </span>
             )}
             {project && (
@@ -542,7 +555,7 @@ export function QuickStartView({
             </DropdownMenu>
           </div>
           {project?.kind === 'inaccessible' && <p className="qs-warn" role="status">无法访问这个文件夹：{project.error}</p>}
-          {project?.kind === 'folder' && <p className="qs-muted">普通文件夹可以直接对话；Workstream 编排需要 Git 仓库。</p>}
+          {project?.kind === 'folder' && <p className="qs-muted">{project.error ? '文件夹可用，Git 暂不可用，仍可对话或打开终端。' : '普通文件夹可以直接对话；Workstream 编排需要 Git 仓库。'}</p>}
         </section>
 
         {selected && (permission || cost) && (
@@ -605,7 +618,7 @@ export function QuickStartView({
             <Settings size={13} aria-hidden /> 在设置中管理本机工具
           </button>
           {firstRun && (
-            <button type="button" className="qs-link" onClick={() => onClose('skip')}>跳过引导</button>
+            <button type="button" className="qs-link" disabled={busy !== null} onClick={() => onClose('skip')}>跳过引导</button>
           )}
         </footer>
       </div>

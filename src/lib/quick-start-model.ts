@@ -50,7 +50,7 @@ function readinessOf(tool: LocalToolSummary | null, launcher: LauncherAgent | nu
   if (tool) {
     if (!tool.path && tool.problem !== 'chosen-missing') return 'missing';
     if (tool.problem === 'not-found') return 'missing';
-    if (tool.problem) return 'needs-repair';
+    if (tool.problem && !(tool.problem === 'launcher-unsupported' && launcher?.terminal)) return 'needs-repair';
   } else if (!launcher?.installed) {
     return 'missing';
   }
@@ -100,7 +100,9 @@ export function quickStartAgents(input: QuickStartAgentsInput): QuickStartAgent[
     if (!tool && !launcher) continue;
     const checks = input.checks[id];
     const auth = tool ? authView(tool, checks?.auth).state : launcher?.installed ? 'unsupported' : 'not-installed';
-    const readiness = readinessOf(tool, launcher, auth);
+    const previous = checks?.auth?.finding?.state;
+    const readiness = readinessOf(tool, launcher,
+      auth === 'checking' && (previous === 'signed-out' || previous === 'expired') ? previous : auth);
     const surface: AgentSurface | null = launcher?.desktop ? 'desktop' : launcher?.terminal ? 'terminal' : null;
     const orchestrator = orchestratorById.get(id) ?? null;
     const authPending = authPendingOf(tool, checks, input.checksLoaded);
@@ -123,7 +125,7 @@ export function quickStartAgents(input: QuickStartAgentsInput): QuickStartAgent[
       readiness,
       surface,
       orchestration: Boolean(orchestrator?.orchestration),
-      orchestrationReady: Boolean(orchestrator && canLaunchAgent(orchestrator, 'orchestrator')),
+      orchestrationReady: Boolean(orchestrator && STARTABLE.includes(readiness) && canLaunchAgent(orchestrator, 'orchestrator')),
       auth,
       authPending,
       status,
@@ -253,6 +255,7 @@ export const projectName = (path: string) => path.replace(/[\\/]+$/, '').split(/
 export function projectFromInspect(path: string, result: GitInspectResult | null | undefined): QuickStartProject {
   const base = { path, name: projectName(path) };
   if (!result) return { ...base, kind: 'folder', root: null, error: null };
+  if (!result.ok && result.code === 'git-unavailable') return { ...base, kind: 'folder', root: null, error: result.error };
   if (!result.ok) return { ...base, kind: 'inaccessible', root: null, error: result.error || '无法访问这个文件夹。' };
   return result.isGitRepo
     ? { ...base, kind: 'git', root: result.rootPath, error: null }
@@ -285,7 +288,9 @@ export function chatGate(agent: QuickStartAgent | null, project: QuickStartProje
     case 'missing': return blocked(`${agent.label} 还没有安装。`);
     case 'needs-repair': return blocked(agent.detail ?? `${agent.label} 需要修复后才能启动。`);
     case 'needs-login': return blocked(`请先登录 ${agent.label}。`);
-    default: return agent.surface ? OPEN : blocked(`${agent.label} 暂时无法启动。`);
+    default:
+      if (!project && agent.surface === 'desktop') return blocked('请选择项目文件夹后再开始对话。');
+      return agent.surface ? OPEN : blocked(`${agent.label} 暂时无法启动。`);
   }
 }
 
@@ -304,7 +309,10 @@ export function workstreamGate(input: {
   if (git && git.state !== 'ok') return blocked('Workstream 需要 Git，安装后点「重新检测」。');
   if (node && node.state !== 'ok') return blocked('多 Agent 协作需要 Node.js，安装后点「重新检测」。');
   if (mcp && mcp.state !== 'ok') return blocked(mcp.problem ?? '协作服务暂不可用。');
-  if (!input.orchestrators.some((agent) => agent.orchestrationReady)) {
+  if (!input.orchestrators.some(agent => workstreamOrchestrator(agent))) {
+    if (input.orchestrators.some(agent => agent.orchestration && agent.readiness === 'needs-login')) {
+      return blocked('请先登录一个支持编排的工具。');
+    }
     return blocked('需要 Codex、Claude Code、Antigravity 或 Grok 中的一个才能编排。');
   }
   if (!input.project) return blocked('先选择一个 Git 仓库。');
@@ -315,6 +323,7 @@ export function workstreamGate(input: {
 
 export function terminalGate(environment: readonly EnvironmentItem[] | null, project: QuickStartProject | null): Gate {
   const shell = envItem(environment, 'shell');
+  if (project?.kind === 'checking') return blocked('正在检查项目文件夹…');
   if (shell && shell.state !== 'ok') return blocked(shell.problem ?? '没有找到可用的终端 Shell。');
   if (project?.kind === 'inaccessible') return blocked(`无法访问「${project.name}」，请换一个文件夹。`);
   return OPEN;
@@ -322,7 +331,7 @@ export function terminalGate(environment: readonly EnvironmentItem[] | null, pro
 
 /** The Orchestrator the Workstream form starts on: the chosen tool when it can orchestrate. */
 export function workstreamOrchestrator(agent: QuickStartAgent | null): string | null {
-  return agent?.orchestrationReady ? agent.id : null;
+  return agent?.orchestrationReady && isStartable(agent) ? agent.id : null;
 }
 
 // ---------------------------------------------------------------- Permission

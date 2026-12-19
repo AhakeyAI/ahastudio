@@ -132,7 +132,7 @@ export function describeStartup(kind: StartupProblem | 'first-start' | 'newer'):
   switch (kind) {
     case 'first-start': return {
       title: '欢迎使用 AhaStudio', message: '欢迎使用 AhaStudio',
-      detail: '这台电脑上还没有 AhaStudio 的本机工作区。第一次使用请选择「新建工作区」，它只用来保存设置、对话和任务等数据；'
+      detail: '当前数据目录下没有找到工作区数据。第一次使用请选择「新建工作区」，它只用来保存设置、对话和任务等数据；'
         + '新建时不会在磁盘上创建代码项目或 Git 仓库，也不会改动你的任何文件。\n\n'
         + '如果你之前用过 AhaStudio，但当前找不到原来的数据，请选择从备份恢复；AhaStudio 无法自动区分这两种情况。' + BACKUP_SCOPE_NOTE,
     };

@@ -17,7 +17,7 @@ export function registerOnboardingIpc(options: OnboardingIpcOptions): void {
   const authorizeError = 'Sender is not the main application window';
   handleSecure('onboarding:get', {
     schema: z.object({}).strict(), authorize, authorizeError,
-    handler: () => ({ ok: true, ...options.host.snapshot() }),
+    handler: () => ({ ok: true, ...options.host.takeInitialSnapshot() }),
   });
   handleSecure('onboarding:report', {
     stateWrite: true, schema: reportSchema, authorize, authorizeError,

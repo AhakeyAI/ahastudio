@@ -900,7 +900,7 @@ export type GitInspectResult =
       head: string | null;
       branch: string | null;
     }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: string };
 
 export type GitStatusResult =
   | {

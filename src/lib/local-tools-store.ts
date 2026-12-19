@@ -81,7 +81,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     if (!bridge?.checks) return;
     const result = await bridge.checks(opts);
     if (result.ok) applyChecks(result.checks, result.revision);
-    else set({ error: result.error });
+    else throw new Error(result.error);
   };
 
   const loadEnvironment = async (refresh = false) => {
@@ -89,7 +89,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     if (!bridge?.environment) return;
     const result = await bridge.environment(refresh ? { refresh: true } : undefined);
     if (result.ok) applyEnvironment(result.environment, result.revision);
-    else set({ error: result.error });
+    else throw new Error(result.error);
   };
 
   const load = (): Promise<void> => {
@@ -128,6 +128,7 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       const result = await run(bridge);
       if (!result.ok) return fail(result.error);
       set({ tools: result.tools });
+      await requestChecks({ ids: [id] });
       return { ok: true };
     } catch (cause) {
       return fail(messageOf(cause));
@@ -198,7 +199,8 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
       try {
         if (!kinds || kinds.includes('version')) {
           const result = await bridge.refresh([id]);
-          if (result.ok) set({ tools: result.tools });
+          if (!result.ok) return fail(result.error);
+          set({ tools: result.tools });
         }
         const manual = kinds?.length === 1 && kinds[0] === 'auth';
         await requestChecks({ ids: [id], force: true, manual, ...(kinds ? { kinds } : {}) });
@@ -225,15 +227,9 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     choose: (id: string) => withTools(id, async (bridge) => {
       const result = await bridge.choose(id);
       return result.ok ? { ok: true as const, tools: result.tools } : result;
-    }).then(async (result) => {
-      if (result.ok) await requestChecks({ ids: [id] });
-      return result;
     }),
 
-    reset: (id: string) => withTools(id, (bridge) => bridge.reset(id)).then(async (result) => {
-      if (result.ok) await requestChecks({ ids: [id] });
-      return result;
-    }),
+    reset: (id: string) => withTools(id, (bridge) => bridge.reset(id)),
 
     async openTerminal(id: string, action: CliTerminalAction, confirmed = false): Promise<ActionResult> {
       const bridge = api();
