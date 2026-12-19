@@ -59,6 +59,12 @@ export async function dispatchSwarmTool(
     case 'swarm': {
       const action = str(args.action) ?? '';
       if (action === 'status') return service.status(caller.swarmId);
+      if (action === 'complete') {
+        if (!service.tryComplete(caller.swarmId)) {
+          throw new OrchestrationError('operation_rejected', '团队还有进行中的工作、待投消息或待核查的结果，暂时不能结束。');
+        }
+        return { phase: 'completed' };
+      }
       if (action === 'add') {
         if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {
           throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(args.policy)}`);

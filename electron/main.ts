@@ -974,7 +974,7 @@ async function startApp() {
     }
   }
   // D7.1 restart reconciliation of write-ahead Git records (read-only snapshots are skipped inside).
-  void (async () => {
+  const deliveryReady = (async () => {
     try {
       if (workstreamService) {
         for (const item of await workstreamService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[workstream] Git delivery recovery', item);
@@ -1148,6 +1148,8 @@ async function startApp() {
   });
   workstreamSessionSync.onSessionsChanged(agentSessions.list());
   await workstreamStore.flushDurable();
+  await deliveryReady;
+  if (swarmEndpointReady) workstreamService.runner.resumePendingMessages();
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},

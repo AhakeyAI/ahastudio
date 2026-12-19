@@ -26,7 +26,9 @@
 
 ## 2. 持久化 Wake（`wake-queue.ts` 的 `WakeJournal`）
 
-队列键与合并规则不变（`workstreamId` / `swarm-coordinator:<sessionId>`，2 s 窗口、单发在途、字节预算）。
+独立子 Agent 和 listener 的 brief、排队消息及延迟交接包也使用 `system_wakes`。键为 `task-agent:<agentId>`，仅 Runner 读取。每轮在发给 CLI 前，把本批消息、运行标记和投递意图一起提交。落盘期间到达的新消息留到下一轮。只有明确未接收的消息才回队，重启时按原顺序恢复。结果未知时先唤醒 Orchestrator，核对前暂停该 Agent 的后续投递。备份恢复仍丢弃旧指令。
+
+协调者队列键与合并规则不变（`workstreamId` / `swarm-coordinator:<sessionId>`，2 s 窗口、单发在途、字节预算）。
 
 ```text
 enqueue ──record(同批次)──> queued ──claim(提交后才调用目标)──> sending ──accepted──> accepted ──目标空闲──> confirmed

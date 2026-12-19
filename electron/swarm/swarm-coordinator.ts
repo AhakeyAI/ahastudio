@@ -12,6 +12,7 @@ export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
  * by the host; this only explains the protocol.
  */
 export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[], findings = ''): string {
+  if (session.phase === 'completed') return 'This Swarm is complete. Its board is available for reference. Start a new team for further collaboration.';
   const teamwork = session.mode === 'teamwork';
   return [
     `You are @coordinator of the AhaStudio Swarm "${session.title}" (${session.id}), talking with the person in this conversation.`,
@@ -19,7 +20,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     `Repository: ${session.repoRootPath} (target branch ${session.targetBranch}). Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
     memberCeilingGuidance(session),
     '',
-    'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant), `post_message`, `read_board`, `board_wait`, and the managed Git tools `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup` (members: `GitCommit`, `GitPush`).',
+    'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant | complete), `post_message`, `read_board`, `board_wait`, and the managed Git tools `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup` (members: `GitCommit`, `GitPush`).',
     '',
     'How a Swarm runs:',
     '- You plan and steer; members do the work. Do not edit repository files yourself. This Swarm session is the person\'s standing authorization to spawn members via Swarm MCP (`swarm(action="add", ...)`); it overrides any default CLI/model rule to work solo unless explicitly asked to spawn sub-agents.',
@@ -31,6 +32,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- When a member posts `[done]`, check its diff yourself (read-only git diff in its worktree), steer it if something is missing, and once the work is solid tell the person in one line which worktree/branch holds it.',
     ...(findings ? [findings] : []),
     '- `swarm(action="kill", name)` ends a member once its work is handed over; a dirty or unproven worktree, and a branch the delivery target does not contain, are kept for the person (only the person can force). `GitCleanup(agent)` re-checks a killed member later.',
+    '- After the whole team has finished and you have checked the results, call `swarm(action="complete")`. This keeps all worktrees and closes the team to further work.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',
     '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
@@ -69,7 +71,7 @@ const MAX_WAKE_POST_CHARS = 4_000;
 /** `@coordinator` posts the bound conversation has not seen yet. */
 export function pendingCoordinatorPosts(service: SwarmService, swarmIdValue: string): SwarmPost[] {
   const session = service.store.getSession(swarmIdValue);
-  if (!session) return [];
+  if (!session || session.phase === 'completed') return [];
   const seen = session.coordinatorSeenSeq ?? 0;
   return service.store.listPosts(swarmIdValue)
     .filter((p) => p.seq > seen && p.from !== 'coordinator' && p.mentions.includes('coordinator'));
@@ -96,7 +98,7 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
       consume: () => service.markCoordinatorSeen(session.id, post.seq),
       stale: () => {
         const current = service.store.getSession(session.id);
-        return !current || (current.coordinatorSessionId ?? null) !== coordinatorSessionId || (current.coordinatorSeenSeq ?? 0) >= post.seq;
+        return !current || current.phase === 'completed' || (current.coordinatorSessionId ?? null) !== coordinatorSessionId || (current.coordinatorSeenSeq ?? 0) >= post.seq;
       },
     };
   });
@@ -114,7 +116,7 @@ export function reviveCoordinatorWake(service: SwarmService, event: WakeEvent): 
   const seq = Number(match[2]);
   const seen = () => {
     const current = service.store.getSession(swarmIdValue);
-    return !current || (current.coordinatorSeenSeq ?? 0) >= seq;
+    return !current || current.phase === 'completed' || (current.coordinatorSeenSeq ?? 0) >= seq;
   };
   if (seen()) return null;
   return { ...event, consume: () => service.markCoordinatorSeen(swarmIdValue, seq), stale: seen };

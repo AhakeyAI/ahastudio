@@ -269,6 +269,10 @@ export class WorkstreamService {
       generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
+    this.store.onStandaloneOutcomeUnknown = (agent) => this.notifyOrchestrator(agent.workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[exited] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 本轮结果未知（${excerpt(agent.lastError ?? '', 500)}）。宿主不会重发。${agent.archived === 'computer-deleted' ? '工作区已删除，请核查时间线。' : '先 InspectAgentOutcome 核对改动，再带 ackToken 续做。'}`,
+    });
     this.runner = new WorkstreamAgentRunner({
       brainPrompt: deps.brainPrompt,
       ...(deps.outbox ? { outbox: deps.outbox } : {}),
@@ -287,12 +291,22 @@ export class WorkstreamService {
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
-      onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
-        priority: 'P1', kind: 'notice',
-        text: delivery.status === 'unknown_acceptance'
-          ? `@${agent.handle} 的消息投递结果未知（${delivery.reason}）：宿主不会重发。先 InspectAgentOutcome 核对改动，再带 ackToken 续做。`
-          : `@${agent.handle} 的消息没有送达（${delivery.reason}），消息仍在排队。`,
-      }),
+      onTurnEnded: (agent, result, reported) => {
+        const failed = result.stopReason !== 'completed' || Boolean(result.error);
+        if (this.closed || (!failed && (reported || agent.role === 'listener'))) return;
+        const status = failed ? `[failed] 本轮异常结束（${excerpt(result.error || result.stopReason, 500)}）` : '[silent] 本轮结束但没有汇报';
+        const tail = excerpt(agent.lastTurnText?.slice(-600) ?? '', 600);
+        const text = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} ${status}。${tail ? '末尾输出：' + tail : ''}`;
+        this.store.appendBoardEvent(agent.workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: text,
+        });
+        this.notifyOrchestrator(agent.workstreamId, { priority: 'P1', kind: 'notice', text });
+      },
+      onDeliveryFailed: (agent, delivery) => {
+        if (delivery.status === 'not_accepted') this.notifyOrchestrator(agent.workstreamId, {
+          priority: 'P1', kind: 'notice', text: `@${agent.handle} 的消息没有送达（${delivery.reason}），消息仍在排队。`,
+        });
+      },
     });
     this.rollover = new WorkstreamRolloverController({
       ...deps.rollover,
@@ -957,6 +971,7 @@ export class WorkstreamService {
 
     if (target.role === 'orchestrator') {
       if (caller.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能给自己发消息。');
+      const reported = caller.agentId ? this.runner.reportReceipt(caller.agentId) : null;
       const maxMsgBytes = Math.max(256, this.deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
       const rawBytes = Buffer.byteLength(message, 'utf8');
       const senderPrefix = `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：`;
@@ -1002,6 +1017,7 @@ export class WorkstreamService {
         priority: caller.role === 'user' ? 'P0' : 'P1', kind: 'agent-message',
         text: `${senderPrefix}${wakeBody}`,
       });
+      reported?.();
       return {
         delivered: 'queued',
         to: ORCHESTRATOR_HANDLE,
@@ -1491,6 +1507,7 @@ export class WorkstreamService {
       ...(args.removeLinks !== undefined ? { removeLinks: args.removeLinks as UpdateTaskPatch['removeLinks'] } : {}),
     };
     const updated = this.tasks.updateTask(caller.workstreamId, taskId, patch);
+    if (updated.status !== current.status) this.bridge.taskChanged(updated);
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
       this.notifyOrchestrator(caller.workstreamId, {
         priority: 'P1', kind: 'task-in-review',
@@ -2095,6 +2112,7 @@ export class WorkstreamService {
     this.credentials.clear();
     this.orchestratorKeys.clear();
     this.userKeys.clear();
+    this.store.onStandaloneOutcomeUnknown = undefined;
     this.releaseWakeTargets();
     if (this.ownsWakeQueue) this.wakeQueue.close();
     else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);

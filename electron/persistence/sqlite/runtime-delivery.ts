@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { StorageError } from './errors.js';
 
@@ -224,19 +225,30 @@ function outboxRow(row: Json): OutboxRecord {
     settledAt: numOrNull(row.settled_at) };
 }
 
+// Both the outbox and the runtime recovery pass can discover a crash. The first pass
+// that sets the sticky flag records the wake in that same transaction.
+export function recordAgentRecovery(sql: DeliveryHost['sql'], row: Json, at: number, notice?: string) {
+  if (row.role !== 'task-agent' && row.role !== 'listener') return;
+  const message = notice ?? `[exited] @${row.handle}${row.task_id ? ' ' + row.task_id : ''} 在应用退出时仍有未确认的操作，结果未知。先 InspectAgentOutcome 核对改动，再带 ackToken 续做。宿主不会重发已投递的消息。`;
+  sql(`INSERT INTO system_wakes(id,queue_key,seq,priority,kind,text,state,epoch,created_at)
+    VALUES (?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM system_wakes),'P1','notice',?,'queued',${epochSql},?)`)
+    .run(randomUUID(), String(row.workstream_id), message, at);
+}
+
 export function deliveryRepository(host: DeliveryHost) {
   const { sql, tx } = host;
   const epoch = () => num(sql(`SELECT ${epochSql} AS e`).get()!.e);
 
   /** I4 after a restart: the agent may have run, so it stays idle until a person or a verified inspection clears it. */
-  function markUnknown(agentId: string, reason: string, at: number) {
-    const row = sql('SELECT workstream_id, handle, task_id, swarm_id, last_outcome_unknown FROM workstream_agents WHERE id=? AND archived IS NOT \'computer-deleted\'')
+  function markUnknown(agentId: string, reason: string, at: number, notify = true) {
+    const row = sql('SELECT workstream_id, role, handle, task_id, swarm_id, last_outcome_unknown FROM workstream_agents WHERE id=? AND archived IS NOT \'computer-deleted\'')
       .get(agentId);
     if (!row) return null;
     if (row.last_outcome_unknown !== 1) {
       sql(`UPDATE workstream_agents SET last_outcome_unknown=1, last_outcome_unknown_at=?, outcome_inspection=NULL, status='idle', waiting_on=NULL,
-        pending_message_count=0, last_error=?, mesh=CASE WHEN json_extract(mesh,'$.state') IN ('working','waiting') THEN json_set(mesh,'$.state','stopped') ELSE mesh END,
+        last_error=?, mesh=CASE WHEN json_extract(mesh,'$.state') IN ('working','waiting') THEN json_set(mesh,'$.state','stopped') ELSE mesh END,
         revision=revision+1, updated_at=MAX(updated_at,?) WHERE id=?`).run(at, reason, at, agentId);
+      if (notify) recordAgentRecovery(sql, row, at);
       host.bump(String(row.workstream_id));
     }
     return { workstreamId: String(row.workstream_id), handle: String(row.handle), taskId: str(row.task_id), swarmId: str(row.swarm_id) };
@@ -246,7 +258,7 @@ export function deliveryRepository(host: DeliveryHost) {
     sql("UPDATE outbox SET state='unknown', review='open', reason=?, lease_until=NULL, settled_at=? WHERE id=?").run(reason, at, String(row.id));
     const wsId = str(row.workstream_id);
     const agent = row.agent_id && (row.kind === 'cli-launch' || row.kind === 'cli-turn' || row.kind === 'cli-steer')
-      ? markUnknown(String(row.agent_id), '应用在外部调用未确认时退出，结果未知；宿主不会重发，请核对后再续做。', at) : null;
+      ? markUnknown(String(row.agent_id), '应用在外部调用未确认时退出，结果未知；宿主不会重发，请核对后再续做。', at, reason !== 'restored_from_backup') : null;
     const workstreamId = agent?.workstreamId ?? wsId;
     if (workstreamId && sql('SELECT 1 FROM workstreams WHERE id=?').get(workstreamId)) {
       host.appendBoard(workstreamId, { kind: 'agent-outcome', from: 'host', ...(agent ? { to: [agent.handle], taskId: agent.taskId, swarmSessionId: agent.swarmId } : {}),
@@ -263,6 +275,15 @@ export function deliveryRepository(host: DeliveryHost) {
     sql(`UPDATE outbox SET state='cancelled', reason='restored_from_backup', settled_at=? WHERE state='pending'`).run(at);
     for (const row of sql("SELECT * FROM outbox WHERE state='sending' ORDER BY created_at, id").all()) {
       report.outbox.unknown.push(unknownOutbox(row, 'restored_from_backup', at));
+    }
+    // A backup is not an ordinary restart. Neither queued prompts nor a new crash wake
+    // for a previously accepted turn may reactivate work from the old run.
+    sql(`UPDATE workstream_agents SET pending_message_count=0, revision=revision+1 WHERE pending_message_count<>0`).run();
+    for (const row of sql("SELECT id FROM workstream_agents WHERE status='running' AND role IN ('task-agent','listener')").all()) {
+      const reason = '从备份恢复时发现未完成的回合，结果未知，请先核对改动。';
+      const agent = markUnknown(String(row.id), reason, at, false);
+      if (agent) host.appendBoard(agent.workstreamId, { kind: 'agent-outcome', from: 'host', to: [agent.handle, 'orchestrator'],
+        taskId: agent.taskId, summary: `@${agent.handle} ${reason}` }, at);
     }
     // One-time authorizations of the old run never become executable again.
     sql(`UPDATE workstream_agents SET outcome_inspection=NULL, revision=revision+1 WHERE outcome_inspection IS NOT NULL`).run();
@@ -327,6 +348,9 @@ export function deliveryRepository(host: DeliveryHost) {
           claimed += Number(stmt.run(text(input.deliveryId, 'delivery id', 128), input.generation ?? null, time(input.leaseUntil, 'leaseUntil'),
             time(input.at, 'at'), id, input.queueKey).changes);
         }
+        if (input.queueKey.startsWith('task-agent:') && claimed !== input.ids.length) {
+          throw new StorageError('CONFLICT', 'Task agent queue changed before dispatch');
+        }
         return { claimed };
       });
     },
@@ -362,8 +386,9 @@ export function deliveryRepository(host: DeliveryHost) {
       });
     },
     /** Wakes never handed to a target, oldest first (restored into the in-memory queue after a restart). */
-    pendingWakes(): WakeRecord[] {
-      return sql("SELECT * FROM system_wakes WHERE state='queued' ORDER BY seq").all().map(wakeRow);
+    pendingWakes({ taskAgents = false }: { taskAgents?: boolean } = {}): WakeRecord[] {
+      // A task prompt is delivered only by its runner, never as a coordinator system turn.
+      return sql(`SELECT * FROM system_wakes WHERE state='queued' AND queue_key ${taskAgents ? '' : 'NOT'} GLOB 'task-agent:*' ORDER BY seq`).all().map(wakeRow);
     },
     listWakes({ queueKey = null, states = null, limit = 200 }: { queueKey?: string | null; states?: string[] | null; limit?: number } = {}): WakeRecord[] {
       const rows = sql('SELECT * FROM system_wakes WHERE (? IS NULL OR queue_key=?) ORDER BY seq DESC LIMIT ?')

@@ -17,11 +17,11 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   swarm: {
-    description: 'Team and workspace management. action: status | add | kill | plan | approve_plan | grant (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"|"integration": a temporary writer that resolves a conflicted GitMerge in the integration worktree), inheritFrom?, channels?. kill: name (never forced; a dirty or unproven worktree is kept for the person). plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add. There is no sync/land/verify/publish_to_main: delivery goes only through GitCommit / GitPush / GitMergePreview / GitMerge / GitCleanup, within the person\'s delivery ceiling (keep-changes by default for older Swarms).',
+    description: 'Team and workspace management. action: status | add | kill | plan | approve_plan | grant | complete (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"|"integration": a temporary writer that resolves a conflicted GitMerge in the integration worktree), inheritFrom?, channels?. kill: name (never forced; a dirty or unproven worktree is kept for the person). plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add. There is no sync/land/verify/publish_to_main: delivery goes only through GitCommit / GitPush / GitMergePreview / GitMerge / GitCleanup, within the person\'s delivery ceiling (keep-changes by default for older Swarms).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'complete', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
