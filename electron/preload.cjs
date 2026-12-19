@@ -114,6 +114,16 @@ const api = {
     },
   },
 
+  onboarding: {
+    get: () => ipcRenderer.invoke('onboarding:get', {}),
+    report: (outcome) => ipcRenderer.invoke('onboarding:report', { outcome }),
+    onChanged: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('onboarding:changed', listener);
+      return () => ipcRenderer.removeListener('onboarding:changed', listener);
+    },
+  },
+
   orchestrationSettings: {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),

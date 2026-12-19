@@ -10,6 +10,10 @@ export interface NewConversationRequest {
   repos?: readonly string[];
   /** Working folder preselected on the single-agent tab. */
   cwd?: string;
+  /** Orchestrator preselected on the Workstream tab (still only a starting pick). */
+  orchestratorCli?: string;
+  /** Opened from the quick start, which records a successful creation. */
+  source?: 'quick-start';
   nonce: number;
 }
 

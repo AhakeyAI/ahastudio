@@ -11,6 +11,7 @@ import {
 } from '../../lib/agent-permissions';
 import { agentPermissionsClient } from '../../lib/agent-permissions-client';
 import {
+  canLaunchAgent,
   launcherAgents,
   launcherCatalog,
   launcherPrefs,
@@ -30,6 +31,7 @@ import {
 } from '../../lib/new-conversation-model';
 import { isSamePath } from '../../lib/git-panel-model';
 import { folderName } from '../../lib/session-title';
+import { localToolsStore } from '../../lib/local-tools-store';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import type { AgentPermissionState, Workstream } from '../../types';
@@ -73,6 +75,8 @@ export interface NewConversationModalProps {
   onOpenOrchestrator: (sessionId: string, cwd: string, cliId?: string, workstreamId?: string) => void;
   /** A single-agent conversation, terminal or shell opened in `cwd`. */
   onLaunched?: (cwd: string | undefined) => void;
+  /** A Workstream was created from this request. */
+  onWorkstreamCreated?: (request: NewConversationRequest) => void;
   onNotify?: (message: string) => void;
 }
 
@@ -106,6 +110,7 @@ function NewConversationBody({
   pickFolder,
   onOpenOrchestrator,
   onLaunched,
+  onWorkstreamCreated,
   onNotify,
 }: NewConversationModalProps & { request: NewConversationRequest }) {
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
@@ -144,13 +149,20 @@ function NewConversationBody({
   const [title, setTitle] = useState('');
   const [goalOpen, setGoalOpen] = useState(false);
   const [goal, setGoal] = useState('');
-  const orchestratorAgents = launcherAgents(catalog, 'orchestrator');
-  const [orchestratorPick, setOrchestratorPick] = useState<string | null>(null);
+  const local = useSyncExternalStore(localToolsStore.subscribe, localToolsStore.getSnapshot);
+  const needsLogin = useMemo(() => Object.keys(local.checks).filter(id => {
+    const state = local.checks[id]?.auth?.finding?.state;
+    return state === 'signed-out' || state === 'expired';
+  }), [local.checks]);
+  const orchestratorAgents = launcherAgents(catalog, 'orchestrator').filter(agent => !needsLogin.includes(agent.id));
+  const [created, setCreated] = useState<Pick<Workstream, 'id' | 'title' | 'orchestratorCwd'> | null>(null);
+  const creating = useRef(false);
+  const [orchestratorPick, setOrchestratorPick] = useState<string | null>(request.orchestratorCli ?? null);
   const orchestratorCli = orchestratorPick ?? resolveDefaultAgent(prefs.defaultOrchestratorCli, orchestratorAgents, 'orchestrator');
   const conflicts = repoConflicts(repos, workstreams);
   const finalTitle = workstreamTitle(title, repos);
   const canCreate = Boolean(snapshot) && !readOnly && repos.length > 0 && Boolean(finalTitle)
-    && orchestratorAgents.some((agent) => agent.id === orchestratorCli && agent.desktop);
+    && orchestratorAgents.some((agent) => agent.id === orchestratorCli && canLaunchAgent(agent, 'orchestrator'));
 
   // Single-agent tab
   const [cwd, setCwd] = useState<string | undefined>(request.cwd ?? defaultCwd ?? knownFolders[0]);
@@ -185,28 +197,34 @@ function NewConversationBody({
   };
 
   const createWorkstream = async () => {
-    if (!canCreate || busy) return;
+    if (!canCreate || busy || creating.current) return;
+    creating.current = true;
     setBusy('workstream');
     setError(null);
     try {
       const transport = getWorkstreamTransport();
-      const res = await transport.createWorkstream({ title: finalTitle, goal: goal.trim(), repoPaths: repos, cliId: orchestratorCli });
-      if (!res.ok) return setError(res.error);
-      void workstreamClient.refresh();
-      const activeError = await workstreamClient.setActive(res.workstream.id);
-      if (activeError) return setError(activeError);
-      const orchestrator = await transport.ensureOrchestrator({ workstreamId: res.workstream.id });
-      if (!orchestrator.ok) {
-        onNotify?.(`已创建 Workstream「${res.workstream.title}」，但编排对话没有启动：${orchestrator.error}`);
-        return onClose();
+      let workspace = created;
+      if (!workspace) {
+        const res = await transport.createWorkstream({ title: finalTitle, goal: goal.trim(), repoPaths: repos, cliId: orchestratorCli });
+        if (!res.ok) return setError(res.error);
+        workspace = res.workstream;
+        setCreated(workspace);
+        setOrchestratorPick(orchestratorCli);
+        void workstreamClient.refresh();
       }
+      const activeError = await workstreamClient.setActive(workspace.id);
+      if (activeError) return setError(activeError);
+      const orchestrator = await transport.ensureOrchestrator({ workstreamId: workspace.id });
+      if (!orchestrator.ok) return setError(`编排对话未启动：${orchestrator.error}`);
       composerFocusRequests.request(orchestrator.sessionId);
-      onOpenOrchestrator(orchestrator.sessionId, res.workstream.orchestratorCwd, orchestratorCli, res.workstream.id);
-      onNotify?.(`已创建 Workstream「${res.workstream.title}」`);
+      onOpenOrchestrator(orchestrator.sessionId, workspace.orchestratorCwd, orchestratorCli, workspace.id);
+      onNotify?.(`已创建 Workstream「${workspace.title}」`);
+      onWorkstreamCreated?.(request);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      creating.current = false;
       setBusy(null);
     }
   };
@@ -281,12 +299,14 @@ function NewConversationBody({
       <Tabs value={tab} onValueChange={(value) => setTab(value as NewConversationTab)} className="ncm-tabs">
         <TabsList aria-label="对话类型">
           <TabsTrigger value="workstream">Workstream 编排</TabsTrigger>
-          <TabsTrigger value="session">单 Agent 对话</TabsTrigger>
+          <TabsTrigger value="session" disabled={Boolean(created) || busy !== null || request.source === 'quick-start'}>单 Agent 对话</TabsTrigger>
         </TabsList>
 
         <TabsContent value="workstream" className="ncm-panel" tabIndex={-1}>
           {!snapshot ? (
             <p className="ncm-note">{wsState.loaded ? 'Workstream 当前未启用，可以先开一个单 Agent 对话。' : '正在读取 Workstream…'}</p>
+          ) : created ? (
+            <p className="ncm-note" role="status">已创建 Workstream「{created.title}」。重试只会打开编排对话，不会重复创建。</p>
           ) : (
             <>
               {readOnly && <p className="ncm-note is-warning" role="status">Workstream 数据来自更新版本，当前只读，不能新建。</p>}
@@ -344,6 +364,7 @@ function NewConversationBody({
                 </div>
                 <AgentLaunchPicker
                   mode="orchestrator"
+                  exclude={needsLogin}
                   value={orchestratorCli}
                   showSearch={false}
                   onSelect={(agent) => setOrchestratorPick(agent.id)}
@@ -501,7 +522,7 @@ function NewConversationBody({
         <Button variant="secondary" disabled={busy !== null} onClick={onClose}>取消</Button>
         {tab === 'workstream' ? (
           <Button disabled={!canCreate || busy !== null} onClick={() => void createWorkstream()}>
-            {busy === 'workstream' ? '正在创建…' : '创建并进入编排对话'}
+            {busy === 'workstream' ? '正在启动…' : created ? '重试进入编排对话' : '创建并进入编排对话'}
           </Button>
         ) : (
           <Button disabled={!canLaunch || busy !== null} onClick={() => void launchSession()}>

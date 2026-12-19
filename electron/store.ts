@@ -9,6 +9,7 @@ import {
   normalizeAgentPermissionsSettings,
   type AgentPermissionsSettings,
 } from './orchestration/agent-permissions.js';
+import { normalizeOnboardingRecord, type OnboardingRecord } from './onboarding.js';
 
 export {
   normalizeOrchestrationSettings,
@@ -45,6 +46,8 @@ export interface Settings {
   orchestration?: OrchestrationSettings;
   /** Agent permissions for terminals and new conversations (5-choice model); absent means Ask. */
   agentPermissions?: AgentPermissionsSettings;
+  /** First-run quick start; written only after this run created the Profile (see onboarding.ts). */
+  onboarding?: OnboardingRecord;
 }
 
 let cachedSettings: Settings | null = null;
@@ -64,6 +67,11 @@ export async function installSettings(db: AppState): Promise<boolean> {
   const settings: Settings = { ...stored.document, ...stored.secrets, schemaVersion: 2 };
   if (settings.orchestration) settings.orchestration = normalizeOrchestrationSettings(settings.orchestration);
   if (settings.agentPermissions) settings.agentPermissions = normalizeAgentPermissionsSettings(settings.agentPermissions);
+  if (settings.onboarding !== undefined) {
+    const onboarding = normalizeOnboardingRecord(settings.onboarding);
+    if (onboarding) settings.onboarding = onboarding;
+    else delete settings.onboarding;
+  }
   let available = true;
   try { cachedSettings = decodeLoadedSettings(settings); }
   catch {

@@ -83,6 +83,7 @@ import {
 import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
+import { QuickStartView, type QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
 import { canLaunchAgent, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
@@ -179,6 +180,19 @@ function onTitlebarDoubleClick(event: ReactMouseEvent<HTMLElement>) {
   toggleWindowMaximize();
 }
 
+export interface QuickStartControl {
+  open: boolean;
+  /** The first-run guide is still pending (offers 跳过引导). */
+  firstRun: boolean;
+  /** Setup never finished: the landing offers to continue it. */
+  pending: boolean;
+  onOpen: () => void;
+  onClose: (reason: 'skip' | 'dismiss') => void;
+  /** Work started from the guide succeeded. */
+  onFinished: (outcome: 'chat' | 'workstream' | 'terminal') => void;
+  onOpenSettings: (focus: QuickStartSettingsFocus) => void;
+}
+
 export function LocalTerminalWorkspace({
   onBack,
   sidebarFooter,
@@ -186,6 +200,7 @@ export function LocalTerminalWorkspace({
   onOpenSettings,
   overlay,
   onCloseOverlay,
+  quickStart,
 }: {
   onBack?: () => void;
   /** Bottom-left sidebar utility bar (settings and voice controls). */
@@ -197,6 +212,8 @@ export function LocalTerminalWorkspace({
   /** Full-width view laid over the workspace body (embedded settings); the tabs stay mounted. */
   overlay?: ReactNode;
   onCloseOverlay?: () => void;
+  /** The quick start guide, laid over the stage below any settings overlay. */
+  quickStart?: QuickStartControl;
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
@@ -664,9 +681,16 @@ export function LocalTerminalWorkspace({
     if (selected) selectFolder(selected, true);
   };
 
+  /** The selected folder when it is a project of the person's (not an internal Orchestrator folder). */
+  const landingFolder = selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? selectedCwd : undefined;
+  // The home folder is only where the workspace falls back to; the quick start never offers it as a project.
+  const isHomeFolder = (path: string) => Boolean(defaultCwd) && path.replace(/[\\/]+$/, '').toLowerCase() === defaultCwd!.replace(/[\\/]+$/, '').toLowerCase();
+  const quickStartFolder = landingFolder && !isHomeFolder(landingFolder) ? landingFolder : undefined;
+
   const overlayOpen = Boolean(overlay);
-  // Settings and the activity center both cover the stage; keys and tool buttons must not reach the tab underneath.
-  const stageCovered = overlayOpen || activityOpen;
+  const quickStartOpen = Boolean(quickStart?.open);
+  // Settings, the quick start and the activity center cover the stage; keys and tool buttons must not reach the tab underneath.
+  const stageCovered = overlayOpen || activityOpen || quickStartOpen;
   useEffect(() => {
     if (activityOpen) setActivityReturn(false);
   }, [activityOpen]);
@@ -679,17 +703,28 @@ export function LocalTerminalWorkspace({
       setActivityOpen((open) => !open);
     }
   };
-  const dismissOverlay = () => {
+  const dismissOverlay = (keepQuickStart = false) => {
     setActivityOpen(false);
     if (overlayOpen) onCloseOverlay?.();
+    if (quickStartOpen && !keepQuickStart) quickStart?.onClose('dismiss');
   };
 
-  const openNewConversation = (tab: NewConversationTab, prefill: { cwd?: string | undefined } = {}) => {
-    dismissOverlay();
+  const openNewConversation = (
+    tab: NewConversationTab,
+    prefill: { cwd?: string | undefined; orchestratorCli?: string | null; fromQuickStart?: boolean } = {},
+  ) => {
+    // The form opened from the quick start sits on top of it, so cancelling returns there.
+    dismissOverlay(prefill.fromQuickStart === true);
     navNonceRef.current += 1;
     const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) ? prefill.cwd : undefined;
     setQuickJumpOpen(false);
-    setNewConversation({ tab, nonce: navNonceRef.current, ...(path ? { cwd: path, repos: [path] } : {}) });
+    setNewConversation({
+      tab,
+      nonce: navNonceRef.current,
+      ...(path ? { cwd: path, repos: [path] } : {}),
+      ...(prefill.orchestratorCli ? { orchestratorCli: prefill.orchestratorCli } : {}),
+      ...(prefill.fromQuickStart ? { source: 'quick-start' as const } : {}),
+    });
   };
 
   function findLeafByPtyId(ptyId: string) {
@@ -1060,7 +1095,7 @@ export function LocalTerminalWorkspace({
     visible: activityFeed.visible,
     badge: activityFeed.badge,
     onOpenItem: (id) => {
-      if (overlayOpen) onCloseOverlay?.();
+      dismissOverlay();
       setActivityFocus({ id, nonce: Date.now() });
       setActivityOpen(true);
     },
@@ -1243,8 +1278,7 @@ export function LocalTerminalWorkspace({
   const toggleChangesPanel = () => {
     if (stageCovered) {
       // The panel may already be open under the overlay; revealing it must not close it.
-      if (overlayOpen) onCloseOverlay?.();
-      setActivityOpen(false);
+      dismissOverlay();
       changeRightTab('changes');
       toggleRightPanel(true);
       return;
@@ -1689,8 +1723,7 @@ export function LocalTerminalWorkspace({
         rightPanelOpen={rightPanel}
         onToggleRightPanel={() => {
           if (stageCovered) {
-            if (overlayOpen) onCloseOverlay?.();
-            setActivityOpen(false);
+            dismissOverlay();
             toggleRightPanel(true);
           } else {
             toggleRightPanel();
@@ -1733,6 +1766,27 @@ export function LocalTerminalWorkspace({
         onOpenAgentInStage={openAgentInStage}
       />
 
+      {quickStart?.open && (
+        <div className="workspace-overlay is-quick-start">
+          <QuickStartView
+            firstRun={quickStart.firstRun}
+            hidden={overlayOpen}
+            selectedCwd={quickStartFolder}
+            projectFolders={projectFolders.filter((path) => !isHomeFolder(path))}
+            pickFolder={pickCwd}
+            onClose={quickStart.onClose}
+            onStarted={(outcome, path) => {
+              if (path) selectFolder(path);
+              else if (defaultCwd) setCwd(defaultCwd);
+              quickStart.onFinished(outcome);
+            }}
+            onOpenWorkstream={({ cwd: path, orchestratorCli }) =>
+              openNewConversation('workstream', { cwd: path, orchestratorCli, fromQuickStart: true })}
+            onOpenSettings={quickStart.onOpenSettings}
+          />
+        </div>
+      )}
+
       {overlay && <div className="workspace-overlay">{overlay}</div>}
 
       {activityOpen && (
@@ -1762,13 +1816,14 @@ export function LocalTerminalWorkspace({
         split={splitView}
         landing={(
           <WorkspaceLanding
-            folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}
+            folder={landingFolder ? folderName(landingFolder) : null}
             workstream={activeWorkstream && !workstreamSnapshot?.readOnly ? { title: activeWorkstream.title } : null}
             busy={landingBusy}
             onEnterOrchestrator={() => { if (activeWorkstream) void enterOrchestrator(activeWorkstream); }}
             onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
             onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
             onAddFolder={() => void addFolder()}
+            {...(quickStart ? { onQuickStart: quickStart.onOpen, setupPending: quickStart.pending } : {})}
           />
         )}
       >
@@ -1816,6 +1871,9 @@ export function LocalTerminalWorkspace({
         pickFolder={pickCwd}
         onOpenOrchestrator={openOrchestratorSession}
         onLaunched={(path) => { if (path) selectFolder(path); }}
+        onWorkstreamCreated={(request) => {
+          if (request.source === 'quick-start' && quickStartOpen) quickStart?.onFinished('workstream');
+        }}
         onNotify={handleNotify}
       />
       <WorkstreamLifecycleDialogs onNotify={handleNotify} onLeft={handleWorkstreamLeft} />
@@ -1838,6 +1896,7 @@ export function LocalTerminalWorkspace({
         onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
         onAddFolder={() => void addFolder()}
         onToggleRightPanel={() => toggleRightPanel()}
+        {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
       />
       {pickerModal}
     </div>

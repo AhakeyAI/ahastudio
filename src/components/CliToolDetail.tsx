@@ -98,7 +98,7 @@ function CodexAccountSection() {
   );
 }
 
-function GuideSection({
+export function GuideSection({
   row,
   meta,
   platform,
