@@ -1,5 +1,6 @@
 import type {
   CliTerminalAction,
+  CliUpdateCheck,
   CodexAccountSummary,
   EnvironmentItem,
   LocalToolChecks,
@@ -22,6 +23,8 @@ export interface LocalToolsState {
   tools: LocalToolSummary[];
   checks: Record<string, LocalToolChecks>;
   checksRevision: number;
+  updates: Record<string, CliUpdateCheck>;
+  checkingUpdates: boolean;
   environment: EnvironmentItem[] | null;
   meta: LocalToolsMeta | null;
   /** Terminal windows this app opened and that have not closed yet, by tool id. */
@@ -35,7 +38,7 @@ export interface LocalToolsState {
 }
 
 const EMPTY: LocalToolsState = {
-  loaded: false, tools: [], checks: {}, checksRevision: -1, environment: null, meta: null,
+  loaded: false, tools: [], checks: {}, checksRevision: -1, updates: {}, checkingUpdates: false, environment: null, meta: null,
   terminals: {}, manualTerminals: {}, refreshing: false, busy: {}, error: null,
 };
 
@@ -107,6 +110,12 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
         else set({ loaded: true, error: listed.error });
         const meta = bridge.meta ? await bridge.meta() : null;
         if (meta?.ok) set({ meta: { platform: meta.platform, clis: meta.clis, runtimes: meta.runtimes } });
+        const cachedUpdates = bridge.updates ? await bridge.updates().catch(() => null) : null;
+        if (cachedUpdates?.ok) {
+          const updates: Record<string, CliUpdateCheck> = {};
+          for (const entry of cachedUpdates.updates) updates[entry.id] = entry;
+          set({ updates });
+        }
         await Promise.all([loadEnvironment(), requestChecks()]);
       } catch (cause) {
         set({ loaded: true, error: messageOf(cause) });
@@ -221,6 +230,44 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
         return { ok: true };
       } catch (cause) {
         return fail(messageOf(cause));
+      }
+    },
+
+    /** Read-only check against public release feeds; runs only when the person asks. */
+    async checkUpdates(ids?: string[], force = false): Promise<ActionResult> {
+      const bridge = api();
+      if (!bridge?.checkUpdates) return fail('当前环境无法检查更新。');
+      const targetIds = ids?.length ? ids : state.tools.filter((t) => t.kind === 'cli' && t.path).map((t) => t.id);
+      const nextUpdates: Record<string, CliUpdateCheck> = { ...state.updates };
+      for (const id of targetIds) {
+        nextUpdates[id] = {
+          ...(nextUpdates[id] ?? { id, latestVersion: null, checkedAt: null, source: null, error: null }),
+          phase: 'checking',
+          status: 'checking',
+          error: null,
+        };
+      }
+      set({ checkingUpdates: true, updates: nextUpdates, error: null });
+      try {
+        const result = await bridge.checkUpdates({ ...(ids?.length ? { ids } : {}), ...(force ? { force: true } : {}) });
+        if (!result.ok) {
+          const reverted: Record<string, CliUpdateCheck> = { ...state.updates };
+          for (const id of targetIds) {
+            if (reverted[id]?.phase === 'checking') {
+              reverted[id] = { ...reverted[id]!, phase: 'done', status: 'unknown', error: result.error };
+            }
+          }
+          set({ updates: reverted });
+          return fail(result.error);
+        }
+        const merged: Record<string, CliUpdateCheck> = { ...state.updates };
+        for (const entry of result.updates) merged[entry.id] = entry;
+        set({ updates: merged });
+        return { ok: true };
+      } catch (cause) {
+        return fail(messageOf(cause));
+      } finally {
+        set({ checkingUpdates: false });
       }
     },
 

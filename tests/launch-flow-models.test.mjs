@@ -181,10 +181,28 @@ test('policy: a new conversation always starts in a tier the driver enforces', (
 });
 
 test('prefs: parse defensively, persist updates, fall back when the saved default cannot launch', () => {
-  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), { defaultOrchestratorCli: null, defaultSessionCli: null, defaultSessionSurface: 'desktop' });
+  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), {
+    defaultOrchestratorCli: null,
+    defaultSessionCli: null,
+    defaultSessionSurface: 'desktop',
+    disabledClis: [],
+    defaultSurfaces: {},
+  });
   assert.deepEqual(
-    catalogMod.parseLauncherPrefs(JSON.stringify({ defaultOrchestratorCli: 'claude', defaultSessionCli: '../evil', defaultSessionSurface: 'terminal' })),
-    { defaultOrchestratorCli: 'claude', defaultSessionCli: null, defaultSessionSurface: 'terminal' },
+    catalogMod.parseLauncherPrefs(JSON.stringify({
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: '../evil',
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok', '../bad', 'grok'],
+      defaultSurfaces: { codex: 'terminal', '../evil': 'desktop', claude: 'invalid' },
+    })),
+    {
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: null,
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok'],
+      defaultSurfaces: { codex: 'terminal' },
+    },
   );
   const data = new Map();
   const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };

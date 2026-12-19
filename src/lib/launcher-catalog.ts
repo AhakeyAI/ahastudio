@@ -356,27 +356,84 @@ export interface LauncherPrefs {
   defaultOrchestratorCli: string | null;
   defaultSessionCli: string | null;
   defaultSessionSurface: SessionSurface;
+  /** CLIs hidden from launch menus (still visible in Settings > CLI 与 Agent). */
+  disabledClis: string[];
+  /** Per-CLI default surface overriding `defaultSessionSurface`. */
+  defaultSurfaces: Record<string, SessionSurface>;
 }
 
 export const LAUNCHER_PREFS_KEY = 'aha.launcher.prefs';
-const DEFAULT_PREFS: LauncherPrefs = { defaultOrchestratorCli: null, defaultSessionCli: null, defaultSessionSurface: 'desktop' };
+const DEFAULT_PREFS: LauncherPrefs = {
+  defaultOrchestratorCli: null,
+  defaultSessionCli: null,
+  defaultSessionSurface: 'desktop',
+  disabledClis: [],
+  defaultSurfaces: {},
+};
 
 const cliIdOrNull = (value: unknown): string | null =>
   typeof value === 'string' && /^[a-z][a-z0-9-]{1,31}$/.test(value) ? value : null;
 
 export function parseLauncherPrefs(raw: string | null | undefined): LauncherPrefs {
-  if (!raw) return { ...DEFAULT_PREFS };
+  if (!raw) return { ...DEFAULT_PREFS, disabledClis: [], defaultSurfaces: {} };
   try {
     const value = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!value || typeof value !== 'object') return { ...DEFAULT_PREFS };
+    if (!value || typeof value !== 'object') return { ...DEFAULT_PREFS, disabledClis: [], defaultSurfaces: {} };
+    const disabledClis = Array.isArray(value.disabledClis)
+      ? [...new Set(value.disabledClis.map(cliIdOrNull).filter((id): id is string => id !== null))]
+      : [];
+    const defaultSurfaces: Record<string, SessionSurface> = {};
+    if (value.defaultSurfaces && typeof value.defaultSurfaces === 'object' && !Array.isArray(value.defaultSurfaces)) {
+      for (const [id, surface] of Object.entries(value.defaultSurfaces as Record<string, unknown>)) {
+        if (cliIdOrNull(id) && (surface === 'desktop' || surface === 'terminal')) defaultSurfaces[id] = surface;
+      }
+    }
     return {
       defaultOrchestratorCli: cliIdOrNull(value.defaultOrchestratorCli),
       defaultSessionCli: cliIdOrNull(value.defaultSessionCli),
       defaultSessionSurface: value.defaultSessionSurface === 'terminal' ? 'terminal' : 'desktop',
+      disabledClis,
+      defaultSurfaces,
     };
   } catch {
-    return { ...DEFAULT_PREFS };
+    return { ...DEFAULT_PREFS, disabledClis: [], defaultSurfaces: {} };
   }
+}
+
+export function isCliEnabled(id: string, prefs: Pick<LauncherPrefs, 'disabledClis'>): boolean {
+  return !prefs.disabledClis.includes(id);
+}
+
+/** Per-CLI surface choice, falling back to the global default and then to what the CLI supports. */
+export function resolveSessionSurface(
+  agent: Pick<LauncherAgent, 'id' | 'desktop' | 'terminal' | 'driverId'>,
+  prefs: Pick<LauncherPrefs, 'defaultSessionSurface' | 'defaultSurfaces'>,
+  desktopAvailable = true,
+): SessionSurface {
+  const canDesktop = desktopAvailable && agent.desktop && Boolean(agent.driverId);
+  if (!canDesktop) return 'terminal';
+  const wanted = prefs.defaultSurfaces[agent.id] ?? prefs.defaultSessionSurface;
+  if (wanted === 'terminal' && agent.terminal) return 'terminal';
+  return 'desktop';
+}
+
+export function withCliEnabled(
+  prefs: LauncherPrefs,
+  id: string,
+  enabled: boolean,
+): Pick<LauncherPrefs, 'disabledClis'> {
+  const next = new Set(prefs.disabledClis);
+  if (enabled) next.delete(id);
+  else next.add(id);
+  return { disabledClis: [...next].sort() };
+}
+
+export function withDefaultSurface(
+  prefs: LauncherPrefs,
+  id: string,
+  surface: SessionSurface,
+): Pick<LauncherPrefs, 'defaultSurfaces'> {
+  return { defaultSurfaces: { ...prefs.defaultSurfaces, [id]: surface } };
 }
 
 /** The saved default if it can still launch, else the first launchable agent, else Codex. */

@@ -1,6 +1,16 @@
 import { Copy } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { CliTerminalAction, CodexAccountSummary, LocalCliMeta, LocalToolChecks } from '../types';
+import type {
+  CliEnvSettings,
+  CliTerminalAction,
+  CliUpdateCheck,
+  CodexAccountSummary,
+  LocalCliMeta,
+  LocalToolChecks,
+} from '../types';
+import { isPermissionAgentId } from '../lib/agent-permissions';
+import { parseCliEnvDraft, stringifyCliEnvDraft } from '../lib/cli-env';
+import { cliEnvClient } from '../lib/cli-env-client';
 import { launcherPrefs } from '../lib/launcher-catalog';
 import { localToolsStore } from '../lib/local-tools-store';
 import {
@@ -11,10 +21,12 @@ import {
   detailActions,
   formatCheckedAt,
   sourceText,
+  updateView,
   type CliRowModel,
   type UsageMode,
 } from '../lib/cli-management-model';
 import { summarizeUsage } from '../lib/usage-limits';
+import { AgentPermissionRow, type AgentPermissionsModel } from './AgentPermissionsSettingsSection';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import type { DefaultAgents } from './LocalToolsPage';
 
@@ -42,6 +54,126 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
     <div className="cli-mgr-fact">
       <dt>{label}</dt>
       <dd>{children}</dd>
+    </div>
+  );
+}
+
+function CliEnvEditor({
+  cliId,
+  label,
+  cliEnv,
+}: {
+  cliId: string;
+  label: string;
+  cliEnv: CliEnvSettings | null;
+}) {
+  const savedText = stringifyCliEnvDraft(cliEnv?.[cliId]);
+  const [draft, setDraft] = useState(savedText);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedHint, setSavedHint] = useState(false);
+
+  useEffect(() => {
+    if (!dirty) {
+      setDraft(savedText);
+      setError(null);
+    }
+  }, [savedText, dirty]);
+
+  useEffect(() => {
+    if (!savedHint) return;
+    const timer = window.setTimeout(() => setSavedHint(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [savedHint]);
+
+  const commit = async (raw: string) => {
+    const parsed = parseCliEnvDraft(raw);
+    if (!parsed.ok) {
+      setError(parsed.error);
+      return;
+    }
+    setError(null);
+    const nextText = stringifyCliEnvDraft(parsed.env);
+    if (nextText === savedText) {
+      setDraft(nextText);
+      setDirty(false);
+      return;
+    }
+    const nextSettings: CliEnvSettings = { ...(cliEnv ?? {}) };
+    if (Object.keys(parsed.env).length > 0) nextSettings[cliId] = parsed.env;
+    else delete nextSettings[cliId];
+    setSaving(true);
+    const res = await cliEnvClient.save(nextSettings);
+    setSaving(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setDraft(nextText);
+    setDirty(false);
+    setSavedHint(true);
+  };
+
+  return (
+    <div className="cli-mgr-env-editor">
+      <div className="cli-mgr-env-editor-head">
+        <label htmlFor={`cli-env-${cliId}`}>默认环境变量</label>
+        <div className="cli-mgr-env-editor-actions">
+          {savedHint && <span className="settings-save-success">已保存</span>}
+          {savedText && (
+            <button
+              type="button"
+              className="settings-link-button"
+              disabled={saving}
+              onClick={() => void commit('')}
+            >
+              清空
+            </button>
+          )}
+          <button
+            type="button"
+            className="settings-button"
+            disabled={saving || (!dirty && draft === savedText)}
+            onClick={() => void commit(draft)}
+          >
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </div>
+      <textarea
+        id={`cli-env-${cliId}`}
+        className="settings-input cli-mgr-env-textarea"
+        rows={Math.min(6, Math.max(2, draft.split('\n').length))}
+        value={draft}
+        disabled={saving}
+        spellCheck={false}
+        placeholder={'每行一个 KEY=VALUE，例如：\nHTTP_PROXY=http://127.0.0.1:7890'}
+        aria-label={`${label} 默认环境变量`}
+        aria-invalid={error ? true : undefined}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setDirty(true);
+          if (error) setError(null);
+        }}
+        onBlur={() => {
+          if (dirty) void commit(draft);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            setDraft(savedText);
+            setDirty(false);
+            setError(null);
+          } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            void commit(draft);
+          }
+        }}
+      />
+      {error && <p className="cli-mgr-problem" role="alert">{error}</p>}
+      <p className="cli-mgr-note">
+        应用于新开的终端和桌面对话；仅保存在本机配置中，不会写入日志，行头预览只显示变量名。
+      </p>
     </div>
   );
 }
@@ -160,24 +292,30 @@ export function GuideSection({
 export function CliToolDetail({
   row,
   checks,
+  update,
   meta,
   platform,
   terminalOpen,
   manualTerminal,
   busy,
   defaults,
+  permissions,
+  cliEnv,
   now,
   refreshToken,
   onTerminal,
 }: {
   row: CliRowModel;
   checks: LocalToolChecks | null;
+  update: CliUpdateCheck | null;
   meta: LocalCliMeta | null;
   platform: keyof typeof PLATFORM_LABELS | null;
   terminalOpen: CliTerminalAction | null;
   manualTerminal: CliTerminalAction | null;
   busy: boolean;
   defaults: DefaultAgents;
+  permissions: AgentPermissionsModel;
+  cliEnv: CliEnvSettings | null;
   now: number;
   refreshToken: number;
   onTerminal: (action: CliTerminalAction) => void;
@@ -186,13 +324,17 @@ export function CliToolDetail({
   const [copied, copy] = useCopied();
   const actions = new Set(detailActions(tool, meta, checks?.auth));
   const shownPath = tool.path ?? tool.chosenPath;
-  const sessionDefault = canSetDefault(tool.id, 'session', defaults.agents.session);
-  const orchestratorDefault = canSetDefault(tool.id, 'orchestrator', defaults.agents.orchestrator);
+  const disabled = defaults.prefs.disabledClis;
+  const sessionDefault = canSetDefault(tool.id, 'session', defaults.agents.session, disabled);
+  const orchestratorDefault = canSetDefault(tool.id, 'orchestrator', defaults.agents.orchestrator, disabled);
   const isSessionDefault = defaults.prefs.defaultSessionCli === tool.id;
   const isOrchestratorDefault = defaults.prefs.defaultOrchestratorCli === tool.id;
   const orchestratorPossible = defaults.agents.orchestrator.some((agent) => agent.id === tool.id);
   const authAt = checks?.auth?.checkedAt ?? null;
   const terminalButtons = (['login', 'switch-account', 'logout', 'usage'] as const).filter((action) => actions.has(action));
+  const upd = updateView(tool, checks?.version, update);
+  const hasPermConfig = isPermissionAgentId(tool.id) && Boolean(window.vibeMeet?.agentPermissions);
+  const hasEnvConfig = Boolean(tool.path && window.vibeMeet?.cliEnv);
 
   return (
     <div className="cli-mgr-detail-body">
@@ -210,7 +352,27 @@ export function CliToolDetail({
           ) : `未找到（命令：${tool.command}）`}
         </Fact>
         <Fact label="来源">{sourceText(tool)}</Fact>
-        <Fact label="版本">{version.label}{version.detail && version.tone === 'warn' ? ` · ${version.detail}` : ''}</Fact>
+        <Fact label="版本">
+          <span className="cli-mgr-path-line">
+            <span>{version.label}{version.detail && version.tone === 'warn' ? ` · ${version.detail}` : ''}</span>
+            {tool.path && window.vibeMeet?.localTools?.checkUpdates && (
+              <button
+                type="button"
+                className="settings-link-button"
+                disabled={upd.status === 'checking'}
+                onClick={() => void localToolsStore.checkUpdates([tool.id], true)}
+              >
+                {upd.status === 'checking' ? '检查中…' : '检查更新'}
+              </button>
+            )}
+          </span>
+        </Fact>
+        {tool.path && upd.status !== 'idle' && (
+          <Fact label="最新版本">
+            <span className="cli-mgr-auth" data-tone={upd.tone}>{upd.label}</span>
+            {upd.source && <span className="cli-mgr-muted">（来源：{upd.source}{upd.checkedAt ? ` · ${formatCheckedAt(upd.checkedAt, now)}` : ''}）</span>}
+          </Fact>
+        )}
         <Fact label="检测时间">{formatCheckedAt(checks?.version.checkedAt ?? tool.checkedAt, now)}</Fact>
         <Fact label="登录状态">
           <span className="cli-mgr-auth" data-tone={auth.tone}>{auth.label}</span>
@@ -237,6 +399,18 @@ export function CliToolDetail({
                 ? '安装 Node.js 后点「重新检测」；也可以在「运行环境」中选择 Node.js 程序。'
                 : '可以选择其他程序，或按官方说明重新安装。'}
           </p>
+        </div>
+      )}
+
+      {(hasPermConfig || hasEnvConfig) && (
+        <div className="cli-mgr-section" data-section="launch-config">
+          <h5>启动配置</h5>
+          {hasPermConfig && isPermissionAgentId(tool.id) && (
+            <AgentPermissionRow agent={tool.id} model={permissions} platform={platform ?? undefined} />
+          )}
+          {hasEnvConfig && (
+            <CliEnvEditor cliId={tool.id} label={tool.label} cliEnv={cliEnv} />
+          )}
         </div>
       )}
 
@@ -371,7 +545,7 @@ export function CliToolDetail({
             </li>
           )}
           {checks?.auth && !checks.auth.supported && <li>登录检查：{checks.auth.unsupportedReason ?? '不支持'}</li>}
-          <li>检测结果只保存在内存中，不写入日志或数据库。</li>
+          <li>检测结果与更新检查结果仅缓存在内存中，不写入日志或数据库。</li>
         </ul>
       </details>
 

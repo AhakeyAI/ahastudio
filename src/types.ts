@@ -137,6 +137,18 @@ export interface LocalToolChecks {
   auth: CliAuthCheck | null;
 }
 
+export type CliUpdateStatus = 'idle' | 'checking' | 'latest' | 'outdated' | 'unknown';
+
+export interface CliUpdateCheck {
+  id: string;
+  phase: CliCheckPhase;
+  status: CliUpdateStatus;
+  latestVersion: string | null;
+  checkedAt: number | null;
+  source: string | null;
+  error: string | null;
+}
+
 export interface CliGuideCommand {
   command: string;
   kind: 'package' | 'script' | 'self';
@@ -259,6 +271,15 @@ export interface AgentPermissionsApi {
   get: () => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
   set: (settings: AgentPermissionsSettings) => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
   onChanged: (cb: (settings: AgentPermissionsSettings) => void) => () => void;
+}
+
+export type CliEnvMap = Record<string, string>;
+export type CliEnvSettings = Record<string, CliEnvMap>;
+
+export interface CliEnvApi {
+  get: () => Promise<{ ok: true; settings: CliEnvSettings } | { ok: false; error: string }>;
+  set: (settings: CliEnvSettings) => Promise<{ ok: true; settings: CliEnvSettings } | { ok: false; error: string }>;
+  onChanged: (cb: (settings: CliEnvSettings) => void) => () => void;
 }
 
 export type AgentGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
@@ -720,6 +741,8 @@ export interface VibeMeetApi {
     meta?: () => Promise<({ ok: true } & LocalToolsMeta) | LocalToolsFail>;
     checks?: (opts?: { ids?: string[]; kinds?: ('version' | 'auth')[]; force?: boolean; manual?: boolean }) => Promise<{ ok: true; checks: LocalToolChecks[]; revision?: number } | LocalToolsFail>;
     environment?: (opts?: { refresh?: boolean }) => Promise<{ ok: true; environment: EnvironmentItem[]; revision?: number } | LocalToolsFail>;
+    updates?: () => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
+    checkUpdates?: (opts?: { ids?: string[]; force?: boolean }) => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
     openTerminal?: (opts: { id: string; action: CliTerminalAction; confirmed?: boolean }) => Promise<{ ok: true; tracksClose: boolean } | LocalToolsFail>;
     openGuide?: (opts: { id: string; link: 'docs' | 'install' | 'update' }) => Promise<{ ok: true } | LocalToolsFail>;
     copy?: (opts: { id: string; what: 'path' } | { id: string; what: 'install' | 'update'; index: number }) => Promise<{ ok: true } | LocalToolsFail>;
@@ -848,6 +871,8 @@ export interface VibeMeetApi {
   agentSessions?: AgentSessionsApi;
   /** Settings > Agent permissions; absent in older preloads. */
   agentPermissions?: AgentPermissionsApi;
+  /** Settings > Per-CLI default environment variables; absent in older preloads. */
+  cliEnv?: CliEnvApi;
   swarm?: SwarmApi;
   /** Workstreams platform; absent in older preloads. */
   workstream?: WorkstreamApi;

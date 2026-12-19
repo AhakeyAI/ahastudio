@@ -564,7 +564,7 @@ export function QuickStartView({
               <p>
                 当前权限：<strong>{permission.label}</strong>
                 {selected.surface === 'terminal' && <span className="qs-muted">（终端）</span>}
-                <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'collaboration' })}>查看权限</button>
+                <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'tools' })}>查看权限</button>
               </p>
             )}
             {cost && <p className="qs-muted">{cost}</p>}

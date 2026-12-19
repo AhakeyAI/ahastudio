@@ -10,12 +10,21 @@ import {
   type AgentPermissionsSettings,
 } from './orchestration/agent-permissions.js';
 import { normalizeOnboardingRecord, type OnboardingRecord } from './onboarding.js';
+import {
+  normalizeCliEnvSettings,
+  type CliEnvMap,
+  type CliEnvSettings,
+} from './local-tools/cli-env.js';
+import type { LocalCliId } from './local-tools/catalog.js';
 
 export {
   normalizeOrchestrationSettings,
   normalizeAgentPermissionsSettings,
+  normalizeCliEnvSettings,
   type OrchestrationSettings,
   type AgentPermissionsSettings,
+  type CliEnvMap,
+  type CliEnvSettings,
 };
 
 export interface VoicePrint {
@@ -48,6 +57,8 @@ export interface Settings {
   agentPermissions?: AgentPermissionsSettings;
   /** First-run quick start; written only after this run created the Profile (see onboarding.ts). */
   onboarding?: OnboardingRecord;
+  /** Per-CLI default environment variables injected into launched terminals and direct sessions. */
+  cliEnv?: CliEnvSettings;
 }
 
 let cachedSettings: Settings | null = null;
@@ -72,6 +83,7 @@ export async function installSettings(db: AppState): Promise<boolean> {
     if (onboarding) settings.onboarding = onboarding;
     else delete settings.onboarding;
   }
+  if (settings.cliEnv) settings.cliEnv = normalizeCliEnvSettings(settings.cliEnv);
   let available = true;
   try { cachedSettings = decodeLoadedSettings(settings); }
   catch {
@@ -185,6 +197,15 @@ export function updateSettings(update: Partial<Settings> | ((current: Settings) 
 /** The stored agent permissions, normalized (defaults when never set). */
 export function getAgentPermissions(): AgentPermissionsSettings {
   return normalizeAgentPermissionsSettings(getSettings().agentPermissions);
+}
+
+/** Stored per-CLI default environment variables, normalized. */
+export function getCliEnvSettings(): CliEnvSettings {
+  return normalizeCliEnvSettings(getSettings().cliEnv);
+}
+
+export function getCliEnv(cliId: LocalCliId): CliEnvMap {
+  return getCliEnvSettings()[cliId] ?? {};
 }
 
 export function clearVoicePrint() {
