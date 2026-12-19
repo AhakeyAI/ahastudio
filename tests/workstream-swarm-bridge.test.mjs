@@ -463,3 +463,42 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
     return true;
   });
 });
+
+test('closed task completes only its own Swarm once the last busy member finishes', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { orch, service, ws, swarm, store } = await makeBridged(t, { behaviors: { reader: async () => { await gate; return 'read'; } } });
+  const first = await orch.call('StartTaskSwarm', { objective: 'first' });
+  await orch.call('swarm', { action: 'add', name: 'reader', brief: 'read', cli: 'codex', readOnly: true });
+  const team = swarm.store.getSession(first.swarmId);
+  await waitFor(() => swarm.store.findMember(team.id, 'reader')?.state === 'working');
+  const second = await orch.call('StartTaskSwarm', { objective: 'second' });
+  await orch.call('UpdateTask', { taskId: first.taskId, status: 'done' });
+  assert.equal(team.phase, 'executing');
+  release();
+  await waitFor(() => team.phase === 'completed');
+  await store.flushDurable();
+  assert.equal((await store.db.getSwarm({ swarmId: team.id })).phase, 'completed');
+  const restored = service.restoreOrchestratorSession(ws.id, service.orchestratorSessionId(ws.id));
+  assert.deepEqual(restored.candidates, [second.swarmId]);
+  assert.equal(restored.swarmId, second.swarmId);
+  await orch.call('UpdateTask', { taskId: second.taskId, status: 'canceled' });
+  assert.equal(swarm.store.getSession(second.swarmId).phase, 'completed');
+});
+
+test('an unanswered grant request does not keep a finished Swarm open and is voided on completion', async t => {
+  const { orch, swarm } = await makeBridged(t, { behaviors: { backend: async () => 'edited' } });
+  const started = await orch.call('StartTaskSwarm', { objective: 'audit' });
+  await orch.call('swarm', { action: 'add', name: 'backend', brief: 'fix add', cli: 'codex' });
+  const member = swarm.store.findMember(started.swarmId, 'backend');
+  await waitFor(() => member.turnCount === 1 && member.state === 'waiting');
+  const refused = await swarm.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+  assert.equal(refused.decision, 'decline');
+  assert.equal(member.grantRequests.length, 1);
+  assert.deepEqual(await orch.call('swarm', { action: 'complete' }), { phase: 'completed' });
+  assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);
+  assert.equal((swarm.store.getMember(member.id).grants ?? []).length, 0);
+});

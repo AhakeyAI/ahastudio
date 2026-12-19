@@ -225,7 +225,7 @@ export interface WorkstreamAgentRunnerDeps {
   buildPreamble?: (workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy) => string;
   onPermissionRequest?: (request: PendingPermissionRequest) => void;
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
-  onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult) => void;
+  onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult, reported: boolean) => void;
   onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
   /** P4 outbox: CLI launches and turn dispatches are recorded before they start and settled with what was observed. */
   outbox?: OutboxPort;
@@ -242,11 +242,15 @@ export interface WorkstreamAgentRunnerDeps {
   now?: () => number;
 }
 
+interface QueuedMessage { id: string; text: string }
+interface AgentQueue { workstreamId: string; messages: QueuedMessage[]; claimed: number }
+
 interface AgentRuntime {
   auditStart?: Awaited<ReturnType<typeof readTurnGitSnapshot>>;
   workstreamId: string;
   driver: AgentSessionDriver;
   turnKey: string | null;
+  reported?: boolean;
   needsPreamble: boolean;
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
@@ -375,7 +379,7 @@ export class WorkstreamAgentRunner {
     },
     onExited: (agentId, rt, hostStopped) => this.onProcessExited(agentId, rt, hostStopped),
   });
-  private readonly queues = new Map<string, { workstreamId: string; messages: string[] }>();
+  private readonly queues = new Map<string, AgentQueue>();
   private readonly delivering = new Set<string>();
   private readonly held = new Map<string, HeldRequest>();
   private readonly recentRequests = new Map<string, PendingPermissionRequest>();
@@ -388,11 +392,22 @@ export class WorkstreamAgentRunner {
   private readonly deliverWaiters = new Map<string, Array<() => void>>();
   private readonly workerTimelines = new Map<string, WorkerTimeline>();
   /** Handoff briefs (autoStart=false) prepended to the next delivered turn of the new CLI. */
-  private readonly pendingBriefs = new Map<string, string>();
+  private readonly pendingBriefs = new Map<string, QueuedMessage>();
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
   private closed = false;
 
   constructor(private readonly deps: WorkstreamAgentRunnerDeps) {
+    const restored = deps.store.takeRestoredMessages();
+    if (restored.length) {
+      const owners = new Map(deps.store.listWorkstreams().flatMap(ws =>
+        deps.store.listAgents(ws.id).map(agent => [agent.id, ws.id] as const)));
+      for (const { agentId, id, text, brief } of restored) {
+        const workstreamId = owners.get(agentId);
+        if (!workstreamId) continue;
+        if (brief) this.pendingBriefs.set(agentId, { id, text });
+        else this.queueFor(workstreamId, agentId).messages.push({ id, text });
+      }
+    }
     const sweep = deps.dormancySweepMs ?? 0;
     this.sweepTimer = sweep > 0 ? setInterval(() => { void this.sweepDormancy(); }, sweep) : null;
     this.sweepTimer?.unref?.();
@@ -522,6 +537,39 @@ export class WorkstreamAgentRunner {
     return this.holds.get(agentId) ?? null;
   }
 
+  /** Called after the desktop has restored permissions, Git records and the MCP endpoint. */
+  resumePendingMessages(): void {
+    for (const id of this.queues.keys()) if (this.mayStart(id)) this.pump(id);
+  }
+
+  private queueFor(workstreamId: string, agentId: string): AgentQueue {
+    let queue = this.queues.get(agentId);
+    if (!queue) {
+      queue = { workstreamId, messages: [], claimed: 0 };
+      this.queues.set(agentId, queue);
+    }
+    return queue;
+  }
+
+  private recordMessage(agentId: string, text: string, deferredBrief = false): QueuedMessage {
+    const id = randomUUID();
+    this.deps.store.stage({ method: 'recordWake', input: {
+      id, queueKey: `task-agent:${agentId}`, priority: 'P1', kind: deferredBrief ? 'notice' : 'agent-message', text, at: this.now(),
+    } });
+    return { id, text };
+  }
+
+  private discardMessages(agentId: string, ids: string[], reason: string): void {
+    if (ids.length) this.deps.store.stage({ method: 'dropWakes', input: { queueKey: `task-agent:${agentId}`, ids, reason, at: this.now() } });
+  }
+
+  /** Bind an async report to the turn that started it, even if saving overflow takes a while. */
+  reportReceipt(agentId: string): () => void {
+    const rt = this.runtimes.get(agentId);
+    const turn = rt?.turnKey;
+    return () => { if (turn && rt?.turnKey === turn) rt.reported = true; };
+  }
+
   queuedMessages(agentId: string): number {
     return this.queues.get(agentId)?.messages.length ?? 0;
   }
@@ -533,14 +581,13 @@ export class WorkstreamAgentRunner {
     if (hold) throw new WorkstreamError('operation_rejected', `这个 Agent 正在${hold}，请稍后再发消息。`, { reason: 'lifecycle_busy' });
     const halted = this.integrationHalt(workstreamId, agentId);
     if (halted) throw new WorkstreamError('operation_rejected', `${halted}：临时整合 Agent 不接收消息，也不会开始新的回合；由人恢复整合后再发。`, { reason: 'integration_paused' });
-    const queue = this.queues.get(agentId) ?? { workstreamId, messages: [] };
-    queue.messages.push(message);
-    this.queues.set(agentId, queue);
+    const queue = this.queueFor(workstreamId, agentId);
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     const updated = this.deps.store.updateAgent(workstreamId, agentId, {
-      pendingMessageCount: queue.messages.length,
+      pendingMessageCount: queue.messages.length + 1 - queue.claimed,
       ...(agent?.status === 'idle' ? { status: 'pending' as const } : {}),
     });
+    queue.messages.push(this.recordMessage(agentId, message));
     this.pump(agentId);
     return updated;
   }
@@ -587,7 +634,9 @@ export class WorkstreamAgentRunner {
 
   /** Drops the queued (not yet delivered) messages; returns how many were dropped. */
   dropQueue(workstreamId: string, agentId: string): number {
-    const dropped = this.queues.get(agentId)?.messages.length ?? 0;
+    const messages = this.queues.get(agentId)?.messages ?? [];
+    const dropped = messages.length;
+    this.discardMessages(agentId, messages.map(m => m.id), 'queue_dropped');
     this.queues.delete(agentId);
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (agent && !this.deps.store.isWorkstreamReadOnly(workstreamId) && (agent.pendingMessageCount !== 0 || agent.status === 'pending')) {
@@ -653,7 +702,7 @@ export class WorkstreamAgentRunner {
       const queue = this.queues.get(agentId)!;
       const { workstreamId } = queue;
       await this.deps.store.flushWorkstreamDurable(workstreamId);
-      if (!this.mayStart(agentId)) return;
+      if (this.queues.get(agentId) !== queue || !this.mayStart(agentId)) return;
       const workstream = this.deps.store.getWorkstream(workstreamId)!;
       const agent = this.deps.store.getAgent(workstreamId, agentId)!;
       let rt: AgentRuntime;
@@ -685,10 +734,10 @@ export class WorkstreamAgentRunner {
       if (!rt.needsPreamble) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
       const memory = rt.needsPreamble && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
-        text: queue.messages.join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,
+        text: queue.messages.map(m => m.text).join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,
       }) : '';
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
-      if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
+      if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
         if (this.runtimes.get(agentId) === rt && !rt.stopping && !this.holds.has(agentId) && !this.closed) {
           await this.stopInstance(agentId, rt, 'superseded before the turn started').catch(() => undefined);
         }
@@ -709,15 +758,35 @@ export class WorkstreamAgentRunner {
         return;
       }
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
+      // Claim a fixed prefix. Messages arriving during the durable flush belong to the next turn.
+      const brief = this.pendingBriefs.get(agentId);
+      const ids = queue.messages.map(m => m.id);
+      queue.claimed = ids.length;
+      if (brief) ids.unshift(brief.id);
+      const deliveryId = randomUUID();
+      const at = this.now();
+      this.deps.store.stage({ method: 'claimWakes', input: {
+        queueKey: `task-agent:${agentId}`, deliveryId, ids, at, leaseUntil: at + 600_000,
+      } });
+      const settleMessages = (outcome: 'accepted' | 'not_accepted' | 'unknown') => {
+        if (this.deps.store.isWorkstreamReadOnly(workstreamId)) return;
+        this.deps.store.stage({ method: 'settleWakes', input: { deliveryId, outcome, at: this.now() } });
+        if (outcome === 'not_accepted' && this.queues.get(agentId) !== queue) {
+          this.discardMessages(agentId, ids.filter(id => id !== this.pendingBriefs.get(agentId)?.id), 'queue_dropped_during_send');
+        }
+      };
       // The dispatch intent commits with the running marker, before anything reaches the provider.
       const outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId, workstreamId, target: `@${latestAgent.handle} (${latestAgent.cliId})`,
         dedupeKey: turnKey, payload: { cliId: latestAgent.cliId, messages: queue.messages.length } }) ?? null;
       const cancelOutbox = (reason: string) => {
+        settleMessages('not_accepted');
         if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) this.deps.outbox!.settle(outboxId, { state: 'cancelled', reason });
       };
       this.deps.store.updateAgent(workstreamId, agentId, { status: 'running', pendingMessageCount: 0, lastError: null });
       await this.deps.store.flushWorkstreamDurable(workstreamId);
-      if (!this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
+      const claimed = queue.claimed;
+      queue.claimed = 0;
+      if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
         cancelOutbox('dispatch_aborted_before_send');
         // The marker was durable but dispatch never began. Do not strand a canceled delivery as running.
         if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)?.status === 'running') {
@@ -737,17 +806,18 @@ export class WorkstreamAgentRunner {
         this.pump(agentId);
         return;
       }
-      let messages: string[] = [];
+      let messages: QueuedMessage[] = [];
       let handoffBrief: string | undefined;
       let prompt: string;
       let correction: ReturnType<NonNullable<NonNullable<WorkstreamAgentRunnerDeps['brainPrompt']>['correction']>> | undefined;
       let settle: ((delivered: boolean) => void) | undefined;
       try {
-        messages = queue.messages.splice(0);
-        const joined = messages.length === 1 ? messages[0]! : messages.map((m, i) => `(${i + 1}) ${m}`).join('\n\n');
-        handoffBrief = this.pendingBriefs.get(agentId);
+        messages = queue.messages.splice(0, claimed);
+        const joined = messages.length === 1 ? messages[0]!.text : messages.map((m, i) => `(${i + 1}) ${m.text}`).join('\n\n');
+        handoffBrief = brief?.text;
         const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
         prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
+        rt.reported = false;
         rt.turnKey = turnKey;
         rt.activeTurnId = null;
         rt.lastActivity = this.now();
@@ -773,6 +843,7 @@ export class WorkstreamAgentRunner {
       }
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission });
+      settleMessages(delivery.status === 'unknown_acceptance' ? 'unknown' : delivery.status);
       settle?.(delivery.status !== 'not_accepted');
       if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
         const turnId = (delivery as { turnId?: unknown }).turnId;
@@ -786,6 +857,13 @@ export class WorkstreamAgentRunner {
         correction?.accepted();
         rt.needsPreamble = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
+        // A fast driver can complete before startTurn resolves. Its first confirm then
+        // preceded settlement, and its pump may have found this dispatch still in flight.
+        if (rt.turnKey !== turnKey && !this.deps.store.isWorkstreamReadOnly(workstreamId) &&
+            (this.deps.store.getAgent(workstreamId, agentId)?.turnCount ?? 0) > agent.turnCount) {
+          this.deps.store.stage({ method: 'confirmWakes', input: { queueKey: `task-agent:${agentId}`, at: this.now() } });
+          this.pump(agentId);
+        }
         if (rt.turnKey === turnKey && typeof deliveredTurnId === 'string' && deliveredTurnId) rt.activeTurnId ??= deliveredTurnId;
         return;
       }
@@ -802,6 +880,7 @@ export class WorkstreamAgentRunner {
           this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
         });
       } else {
+        if (this.queues.get(agentId) !== queue) return;
         queue.messages.unshift(...messages);
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: delivery.reason });
       }
@@ -939,6 +1018,7 @@ export class WorkstreamAgentRunner {
     this.release(this.turnWaiters, agentId);
     const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
     if (!agent || this.deps.store.isWorkstreamReadOnly(rt.workstreamId)) return;
+    this.deps.store.stage({ method: 'confirmWakes', input: { queueKey: `task-agent:${agentId}`, at: this.now() } });
     const queued = this.queuedMessages(agentId);
     const updated = this.deps.store.updateAgent(rt.workstreamId, agentId, {
       status: queued > 0 ? 'pending' : 'idle',
@@ -961,7 +1041,7 @@ export class WorkstreamAgentRunner {
       this.audits.set(agentId, audit);
     }
     try {
-      this.deps.onTurnEnded?.(updated, result);
+      this.deps.onTurnEnded?.(updated, result, Boolean(rt.reported));
     } catch (error) {
       console.warn('[workstream] turn listener failed:', error);
     }
@@ -1400,7 +1480,10 @@ export class WorkstreamAgentRunner {
 
   /** Archive path: drops queued messages too. */
   async stopAgent(agentId: string): Promise<void> {
-    this.queues.delete(agentId);
+    const queue = this.queues.get(agentId);
+    if (queue) this.dropQueue(queue.workstreamId, agentId);
+    const brief = this.pendingBriefs.get(agentId);
+    if (brief) this.discardMessages(agentId, [brief.id], 'agent_stopped');
     this.pendingBriefs.delete(agentId);
     this.grants.delete(agentId);
     await this.stopRuntime(agentId);
@@ -1497,16 +1580,18 @@ export class WorkstreamAgentRunner {
       this.grants.delete(agentId);
       const current = this.deps.store.getAgent(workstreamId, agentId) ?? before;
       const queue = this.queues.get(agentId);
-      const carried = [...(queue?.messages ?? [])];
+      const carried = queue?.messages.map(m => m.text) ?? [];
       const earlierBrief = this.pendingBriefs.get(agentId);
-      if (earlierBrief) carried.unshift(earlierBrief);
+      if (earlierBrief) carried.unshift(earlierBrief.text);
       const timelineSnapshot = await this.loadedAgentTimeline(workstreamId, agentId);
       const brief = await plan.buildBrief(current, { fromCli, carried, timeline: timelineSnapshot });
       // Commit: the brief already carries the queued messages, so the queue is replaced, never lost.
+      this.deps.store.stage({ method: 'dropWakes', input: { queueKey: `task-agent:${agentId}`, reason: 'handoff', at: this.now() } });
       this.queues.delete(agentId);
       this.pendingBriefs.delete(agentId);
-      if (plan.autoStart) this.queues.set(agentId, { workstreamId, messages: [brief] });
-      else this.pendingBriefs.set(agentId, brief);
+      const message = this.recordMessage(agentId, brief, !plan.autoStart);
+      if (plan.autoStart) this.queueFor(workstreamId, agentId).messages.push(message);
+      else this.pendingBriefs.set(agentId, message);
       const updated = this.deps.store.updateAgent(workstreamId, agentId, {
         cliId: plan.targetCli, model: plan.model, effort: plan.effort, providerSessionId: null,
         status: plan.autoStart ? 'pending' : 'idle', waitingOn: null, lastError: null,
@@ -1565,7 +1650,7 @@ export class WorkstreamAgentRunner {
     this.closed = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const held of [...this.held.values()]) this.settle(held.record.id, 'decline', 'host', 'host shutting down');
-    this.queues.clear();
+    // Keep queue identity until any in-flight pre-send cancellation has settled.
     const [, { released, unconfirmed }] = await Promise.all([
       Promise.all(this.audits.values()),
       this.runtimes.closeAll((agentId) => this.deps.revokeCredentials(agentId)),

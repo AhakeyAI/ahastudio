@@ -243,6 +243,8 @@ export class WorkstreamStore {
   private index: { workstreamIds: string[]; activeWorkstreamId: string | null; defaultWorkstreamId: string | null } = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
   private readonly now: () => number;
   private readonly changeListeners = new Set<(workstreamId: string, reason: string, entityId?: string) => void>();
+  /** Synchronous so the wake joins the transaction that sets the sticky I4 flag. */
+  onStandaloneOutcomeUnknown?: (agent: WorkstreamAgent) => void;
   private memberChanged?: (agent: WorkstreamAgent) => void;
   onAgentChange(listener: (agent: WorkstreamAgent) => void): void { this.memberChanged = listener; }
   applyMemberPatch(id: string, agentId: string, patch: AgentPatch): void {
@@ -405,9 +407,18 @@ export class WorkstreamStore {
     this.stage({ method: 'updateWorkstream', input: { id, patch, expectedRevision: entry.revision++, at: this.now() } });
   }
 
+  private restoredMessages: Array<{ agentId: string; id: string; text: string; brief: boolean }> = [];
+
+  takeRestoredMessages() {
+    return this.restoredMessages.splice(0);
+  }
+
   async load(defaults = { orchestratorCwd: process.cwd(), cliId: DEFAULT_ORCHESTRATOR_CLI }): Promise<void> {
     const db = this.db;
     await db.recoverRuntime({ at: this.now() });
+    this.restoredMessages = (await db.pendingWakes({ taskAgents: true })).map(row => ({
+      agentId: row.queueKey.slice('task-agent:'.length), id: row.id, text: row.text, brief: row.kind === 'notice',
+    }));
     this.index = await db.appMeta();
     const iso = (at: number) => new Date(at).toISOString();
     for (const row of await db.listWorkstreams()) {
@@ -964,6 +975,7 @@ export class WorkstreamStore {
   /** Marks a turn whose outcome is unknown (crash, or `unknown_acceptance` delivery). Sticky until acked. */
   markAgentOutcomeUnknown(workstreamId: string, agentId: string, reason: string): WorkstreamAgent {
     const agent = this.requireAgent(workstreamId, agentId);
+    const first = !agent.lastOutcomeUnknown;
     this.stage({ method: 'markOutcomeUnknown', input: { workstreamId, agentId, error: reason, at: this.now() } });
     const updated = this.runMutation(workstreamId, () => {
       agent.lastOutcomeUnknown = true;
@@ -979,11 +991,12 @@ export class WorkstreamStore {
     this.appendBoardEvent(workstreamId, {
       kind: 'agent-outcome',
       from: 'host',
-      to: [agent.handle],
+      to: agent.role === 'task-agent' || agent.role === 'listener' ? [agent.handle, ORCHESTRATOR_HANDLE] : [agent.handle],
       taskId: agent.taskId,
       swarmSessionId: agent.swarmSessionId,
-      summary: `@${agent.handle} 本轮结果未知：${reason}`,
+      summary: `@${agent.handle} 本轮结果未知：${reason}`.slice(0, 8000),
     });
+    if (first && (agent.role === 'task-agent' || agent.role === 'listener')) this.onStandaloneOutcomeUnknown?.(updated);
     return updated;
   }
 
@@ -1037,7 +1050,7 @@ export class WorkstreamStore {
     if (nextMesh) {
       this.stage({ method: 'updateAgent', input: { workstreamId, agentId, patch: { mesh: { ...nextMesh } }, at: atMs } });
     }
-    return this.runMutation(workstreamId, () => {
+    const archived = this.runMutation(workstreamId, () => {
       agent.archived = state;
       agent.archivedAt = archivedAt;
       if (interrupted) {
@@ -1055,6 +1068,8 @@ export class WorkstreamStore {
       if (agent.mesh) this.memberChanged?.(agent);
       return clone(agent);
     });
+    if (interrupted && (agent.role === 'task-agent' || agent.role === 'listener')) this.onStandaloneOutcomeUnknown?.(archived);
+    return archived;
   }
 
   /**

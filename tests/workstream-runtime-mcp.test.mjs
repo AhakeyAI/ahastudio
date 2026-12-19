@@ -1814,3 +1814,58 @@ test('SpawnAgent rejects an unknown policyCap instead of silently widening the a
   });
   assert.equal(store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.handle === 'dev').length, 0, 'no agent was created');
 });
+
+test('standalone turn wakes distinguish reports, silent turns, failures and a lost writer', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    probe: async ({ turn, call, driver }) => {
+      if (turn === 1 || turn === 3) await call('SendMessage', { sessionId: 'orchestrator', message: 'report ' + turn });
+      if (turn === 3) throw new Error('quota exceeded');
+      if (turn === 4) {
+        driver.hung = true;
+        driver.spec.events.onExit('transport lost');
+        driver.confirmExit();
+      }
+      return 'tail ' + turn;
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(user, { handle: 'probe', cli: 'codex', readOnly: true, brief: 'first' });
+  const notices = () => service.wakeQueue.pending(ws.id).filter(e => e.kind === 'notice').map(e => e.text);
+  const agent = () => store.getAgent(ws.id, agentId);
+  await waitFor(() => agent().turnCount === 1);
+  assert.deepEqual(notices(), []);
+  for (const turn of [2, 3, 4]) {
+    await service.sendMessage(user, { sessionId: agentId, message: 'next ' + turn });
+    await waitFor(() => turn === 4 ? agent().lastOutcomeUnknown : agent().turnCount === turn);
+  }
+  assert.equal(notices().length, 3);
+  assert.match(notices()[0], /\[silent\].*tail 2/);
+  assert.match(notices()[1], /\[failed\].*quota exceeded/);
+  assert.match(notices()[2], /\[exited\].*probe.*InspectAgentOutcome/);
+  assert.equal(service.wakeQueue.pending(ws.id).filter(e => e.kind === 'agent-message').length, 2);
+  assert.ok(store.listBoardEvents(ws.id).some(e => e.to?.includes('orchestrator') && e.summary.includes('结果未知')));
+});
+
+test('a listener that ends a turn quietly does not wake the Orchestrator, a failed turn does', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    watch: async ({ turn }) => {
+      if (turn === 2) throw new Error('quota exceeded');
+      return 'nothing new';
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(user, { handle: 'watch', cli: 'codex', role: 'listener', readOnly: true, brief: 'watch alerts' });
+  const notices = () => service.wakeQueue.pending(ws.id).filter(e => e.kind === 'notice').map(e => e.text);
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 1);
+  assert.deepEqual(notices(), []);
+  await service.sendMessage(user, { sessionId: agentId, message: 'check again' });
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 2);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0], /[failed].*quota exceeded/);
+});

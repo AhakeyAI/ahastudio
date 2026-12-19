@@ -72,6 +72,7 @@ export class WorkstreamSwarmBridge {
   private readonly syncing = new Set<string>();
   private readonly dirty = new Set<string>();
   private readonly scheduled = new Set<string>();
+  private readonly closing = new Set<string>();
   /** One StartTaskSwarm at a time per task (and per Workstream for task-less starts), so racing calls never create two Swarms. */
   private readonly starting = new Map<string, Promise<unknown>>();
   private closed = false;
@@ -121,7 +122,20 @@ export class WorkstreamSwarmBridge {
   attach(service: SwarmService): void {
     this.service = service;
     for (const ws of this.host.store.listWorkstreams()) {
+      if (!ws.swarmSessionIds.length || this.host.store.isWorkstreamReadOnly(ws.id)) continue;
+      // Reconcile tasks closed by an older build before restoring the coordinator binding.
+      for (const task of this.host.tasks.listTasks(ws.id, { statuses: ['done', 'canceled'] })) this.taskChanged(task);
       for (const swarmId of ws.swarmSessionIds) this.sync(swarmId);
+    }
+  }
+
+  taskChanged(task: WorkstreamTask): void {
+    const id = task.swarmSessionId;
+    if (!id || !this.service || this.workstreamForSwarm(id) !== task.workstreamId) return;
+    if (!CLOSED_TASK.has(task.status)) this.closing.delete(id);
+    else {
+      this.closing.add(id);
+      this.sync(id);
     }
   }
 
@@ -164,6 +178,7 @@ export class WorkstreamSwarmBridge {
         this.dirty.delete(swarmId);
         const session = this.service.store.getSession(swarmId);
         if (!session) return;
+        if (this.closing.has(swarmId) && this.service.tryComplete(swarmId)) this.closing.delete(swarmId);
         this.step(() => this.routeCoordinatorPosts(workstreamId, session));
       } while (this.dirty.has(swarmId) && !this.closed);
     } finally {

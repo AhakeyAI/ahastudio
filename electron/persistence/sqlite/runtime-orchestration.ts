@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { immediate } from './kernel.js';
 import { StorageError } from './errors.js';
-import { createDeliveryTables, deliveryRepository, verifyDeliveryTables } from './runtime-delivery.js';
+import { createDeliveryTables, deliveryRepository, recordAgentRecovery, verifyDeliveryTables } from './runtime-delivery.js';
 import { SHARED_SPACE_MAX_DOC_BYTES, sharedSpacePathProblem, sharedSpaceWorkstreamProblem } from '../shared-space-paths.js';
 
 // Worker-only repository for orchestration data in runtime.db: Workstreams, repo bindings, Swarms,
@@ -781,6 +781,7 @@ export function orchestrationRepository(db: DatabaseSync) {
       return command('discardUnstartedAgent', input, () => {
         if (!sql(`DELETE FROM workstream_agents WHERE workstream_id=? AND id=? AND role<>'orchestrator'
           AND provider_session_id IS NULL AND turn_count=0 AND last_outcome_unknown=0`).run(input.workstreamId, input.agentId).changes) conflict('Cannot discard agent');
+        sql('DELETE FROM system_wakes WHERE queue_key=?').run(`task-agent:${input.agentId}`);
         return { revision: bump(input.workstreamId) };
       });
     },
@@ -803,12 +804,25 @@ export function orchestrationRepository(db: DatabaseSync) {
           const a = agentRow(row);
           const crashed = a.status === 'running' || a.mesh?.state === 'working';
           if (a.mesh && (a.mesh.state === 'working' || a.mesh.state === 'waiting')) a.mesh.state = 'stopped';
-          sql(`UPDATE workstream_agents SET status='idle',waiting_on=NULL,pending_message_count=0,outcome_inspection=NULL,
+          const pending = num(sql(`SELECT count(*) AS n FROM system_wakes WHERE queue_key=? AND state='queued' AND kind='agent-message'`)
+            .get(`task-agent:${a.id}`)!.n);
+          const status = pending && !a.archived && !crashed && !a.lastOutcomeUnknown ? 'pending' : 'idle';
+          sql(`UPDATE workstream_agents SET status=?,waiting_on=NULL,pending_message_count=?,outcome_inspection=NULL,
             mesh=?,last_outcome_unknown=?,last_outcome_unknown_at=?,last_error=?,revision=revision+1,updated_at=MAX(updated_at,?) WHERE id=?`)
-            .run(toDb('mesh', a.mesh), Number(crashed || a.lastOutcomeUnknown), crashed ? at : a.lastOutcomeUnknownAt,
+            .run(status, pending, toDb('mesh', a.mesh), Number(crashed || a.lastOutcomeUnknown), crashed ? at : a.lastOutcomeUnknownAt,
               crashed ? '应用在本轮进行中退出，结果未知；请先核对改动再决定续做。' : a.lastError, at, a.id);
-          if (crashed) appendBoard(a.workstreamId, { kind: 'agent-outcome', from: 'host', to: [a.handle], taskId: a.taskId,
-            swarmSessionId: a.swarmSessionId, summary: `@${a.handle} 在应用退出时仍在执行，本轮结果未知；需核对改动后才能续做。` }, at);
+          const standalone = a.role === 'task-agent' || a.role === 'listener';
+          const to = standalone ? [a.handle, 'orchestrator'] : [a.handle];
+          // Older builds kept only the count. Never reconstruct a prompt from a truncated board excerpt.
+          const missing = standalone && a.pendingMessageCount > pending
+            ? `有 ${a.pendingMessageCount - pending} 条排队消息缺少正文，无法恢复。请核对看板和时间线后决定是否补发。` : '';
+          if (crashed || missing) {
+            const summary = `@${a.handle} ${crashed ? '在应用退出时仍在执行，本轮结果未知，需核对改动后才能续做。' : ''}${missing}`;
+            appendBoard(a.workstreamId, { kind: 'agent-outcome', from: 'host', to, taskId: a.taskId,
+              swarmSessionId: a.swarmSessionId, summary }, at);
+            if (crashed && !a.lastOutcomeUnknown) recordAgentRecovery(sql, row, at, `[exited] ${summary} 请先 InspectAgentOutcome，取得 ackToken 后再续做。`);
+            else if (missing) recordAgentRecovery(sql, row, at, summary);
+          }
           bump(a.workstreamId);
         }
         return rows.length;
@@ -906,6 +920,7 @@ export function orchestrationRepository(db: DatabaseSync) {
         const movedConversations = sql(`UPDATE agent_sessions SET workstream_id=?, owner_workstream=NULL
           WHERE workstream_id=? AND kind='direct'`).run(DEFAULT_WORKSTREAM_ID, input.id).changes;
         const removedTimelines = sql("DELETE FROM agent_sessions WHERE workstream_id=? AND kind<>'direct'").run(input.id).changes;
+        sql(`DELETE FROM system_wakes WHERE queue_key IN (SELECT 'task-agent:' || id FROM workstream_agents WHERE workstream_id=?)`).run(input.id);
         sql('DELETE FROM workstreams WHERE id=?').run(input.id);
         sql('DELETE FROM domain_revisions WHERE domain=?').run(`ws:${input.id}`);
         return { deleted: true, movedConversations: Number(movedConversations), removedTimelines: Number(removedTimelines), revision: bump(null, true) };
@@ -1076,6 +1091,8 @@ export function orchestrationRepository(db: DatabaseSync) {
         if (busy && !input.force) conflict(`Agent ${input.agentId} is still busy`);
         if (row.archived === 'computer-deleted' && input.state === 'computer-kept') conflict('The workspace was already deleted');
         const interrupted = row.status === 'running';
+        sql(`UPDATE system_wakes SET state='dropped',reason='agent_archived',settled_at=? WHERE queue_key=? AND state='queued'`)
+          .run(at, `task-agent:${input.agentId}`);
         // Archiving never clears an unknown outcome; deleting the workspace only drops the inspection token.
         sql(`UPDATE workstream_agents SET archived=?4, archived_at=?2, status='idle', waiting_on=NULL, pending_message_count=0,
           last_outcome_unknown=CASE WHEN ?1 THEN 1 ELSE last_outcome_unknown END,

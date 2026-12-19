@@ -369,6 +369,10 @@ test('P4 fault 3b: a CLI turn sent without acknowledgement becomes unknown, mark
   assert.equal(row.state, 'unknown');
   assert.equal(row.review, 'open');
   assert.equal(row.reason, 'restart_before_ack');
+  const notices = (await rt.ledger.pendingWakes()).filter(w => w.queueKey === child.workstreamId && w.kind === 'notice');
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /hang.*InspectAgentOutcome/);
+  assert.deepEqual(await rt.db.pendingWakes({ taskAgents: true }), []);
   assert.ok(rt.report.outbox.unknown.includes(child.outboxId));
   const launch = (await rt.db.listOutbox({ kind: 'cli-launch' }))[0];
   assert.equal(launch.state, 'acked');
@@ -473,6 +477,10 @@ test('P4: whole-group backup, isolated verification and restore that revives no 
   writeFileSync(join(dir, 'memory', 'USER_MEMORY.md'), '- 偏好：中文\n');
   const queue = new SystemWakeQueue({ windowMs: 60_000, journal: ledger.wakeJournal() });
   queue.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: 'queued before backup' });
+  const worker = store.insertAgent(ws.id, { role: 'task-agent', title: 'old', handle: 'old', cliId: 'codex', cwd: root });
+  service.runner.pump = () => {};
+  service.runner.enqueueMessage(ws.id, worker.id, 'must not resume after restore');
+  store.updateAgent(ws.id, worker.id, { status: 'running' });
   ledger.outbox().begin({ kind: 'cli-turn', agentId: ws.orchestratorAgentId, target: '@x', dedupeKey: 'turn-in-flight' });
   store.updateWorkstreamGit(ws.id, { gitIntegration: { id: 'int1', worktreePath: null, paused: false, takenOverByPerson: false, pauseReason: null, pendingAction: null, sources: [], conflictFiles: [], updatedAt: new Date().toISOString() } });
   await store.flushDurable();
@@ -515,7 +523,10 @@ test('P4: whole-group backup, isolated verification and restore that revives no 
   await store.load({ orchestratorCwd: root, cliId: 'codex' });
   t.after(async () => { store.close(); await profile.close().catch(() => undefined); });
   assert.equal(report.restored, true);
-  assert.equal(report.wakes.dropped, 1, 'a queued wake of the old run is not delivered after a restore');
+  assert.equal(report.wakes.dropped, 2, 'old coordinator wakes and task prompts are both dropped');
+  assert.deepEqual(await profile.orchestration.pendingWakes({ taskAgents: true }), []);
+  assert.equal(store.getAgent(ws.id, worker.id).lastOutcomeUnknown, true);
+  assert.equal(store.getAgent(ws.id, worker.id).pendingMessageCount, 0);
   assert.equal((await ledger.pendingWakes()).length, 0);
   const turn = (await profile.orchestration.listOutbox({ kind: 'cli-turn' }))[0];
   assert.equal(turn.state, 'unknown', 'an unconfirmed external call is reviewed, not replayed');
@@ -589,7 +600,8 @@ class OpenTurnDriver {
     registry.push(this);
   }
   async open(input) { this.sessionId = input.resumeSessionId ?? `open-${this.spec.handle ?? this.spec.memberName}`; return this.sessionId; }
-  async startTurn({ turnKey }) {
+  async startTurn({ turnKey, prompt }) {
+    this.prompt = prompt;
     this.turns += 1;
     this.busy = true;
     this.current = { turnKey, turnId: `prov-${this.turns}` };
@@ -707,6 +719,9 @@ test('P4 R1-2: a throw between the durable dispatch marker and the send cancels 
   const live = rt.store.getAgent(ws.id, agent.id);
   assert.equal(live.lastOutcomeUnknown, false);
   assert.notEqual(live.status, 'running');
+  const retained = await rt.db.pendingWakes({ taskAgents: true });
+  assert.equal(retained.length, 1);
+  assert.match(retained[0].text, /second/);
 
   const root2 = tmp(t);
   let swarmFail = false;
@@ -885,4 +900,140 @@ test('P4 R1-8: a cancelled tools/call stops waiting for its retry backoff', asyn
   assert.ok(Date.now() - started < 2_000, 'no 10 s backoff after cancellation');
   input.end();
   await done;
+});
+
+test('P4 task queue survives shutdown, isolates prompts and fences only the in-flight batch on restart', async t => {
+  const root = tmp(t);
+  const drivers = [];
+  const opts = { service: true, launchDriver: spec => new OpenTurnDriver(spec, drivers) };
+  const first = await openRuntime(t, root, opts);
+  const ws = first.store.createWorkstream({ title: 'queue', repos: [{ rootPath: gitRepo(root), label: 'app' }] });
+  const user = first.service.personCaller(ws.id);
+  first.service.runner.pump = () => {}; // exit before the first dispatch
+  const { agentId } = await first.service.spawnAgent(user, { handle: 'queued', cli: 'codex', readOnly: true, brief: 'original-brief' });
+  await first.service.sendMessage(user, { sessionId: agentId, message: 'follow-up' });
+  await first.close();
+
+  const second = await openRuntime(t, root, opts);
+  assert.deepEqual(await second.ledger.pendingWakes(), [], 'no task prompt in coordinator wakes');
+  assert.equal(second.store.getAgent(ws.id, agentId).pendingMessageCount, 2);
+  assert.equal(second.service.runner.queuedMessages(agentId), 2);
+  second.service.runner.resumePendingMessages();
+  await waitFor(() => drivers[0]?.current);
+  assert.match(drivers[0].prompt, /original-brief[\s\S]*follow-up/);
+  await second.service.sendMessage(user, { sessionId: agentId, message: 'still-queued' });
+  await second.close();
+
+  const third = await openRuntime(t, root, opts);
+  const agent = third.store.getAgent(ws.id, agentId);
+  assert.equal(agent.lastOutcomeUnknown, true);
+  assert.equal(agent.pendingMessageCount, 1);
+  assert.equal(third.service.runner.queuedMessages(agentId), 1);
+  const wakes = await third.ledger.pendingWakes();
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0].text, /queued.*InspectAgentOutcome/);
+  third.service.runner.resumePendingMessages();
+  assert.equal(drivers.length, 1);
+  third.service.acknowledgeUnknownOutcomeByPerson(ws.id, agentId);
+  await waitFor(() => drivers[1]?.current);
+  assert.match(drivers[1].prompt, /still-queued/);
+  assert.doesNotMatch(drivers[1].prompt, /original-brief|follow-up/);
+  drivers[1].finish();
+  await third.store.flushDurable();
+  assert.deepEqual(await third.db.pendingWakes({ taskAgents: true }), []);
+});
+
+test('P4 plain Swarm completion preserves history and makes a taskless team journalable', async t => {
+  const rt = await swarmRuntime(t, tmp(t));
+  const { service, swarm, coordinator, drivers } = rt;
+  const token = service.coordinatorCredentials(swarm.id).token;
+  const complete = () => post(rt.http.url, 'swarm', token, { action: 'complete' }, 'finish-' + Math.random());
+  await service.addMember(coordinator, { name: 'reader', brief: 'look', cli: 'codex', readOnly: true });
+  await waitFor(() => drivers[0]?.current);
+  assert.equal((await complete()).body.ok, false);
+  drivers[0].finish();
+  assert.equal(swarm.phase, 'executing', 'idle alone is not completion');
+  assert.equal((await complete()).body.ok, true);
+  assert.equal((await rt.db.getSwarm({ swarmId: swarm.id })).phase, 'completed');
+  assert.equal((await complete()).body.ok, true);
+  const { swarmSessionClose } = await import('../dist-electron/memory-journal-host.js');
+  assert.equal(swarmSessionClose(swarm).ref, 'swarm ' + swarm.id);
+  assert.throws(() => service.postMessage(coordinator, { text: '@reader again' }), /已完成/);
+  await assert.rejects(service.addMember(coordinator, { name: 'again', readOnly: true, cli: 'codex', brief: 'x' }), /已完成/);
+  assert.ok(service.readBoard(coordinator, {}).length);
+});
+
+test('P4 the dispatch claim excludes a concurrent message, and an interrupt discards only the queued follow-up', async t => {
+  const root = tmp(t);
+  const drivers = [];
+  const rt = await openRuntime(t, root, { service: true, launchDriver: spec => new OpenTurnDriver(spec, drivers) });
+  const ws = rt.store.createWorkstream({ title: 'batch', repos: [{ rootPath: gitRepo(root), label: 'app' }] });
+  const user = rt.service.personCaller(ws.id);
+  const flush = rt.store.flushWorkstreamDurable.bind(rt.store);
+  let injected = false;
+  rt.store.flushWorkstreamDurable = async id => {
+    await flush(id);
+    const agent = rt.store.listAgents(id).find(a => a.handle === 'worker');
+    if (!injected && agent?.status === 'running') {
+      injected = true;
+      await rt.service.sendMessage(user, { sessionId: agent.id, message: 'arrived-later' });
+    }
+  };
+  const { agentId } = await rt.service.spawnAgent(user, { handle: 'worker', cli: 'codex', readOnly: true, brief: 'original' });
+  await waitFor(() => drivers[0]?.current);
+  assert.ok(injected);
+  assert.doesNotMatch(drivers[0].prompt, /arrived-later/);
+  assert.equal(rt.store.getAgent(ws.id, agentId).pendingMessageCount, 1);
+  drivers[0].finish();
+  await waitFor(() => drivers[0].turns === 2);
+  assert.match(drivers[0].prompt, /arrived-later/);
+  await rt.service.sendMessage(user, { sessionId: agentId, message: 'discard-me' });
+  drivers[0].interrupt = async () => { drivers[0].finish(); return true; };
+  assert.equal((await rt.service.runner.interrupt(ws.id, agentId)).dropped, 1);
+  await rt.store.flushDurable();
+  const rows = await rt.db.listWakes({ queueKey: 'task-agent:' + agentId });
+  assert.deepEqual(rows.map(r => r.state), ['confirmed', 'confirmed', 'dropped']);
+  assert.match(rows.at(-1).text, /discard-me/);
+  assert.deepEqual(await rt.db.pendingWakes({ taskAgents: true }), []);
+});
+
+test('P4 count-only legacy queue triggers a single warning without fabricating a prompt', async t => {
+  const root = tmp(t);
+  const rt = await openRuntime(t, root);
+  const id = rt.store.getDefaultWorkstreamId();
+  const agent = rt.store.insertAgent(id, { role: 'task-agent', title: 'old', handle: 'old', cliId: 'codex', cwd: root });
+  rt.store.updateAgent(id, agent.id, { status: 'pending', pendingMessageCount: 2 });
+  await rt.store.flushDurable();
+  await rt.close();
+  const recovered = await openRuntime(t, root);
+  await recovered.db.recoverRuntime({ at: Date.now() });
+  const notices = await recovered.ledger.pendingWakes();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /@old.*2 条排队消息缺少正文/);
+  assert.deepEqual(await recovered.db.pendingWakes({ taskAgents: true }), []);
+});
+
+test('P4 deferred handoff keeps the original instructions across restart without starting by itself', async t => {
+  const root = tmp(t);
+  const drivers = [];
+  const opts = { service: true, launchDriver: spec => new OpenTurnDriver(spec, drivers) };
+  const first = await openRuntime(t, root, opts);
+  const ws = first.store.createWorkstream({ title: 'handoff', repos: [{ rootPath: gitRepo(root), label: 'app' }] });
+  const user = first.service.personCaller(ws.id);
+  first.service.runner.pump = () => {};
+  const { agentId } = await first.service.spawnAgent(user, { handle: 'reader', cli: 'codex', readOnly: true, brief: 'handoff-original' });
+  await first.service.handoffAgent(user, { sessionId: agentId, targetCli: 'codex', autoStart: false });
+  await first.close();
+
+  const second = await openRuntime(t, root, opts);
+  second.service.runner.resumePendingMessages();
+  assert.equal(second.service.runner.queuedMessages(agentId), 0);
+  assert.equal(drivers.length, 0);
+  await second.service.sendMessage(user, { sessionId: agentId, message: 'go-ahead' });
+  await waitFor(() => drivers[0]?.current);
+  assert.match(drivers[0].prompt, /handoff-original[\s\S]*go-ahead/);
+  assert.equal(drivers[0].prompt.split('handoff-original').length, 2);
+  drivers[0].finish();
+  await second.store.flushDurable();
+  assert.deepEqual(await second.db.pendingWakes({ taskAgents: true }), []);
 });

@@ -242,6 +242,7 @@ export class SwarmService {
   /** One Swarm MCP token per main conversation (lobby until a Swarm is bound to it). */
   private readonly sessionTokens = new Map<string, string>();
   private readonly delivering = new Set<string>();
+  private readonly adding = new Map<string, number>();
   /** Members with a live steer in flight: no new turn starts until it settles (no post is shown twice). */
   private readonly steering = new Map<string, Promise<void>>();
   /** Members whose worktree a host Git step (kill) is rewriting; no turn starts meanwhile (I1). */
@@ -614,6 +615,41 @@ export class SwarmService {
     return this.delivering.has(member.id) && member.state !== 'working' && member.state !== 'killed' ? 'working' : member.state;
   }
 
+  /** Close only a quiescent team. Completion never kills a turn or removes a worktree. */
+  tryComplete(swarmIdValue: string): boolean {
+    const session = this.requireSession(swarmIdValue);
+    if (session.phase === 'completed') return true;
+    if (this.disposed || !this.store.canDispatch(session.id) || this.adding.has(session.id)) return false;
+    const members = this.store.listMembers(session.id).filter(m => m.state !== 'killed');
+    if (members.some(m => this.isMemberBusy(m) || this.steering.has(m.id) || m.pendingWakeSeqs.length ||
+        m.lastOutcomeUnknown || m.gitPendingAction || m.integrationId)) return false;
+    this.store.runMutation(() => {
+      session.phase = 'completed';
+      session.updatedAt = this.iso();
+      for (const member of members) {
+        member.state = 'stopped';
+        member.grants = [];
+        member.grantRequests = [];
+        member.updatedAt = session.updatedAt;
+      }
+    });
+    // Let the enclosing task/board mutation commit first. The writer fence remains
+    // in place until the OS confirms each idle process has exited.
+    if (members.length) setImmediate(() => {
+      if (this.disposed || this.store.getSession(session.id)?.phase !== 'completed') return;
+      void this.store.flushDurable().then(() => Promise.all(members.map(m => this.stopRuntime(m.id))))
+        .catch(error => console.warn('[swarm] completed team stop failed:', error));
+    });
+    this.changed(session.id, 'swarm:completed');
+    return true;
+  }
+
+  private requireActiveSession(id: string): SwarmSession {
+    const session = this.requireSession(id);
+    if (session.phase === 'completed') throw new OrchestrationError('operation_rejected', '团队已完成，请启动新团队。');
+    return session;
+  }
+
   /** Binds the person's main conversation as this Swarm's coordinator. */
   bindCoordinatorSession(swarmIdValue: string, sessionId: string | null): void {
     const session = this.requireSession(swarmIdValue);
@@ -665,7 +701,7 @@ export class SwarmService {
    * blueprint awaiting the person's approval; a new proposal replaces an unapproved one.
    */
   setPlan(caller: SwarmCaller, input: Record<string, unknown>): SwarmPlan {
-    const session = this.requireSession(caller.swarmId);
+    const session = this.requireActiveSession(caller.swarmId);
     const summary = String(input.summary ?? '').trim().slice(0, 4_000);
     const threads = (Array.isArray(input.threads) ? input.threads : []).slice(0, MAX_PLAN_ITEMS).flatMap((raw) => {
       const item = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
@@ -732,7 +768,21 @@ export class SwarmService {
 
   /** `swarm(action="add")`: a persistent named member that lives until `kill`, briefed on the board. */
   async addMember(caller: SwarmCaller, input: AddMemberInput): Promise<SwarmMember> {
-    const session = this.requireSession(caller.swarmId);
+    const session = this.requireActiveSession(caller.swarmId);
+    this.adding.set(session.id, (this.adding.get(session.id) ?? 0) + 1);
+    try {
+      return await this.addMemberHeld(caller, input, session);
+    } finally {
+      const remaining = this.adding.get(session.id)! - 1;
+      if (remaining) this.adding.set(session.id, remaining);
+      else {
+        this.adding.delete(session.id);
+        if (!this.store.listMembers(session.id).some(m => m.state !== 'killed')) this.changed(session.id, 'swarm:idle');
+      }
+    }
+  }
+
+  private async addMemberHeld(caller: SwarmCaller, input: AddMemberInput, session: SwarmSession): Promise<SwarmMember> {
     if (!this.store.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
     if (session.phase === 'scoping') {
       throw new OrchestrationError('operation_rejected', '/teamwork 仍在蓝图阶段：先用 swarm(action="plan") 提交蓝图，等人确认后再 add 成员。', { reason: 'blueprint_pending' });
@@ -1129,7 +1179,7 @@ export class SwarmService {
   postMessage(caller: SwarmCaller, input: { text: string; channel?: string; replyTo?: number }): {
     seq: number; woke: string[]; wokeCoordinator: boolean; skipped: Array<{ target: string; reason: string }>; pingPongLimited: string[];
   } {
-    const session = this.requireSession(caller.swarmId);
+    const session = this.requireActiveSession(caller.swarmId);
     const text = String(input.text ?? '').trim().slice(0, 20_000);
     if (!text) throw new OrchestrationError('invalid_argument', 'post_message 需要 text。');
     const member = caller.memberId ? this.store.getMember(caller.memberId) ?? null : null;
@@ -1312,6 +1362,7 @@ export class SwarmService {
   private enqueueWake(swarmIdValue: string, name: string, seq: number): void {
     const member = this.store.findMember(swarmIdValue, name);
     if (!member) return;
+    if (this.store.getSession(swarmIdValue)?.phase === 'completed') return;
     if (!member.pendingWakeSeqs.includes(seq)) member.pendingWakeSeqs.push(seq);
     this.pump(member.id);
   }
@@ -1437,7 +1488,7 @@ export class SwarmService {
     const member = this.store.getMember(memberId);
     if (!member || member.lastOutcomeUnknown || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
-    if (!session || !this.store.canDispatch(session.id)) return;
+    if (!session || session.phase === 'completed' || !this.store.canDispatch(session.id)) return;
     // Wakes stay pending; resuming the integration delivers them.
     if (this.git.integrationHalt(session, member)) return;
     this.delivering.add(memberId);
@@ -1583,6 +1634,7 @@ export class SwarmService {
     } finally {
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
+      if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
       if (fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
     }
   }
