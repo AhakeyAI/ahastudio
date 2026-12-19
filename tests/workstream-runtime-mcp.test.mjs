@@ -1184,6 +1184,8 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.deepEqual([softResult.interrupted, softResult.via], [true, 'turn']);
   assert.equal(agentByHandle(store, ws.id, 'soft').status, 'idle');
   assert.equal(agentByHandle(store, ws.id, 'soft').lastOutcomeUnknown, false);
+  assert.equal(service.wakeQueue.pending(ws.id).some((e) => /@soft/.test(e.text)), false, 'the Orchestrator is not woken about its own interrupt');
+  assert.equal(rt.wakes.some((prompt) => /@soft/.test(prompt)), false);
   assert.equal(soft.alive, true, 'the process and its conversation stay');
   assert.equal((await rawCall(soft.spec.credentials, '_context')).status, 200, 'credentials are not revoked');
   assert.equal((await orch.call('InterruptAgent', { sessionId: 'soft' })).interrupted, false, 'idempotent when idle');
@@ -1867,5 +1869,35 @@ test('a listener that ends a turn quietly does not wake the Orchestrator, a fail
   await service.sendMessage(user, { sessionId: agentId, message: 'check again' });
   await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 2);
   assert.equal(notices().length, 1);
-  assert.match(notices()[0], /[failed].*quota exceeded/);
+  assert.match(notices()[0], /\[failed\].*quota exceeded/);
+});
+
+test('moving the task to in_review counts as the turn report; a turn the CLI interrupted itself is told apart from a failure', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    dev: async ({ turn, call, driver }) => {
+      if (turn === 1) {
+        await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review' });
+        return 'ready for review';
+      }
+      driver.hung = true;
+      driver.busy = false;
+      driver.spec.events.onTurnCompleted(driver.latestTurnKey, { turnId: driver.latestTurnKey, stopReason: 'interrupted', finalText: '', diff: null, usage: null, error: null });
+      return '';
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  service.createTask(user, { title: 'feature' });
+  const { agentId } = await service.spawnAgent(user, { handle: 'dev', cli: 'codex', readOnly: true, brief: 'build', taskId: 'TASK-1' });
+  const wakes = () => service.wakeQueue.pending(ws.id);
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 1);
+  assert.deepEqual(wakes().map(e => e.kind), ['task-in-review'], 'one wake for the turn, no [silent] notice');
+  await service.sendMessage(user, { sessionId: agentId, message: 'one more thing' });
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 2);
+  const notices = wakes().filter(e => e.kind === 'notice').map(e => e.text);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /@dev TASK-1 \[interrupted\]/);
+  assert.doesNotMatch(notices[0], /\[failed\]/);
 });

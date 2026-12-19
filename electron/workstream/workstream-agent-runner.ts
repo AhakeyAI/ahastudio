@@ -228,7 +228,8 @@ export interface WorkstreamAgentRunnerDeps {
   buildPreamble?: (workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy) => string;
   onPermissionRequest?: (request: PendingPermissionRequest) => void;
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
-  onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult, reported: boolean) => void;
+  /** `reported`: the agent told the Orchestrator during the turn; `hostInterrupted`: the host asked for this interrupt. */
+  onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult, reported: boolean, hostInterrupted: boolean) => void;
   onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
   /** P4 outbox: CLI launches and turn dispatches are recorded before they start and settled with what was observed. */
   outbox?: OutboxPort;
@@ -264,6 +265,8 @@ interface AgentRuntime {
   driver: AgentSessionDriver;
   turnKey: string | null;
   reported?: boolean;
+  /** The turn the host asked the provider to interrupt (InterruptAgent or the person). */
+  interruptedTurn?: string | null;
   needsPreamble: boolean;
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
@@ -1075,7 +1078,7 @@ export class WorkstreamAgentRunner {
     }
     this.checkOverlap(updated);
     try {
-      this.deps.onTurnEnded?.(updated, result, Boolean(rt.reported));
+      this.deps.onTurnEnded?.(updated, result, Boolean(rt.reported), rt.interruptedTurn === turnKey);
     } catch (error) {
       console.warn('[workstream] turn listener failed:', error);
     }
@@ -1601,6 +1604,7 @@ export class WorkstreamAgentRunner {
       if (!rt || rt.stopping || !rt.turnKey) return { interrupted: false, via: 'none' as const, dropped };
       const turnKey = rt.turnKey;
       const ended = this.waitOn(this.turnWaiters, agentId, opts.timeoutMs ?? 15_000);
+      rt.interruptedTurn = turnKey;
       const asked = await rt.driver.interrupt().catch(() => false);
       if (asked && await ended && (this.runtimes.get(agentId) !== rt || rt.turnKey !== turnKey)) {
         this.bumpTimeline(agentId, `turn interrupted (${opts.reason ?? 'interrupt'})`);

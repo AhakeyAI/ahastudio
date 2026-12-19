@@ -510,3 +510,23 @@ test('an unanswered grant request does not keep a finished Swarm open and is voi
   assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);
   assert.equal((swarm.store.getMember(member.id).grants ?? []).length, 0);
 });
+
+test('deleting a task closes its nested Swarm; an older closed task is reconciled at startup with one board note', async t => {
+  const { orch, service, ws, swarm, store } = await makeBridged(t, {});
+  const first = await orch.call('StartTaskSwarm', { objective: 'first' });
+  await orch.call('DeleteTask', { taskId: first.taskId });
+  assert.equal(swarm.store.getSession(first.swarmId).phase, 'completed');
+
+  // A task closed before the host could close its team (older build): only the next attach sees it.
+  const second = await orch.call('StartTaskSwarm', { objective: 'second' });
+  service.tasks.updateTask(ws.id, second.taskId, { status: 'done' });
+  assert.equal(swarm.store.getSession(second.swarmId).phase, 'executing');
+  const before = store.listBoardEvents(ws.id).length;
+  service.bridge.attach(swarm);
+  assert.equal(swarm.store.getSession(second.swarmId).phase, 'completed');
+  const notes = store.listBoardEvents(ws.id).slice(before).filter(e => /启动时关闭了 1 个任务已结束的嵌套 Swarm/.test(e.summary));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].summary, new RegExp(second.taskId));
+  service.bridge.attach(swarm);
+  assert.equal(store.listBoardEvents(ws.id).filter(e => /启动时关闭了/.test(e.summary)).length, 1, 'nothing to report the second time');
+});

@@ -306,10 +306,13 @@ export class WorkstreamService {
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
-      onTurnEnded: (agent, result, reported) => {
-        const failed = result.stopReason !== 'completed' || Boolean(result.error);
-        if (this.closed || (!failed && (reported || agent.role === 'listener'))) return;
-        const status = failed ? `[failed] 本轮异常结束（${excerpt(result.error || result.stopReason, 500)}）` : '[silent] 本轮结束但没有汇报';
+      onTurnEnded: (agent, result, reported, hostInterrupted) => {
+        const interrupted = result.stopReason === 'interrupted' && !result.error;
+        const failed = !interrupted && (result.stopReason !== 'completed' || Boolean(result.error));
+        // Whoever asked the host to interrupt already knows; the person's interrupt sends its own note.
+        if (this.closed || (interrupted && hostInterrupted) || (!failed && !interrupted && (reported || agent.role === 'listener'))) return;
+        const status = interrupted ? '[interrupted] 本轮被中断（不是宿主发起的），没有收尾'
+          : failed ? `[failed] 本轮异常结束（${excerpt(result.error || result.stopReason, 500)}）` : '[silent] 本轮结束但没有汇报';
         const tail = excerpt(agent.lastTurnText?.slice(-600) ?? '', 600);
         const cooldown = failed ? this.runner.admission.cooldown(agent.cliId) : null;
         const limited = cooldown
@@ -1472,6 +1475,9 @@ export class WorkstreamService {
     const task = this.tasks.readTask(caller.workstreamId, taskId);
     if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
     const deleted = this.tasks.deleteTask(caller.workstreamId, task.id);
+    // A deleted task ends its nested Swarm the same way a canceled one does.
+    const removed = this.tasks.readTask(caller.workstreamId, task.id, { includeDeleted: true });
+    if (removed) this.bridge.taskChanged(removed);
     return { deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。' };
   }
 
@@ -1602,6 +1608,8 @@ export class WorkstreamService {
     if (updated.status !== current.status) this.bridge.taskChanged(updated);
     if (updated.status !== current.status && (updated.status === 'done' || updated.status === 'canceled')) this.notifyDependents(updated);
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
+      // The in_review wake is the agent's report for this turn: no extra [silent] notice when it ends.
+      if (caller.agentId) this.runner.reportReceipt(caller.agentId)();
       this.notifyOrchestrator(caller.workstreamId, {
         priority: 'P1', kind: 'task-in-review',
         text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。`,
