@@ -11,12 +11,20 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  CircleSlash,
+  ClipboardCheck,
   Eraser,
   FileText,
   Hourglass,
   Image as ImageIcon,
+  Info,
+  Megaphone,
+  MessageSquare,
+  MessageSquareText,
   Minimize2,
+  Newspaper,
   PencilLine,
+  Reply,
   Sparkles,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
@@ -38,17 +46,16 @@ import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionPacedMarkdown } from './SessionPacedMarkdown';
 import { SessionTurnActivityLine } from './SessionTurnChrome';
-import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow } from './SessionWorkLog';
+import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow, WorkLogRow } from './SessionWorkLog';
 import {
   isWorkstreamCardToolItem,
   isWorkstreamMessageToolItem,
   isWorkstreamTaskToolItem,
-  parseAgentMessageEvent,
+  describeSystemWake,
   parseIncomingAgentMessages,
-  parseWorkstreamWake,
   type IncomingAgentMessage,
 } from '../../lib/workstream-ui-model';
-import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard } from '../workstream/WorkstreamMessageToolCard';
+import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard, WorkstreamSenderLink } from '../workstream/WorkstreamMessageToolCard';
 import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
@@ -333,39 +340,65 @@ const TimelineItem = memo(function TimelineItem({
   );
 });
 
+const WAKE_ICONS: Record<string, typeof Info> = {
+  'agent-message': MessageSquare,
+  notice: Info,
+  'task-in-review': ClipboardCheck,
+  'ask-user-answer': Reply,
+  'ask-user-dismissed': CircleSlash,
+  'doc-comment': MessageSquareText,
+  'swarm-post': Megaphone,
+  'automation-digest': Newspaper,
+};
+
 /**
- * A turn AhaStudio started (Worker news, stall reminder): shown apart from what the person typed.
- * Agent messages inside a Workstream wake get the same card as the message the sender wrote.
+ * A turn AhaStudio started (Worker news, stall reminder), apart from what the person typed: a summary
+ * line over one borderless row per wake event, open by default; long event text opens in place.
  */
-function SystemWakeRow({ text, generation }: { text: string; generation: number }) {
-  const view = useMemo(() => {
-    const body = splitSystemWake(text).body;
-    const wake = parseWorkstreamWake(body);
-    if (!wake) return { body, messages: [] as IncomingAgentMessage[] };
-    const messages: IncomingAgentMessage[] = [];
-    const rest: string[] = [];
-    for (const event of wake.events) {
-      const message = event.kind === 'agent-message' ? parseAgentMessageEvent(event.text) : null;
-      if (message) messages.push(message);
-      else rest.push(`- **${event.kind}** ${event.text}`);
-    }
-    if (!messages.length) return { body, messages };
-    return { body: [...rest, ...wake.notes.map((note) => `- ${note}`)].join('\n'), messages };
-  }, [text]);
+function SystemWakeRow({ text, generation, turnKey }: { text: string; generation: number; turnKey: string }) {
+  const view = useMemo(() => describeSystemWake(splitSystemWake(text).body), [text]);
+  const { open, setOpen } = useSessionDisclosure(`wake:${turnKey}`, true);
   return (
-    <>
-      <div className="asv-wake" data-asv-row>
-        <div className="asv-wake-head">
-          <BellRing size={12} aria-hidden="true" />
-          <span className="asv-wake-label">系统唤醒</span>
-          <span>第 {generation} 轮 · AhaStudio 自动发送，不算你的回复</span>
+    <div className="asv-group asv-wake" data-asv-row data-open={open || undefined}>
+      <button
+        type="button"
+        className="asv-group-head asv-wake-head"
+        aria-expanded={open}
+        title={`第 ${generation} 轮 · AhaStudio 自动发送，不算你的回复`}
+        onClick={() => setOpen(!open)}
+      >
+        <BellRing size={12} className="asv-wake-icon" aria-hidden="true" />
+        <span className="asv-group-prefix">系统唤醒</span>
+        {view.summary && <span className="asv-group-rest"> · {view.summary}</span>}
+      </button>
+      {open && (
+        <div className="asv-group-body">
+          {view.rows.map((row, index) => {
+            const Icon = WAKE_ICONS[row.kind] ?? Info;
+            return (
+              <WorkLogRow
+                key={index}
+                className="asv-wake-event"
+                icon={<Icon size={14} strokeWidth={1.75} aria-hidden="true" />}
+                label={
+                  <>
+                    <span className="asv-wake-kind">{row.label}</span>
+                    {row.message && <WorkstreamSenderLink from={row.message.from} />}
+                    {row.message?.taskId && <span className="asv-wake-task">{row.message.taskId}</span>}
+                    <span className="asv-wake-text">{row.head}</span>
+                  </>
+                }
+                disclosureKey={`wake:${turnKey}:${index}`}
+                hasDetail={Boolean(row.detail)}
+                renderDetail={() => <SessionMarkdown text={row.detail} linkifyFilePaths />}
+              />
+            );
+          })}
+          {view.notes.map((note, index) => <div key={`note-${index}`} className="asv-wake-note">{note}</div>)}
+          {view.body && <SessionMarkdown text={view.body} variant="bubble" />}
         </div>
-        {view.body && <SessionMarkdown text={view.body} variant="bubble" />}
-      </div>
-      {view.messages.map((message, index) => (
-        <WorkstreamIncomingMessageCard key={index} message={message} />
-      ))}
-    </>
+      )}
+    </div>
   );
 }
 
@@ -439,7 +472,7 @@ export const TurnView = memo(function TurnView({
     <section className={`asv-turn is-${turn.status}`} aria-label={`第 ${turn.generation} 轮`} style={minHeight ? { minHeight } : undefined}>
       {turn.freshContext && <FreshSessionDivider />}
       {turn.origin === 'system' ? (
-        <SystemWakeRow text={turn.prompt} generation={turn.generation} />
+        <SystemWakeRow text={turn.prompt} generation={turn.generation} turnKey={turn.key} />
       ) : isCompactTurn ? (
         <div className="asv-turn-cmd" data-asv-row>
           <Minimize2 size={12} aria-hidden="true" />

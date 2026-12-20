@@ -358,21 +358,29 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   overflow-wrap: anywhere;
 }
 
-.asv-wake {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* System wake: one collapsed group line like `Explored ...`; events open as borderless rows. */
+.asv-wake { margin-bottom: 2px; }
+.asv-wake-icon { margin-right: 6px; vertical-align: -1px; color: var(--asv-row-muted); }
+.asv-wake-kind { color: var(--asv-row-ink); }
+.asv-wake-task { color: var(--asv-row-muted); font-family: var(--asv-mono); font-size: 12px; }
+.asv-wake-text { color: var(--asv-row-muted); }
+.asv-wake-from { color: var(--asv-row-ink); font-weight: 500; }
+.agent-session-view button.asv-wake-from {
+  position: relative;
+  z-index: 2;
   min-width: 0;
-  margin-bottom: 6px;
-  padding: 9px 12px;
-  border-left: 2px solid color-mix(in srgb, var(--workspace-accent) 55%, transparent);
-  border-radius: 4px 10px 10px 4px;
-  background: var(--asv-tint);
-  color: var(--asv-ink);
-  overflow-wrap: anywhere;
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
 }
-.asv-wake-head { display: flex; align-items: center; gap: 6px; color: var(--asv-ink-2); font-size: 12px; }
-.asv-wake-label { color: var(--asv-ink-strong); font-weight: 600; }
+.agent-session-view button.asv-wake-from:hover { color: var(--asv-link); text-decoration: underline; text-underline-offset: 2px; }
+.asv-wake-event .asv-row-detail { color: var(--asv-ink); }
+.asv-wake-note { padding-left: 24px; color: var(--asv-row-muted); font-size: 12.5px; }
 
 /* ---- Assistant prose ---- */
 

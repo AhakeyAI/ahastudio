@@ -131,7 +131,9 @@ button.ws-msgpill:focus-visible { outline: 2px solid var(--focus-ring); outline-
 .ws-msgcard-toggle { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--ws-faint); cursor: pointer; }
 .ws-msgcard-toggle:hover { background: var(--bg-hover); color: var(--ws-ink); }
 .ws-msgcard-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.ws-msgcard-body { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; padding: 10px 14px; border: 1px solid var(--ws-line); border-radius: var(--radius-md); background: color-mix(in srgb, var(--ws-raised) 70%, var(--bg-canvas)); color: var(--ws-ink); scroll-behavior: smooth; scrollbar-width: thin; }
+.ws-msgcard-preview { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--ws-faint); text-overflow: ellipsis; white-space: nowrap; }
+/* Flat body on a guide line, like an opened work-log group (no nested card). */
+.ws-msgcard-body { max-height: 300px; overflow-y: auto; overscroll-behavior: contain; padding: 2px 0 2px 14px; border-left: 1px solid var(--ws-line); color: var(--ws-ink); scroll-behavior: smooth; scrollbar-width: thin; }
 .ws-msgcard-body:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .ws-msgcard-body > :first-child { margin-top: 0; }
 .ws-msgcard-body > :last-child { margin-bottom: 0; }

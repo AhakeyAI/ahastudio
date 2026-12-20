@@ -419,6 +419,35 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.deepEqual(swarmWake.notes, []);
 });
 
+test('system wake: one summary line with senders, flat rows, raw fallback for other wakes', () => {
+  const wake = [
+    '[Workstream Core · system wake]',
+    '- [P1][agent-message] @ui-dev（TASK-13）：Done.',
+    '- bullet in body',
+    '- [P1][agent-message] @api（TASK-2）：Merged.',
+    '- [P1][agent-message] @ui-dev：One more thing.',
+    '- [P1][notice] @db 的消息没有送达，消息仍在排队。',
+    '- [P2][task-in-review] TASK-9 待审阅',
+    '- …另有 2 条更新在排队，会在下一次唤醒送达。',
+    '',
+    'Act on what concerns you with the Workstream tools, then give the person a one-line status here.',
+  ].join('\n');
+  const view = m.describeSystemWake(wake);
+  assert.equal(view.summary, '3 条消息（@ui-dev、@api） · 1 条提示 · 1 个任务待验收');
+  assert.deepEqual(view.rows.map((row) => [row.label, row.message?.from ?? null, row.head, row.detail]), [
+    ['消息', 'ui-dev', 'Done.', 'Done.\n- bullet in body'],
+    ['消息', 'api', 'Merged.', ''],
+    ['消息', 'ui-dev', 'One more thing.', ''],
+    ['提示', null, '@db 的消息没有送达，消息仍在排队。', ''],
+    ['待验收', null, 'TASK-9 待审阅', ''],
+  ]);
+  assert.deepEqual(view.notes, ['…另有 2 条更新在排队，会在下一次唤醒送达。']);
+  assert.equal(view.body, null);
+
+  const other = m.describeSystemWake('## Worker news\n@a finished TASK-1.');
+  assert.deepEqual([other.summary, other.rows.length, other.body], ['Worker news', 0, '## Worker news\n@a finished TASK-1.']);
+});
+
 test('sidebar: relative age, Orchestrator de-duplication and flat Workstream rows', () => {
   const now = Date.parse('2026-12-09T12:00:00.000Z');
   const ago = (ms) => new Date(now - ms).toISOString();
