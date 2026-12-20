@@ -172,6 +172,19 @@ const defaultWorktreeFactory: WorktreeFactory = async (input) => {
   return { cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
 };
 
+/** Store fields of a created worktree. */
+export function placedWorkspace(placed: PreparedWorktree): Pick<NewAgentInput, 'workspaceMode' | 'cwd' | 'worktreePath' | 'branch' | 'baseCommit' | 'ownsBranch'> {
+  return { workspaceMode: 'worktree', cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+}
+
+/**
+ * A standalone agent whose own worktree is not created yet: recorded in worktree mode without a path
+ * (its `cwd` is still the repo root, so it must never run). Durable, so a crash cannot unlock it.
+ */
+export function workspacePending(agent: Pick<WorkstreamAgent, 'role' | 'workspaceMode' | 'worktreePath' | 'integrationId'>): boolean {
+  return (agent.role === 'task-agent' || agent.role === 'listener') && agent.workspaceMode === 'worktree' && !agent.worktreePath && !agent.integrationId;
+}
+
 export interface PendingPermissionRequest {
   id: string;
   workstreamId: string;
@@ -475,6 +488,8 @@ export class WorkstreamAgentRunner {
     onExited: (agentId, rt, hostStopped) => this.onProcessExited(agentId, rt, hostStopped),
   });
   private readonly queues = new Map<string, AgentQueue>();
+  /** Worktrees being created for recorded agents (SpawnAgent returns before they exist). */
+  private readonly preparing = new Map<string, Promise<void>>();
   private readonly delivering = new Set<string>();
   /** When each delivery in `delivering` began (stall sweep of the delivering phase). */
   private readonly deliveringSince = new Map<string, { since: number; workstreamId: string }>();
@@ -549,6 +564,17 @@ export class WorkstreamAgentRunner {
    * `isolateWritableTasks` is on (I1). Returns the store input; nothing is persisted here.
    */
   async prepareAgent(workstream: Workstream, input: SpawnPlanInput): Promise<NewAgentInput> {
+    const plan = this.planAgent(workstream, input);
+    if (!plan.worktree) return plan.agent;
+    const placed = await this.createAgentWorktree(plan.worktree);
+    return { ...plan.agent, ...placedWorkspace(placed) };
+  }
+
+  /**
+   * The synchronous half of `prepareAgent`: every validation, and the worktree still to create. A
+   * worktree agent is recorded with `worktreePath: null` (see `workspacePending`) until it exists.
+   */
+  planAgent(workstream: Workstream, input: SpawnPlanInput): { agent: NewAgentInput; worktree: WorktreeFactoryInput | null } {
     const policyCap = input.policyCap;
     if (policyCap !== undefined && !isWorkerPolicyCap(policyCap)) {
       throw new WorkstreamError('invalid_argument', `无效的 policyCap：${String(policyCap)}`);
@@ -568,16 +594,42 @@ export class WorkstreamAgentRunner {
       readOnly, repoId: repo?.repoId ?? null, taskId: input.taskId ?? null, cwd: repo?.rootPath ?? workstream.orchestratorCwd,
       workspaceMode: 'inherit', ...(policyCap ? { policyCap } : {}),
     };
-    if (readOnly) return base;
+    if (readOnly) return { agent: base, worktree: null };
     if (!repo) {
       throw new WorkstreamError('invalid_argument', '可写 task-agent 需要绑定仓库（repoId）；只产出共享文档的任务请用 readOnly=true。');
     }
-    if (!workstream.autonomy.isolateWritableTasks) return base;
-    const placed = await (this.deps.createWorktree ?? defaultWorktreeFactory)({ repoRootPath: repo.rootPath, handle: input.handle, taskId: input.taskId ?? null });
+    if (!workstream.autonomy.isolateWritableTasks) return { agent: base, worktree: null };
     return {
-      ...base, workspaceMode: 'worktree', cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch,
-      baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch,
+      agent: { ...base, workspaceMode: 'worktree', worktreePath: null },
+      worktree: { repoRootPath: repo.rootPath, handle: input.handle, taskId: input.taskId ?? null },
     };
+  }
+
+  /** Creates a sub-agent's own worktree (slow on large repositories: a full checkout). */
+  createAgentWorktree(input: WorktreeFactoryInput): Promise<PreparedWorktree> {
+    return (this.deps.createWorktree ?? defaultWorktreeFactory)(input);
+  }
+
+  /**
+   * Tracks a worktree being created for a recorded agent: no turn starts until it settles (and, after
+   * a crash, until `workspacePending` clears). Queued messages are pumped again when it settles.
+   */
+  trackWorkspacePreparation(agentId: string, work: Promise<void>): void {
+    const tracked = work.catch((error) => console.error('[workstream] workspace preparation failed:', error)).finally(() => {
+      if (this.preparing.get(agentId) === tracked) this.preparing.delete(agentId);
+      this.repumpQueued(agentId);
+    });
+    this.preparing.set(agentId, tracked);
+  }
+
+  /** The worktree preparation in flight for this agent, if any (never rejects). */
+  workspacePreparation(agentId: string): Promise<void> | undefined {
+    return this.preparing.get(agentId);
+  }
+
+  /** Every preparation in flight (shutdown waits for them, bounded). */
+  workspacePreparations(): Promise<void>[] {
+    return [...this.preparing.values()];
   }
 
   /**
@@ -872,7 +924,8 @@ export class WorkstreamAgentRunner {
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
     // turn; the service gates before queueing, this is the last chokepoint.
     const workstream = this.deps.store.getWorkstream(queue.workstreamId);
-    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown);
+    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown
+      && !this.preparing.has(agentId) && !workspacePending(agent));
   }
 
   private async settleStop(agentId: string): Promise<void> {

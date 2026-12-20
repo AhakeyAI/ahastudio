@@ -22,14 +22,18 @@ import {
 import { SHARED_SPACE_MAX_DOC_BYTES, type SharedDocWriteResult, type SharedSpaceProvider } from './shared-space-provider.js';
 import {
   buildTaskAgentPreamble,
+  placedWorkspace,
   resolveAgentPolicy,
   resolveAgentTier,
+  workspacePending,
   WorkstreamAgentRunner,
   type AgentOutcomeMeasurement,
   type AgentStallInfo,
   type PendingPermissionRequest,
   type WorkstreamDriverLauncher,
+  type PreparedWorktree,
   type WorktreeFactory,
+  type WorktreeFactoryInput,
 } from './workstream-agent-runner.js';
 import { assertWorkstreamCallWritable, workstreamToolsForCaller, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
@@ -243,6 +247,8 @@ function attachmentBlock(sent: readonly SentAttachment[], forOrchestrator: boole
 /** Board channel of RequestAttention records (kind `ask-user`). */
 export const ATTENTION_CHANNEL = 'attention';
 const ATTENTION_NOTE_MAX = 300;
+/** Shutdown waits this long for worktrees still being created. */
+const WORKSPACE_CLOSE_WAIT_MS = 20_000;
 
 /** Real-path containment; case-insensitive on Windows, where the filesystem is. */
 /** Whether `target` is `root` itself (unless `strict`) or below it; both must already be real paths. */
@@ -869,59 +875,38 @@ export class WorkstreamService {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
     if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, cliId, taskId, args });
-    await this.store.flushWorkstreamDurable(ws.id);
-    this.assertNotArchived(this.requireWorkstream(ws.id));
-    const prepared = await this.runner.prepareAgent(ws, {
+    const plan = this.runner.planAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
       readOnly: args.readOnly === true || args.policyCap === 'read-only',
       ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
       taskId,
     });
-    let agent: WorkstreamAgent | null = null;
-    try {
-      // Complete asynchronous placement before staging agent, baseline, task and board as one unit.
-      const baseline = prepared.workspaceMode === 'worktree' && prepared.worktreePath
-        ? await captureAgentBaseline(prepared.worktreePath) : null;
-      this.assertNotArchived(this.requireWorkstream(ws.id));
-      if (task) this.requireAssignableTask(ws.id, task.id, '派发');
-      agent = this.store.insertAgent(ws.id, prepared);
-      if (baseline) agent = this.store.updateAgent(ws.id, agent.id, { gitBaseline: baseline });
-      if (task) {
+    // The worktree is created in the background after the record is durable: no turn starts before it exists.
+    const agent = this.store.insertAgent(ws.id, plan.agent);
+    if (task) {
+      try {
         this.tasks.updateTask(ws.id, task.id, {
           assigneeAgentId: agent.id,
           addLinks: [{ kind: 'session', sessionId: agent.id, label: `@${agent.handle}` }],
           ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
         });
-      }
-    } catch (error) {
-      // Roll back what this spawn created: the agent record, then its fresh worktree (checked, never ignored).
-      const problems: string[] = [];
-      if (agent) {
+      } catch (error) {
         try {
           this.store.deleteAgent(ws.id, agent.id);
           this.runner.releaseAgentTimeline(agent.id, { forget: true });
         } catch (rollback) {
-          problems.push(`未能删除 Agent 记录：${rollback instanceof Error ? rollback.message : String(rollback)}`);
+          const detail = rollback instanceof Error ? rollback.message : String(rollback);
+          throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected',
+            `${error instanceof Error ? error.message : String(error)}；回滚未完成：未能删除 Agent 记录：${detail}`, { reason: 'spawn_rollback_incomplete' });
         }
+        throw error;
       }
-      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
-        const orphan = { ...prepared, id: agent?.id ?? 'pending', workspaceMode: 'worktree', worktreePath: prepared.worktreePath, branch: prepared.branch ?? null,
-          ownsBranch: prepared.ownsBranch ?? false, baseCommit: prepared.baseCommit ?? null, repoId: prepared.repoId ?? null } as WorkstreamAgent;
-        try {
-          await this.runner.removeWorkspace(ws, orphan);
-        } catch (cleanup) {
-          problems.push(`未能清理刚创建的 worktree ${prepared.worktreePath}：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`);
-        }
-      }
-      if (problems.length === 0) throw error;
-      const message = `${error instanceof Error ? error.message : String(error)}；回滚未完成：${problems.join('；')}`;
-      throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected', message, { reason: 'spawn_rollback_incomplete' });
     }
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${agent.worktreePath ? '，独立 worktree' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -932,11 +917,91 @@ export class WorkstreamService {
     }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
     await this.store.flushWorkstreamDurable(ws.id);
+    if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
-      readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
-      note: '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+      readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
+      ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
+      note: plan.worktree
+        ? '已派发并立即返回；它的独立 worktree 正在后台创建，建好后自动开始。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。'
+        : '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
     };
+  }
+
+  /**
+   * Creates a spawned agent's own worktree in the background, then records it (path, branch, baseline)
+   * and lets its queued brief start. A failure undoes the spawn as `computer-deleted` (handle reusable)
+   * and tells the Orchestrator. A worktree that could not be recorded is removed again.
+   */
+  private prepareWorkspace(workstreamId: string, agentId: string, input: WorktreeFactoryInput): void {
+    this.runner.trackWorkspacePreparation(agentId, (async () => {
+      let placed: PreparedWorktree;
+      try {
+        placed = await this.runner.createAgentWorktree(input);
+      } catch (error) {
+        await this.workspaceFailed(workstreamId, agentId, error);
+        return;
+      }
+      const baseline = await captureAgentBaseline(placed.worktreePath);
+      let recorded = false;
+      try {
+        const agent = this.store.getAgent(workstreamId, agentId);
+        if (!agent || agent.archived || !workspacePending(agent)) throw new WorkstreamError('operation_rejected', 'Agent 已不存在或已归档。');
+        this.store.updateAgent(workstreamId, agentId, { ...placedWorkspace(placed), gitBaseline: baseline });
+        recorded = true;
+        await this.store.flushWorkstreamDurable(workstreamId);
+      } catch (error) {
+        if (recorded) throw error;
+        const ws = this.store.getWorkstream(workstreamId);
+        const repoId = ws?.repos.find((r) => r.rootPath === input.repoRootPath)?.repoId ?? null;
+        const orphan = { ...this.store.getAgent(workstreamId, agentId), id: agentId, ...placedWorkspace(placed), repoId, integrationId: null, gitBaseline: baseline } as WorkstreamAgent;
+        const cleanup = ws ? await this.runner.removeWorkspace(ws, orphan).then(() => null, (e: unknown) => e) : new Error('Workstream 已不存在');
+        await this.workspaceFailed(workstreamId, agentId, cleanup
+          ? new Error(`${error instanceof Error ? error.message : String(error)}；刚创建的 worktree ${placed.worktreePath} 未能清理：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`)
+          : error);
+      }
+    })());
+  }
+
+  /** The spawn could not get its worktree: drop the queued brief, retire the agent, tell the Orchestrator. */
+  private async workspaceFailed(workstreamId: string, agentId: string, error: unknown): Promise<void> {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    if (!agent || agent.archived || this.store.isWorkstreamReadOnly(workstreamId)) return;
+    const reason = excerpt(error instanceof Error ? error.message : String(error), 600);
+    this.runner.dropQueue(workstreamId, agentId);
+    this.revokeAgentCredentials(agentId);
+    this.store.updateAgent(workstreamId, agentId, { lastError: `独立 worktree 创建失败：${reason}` });
+    this.store.archiveAgent(workstreamId, agentId, { keepWorkspace: false, force: true });
+    this.runner.releaseAgentTimeline(agentId, { forget: true });
+    const text = `[spawn-failed] @${agent.handle} 的独立 worktree 创建失败：${reason}。它没有开始运行，已撤销（@${agent.handle} 可以重用）；需要时请重新 SpawnAgent${agent.taskId ? `（taskId=${agent.taskId}）` : ''}。`;
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: text,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.notifyOrchestrator(workstreamId, { priority: 'P1', kind: 'notice', text });
+    await this.store.flushWorkstreamDurable(workstreamId);
+  }
+
+  /**
+   * Startup: agents recorded before their worktree existed (the app quit or crashed meanwhile) get it
+   * now; one whose repository is no longer bound fails like a spawn would.
+   */
+  resumeWorkspacePreparation(): number {
+    let resumed = 0;
+    for (const ws of this.store.listWorkstreams()) {
+      if (this.store.isWorkstreamReadOnly(ws.id)) continue;
+      for (const agent of this.store.listAgents(ws.id)) {
+        if (!workspacePending(agent) || this.runner.workspacePreparation(agent.id)) continue;
+        const repo = ws.repos.find((r) => r.repoId === agent.repoId);
+        resumed += 1;
+        if (!repo) {
+          this.runner.trackWorkspacePreparation(agent.id, this.workspaceFailed(ws.id, agent.id, new Error('仓库已解绑')));
+          continue;
+        }
+        this.prepareWorkspace(ws.id, agent.id, { repoRootPath: repo.rootPath, handle: agent.handle, taskId: agent.taskId });
+      }
+    }
+    return resumed;
   }
 
   /**
@@ -1084,6 +1149,7 @@ export class WorkstreamService {
           ...view,
           // Parked: waiting on the person with its running slot released (not counted in capacity.running).
           ...(this.runner.isParked(a.id) ? { parked: true, runState: '等待审批（已让出运行名额）' } : {}),
+          ...(!a.archived && workspacePending(a) ? { workspace: 'preparing', runState: '正在创建独立 worktree，建好后自动开始' } : {}),
           ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}),
           ...(stall ? { stall } : {}),
         };
@@ -1500,6 +1566,9 @@ export class WorkstreamService {
     if (target.archived) {
       throw new WorkstreamError(target.archived === 'computer-deleted' ? 'agent_deleted' : 'operation_rejected', `@${target.handle} 已归档，不能切换 CLI；先用 SendMessage 复活它。`, { reason: 'agent_archived' });
     }
+    if (this.runner.workspacePreparation(target.id) || workspacePending(target)) {
+      throw new WorkstreamError('operation_rejected', `@${target.handle} 的独立 worktree 还在创建，建好后再切换 CLI。`, { reason: 'workspace_preparing' });
+    }
     const targetCli = str(args.targetCli) ?? '';
     if (!targetCli) throw new WorkstreamError('invalid_argument', 'HandoffAgent 需要 targetCli。');
     if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') {
@@ -1582,16 +1651,21 @@ export class WorkstreamService {
     if (busy && !force) {
       throw new WorkstreamError('invalid_argument', `@${agent.handle} 仍在${agent.status === 'running' ? '执行' : agent.status === 'pending' ? '排队' : '等待审批'}，请等它结束后再归档（或 force=true）。`);
     }
+    // A worktree still being created is recorded (or the spawn undone) first, so the archive can remove it.
+    await this.runner.workspacePreparation(agent.id);
+    const settled = this.store.getAgent(ws.id, agent.id) ?? agent;
+    if (settled.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
     // The hold keeps SendMessage from queueing or reviving the agent while it stops and its worktree goes (I1).
     const { archived, state, warning } = await this.runner.withLifecycleHold(agent.id, '归档', async () => {
       this.revokeAgentCredentials(agent.id);
       await this.runner.stopAgent(agent.id);
-      let state: 'computer-kept' | 'computer-deleted' = keepWorkspace ? 'computer-kept' : 'computer-deleted';
+      // A spawn whose worktree never got created has no workspace to keep.
+      let state: 'computer-kept' | 'computer-deleted' = keepWorkspace && !workspacePending(settled) ? 'computer-kept' : 'computer-deleted';
       let warning: string | null = null;
       if (!keepWorkspace) {
         try {
-          const removed = await this.runner.removeWorkspace(ws, agent);
-          if (removed.keptBranch) warning = `工作区已删除，分支 ${agent.branch} 保留（${removed.keptBranch.join('；') || '未证明已合入交付目标'}）。`;
+          const removed = await this.runner.removeWorkspace(ws, settled);
+          if (removed.keptBranch) warning = `工作区已删除，分支 ${settled.branch} 保留（${removed.keptBranch.join('；') || '未证明已合入交付目标'}）。`;
         } catch (error) {
           state = 'computer-kept';
           warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;
@@ -2501,6 +2575,7 @@ export class WorkstreamService {
   }
 
   private async stopWorkstreamWriters(ws: Workstream, label: string): Promise<void> {
+    await this.settleWorkspaces(ws.id);
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
       this.revokeAgentCredentials(agent.id);
@@ -2510,6 +2585,11 @@ export class WorkstreamService {
     if (swarm) {
       for (const swarmId of this.ownedSwarmIds(ws)) await swarm.suspendSwarm(swarmId);
     }
+  }
+
+  /** Waits for the Workstream's worktree preparations, so each new worktree is recorded (or removed) first. */
+  private async settleWorkspaces(workstreamId: string): Promise<void> {
+    await Promise.all(this.store.listAgents(workstreamId).map((agent) => this.runner.workspacePreparation(agent.id)));
   }
 
   /**
@@ -2589,6 +2669,7 @@ export class WorkstreamService {
     this.store.assertWritable(ws.id);
     this.refuseDefaultLifecycle(ws, '删除');
     this.deps.assertDeletable?.(ws.id);
+    await this.settleWorkspaces(ws.id);
     const dirty: string[] = [];
     for (const path of this.ownedWorktrees(ws)) {
       try {
@@ -2735,6 +2816,13 @@ export class WorkstreamService {
     if (this.ownsWakeQueue) this.wakeQueue.close();
     else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();
+    // A worktree that is still being created is recorded before the store flushes (bounded; a later one is resumed at startup).
+    const preparing = this.runner.workspacePreparations();
+    if (preparing.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(preparing), new Promise<void>((resolve) => { timer = setTimeout(resolve, WORKSPACE_CLOSE_WAIT_MS); })]);
+      clearTimeout(timer);
+    }
     try {
       await this.runner.close();
     } finally {

@@ -320,8 +320,12 @@ test('lifecycle: delete refuses dirty worktrees, force keeps them on disk, remov
   assert.equal(writer.workspaceMode, 'worktree');
   assert.equal(reader.workspaceMode, 'worktree');
   for (const handle of ['writer', 'reader']) {
-    await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === handle)?.status === 'idle', { label: `${handle} idle` });
+    await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === handle)?.turnCount === 1
+      && store.listAgents(ws.id).find((a) => a.handle === handle).status === 'idle', { label: `${handle} idle` });
   }
+  // SpawnAgent returns before the worktree exists; the paths are recorded once it is created.
+  writer.worktreePath = store.getAgent(ws.id, writer.agentId).worktreePath;
+  reader.worktreePath = store.getAgent(ws.id, reader.agentId).worktreePath;
   assert.ok(git(writer.worktreePath, 'status', '--porcelain').length > 0);
 
   const refused = await invoke('delete', { workstreamId: ws.id });
