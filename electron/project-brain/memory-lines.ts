@@ -289,11 +289,12 @@ export function forgetMemoryFact(text: string, fact: MemoryFact): string {
 
 /** Newest first: above the first fact, else at the end, or above a code fence the end is in. The
  *  text as it was when it already states the fact. `date` null writes an undated (person-owned) line. */
-export function addMemoryFact(text: string, fact: string, date: string | null): string {
+export function addMemoryFact(text: string, fact: string, date: string | null, source: string | null = null): string {
   const next = singleLine(defusedSeparators(fact))
   if (next === '') return text
   const { lines, eol } = splitLines(text)
-  const line = factLine('- ', date, next)
+  const cleanSource = source ? singleLine(defusedSeparators(source)) : null
+  const line = factLine('- ', date, next, cleanSource || null)
   const facts = lineFacts(lines)
   const key = rawFactKey(line)
   if (facts.some(parts => parts !== null && factKey(parts.text) === key)) return text

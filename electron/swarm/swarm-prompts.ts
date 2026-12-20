@@ -1,3 +1,4 @@
+import { buildMemoryProtocol } from '../agent-runtime/brain-prompt.js';
 import type { SwarmMember, SwarmPost, SwarmSession } from './swarm-types.js';
 
 const MAX_POST_CHARS = 4_000;
@@ -44,5 +45,7 @@ export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, 
     autonomous
       ? '- You run autonomously: any command inside your own worktree is allowed without approval (installing dependencies, scripts, builds, tests, edits). Only these are refused: writing outside your worktree, touching the main checkout or other members\' worktrees, and shell Git steps (commit, reset, rebase, checkout, merge, push, stash) — managed commits and pushes go only through GitCommit / GitPush. Adapt instead of retrying a refused call.'
       : `- Some tool calls need host permission. Auto-approved inside your workspace: read-only inspection commands (git status/diff/log/show, ls, cat, rg; no pipes, chaining or redirection)${member.readOnly ? '' : ' and plain file edits'}. Anything else is auto-denied — adapt with a permitted approach instead of retrying.`,
+    '',
+    buildMemoryProtocol('swarm-member'),
   ].join('\n');
 }

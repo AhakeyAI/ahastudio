@@ -240,6 +240,8 @@ export interface AgentSessionManagerDependencies {
   ) => AgentSessionDriver;
   /** Whether a plain conversation gets the project memory tools (MemoryRemember / MemoryForget / MemoryRead). */
   brainMcp?: (sessionId: string) => boolean;
+  /** Standing memory rules for a plain conversation that has `brainMcp` mounted. */
+  brainInstructions?: (sessionId: string) => string;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
   /** Rules for a lobby conversation (when and how big a team to start). */
@@ -901,9 +903,10 @@ export class AgentSessionManager {
       info.status = 'starting';
       this.sessionsChanged();
       if (ending) await settledWithin(ending, this.deps.turnEndWaitMs ?? TURN_END_WAIT_MS);
+      const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
       const prepared = budget && brainPrompt ? await loadBrainPrompt(brainPrompt, {
         target: { kind: 'session', id: info.id }, text: prefix ? `${text}\n${prefix}` : text, budget, delivery: exposure,
-        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
+        hasQuery: hasMemoryTools, canWrite: hasMemoryTools, signal: controller.signal,
       }) : '';
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
@@ -922,8 +925,15 @@ export class AgentSessionManager {
       memory = prepared;
       loadedBrain = Boolean(budget && brainPrompt);
     }
-    const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id);
+    const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
+    const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
     if (correction) memory = correction.text + memory;
+    const personTurn = !origin && !display?.commandKind;
+    let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
+    if (personTurn && !loadedBrain) {
+      try { recall = this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: hasMemoryTools }); } catch { /* Never block a turn on memory. */ }
+    }
+    if (recall) memory += recall.text;
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
     const occupancy = info.contextUsage?.ratio ?? 0;
     if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
@@ -978,9 +988,17 @@ export class AgentSessionManager {
     if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      recall?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
         info.brainContext = report && report.included.length ? { ...report, at: this.now() } : null;
+      } else if (recall?.item) {
+        const item = recall.item;
+        const kept = info.brainContext?.included ?? [];
+        const earlier = kept.find((entry) => entry.id === item.id)?.lines ?? [];
+        const lines = [...earlier, ...(item.lines ?? [])];
+        info.brainContext = { included: [...kept.filter((entry) => entry.id !== item.id), { ...item, note: `${lines.length} 条`, lines }], at: this.now() };
+        timeline.noticeOnTurn(begun.key, { id: `recall:${begun.key}`, level: 'info', text: `已带入 ${item.lines?.length ?? 0} 条相关记忆` });
       }
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
@@ -1847,6 +1865,7 @@ export class AgentSessionManager {
       if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
       else if (swarmId) developerInstructions = this.deps.swarmInstructions!(info.id, swarmId);
       else if (lobby) developerInstructions = this.deps.swarmLobbyInstructions?.(info.id);
+      else if (brainMcp) developerInstructions = this.deps.brainInstructions?.(info.id);
       const events = this.eventsFor(session, generation);
       session.events = events;
       const driver = this.deps.launch(info.id, info.cwd, events, {
@@ -1878,6 +1897,8 @@ export class AgentSessionManager {
         return;
       }
       info.providerSessionId = openedId;
+      // If optional memory MCP failed to become ready in open(), do not advertise memory tools to the model.
+      if (brainMcp && driver.optionalMcpReady === false) session.launchedBrainMcp = false;
       // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
       if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
       if (this.disposing || session.driver !== driver || session.generation !== generation) {
@@ -1962,6 +1983,11 @@ export class AgentSessionManager {
         if (!usage) return;
         info.contextUsage = usage;
         this.notifySessions();
+      },
+      onContextCompacted: () => {
+        if (!current()) return;
+        session.brainPending = 'compact';
+        session.brainDistillAsked = false;
       },
       onGoalChanged: (goal) => {
         if (!current()) return;

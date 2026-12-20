@@ -63,7 +63,12 @@ export async function dispatchSwarmTool(
         if (!service.tryComplete(caller.swarmId)) {
           throw new OrchestrationError('operation_rejected', '团队还有进行中的工作、待投消息或待核查的结果，暂时不能结束。');
         }
-        return { phase: 'completed' };
+        return service.hasBrainPrompt
+          ? {
+            phase: 'completed',
+            memoryHint: '团队已结束。如果本次协作产出了值得跨会话复用的决策、约束或教训（或成员提交了 Memory candidates），请核实后用 MemoryRemember 记下；没有则略过。',
+          }
+          : { phase: 'completed' };
       }
       if (action === 'add') {
         if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {

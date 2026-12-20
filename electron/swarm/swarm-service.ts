@@ -159,6 +159,8 @@ interface MemberRuntime {
   turnKey: string | null;
   /** A fresh (not resumed) conversation still needs the team preamble in its first prompt. */
   needsPreamble: boolean;
+  /** Provider compacted context: reload memory briefing on the next turn without resending the preamble. */
+  needsMemoryRefresh?: boolean;
   /** Tier, 5-choice permission, and network the process was started with; a ceiling change relaunches before the next turn. */
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
@@ -349,6 +351,11 @@ export class SwarmService {
 
   private issueToken(caller: SwarmCaller): string {
     return this.tokens.issue({ kind: 'caller', caller });
+  }
+
+  /** Whether project memory is wired on this host (enables post-Swarm memory distillation hints). */
+  get hasBrainPrompt(): boolean {
+    return Boolean(this.deps.brainPrompt);
   }
 
   /** The caller a Swarm MCP token belongs to, or null (tokens live in memory and die with the app). */
@@ -1659,10 +1666,13 @@ export class SwarmService {
       await this.store.flushDurable();
       rt.auditStart = await readTurnGitSnapshot(member.cwd);
       const exposure: BrainDelivery = {};
-      if (!freshThread) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
-      const memory = freshThread && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
+      const loadFreshMemory = freshThread || rt.needsMemoryRefresh === true;
+      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
+      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
-        text: `${member.brief}\n${session.objective}`, budget: { kind: 'first' }, hasQuery: true,
+        text: `${member.brief}\n${session.objective}`,
+        budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
+        hasQuery: true, canWrite: false,
       }) : '';
       if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
@@ -1682,7 +1692,7 @@ export class SwarmService {
         return;
       }
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
-      const correction = freshThread ? undefined : this.deps.brainPrompt?.correction?.(member.id);
+      const correction = loadFreshMemory ? undefined : this.deps.brainPrompt?.correction?.(member.id, { hasQuery: true, canWrite: false });
       const settle = exposure.begin?.();
       sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
@@ -1693,6 +1703,7 @@ export class SwarmService {
         : { state: delivery.status === 'unknown_acceptance' ? 'unknown' : 'failed', reason: delivery.reason });
       if (delivery.status === 'accepted') {
         correction?.accepted();
+        rt.needsMemoryRefresh = false;
         // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
         return;
       }
@@ -1788,6 +1799,10 @@ export class SwarmService {
       },
       onTurnCompleted: (_current, turnKey, result) => this.onTurnCompleted(member.id, turnKey, result),
       onRequest: (_live, request) => this.onRequest(member.id, request),
+      onContextCompacted: (live) => {
+        this.deps.brainPrompt?.reset?.(member.id);
+        live.needsMemoryRefresh = true;
+      },
       onLost: (current, reason) => this.onDriverExitBookkeeping(member.id, current, reason),
     });
     const policy = this.driverPolicy(session, member);

@@ -28,6 +28,7 @@ export const BrainContextChip = memo(function BrainContextChip({
         <span className="asv-pop-row-main">
           <span className="asv-pop-row-title">{item.title}</span>
           {item.note && <span className="asv-pop-row-desc">{item.note}</span>}
+          {item.lines.map((line, index) => <span key={index} className="asv-pop-row-desc asv-brain-line" title={line}>{line}</span>)}
         </span>
       </button>
     );
@@ -56,7 +57,7 @@ export const BrainContextChip = memo(function BrainContextChip({
         <div className="asv-pop-heading">本会话已加载的记忆</div>
         {view.included.map(row)}
       </div>
-      <div className="asv-pop-row-desc asv-context-hint">仅本地可见，后续回合仅同步外部修改。</div>
+      <div className="asv-pop-row-desc asv-context-hint">仅本地可见。后续回合同步外部修改，并按你的消息带入相关记忆。</div>
       {onShow && (
         <button type="button" className="asv-pop-row" onClick={() => { setOpen(false); onShow(); }}>
           <span className="asv-pop-row-main"><span className="asv-pop-row-title">打开记忆面板…</span></span>

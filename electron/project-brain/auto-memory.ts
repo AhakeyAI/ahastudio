@@ -13,8 +13,8 @@ import type { MemoryAuthor, MemoryHistoryRow } from './memory-history.js'
 import { isProtectedMemoryFact } from './memory-line-kinds.js'
 import { lineCoverage } from './memory-line-words.js'
 import {
-  countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_SEED_INTRO, memoryChange, memoryDate,
-  parseMemoryFacts, type MemoryChange, type MemoryFact,
+  countMemoryLines, dropMemoryFact, editMemoryFact, findMemoryFact, MEMORY_INDEX_LINE_CAP, MEMORY_REF_SEPARATOR, MEMORY_SEED_INTRO,
+  MEMORY_SOURCE_SEPARATOR, memoryChange, memoryDate, memoryFactRef, parseMemoryFacts, type MemoryChange, type MemoryFact,
 } from './memory-lines.js'
 import { quickAddMemoryChange } from './memory-quick-add.js'
 import { createMemoryRecord, type MemoryRecord } from './memory-record.js'
@@ -32,8 +32,53 @@ const SEARCH_LIMIT = 20
 export type MemoryKey = string
 export type MemoryPaths = { folder: string; file: string }
 
-export class MemoryProtected extends Error { constructor() { super('memory_protected') } }
+export class MemoryProtected extends Error {
+  readonly existingLines: readonly string[]
+  constructor(existingLines: readonly string[] = []) {
+    super('memory_protected')
+    this.existingLines = existingLines
+  }
+}
 export class MemoryCredentialRejected extends Error { constructor() { super('memory_credential_rejected') } }
+
+export interface RememberOptions {
+  /** Optional code pointer (`path` or `path#symbol`), appended as ` · ref: <ref>`. */
+  ref?: string
+  /** Optional existing non-protected fact text to atomically replace in MEMORY.md. */
+  replaces?: string
+  /** Host-assigned attribution label (e.g. `@worker (TASK-3)`), written after ` · from: `. */
+  source?: string | null
+}
+
+function withOptionalRef(fact: string, ref?: string): string {
+  const cleanFact = fact.trim()
+  const cleanRef = ref?.replace(/[\r\n\v\f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleanRef || cleanFact.includes(MEMORY_REF_SEPARATOR)) return cleanFact
+  return `${cleanFact}${MEMORY_REF_SEPARATOR}${cleanRef}`
+}
+
+function firstHeading(text: string): string | null {
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const match = /^#{1,3}\s+(.+)$/.exec(trimmed)
+    return match ? match[1].trim() : null
+  }
+  return null
+}
+
+function refMatchScore(query: string, line: string): number {
+  const { ref } = memoryFactRef(line)
+  if (!ref) return 0
+  const q = query.toLowerCase()
+  const pathLower = ref.path.toLowerCase()
+  const base = pathLower.split(/[\\/]/).pop() ?? pathLower
+  if (q.includes(pathLower) || (base.length >= 4 && q.includes(base))) return 0.75
+  if (ref.symbol && ref.symbol.length >= 3 && q.includes(ref.symbol.toLowerCase())) return 0.6
+  const segments = pathLower.split(/[\\/._-]+/).filter(s => s.length >= 3)
+  const matched = segments.filter(seg => q.includes(seg)).length
+  return matched > 0 ? Math.min(0.45, matched * 0.2) : 0
+}
 
 export function memoryKey(value: string): MemoryKey {
   return value === USER_MEMORY_KEY ? value : z.uuid().parse(value)
@@ -123,12 +168,16 @@ export class AutoMemory {
     return { stated, change }
   }
 
-  /** An agent's MemoryRemember: a dated line in MEMORY.md, or a detail in memory/<topic>.md. */
-  async remember(key: MemoryKey, sessionId: string, fact: string, topic?: string, ownerWords?: string) {
-    this.clean(fact)
+  /** An agent's MemoryRemember: a dated line in MEMORY.md (optionally replacing an older non-protected line),
+   *  or a detail in memory/<topic>.md (with an automatic index pointer in MEMORY.md if none exists). */
+  async remember(key: MemoryKey, sessionId: string, fact: string, topic?: string, ownerWords?: string, options?: RememberOptions) {
+    const fullFact = withOptionalRef(fact, options?.ref)
+    this.clean(fullFact)
+    const source = options?.source?.trim() || null
+    const replaces = options?.replaces?.trim() || undefined
     if (topic === undefined && ownerWords !== undefined) {
       // A line a tidy-up moved out in the last two weeks comes back only on the person's own words.
-      const line = `- ${this.today()} ${fact.replace(/\s+/g, ' ').trim()}`
+      const line = `- ${this.today()} ${fullFact.replace(/\s+/g, ' ').trim()}`
       const out = linesToKeepOut([line], await this.history(key).catch(() => []), ownerWords, this.now())
       // Kept out only once it is filed in the archive; a failed filing saves it as asked, so nothing is lost.
       if (out.length > 0) {
@@ -146,17 +195,35 @@ export class AutoMemory {
       if (!path || topic === 'archive') throw new Error('memory_topic_invalid')
       await this.ensure(key)
       await this.fs.makeDirectory(join(folder, 'memory'))
-      const line = `- ${this.today()} ${fact.replace(/\s+/g, ' ').trim()}`
+      const cleanSource = source ? `${MEMORY_SOURCE_SEPARATOR}${source.replace(/\s+/g, ' ')}` : ''
+      const line = `- ${this.today()} ${fullFact.replace(/\s+/g, ' ').trim()}${cleanSource}`
       if (!await appendMemoryFile(this.fs, path, topic, [line])) throw new Error('memory_kept_changing')
-      return { stated: false, change: { added: [], removed: [] } as MemoryChange, topic }
+      // Ensure MEMORY.md points to the topic file so future sessions discover it immediately.
+      const marker = `memory/${topic}.md`
+      const pointerChange = await this.change(key, { kind: 'agent', sessionId }, file => {
+        if (file.toLowerCase().includes(marker.toLowerCase())) return { added: [], removed: [] }
+        return quickAddMemoryChange(file, `Fact: 主题笔记（${topic}）：${marker}`, this.today(), source).change
+      })
+      return { stated: false, change: pointerChange, topic }
     }
     let stated = false
-    const change = await this.change(key, { kind: 'agent', sessionId }, file => {
-      const made = quickAddMemoryChange(file, fact, this.today())
+    let replaced = false
+    const change = await this.change(key, { kind: 'agent', sessionId }, (file, record) => {
+      if (replaces) {
+        const removed = [file, record ?? ''].flatMap(text => memoryChange(text, dropMemoryFact(text, replaces).text).removed)
+        const protectedLines = removed.filter(({ line }) => parseMemoryFacts(line).some(isProtectedMemoryFact)).map(({ line }) => line)
+        if (protectedLines.length > 0) throw new MemoryProtected([...new Set(protectedLines)])
+        const afterDrop = dropMemoryFact(file, replaces).text
+        const made = quickAddMemoryChange(afterDrop, fullFact, this.today(), source)
+        replaced = removed.length > 0
+        stated = made.stated && !replaced
+        return { added: made.change.added, removed }
+      }
+      const made = quickAddMemoryChange(file, fullFact, this.today(), source)
       stated = made.stated
       return made.change
     })
-    return { stated, change }
+    return { stated, change, ...(replaced ? { replaced: true } : {}) }
   }
 
   /** The person's edit of one fact; an empty text forgets it. */
@@ -176,7 +243,10 @@ export class AutoMemory {
     return this.record.change(key, this.paths(key).file, by, (file, record) => {
       const removed = [file, record ?? ''].flatMap(text => memoryChange(text, dropMemoryFact(text, fact).text).removed)
       // Checked on the lines the write would really drop, inside the queue, however the fact was spelled.
-      if (by.kind === 'agent' && removed.some(({ line }) => parseMemoryFacts(line).some(isProtectedMemoryFact))) throw new MemoryProtected()
+      if (by.kind === 'agent') {
+        const protectedLines = removed.filter(({ line }) => parseMemoryFacts(line).some(isProtectedMemoryFact)).map(({ line }) => line)
+        if (protectedLines.length > 0) throw new MemoryProtected([...new Set(protectedLines)])
+      }
       return { added: [], removed }
     })
   }
@@ -229,7 +299,10 @@ export class AutoMemory {
       ...months.filter(name => name.endsWith('.md') && MEMORY_JOURNAL_NAME.test(name.slice(0, -3)))
         .map(name => ({ topic: `${MEMORY_JOURNAL_PREFIX}${name.slice(0, -3)}`, path: join(dir, 'journal', name) })),
     ]
-    const topics = await Promise.all(entries.map(async entry => ({ ...entry, lines: countMemoryLines(await this.fs.readText(entry.path) ?? '') })))
+    const topics = await Promise.all(entries.map(async entry => {
+      const text = await this.fs.readText(entry.path) ?? ''
+      return { ...entry, lines: countMemoryLines(text), title: firstHeading(text) }
+    }))
     const rank = (topic: string) => topic + '.md' === MEMORY_ARCHIVE ? 2 : topic.startsWith(MEMORY_JOURNAL_PREFIX) ? 1 : 0
     return topics.sort((a, b) => rank(a.topic) - rank(b.topic)
       || (rank(a.topic) === 1 ? b.topic.localeCompare(a.topic) : a.topic.localeCompare(b.topic)))
@@ -242,16 +315,24 @@ export class AutoMemory {
     return text === null ? null : text.length > TOPIC_READ_LIMIT ? `${text.slice(0, TOPIC_READ_LIMIT)}\n…` : text
   }
 
-  /** Lines in MEMORY.md and memory/*.md that hold most of `query`'s words, best first. */
+  /** Lines in MEMORY.md and memory/*.md that match `query` by keywords, `ref:` code pointers, or topic names. */
   async search(key: MemoryKey, query: string) {
     const { text } = await this.read(key)
-    const files = [{ file: 'MEMORY.md', text }]
-    for (const { topic, path } of await this.topics(key)) files.push({ file: `memory/${topic}.md`, text: await this.fs.readText(path) ?? '' })
+    const files = [{ file: key === USER_MEMORY_KEY ? 'USER_MEMORY.md' : 'MEMORY.md', topic: '', text }]
+    if (key !== USER_MEMORY_KEY) {
+      for (const { topic, path } of await this.topics(key)) files.push({ file: `memory/${topic}.md`, topic, text: await this.fs.readText(path) ?? '' })
+    }
+    const queryLower = query.toLowerCase()
     const hits: { file: string; line: number; text: string; score: number }[] = []
-    for (const { file, text: body } of files) {
+    for (const { file, topic, text: body } of files) {
+      const topicBoost = topic && !topic.startsWith(MEMORY_JOURNAL_PREFIX) && topic !== 'archive' && queryLower.includes(topic.toLowerCase()) ? 0.2 : 0
       body.split(/\r?\n/).forEach((line, index) => {
-        const score = line.trim() ? lineCoverage(query, line) : 0
-        if (score > 0) hits.push({ file, line: index + 1, text: line.trim(), score })
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) return
+        const base = lineCoverage(query, trimmed)
+        const refScore = refMatchScore(query, trimmed)
+        const score = Math.max(base, refScore) + (base > 0 || refScore > 0 ? topicBoost : 0)
+        if (score > 0) hits.push({ file, line: index + 1, text: trimmed, score })
       })
     }
     return hits.sort((a, b) => b.score - a.score).slice(0, SEARCH_LIMIT)

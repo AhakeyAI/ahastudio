@@ -407,6 +407,8 @@ export function launchCodexPilot(options: {
     serverPath: string;
     env: Record<string, string>;
     requiredTool?: string | null;
+    /** Non-fatal MCP tool to warm up before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
+    warmTool?: string | null;
     approvedTools?: readonly string[];
     secrets?: readonly string[];
     /** Not required at startup and no change to Codex's own multi-agent defaults. */
@@ -440,6 +442,7 @@ export function launchCodexPilot(options: {
     ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
     options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
     options.diagnostics === true,
+    options.mcp?.warmTool ?? null,
   );
 }
 
@@ -488,6 +491,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   readonly exitConfirmed: Promise<void>;
   effectiveModel: string | null = null;
   effectiveEffort: string | null = null;
+  private _optionalMcpReady: boolean | undefined = undefined;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -497,6 +501,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     /** Aha MCP tool the thread must expose before it is usable; null for sessions without Aha MCP. */
     private readonly requiredMcpTool: string | null = 'report_done',
     private readonly diagnostics = false,
+    /** Non-fatal Aha MCP tool warmed up in `open()` so Codex never caches an empty catalog before Turn 1. */
+    private readonly warmMcpTool: string | null = null,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -556,6 +562,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
   get latestTurnKey(): string | null { return this.outputTurnKey; }
+  get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
   async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
@@ -596,17 +603,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       // The resumed thread's running token total is unknown until Codex reports it.
       if (resumeSessionId) this.tokenTotal = null;
       this.threadId = id;
-      if (!this.requiredMcpTool) return id;
-      // Codex may cache an empty MCP catalog prepared before the first turn.
-      const inventory = object(await this.request('mcpServerStatus/list', {
-        threadId: id, serverName: 'aha', detail: 'toolsAndAuthOnly',
-      }));
-      const servers: unknown[] = Array.isArray(inventory.data) ? inventory.data : [];
-      const aha = servers.map(object).find((server) => server.name === 'aha');
-      const tools = Object.values(object(aha?.tools)).map(object);
-      const required = this.requiredMcpTool;
-      if (!tools.some((tool) => tool.name === required || tool.name === `mcp__aha__${required}`)) {
-        throw new Error(`Aha MCP did not expose ${required} to the Codex thread`);
+      if (this.requiredMcpTool) {
+        // Codex may cache an empty MCP catalog prepared before the first turn.
+        const found = await this.checkAhaMcpTool(id, this.requiredMcpTool);
+        if (!found) throw new Error(`Aha MCP did not expose ${this.requiredMcpTool} to the Codex thread`);
+      } else if (this.warmMcpTool) {
+        this._optionalMcpReady = await this.warmOptionalAhaMcp(id, this.warmMcpTool);
       }
       return id;
     } catch (error) {
@@ -620,6 +622,35 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       if (picked) this.requestedPermission = picked;
       this.emitPermissionState();
     }
+  }
+
+  private async checkAhaMcpTool(threadId: string, toolName: string, timeoutMs?: number): Promise<boolean> {
+    const inventory = object(await this.request('mcpServerStatus/list', {
+      threadId, serverName: 'aha', detail: 'toolsAndAuthOnly',
+    }, timeoutMs));
+    const servers: unknown[] = Array.isArray(inventory.data) ? inventory.data : [];
+    const aha = servers.map(object).find((server) => server.name === 'aha');
+    const tools = Object.values(object(aha?.tools)).map(object);
+    return tools.some((tool) => tool.name === toolName || tool.name === `mcp__aha__${toolName}`);
+  }
+
+  /** Non-fatal bounded warmup so optional Aha MCP (project memory) is listed before Turn 1. */
+  private async warmOptionalAhaMcp(threadId: string, toolName: string, budgetMs = 4_000): Promise<boolean> {
+    const deadline = Date.now() + budgetMs;
+    while (this.alive) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        if (await this.checkAhaMcpTool(threadId, toolName, Math.min(remaining, 3_000))) return true;
+      } catch (error) {
+        console.warn('[codex] optional Aha MCP warmup skipped:', error instanceof Error ? error.message : String(error));
+        return false;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, left)));
+    }
+    return false;
   }
 
   private clamp(state: AgentPermissionState) {
@@ -1122,6 +1153,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       if (item.type === 'mcpToolCall') {
         const error = string(object(item.error).message);
         this.append(`\n[MCP ${string(item.server) ?? ''}/${string(item.tool) ?? ''}: ${string(item.status) ?? 'finished'}${error ? ': ' + error : ''}]\n`);
+      }
+      if (item.type === 'contextCompaction') {
+        try { this.events.onContextCompacted?.(); } catch { /* ignore listener errors */ }
       }
     }
     if (method === 'thread/tokenUsage/updated') {

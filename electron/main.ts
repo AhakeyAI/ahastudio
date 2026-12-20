@@ -646,9 +646,9 @@ async function startApp() {
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
   const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
-  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }] = await Promise.all([
+  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }, { buildMemoryProtocol }] = await Promise.all([
     import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
-    import('./project-brain/memory-turn-end.js'),
+    import('./project-brain/memory-turn-end.js'), import('./agent-runtime/brain-prompt.js'),
   ]);
   let memoryTurnSince: (key: string) => number | null = () => null;
   const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets(), turnSince: (key) => memoryTurnSince(key) });
@@ -841,9 +841,11 @@ async function startApp() {
       return turn?.origin === 'person' ? turn.prompt : undefined;
     },
     noted: (sessionId, note) => agentSessions.noteMemoryUpdate(sessionId, note),
+    subAgentNoted: (session, note) => { if (session.agentId) workstreamService?.noteAgentMemoryUpdate(session.agentId, note); },
     changed: (key) => notifyMemoryChanged(key),
   }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
+  brainPrompt.recall = brain.prompt.recall;
   brainPrompt.reset = brain.prompt.reset;
   brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
@@ -894,8 +896,8 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      // Memory is optional: a missing tool never blocks a plain conversation.
-      requiredTool: null, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      // Memory is optional: a missing tool never blocks a plain conversation, but warm it briefly before Turn 1.
+      requiredTool: null, warmTool: MEMORY_READ, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -916,8 +918,8 @@ async function startApp() {
           return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (brainMcp) {
-          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
-          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets, optional: true } });
+          const { serverPath, env: mcpEnv, requiredTool, warmTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, warmTool, approvedTools, secrets, optional: true } });
         }
         return launchCodexPilot({ cwd, events, ...userEnv });
       },
@@ -933,8 +935,8 @@ async function startApp() {
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         if (options?.brainMcp) {
-          const { command, args, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
-          return { command, args, env, requiredTool, approvedTools, secrets };
+          const { command, args, env, requiredTool, warmTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return { command, args, env, requiredTool, warmTool, approvedTools, secrets };
         }
         throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
       },
@@ -979,6 +981,7 @@ async function startApp() {
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
+          memoryEnabled: memoryEnabled(),
         });
       },
     } : {}),
@@ -988,6 +991,7 @@ async function startApp() {
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
     brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
+    brainInstructions: () => buildMemoryProtocol('direct'),
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1263,7 +1267,7 @@ async function startApp() {
   agentSessionsIpcRef = agentSessionsIpc;
   const [
     { registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP },
-    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose }, { MemorySalvage }, { hostOwnerNames },
+    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose, askUserTidySupplements }, { MemorySalvage }, { hostOwnerNames },
   ] = await Promise.all([
     import('./ipc/project-brain.js'),
     import('./project-brain/tidy-up-runner.js'),
@@ -1374,6 +1378,21 @@ async function startApp() {
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
       sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
+      supplements: async (projectKey, fromMs) => {
+        if (!workstreamStore) return [];
+        const extras: import('./project-brain/tidy-up-chats.js').TidyUpSupplement[] = [];
+        for (const ws of workstreamStore.listWorkstreams()) {
+          if (ws.status === 'archived') continue;
+          let matches = false;
+          for (const repo of ws.repos) {
+            if (await memoryProjects.bind(repo.rootPath, false).catch(() => null) === projectKey) { matches = true; break; }
+          }
+          if (!matches) continue;
+          const page = await workstreamStore.askPage(ws.id, { status: 'answered', limit: 50 }).catch(() => null);
+          if (page?.items.length) extras.push(...askUserTidySupplements(ws, page.items, fromMs));
+        }
+        return extras;
+      },
     }, key, since),
     run: async (prompt, signal) => {
       const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);

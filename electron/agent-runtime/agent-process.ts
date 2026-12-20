@@ -25,6 +25,8 @@ export interface AgentEventHooks<R extends ProcessRuntime> {
   onTurnCompleted: (rt: R, turnKey: string, result: AgentTurnResult) => void;
   /** An approval or question from a live runtime (a stopped one is declined without asking). */
   onRequest: (rt: R, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
+  /** The provider compacted the agent's context window (so memory can be re-injected on the next turn). */
+  onContextCompacted?: (rt: R) => void;
   /** The transport ended without a host stop: the fence already holds the slot until the OS exit. */
   onLost: (rt: R, reason: string) => void;
 }
@@ -56,6 +58,10 @@ export function wireAgentEvents<R extends ProcessRuntime>(
     onRequest: (_turnKey, request) => {
       const rt = live();
       return rt ? hooks.onRequest(rt, request) : Promise.resolve({ decision: 'decline' as const, reason: 'agent stopped' });
+    },
+    onContextCompacted: () => {
+      const rt = live();
+      if (rt) hooks.onContextCompacted?.(rt);
     },
     onExit: (reason) => {
       const rt = current();

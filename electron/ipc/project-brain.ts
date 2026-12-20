@@ -114,6 +114,13 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
     const key = await keyOf(t, s)
     const rows = await deps.memory.history(key)
     const names = new Map(deps.sessions.list().map(info => [info.id, info.title ?? null]))
+    for (const ws of ctx.workstreamService?.store.listWorkstreams() ?? []) {
+      for (const agent of ctx.workstreamService!.store.listAgents(ws.id)) {
+        if (!names.has(agent.id)) {
+          names.set(agent.id, `@${agent.handle}${agent.taskId ? ` (${agent.taskId})` : ''}`)
+        }
+      }
+    }
     return { rows: rows.map(row => ({ ...row, chat: 'sessionId' in row.by ? names.get(row.by.sessionId) ?? null : null })) }
   })
   handle('memory:quick-add', schemas.quickAdd, async ({ target: t, scope: s, fact: text, dated }) => {

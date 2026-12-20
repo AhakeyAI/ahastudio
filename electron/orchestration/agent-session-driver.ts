@@ -162,6 +162,8 @@ export interface AgentSessionEvents {
   onTimeline?: (turnKey: string, event: WorkerTimelineEvent) => void;
   /** The conversation's current context-window occupancy changed (see `ContextUsageSample`). */
   onContextUsage?: (sample: ContextUsageSample) => void;
+  /** Emitted when the provider compacted the conversation's context window (manual or automatic). */
+  onContextCompacted?: () => void;
   /** Emitted when the provider updates or clears the thread's goal. */
   onGoalChanged?: (goal: AgentSessionGoal | null) => void;
   /** The driver's requested / effective / running permission changed (picks, fallbacks, reports). */
@@ -221,6 +223,8 @@ export interface AgentSessionDriver {
   /** Model and reasoning effort the provider reported for the conversation, once `open` resolved. */
   readonly effectiveModel?: string | null;
   readonly effectiveEffort?: string | null;
+  /** When launched with an optional Aha MCP server (e.g. project memory), whether it became ready during `open`. */
+  readonly optionalMcpReady?: boolean;
   readonly latestTurnKey: string | null;
 
   /**

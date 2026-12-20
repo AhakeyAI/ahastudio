@@ -10,7 +10,7 @@ import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
-import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
+import type { WorkerTimelineChange, WorkerTimelineMemoryNote, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { AskUserQueue } from './ask-user-queue.js';
@@ -1922,7 +1922,15 @@ export class WorkstreamService {
         text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。`,
       });
     }
-    return { task: updated };
+    let brainNote: string | undefined;
+    if (this.deps.brainPrompt && updated.status !== current.status) {
+      if (updated.status === 'done' && caller.role === 'orchestrator') {
+        brainNote = '任务已完成。如果本次产生了值得跨会话复用的架构决策、规则偏好或高代价教训（尚无记录），请顺手用 MemoryRemember 记一条；没有则略过。';
+      } else if (updated.status === 'in_review' && caller.role === 'task-agent') {
+        brainNote = '任务已进入评审。如果实现或排查中踩到了值得跨任务复用的隐蔽坑或代码约束（已验证），可用 MemoryRemember 记一条 Lesson/Fact（可附 ref）；不要记进度。';
+      }
+    }
+    return brainNote ? { task: updated, brainNote } : { task: updated };
   }
 
   // AskUser (non-blocking, I7) --------------------------------------------------------------------
@@ -1980,6 +1988,11 @@ export class WorkstreamService {
     return { ...result, pending: result.pending.filter((p) => p.askedByAgentId === caller.agentId) };
   }
 
+  /** Records a project-memory update receipt on a Workstream sub-agent's active timeline turn. */
+  noteAgentMemoryUpdate(agentId: string, note: WorkerTimelineMemoryNote): void {
+    this.runner.noteMemoryUpdate(agentId, note);
+  }
+
   /** The person answered an AskUser card: recorded, then routed to whoever asked (P0). */
   answerAskUser(workstreamId: string, askId: string, answers: AskUserAnswers): Record<string, unknown> {
     const item = this.askUser.answer(workstreamId, askId, answers);
@@ -1987,9 +2000,10 @@ export class WorkstreamService {
       const a = item.answers?.[i];
       return `${q.header}：${[...(a?.selectedLabels ?? []), a?.customText].filter(Boolean).join('、')}`;
     });
+    const memoryHint = this.deps.brainPrompt ? '（若此答复属于长期规则、偏好或架构决策而非一次性选择，请顺手用 MemoryRemember 记一条）' : '';
     const routed = this.routeAskUserOutcome(workstreamId, item, {
       priority: 'P0', kind: 'ask-user-answer', verb: '答复',
-      text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}`,
+      text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}${memoryHint}`,
     });
     return { item, ...routed };
   }

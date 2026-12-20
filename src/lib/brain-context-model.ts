@@ -1,6 +1,6 @@
 import type { SessionBrainContext } from '../types';
 
-export interface BrainContextRow { id: string; title: string; note: string }
+export interface BrainContextRow { id: string; title: string; note: string; lines: string[] }
 export interface BrainContextView {
   label: string;
   tooltip: string;
@@ -14,6 +14,7 @@ export function brainContextView(context: SessionBrainContext | null | undefined
     id: item.id,
     title: item.title,
     note: item.note ?? '',
+    lines: item.lines ?? [],
   }));
   const summary = included.map((item) => (item.note ? `${item.title}（${item.note}）` : item.title)).join('、');
   return {

@@ -46,6 +46,8 @@ export interface AhaMcpServerSpec {
   env: Record<string, string>;
   /** Tool that must appear in the MCP server before opening (Claude); `null` disables the check. */
   requiredTool?: string | null;
+  /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
+  warmTool?: string | null;
   /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
   approvedTools?: readonly string[];
   /** Additional secret values to redact from driver output, timeline, and errors (merged with `ahaMcpSecrets(env)`). */
@@ -123,6 +125,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
         ahaMcp: {
           role,
           ...(effectiveRequiredTool ? { requiredTool: effectiveRequiredTool } : {}),
+          ...(!effectiveRequiredTool && mcp.warmTool ? { warmTool: mcp.warmTool } : {}),
           ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
           ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
         },

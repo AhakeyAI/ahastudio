@@ -34,6 +34,8 @@ import {
   WorkerTimeline,
   type WorkerTimelineChange,
   type WorkerTimelineEvent,
+  type WorkerTimelineMemoryNote,
+  type WorkerTimelineNoticeItem,
   type WorkerTimelineSnapshot,
 } from '../orchestration/worker-timeline.js';
 import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';
@@ -43,7 +45,7 @@ import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetw
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
 import { deliverSteer, HostTimeoutError, resolveSteerTurn, startTurnClassified, withHostTimeout } from '../agent-runtime/turn-delivery.js';
-import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import { buildMemoryProtocol, loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { AgentAdmission } from '../agent-runtime/admission.js';
@@ -330,6 +332,8 @@ interface AgentRuntime {
   /** The turn the host asked the provider to interrupt (InterruptAgent or the person). */
   interruptedTurn?: string | null;
   needsPreamble: boolean;
+  /** Provider compacted context: reload memory briefing on the next turn without resending the preamble. */
+  needsMemoryRefresh?: boolean;
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
   network: boolean;
@@ -942,10 +946,14 @@ export class WorkstreamAgentRunner {
       }
       rt.auditStart = await readTurnGitSnapshot(agent.cwd);
       const exposure: BrainDelivery = {};
-      if (!rt.needsPreamble) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
-      const memory = rt.needsPreamble && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
+      const canWriteMemory = agent.role === 'task-agent';
+      const loadFreshMemory = rt.needsPreamble || rt.needsMemoryRefresh === true;
+      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
+      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
         target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
-        text: queue.messages.map(m => m.text).join('\n').slice(0, 2048), budget: { kind: 'first' }, hasQuery: true,
+        text: queue.messages.map(m => m.text).join('\n').slice(0, 2048),
+        budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+        hasQuery: true, canWrite: canWriteMemory,
       }) : '';
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
@@ -1027,14 +1035,16 @@ export class WorkstreamAgentRunner {
         const joined = messages.length === 1 ? messages[0]!.text : messages.map((m, i) => `(${i + 1}) ${m.text}`).join('\n\n');
         handoffBrief = brief?.text;
         const body = handoffBrief ? `${handoffBrief}\n\n---\n\n${joined}` : joined;
-        prompt = rt.needsPreamble ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}` : body;
+        prompt = rt.needsPreamble
+          ? `${this.preamble(latestWorkstream, latestAgent, policy)}\n\n${memory ?? ''}${body}`
+          : `${memory ?? ''}${body}`;
         rt.reported = false;
         rt.turnKey = turnKey;
         rt.activeTurnId = null;
         rt.lastActivity = this.now();
         this.bumpTimeline(agentId, 'turn delivered');
         this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
-        correction = rt.needsPreamble ? undefined : this.deps.brainPrompt?.correction?.(agentId);
+        correction = loadFreshMemory ? undefined : this.deps.brainPrompt?.correction?.(agentId, { hasQuery: true, canWrite: canWriteMemory });
         settle = exposure.begin?.();
       } catch (error) {
         // Nothing reached the provider: the intent is canceled (never "unknown") and the messages stay queued.
@@ -1073,6 +1083,7 @@ export class WorkstreamAgentRunner {
         this.clearRetry(agentId);
         correction?.accepted();
         rt.needsPreamble = false;
+        rt.needsMemoryRefresh = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
         // A fast driver can complete before startTurn resolves. Its first confirm then
         // preceded settlement, and its pump may have found this dispatch still in flight.
@@ -1169,6 +1180,10 @@ export class WorkstreamAgentRunner {
       },
       onTurnCompleted: (current, turnKey, result) => this.onTurnCompleted(agent.id, current, turnKey, result),
       onRequest: (_live, request) => this.onRequest(workstream.id, agent.id, request),
+      onContextCompacted: (live) => {
+        this.deps.brainPrompt?.reset?.(agent.id);
+        live.needsMemoryRefresh = true;
+      },
       onLost: (current, reason) => this.onDriverLost(agent.id, current, reason),
     });
     const driverPolicy = driverPolicyFor(agent.cliId, policy);
@@ -2114,6 +2129,27 @@ export class WorkstreamAgentRunner {
     return stopped;
   }
 
+  /** Records a collapsed project-memory update receipt on a sub-agent's active turn timeline. */
+  noteMemoryUpdate(agentId: string, note: WorkerTimelineMemoryNote): void {
+    const timeline = this.workerTimelines.get(agentId);
+    const turn = timeline?.activeTurn;
+    if (!timeline || !turn) return;
+    const noticeId = `memory:${turn.key}`;
+    const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
+    const merged: WorkerTimelineMemoryNote = {
+      added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
+      removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
+      topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+    };
+    const parts = [
+      merged.added.length && `新增 ${merged.added.length} 条`,
+      merged.removed.length && `移出 ${merged.removed.length} 条`,
+      merged.topics.length && `${merged.topics.length} 个主题文件`,
+    ].filter(Boolean);
+    timeline.noticeOnTurn(turn.key, { id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+    this.bumpTimeline(agentId, 'memory updated');
+  }
+
   private async sweepDormancy(): Promise<void> {
     await this.stopIdleAgents().catch(() => undefined);
     this.sweepStalled();
@@ -2153,7 +2189,7 @@ export class WorkstreamAgentRunner {
  */
 export function buildWorkstreamOrchestratorInstructions(
   workstream: Workstream,
-  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string } = {},
+  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean } = {},
 ): string {
   const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath} (target ${r.defaultBranch})`);
   const open = (opts.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').slice(0, 20)
@@ -2167,7 +2203,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, RequestAttention, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, RequestAttention, SpaceDoc, StartTaskSwarm, MemoryRead, MemoryRemember, MemoryForget; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
@@ -2197,6 +2233,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '- Host notices that wake you: `[silent]` / `[failed]` (a sub-agent turn ended without a report, or with an error), `[exited]` (outcome unknown), `[stalled]` (a running turn produced nothing for a while, or a delivery did not hand its turn over: read its transcript before interrupting; the host never stops it), `[waiting-approval]` (a sub-agent has waited long for an approval only the person can give: remind the person, you cannot answer it) and `[overlap]` (two writers changed the same files: settle who owns them before merging).',
     '- When you coordinate several nested Swarms at once, pass `swarmId` to swarm / post_message / read_board / board_wait.',
     '- Git delivery (D7.1) follows the person\'s delivery ceiling for this Workstream (keep-changes for Workstreams saved before it existed). The host never merges into the main checkout, never verifies or reviews for you, and pushes only through GitPush within the allowed remotes and branches. Under keep-changes agents leave their changes in their own worktree and branch and the person reviews and merges them in the Changes / Worktrees tabs. With local-commit or higher, task agents commit with GitCommit; you compare branches with GitMergePreview(sources) and integrate them with GitMerge(prepare → merge one source at a time) in a host-owned aha/integration/<id> worktree. On a conflict, SpawnAgent(integration=true) a temporary agent to resolve it, ArchiveAgent it, then GitMerge(continue, resolvedFiles) or abort. finalize (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target; GitCleanup removes finished worktrees only when proven safe. A paused or person-taken-over integration waits for the person. Ask a reviewer agent for a review only when the person wants one.',
+    ...(opts.memoryEnabled !== false ? ['', buildMemoryProtocol('orchestrator')] : []),
     ...setupNotesSection(opts.setupNotes),
   ].join('\n');
 }
@@ -2247,6 +2284,10 @@ export function buildTaskAgentPreamble(
     policy === 'full-auto'
       ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and shell Git commands (commit, merge, push and similar) are refused and cannot be granted; managed commits and pushes go only through GitCommit / GitPush.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
+    '',
+    listener
+      ? 'Project memory (read-only): use `MemoryRead` to consult `MEMORY.md`, `memory/<topic>.md`, and `memory/journal/YYYY-MM` when relevant; report lasting findings to `@orchestrator` via `SendMessage`.'
+      : buildMemoryProtocol('task-agent'),
     ...setupNotesSection(setupNotes),
   ].join('\n');
 }
