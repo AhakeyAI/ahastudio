@@ -818,6 +818,32 @@ export interface AppInfo {
   os: string;
 }
 
+/** A render error caught by an error boundary; redacted and rate-limited by the main process. */
+export interface RendererErrorReport {
+  boundaryId: string;
+  name?: string;
+  message: string;
+  stack?: string;
+  componentStack?: string;
+  url?: string;
+}
+
+/** Set once the Profile's storage worker failed; writes fail until the app restarts. */
+export interface PersistenceFatalState {
+  at: number;
+  code: string;
+  message: string;
+}
+
+export interface DiagnosticsApi {
+  reportRendererError: (report: RendererErrorReport) => Promise<{ ok: boolean; logged?: boolean; error?: string }>;
+  /** Asks for a folder, writes a redacted bundle and reveals it. */
+  exportBundle: () => Promise<{ ok: true; dir: string } | { ok: false; error: string; cancelled?: boolean }>;
+  openLogsDir: () => Promise<{ ok: true; dir: string } | { ok: false; error: string }>;
+  persistenceState: () => Promise<PersistenceFatalState | null>;
+  onPersistenceFatal: (cb: (state: PersistenceFatalState) => void) => () => void;
+}
+
 export interface VibeMeetApi {
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
   memory?: MemoryApi;
@@ -904,6 +930,8 @@ export interface VibeMeetApi {
 
   appVersion: () => Promise<string>;
   appInfo?: () => Promise<AppInfo>;
+  /** Runtime logs, renderer error reports and the redacted diagnostics bundle. */
+  diagnostics?: DiagnosticsApi;
   appUpdate?: AppUpdateApi;
   readClipboard?: () => Promise<{ text: string; hasImage: boolean }>;
   writeClipboardText?: (text: string) => Promise<void>;

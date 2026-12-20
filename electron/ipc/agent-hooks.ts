@@ -3,6 +3,7 @@ import { watch, type FSWatcher } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { z } from 'zod';
 import { AGENT_HOOK_CLI_IDS, AgentHookInstaller } from '../agent/agent-hook-installer.js';
+import { runtimeLog } from '../diagnostics/runtime-logger.js';
 
 const cliSchema = z.object({ cliId: z.enum(AGENT_HOOK_CLI_IDS) }).strict();
 
@@ -23,12 +24,16 @@ export function registerAgentHooksIpc(installer = new AgentHookInstaller()): { d
         installer.refreshRelayIfInstalled();
       }
     });
-    watcher.on('error', () => {
-      /* ignore watcher errors when directory is unavailable or inside asar */
+    const current = watcher;
+    current.on('error', (error) => {
+      // The directory went away or sits inside asar: stop watching; status calls still refresh the relay.
+      runtimeLog.warn('agent-hooks', 'hook source watcher failed and was closed', error);
+      try { current.close(); } catch { /* already closed */ }
+      if (watcher === current) watcher = null;
     });
     watcher.unref?.();
-  } catch {
-    /* ignore when source directory cannot be watched */
+  } catch (error) {
+    runtimeLog.debug('agent-hooks', 'hook source directory cannot be watched', error);
   }
 
   ipcMain.handle('agent-hooks:status', () => {

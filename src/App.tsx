@@ -7,6 +7,7 @@ import { onboardingClient } from './lib/onboarding-client';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
+import { RecoverableErrorBoundary } from './components/RecoverableErrorBoundary';
 import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
 import { formatShortcut, Tooltip, TooltipContent, TooltipTrigger } from './components/ui';
 import { composerTargets } from './lib/composer-targets';
@@ -364,6 +365,7 @@ export function App() {
         onCloseOverlay={closeSettings}
         quickStart={quickStart}
         overlay={settingsSection ? (
+          <RecoverableErrorBoundary boundaryId="embedded-settings" resetKey={settingsSection} title="设置页面出现了问题" className="is-fill">
           <EmbeddedSettingsView
             section={settingsSection}
             onSectionChange={setSettingsSection}
@@ -373,6 +375,7 @@ export function App() {
             onOpenQuickStart={openQuickStart}
             {...(quickStartOpen ? { backLabel: '返回快速开始' } : {})}
           />
+          </RecoverableErrorBoundary>
         ) : null}
       />
     </>

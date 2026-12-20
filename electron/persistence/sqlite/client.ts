@@ -2,6 +2,7 @@ import { startSearch, type SearchOptions, type SearchPort } from './search-clien
 export type { SearchPort, StorageUsage, SearchResult } from './search-client.js';
 import { Worker } from 'node:worker_threads';
 import { StorageError } from './errors.js';
+import { runtimeLog } from '../../diagnostics/runtime-logger.js';
 import type { Command } from './worker.js';
 import type { Profile } from './profile.js';
 import type { AppCall, AppState } from './app-state.js';
@@ -93,21 +94,69 @@ export async function rollbackUpgrade(directory: string, options: { closeTimeout
   }
 }
 
+export const REQUEST_TIMEOUTS = {
+  /** Ordinary reads and writes. */
+  default: 30_000,
+  /** Online snapshots and startup recovery passes over the whole database. */
+  long: 120_000,
+  /** Opening may run a verified restore or a schema upgrade. */
+  open: 10 * 60_000,
+} as const;
+
+export interface OpenProfileOptions {
+  /** Per-request timeouts (ms); tests shorten them. `close` keeps its own deadline. */
+  timeouts?: Partial<Record<keyof typeof REQUEST_TIMEOUTS, number>>;
+  /** Test seam: a worker speaking the same protocol. */
+  worker?: () => Worker;
+}
+
+const LONG_METHODS = /^(?:recover|sweep|prune)/;
+
+function requestTimeout(cmd: Command, timeouts: Record<keyof typeof REQUEST_TIMEOUTS, number>): number | null {
+  switch (cmd.type) {
+    case 'close': return null;
+    case 'open': return timeouts.open;
+    case 'snapshot': case 'snapshotReferences': return timeouts.long;
+    case 'application': case 'runtime': case 'orchestration':
+      return LONG_METHODS.test(String(cmd.call.method)) ? timeouts.long : timeouts.default;
+    default: return timeouts.default;
+  }
+}
+
 /** Main-process API. No SQL or arbitrary callbacks cross the worker boundary. */
-export async function openProfile(directory: string, restoreFrom?: string) {
-  const worker = new Worker(new URL('./worker.js', import.meta.url));
+export async function openProfile(directory: string, restoreFrom?: string, options: OpenProfileOptions = {}) {
+  const worker = options.worker?.() ?? new Worker(new URL('./worker.js', import.meta.url));
+  const timeouts = { ...REQUEST_TIMEOUTS, ...options.timeouts };
   const unavailable = new Map<Domain, 'transient' | 'corrupt'>();
-  const pending = new Map<number, { type: Command['type']; access?: Access; resolve(value: unknown): void; reject(error: Error): void }>();
+  const pending = new Map<number, {
+    type: Command['type']; access?: Access; timer?: NodeJS.Timeout; resolve(value: unknown): void; reject(error: Error): void;
+  }>();
   let search: SearchPort | undefined;
   let onWait: ((type: Command['type'], ms: number) => void) | undefined;
   let next = 0;
   let failure: Error | undefined;
   let closing: Promise<void> | undefined;
+  const fatalListeners = new Set<(error: Error) => void>();
+  let fatalNotified = false;
   function fail(err: Error) {
     void search?.close();
+    const first = !failure;
     failure ??= err;
-    for (const request of pending.values()) request.reject(failure);
+    for (const request of pending.values()) {
+      if (request.timer) clearTimeout(request.timer);
+      request.reject(failure);
+    }
     pending.clear();
+    // An exit the app asked for is not a failure anyone needs to hear about.
+    if (first && !closing) notifyFatal(failure);
+  }
+  function notifyFatal(error: Error) {
+    if (fatalNotified) return;
+    fatalNotified = true;
+    runtimeLog.error('sqlite', 'SQLite worker failed; storage is unavailable until restart', error);
+    for (const listener of fatalListeners) {
+      try { listener(error); } catch { /* a listener must not break failure handling */ }
+    }
   }
   worker.on('error', err => fail(new StorageError('INTERNAL', err.message)));
   const exited = new Promise<void>(resolve => worker.once('exit', code => {
@@ -119,6 +168,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
   worker.on('message', ({ id, value, error, waitMs }) => {
     const request = pending.get(id);
     pending.delete(id);
+    if (request?.timer) clearTimeout(request.timer);
     if (request?.access) {
       const { domain, write } = request.access;
       const paused = unavailable.size > 0;
@@ -137,9 +187,18 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     if (failure || (closing && cmd.type !== 'close')) return Promise.reject(failure ?? new StorageError('CLOSED', 'Profile closing'));
     return new Promise((resolve, reject) => {
       const id = ++next;
-      pending.set(id, { type: cmd.type, access: authorityAccess(cmd), resolve: value => resolve(value as T), reject });
+      const limit = requestTimeout(cmd, timeouts);
+      const timer = limit === null ? undefined : setTimeout(() => {
+        if (!pending.delete(id)) return;
+        const method = 'call' in cmd ? `${cmd.type}.${String(cmd.call.method)}` : cmd.type;
+        runtimeLog.warn('sqlite', `SQLite request ${method} timed out after ${limit}ms`, { pending: pending.size });
+        // The worker may still finish it; its late answer is ignored and the caller sees an unknown outcome.
+        reject(new StorageError('TIMEOUT', `SQLite request ${method} timed out after ${limit}ms`));
+      }, limit);
+      timer?.unref?.();
+      pending.set(id, { type: cmd.type, access: authorityAccess(cmd), timer, resolve: value => resolve(value as T), reject });
       try { worker.postMessage({ id, cmd, sent: onWait ? performance.now() : undefined }); }
-      catch (err) { pending.delete(id); reject(err); }
+      catch (err) { pending.delete(id); if (timer) clearTimeout(timer); reject(err); }
     });
   }
   function close(timeoutMs = 10_000) {
@@ -230,6 +289,12 @@ export async function openProfile(directory: string, restoreFrom?: string) {
     return {
       ...info, close, appState, history, orchestration,
       observeQueue(listener?: typeof onWait) { onWait = listener; },
+      /** Called once if the worker dies or errors while the Profile is open (not on a requested close). */
+      onFatalFailure(listener: (error: Error) => void): () => void {
+        fatalListeners.add(listener);
+        if (fatalNotified && failure) queueMicrotask(() => { try { listener(failure!); } catch { /* ignore */ } });
+        return () => { fatalListeners.delete(listener); };
+      },
       startSearch(options: Partial<Omit<SearchOptions, 'root' | 'profile'>> = {}) {
         if (closing || failure || info.readOnly) throw new StorageError('READ_ONLY', 'Profile unavailable');
         if (!search) {

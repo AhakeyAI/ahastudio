@@ -343,6 +343,142 @@
 
 .orchestration-persistence-banner button:hover { background: var(--bg-hover); }
 
+.orchestration-persistence-banner--storage_failed {
+  border-color: color-mix(in srgb, var(--status-danger) 50%, transparent);
+  background: color-mix(in srgb, var(--status-danger-soft) 95%, transparent);
+}
+
+.orchestration-persistence-banner .orchestration-persistence-banner-action {
+  width: auto;
+  height: auto;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/* ----- Error boundaries (region fallback + whole-window fallback) ----- */
+.recoverable-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  margin: 12px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--status-danger) 35%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-soft);
+  color: var(--ink-primary);
+  overflow: auto;
+}
+
+.recoverable-error.is-fill { flex: 1; align-self: flex-start; }
+
+.recoverable-error-title {
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.recoverable-error-message {
+  color: var(--ink-primary);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-meta);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.recoverable-error-hint {
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+}
+
+.recoverable-error-actions,
+.app-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.recoverable-error-button {
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: var(--fs-meta);
+  cursor: pointer;
+}
+
+.recoverable-error-button:hover:not(:disabled) { background: var(--bg-hover); }
+
+.recoverable-error-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.recoverable-error-button.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.recoverable-error-button.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+
+.recoverable-error-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.app-error-screen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  padding: 40px;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.app-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 520px;
+  padding: 24px 28px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.app-error-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 20px;
+}
+
+.app-error-message {
+  margin: 0;
+  color: var(--status-danger);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-meta);
+  overflow-wrap: anywhere;
+}
+
+.app-error-hint {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  line-height: 1.6;
+}
+
 /* ----- Application update floating banner ----- */
 .app-update-banner-stack {
   position: fixed;

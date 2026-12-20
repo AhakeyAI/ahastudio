@@ -492,3 +492,44 @@ test('Workstream MCP tools and permissions must be declared together and have th
   writeFileSync(permissions, 'export const WORKSTREAM_TOOL_NAMES = dynamicNames();');
   assert.equal(check().ok, false);
 });
+
+test('architecture check keeps electron/diagnostics headless and bounds synchronous child processes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-diag-arch-check-'));
+  try {
+    mkdirSync(join(dir, 'electron', 'diagnostics'), { recursive: true });
+    mkdirSync(join(dir, 'electron', 'ipc'), { recursive: true });
+    writeFileSync(
+      join(dir, 'electron', 'diagnostics', 'bad-logger.ts'),
+      `import { crashReporter } from 'electron';\nimport { registerDiagnosticsIpc } from '../ipc/diagnostics.js';\nexport const x = [crashReporter, registerDiagnosticsIpc];\n`,
+    );
+    writeFileSync(join(dir, 'electron', 'diagnostics', 'ok-logger.ts'), `import { appendFileSync } from 'node:fs';\nexport const y = appendFileSync;\n`);
+    writeFileSync(join(dir, 'electron', 'ipc', 'diagnostics.ts'), `export function registerDiagnosticsIpc() {}\n`);
+    writeFileSync(
+      join(dir, 'electron', 'probe.ts'),
+      [
+        `import { execSync, spawnSync as run, execFileSync } from 'node:child_process';`,
+        `import * as cp from 'child_process';`,
+        `const opts = { timeout: 1000 };`,
+        `execSync('git status');`,
+        `run('git', ['status'], { encoding: 'utf8' });`,
+        `cp.execFileSync('git', ['status'], opts);`,
+        `execFileSync('git', ['status'], { stdio: 'ignore', timeout: 3000 });`,
+        `run('git', { timeout: 5000 });`,
+        `cp.spawnSync('git', ['status'], { 'timeout': 2000, windowsHide: true });`,
+      ].join('\n'),
+    );
+    const result = checkArchitecture({ repoRoot: dir, trackedFiles: [] });
+    const diag = result.violations.filter((v) => v.includes('electron/diagnostics/'));
+    assert.ok(diag.some((v) => v.includes('bad-logger.ts:1') && v.includes('Diagnostics module must not import electron')), diag.join('\n'));
+    assert.ok(diag.some((v) => v.includes('bad-logger.ts:2') && v.includes('main/IPC module')), diag.join('\n'));
+    assert.ok(!diag.some((v) => v.includes('ok-logger.ts')));
+    const sync = result.violations.filter((v) => v.includes('electron/probe.ts')).sort();
+    assert.deepEqual(sync.map((v) => v.split(':').slice(0, 3).join(':')), [
+      'electron/probe.ts:4: execSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+      'electron/probe.ts:5: spawnSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+      'electron/probe.ts:6: execFileSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+    ].map((v) => v.split(':').slice(0, 3).join(':')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

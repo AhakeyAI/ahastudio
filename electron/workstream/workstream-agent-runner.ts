@@ -236,6 +236,8 @@ export interface WorkstreamAgentRunnerDeps {
   store: WorkstreamStore;
   /** Without one, delivery fails as `not_accepted` (W2a wires the real CLIs). */
   launchDriver?: WorkstreamDriverLauncher;
+  /** Asynchronous, bounded launch preparation (e.g. the sub-agent Git environment) run before `launchDriver`. */
+  prepareLaunch?: (input: { cliId: string; cwd: string }) => Promise<void>;
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
@@ -1220,6 +1222,7 @@ export class WorkstreamAgentRunner {
     try {
       started = await startAgentProcess<AgentRuntime>({
         resumeId,
+        ...(this.deps.prepareLaunch ? { prepare: () => this.deps.prepareLaunch!({ cliId: agent.cliId, cwd: agent.cwd }) } : {}),
         launch: (resume) => {
           const rt = this.launchRuntime(workstream, agent, policy, permission, network, resume);
           if (resume) resuming.add(rt);

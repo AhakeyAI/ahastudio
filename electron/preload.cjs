@@ -182,6 +182,17 @@ const api = {
 
   appVersion: () => ipcRenderer.invoke('app:version'),
   appInfo: () => ipcRenderer.invoke('app:info'),
+  diagnostics: {
+    reportRendererError: (report) => ipcRenderer.invoke('diagnostics:report-renderer-error', report),
+    exportBundle: () => ipcRenderer.invoke('diagnostics:export-bundle'),
+    openLogsDir: () => ipcRenderer.invoke('diagnostics:open-logs-dir'),
+    persistenceState: () => ipcRenderer.invoke('diagnostics:persistence-state'),
+    onPersistenceFatal: (cb) => {
+      const listener = (_event, state) => cb(state);
+      ipcRenderer.on('diagnostics:persistence-fatal', listener);
+      return () => ipcRenderer.removeListener('diagnostics:persistence-fatal', listener);
+    },
+  },
   appUpdate: {
     getState: () => ipcRenderer.invoke('app-update:get-state'),
     check: () => ipcRenderer.invoke('app-update:check'),

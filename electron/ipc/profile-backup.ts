@@ -1,4 +1,6 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { z } from 'zod';
+import { fromTopFrame, isStateIpcStopping, senderIdOf, trackStateWrite, IPC_REJECTION_MESSAGES } from './validators.js';
 
 /** A generation as the renderer sees it (no paths outside the Profile, no hashes). */
 export interface BackupSummary {
@@ -33,33 +35,51 @@ export interface ProfileBackupIpcDeps {
 const ID = /^[0-9a-f-]{36}$/;
 const REVIEW_ID = /^[A-Za-z0-9:._@ -]{1,400}$/;
 
+interface Channel {
+  args: z.ZodType<unknown[]>;
+  /** Changes the Profile: refused once shutdown starts, and awaited by shutdown when accepted. */
+  write: boolean;
+  run: (...args: never[]) => Promise<unknown>;
+}
+
 /**
  * Whole-Profile backup, restore and unknown-outcome review (P4). Person-only: every handler checks the
  * sender; the renderer never passes a path, only a generation id or an outbox id.
  */
 export function registerProfileBackupIpc(deps: ProfileBackupIpcDeps): () => void {
-  const guard = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => async (event: IpcMainInvokeEvent, ...args: A) => {
-    if (!deps.isPersonSender(event.sender.id)) return { ok: false, error: 'permission_denied' };
-    try {
-      return { ok: true, value: await fn(...args) };
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
+  const channels: Record<string, Channel> = {
+    'profile-backup:create': { args: z.tuple([]), write: true, run: () => deps.create() },
+    'profile-backup:list': { args: z.tuple([]), write: false, run: () => deps.list() },
+    'profile-backup:restore': {
+      args: z.tuple([z.string().regex(ID)]),
+      write: true,
+      run: (id: string) => deps.restore(id),
+    },
+    'delivery:reviews': { args: z.tuple([]), write: false, run: () => deps.reviews() },
+    'delivery:resolve-review': {
+      args: z.tuple([z.string().regex(REVIEW_ID), z.string().max(64_000).nullish()]),
+      write: true,
+      run: async (id: string, note?: string | null) => {
+        await deps.resolveReview(id, typeof note === 'string' ? note.slice(0, 2000) : null);
+        return { resolved: true };
+      },
+    },
   };
-  const channels: Array<[string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown]> = [
-    ['profile-backup:create', guard(() => deps.create())],
-    ['profile-backup:list', guard(() => deps.list())],
-    ['profile-backup:restore', guard(async (id: unknown) => {
-      if (typeof id !== 'string' || !ID.test(id)) throw new Error('invalid_argument');
-      return deps.restore(id);
-    })],
-    ['delivery:reviews', guard(() => deps.reviews())],
-    ['delivery:resolve-review', guard(async (id: unknown, note?: unknown) => {
-      if (typeof id !== 'string' || !REVIEW_ID.test(id)) throw new Error('invalid_argument');
-      await deps.resolveReview(id, typeof note === 'string' ? note.slice(0, 2000) : null);
-      return { resolved: true };
-    })],
-  ];
-  for (const [channel, handler] of channels) ipcMain.handle(channel, handler);
-  return () => { for (const [channel] of channels) ipcMain.removeHandler(channel); };
+  for (const [channel, spec] of Object.entries(channels)) {
+    ipcMain.handle(channel, async (event: IpcMainInvokeEvent, ...raw: unknown[]) => {
+      const sender = senderIdOf(event);
+      if (sender === null || !fromTopFrame(event) || !deps.isPersonSender(sender)) return { ok: false, error: 'permission_denied' };
+      if (spec.write && isStateIpcStopping()) return { ok: false, error: IPC_REJECTION_MESSAGES.stopping };
+      while (raw.length > 0 && raw[raw.length - 1] === undefined) raw.pop();
+      const parsed = spec.args.safeParse(raw);
+      if (!parsed.success) return { ok: false, error: 'invalid_argument' };
+      const run = () => (spec.run as (...args: unknown[]) => Promise<unknown>)(...parsed.data);
+      try {
+        return { ok: true, value: await (spec.write ? trackStateWrite(run) : run()) };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    });
+  }
+  return () => { for (const channel of Object.keys(channels)) ipcMain.removeHandler(channel); };
 }
