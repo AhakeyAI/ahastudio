@@ -783,7 +783,7 @@ export function SessionNoticeRow({
       role={level === 'error' ? 'alert' : 'status'}
       data-asv-row
     >
-      <Icon size={15} className="asv-notice-icon" aria-hidden="true" />
+      <Icon size={level === 'warning' ? 14 : 15} className="asv-notice-icon" aria-hidden="true" />
       <p className="asv-notice-text">{text}</p>
     </div>
   );

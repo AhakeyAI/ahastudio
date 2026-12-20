@@ -241,6 +241,11 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Share the reply's action row instead of adding a line of its own (row gap 10px + action row 24px). */
 .asv-assistant.has-foot + .asv-turn-time { align-items: center; height: 24px; margin-top: -34px; margin-left: auto; pointer-events: none; }
 .asv-assistant.has-foot + .asv-turn-time time { pointer-events: auto; }
+/* Quiet stamp: no line of its own (cancels the body's row gap) and visible only while the turn is hovered. */
+.asv-turn-time.is-quiet { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+.asv-turn-time.is-quiet:not(.asv-assistant.has-foot + *) { height: 0; margin-top: -10px; overflow: visible; }
+.asv-turn:hover .asv-turn-time.is-quiet, .asv-turn-time.is-quiet:focus-within { opacity: 1; }
+html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-working { display: flex; align-items: center; gap: 8px; min-height: 24px; padding-left: 2px; font-size: 13px; }
 
 /* ---- Live activity line (adapted from Orca, MIT) ---- */
@@ -616,7 +621,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   text-decoration: line-through;
 }
 
-/* Framed warning/error notices and subtle inline info notices (adapted from Orca, MIT). */
+/* Framed error notices; inline warning and info notices (adapted from Orca, MIT). */
 .asv-notice {
   display: flex;
   align-items: flex-start;
@@ -628,13 +633,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-notice-icon { flex: none; margin-top: 2px; }
 .asv-notice-text { margin: 0; min-width: 0; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
 .asv-notice.is-info { padding: 2px 2px; color: var(--asv-ink-2); font-size: 12.5px; }
-.asv-notice.is-warning {
-  padding: 9px 12px;
-  border: 1px solid color-mix(in srgb, var(--asv-warn) 32%, var(--asv-line));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface));
-  color: var(--asv-warn);
-}
+.asv-notice.is-warning { padding: 2px 2px; color: var(--asv-ink-2); font-size: 12.5px; }
+.asv-notice.is-warning .asv-notice-icon { color: var(--asv-warn); }
 .asv-notice.is-error {
   padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--asv-bad) 34%, var(--asv-line));

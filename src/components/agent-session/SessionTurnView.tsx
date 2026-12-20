@@ -427,13 +427,16 @@ const FreshSessionDivider = memo(function FreshSessionDivider() {
   );
 });
 
-/** Muted bottom-right `34m ago` stamp under a settled turn; the full date sits in the tooltip. */
-function TurnTimestamp({ completedAt }: { completedAt: number }) {
+/**
+ * Muted bottom-right `34m ago` stamp under a settled turn; the full date sits in the tooltip.
+ * A quiet stamp (the next turn followed soon after) takes no space and shows only on hover.
+ */
+function TurnTimestamp({ completedAt, quiet }: { completedAt: number; quiet: boolean }) {
   const now = useSharedNow(30_000, true);
   const label = formatRelativeTime(completedAt, now || Date.now());
   if (!label) return null;
   return (
-    <div className="asv-turn-time">
+    <div className={`asv-turn-time${quiet ? ' is-quiet' : ''}`}>
       <time dateTime={new Date(completedAt).toISOString()} title={formatFullTime(completedAt)}>{label}</time>
     </div>
   );
@@ -444,11 +447,14 @@ export const TurnView = memo(function TurnView({
   minHeight,
   stopping = false,
   latestResponseKey = null,
+  quietTime = false,
 }: {
   turn: WorkerTimelineTurn;
   minHeight?: number;
   stopping?: boolean;
   latestResponseKey?: string | null;
+  /** The next turn started soon after this one, so its time stamp only shows on hover. */
+  quietTime?: boolean;
 }) {
   const running = turn.status === 'running';
   const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
@@ -509,7 +515,7 @@ export const TurnView = memo(function TurnView({
         )}
         {memoryNotes.map((note) => <MemoryUpdatedRow key={note.id} note={note.memory} />)}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
-        {completedAt !== null && <TurnTimestamp completedAt={completedAt} />}
+        {completedAt !== null && <TurnTimestamp completedAt={completedAt} quiet={quietTime} />}
       </div>
     </section>
   );
