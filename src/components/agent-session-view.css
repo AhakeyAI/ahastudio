@@ -24,18 +24,19 @@
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 14%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 10%, transparent);
   --asv-file-pill-bg: var(--asv-tint);
-  --asv-shadow: var(--shadow-floating);
+  /* Dock cards (composer, banners) sit flat on the canvas; only popovers float. A zero shadow keeps comma lists valid. */
+  --asv-shadow: 0 0 0 0 transparent;
+  --asv-card-radius: var(--radius-md);
   --asv-mono: var(--font-mono);
-  /* Factory-style timeline surfaces: flat chips, cool prompt bar, calm muted tool-line ink. */
-  --asv-chip-bg: #eceef1;
-  --asv-chip-border: color-mix(in srgb, var(--asv-ink) 5%, transparent);
-  --asv-prompt-bg: color-mix(in srgb, #5d6487 12%, var(--workspace-bg));
-  --asv-prompt-border: color-mix(in srgb, #5d6487 19%, var(--workspace-bg));
+  /* Factory-style timeline surfaces: flat chips, seed-tinted prompt bar, calm muted tool-line ink. */
+  --asv-chip-bg: color-mix(in srgb, var(--asv-ink) 6%, var(--workspace-bg));
+  --asv-prompt-bg: var(--asv-bubble);
+  --asv-prompt-border: color-mix(in srgb, var(--asv-ink) 6%, var(--asv-bubble));
   --asv-row-ink: color-mix(in srgb, var(--asv-ink-strong) 72%, var(--asv-ink-2));
   --asv-row-muted: color-mix(in srgb, var(--asv-ink-2) 82%, var(--workspace-bg));
   --asv-term-bg: color-mix(in srgb, var(--asv-ink) 3%, var(--workspace-bg));
-  --asv-term-prompt: #3f8a4f;
-  --asv-write-edge: #4a8c57;
+  --asv-term-prompt: var(--asv-add);
+  --asv-write-edge: color-mix(in srgb, var(--status-success) 80%, var(--asv-ink));
 
   position: relative;
   display: flex;
@@ -44,8 +45,8 @@
   min-height: 0;
   background: var(--workspace-bg);
   color: var(--asv-ink);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 :root[data-appearance="dark"] .agent-session-view {
   --asv-file-link-border: color-mix(in srgb, var(--asv-link) 48%, transparent);
@@ -54,15 +55,11 @@
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 20%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 15%, transparent);
   --asv-file-pill-bg: color-mix(in srgb, var(--asv-ink) 6%, var(--workspace-bg));
-  --asv-chip-bg: #272a32;
-  --asv-chip-border: color-mix(in srgb, var(--asv-ink) 7%, transparent);
-  --asv-prompt-bg: color-mix(in srgb, #8a93c0 13%, var(--workspace-bg));
-  --asv-prompt-border: color-mix(in srgb, #8a93c0 20%, var(--workspace-bg));
+  --asv-chip-bg: color-mix(in srgb, var(--asv-ink) 8%, var(--workspace-bg));
+  --asv-prompt-border: color-mix(in srgb, var(--asv-ink) 8%, var(--asv-bubble));
   --asv-row-ink: color-mix(in srgb, var(--asv-ink-strong) 78%, var(--asv-ink-2));
   --asv-row-muted: color-mix(in srgb, var(--asv-ink-2) 85%, var(--workspace-bg));
   --asv-term-bg: color-mix(in srgb, var(--asv-ink) 4%, var(--workspace-bg));
-  --asv-term-prompt: #6cc07c;
-  --asv-write-edge: #5fae6d;
 }
 
 /* ---- Header ---- */
@@ -244,6 +241,11 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Share the reply's action row instead of adding a line of its own (row gap 10px + action row 24px). */
 .asv-assistant.has-foot + .asv-turn-time { align-items: center; height: 24px; margin-top: -34px; margin-left: auto; pointer-events: none; }
 .asv-assistant.has-foot + .asv-turn-time time { pointer-events: auto; }
+/* Quiet stamp: no line of its own (cancels the body's row gap) and visible only while the turn is hovered. */
+.asv-turn-time.is-quiet { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+.asv-turn-time.is-quiet:not(.asv-assistant.has-foot + *) { height: 0; margin-top: -10px; overflow: visible; }
+.asv-turn:hover .asv-turn-time.is-quiet, .asv-turn-time.is-quiet:focus-within { opacity: 1; }
+html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-working { display: flex; align-items: center; gap: 8px; min-height: 24px; padding-left: 2px; font-size: 13px; }
 
 /* ---- Live activity line (adapted from Orca, MIT) ---- */
@@ -322,9 +324,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   width: 100%;
   max-width: none;
   min-width: 0;
-  padding: 9px 14px;
+  padding: 8px 12px;
   border: 1px solid var(--asv-prompt-border);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--asv-prompt-bg);
   color: var(--asv-ink-strong);
   text-align: left;
@@ -337,7 +339,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   position: absolute;
   inset: auto 0 0;
   height: 3lh;
-  border-radius: 0 0 8px 8px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   background: linear-gradient(to bottom, transparent, var(--asv-prompt-bg));
   pointer-events: none;
 }
@@ -361,21 +363,34 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   overflow-wrap: anywhere;
 }
 
-.asv-wake {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* Folded older turn: `已工作 3m 12s · 14 个步骤 ›` toggles the hidden steps. */
+.asv-turn-fold-chevron { margin-left: 4px; vertical-align: -1px; transition: transform 120ms ease; }
+.asv-turn-fold[data-open] .asv-turn-fold-chevron { transform: rotate(90deg); }
+.asv-turn-fold .asv-group-prefix.is-interrupted { color: var(--asv-warn); }
+.asv-turn-fold .asv-group-prefix.is-failed { color: var(--asv-bad); }
+/* System wake: one collapsed group line like `Explored ...`; events open as borderless rows. */
+.asv-wake { margin-bottom: 2px; }
+.asv-wake-icon { margin-right: 6px; vertical-align: -1px; color: var(--asv-row-muted); }
+.asv-wake-kind { color: var(--asv-row-ink); }
+.asv-wake-task { color: var(--asv-row-muted); font-family: var(--asv-mono); font-size: 12px; }
+.asv-wake-text { color: var(--asv-row-muted); }
+.asv-wake-from { color: var(--asv-row-ink); font-weight: 500; }
+.agent-session-view button.asv-wake-from {
+  position: relative;
+  z-index: 2;
   min-width: 0;
-  margin-bottom: 6px;
-  padding: 9px 12px;
-  border-left: 2px solid color-mix(in srgb, var(--workspace-accent) 55%, transparent);
-  border-radius: 4px 10px 10px 4px;
-  background: var(--asv-tint);
-  color: var(--asv-ink);
-  overflow-wrap: anywhere;
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
 }
-.asv-wake-head { display: flex; align-items: center; gap: 6px; color: var(--asv-ink-2); font-size: 12px; }
-.asv-wake-label { color: var(--asv-ink-strong); font-weight: 600; }
+.agent-session-view button.asv-wake-from:hover { color: var(--asv-link); text-decoration: underline; text-underline-offset: 2px; }
+.asv-wake-event .asv-row-detail { color: var(--asv-ink); }
+.asv-wake-note { padding-left: 24px; color: var(--asv-row-muted); font-size: 12.5px; }
 
 /* ---- Assistant prose ---- */
 
@@ -611,7 +626,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   text-decoration: line-through;
 }
 
-/* Framed warning/error notices and subtle inline info notices (adapted from Orca, MIT). */
+/* Framed error notices; inline warning and info notices (adapted from Orca, MIT). */
 .asv-notice {
   display: flex;
   align-items: flex-start;
@@ -623,13 +638,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-notice-icon { flex: none; margin-top: 2px; }
 .asv-notice-text { margin: 0; min-width: 0; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
 .asv-notice.is-info { padding: 2px 2px; color: var(--asv-ink-2); font-size: 12.5px; }
-.asv-notice.is-warning {
-  padding: 9px 12px;
-  border: 1px solid color-mix(in srgb, var(--asv-warn) 32%, var(--asv-line));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface));
-  color: var(--asv-warn);
-}
+.asv-notice.is-warning { padding: 2px 2px; color: var(--asv-ink-2); font-size: 12.5px; }
+.asv-notice.is-warning .asv-notice-icon { color: var(--asv-warn); }
 .asv-notice.is-error {
   padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--asv-bad) 34%, var(--asv-line));
@@ -706,7 +716,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-detail-note { color: var(--asv-ink-2); font-size: 12px; overflow-wrap: anywhere; }
 .asv-detail-note.is-mono { font-family: var(--asv-mono); }
 
-.asv-plan-body { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px 26px; }
+.asv-plan-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .asv-plan-steps { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .asv-plan-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
 .asv-plan-steps li > svg { flex: none; margin-top: 4px; color: var(--asv-ink-2); }
@@ -748,18 +758,21 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 
 /* ---- Settlement ---- */
 
-.asv-settle { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px; border-radius: 12px; background: var(--asv-tint); }
+/* A result stays visible but flat: icon + title line, body on a guide line tinted by state. */
+.asv-settle { --asv-settle-edge: var(--asv-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.asv-settle > :not(.asv-settle-head) { margin-left: 7px; padding-left: 14px; border-left: 1px solid var(--asv-settle-edge); }
 .asv-settle-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .asv-settle-title { color: var(--asv-ink-strong); font-weight: 600; }
 .asv-settle-note { color: var(--asv-ink-2); font-size: 13px; }
 .asv-settle.is-ok .asv-settle-head > svg { color: var(--asv-ok); }
-.asv-settle.is-bad { background: color-mix(in srgb, var(--asv-bad) 7%, var(--workspace-bg)); }
+.asv-settle.is-bad { --asv-settle-edge: color-mix(in srgb, var(--asv-bad) 45%, var(--asv-line)); }
 .asv-settle.is-bad .asv-settle-head > svg { color: var(--asv-bad); }
-.asv-settle.is-pending { background: color-mix(in srgb, var(--asv-warn) 9%, var(--workspace-bg)); }
+.asv-settle.is-pending { --asv-settle-edge: color-mix(in srgb, var(--asv-warn) 45%, var(--asv-line)); }
 .asv-settle.is-pending .asv-settle-head > svg { color: var(--asv-warn); }
 .asv-settle > .asv-text-btn { align-self: flex-start; }
 .asv-tag { padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--asv-ink) 8%, transparent); color: var(--asv-ink-2); font-size: 11.5px; line-height: 20px; }
 .asv-findings { margin: 0; padding-left: 20px; font-size: 13px; }
+.asv-settle > .asv-findings { padding-left: 32px; }
 .asv-findings li + li { margin-top: 4px; }
 
 /* ---- Markdown (typography & zero-layout-shift word fade adapted from Orca, MIT) ---- */
@@ -787,9 +800,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-md blockquote { padding-left: 0.85em; border-left: 2px solid color-mix(in srgb, currentcolor 28%, transparent); color: var(--asv-ink-2); }
 .asv-md hr { margin: 1.1em 0; border: 0; border-top: 1px solid var(--asv-line); }
 .asv-md :not(pre) > code {
-  padding: 1px 5px;
-  border: 1px solid var(--asv-chip-border);
-  border-radius: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
   background: var(--asv-chip-bg);
   color: var(--asv-ink-strong);
   font-family: var(--asv-mono);
@@ -812,7 +824,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Bordered file-link code chips already read as interactive targets; skip double underline at rest. */
 .asv-md-link[data-code-link] { text-decoration-line: none; }
 .asv-md-link[data-file-link] > code {
-  border-color: var(--asv-file-link-border);
+  border: 1px solid var(--asv-file-link-border);
   background: var(--asv-file-link-bg);
   transition: border-color 120ms ease, background-color 120ms ease;
 }
@@ -911,11 +923,11 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   pointer-events: none;
 }
 .asv-dock-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto; pointer-events: auto; container-type: inline-size; }
-.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
+.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
 .asv-handoff > span { flex: 1; min-width: 0; color: inherit; }
-.asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
+.asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
 .asv-banner-lane { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; }
-.asv-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; }
+.asv-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; }
 .asv-banner.is-question { border-color: color-mix(in srgb, var(--workspace-accent) 35%, var(--asv-line)); background: color-mix(in srgb, var(--workspace-accent) 5%, var(--asv-surface)); }
 .asv-banner-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .asv-banner-head > svg { flex: none; color: var(--asv-warn); }
@@ -940,7 +952,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-approval-paths code { color: var(--asv-ink-2); font-family: var(--asv-mono); overflow-wrap: anywhere; }
 
 /* Queued messages sit just above the input, tucked under its rounded top edge. */
-.asv-queue { margin: 0 14px -12px; padding: 6px 8px 16px; border: 1px solid var(--asv-line); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--asv-tint); font-size: 12.5px; }
+.asv-queue { margin: 0 14px -12px; padding: 6px 8px 16px; border: 1px solid var(--asv-line); border-bottom: 0; border-radius: var(--asv-card-radius) var(--asv-card-radius) 0 0; background: var(--asv-tint); font-size: 12.5px; }
 .asv-queue-head { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 4px 4px; color: var(--asv-ink-2); font-size: 12px; }
 .asv-queue-head > svg { flex: none; }
 .asv-queue-head > span:not(.asv-spacer) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -958,12 +970,30 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-queue-row .asv-act { flex: none; opacity: 0.55; }
 .asv-queue-row:hover .asv-act, .asv-queue-row .asv-act:focus-visible { opacity: 1; }
 
-.asv-composer { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 20px; background: var(--asv-surface); box-shadow: var(--asv-shadow); transition: border-color 120ms ease; }
+.asv-composer { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius); background: var(--asv-surface); box-shadow: var(--asv-shadow); transition: border-color 120ms ease; }
 .asv-composer:focus-within { border-color: color-mix(in srgb, var(--asv-ink) 28%, transparent); }
 .asv-composer.is-ended { padding: 12px 16px; color: var(--asv-ink-2); font-size: 13px; text-align: center; }
-.asv-composer-input { display: block; width: 100%; min-height: 24px; padding: 12px 16px 6px; border: 0; background: none; color: var(--asv-ink-strong); font: inherit; line-height: 1.5; resize: none; outline: none; box-sizing: border-box; }
+/* Live step plan docked at the top of the composer card (Devin-style checklist). */
+.asv-plan-dock { border-bottom: 1px solid var(--asv-line); }
+.agent-session-view .asv-plan-dock-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; min-height: 30px; padding: 4px 10px 4px 12px;
+  border: 0; background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+}
+.agent-session-view .asv-plan-dock-head:hover { color: var(--asv-ink); }
+.asv-plan-dock-title { color: var(--asv-row-ink); font-weight: 600; }
+.asv-plan-dock-count { font-variant-numeric: tabular-nums; }
+.asv-plan-dock-current { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.asv-plan-dock-chevron { flex: none; margin-left: auto; }
+.asv-plan-dock-steps { display: flex; flex-direction: column; gap: 3px; max-height: 168px; margin: 0; padding: 0 12px 8px; overflow-y: auto; list-style: none; scrollbar-width: thin; }
+.asv-plan-dock-steps li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--asv-ink); font-size: 12.5px; line-height: 1.5; }
+.asv-plan-dock-steps li > svg { flex: none; margin-top: 3px; color: var(--asv-ink-2); }
+.asv-plan-dock-steps li.is-completed { color: var(--asv-ink-2); }
+.asv-plan-dock-steps li.is-completed > svg { color: var(--asv-ok); }
+.asv-plan-dock-steps li.is-in_progress { color: var(--asv-ink-strong); font-weight: 500; }
+.asv-plan-dock-steps li.is-in_progress > svg { color: var(--workspace-accent); }
+.asv-composer-input { display: block; width: 100%; min-height: 24px; padding: 10px 12px 4px; border: 0; background: none; color: var(--asv-ink-strong); font: inherit; line-height: 1.5; resize: none; outline: none; box-sizing: border-box; }
 .asv-composer-input::placeholder { color: var(--asv-ink-2); opacity: 0.8; }
-.asv-composer-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 4px 10px 8px 12px; min-width: 0; }
+.asv-composer-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 2px 8px 6px 10px; min-width: 0; }
 .asv-composer-hint { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--asv-ink-2); font-size: 11.5px; opacity: 0.75; }
 .asv-composer-actions {
   display: inline-flex;
@@ -984,13 +1014,13 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border: 1px solid var(--asv-line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--asv-surface);
   color: var(--asv-ink);
   cursor: pointer;
@@ -1005,11 +1035,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   border-color: transparent;
   background: var(--asv-ink-strong);
   color: var(--workspace-bg);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 12%), 0 4px 10px -4px rgb(0 0 0 / 28%);
 }
 .agent-session-view .asv-round-btn.is-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--asv-ink-strong) 86%, var(--workspace-bg));
-  box-shadow: 0 2px 4px rgb(0 0 0 / 14%), 0 6px 14px -4px rgb(0 0 0 / 32%);
 }
 .agent-session-view .asv-round-btn:disabled { opacity: 0.4; cursor: default; }
 .agent-session-view .asv-round-btn.is-primary:disabled {
@@ -1089,9 +1117,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   max-width: calc(100vw - 32px);
   padding: 10px 12px;
   border: 1px solid var(--asv-line);
-  border-radius: 10px;
+  border-radius: var(--asv-card-radius);
   background: var(--asv-surface);
-  box-shadow: var(--asv-shadow);
+  box-shadow: var(--shadow-floating);
   color: var(--asv-ink);
   font-size: 12px;
   white-space: normal;
@@ -1126,7 +1154,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-composer-tools { display: flex; flex: 1 1 auto; align-items: center; gap: 2px; min-width: 0; margin-left: -4px; }
 .agent-session-view .asv-tool-btn {
   display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 220px; height: 28px; min-height: 28px; padding: 0 9px;
-  border: 0; border-radius: 999px; background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; cursor: pointer;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; cursor: pointer;
 }
 .agent-session-view .asv-overflow-btn.is-warn { color: var(--asv-warn); }
 .agent-session-view .asv-overflow-btn.is-bad { color: var(--asv-bad); }
@@ -1146,7 +1174,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-pop {
   position: absolute; bottom: calc(100% + 8px); z-index: 30; display: flex; flex-direction: column; gap: 4px;
   width: 300px; max-width: calc(100vw - 32px); max-height: min(460px, 62vh); padding: 6px; overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--shadow-floating);
   box-sizing: border-box;
   animation: asv-pop-in 120ms ease-out;
@@ -1290,7 +1318,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-suggest {
   position: absolute; right: 8px; bottom: calc(100% + 8px); left: 8px; z-index: 30; display: flex; flex-direction: column;
   max-height: 312px; padding: 6px; overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--shadow-floating);
   animation: asv-pop-in 120ms ease-out;
 }
@@ -1332,7 +1360,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Inline slash-command banners above the composer (`/clear`, `/usage-limits`, `/goal`, `/feedback`). */
 .asv-slash-banner {
   display: flex; flex-direction: column; gap: 8px; padding: 9px 12px;
-  border: 1px solid var(--asv-line); border-radius: 13px;
+  border: 1px solid var(--asv-line); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--asv-shadow); font-size: 12.5px;
 }
 .asv-slash-banner.is-info {

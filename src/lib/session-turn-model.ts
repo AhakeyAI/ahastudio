@@ -251,7 +251,7 @@ export interface TurnFoldPlan {
  */
 export function planTurnFold(
   turn: Pick<WorkerTimelineTurn, 'status' | 'items'>,
-  options: { hasChangesCard: boolean },
+  options: { hasChangesCard: boolean; keepItem?: (item: WorkerTimelineItem) => boolean },
 ): TurnFoldPlan {
   const answerItemIds = selectTurnAnswerItemIds(turn.items);
   if (turn.status === 'running') {
@@ -274,6 +274,7 @@ export function planTurnFold(
     if (item.kind === 'message' && item.role === 'user') continue;
     if (item.kind === 'message' && answerItemIds.has(item.id)) continue;
     if (item.kind === 'approval' && item.status === 'pending') continue;
+    if (options.keepItem?.(item)) continue;
     // Warnings, errors, and compaction markers stay visible outside the fold.
     if (item.kind === 'notice' && (item.level !== 'info' || item.text.includes('上下文已压缩'))) {
       continue;

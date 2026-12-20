@@ -27,6 +27,7 @@ import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import {
+  activePlan,
   activeTimelineTurn,
   currentThreadHasTurns,
   deriveSessionStageBadge,
@@ -115,6 +116,7 @@ export function AgentSessionView({
   const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
+  const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
@@ -829,6 +831,7 @@ export function AgentSessionView({
             steering={steering}
             interrupting={busy === 'interrupt'}
             approvals={approvals}
+            plan={plan}
             readOnly={timeline?.readOnly}
             direct={direct}
             {...(queue ? { queue } : {})}

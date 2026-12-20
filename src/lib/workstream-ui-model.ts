@@ -700,6 +700,73 @@ export function parseAgentMessageEvent(text: string): IncomingAgentMessage | nul
   return { from: match[1]!, taskId: match[2] ?? null, taskTitle: null, body };
 }
 
+// Wake kinds (electron/agent-runtime/wake-queue.ts `WakeEvent.kind`): row label and summary count.
+const WAKE_KIND_TEXT: Record<string, { label: string; count: (n: number) => string }> = {
+  'agent-message': { label: '消息', count: (n) => `${n} 条消息` },
+  notice: { label: '提示', count: (n) => `${n} 条提示` },
+  'task-in-review': { label: '待验收', count: (n) => `${n} 个任务待验收` },
+  'ask-user-answer': { label: '你的回答', count: (n) => `${n} 个回答` },
+  'ask-user-dismissed': { label: '提问已关闭', count: (n) => `${n} 个提问已关闭` },
+  'doc-comment': { label: '文档评论', count: (n) => `${n} 条文档评论` },
+  'swarm-post': { label: '看板', count: (n) => `${n} 条看板消息` },
+  'automation-digest': { label: '自动化摘要', count: (n) => `${n} 份自动化摘要` },
+};
+
+export interface SystemWakeRowView {
+  kind: string;
+  label: string;
+  /** Sender of an `agent-message` event. */
+  message: IncomingAgentMessage | null;
+  /** First non-empty line, shown on the collapsed row. */
+  head: string;
+  /** Full text, shown when the row is opened; '' when the head already says everything. */
+  detail: string;
+}
+
+export interface SystemWakeView {
+  /** `2 条消息（@a、@b） · 1 条提示`; for an unrecognised wake, its first line. */
+  summary: string;
+  rows: SystemWakeRowView[];
+  notes: string[];
+  /** Markdown body of a wake that is not in the queue's format; null otherwise. */
+  body: string | null;
+}
+
+const firstTextLine = (text: string) => text.split('\n').find((line) => line.trim())?.trim() ?? '';
+
+/** One collapsed line for a system wake turn, plus flat rows for its events (no cards). */
+export function describeSystemWake(body: string): SystemWakeView {
+  const wake = parseWorkstreamWake(body);
+  if (!wake) return { summary: firstTextLine(body).replace(/^[#>*\-\s]+/, ''), rows: [], notes: [], body: body.trim() || null };
+  const rows = wake.events.map((event): SystemWakeRowView => {
+    const message = event.kind === 'agent-message' ? parseAgentMessageEvent(event.text) : null;
+    const text = message ? message.body : event.text;
+    const head = firstTextLine(text);
+    return {
+      kind: event.kind,
+      label: WAKE_KIND_TEXT[event.kind]?.label ?? event.kind,
+      message,
+      head,
+      detail: text.trim() === head ? '' : text.trim(),
+    };
+  });
+  const order: string[] = [];
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (!counts.has(row.kind)) order.push(row.kind);
+    counts.set(row.kind, (counts.get(row.kind) ?? 0) + 1);
+  }
+  const summary = order.map((kind) => {
+    const n = counts.get(kind)!;
+    const text = WAKE_KIND_TEXT[kind]?.count(n) ?? `${n} 条 ${kind}`;
+    if (kind !== 'agent-message') return text;
+    const senders = [...new Set(rows.flatMap((row) => (row.message ? [`@${row.message.from}`] : [])))];
+    if (!senders.length) return text;
+    return `${text}（${senders.slice(0, 2).join('、')}${senders.length > 2 ? ` 等 ${senders.length} 位` : ''}）`;
+  }).join(' · ');
+  return { summary, rows, notes: wake.notes, body: null };
+}
+
 // Sidebar: flat Workstreams list -------------------------------------------------------------------
 
 /** Compact age for sidebar rows: `刚刚`, `35m`, `2h`, `3d`, `5w`, `1y`; '' for a missing or bad time. */

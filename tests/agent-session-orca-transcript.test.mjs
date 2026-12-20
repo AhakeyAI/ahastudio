@@ -284,6 +284,9 @@ test('turn status, live activity, reasoning disclosure keys, and turn folding pr
   assert.equal(fold.foldedItemIds.has('p1'), false, 'plan stays visible');
   assert.equal(fold.foldedItemIds.has('m_final'), false, 'final answer stays visible');
   assert.equal(fold.foldedItemIds.has('s1'), false, 'Worker settlement stays visible');
+  const kept = helpers.planTurnFold(settledTurn, { hasChangesCard: true, keepItem: (item) => item.id === 'c2' });
+  assert.equal(kept.foldedItemIds.has('c2'), false, 'keepItem keeps a step in view');
+  assert.equal(kept.foldedItemIds.has('c1'), true);
 
   // Unexplained failure MUST NOT be folded when there is no final prose or settlement.
   const unexplainedFailureTurn = {
@@ -515,6 +518,16 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
   assert.match(settledHtml, /asv-msg-actions is-visible/);
   assert.match(settledHtml, /aria-label="滚动到此回复顶部"/);
   assert.match(settledHtml, /已提交结果/);
+  // An older settled turn folds its intermediate steps; edits, the answer and the result stay in view.
+  const olderHtml = ui.renderTurn({ turn: settledTurn, latest: false });
+  assert.match(olderHtml, /class="asv-group asv-turn-fold"[\s\S]*?已工作 6m 00s<\/span><span class="asv-group-rest"> · 2 个步骤/);
+  assert.doesNotMatch(olderHtml, />Thought</, 'reasoning folds');
+  assert.doesNotMatch(olderHtml, />Run tests</, 'command folds');
+  assert.match(olderHtml, />Edit 2 lines</, 'file edit stays');
+  assert.match(olderHtml, /修复已完成。/);
+  assert.match(olderHtml, /已提交结果/);
+  const olderOpenHtml = ui.renderTurn({ turn: settledTurn, latest: false }, { openKeys: [`turn:${settledTurn.key}`] });
+  assert.match(olderOpenHtml, />Run tests</, 'opening the fold shows the steps');
   assert.match(settledHtml, /<div class="asv-turn-time"><time dateTime="[^"]+" title="[^"]+">34m ago<\/time><\/div>/);
   // Long user prompts, mid-turn steers, and orchestration dispatches keep their expand/preamble/origin controls.
   const longPrompt = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行需求说明`).join('\n');

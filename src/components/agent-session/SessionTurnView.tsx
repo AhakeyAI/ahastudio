@@ -11,18 +11,26 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  CircleSlash,
+  ClipboardCheck,
   Eraser,
   FileText,
   Hourglass,
   Image as ImageIcon,
+  Info,
+  Megaphone,
+  MessageSquare,
+  MessageSquareText,
   Minimize2,
+  Newspaper,
   PencilLine,
+  Reply,
   Sparkles,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
 import { countDiffStats, parseUnifiedDiff } from '../../lib/git-panel-model';
-import { describeTurnActivity, selectTurnAnswerItemIds } from '../../lib/session-turn-model';
-import { groupTimelineItems } from '../../lib/session-work-log-model';
+import { describeTurnActivity, describeTurnStatus, planTurnFold, selectTurnAnswerItemIds } from '../../lib/session-turn-model';
+import { extractFileEdits, groupTimelineItems } from '../../lib/session-work-log-model';
 import {
   formatRelativeTime,
   splitDiffByFile,
@@ -38,17 +46,16 @@ import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionPacedMarkdown } from './SessionPacedMarkdown';
 import { SessionTurnActivityLine } from './SessionTurnChrome';
-import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow } from './SessionWorkLog';
+import { FileChangeRows, SessionNoticeRow, WorkGroup, WorkItemRow, WorkLogRow } from './SessionWorkLog';
 import {
   isWorkstreamCardToolItem,
   isWorkstreamMessageToolItem,
   isWorkstreamTaskToolItem,
-  parseAgentMessageEvent,
+  describeSystemWake,
   parseIncomingAgentMessages,
-  parseWorkstreamWake,
   type IncomingAgentMessage,
 } from '../../lib/workstream-ui-model';
-import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard } from '../workstream/WorkstreamMessageToolCard';
+import { WorkstreamIncomingMessageCard, WorkstreamMessageToolCard, WorkstreamSenderLink } from '../workstream/WorkstreamMessageToolCard';
 import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
@@ -333,39 +340,65 @@ const TimelineItem = memo(function TimelineItem({
   );
 });
 
+const WAKE_ICONS: Record<string, typeof Info> = {
+  'agent-message': MessageSquare,
+  notice: Info,
+  'task-in-review': ClipboardCheck,
+  'ask-user-answer': Reply,
+  'ask-user-dismissed': CircleSlash,
+  'doc-comment': MessageSquareText,
+  'swarm-post': Megaphone,
+  'automation-digest': Newspaper,
+};
+
 /**
- * A turn AhaStudio started (Worker news, stall reminder): shown apart from what the person typed.
- * Agent messages inside a Workstream wake get the same card as the message the sender wrote.
+ * A turn AhaStudio started (Worker news, stall reminder), apart from what the person typed: a summary
+ * line over one borderless row per wake event, open by default; long event text opens in place.
  */
-function SystemWakeRow({ text, generation }: { text: string; generation: number }) {
-  const view = useMemo(() => {
-    const body = splitSystemWake(text).body;
-    const wake = parseWorkstreamWake(body);
-    if (!wake) return { body, messages: [] as IncomingAgentMessage[] };
-    const messages: IncomingAgentMessage[] = [];
-    const rest: string[] = [];
-    for (const event of wake.events) {
-      const message = event.kind === 'agent-message' ? parseAgentMessageEvent(event.text) : null;
-      if (message) messages.push(message);
-      else rest.push(`- **${event.kind}** ${event.text}`);
-    }
-    if (!messages.length) return { body, messages };
-    return { body: [...rest, ...wake.notes.map((note) => `- ${note}`)].join('\n'), messages };
-  }, [text]);
+function SystemWakeRow({ text, generation, turnKey }: { text: string; generation: number; turnKey: string }) {
+  const view = useMemo(() => describeSystemWake(splitSystemWake(text).body), [text]);
+  const { open, setOpen } = useSessionDisclosure(`wake:${turnKey}`, true);
   return (
-    <>
-      <div className="asv-wake" data-asv-row>
-        <div className="asv-wake-head">
-          <BellRing size={12} aria-hidden="true" />
-          <span className="asv-wake-label">系统唤醒</span>
-          <span>第 {generation} 轮 · AhaStudio 自动发送，不算你的回复</span>
+    <div className="asv-group asv-wake" data-asv-row data-open={open || undefined}>
+      <button
+        type="button"
+        className="asv-group-head asv-wake-head"
+        aria-expanded={open}
+        title={`第 ${generation} 轮 · AhaStudio 自动发送，不算你的回复`}
+        onClick={() => setOpen(!open)}
+      >
+        <BellRing size={12} className="asv-wake-icon" aria-hidden="true" />
+        <span className="asv-group-prefix">系统唤醒</span>
+        {view.summary && <span className="asv-group-rest"> · {view.summary}</span>}
+      </button>
+      {open && (
+        <div className="asv-group-body">
+          {view.rows.map((row, index) => {
+            const Icon = WAKE_ICONS[row.kind] ?? Info;
+            return (
+              <WorkLogRow
+                key={index}
+                className="asv-wake-event"
+                icon={<Icon size={14} strokeWidth={1.75} aria-hidden="true" />}
+                label={
+                  <>
+                    <span className="asv-wake-kind">{row.label}</span>
+                    {row.message && <WorkstreamSenderLink from={row.message.from} />}
+                    {row.message?.taskId && <span className="asv-wake-task">{row.message.taskId}</span>}
+                    <span className="asv-wake-text">{row.head}</span>
+                  </>
+                }
+                disclosureKey={`wake:${turnKey}:${index}`}
+                hasDetail={Boolean(row.detail)}
+                renderDetail={() => <SessionMarkdown text={row.detail} linkifyFilePaths />}
+              />
+            );
+          })}
+          {view.notes.map((note, index) => <div key={`note-${index}`} className="asv-wake-note">{note}</div>)}
+          {view.body && <SessionMarkdown text={view.body} variant="bubble" />}
         </div>
-        {view.body && <SessionMarkdown text={view.body} variant="bubble" />}
-      </div>
-      {view.messages.map((message, index) => (
-        <WorkstreamIncomingMessageCard key={index} message={message} />
-      ))}
-    </>
+      )}
+    </div>
   );
 }
 
@@ -394,14 +427,35 @@ const FreshSessionDivider = memo(function FreshSessionDivider() {
   );
 });
 
-/** Muted bottom-right `34m ago` stamp under a settled turn; the full date sits in the tooltip. */
-function TurnTimestamp({ completedAt }: { completedAt: number }) {
+/**
+ * Muted bottom-right `34m ago` stamp under a settled turn; the full date sits in the tooltip.
+ * A quiet stamp (the next turn followed soon after) takes no space and shows only on hover.
+ */
+function TurnTimestamp({ completedAt, quiet }: { completedAt: number; quiet: boolean }) {
   const now = useSharedNow(30_000, true);
   const label = formatRelativeTime(completedAt, now || Date.now());
   if (!label) return null;
   return (
-    <div className="asv-turn-time">
+    <div className={`asv-turn-time${quiet ? ' is-quiet' : ''}`}>
       <time dateTime={new Date(completedAt).toISOString()} title={formatFullTime(completedAt)}>{label}</time>
+    </div>
+  );
+}
+
+/** Older turns fold their steps, but file edits and Workstream task / message cards stay in view. */
+const keepVisibleInFold = (item: WorkerTimelineItem) =>
+  isWorkstreamCardToolItem(item) || (item.kind === 'tool_call' && extractFileEdits(item).length > 0);
+
+/** `已工作 3m 12s · 14 个步骤` over a folded older turn; toggles its hidden steps. */
+function TurnFoldLine({ turn, count, open, onToggle }: { turn: WorkerTimelineTurn; count: number; open: boolean; onToggle: () => void }) {
+  const status = describeTurnStatus(turn, 0);
+  return (
+    <div className="asv-group asv-turn-fold" data-asv-row data-open={open || undefined}>
+      <button type="button" className="asv-group-head" aria-expanded={open} aria-label={`${status.label}，展开或收起本轮过程`} onClick={onToggle}>
+        <span className={`asv-group-prefix is-${status.tone}`}>{status.label}</span>
+        <span className="asv-group-rest"> · {count} 个步骤</span>
+        <ChevronRight size={12} className="asv-turn-fold-chevron" aria-hidden="true" />
+      </button>
     </div>
   );
 }
@@ -411,11 +465,17 @@ export const TurnView = memo(function TurnView({
   minHeight,
   stopping = false,
   latestResponseKey = null,
+  quietTime = false,
+  latest = true,
 }: {
   turn: WorkerTimelineTurn;
   minHeight?: number;
   stopping?: boolean;
   latestResponseKey?: string | null;
+  /** The next turn started soon after this one, so its time stamp only shows on hover. */
+  quietTime?: boolean;
+  /** The newest turn never folds; the turn list passes false for older settled turns, which fold their steps. */
+  latest?: boolean;
 }) {
   const running = turn.status === 'running';
   const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
@@ -423,9 +483,16 @@ export const TurnView = memo(function TurnView({
   const liveReasoningId = activity?.reasoning?.item.id ?? null;
   // A memory receipt sits quietly under the reply, never inside the work log.
   const memoryNotes = useMemo(() => turn.items.flatMap((item) => (item.kind === 'notice' && item.memory ? [{ id: item.id, memory: item.memory }] : [])), [turn.items]);
+  const fold = useMemo(
+    () => (running || latest ? null : planTurnFold(turn, { hasChangesCard: false, keepItem: keepVisibleInFold })),
+    [turn, running, latest],
+  );
+  const { open: foldOpen, setOpen: setFoldOpen } = useSessionDisclosure(`turn:${turn.key}`, false);
+  const folded = Boolean(fold?.foldable) && !foldOpen;
   const visibleItems = useMemo(
-    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)),
-    [turn.items, liveReasoningId],
+    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)
+      && !(folded && fold!.foldedItemIds.has(item.id))),
+    [turn.items, liveReasoningId, folded, fold],
   );
   const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamCardToolItem), [visibleItems]);
   const incoming = useMemo(
@@ -439,7 +506,7 @@ export const TurnView = memo(function TurnView({
     <section className={`asv-turn is-${turn.status}`} aria-label={`第 ${turn.generation} 轮`} style={minHeight ? { minHeight } : undefined}>
       {turn.freshContext && <FreshSessionDivider />}
       {turn.origin === 'system' ? (
-        <SystemWakeRow text={turn.prompt} generation={turn.generation} />
+        <SystemWakeRow text={turn.prompt} generation={turn.generation} turnKey={turn.key} />
       ) : isCompactTurn ? (
         <div className="asv-turn-cmd" data-asv-row>
           <Minimize2 size={12} aria-hidden="true" />
@@ -455,6 +522,9 @@ export const TurnView = memo(function TurnView({
         <FullTextLoader turnKey={turn.key} itemId="" field="prompt" total={turn.fullText.prompt} label="消息" />
       ) : null}
       <div className="asv-turn-body" data-asv-disclosure-scope="">
+        {fold?.foldable && (
+          <TurnFoldLine turn={turn} count={fold.foldedItems.length} open={foldOpen} onToggle={() => setFoldOpen(!foldOpen)} />
+        )}
         {turn.itemsBefore ? <EarlierItemsNote turnKey={turn.key} before={turn.itemsBefore} />
           : turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
         {blocks.map((block) =>
@@ -476,7 +546,7 @@ export const TurnView = memo(function TurnView({
         )}
         {memoryNotes.map((note) => <MemoryUpdatedRow key={note.id} note={note.memory} />)}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
-        {completedAt !== null && <TurnTimestamp completedAt={completedAt} />}
+        {completedAt !== null && <TurnTimestamp completedAt={completedAt} quiet={quietTime} />}
       </div>
     </section>
   );

@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
+  ArrowUp, Check, ChevronDown, ChevronUp, Circle, CircleDot, Eye, FileText, GitBranch, Globe, ListTodo, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
 import { prepareImageForAttachment } from '../../lib/image-compression';
-import { formatTokenCount } from '../../lib/worker-timeline-model';
+import { formatTokenCount, type PlanItem } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
 import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
@@ -97,6 +97,34 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
         <button type="button" className="asv-btn" disabled={busy} onClick={() => void decide(false)}>拒绝</button>
         <button type="button" className="asv-btn is-primary" disabled={busy} onClick={() => void decide(true)}>允许</button>
       </div>
+    </div>
+  );
+}
+
+/** The current step plan, docked at the top of the composer card; folds to its header and current step. */
+function ComposerPlanDock({ plan }: { plan: PlanItem }) {
+  const [open, setOpen] = useState(true);
+  const done = plan.steps.filter((step) => step.status === 'completed').length;
+  const current = plan.steps.find((step) => step.status === 'in_progress') ?? plan.steps.find((step) => step.status === 'pending');
+  return (
+    <div className="asv-plan-dock" data-open={open || undefined}>
+      <button type="button" className="asv-plan-dock-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <ListTodo size={13} aria-hidden="true" />
+        <span className="asv-plan-dock-title">计划</span>
+        <span className="asv-plan-dock-count">{done}/{plan.steps.length}</span>
+        {!open && current && <span className="asv-plan-dock-current">{current.step}</span>}
+        {open ? <ChevronDown size={13} className="asv-plan-dock-chevron" aria-hidden="true" /> : <ChevronUp size={13} className="asv-plan-dock-chevron" aria-hidden="true" />}
+      </button>
+      {open && (
+        <ul className="asv-plan-dock-steps">
+          {plan.steps.map((step, index) => (
+            <li key={index} className={`is-${step.status}`}>
+              {step.status === 'completed' ? <Check size={12} /> : step.status === 'in_progress' ? <CircleDot size={12} /> : <Circle size={12} />}
+              <span>{step.step}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -248,6 +276,8 @@ export interface SessionComposerProps {
   steering?: boolean;
   interrupting: boolean;
   approvals: readonly ApprovalItem[];
+  /** The newest turn's unfinished step plan, docked at the top of the composer. */
+  plan?: PlanItem | null;
   readOnly?: boolean;
   /** The permission level, switchable between turns for direct sessions and live headless Workers. */
   policy?: AgentSessionPolicy;
@@ -1187,6 +1217,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
             void addFiles(dropped);
           }}
         >
+          {props.plan && <ComposerPlanDock plan={props.plan} />}
           {menuOpen && trigger && (
             <ComposerCommandMenu
               triggerKind={trigger.kind}
