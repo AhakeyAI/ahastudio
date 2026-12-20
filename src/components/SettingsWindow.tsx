@@ -2,6 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
 import { SettingsAppInfo } from './SettingsAppInfo';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
@@ -13,6 +14,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: stri
   { id: 'terminal', label: '终端' },
   { id: 'voice-input', label: '语音输入' },
   { id: 'cli-agents', label: 'CLI 与 Agent' },
+  { id: 'updates', label: '应用更新' },
 ];
 
 function initialSection(): SettingsSection {
@@ -46,13 +48,14 @@ export function SettingsWindow() {
               {section.label}
             </button>
           ))}
-          <SettingsAppInfo />
+          <SettingsAppInfo onOpenUpdates={() => setActiveSection('updates')} />
         </nav>
         <main className="settings-content">
           {activeSection === 'appearance' && <AppearanceSettingsPanel />}
           {activeSection === 'terminal' && <TerminalSettingsPanel />}
           {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
           {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
+          {activeSection === 'updates' && <AppUpdateSettingsPanel />}
         </main>
       </div>
     </div>

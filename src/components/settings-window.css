@@ -781,6 +781,25 @@
   color: var(--text-primary);
 }
 
+.settings-nav .settings-app-info-update-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: auto;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.settings-nav .settings-app-info-update-badge:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+
 @media (max-width: 640px) {
   .settings-app-info {
     margin: 0 0 0 auto;
@@ -1668,4 +1687,219 @@
   .cli-mgr-fact dd {
     margin-bottom: 6px;
   }
+}
+
+
+/* ---------- Application Updates panel ---------- */
+.app-update-version-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.app-update-pill.is-stable {
+  background: color-mix(in srgb, var(--status-info) 14%, transparent);
+  color: var(--status-info);
+}
+
+.app-update-pill.is-beta {
+  background: color-mix(in srgb, var(--status-warning) 16%, transparent);
+  color: var(--status-warning);
+}
+
+.app-update-pill.is-verified {
+  background: color-mix(in srgb, var(--status-success) 15%, transparent);
+  color: var(--status-success);
+}
+
+.app-update-status-text {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.app-update-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.app-update-release-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.app-update-notes-block {
+  margin: 12px 0;
+}
+
+.app-update-notes-label {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.app-update-notes {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.app-update-progress-wrap {
+  margin: 12px 0;
+}
+
+.app-update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-update-progress-track {
+  height: 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--bg-hover);
+}
+
+.app-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 140ms ease;
+}
+
+.app-update-error-box {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-danger) 40%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+}
+
+.app-update-error-box strong {
+  display: block;
+  color: var(--status-danger);
+  font-size: 12px;
+}
+
+.app-update-error-box p {
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.app-update-busy-box {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-warning) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--status-warning) 10%, transparent);
+}
+
+.app-update-busy-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.app-update-busy-list {
+  margin: 8px 0 0;
+  padding: 0 0 0 18px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.app-update-busy-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 3px;
+}
+
+.app-update-busy-list small {
+  color: var(--text-muted);
+}
+
+.app-update-busy-more {
+  color: var(--text-muted);
+}
+
+.app-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.app-update-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.app-update-recovery.is-warning {
+  border-color: color-mix(in srgb, var(--status-warning) 50%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 10%, var(--bg-panel));
+}
+
+.app-update-recovery.is-success {
+  border-color: color-mix(in srgb, var(--status-success) 45%, transparent);
+  background: color-mix(in srgb, var(--status-success) 9%, var(--bg-panel));
+}
+
+.app-update-recovery-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.app-update-recovery-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+}
+
+@keyframes app-update-spin-keyframes {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.app-update-spin {
+  animation: app-update-spin-keyframes 900ms linear infinite;
 }

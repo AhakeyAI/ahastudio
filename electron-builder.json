@@ -1,6 +1,14 @@
 {
   "appId": "com.ahastudio.desktop",
   "productName": "AhaStudio",
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "AhakeyAI",
+      "repo": "ahastudio",
+      "releaseType": "release"
+    }
+  ],
   "directories": {
     "output": "release"
   },
@@ -19,6 +27,11 @@
     "dist-electron/agent/agent-hook-relay.cjs"
   ],
   "mac": {
+    "target": [
+      "dmg",
+      "zip"
+    ],
+    "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
     "category": "public.app-category.developer-tools",
     "icon": "build/icon.icns",
     "entitlements": "build/entitlements.mac.plist",

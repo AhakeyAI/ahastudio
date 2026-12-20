@@ -34,7 +34,7 @@ test('UI preference validation keeps handheld mode out of voice preferences', ()
 
 test('settings deep links accept only real sections', () => {
   assert.equal(typeof settingsWindow.normalizeSettingsSection, 'function');
-  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents']) {
+  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents', 'updates']) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), section);
   }
   for (const section of ['backends-unconfigured', 'voice', '', null, 42]) {

@@ -1,5 +1,6 @@
 import { Check, Copy } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { appUpdateClient, updateBadgeLabel } from '../lib/app-update-client';
 import type { AppInfo } from '../types';
 
 /** The text copied for bug reports: product, version, runtime and OS, one per line. */
@@ -12,9 +13,14 @@ export function formatAppInfo(info: AppInfo): string {
 }
 
 /** App name and version at the bottom of the settings nav, with a copy button for the full details. */
-export function SettingsAppInfo() {
+export function SettingsAppInfo({ onOpenUpdates }: { onOpenUpdates?: () => void } = {}) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [copied, setCopied] = useState(false);
+  const { snapshot: updateSnapshot } = useSyncExternalStore(
+    appUpdateClient.subscribe,
+    appUpdateClient.getSnapshot,
+  );
+  const badge = updateBadgeLabel(updateSnapshot);
 
   useEffect(() => {
     let live = true;
@@ -44,6 +50,16 @@ export function SettingsAppInfo() {
     <div className="settings-app-info">
       <span className="settings-app-info-name">{info.name}</span>
       <span className="settings-app-info-version" title={formatAppInfo(info)}>{info.version}</span>
+      {badge && onOpenUpdates && (
+        <button
+          type="button"
+          className="settings-app-info-update-badge"
+          onClick={onOpenUpdates}
+          title="打开应用更新"
+        >
+          {badge}
+        </button>
+      )}
       <button type="button" className="settings-app-info-copy" onClick={() => void copy()} aria-label={label} title={label}>
         {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
       </button>

@@ -11,6 +11,11 @@ import {
 } from './orchestration/agent-permissions.js';
 import { normalizeOnboardingRecord, type OnboardingRecord } from './onboarding.js';
 import {
+  normalizeAppUpdateSettings,
+  type AppUpdateSettings,
+} from './updater/update-types.js';
+import { appVersion } from './app-identity.js';
+import {
   normalizeCliEnvSettings,
   type CliEnvMap,
   type CliEnvSettings,
@@ -21,10 +26,12 @@ export {
   normalizeOrchestrationSettings,
   normalizeAgentPermissionsSettings,
   normalizeCliEnvSettings,
+  normalizeAppUpdateSettings,
   type OrchestrationSettings,
   type AgentPermissionsSettings,
   type CliEnvMap,
   type CliEnvSettings,
+  type AppUpdateSettings,
 };
 
 export interface VoicePrint {
@@ -59,6 +66,8 @@ export interface Settings {
   onboarding?: OnboardingRecord;
   /** Per-CLI default environment variables injected into launched terminals and direct sessions. */
   cliEnv?: CliEnvSettings;
+  /** Application auto-update preferences (channel isolation, background check, auto download). */
+  appUpdate?: AppUpdateSettings;
 }
 
 let cachedSettings: Settings | null = null;
@@ -84,6 +93,7 @@ export async function installSettings(db: AppState): Promise<boolean> {
     else delete settings.onboarding;
   }
   if (settings.cliEnv) settings.cliEnv = normalizeCliEnvSettings(settings.cliEnv);
+  if (settings.appUpdate) settings.appUpdate = normalizeAppUpdateSettings(settings.appUpdate, appVersion());
   let available = true;
   try { cachedSettings = decodeLoadedSettings(settings); }
   catch {
@@ -206,6 +216,11 @@ export function getCliEnvSettings(): CliEnvSettings {
 
 export function getCliEnv(cliId: LocalCliId): CliEnvMap {
   return getCliEnvSettings()[cliId] ?? {};
+}
+
+/** Stored application update preferences, normalized with version-appropriate defaults. */
+export function getAppUpdateSettings(currentVersion = appVersion()): AppUpdateSettings {
+  return normalizeAppUpdateSettings(getSettings().appUpdate, currentVersion);
 }
 
 export function clearVoicePrint() {
