@@ -207,9 +207,9 @@ test('AgentSessionManager.prepareWake resumes a stopped Orchestrator so a slow c
   children[0].kill();
   await waitFor(() => manager.list()[0].status === 'failed', { label: 'Orchestrator process gone' });
 
-  slow.value = 300;
+  slow.value = 600;
   const unknown = [];
-  const queue = new SystemWakeQueue({ windowMs: 5, deliverTimeoutMs: 150 });
+  const queue = new SystemWakeQueue({ windowMs: 5, deliverTimeoutMs: 400 });
   queue.addResolver((key) => (key === 'ws_abc123' ? {
     scope: 'Workstream', title: 'Core', isSuspended: () => false, isBusy: () => manager.sessionBusy(session.id),
     prepare: (signal) => manager.prepareWake(session.id, signal),

@@ -435,7 +435,9 @@ function hangingOpenLauncher(drivers, { hangOpens = 1, holdExit = false } = {}) 
           this.openInput = input;
           return new Promise(() => {});
         }
-        return super.open(input);
+        this.openInput = input;
+        this.sessionId = input.resumeSessionId ?? `fake-${this.spec.handle}-${Math.random().toString(36).slice(2, 8)}`;
+        return this.sessionId;
       }
     })(spec, async () => 'done', drivers);
     driver.holdExit = holdExit && driver.spec.handle === 'hang';
