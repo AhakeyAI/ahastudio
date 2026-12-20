@@ -689,3 +689,48 @@ test('native handoff waits for quit, rejects event failures and timeouts, and re
   await handoff(() => app.emit('will-quit'));
   assert.equal(updater.listenerCount('error') + app.listenerCount('will-quit'), 0);
 });
+
+test('GitHub beta clients discover both beta.N and stable releases by their real tag and asset names', async () => {
+  const { GitHubProvider } = await import('electron-updater/out/providers/GitHubProvider.js');
+  const { resolveReleasePlan } = await import('../scripts/verify-release-version.mjs');
+  const { default: semver } = await import('semver');
+  for (const version of ['0.2.0-beta.2', '0.2.0']) {
+    const plan = resolveReleasePlan({ packageVersion: version, eventName: 'push', githubRef: 'refs/tags/v' + version });
+    const requests = [];
+    const provider = new GitHubProvider(
+      { provider: 'github', owner: 'AhakeyAI', repo: 'ahastudio', channel: 'beta' },
+      { channel: 'beta', allowPrerelease: true, fullChangelog: false, currentVersion: new semver.SemVer('0.2.0-beta.1') },
+      { platform: 'win32', executor: { async request(opts) {
+        requests.push(opts.path);
+        return 'version: ' + version + '\npath: app.exe\nsha512: stub';
+      } } },
+    );
+    provider.httpRequest = async () => '<feed>' + [plan.tag, 'v0.2.0-beta.1'].map(tag =>
+      '<entry><link href="https://github.com/AhakeyAI/ahastudio/releases/tag/' + tag + '"/><title>test</title><content>notes</content></entry>'
+    ).join('') + '</feed>';
+    const update = await provider.getLatestVersion();
+    assert.equal(update.tag, plan.tag);
+    assert.equal(update.version, version);
+    assert.deepEqual(requests, ['/AhakeyAI/ahastudio/releases/download/' + plan.tag + '/beta.yml']);
+  }
+});
+
+test('an idle install resumes waiting when a terminal opens during backup', async t => {
+  const { service, state, deps, calls, ready } = updateFixture(t);
+  await ready();
+  const backup = deps.createPreUpdateBackup;
+  deps.createPreUpdateBackup = async () => {
+    state.terminals = ['active'];
+    return backup();
+  };
+  assert.ok(service.scheduleInstallWhenIdle().ok);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(service.getSnapshot().status, 'waiting-for-idle');
+  assert.equal(calls.installs, 0);
+  deps.createPreUpdateBackup = backup;
+  state.terminals = [];
+  service.notifyActivityChanged();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.installs, 1);
+  assert.equal(calls.backups, 2);
+});
