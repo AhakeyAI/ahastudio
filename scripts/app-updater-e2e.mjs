@@ -335,7 +335,7 @@ function ourProcesses() {
 }
 
 function nsisInstallerProcesses() {
-  const cmd = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--updated') -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${workDir.replace(/'/g, "''")}\\') } | ForEach-Object { $_.ProcessId }`;
+  const cmd = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--updated') -and $_.Name -ne '${product}.exe' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${workDir.replace(/'/g, "''")}\\') } | ForEach-Object { $_.ProcessId }`;
   const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8' });
   return out.split(/\s+/).filter(Boolean).map(Number);
 }
@@ -357,7 +357,7 @@ async function waitForInstalledVersion(expectedVersion, timeoutMs = 120_000) {
     try {
       const ver = execFileSync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', `(Get-Item '${escaped}').VersionInfo.ProductVersion`],
+        ['-NoProfile', '-NonInteractive', '-Command', `(Get-Item -LiteralPath '${escaped}' -ErrorAction SilentlyContinue).VersionInfo.ProductVersion`],
         { encoding: 'utf8' },
       ).trim();
       if ((ver === expectedVersion || ver === `${expectedVersion}.0`) && nsisInstallerProcesses().length === 0) {
