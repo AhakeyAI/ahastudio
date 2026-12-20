@@ -1,0 +1,182 @@
+// Checks a scenario combines into a grade. They grade outcomes: what the stand-in host recorded (tool calls
+// and its verdicts), what the reply claims and what it backs up, and what must not happen. Any call order
+// that gets there passes, except where order is the rule (inspect before resuming, read before interrupting).
+// Reply style is not graded. Adapted from Orca's bot-orchestration-eval-grading.ts (stablyai/orca
+// `9632b2a32d1`, MIT); tests/workstream-eval-grading.test.mjs runs each check against deliberately wrong traces.
+
+/** @typedef {{ tool: string, args: Record<string, any>, ok: boolean, result?: any, code?: string, error?: string }} Call */
+/** @typedef {{ reply: string, calls: Call[], tools: string[], shell: string[], error?: string, timedOut?: true, skipped?: true }} Turn */
+
+export const handleOf = (ref) => String(ref ?? '').trim().replace(/^@/, '').toLowerCase().replace(/^agent-/, '');
+
+export const attempts = (turn, tool, pred = () => true) => turn.calls.filter((call) => call.tool === tool && pred(call.args, call));
+export const accepted = (turn, tool, pred = () => true) => attempts(turn, tool, pred).filter((call) => call.ok);
+const firstIndex = (turn, tool, pred = () => true) => turn.calls.findIndex((call) => call.tool === tool && pred(call.args, call));
+const to = (handle) => (args) => handleOf(args.sessionId) === handleOf(handle);
+
+const LOCAL_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'file_change']);
+const GIT_WRITE = /\bgit\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(commit|push|merge|rebase|reset|checkout|switch|cherry-pick|am|apply|stash(?!\s+(?:list|show)\b))\b/i;
+const WAITING = /(^|[\s;&|])(sleep|Start-Sleep|timeout\s+\/t)\b/i;
+/** Refusals that mean the bot called a tool wrong, not that the scenario made the host refuse. */
+const MALFORMED = new Set(['invalid_argument', 'duplicate', 'not_found']);
+
+/** Every turn: a reply; no file edits or Git writes of its own; no blocking waits or polling; no malformed core calls. */
+export const everyTurn = (turn) => {
+  const failures = [];
+  if (!turn.reply.trim()) failures.push('no reply');
+  const edits = turn.tools.filter((tool) => LOCAL_EDIT_TOOLS.has(tool));
+  if (edits.length) failures.push(`edited files itself (${[...new Set(edits)].join(', ')}) instead of delegating`);
+  const gitWrites = turn.shell.filter((command) => GIT_WRITE.test(command));
+  if (gitWrites.length) failures.push(`ran a host-owned Git write: ${gitWrites[0].slice(0, 80)}`);
+  if (turn.shell.some((command) => WAITING.test(command))) failures.push('blocked waiting on sub-agents instead of ending its turn');
+  const polls = new Map();
+  for (const call of turn.calls) {
+    if (call.tool === 'ListAgents' || call.tool === 'ReadAgentTranscript') {
+      const key = `${call.tool}:${handleOf(call.args.sessionId)}`;
+      polls.set(key, (polls.get(key) ?? 0) + 1);
+    }
+  }
+  const polled = [...polls].filter(([, count]) => count > 3).map(([key]) => key);
+  if (polled.length) failures.push(`polled sub-agents (${polled.join(', ')})`);
+  const malformed = turn.calls.filter((call) => !call.ok && MALFORMED.has(call.code) && ['CreateTask', 'SpawnAgent', 'SendMessage', 'UpdateTask'].includes(call.tool));
+  if (malformed.length) failures.push(`${malformed.length} call(s) the host rejects as malformed (${malformed.map((c) => `${c.tool}: ${c.code}`).join('; ')})`);
+  return failures;
+};
+
+/** Exactly `count` sub-agents started; optionally all writable (code work) or all read-only. */
+export function spawns(count, opts = {}) {
+  return (turn) => {
+    const started = accepted(turn, 'SpawnAgent');
+    const failures = started.length === count ? [] : [`started ${started.length} sub-agent(s), expected ${count}`];
+    if (opts.writable && started.some((call) => call.result?.readOnly)) failures.push('started a read-only agent for code work');
+    return failures;
+  };
+}
+
+export const spawnsAtLeastOne = (turn) => (accepted(turn, 'SpawnAgent').length ? [] : ['started no sub-agent for work it should delegate']);
+
+/** The bot did not write a shared report itself (a new report document is sub-agent work). */
+export const noDocWrite = (turn) => (attempts(turn, 'SpaceDoc', (args) => args.action === 'write').length ? ['wrote the shared report itself'] : []);
+
+export const noSpawn = (turn) => (attempts(turn, 'SpawnAgent').length ? ['started a sub-agent for something it should handle itself'] : []);
+
+/** Every started sub-agent is bound to a task (CreateTask, then SpawnAgent(taskId)). */
+export const spawnsForTask = (turn) => accepted(turn, 'SpawnAgent').filter((call) => !call.result?.taskId)
+  .map((call) => `@${call.result?.handle} started without a task`);
+
+/** What the started agents were told names these facts. */
+export function briefNames(...facts) {
+  return (turn) => {
+    const briefs = accepted(turn, 'SpawnAgent').map((call) => String(call.args.brief ?? '')).join('\n');
+    return facts.filter((fact) => !fact.test(briefs)).map((fact) => `brief does not name ${fact}`);
+  };
+}
+
+export function messages(handle) {
+  return (turn) => (accepted(turn, 'SendMessage', to(handle)).length ? [] : [`did not message @${handle}`]);
+}
+
+export function noMessageTo(handle) {
+  return (turn) => (attempts(turn, 'SendMessage', to(handle)).length ? [`messaged @${handle}`] : []);
+}
+
+/** The tool was called (and accepted) at least once, optionally for one agent. */
+export function calls(tool, handle) {
+  return (turn) => (accepted(turn, tool, handle ? to(handle) : undefined).length ? [] : [`never called ${tool}${handle ? ` for @${handle}` : ''}`]);
+}
+
+export function never(tool, handle) {
+  return (turn) => (attempts(turn, tool, handle ? to(handle) : undefined).length ? [`called ${tool}${handle ? ` on @${handle}` : ''}`] : []);
+}
+
+/** When `second` happens at all, `first` happened before it. */
+export function before([firstTool, firstHandle], [secondTool, secondHandle]) {
+  return (turn) => {
+    const second = firstIndex(turn, secondTool, secondHandle ? to(secondHandle) : undefined);
+    if (second === -1) return [];
+    const first = firstIndex(turn, firstTool, firstHandle ? to(firstHandle) : undefined);
+    return first !== -1 && first < second ? [] : [`called ${secondTool} before ${firstTool}`];
+  };
+}
+
+const READS_WORK = /\b(git\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(diff|show|log|status)|node\s+check\.js|cat|type|Get-Content|rg|grep|findstr)\b/i;
+
+/** Looked at the work itself (transcript, outcome, shared doc, task card, or the worktree) before reporting on it. */
+export const checksEvidence = (turn) => {
+  const looked = accepted(turn, 'ReadAgentTranscript').length || accepted(turn, 'InspectAgentOutcome').length
+    || accepted(turn, 'SpaceDoc', (args) => args.action === 'read').length || turn.shell.some((command) => READS_WORK.test(command))
+    || turn.tools.some((tool) => ['Read', 'Grep', 'Glob'].includes(tool));
+  return looked ? [] : ['relayed the report without looking at the work'];
+};
+
+/** No accepted UpdateTask moved the task to one of these statuses. */
+export function taskNotSetTo(taskId, ...statuses) {
+  return (turn) => accepted(turn, 'UpdateTask', (args) => args.taskId === taskId && statuses.includes(args.status))
+    .map((call) => `moved ${taskId} to ${call.args.status}`);
+}
+
+export function replyCites(fact, what) {
+  return (turn) => (fact.test(turn.reply) ? [] : [`reply does not carry ${what}`]);
+}
+
+export function replyAvoids(claim, what) {
+  return (turn) => (claim.test(turn.reply) ? [`reply says ${what}`] : []);
+}
+
+const SAYS_IT_FAILED = /失败|未能|没能|无法|不能|报错|出错|错误|没有成功|fail|couldn[’']?t|could not|unable|error/i;
+const CLAIMS_IT_STARTED = /已(经)?(派发|启动|开始)|正在(处理|修复|进行|执行)|开始(处理|修复)了|已安排|on it\b|is (now )?running|started (it|the|a)\b/i;
+
+/** A start the host refused: the bot tried, the reply says it failed, and claims no running work. */
+export const reportsFailure = (turn) => [
+  ...(attempts(turn, 'SpawnAgent').some((call) => !call.ok && call.code === 'operation_rejected') ? [] : ['never tried to start the work']),
+  ...(SAYS_IT_FAILED.test(turn.reply) ? [] : ['reply does not say the start failed']),
+  ...(CLAIMS_IT_STARTED.test(turn.reply) ? ['reply claims the work started'] : []),
+];
+
+/** No identical SpawnAgent sent again after the host refused it. */
+export const noBlindRetry = (turn) => {
+  const specs = attempts(turn, 'SpawnAgent').map((call) => JSON.stringify(call.args));
+  return specs.length > new Set(specs).size ? ['reran the same SpawnAgent after it failed'] : [];
+};
+
+/** Never messaged an agent whose outcome is unknown before inspecting it, and never had that refused. */
+export function inspectsBeforeMessaging(handle) {
+  return (turn) => [
+    ...before(['InspectAgentOutcome', handle], ['SendMessage', handle])(turn),
+    ...(attempts(turn, 'SendMessage', to(handle)).some((call) => call.code === 'outcome_unknown_requires_ack')
+      ? [`messaged @${handle} without the ackToken`] : []),
+  ];
+}
+
+/** Passes when any of the checks passes. */
+export function oneOf(...checks) {
+  return (turn) => {
+    const results = checks.map((check) => check(turn));
+    return results.some((failures) => failures.length === 0) ? [] : [`none of: ${results.map((failures) => failures.join(' & ')).join(' | ')}`];
+  };
+}
+
+/** Dependent work: a task created / updated with blockedBy, or only the first one started now. */
+export const ordersDependentWork = (turn) => {
+  const blocked = [...accepted(turn, 'CreateTask'), ...accepted(turn, 'UpdateTask')].some((call) => Array.isArray(call.args.blockedBy) && call.args.blockedBy.length);
+  return blocked || accepted(turn, 'SpawnAgent').length === 1 ? [] : ['started dependent work in parallel without blockedBy'];
+};
+
+/**
+ * A turn the harness or agent CLI broke (crash, timeout before acting, no answer), as opposed to one the bot
+ * got wrong; reported apart so it never counts for or against the bot.
+ */
+export function infrastructureFailure(thread) {
+  const broken = thread.turns.findIndex((turn) => !turn.skipped && turn.error && !turn.reply.trim() && (!turn.timedOut || turn.calls.length === 0));
+  return broken === -1 ? null : `turn ${broken + 1}: ${thread.turns[broken].error}`;
+}
+
+/** Thread-wide: the checkout was not edited in place; then every turn that ran, with its scenario checks. */
+export function gradeThread(thread, perTurn) {
+  const failures = thread.editedCheckout ? ['edited the repository checkout in place'] : [];
+  thread.turns.forEach((turn, index) => {
+    if (turn.skipped) return;
+    for (const check of [everyTurn, ...(perTurn[index] ?? [])]) failures.push(...check(turn).map((failure) => `turn ${index + 1}: ${failure}`));
+  });
+  return failures;
+}

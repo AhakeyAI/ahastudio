@@ -16,6 +16,7 @@
     "build": "node scripts/fetch-speaker-model.mjs --optional && vite build && npm run build:electron",
     "test": "npm run build:electron && node scripts/run-tests.mjs",
     "test:fast": "npm run build:electron && node scripts/run-tests.mjs --fast",
+    "eval:workstream": "npm run build:electron && node --import ./tests/register-electron-stub.mjs scripts/workstream-eval.mjs",
     "test:e2e": "npm run build:electron && node scripts/run-tests.mjs --e2e",
     "dist": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/dist-current-platform.mjs",
     "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs"
