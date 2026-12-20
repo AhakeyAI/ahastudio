@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src data:; object-src 'none'; base-uri 'none'">
+<title>AhaStudio · 产品讨论室</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="navigation.css">
+<link rel="stylesheet" href="files.css">
+<link rel="stylesheet" href="info.css">
+<body data-side="">
+<div id="settingsBar" hidden>AhaStudio · 设置</div>
+<main>
+<nav id="tree" aria-label="项目导航">
+  <div class="windowbar"><button class="iconBtn" data-icon="rail" id="treeToggle" aria-label="收起项目栏"></button></div>
+  <div class="brand"><span class="monogram">A</span>AhaStudio</div>
+  <div class="tree-title"><span>项目</span><button class="iconBtn addAction" data-icon="plus" id="add" aria-label="新建项目"><span>新建项目</span></button></div>
+  <div id="projects"></div>
+  <div class="treeBottom"><button id="settings" class="iconBtn" data-icon="settings" aria-label="设置"></button></div>
+</nav>
+<div id="workspace">
+  <header>
+    <button class="iconBtn" id="restoreTree" data-icon="rail" aria-label="展开项目栏"></button>
+    <div id="tabs" aria-label="当前产物的页签"></div>
+    <button id="cancelSelection" data-icon="close" hidden>拖动圈选 · Esc 取消</button>
+    <div class="sideButtons">
+      <button class="iconBtn" id="chatToggle" data-icon="chat" aria-label="讨论上下文"></button>
+      <button class="iconBtn" id="infoToggle" data-icon="right" aria-label="关联信息"></button>
+    </div>
+  </header>
+  <div id="content">
+  <section id="stage">
+    <div id="surface"></div>
+    <img id="modalPreview" alt="" hidden>
+    <div id="fileView" hidden></div>
+  </section>
+  <aside hidden>
+  <div id="info" hidden>
+    <div class="toolHeader">
+      <div id="toolTabs" role="tablist" aria-label="关联工具"></div>
+      <button id="addTool" aria-label="打开关联工具" aria-expanded="false" aria-controls="toolLauncher"></button>
+      <div class="spacer"></div>
+      <button id="maximizeInfo" aria-label="展开关联信息"></button>
+      <button class="closeSide" aria-label="关闭关联信息"></button>
+    </div>
+    <div id="toolLauncher" aria-label="关联工具列表" hidden></div>
+    <div id="panelStatus" role="status" hidden></div>
+    <iframe sandbox="allow-scripts" id="toolFrame" title="讨论室关联信息"></iframe>
+    <div id="library" hidden></div>
+    <div id="infoFooter">
+      <button id="panelTeam" class="link">成员与任务</button>
+      <button id="openDevices" class="link" aria-expanded="false" aria-controls="deviceBox">设备资源</button>
+      <div id="deviceBox" hidden>
+        <div id="projectInfo"></div>
+        <div id="devices"></div>
+        <div class="row"><button id="setup" class="link">语音设置</button><button id="diagnose" class="link">设备详情</button></div>
+      </div>
+    </div>
+  </div>
+  <div id="chat">
+<div class="toolbar">
+  <div class="row"><strong>房间讨论</strong>
+    <div class="spacer"></div><button id="new" class="link">＋ 新话题</button><button id="options" aria-label="讨论设置">•••</button><button data-icon="close" class="iconBtn closeSide" aria-label="关闭聊天"></button></div>
+  <div class="row"><select id="rooms" aria-label="切换历史讨论"></select><button id="search">搜索</button></div>
+  <input id="filter" type="search" placeholder="搜索问题、回答或选区" maxlength="120" hidden>
+</div>
+<div class="scroll" id="scroll">
+  <button class="link" id="older" hidden>查看更早消息</button>
+  <div id="empty" hidden><div class="icon">⌖</div><b>从一个选区开始讨论</b><p id="guide"></p></div>
+  <div id="messages" aria-live="polite"></div>
+</div>
+<div id="chatDock" aria-label="产物交互区"></div>
+<div class="composer">
+  <div class="row rosterLine"><div id="avatars"></div><div class="spacer"></div><button id="presence" class="link"></button></div>
+  <div id="error" role="alert" hidden></div>
+  <div class="row quote" id="quote" hidden><span id="quoted"></span><button class="link" id="unquote">×</button></div>
+  <div id="draft" class="row" hidden><button class="link" id="useDraft">取回语音草稿</button><span>未自动发送</span><button id="dismiss" class="link">丢弃</button></div>
+  <div id="partial" role="status" hidden></div>
+  <div class="row" id="targetBar"><button id="at" class="link">@ 成员</button><button class="link" id="target"></button><div class="spacer"></div><button id="tasks" class="link">任务</button></div>
+  <div id="picker" hidden></div>
+  <textarea id="question"  maxlength="1200" placeholder="问林夏，或输入 @ 点名…" rows="2"></textarea>
+  <div class="row controls">
+    <small id="sourceMode"></small>
+    <label><input id="voice" type="checkbox">播报</label>
+    <div class="spacer"></div>
+    <button id="ask">发送 ↑</button>
+  </div>
+  <div class="row foot"><small id="usage"></small><div class="spacer"></div><button id="inspect" class="link">预览本轮输入</button></div>
+</div>
+</div>
+<div id="drawer" hidden>
+  <div class="row"><strong id="title"></strong><div class="spacer"></div><button id="back">返回</button></div>
+  <div id="details"></div>
+</div>
+</aside>
+</div>
+</div>
+</main>
+<dialog id="creation" aria-labelledby="creationTitle">
+  <div class="creationTitleBar"><strong id="creationTitle"></strong><button class="iconBtn" id="creationClose" data-icon="close" aria-label="关闭弹窗"></button></div>
+  <div id="creationBody"></div>
+  <div class="creationActions"><div id="creationAlternate"></div><button id="creationCancel">取消</button><button id="creationConfirm" class="primary"></button></div>
+</dialog>
+<script src="portraits.js"></script><script src="ui.js"></script><script src="people.js"></script>
+<script src="files.js"></script><script src="shell.js"></script><script src="creation.js"></script><script src="../.room-a/panel/model.js"></script><script src="info.js"></script><script src="controls.js"></script>
+</body></html>

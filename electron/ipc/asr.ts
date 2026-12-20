@@ -17,6 +17,14 @@ import { getSettings } from '../store.js';
 import { XfyunIatSession, type AsrLanguage, type XfyunCredentials } from '../asr/xfyun-iat.js';
 import { createWsWebSocketFactory } from '../asr/ws-transport.js';
 
+let roomCapturing = false;
+let otherCapturing = () => false;
+export function reserveRoomMicrophone(enable: boolean): boolean {
+  if (enable && (roomCapturing || otherCapturing())) return false;
+  roomCapturing = enable;
+  return true;
+}
+
 export function registerAsrIpc(): void {
   const MAX_POLISH_CHARS = 20_000;
   const MAX_STREAM_FRAME_SAMPLES = 4_096;
@@ -32,6 +40,7 @@ export function registerAsrIpc(): void {
     accepting: boolean;
     idleTimer: NodeJS.Timeout;
   } | null = null;
+  otherCapturing = () => !!activeStream;
   let preRollFrames: Float32Array[] = [];
 
   const cancelActiveStream = (reason: string) => {
@@ -74,6 +83,7 @@ export function registerAsrIpc(): void {
   });
 
   ipcMain.on('asr:stream-frame', (_event, pcmBuffer: ArrayBuffer, live = false) => {
+    if (roomCapturing) { preRollFrames = []; return; }
     if (!(pcmBuffer instanceof ArrayBuffer)) return;
     if (
       pcmBuffer.byteLength === 0
@@ -94,6 +104,7 @@ export function registerAsrIpc(): void {
     options?: { lang?: AsrLanguage; includePreRoll?: boolean },
   ) => {
     try {
+      if (roomCapturing) return { ok: false, error: '讨论室正在使用麦克风' };
       // Idempotent start: renderer remounts / double-clicks must not toast
       // "already running" while a healthy stream is still accepting audio.
       if (activeStream?.accepting) {

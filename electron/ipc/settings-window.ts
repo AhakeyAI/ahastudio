@@ -11,13 +11,25 @@ import { themeBackgroundColor } from '../renderer-security.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-let settingsWindow: BrowserWindow | null = null;
+type SettingsHost = Pick<BrowserWindow, 'webContents' | 'isDestroyed' | 'focus' | 'close'>;
+let settingsWindow: SettingsHost | null = null;
 export const getSettingsWindow = () => (
   settingsWindow && !settingsWindow.isDestroyed() && !settingsWindow.webContents.isDestroyed()
     ? settingsWindow
     : null
 );
 export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id ?? null;
+
+// Main-process only. Share the settings identity and existing close/section IPC
+// with a dedicated settings renderer, never with its containing window.
+export function attachEmbeddedSettingsWindow(host: SettingsHost): void {
+  if (getSettingsWindow()) throw new Error('设置已打开');
+  settingsWindow = host;
+  host.webContents.once('destroyed', () => {
+    if (settingsWindow === host) settingsWindow = null;
+  });
+  configureSettingsLinks(host);
+}
 
 export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
 
@@ -29,6 +41,18 @@ export function normalizeSettingsSection(value: unknown): SettingsSection | null
 
 function getThemeBackgroundColor(): string {
   return themeBackgroundColor(nativeTheme.shouldUseDarkColors);
+}
+
+function configureSettingsLinks(win: SettingsHost): void {
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        void shell.openExternal(url);
+      }
+    } catch { /* ignore unparseable URLs */ }
+    return { action: 'deny' };
+  });
 }
 
 function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
@@ -62,7 +86,7 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
 
   win.on('closed', () => {
     nativeTheme.removeListener('updated', onThemeUpdated);
-    settingsWindow = null;
+    if (settingsWindow === win) settingsWindow = null;
   });
 
   // Inject the same CSP as the main window so the settings renderer can load
@@ -107,16 +131,7 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
     });
   });
 
-  // External links → OS browser.
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const u = new URL(url);
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        void shell.openExternal(url);
-      }
-    } catch { /* ignore unparseable URLs */ }
-    return { action: 'deny' };
-  });
+  configureSettingsLinks(win);
 
   win.webContents.on('did-fail-load', (_e, code, desc) => {
     console.error('[settings-window] load failed:', code, desc);

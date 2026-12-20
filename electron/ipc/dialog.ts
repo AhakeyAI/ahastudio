@@ -1,9 +1,11 @@
-import { ipcMain, dialog } from 'electron';
+import { ipcMain, dialog, type BrowserWindow } from 'electron';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { listSubdirs } from '../dir-list.js';
 import type { IpcContext } from './context.js';
+
+type DialogContext = Pick<IpcContext, 'getCurrentCwd'> & { liveWindow: () => BrowserWindow | null };
 
 const MAX_PATH_LENGTH = 4096;
 
@@ -13,7 +15,7 @@ const MAX_PATH_LENGTH = 4096;
 // Worker starts modifying files later.
 // Re-fetch liveWindow because the pick is async — the user may have cmd-Q'd
 // between picking and confirming.
-async function confirmCwdGrant(ctx: IpcContext, picked: string): Promise<string | null> {
+async function confirmCwdGrant(ctx: DialogContext, picked: string): Promise<string | null> {
   const winConfirm = ctx.liveWindow();
   if (!winConfirm) return null;
   const confirm = await dialog.showMessageBox(winConfirm, {
@@ -32,7 +34,7 @@ async function confirmCwdGrant(ctx: IpcContext, picked: string): Promise<string 
   return picked;
 }
 
-export function registerDialogIpc(ctx: IpcContext): void {
+export function registerDialogIpc(ctx: DialogContext): void {
   ipcMain.handle('dialog:pick-cwd', async () => {
     const win = ctx.liveWindow();
     if (!win) return null;

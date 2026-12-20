@@ -1,0 +1,78 @@
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+html, body { width:100%; height:100%; margin:0; overflow:hidden; background:transparent }
+body {
+  padding:10px;
+  color:#222724;
+  font:500 13px/1.35 -apple-system,"PingFang SC",sans-serif;
+  user-select:none;
+  -webkit-user-select:none;
+}
+button, select { appearance:none; font:inherit; color:inherit; cursor:pointer; padding:0; border:0; background:transparent }
+button, .versions { display:flex; justify-content:center; align-items:center; gap:6px; height:38px; border-radius:22px; white-space:nowrap }
+button, .versions { transition:background-color .14s, color .14s }
+button:focus-visible, .versions:focus-within { outline:2px solid #4a9d87; outline-offset:1px }
+button:enabled:hover, .versions:not(:has(:disabled)):hover { background:#f2f4f3 }
+button:enabled:active { background:#e9edeb }
+button:disabled, .versions:has(:disabled) { opacity:.45 }
+button:disabled, select:disabled { cursor:default }
+button > svg, .submit svg, .versions svg { width:18px; height:18px; flex:none; stroke:currentColor; stroke-width:1.75; fill:none; stroke-linejoin:round; stroke-linecap:round }
+#dock, #expand, #selection {
+  width:100%; position:relative; background:#fff;
+  border:1px solid #21273121; border-radius:18px;
+  box-shadow:0 3px 9px #172c3519, 0 1px 2px #2836310d;
+}
+#dock { height:162px }
+.toolRow { position:relative; height:53px; border-radius:0 0 17px 17px }
+.toolRow:before { content:''; position:absolute; height:1px; inset:0 13px auto; background:#eaeceb }
+.tools { display:flex; align-items:center; justify-content:space-between; height:100%; padding:0 11px; gap:6px }
+.versions { position:relative; flex:1; min-width:0; gap:5px; border-radius:10px }
+.versions select { position:absolute; inset:0; opacity:0; width:100%; height:100% }
+#versionLabel { overflow:hidden; text-overflow:ellipsis }
+.chevron { width:14px; height:14px; stroke-width:2; color:#69706c }
+.divider { width:1px; height:16px; background:#e6e8e7 }
+#area { width:70px; border-radius:10px }
+#hold { width:108px; height:36px; color:white; background:#1b201e; font-weight:600 }
+#hold:hover:enabled { background:#313936 }
+#hold .voice { stroke-width:2.3 }
+#expand { height:100%; border-radius:20px }
+#expand:hover { background:#f1f4f2 }
+#expand svg { width:17px; height:17px; stroke-width:2.2 }
+#selection { display:flex; align-items:center; gap:4px; margin-top:6px; height:42px; padding:0 7px; border-radius:13px; border-color:#c2e4d9; background:#ebf9f3; color:#205e4d }
+#focusTop { flex:1; min-width:0; justify-content:start; font-size:12px; gap:9px; border-radius:9px; padding:0 2px; height:32px }
+#crop { width:46px; height:28px; border:1px solid #1747341f; border-radius:6px; background:white; object-fit:contain }
+#chosenLabel { overflow:hidden; text-overflow:ellipsis }
+#dismissFocus { width:27px; height:27px; flex:none }
+#dismissFocus svg { width:16px; height:16px }
+#focusTop:hover, #dismissFocus:hover:enabled { background:#dcf1e8 }
+.listening {
+  display:flex; align-items:center; gap:5px; padding:0 10px;
+  position:absolute; inset:0; border-radius:inherit;
+  background:linear-gradient(115deg,#f2fbf6,#ecfaf8 66%,#effafa);
+  animation:show .16s ease-out;
+}
+@keyframes show { from { opacity:.3 } to { opacity:1 } }
+#dock.recording { border-color:#a1d9cc }
+#cancel, .submit { width:34px; height:34px; border-radius:50%; display:grid; place-items:center; flex:none }
+#cancel { color:#396258; background:#fff; border:1px solid #d5e9e3 }
+#cancel:hover { background:#f7fcfa; color:#9b3c29 }
+#finish { flex:1; min-width:0; height:46px; gap:6px; color:#19594f; background:transparent }
+.submit { background:#137863; color:white }
+#finish:hover .submit { background:#115b4c }
+.signal { display:flex; flex:1; flex-direction:column; min-width:0; gap:2px }
+#wave { display:block; width:100%; height:24px }
+#transcript { font-size:12px; white-space:nowrap; overflow:hidden }
+@media(max-width:330px) {
+  .tools { gap:3px; padding:0 7px }
+  .versions { gap:3px }
+  #area { width:62px }
+  #hold { width:94px }
+}
+@media(max-width:308px) {
+  .versions svg:first-child { display:none }
+}
+.chat #dock, .chat #selection { box-shadow:none; border-radius:13px }
+.chat #dock { height:50px }
+.chat .toolRow { height:48px; border-radius:12px }
+.chat .toolRow:before { display:none }
+.chat #finish { height:44px }

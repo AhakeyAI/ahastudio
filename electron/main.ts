@@ -1,4 +1,5 @@
 import { app, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { workbenchFrame } from './workbench-frame.js';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -182,7 +183,7 @@ function registerAppProtocol(): void {
   });
 }
 
-function installSecurityGuards(win: BrowserWindow): void {
+function installSecurityGuards(win: Pick<BrowserWindow, 'webContents'>): void {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
     if (isTrustedRendererUrl(targetUrl)) return;
@@ -190,7 +191,32 @@ function installSecurityGuards(win: BrowserWindow): void {
   });
 }
 
+let embedded: ReturnType<NonNullable<typeof workbenchFrame>> | undefined;
+const nativeWindow = () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+
+function liveWorkbench(): ReturnType<IpcContext['liveWindow']> {
+  const frame = nativeWindow();
+  if (!frame || !embedded) return frame;
+  const wc = embedded.view.webContents;
+  if (wc.isDestroyed()) return null;
+  return {
+    webContents: wc,
+    isDestroyed: () => frame.isDestroyed() || wc.isDestroyed(),
+    isFocused: () => frame.isFocused(),
+    isMinimized: () => frame.isMinimized(),
+    restore: () => frame.restore(),
+    focus: () => { frame.focus(); wc.focus(); },
+  };
+}
+
 function createWindow(): void {
+  if (workbenchFrame) {
+    embedded = workbenchFrame(PRELOAD_PATH);
+    mainWindow = embedded.window;
+    installSecurityGuards(embedded.view);
+    mainWindow.once('closed', () => { mainWindow = null; embedded = undefined; });
+    return;
+  }
   const win = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -245,6 +271,7 @@ if (!gotLock) {
 }
 
 app.whenReady().then(async () => {
+  if (!gotLock) return;
   registerAppProtocol();
 
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
@@ -282,7 +309,7 @@ app.whenReady().then(async () => {
   }
 
   const ipcCtx: IpcContext = {
-    liveWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    liveWindow: liveWorkbench,
     getCurrentCwd: () => currentCwd,
     daemon: {
       dataDir: join(app.getPath('userData'), 'terminal-daemon'),
@@ -911,10 +938,10 @@ app.whenReady().then(async () => {
   disposeAgentHooks = registerAgentHooksIpc().dispose;
   registerGitIpc(ipcCtx);
   registerWorkspaceFsIpc(ipcCtx);
-  registerDialogIpc(ipcCtx);
+  registerDialogIpc({ liveWindow: nativeWindow, getCurrentCwd: ipcCtx.getCurrentCwd });
   registerAsrIpc();
   registerSettingsIpc({
-    isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
+    isPersonSender: (id) => id === settingsWindowSenderId() || (liveWorkbench()?.webContents.id === id),
   });
   registerSettingsWindowIpc();
   registerDesktopIpc();
@@ -929,7 +956,8 @@ app.whenReady().then(async () => {
   const broadcastDisplayChanged = () => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
-        win.webContents.send('display:changed');
+        const target = win === embedded?.window ? embedded.view : win;
+        if (!target.webContents.isDestroyed()) target.webContents.send('display:changed');
       }
     }
   };

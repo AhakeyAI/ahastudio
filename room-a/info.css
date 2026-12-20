@@ -1,0 +1,33 @@
+#info{position:relative;min-width:0;overflow:hidden}
+body[data-side=info].infoWide aside{width:min(65%,calc(100% - 384px))}
+.toolHeader,#toolTabs,.toolTab,.toolHeader button,.toolItem{display:flex;align-items:center}
+.toolHeader{height:41px;flex:none;gap:4px;padding:0 7px;background:#fdfdfd;border-bottom:1px solid #e7e7e8;user-select:none}
+#toolTabs{min-width:0;overflow-x:auto;gap:4px;scrollbar-width:none;padding:3px 0}
+.toolHeader button,.toolItem{border:0;background:none;flex:none;border-radius:6px;color:#55575c}
+.toolHeader button{height:28px;min-width:28px;justify-content:center;gap:6px;padding:0 6px}
+.toolHeader button:focus-visible{outline-offset:-2px}
+.toolHeader button.toolPick[aria-selected=true],.toolHeader button[aria-expanded=true]{color:#161719;background:#e6e6e9}
+.toolHeader button.toolPick[aria-selected=true]{padding-inline:9px 11px}
+.toolTab{flex:none;position:relative}
+.toolTab:has(.toolClose) .toolPick[aria-selected=true]{padding-right:26px}
+.toolHeader .toolClose{position:absolute;right:3px;min-width:18px;width:18px;height:18px;padding:2px}
+.toolHeader .toolClose:hover:enabled{background:#d7d7db}
+.toolTab .toolPick[aria-selected=false]+.toolClose{display:none}
+#toolLauncher{position:absolute;top:41px;left:0;z-index:5;width:min(100%,430px);max-height:calc(100% - 41px);overflow:auto;scrollbar-width:thin;background:white;padding:6px 7px;border-bottom:1px solid var(--line);box-shadow:0 6px 16px #0001;border-radius:0 0 10px 10px}
+#toolLauncher .toolItem{width:100%;padding:8px 8px;gap:14px;text-align:left;white-space:normal;min-height:48px}
+.toolItem svg{flex:none}
+.toolItem strong,.toolItem small{display:block;line-height:1.36}
+.toolItem strong{font-weight:560;font-size:13.5px;color:#18191a}
+.toolItem small{color:#494a4e;font-weight:400;font-size:12px;margin-top:1px}
+.toolOpen{margin-left:auto;font:500 10.5px ui-monospace,monospace;letter-spacing:.06em;color:#77787c}
+#toolFrame,#panelStatus,#info #library{flex:1;width:100%;min-height:0;overflow:auto;border:0}
+#panelStatus{padding:20px;color:var(--muted);font-size:13px}
+#info #library{padding:4px 14px 16px}
+#info .pf-tree{max-height:none}
+#infoFooter{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;max-height:45%;overflow:auto;padding:5px 14px;border-top:1px solid var(--line)}
+#infoFooter .link{color:#616468}
+#infoFooter .link:hover{background:#f3f4f5}
+#deviceBox{width:100%;padding:0 0 7px}
+#deviceBox #projectInfo{padding:4px 4px 8px}
+#openDevices::after{content:"⌃";margin-left:6px}
+#openDevices[aria-expanded=true]::after{content:"⌄"}

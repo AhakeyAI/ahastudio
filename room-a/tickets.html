@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="aha-run" content="RUN_ID">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>潮汐音乐节 · 选票</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f2;color:#142f32;font:14px -apple-system,"PingFang SC",sans-serif}
+main{max-width:730px;margin:auto;padding:clamp(16px,4vh,44px) 32px}
+header,.row,footer,.step,.total{display:flex;align-items:center;justify-content:space-between}
+header{font-size:13px;margin-bottom:17px;color:#59716f}header b{color:#173f3f;font-size:17px;letter-spacing:.5px}
+article{overflow:hidden;border-radius:18px;background:white;box-shadow:0 10px 32px #113c3710,0 0 0 1px #113c370e}
+.poster{height:clamp(155px,30vh,230px);position:relative;background:#b7e8de;isolation:isolate;padding:26px 32px}
+svg{position:absolute;inset:0;height:100%;width:100%;z-index:-1}
+.poster b{font:800 12px Helvetica;letter-spacing:3px;color:#105255}
+h1{font-size:clamp(31px,5vw,44px);margin:6px 0 8px;letter-spacing:3px;color:#073e40}
+.poster span{font-size:13px;font-weight:600;color:#124c49}
+section{padding:6px 30px 24px}
+.row{padding:21px 0;border-bottom:1px solid #ebeeed}
+strong{font-size:16px}small{font-size:13px;color:#728280;display:block;margin-top:6px}
+.price{font-size:21px;font-weight:700}.step{gap:18px;font-size:17px;font-weight:600}
+button{border:none;cursor:pointer;font:inherit;background:#f0f4f3;color:inherit;border-radius:9px;padding:0}
+.step button{width:35px;height:35px;font-size:22px;font-weight:400}.step button:hover{background:#d8eae6}
+.step output{width:14px;text-align:center}
+footer{padding-top:22px}.total{gap:15px;padding:5px 0}.total b{font-size:30px;color:#007469;letter-spacing:-1px}
+#buy{color:white;padding:14px 34px;background:#073e40;font-weight:600;border-radius:11px}#buy:hover{background:#14605a}
+#hint{text-align:center;color:#6a817d;font-size:12px;margin-top:16px}
+@media(max-height:570px){main{padding:12px 26px}.row{padding:14px 0}header{margin-bottom:10px}footer{padding-top:12px}.poster{padding:17px 28px}section{padding-bottom:15px}}
+</style>
+<main id="tickets">
+<header><b data-aha-key="潮汐票务">≋　潮汐票务</b><span>选择门票　 /　 01</span></header>
+<article>
+<div class="poster" data-aha-key="潮汐音乐节海报">
+<svg viewBox="0 0 660 220" preserveAspectRatio="none" aria-hidden="true">
+<defs><linearGradient id="sky" x2="0.9" y2="0.4"><stop stop-color="#bcf0e7"/><stop offset="1" stop-color="#ffebbc"/></linearGradient>
+<pattern id="stripe" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M0 1H5" stroke="#fff6d8" opacity=".55"/></pattern></defs>
+<path fill="url(#sky)" d="M0 0H660V220H0z"/>
+<circle cx="523" cy="108" r="78" fill="#ff8254"/><circle cx="523" cy="108" r="78" fill="url(#stripe)"/>
+<path d="M0 183Q98 160 225 181T475 137T660 84V220H0" fill="#43b7aa"/>
+<path d="M0 200C244 122 438 248 660 119V220H0" fill="#097e7d"/>
+<path d="M0 210C250 150 347 278 660 148V220H0" fill="#065055"/>
+<g stroke="#d5faf3" fill="none" opacity=".75"><path d="M300 209Q431 135 480 143T660 110"/><path d="M340 214Q441 147 485 150T660 117"/><path d="M432 204Q531 165 660 166"/></g>
+<g stroke="#154942" stroke-width="2" fill="none"><path d="M368 72q9 -5 17 3q1 -9 12 -10"/><path d="M401 48q7 -3 12 3q1 -6 9 -7"/></g>
+</svg>
+<b>TIDAL FEST　/　LIVE</b><h1>潮汐音乐节</h1><span>厦门站　·　环岛路海滨公园</span>
+</div>
+<section>
+<div class="row" data-aha-key="单日票"><div><strong>周六场 · 单日票</strong><small>05 月 22 日　14:00 – 22:00</small></div><span class="price">¥198</span></div>
+<div class="row"><div data-aha-key="购买数量"><strong>购买数量</strong><small>每人限购 6 张</small></div>
+<div class="step"><button id="minus" aria-label="减少票数">−</button><output data-aha-key="当前票数" id="count"></output><button id="plus" aria-label="增加票数">+</button></div></div>
+<footer><div class="total" data-aha-key="合计"><span>合计</span><b id="total"></b></div><button id="buy">确认选票　→</button></footer>
+</section>
+</article>
+<div id="hint" data-aha-key="体验说明">体验场次 · 确认选票不会产生真实订单</div>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+let quantity=Number(sessionStorage.getItem('quantity'))||2
+function price(n) { return 198*n }
+function change(delta) {
+  quantity=Math.max(1,Math.min(6,quantity+delta))
+  sessionStorage.setItem('quantity',String(quantity))
+  $('count').value=quantity
+  $('total').textContent='¥'+price(quantity)
+  $('hint').textContent='体验场次 · 确认选票不会产生真实订单'
+}
+$('plus').onclick=()=>change(1)
+$('minus').onclick=()=>change(-1)
+$('buy').onclick=()=>{ $('hint').textContent='已选 '+quantity+' 张 · 合计 ¥'+price(quantity)+' · 未产生真实订单' }
+change(0)
+</script>
+</html>

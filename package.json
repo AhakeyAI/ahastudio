@@ -18,7 +18,10 @@
     "test:fast": "npm run build:electron && node scripts/run-tests.mjs --fast",
     "test:e2e": "npm run build:electron && node scripts/run-tests.mjs --e2e",
     "dist": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/dist-current-platform.mjs",
-    "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs"
+    "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs",
+    "room:a": "npm run build:electron && node room-a/start.mjs",
+    "room:a2": "npm run room:a --",
+    "room:b": "npm run build:electron && node room-a/start.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",

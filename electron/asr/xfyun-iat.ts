@@ -186,6 +186,7 @@ export class XfyunIatSession {
     private readonly credentials: XfyunCredentials,
     private readonly lang: AsrLanguage,
     private readonly webSocketFactory: WebSocketFactory = defaultWebSocketFactory,
+    private readonly partial?: (text: string) => void,
   ) {
     this.finalPromise = new Promise<XfyunResult>((resolve, reject) => {
       this.resolveFinal = resolve;
@@ -343,7 +344,10 @@ export class XfyunIatSession {
         this.fail(new Error(`Xunfei error ${String(response.code)}: ${String(response.message ?? 'unknown error')}`));
         return;
       }
-      if (response.data?.result) this.assembler.accept(response.data.result);
+      if (response.data?.result) {
+        this.assembler.accept(response.data.result);
+        this.partial?.(this.assembler.text());
+      }
       if (response.data?.status === 2 && !this.settled) {
         this.settled = true;
         this.accepting = false;

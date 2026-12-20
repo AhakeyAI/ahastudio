@@ -384,7 +384,16 @@ export function codexAppServerArgs(
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
 
+interface RoomTools {
+  specs: readonly Obj[];
+  read: (turnKey: string, tool: string, args: Obj) => unknown;
+}
+
 export function launchCodexPilot(options: {
+  /** Dedicated room capability. Never wired to Workstream MCP or to renderer IPC. */
+  roomTools?: RoomTools;
+  /** Disable general purpose tools and delegation for the visual discussion. */
+  visualOnly?: boolean;
   cwd: string;
   diagnostics?: boolean;
   /** Extra process environment for the worker (the Git guard); direct sessions pass nothing. */
@@ -413,6 +422,14 @@ export function launchCodexPilot(options: {
   if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
 
   const args = codexAppServerArgs(node, options.mcp);
+  if (options.roomTools && !options.visualOnly) throw new Error('Room tools require visual scope');
+  if (options.visualOnly) {
+    if (options.mcp) throw new Error('Visual sessions cannot enable Aha MCP');
+    for (const feature of ['apps', 'shell_tool', 'unified_exec', 'multi_agent', 'multi_agent_v2']) {
+      args.push('-c', `features.${feature}=false`);
+    }
+    args.push('-c', 'web_search="disabled"', '-c', 'mcp_servers={}');
+  }
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];
@@ -432,6 +449,7 @@ export function launchCodexPilot(options: {
     ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
     options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
     options.diagnostics === true,
+    options.roomTools,
   );
 }
 
@@ -488,6 +506,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     /** Aha MCP tool the thread must expose before it is usable; null for sessions without Aha MCP. */
     private readonly requiredMcpTool: string | null = 'report_done',
     private readonly diagnostics = false,
+    private readonly roomTools?: RoomTools,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -545,12 +564,16 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get sessionId(): string | null { return this.threadId; }
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
+  get currentTurnId(): string | null { return this.active?.id ?? null; }
   get latestTurnKey(): string | null { return this.outputTurnKey; }
 
   async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
+    if (this.roomTools && (!permission?.readOnly || network || executionScope === 'direct')) {
+      throw new Error('Room sessions must remain read-only');
+    }
     this.scope = executionScope ?? 'sandboxed-worker';
     this.requestedPermission = permissionStateFrom({ permission, policy });
     const effective = this.clamp(this.requestedPermission).state;
@@ -571,7 +594,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       };
       const result = object(resumeSessionId
         ? await this.request('thread/resume', { threadId: resumeSessionId, ...settings, excludeTurns: true })
-        : await this.request('thread/start', settings));
+        : await this.request('thread/start', { ...settings, ...(this.roomTools ? { dynamicTools: this.roomTools.specs } : {}) }));
       const id = string(object(result.thread).id);
       if (!id) throw new Error('Codex did not return a thread ID');
       if (resumeSessionId && id !== resumeSessionId) throw new Error('Codex resumed a different thread');
@@ -730,7 +753,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private initialize(): Promise<void> {
     this.initialized ??= this.request('initialize', {
       clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
-      ...(this.diagnostics ? { capabilities: { experimentalApi: true } } : {}),
+      ...(this.diagnostics || this.roomTools ? { capabilities: { experimentalApi: true } } : {}),
     }).then(
       () => this.write({ method: 'initialized' }),
       (error: unknown) => {
@@ -781,12 +804,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     });
   }
 
-  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [], permission, executionScope }: {
+  async startTurn({ turnKey, prompt, effort, model, policy, network, attachments = [], permission, executionScope, outputSchema, roomContext }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
-    network?: boolean; attachments?: readonly AgentTurnAttachment[];
+    network?: boolean; attachments?: readonly AgentTurnAttachment[]; outputSchema?: Obj; roomContext?: string;
   } & DriverPermissionInput): Promise<TurnDelivery> {
     if (!this.alive || !this.threadId || this.active) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
+    }
+    if (this.roomTools && (!permission?.readOnly || network || !roomContext)) {
+      return { status: 'not_accepted', reason: 'Missing read-only room context' };
     }
     // A turn may narrow the scope to a sandboxed worker, never widen it.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
@@ -819,7 +845,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     try {
       const result = object(await this.request('turn/start', {
         threadId: this.threadId,
-        input: codexTurnInput(prompt, attachments),
+        input: this.roomTools
+          ? [{ type: 'text', text: prompt, text_elements: [] },
+              ...attachments.filter(a => a.type === 'localImage').map(a => ({ type: 'localImage', path: a.path }))]
+          : codexTurnInput(prompt, attachments),
+        ...(this.roomTools ? {
+          clientUserMessageId: turnKey,
+          additionalContext: { aha_focus: { kind: 'untrusted', name: 'aha_focus', value: roomContext } },
+        } : {}),
+        ...(outputSchema ? { outputSchema } : {}),
         ...(effort ? { effort } : {}),
         ...(model ? { model } : {}),
         ...(sandboxPolicy ? { sandboxPolicy } : {}),
@@ -1241,6 +1275,20 @@ export class CodexAppServerPilot implements AgentSessionDriver {
 
   private async replyToServer(id: RpcId, method: string, params: Obj): Promise<void> {
     const turn = this.active;
+    if (method === 'item/tool/call' && this.roomTools) {
+      let text = 'Unavailable for this turn';
+      let success = false;
+      try {
+        const name = string(params.tool);
+        if (turn && !this.stopping && params.threadId === this.threadId && turn.id && turn.id === params.turnId &&
+            name && this.roomTools.specs.some(spec => spec.name === name)) {
+          text = JSON.stringify(this.roomTools.read(turn.turnKey, name, object(params.arguments)));
+          success = true;
+        }
+      } catch { text = 'Outside this selection or evidence budget'; }
+      if (!this.disconnected) this.write({ id, result: { success, contentItems: [{ type: 'inputText', text }] } });
+      return;
+    }
     if (method === 'item/tool/requestUserInput' && turn && !this.stopping &&
       params.threadId === this.threadId && (!turn.id || params.turnId === turn.id)) {
       const answers = await this.askUser(turn, method, params);
