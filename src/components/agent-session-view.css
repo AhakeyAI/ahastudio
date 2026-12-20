@@ -24,18 +24,19 @@
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 14%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 10%, transparent);
   --asv-file-pill-bg: var(--asv-tint);
-  --asv-shadow: var(--shadow-floating);
+  /* Dock cards (composer, banners) sit flat on the canvas; only popovers float. A zero shadow keeps comma lists valid. */
+  --asv-shadow: 0 0 0 0 transparent;
+  --asv-card-radius: var(--radius-md);
   --asv-mono: var(--font-mono);
-  /* Factory-style timeline surfaces: flat chips, cool prompt bar, calm muted tool-line ink. */
-  --asv-chip-bg: #eceef1;
-  --asv-chip-border: color-mix(in srgb, var(--asv-ink) 5%, transparent);
-  --asv-prompt-bg: color-mix(in srgb, #5d6487 12%, var(--workspace-bg));
-  --asv-prompt-border: color-mix(in srgb, #5d6487 19%, var(--workspace-bg));
+  /* Factory-style timeline surfaces: flat chips, seed-tinted prompt bar, calm muted tool-line ink. */
+  --asv-chip-bg: color-mix(in srgb, var(--asv-ink) 6%, var(--workspace-bg));
+  --asv-prompt-bg: var(--asv-bubble);
+  --asv-prompt-border: color-mix(in srgb, var(--asv-ink) 6%, var(--asv-bubble));
   --asv-row-ink: color-mix(in srgb, var(--asv-ink-strong) 72%, var(--asv-ink-2));
   --asv-row-muted: color-mix(in srgb, var(--asv-ink-2) 82%, var(--workspace-bg));
   --asv-term-bg: color-mix(in srgb, var(--asv-ink) 3%, var(--workspace-bg));
-  --asv-term-prompt: #3f8a4f;
-  --asv-write-edge: #4a8c57;
+  --asv-term-prompt: var(--asv-add);
+  --asv-write-edge: color-mix(in srgb, var(--status-success) 80%, var(--asv-ink));
 
   position: relative;
   display: flex;
@@ -44,8 +45,8 @@
   min-height: 0;
   background: var(--workspace-bg);
   color: var(--asv-ink);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 :root[data-appearance="dark"] .agent-session-view {
   --asv-file-link-border: color-mix(in srgb, var(--asv-link) 48%, transparent);
@@ -54,15 +55,11 @@
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 20%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 15%, transparent);
   --asv-file-pill-bg: color-mix(in srgb, var(--asv-ink) 6%, var(--workspace-bg));
-  --asv-chip-bg: #272a32;
-  --asv-chip-border: color-mix(in srgb, var(--asv-ink) 7%, transparent);
-  --asv-prompt-bg: color-mix(in srgb, #8a93c0 13%, var(--workspace-bg));
-  --asv-prompt-border: color-mix(in srgb, #8a93c0 20%, var(--workspace-bg));
+  --asv-chip-bg: color-mix(in srgb, var(--asv-ink) 8%, var(--workspace-bg));
+  --asv-prompt-border: color-mix(in srgb, var(--asv-ink) 8%, var(--asv-bubble));
   --asv-row-ink: color-mix(in srgb, var(--asv-ink-strong) 78%, var(--asv-ink-2));
   --asv-row-muted: color-mix(in srgb, var(--asv-ink-2) 85%, var(--workspace-bg));
   --asv-term-bg: color-mix(in srgb, var(--asv-ink) 4%, var(--workspace-bg));
-  --asv-term-prompt: #6cc07c;
-  --asv-write-edge: #5fae6d;
 }
 
 /* ---- Header ---- */
@@ -322,9 +319,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   width: 100%;
   max-width: none;
   min-width: 0;
-  padding: 9px 14px;
+  padding: 8px 12px;
   border: 1px solid var(--asv-prompt-border);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--asv-prompt-bg);
   color: var(--asv-ink-strong);
   text-align: left;
@@ -337,7 +334,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   position: absolute;
   inset: auto 0 0;
   height: 3lh;
-  border-radius: 0 0 8px 8px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   background: linear-gradient(to bottom, transparent, var(--asv-prompt-bg));
   pointer-events: none;
 }
@@ -787,9 +784,8 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-md blockquote { padding-left: 0.85em; border-left: 2px solid color-mix(in srgb, currentcolor 28%, transparent); color: var(--asv-ink-2); }
 .asv-md hr { margin: 1.1em 0; border: 0; border-top: 1px solid var(--asv-line); }
 .asv-md :not(pre) > code {
-  padding: 1px 5px;
-  border: 1px solid var(--asv-chip-border);
-  border-radius: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
   background: var(--asv-chip-bg);
   color: var(--asv-ink-strong);
   font-family: var(--asv-mono);
@@ -812,7 +808,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Bordered file-link code chips already read as interactive targets; skip double underline at rest. */
 .asv-md-link[data-code-link] { text-decoration-line: none; }
 .asv-md-link[data-file-link] > code {
-  border-color: var(--asv-file-link-border);
+  border: 1px solid var(--asv-file-link-border);
   background: var(--asv-file-link-bg);
   transition: border-color 120ms ease, background-color 120ms ease;
 }
@@ -911,11 +907,11 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   pointer-events: none;
 }
 .asv-dock-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto; pointer-events: auto; container-type: inline-size; }
-.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
+.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
 .asv-handoff > span { flex: 1; min-width: 0; color: inherit; }
-.asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
+.asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
 .asv-banner-lane { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; }
-.asv-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: 14px; background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; }
+.asv-banner { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; }
 .asv-banner.is-question { border-color: color-mix(in srgb, var(--workspace-accent) 35%, var(--asv-line)); background: color-mix(in srgb, var(--workspace-accent) 5%, var(--asv-surface)); }
 .asv-banner-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .asv-banner-head > svg { flex: none; color: var(--asv-warn); }
@@ -940,7 +936,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-approval-paths code { color: var(--asv-ink-2); font-family: var(--asv-mono); overflow-wrap: anywhere; }
 
 /* Queued messages sit just above the input, tucked under its rounded top edge. */
-.asv-queue { margin: 0 14px -12px; padding: 6px 8px 16px; border: 1px solid var(--asv-line); border-bottom: 0; border-radius: 12px 12px 0 0; background: var(--asv-tint); font-size: 12.5px; }
+.asv-queue { margin: 0 14px -12px; padding: 6px 8px 16px; border: 1px solid var(--asv-line); border-bottom: 0; border-radius: var(--asv-card-radius) var(--asv-card-radius) 0 0; background: var(--asv-tint); font-size: 12.5px; }
 .asv-queue-head { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 4px 4px; color: var(--asv-ink-2); font-size: 12px; }
 .asv-queue-head > svg { flex: none; }
 .asv-queue-head > span:not(.asv-spacer) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -958,12 +954,12 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-queue-row .asv-act { flex: none; opacity: 0.55; }
 .asv-queue-row:hover .asv-act, .asv-queue-row .asv-act:focus-visible { opacity: 1; }
 
-.asv-composer { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 20px; background: var(--asv-surface); box-shadow: var(--asv-shadow); transition: border-color 120ms ease; }
+.asv-composer { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius); background: var(--asv-surface); box-shadow: var(--asv-shadow); transition: border-color 120ms ease; }
 .asv-composer:focus-within { border-color: color-mix(in srgb, var(--asv-ink) 28%, transparent); }
 .asv-composer.is-ended { padding: 12px 16px; color: var(--asv-ink-2); font-size: 13px; text-align: center; }
-.asv-composer-input { display: block; width: 100%; min-height: 24px; padding: 12px 16px 6px; border: 0; background: none; color: var(--asv-ink-strong); font: inherit; line-height: 1.5; resize: none; outline: none; box-sizing: border-box; }
+.asv-composer-input { display: block; width: 100%; min-height: 24px; padding: 10px 12px 4px; border: 0; background: none; color: var(--asv-ink-strong); font: inherit; line-height: 1.5; resize: none; outline: none; box-sizing: border-box; }
 .asv-composer-input::placeholder { color: var(--asv-ink-2); opacity: 0.8; }
-.asv-composer-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 4px 10px 8px 12px; min-width: 0; }
+.asv-composer-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 2px 8px 6px 10px; min-width: 0; }
 .asv-composer-hint { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--asv-ink-2); font-size: 11.5px; opacity: 0.75; }
 .asv-composer-actions {
   display: inline-flex;
@@ -984,13 +980,13 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border: 1px solid var(--asv-line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--asv-surface);
   color: var(--asv-ink);
   cursor: pointer;
@@ -1005,11 +1001,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   border-color: transparent;
   background: var(--asv-ink-strong);
   color: var(--workspace-bg);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 12%), 0 4px 10px -4px rgb(0 0 0 / 28%);
 }
 .agent-session-view .asv-round-btn.is-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--asv-ink-strong) 86%, var(--workspace-bg));
-  box-shadow: 0 2px 4px rgb(0 0 0 / 14%), 0 6px 14px -4px rgb(0 0 0 / 32%);
 }
 .agent-session-view .asv-round-btn:disabled { opacity: 0.4; cursor: default; }
 .agent-session-view .asv-round-btn.is-primary:disabled {
@@ -1089,9 +1083,9 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
   max-width: calc(100vw - 32px);
   padding: 10px 12px;
   border: 1px solid var(--asv-line);
-  border-radius: 10px;
+  border-radius: var(--asv-card-radius);
   background: var(--asv-surface);
-  box-shadow: var(--asv-shadow);
+  box-shadow: var(--shadow-floating);
   color: var(--asv-ink);
   font-size: 12px;
   white-space: normal;
@@ -1126,7 +1120,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-composer-tools { display: flex; flex: 1 1 auto; align-items: center; gap: 2px; min-width: 0; margin-left: -4px; }
 .agent-session-view .asv-tool-btn {
   display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 220px; height: 28px; min-height: 28px; padding: 0 9px;
-  border: 0; border-radius: 999px; background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; cursor: pointer;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; cursor: pointer;
 }
 .agent-session-view .asv-overflow-btn.is-warn { color: var(--asv-warn); }
 .agent-session-view .asv-overflow-btn.is-bad { color: var(--asv-bad); }
@@ -1146,7 +1140,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-pop {
   position: absolute; bottom: calc(100% + 8px); z-index: 30; display: flex; flex-direction: column; gap: 4px;
   width: 300px; max-width: calc(100vw - 32px); max-height: min(460px, 62vh); padding: 6px; overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--shadow-floating);
   box-sizing: border-box;
   animation: asv-pop-in 120ms ease-out;
@@ -1290,7 +1284,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 .asv-suggest {
   position: absolute; right: 8px; bottom: calc(100% + 8px); left: 8px; z-index: 30; display: flex; flex-direction: column;
   max-height: 312px; padding: 6px; overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--shadow-floating);
   animation: asv-pop-in 120ms ease-out;
 }
@@ -1332,7 +1326,7 @@ html.handheld .agent-session-view > .aha-crew-overlay { top: 52px; }
 /* Inline slash-command banners above the composer (`/clear`, `/usage-limits`, `/goal`, `/feedback`). */
 .asv-slash-banner {
   display: flex; flex-direction: column; gap: 8px; padding: 9px 12px;
-  border: 1px solid var(--asv-line); border-radius: 13px;
+  border: 1px solid var(--asv-line); border-radius: var(--asv-card-radius);
   background: var(--asv-surface); box-shadow: var(--asv-shadow); font-size: 12.5px;
 }
 .asv-slash-banner.is-info {

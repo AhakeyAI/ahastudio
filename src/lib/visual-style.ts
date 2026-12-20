@@ -2,7 +2,7 @@
 // (accent / bg / fg / user bubble). Everything else in tokens.css derives from these seeds.
 
 export type VisualAppearance = 'light' | 'dark';
-export type VisualPresetId = 'catppuccin' | 'orca';
+export type VisualPresetId = 'catppuccin' | 'orca' | 'graphite';
 export type SeedKey = 'accent' | 'bg' | 'fg' | 'userBubble';
 
 export type SeedColors = Record<SeedKey, string>;
@@ -50,6 +50,15 @@ export const VISUAL_PRESETS: Record<VisualPresetId, VisualPreset> = {
       dark: { accent: '#60A5FA', bg: '#111113', fg: '#F4F4F5', userBubble: '#27272A' },
     },
   },
+  graphite: {
+    id: 'graphite',
+    label: '石墨灰',
+    description: '中性石墨灰配低饱和紫，界面安静、信息更密',
+    seeds: {
+      light: { accent: '#6D5BD0', bg: '#F7F7F7', fg: '#1E1E1E', userBubble: '#EBEBEB' },
+      dark: { accent: '#A799E6', bg: '#1F1F1F', fg: '#CCCCCC', userBubble: '#2A2A2A' },
+    },
+  },
 };
 
 export const DEFAULT_PRESET_ID: VisualPresetId = 'catppuccin';
@@ -84,7 +93,7 @@ export function isFullHexColor(input: string): boolean {
 }
 
 export function isPresetId(value: unknown): value is VisualPresetId {
-  return value === 'catppuccin' || value === 'orca';
+  return value === 'catppuccin' || value === 'orca' || value === 'graphite';
 }
 
 function parseOverrides(raw: unknown): Partial<SeedColors> {

@@ -87,6 +87,8 @@ test('visual style: persisted JSON round-trips; corrupt, unknown, or invalid val
   const { mod } = await loadVisualStyle('-parse');
   const state = { preset: 'orca', overrides: { light: { bg: '#FFFFFF' }, dark: { accent: '#112233', fg: '#EEEEEE' } } };
   assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(state)), state);
+  const graphite = { preset: 'graphite', overrides: { light: {}, dark: {} } };
+  assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(graphite)), graphite);
   for (const raw of [null, undefined, '', '{', '[]', '42', 'null']) {
     assert.deepEqual(mod.parseVisualStyle(raw), mod.DEFAULT_VISUAL_STYLE, `fallback for ${String(raw)}`);
   }
