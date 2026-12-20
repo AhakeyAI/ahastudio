@@ -29,7 +29,7 @@ const { createTimelineSnapshotStore } = await import(await loadTs('../src/lib/ti
 const { isGitStatusEqual } = await import(await loadTs('../src/lib/git-status-equality.ts'));
 const virtual = await import(await loadTs('../src/lib/virtual-list.ts'));
 
-const { applyWorkerTimelinePatch: mergePatch, pendingApprovals } = await import(timelineModelUrl);
+const { applyWorkerTimelinePatch: mergePatch, pendingApprovals, activePlan } = await import(timelineModelUrl);
 const { createReplyIndex } = await import(await loadTs('../src/lib/session-turn-model.ts'));
 const { createTimelinePatchRouter } = await import(await loadTs('../src/lib/timeline-patch-router.ts'));
 
@@ -537,6 +537,20 @@ test('streaming: deltas reuse reveal keys and skip unchanged history, approvals 
   assert.equal(select([updated, final]).latestResponseKey, 't2:m');
   assert.deepEqual(select([final]).rowKeys, ['t2:m']);
   assert.equal(select([]).latestResponseKey, null);
+});
+
+test("plan dock: only the newest turn's step plan, while it runs or has unfinished steps", () => {
+  const plan = (id, statuses) => ({ id, kind: 'plan', status: 'completed', explanation: null, text: '', steps: statuses.map((status, i) => ({ step: `s${i}`, status })) });
+  const t = (key, status, items) => ({ key, status, items });
+  const older = plan('p0', ['completed', 'pending']);
+  const latest = plan('p2', ['completed', 'in_progress']);
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [plan('p1', ['pending']), latest])])), latest, 'latest plan of the turn');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [older])])), older, 'unfinished after the turn');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [plan('p3', ['completed'])])])), null, 'finished and settled');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [plan('p4', ['completed'])])])).id, 'p4', 'finished while running');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [older]), t('t2', 'running', [])])), null, 'older turn never lingers');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [{ ...plan('p5', []), text: 'prose' }])])), null, 'prose-only plan stays in the log');
+  assert.equal(activePlan(null), null);
 });
 
 test('streaming: alternate handles catch up and stay isolated through refetch and eviction', async () => {

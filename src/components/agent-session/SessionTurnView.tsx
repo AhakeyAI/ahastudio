@@ -29,8 +29,8 @@ import {
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
 import { countDiffStats, parseUnifiedDiff } from '../../lib/git-panel-model';
-import { describeTurnActivity, selectTurnAnswerItemIds } from '../../lib/session-turn-model';
-import { groupTimelineItems } from '../../lib/session-work-log-model';
+import { describeTurnActivity, describeTurnStatus, planTurnFold, selectTurnAnswerItemIds } from '../../lib/session-turn-model';
+import { extractFileEdits, groupTimelineItems } from '../../lib/session-work-log-model';
 import {
   formatRelativeTime,
   splitDiffByFile,
@@ -442,12 +442,31 @@ function TurnTimestamp({ completedAt, quiet }: { completedAt: number; quiet: boo
   );
 }
 
+/** Older turns fold their steps, but file edits and Workstream task / message cards stay in view. */
+const keepVisibleInFold = (item: WorkerTimelineItem) =>
+  isWorkstreamCardToolItem(item) || (item.kind === 'tool_call' && extractFileEdits(item).length > 0);
+
+/** `已工作 3m 12s · 14 个步骤` over a folded older turn; toggles its hidden steps. */
+function TurnFoldLine({ turn, count, open, onToggle }: { turn: WorkerTimelineTurn; count: number; open: boolean; onToggle: () => void }) {
+  const status = describeTurnStatus(turn, 0);
+  return (
+    <div className="asv-group asv-turn-fold" data-asv-row data-open={open || undefined}>
+      <button type="button" className="asv-group-head" aria-expanded={open} aria-label={`${status.label}，展开或收起本轮过程`} onClick={onToggle}>
+        <span className={`asv-group-prefix is-${status.tone}`}>{status.label}</span>
+        <span className="asv-group-rest"> · {count} 个步骤</span>
+        <ChevronRight size={12} className="asv-turn-fold-chevron" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 export const TurnView = memo(function TurnView({
   turn,
   minHeight,
   stopping = false,
   latestResponseKey = null,
   quietTime = false,
+  latest = true,
 }: {
   turn: WorkerTimelineTurn;
   minHeight?: number;
@@ -455,6 +474,8 @@ export const TurnView = memo(function TurnView({
   latestResponseKey?: string | null;
   /** The next turn started soon after this one, so its time stamp only shows on hover. */
   quietTime?: boolean;
+  /** The newest turn never folds; the turn list passes false for older settled turns, which fold their steps. */
+  latest?: boolean;
 }) {
   const running = turn.status === 'running';
   const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
@@ -462,9 +483,16 @@ export const TurnView = memo(function TurnView({
   const liveReasoningId = activity?.reasoning?.item.id ?? null;
   // A memory receipt sits quietly under the reply, never inside the work log.
   const memoryNotes = useMemo(() => turn.items.flatMap((item) => (item.kind === 'notice' && item.memory ? [{ id: item.id, memory: item.memory }] : [])), [turn.items]);
+  const fold = useMemo(
+    () => (running || latest ? null : planTurnFold(turn, { hasChangesCard: false, keepItem: keepVisibleInFold })),
+    [turn, running, latest],
+  );
+  const { open: foldOpen, setOpen: setFoldOpen } = useSessionDisclosure(`turn:${turn.key}`, false);
+  const folded = Boolean(fold?.foldable) && !foldOpen;
   const visibleItems = useMemo(
-    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)),
-    [turn.items, liveReasoningId],
+    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)
+      && !(folded && fold!.foldedItemIds.has(item.id))),
+    [turn.items, liveReasoningId, folded, fold],
   );
   const blocks = useMemo(() => groupTimelineItems(visibleItems, isWorkstreamCardToolItem), [visibleItems]);
   const incoming = useMemo(
@@ -494,6 +522,9 @@ export const TurnView = memo(function TurnView({
         <FullTextLoader turnKey={turn.key} itemId="" field="prompt" total={turn.fullText.prompt} label="消息" />
       ) : null}
       <div className="asv-turn-body" data-asv-disclosure-scope="">
+        {fold?.foldable && (
+          <TurnFoldLine turn={turn} count={fold.foldedItems.length} open={foldOpen} onToggle={() => setFoldOpen(!foldOpen)} />
+        )}
         {turn.itemsBefore ? <EarlierItemsNote turnKey={turn.key} before={turn.itemsBefore} />
           : turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
         {blocks.map((block) =>

@@ -703,9 +703,11 @@ function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call
 const APPROVAL_STATUS = { pending: '等待授权', approved: '已允许', denied: '已拒绝', expired: '已过期' } as const;
 
 function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: string }) {
+  // A pending approval the composer's banner answers is shown there in full; this row only points to it.
+  const inBanner = item.status === 'pending' && Boolean(useAgentSession().resolveApproval);
   const Icon = item.status === 'approved' ? ShieldCheck : item.status === 'pending' ? ShieldAlert : ShieldX;
   const hasFullText = Boolean(item.fullText && Object.keys(item.fullText).length);
-  const hasDetail = Boolean(item.input || item.reason || item.presentation || hasFullText || (item.resolution && item.status !== 'pending'));
+  const hasDetail = !inBanner && Boolean(item.input || item.reason || item.presentation || hasFullText || (item.resolution && item.status !== 'pending'));
   return (
     <WorkLogRow
       icon={<Icon {...ICON} />}
@@ -718,7 +720,11 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
           <code className="asv-row-code">{item.tool || item.method}</code>
         </>
       }
-      trailing={<span className={`asv-row-status is-${item.status}`}>{APPROVAL_STATUS[item.status]}</span>}
+      trailing={
+        <span className={`asv-row-status is-${item.status}`} title={inBanner ? '在输入框上方的授权卡片里处理' : undefined}>
+          {APPROVAL_STATUS[item.status]}{inBanner && ' ↓'}
+        </span>
+      }
       renderDetail={() => (
         <>
           <ApprovalFacts item={item} variant="log" />
@@ -730,33 +736,45 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
   );
 }
 
+/**
+ * A plan in the log is one line (`计划 3/6 · current step`); its steps open on demand. The live plan
+ * is docked above the composer, so the log keeps only the record. A plan with prose only starts open.
+ */
 function PlanBlock({ item, turnKey }: { item: Item<'plan'>; turnKey?: string }) {
   const done = item.steps.filter((step) => step.status === 'completed').length;
+  const current = item.steps.find((step) => step.status === 'in_progress');
   return (
-    <div className="asv-plan" data-asv-row>
-      <div className="asv-row-line">
-        <span className="asv-row-icon"><ListTodo {...ICON} /></span>
-        <span className="asv-row-label">
+    <WorkLogRow
+      className="asv-plan"
+      icon={<ListTodo {...ICON} />}
+      label={
+        <>
           <span className="asv-row-verb">计划</span>
           {item.steps.length > 0 && <span className="asv-row-dim">{done}/{item.steps.length}</span>}
-        </span>
-      </div>
-      <div className="asv-plan-body">
-        {item.explanation && <div className="asv-detail-note">{item.explanation}</div>}
-        {item.steps.length > 0 && (
-          <ul className="asv-plan-steps">
-            {item.steps.map((step, i) => (
-              <li key={i} className={`is-${step.status}`}>
-                {step.status === 'completed' ? <Check size={13} /> : step.status === 'in_progress' ? <CircleDot size={13} /> : <Circle size={13} />}
-                <span>{step.step}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {item.text && <SessionMarkdown text={item.text} variant="muted" linkifyFilePaths />}
-        {item.status !== 'running' && <ItemFullTexts turnKey={turnKey} item={item} />}
-      </div>
-    </div>
+          {current && <span className="asv-row-dim">{current.step}</span>}
+        </>
+      }
+      disclosureKey={turnKey ? `item:${turnKey}:${item.id}` : undefined}
+      defaultOpen={item.steps.length === 0}
+      hasDetail={Boolean(item.explanation || item.steps.length || item.text)}
+      renderDetail={() => (
+        <div className="asv-plan-body">
+          {item.explanation && <div className="asv-detail-note">{item.explanation}</div>}
+          {item.steps.length > 0 && (
+            <ul className="asv-plan-steps">
+              {item.steps.map((step, i) => (
+                <li key={i} className={`is-${step.status}`}>
+                  {step.status === 'completed' ? <Check size={13} /> : step.status === 'in_progress' ? <CircleDot size={13} /> : <Circle size={13} />}
+                  <span>{step.step}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {item.text && <SessionMarkdown text={item.text} variant="muted" linkifyFilePaths />}
+          {item.status !== 'running' && <ItemFullTexts turnKey={turnKey} item={item} />}
+        </div>
+      )}
+    />
   );
 }
 

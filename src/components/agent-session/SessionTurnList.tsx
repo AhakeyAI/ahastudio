@@ -92,6 +92,7 @@ export const SessionTurnList = memo(function SessionTurnList({
               stopping={stopping && turn.status === 'running'}
               latestResponseKey={latestResponseKey?.startsWith(`${turn.key}:`) ? latestResponseKey : null}
               quietTime={quietTime}
+              latest={item.index === turns.length - 1}
             />
           </div>
         );

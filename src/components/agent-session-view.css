@@ -363,6 +363,11 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
   overflow-wrap: anywhere;
 }
 
+/* Folded older turn: `已工作 3m 12s · 14 个步骤 ›` toggles the hidden steps. */
+.asv-turn-fold-chevron { margin-left: 4px; vertical-align: -1px; transition: transform 120ms ease; }
+.asv-turn-fold[data-open] .asv-turn-fold-chevron { transform: rotate(90deg); }
+.asv-turn-fold .asv-group-prefix.is-interrupted { color: var(--asv-warn); }
+.asv-turn-fold .asv-group-prefix.is-failed { color: var(--asv-bad); }
 /* System wake: one collapsed group line like `Explored ...`; events open as borderless rows. */
 .asv-wake { margin-bottom: 2px; }
 .asv-wake-icon { margin-right: 6px; vertical-align: -1px; color: var(--asv-row-muted); }
@@ -711,7 +716,7 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-detail-note { color: var(--asv-ink-2); font-size: 12px; overflow-wrap: anywhere; }
 .asv-detail-note.is-mono { font-family: var(--asv-mono); }
 
-.asv-plan-body { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 6px 26px; }
+.asv-plan-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .asv-plan-steps { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .asv-plan-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
 .asv-plan-steps li > svg { flex: none; margin-top: 4px; color: var(--asv-ink-2); }
@@ -753,18 +758,21 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 
 /* ---- Settlement ---- */
 
-.asv-settle { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 14px; border-radius: 12px; background: var(--asv-tint); }
+/* A result stays visible but flat: icon + title line, body on a guide line tinted by state. */
+.asv-settle { --asv-settle-edge: var(--asv-line); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.asv-settle > :not(.asv-settle-head) { margin-left: 7px; padding-left: 14px; border-left: 1px solid var(--asv-settle-edge); }
 .asv-settle-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .asv-settle-title { color: var(--asv-ink-strong); font-weight: 600; }
 .asv-settle-note { color: var(--asv-ink-2); font-size: 13px; }
 .asv-settle.is-ok .asv-settle-head > svg { color: var(--asv-ok); }
-.asv-settle.is-bad { background: color-mix(in srgb, var(--asv-bad) 7%, var(--workspace-bg)); }
+.asv-settle.is-bad { --asv-settle-edge: color-mix(in srgb, var(--asv-bad) 45%, var(--asv-line)); }
 .asv-settle.is-bad .asv-settle-head > svg { color: var(--asv-bad); }
-.asv-settle.is-pending { background: color-mix(in srgb, var(--asv-warn) 9%, var(--workspace-bg)); }
+.asv-settle.is-pending { --asv-settle-edge: color-mix(in srgb, var(--asv-warn) 45%, var(--asv-line)); }
 .asv-settle.is-pending .asv-settle-head > svg { color: var(--asv-warn); }
 .asv-settle > .asv-text-btn { align-self: flex-start; }
 .asv-tag { padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--asv-ink) 8%, transparent); color: var(--asv-ink-2); font-size: 11.5px; line-height: 20px; }
 .asv-findings { margin: 0; padding-left: 20px; font-size: 13px; }
+.asv-settle > .asv-findings { padding-left: 32px; }
 .asv-findings li + li { margin-top: 4px; }
 
 /* ---- Markdown (typography & zero-layout-shift word fade adapted from Orca, MIT) ---- */
@@ -965,6 +973,24 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-composer { display: flex; flex-direction: column; border: 1px solid color-mix(in srgb, var(--asv-ink) 12%, transparent); border-radius: var(--asv-card-radius); background: var(--asv-surface); box-shadow: var(--asv-shadow); transition: border-color 120ms ease; }
 .asv-composer:focus-within { border-color: color-mix(in srgb, var(--asv-ink) 28%, transparent); }
 .asv-composer.is-ended { padding: 12px 16px; color: var(--asv-ink-2); font-size: 13px; text-align: center; }
+/* Live step plan docked at the top of the composer card (Devin-style checklist). */
+.asv-plan-dock { border-bottom: 1px solid var(--asv-line); }
+.agent-session-view .asv-plan-dock-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; min-height: 30px; padding: 4px 10px 4px 12px;
+  border: 0; background: none; color: var(--asv-ink-2); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+}
+.agent-session-view .asv-plan-dock-head:hover { color: var(--asv-ink); }
+.asv-plan-dock-title { color: var(--asv-row-ink); font-weight: 600; }
+.asv-plan-dock-count { font-variant-numeric: tabular-nums; }
+.asv-plan-dock-current { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.asv-plan-dock-chevron { flex: none; margin-left: auto; }
+.asv-plan-dock-steps { display: flex; flex-direction: column; gap: 3px; max-height: 168px; margin: 0; padding: 0 12px 8px; overflow-y: auto; list-style: none; scrollbar-width: thin; }
+.asv-plan-dock-steps li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--asv-ink); font-size: 12.5px; line-height: 1.5; }
+.asv-plan-dock-steps li > svg { flex: none; margin-top: 3px; color: var(--asv-ink-2); }
+.asv-plan-dock-steps li.is-completed { color: var(--asv-ink-2); }
+.asv-plan-dock-steps li.is-completed > svg { color: var(--asv-ok); }
+.asv-plan-dock-steps li.is-in_progress { color: var(--asv-ink-strong); font-weight: 500; }
+.asv-plan-dock-steps li.is-in_progress > svg { color: var(--workspace-accent); }
 .asv-composer-input { display: block; width: 100%; min-height: 24px; padding: 10px 12px 4px; border: 0; background: none; color: var(--asv-ink-strong); font: inherit; line-height: 1.5; resize: none; outline: none; box-sizing: border-box; }
 .asv-composer-input::placeholder { color: var(--asv-ink-2); opacity: 0.8; }
 .asv-composer-bar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; padding: 2px 8px 6px 10px; min-width: 0; }
