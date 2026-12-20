@@ -150,10 +150,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
   readmit. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
   queued) and `startTurn` 60s (unknown outcome, never re-sent); a timed-out process with an unconfirmed exit keeps
-  its slot (`fencedHold`) until the OS exit. `SystemWakeQueue` bounds `target.deliver` at 90s (`unknown`, never
-  re-sent). `sweepStalled` (runner sweep timer, Swarm idle sweep) reports a silent running turn, a stuck delivery
-  and an unanswered approval once and again at 2x, and never stops anything; `sweepStalledWakes` reports wakes
-  stuck in flight. Task order lives in two reserved task fields, `blockedBy` and
+  its slot (`fencedHold`) until the OS exit. A sub-agent delivery the provider never took (launch / open failure,
+  `not_accepted`) is retried after 5s, 30s, 2min (a hung `open` only on the next message); queued messages are
+  pumped again on the OS exit and when a lifecycle hold ends. `SystemWakeQueue` bounds `target.deliver` at 90s
+  (`unknown`, never re-sent); `target.prepare` (`AgentSessionManager.prepareWake`: resume a stopped Orchestrator)
+  runs before the claim, outside that bound (5 min, then retried); a refused batch is retried after 5s, 30s,
+  2min, 10min, then a board note. `sweepStalled` (runner sweep timer, Swarm idle sweep) reports a silent running
+  turn, a stuck delivery, an unanswered approval and a queue nothing will deliver (`queued`) once and again at
+  2x, and never stops anything; `sweepStalledWakes` reports wakes stuck in flight. Tests:
+  `tests/workstream-stuck-recovery.test.mjs`. Task order lives in two reserved task fields, `blockedBy` and
   `priority` (`workstream/workstream-task-deps.ts`, no schema change): a blocked task cannot be dispatched and
   closing a blocker wakes the Orchestrator (`[unblocked]` / `[blocked]`). An Orchestrator coordinating several
   unfinished nested Swarms must pass `swarmId` to the Swarm tools. Settings: `maxRunningAgents` (4),

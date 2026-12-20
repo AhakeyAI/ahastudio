@@ -250,7 +250,13 @@ export interface WorkstreamAgentRunnerDeps {
   onPermissionSettled?: (request: PendingPermissionRequest, decision: 'accept' | 'decline', via: string) => void;
   /** `reported`: the agent told the Orchestrator during the turn; `hostInterrupted`: the host asked for this interrupt. */
   onTurnEnded?: (agent: WorkstreamAgent, result: AgentTurnResult, reported: boolean, hostInterrupted: boolean) => void;
-  onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>) => void;
+  /**
+   * A delivery failed. For `not_accepted` the messages stay queued and `retry` says when the host tries
+   * again by itself (`retryInMs` null: the bounded backoff is spent and the next message retries).
+   */
+  onDeliveryFailed?: (agent: WorkstreamAgent, delivery: Exclude<TurnDelivery, { status: 'accepted' }>, retry?: DeliveryRetry) => void;
+  /** Delays between automatic retries of a delivery the provider never took (default 5s, 30s, 2min). */
+  deliveryRetryBackoffMs?: readonly number[];
   /** P4 outbox: CLI launches and turn dispatches are recorded before they start and settled with what was observed. */
   outbox?: OutboxPort;
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
@@ -266,8 +272,9 @@ export interface WorkstreamAgentRunnerDeps {
   /** Start order when turns wait for a slot (lower first). */
   turnPriority?: (agent: WorkstreamAgent) => number;
   /**
-   * A running turn that produced nothing, a delivery that has not handed its turn over, or an approval
-   * the person has not answered for this long is reported once through `onTurnStalled`, and once more
+   * A running turn that produced nothing, a delivery that has not handed its turn over, an approval
+   * the person has not answered, or queued messages nothing will deliver any more (retries spent) for
+   * this long is reported once through `onTurnStalled`, and once more
    * (`escalated`) at twice the limit (0: off). Never stops anything.
    */
   stallWarningMs?: () => number;
@@ -290,9 +297,21 @@ export interface WorkstreamAgentRunnerDeps {
 
 export const DEFAULT_AGENT_OPEN_TIMEOUT_MS = 120_000;
 export const DEFAULT_AGENT_START_TURN_TIMEOUT_MS = 60_000;
+export const DEFAULT_DELIVERY_RETRY_BACKOFF_MS: readonly number[] = [5_000, 30_000, 120_000];
 
-/** What a stall notice is about: a silent running turn, a delivery stuck before its turn, or an unanswered approval. */
-export type AgentStallPhase = 'turn' | 'delivering' | 'approval';
+/** An automatic retry of a delivery the provider never took. */
+export interface DeliveryRetry {
+  /** Consecutive failed deliveries since the last accepted one (1-based). */
+  attempt: number;
+  /** Delay until the retry, or null once the backoff is spent. */
+  retryInMs: number | null;
+}
+
+/**
+ * What a stall notice is about: a silent running turn, a delivery stuck before its turn, an unanswered
+ * approval, or queued messages that nothing will deliver (failed delivery with the retries spent).
+ */
+export type AgentStallPhase = 'turn' | 'delivering' | 'approval' | 'queued';
 export interface AgentStallInfo {
   phase: AgentStallPhase;
   /** At least twice the warning limit: a louder notice, still no forced stop. */
@@ -484,6 +503,12 @@ export class WorkstreamAgentRunner {
   readonly admission: AgentAdmission;
   /** Stalls already reported (turn key, `deliver:` or `approval:` key) and at which level. */
   private readonly stallMarks = new Map<string, { agentId: string; phase: AgentStallPhase; level: 'warned' | 'escalated'; ageMs: number }>();
+  /** Automatic retries of deliveries the provider never took (messages still queued). */
+  private readonly retries = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>();
+  /** A hung `open` (host timeout): its queue is retried only by a new message, never by a timer or an exit. */
+  private readonly manualRetry = new Set<string>();
+  /** First stall sweep that found an agent's queue with nothing left to deliver it. */
+  private readonly strandedSince = new Map<string, number>();
   private closed = false;
 
   constructor(private readonly deps: WorkstreamAgentRunnerDeps) {
@@ -706,6 +731,8 @@ export class WorkstreamAgentRunner {
       ...(agent?.status === 'idle' ? { status: 'pending' as const } : {}),
     });
     queue.messages.push(this.recordMessage(agentId, message));
+    // A new message gets a fresh retry budget and is tried at once.
+    this.clearRetry(agentId);
     this.pump(agentId);
     return updated;
   }
@@ -755,6 +782,7 @@ export class WorkstreamAgentRunner {
     const messages = this.queues.get(agentId)?.messages ?? [];
     const dropped = messages.length;
     this.discardMessages(agentId, messages.map(m => m.id), 'queue_dropped');
+    this.clearRetry(agentId);
     this.queues.delete(agentId);
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (agent && !this.deps.store.isWorkstreamReadOnly(workstreamId) && (agent.pendingMessageCount !== 0 || agent.status === 'pending')) {
@@ -770,6 +798,57 @@ export class WorkstreamAgentRunner {
     setImmediate(() => {
       void this.deliver(agentId).catch(error => console.error('[workstream] dispatch stopped:', error));
     });
+  }
+
+  /** Re-enters dispatch for messages that are still queued once nothing blocks them any more. */
+  private repumpQueued(agentId: string): void {
+    // A runtime that is stopping (lost transport, unconfirmed stop) pumps again from its exit hook.
+    if (this.queuedMessages(agentId) === 0 || this.manualRetry.has(agentId) || this.holds.has(agentId) || this.runtimes.isStopInFlight(agentId) || this.runtimes.get(agentId)?.stopping) return;
+    this.pump(agentId);
+  }
+
+  /**
+   * A delivery the provider never took left its messages queued: try again after a bounded backoff, so
+   * a transient launch, open or `not_accepted` failure does not strand the queue until the next message.
+   */
+  private scheduleRetry(agentId: string): DeliveryRetry {
+    const backoff = this.deps.deliveryRetryBackoffMs ?? DEFAULT_DELIVERY_RETRY_BACKOFF_MS;
+    const entry = this.retries.get(agentId) ?? { attempt: 0, timer: null };
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    entry.attempt += 1;
+    const delay = this.closed ? undefined : backoff[entry.attempt - 1];
+    if (delay !== undefined) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        this.pump(agentId);
+      }, Math.max(0, delay));
+      entry.timer.unref?.();
+    }
+    this.retries.set(agentId, entry);
+    return { attempt: entry.attempt, retryInMs: delay ?? null };
+  }
+
+  private clearRetry(agentId: string): void {
+    const entry = this.retries.get(agentId);
+    if (entry?.timer) clearTimeout(entry.timer);
+    this.retries.delete(agentId);
+    this.manualRetry.delete(agentId);
+  }
+
+  /**
+   * Not-accepted failure bookkeeping: a retry only while the messages are still queued for this agent.
+   * A hung CLI (`open` timed out) is never relaunched by itself: the next message retries it.
+   */
+  private retryAfterFailure(workstreamId: string, agentId: string, hung = false): DeliveryRetry | undefined {
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (!agent || agent.lastOutcomeUnknown || this.deps.store.isWorkstreamReadOnly(workstreamId) || this.queuedMessages(agentId) === 0) return undefined;
+    if (hung) {
+      this.clearRetry(agentId);
+      this.manualRetry.add(agentId);
+      return undefined;
+    }
+    return this.scheduleRetry(agentId);
   }
 
   /**
@@ -858,7 +937,7 @@ export class WorkstreamAgentRunner {
         if (current && !current.lastOutcomeUnknown && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
           this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
         }
-        this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason });
+        this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason }, this.retryAfterFailure(workstreamId, agentId, error instanceof HostTimeoutError));
         return;
       }
       rt.auditStart = await readTurnGitSnapshot(agent.cwd);
@@ -970,7 +1049,7 @@ export class WorkstreamAgentRunner {
         if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)) {
           this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
         }
-        this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, { status: 'not_accepted', reason });
+        this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, { status: 'not_accepted', reason }, this.retryAfterFailure(workstreamId, agentId));
         return;
       }
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
@@ -991,6 +1070,7 @@ export class WorkstreamAgentRunner {
       // Only a turn the provider never took keeps the brief for the retry.
       if (handoffBrief && delivery.status !== 'not_accepted') this.pendingBriefs.delete(agentId);
       if (delivery.status === 'accepted') {
+        this.clearRetry(agentId);
         correction?.accepted();
         rt.needsPreamble = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
@@ -1022,7 +1102,8 @@ export class WorkstreamAgentRunner {
         queue.messages.unshift(...messages);
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: delivery.reason });
       }
-      this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery);
+      this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery,
+        delivery.status === 'not_accepted' ? this.retryAfterFailure(workstreamId, agentId) : undefined);
     } finally {
       this.delivering.delete(agentId);
       this.deliveringSince.delete(agentId);
@@ -1285,8 +1366,26 @@ export class WorkstreamAgentRunner {
       }
       if (rt.turnKey) report(rt.turnKey, agentId, rt.workstreamId, 'turn', now - rt.lastActivity);
     }
+    // Queued messages that nothing will deliver: a failed delivery whose automatic retries are spent.
+    for (const [agentId, queue] of this.queues) {
+      if (!this.isStranded(agentId)) continue;
+      const since = this.strandedSince.get(agentId) ?? now;
+      this.strandedSince.set(agentId, since);
+      report(`queued:${agentId}:${since}`, agentId, queue.workstreamId, 'queued', now - since);
+    }
+    for (const agentId of [...this.strandedSince.keys()]) if (!this.isStranded(agentId)) this.strandedSince.delete(agentId);
     for (const key of this.stallMarks.keys()) if (!live.has(key)) this.stallMarks.delete(key);
     return found;
+  }
+
+  /**
+   * Messages are queued and may start, yet no delivery, turn, admission wait, pending retry or
+   * approval will start them: only a new message (or the person) moves them now.
+   */
+  private isStranded(agentId: string): boolean {
+    return this.queuedMessages(agentId) > 0 && this.mayStart(agentId) && !this.delivering.has(agentId) &&
+      !this.runtimes.get(agentId)?.turnKey && !this.runtimes.isStopInFlight(agentId) && !this.retries.get(agentId)?.timer &&
+      this.admission.waitReason(agentId) === null && !this.admission.isReadmitting(agentId) && !this.isParked(agentId);
   }
 
   /**
@@ -1296,6 +1395,8 @@ export class WorkstreamAgentRunner {
   private onDriverLost(agentId: string, rt: AgentRuntime, reason: string): void {
     this.release(this.turnWaiters, agentId);
     this.onUnexpectedExitBookkeeping(agentId, rt, reason);
+    // A process that was already gone freed its slot at once: messages queued meanwhile go out now.
+    this.repumpQueued(agentId);
   }
 
   /** The OS confirmed the process gone: the writer slot of that runtime is free. */
@@ -1304,6 +1405,8 @@ export class WorkstreamAgentRunner {
     this.releaseFencedHold(agentId);
     // Exited without a host stop or a transport notice: same as an unexpected exit.
     if (!hostStopped) this.onUnexpectedExitBookkeeping(agentId, rt, 'process exited');
+    // A delivery refused while this process could still write ("not confirmed exited") can go now.
+    this.repumpQueued(agentId);
   }
 
   private onUnexpectedExitBookkeeping(agentId: string, rt: AgentRuntime, reason: string): void {
@@ -1848,6 +1951,8 @@ export class WorkstreamAgentRunner {
     if (brief) this.discardMessages(agentId, [brief.id], 'agent_stopped');
     this.pendingBriefs.delete(agentId);
     this.grants.delete(agentId);
+    this.clearRetry(agentId);
+    this.strandedSince.delete(agentId);
     this.deps.overlaps?.forget(agentId);
     await this.stopRuntime(agentId);
     this.admission.forget(agentId);
@@ -1865,6 +1970,8 @@ export class WorkstreamAgentRunner {
       return await fn();
     } finally {
       this.holds.delete(agentId);
+      // Turns that ended during the hold could not start the queued messages (a failed handoff keeps them).
+      this.repumpQueued(agentId);
     }
   }
 
@@ -2016,6 +2123,7 @@ export class WorkstreamAgentRunner {
   async close(): Promise<void> {
     this.closed = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
+    for (const agentId of [...this.retries.keys()]) this.clearRetry(agentId);
     for (const held of [...this.held.values()]) this.settleHeld(held.record.id, 'decline', 'host', 'host shutting down', false);
     for (const agentId of [...this.resuming.keys()]) {
       this.admission.cancelReadmit(agentId);

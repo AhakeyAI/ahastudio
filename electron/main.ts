@@ -603,6 +603,7 @@ async function startApp() {
   let workstreamSessions: {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
     wake: (sessionId: string, prompt: string) => Promise<import('./orchestration/agent-session-driver.js').TurnDelivery>;
+    prepare: (sessionId: string, signal: AbortSignal) => Promise<import('./agent-runtime/wake-queue.js').WakePrepareResult>;
     busy: (sessionId: string) => boolean;
     maintenance: import('./workstream/workstream-rollover.js').RolloverSessionPort;
   } | null = null;
@@ -704,6 +705,9 @@ async function startApp() {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
+    prepareOrchestratorWake: async ({ sessionId, signal }) => (workstreamSessions
+      ? workstreamSessions.prepare(sessionId, signal)
+      : { ready: false, reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
@@ -999,6 +1003,7 @@ async function startApp() {
   workstreamSessions = {
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSession(sessionId, prompt),
+    prepare: (sessionId, signal) => agentSessions.prepareWake(sessionId, signal),
     busy: (sessionId) => agentSessions.sessionBusy(sessionId),
     maintenance: {
       sessionFor: (workstreamId) => orchestratorSessionFor(workstreamId),
