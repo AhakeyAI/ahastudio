@@ -91,6 +91,8 @@ export interface WorkstreamServiceDeps {
   /** The Orchestrator conversation is mid-turn or the person just sent a message. */
   isOrchestratorBusy?: (workstreamId: string, sessionId: string) => boolean;
   launchDriver?: WorkstreamDriverLauncher;
+  /** Asynchronous, bounded launch preparation run before `launchDriver`. */
+  prepareLaunch?: (input: { cliId: string; cwd: string }) => Promise<void>;
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
@@ -393,6 +395,7 @@ export class WorkstreamService {
       ...(deps.outbox ? { outbox: deps.outbox } : {}),
       store: this.store,
       launchDriver: deps.launchDriver,
+      ...(deps.prepareLaunch ? { prepareLaunch: deps.prepareLaunch } : {}),
       createWorktree: deps.createWorktree,
       removeWorktree: deps.removeWorktree,
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),

@@ -31,6 +31,14 @@ export function appPaths(userData: string) {
     terminalScripts: join(runtime, 'terminal-scripts'),
     /** Per-machine record of the latest in-flight / completed app update attempt for startup failure recovery. */
     updateState: join(runtime, 'app-update-state.json'),
+    /** Rolling, redacted per-process logs (`main.log`, `terminal-daemon.log`, `renderer-errors.log`). */
+    logs: join(runtime, 'logs'),
+    /** Crashpad minidumps; local only, never uploaded. */
+    crashDumps: join(runtime, 'crash-dumps'),
+    /** JSONL trail of fatal errors, gone processes, hangs and quit timeouts. */
+    breadcrumbs: join(runtime, 'logs', 'crash-breadcrumbs.jsonl'),
+    /** Abnormal GPU process exits and the person's software-rendering choice. */
+    gpuHealth: join(runtime, 'gpu-health.json'),
   };
 }
 

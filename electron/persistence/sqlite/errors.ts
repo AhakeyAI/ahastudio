@@ -1,6 +1,6 @@
 export type StorageCode = 'CONFLICT' | 'BUSY' | 'PERMISSION' | 'DISK_FULL' | 'IO' | 'CORRUPT' | 'MISSING'
   | 'INCOMPATIBLE' | 'READ_ONLY' | 'INVALID_PROFILE' | 'INVALID_SNAPSHOT' | 'RESTORE_REQUIRED'
-  | 'CLOSE_TIMEOUT' | 'CLOSE_FAILED' | 'CLOSED' | 'CONSTRAINT' | 'INTERNAL' | 'UPGRADE_FAILED';
+  | 'CLOSE_TIMEOUT' | 'CLOSE_FAILED' | 'CLOSED' | 'CONSTRAINT' | 'INTERNAL' | 'UPGRADE_FAILED' | 'TIMEOUT';
 
 export class StorageError extends Error {
   constructor(readonly code: StorageCode, message: string) { super(message); }

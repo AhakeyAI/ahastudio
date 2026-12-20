@@ -92,6 +92,8 @@ export interface SwarmServiceDeps {
   outbox?: OutboxPort;
   store: SwarmRepository;
   launchDriver: SwarmDriverLauncher;
+  /** Asynchronous, bounded launch preparation (e.g. the sub-agent Git environment) run before `launchDriver`. */
+  prepareLaunch?: (input: { cliId: string; cwd: string }) => Promise<void>;
   /** Base URL of the Swarm HTTP endpoint the MCP server calls, e.g. `http://127.0.0.1:1234/swarm`. */
   endpointUrl: () => string;
   /** Installed headless CLIs, in preference order. */
@@ -1838,6 +1840,7 @@ export class SwarmService {
     try {
       started = await startAgentProcess<MemberRuntime>({
         resumeId: member.providerSessionId,
+        ...(this.deps.prepareLaunch ? { prepare: () => this.deps.prepareLaunch!({ cliId: member.cliId, cwd: member.cwd }) } : {}),
         launch: (resume) => this.launchMember(session, member, resume),
         open: (rt, resume) => rt.driver.open({
           cwd: member.cwd, model: member.model, effort: member.effort, policy: rt.policy, permission: rt.permission, network: rt.network,

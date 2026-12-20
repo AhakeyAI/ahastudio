@@ -734,3 +734,21 @@ test('an idle install resumes waiting when a terminal opens during backup', asyn
   assert.equal(calls.installs, 1);
   assert.equal(calls.backups, 2);
 });
+
+test('a shutdown that misses its deadline aborts the handoff and restarts the original version', async t => {
+  const { requireWithinDeadline } = await import('../dist-electron/diagnostics/process-guards.js');
+  const { service, deps, calls, ready } = updateFixture(t);
+  await ready();
+  let timeouts = 0;
+  // Same bound main.ts puts on its update shutdown: a SQLite close that never answers.
+  deps.prepareForQuitAndInstall = () => requireWithinDeadline(new Promise(() => {}), 50, {
+    phase: () => 'close-profile', onTimeout: () => { timeouts++; },
+  });
+  const result = await service.installUpdate();
+  assert.equal(result.ok, false);
+  assert.match(result.error, /close-profile/);
+  assert.equal(timeouts, 1);
+  assert.equal(calls.installs, 0, 'the installer never runs over an unconfirmed Profile');
+  assert.equal(calls.recoveries, 1);
+  assert.equal(readUpdateAttempt(deps.updateStatePath)?.status, 'failed');
+});

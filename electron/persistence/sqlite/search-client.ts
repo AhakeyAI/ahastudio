@@ -1,4 +1,5 @@
 import { Worker } from 'node:worker_threads';
+import { runtimeLog } from '../../diagnostics/runtime-logger.js';
 
 export type SearchOptions = { root: string; profile: string; secrets: string[]; reserveBytes?: number; reconcileMs?: number };
 export type SearchCommand = { type: 'status' | 'sync' | 'rebuild' | 'close' }
@@ -23,8 +24,15 @@ export function startSearch(options: SearchOptions) {
     pending.clear();
   };
   const exited = new Promise<void>(resolve => worker.once('exit', () => { fail(); resolve(); }));
-  worker.on('error', fail);
-  worker.on('message', ({ id, value, error, waitMs }) => {
+  worker.on('error', (error) => {
+    runtimeLog.warn('search', 'search worker failed; search is unavailable until restart', error);
+    fail();
+  });
+  worker.on('message', ({ id, value, error, waitMs, log }) => {
+    if (log && id === undefined) {
+      runtimeLog.warn('search', String(log.message ?? 'search worker warning'), log.detail);
+      return;
+    }
     const request = pending.get(id);
     pending.delete(id);
     if (error) request?.reject(new Error(error));

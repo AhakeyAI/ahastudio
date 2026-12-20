@@ -68,6 +68,11 @@ export function wireAgentEvents<R extends ProcessRuntime>(
 export interface AgentStartPlan<R extends ProcessRuntime> {
   /** The stored provider conversation to rejoin, if any. */
   resumeId: string | null;
+  /**
+   * Slow, asynchronous launch preparation (bounded Git probes) run before the synchronous launch.
+   * Its failure is reported by the preparer; the launch then decides on its own.
+   */
+  prepare?: () => Promise<void>;
   /** Launches and registers one process (`resumeId` reaches CLIs that resume at launch, e.g. Claude). */
   launch: (resumeId: string | null) => R;
   /** Opens the conversation on that process and returns the provider session id. */
@@ -96,6 +101,7 @@ export interface AgentStartResult<R> {
  */
 export async function startAgentProcess<R extends ProcessRuntime>(plan: AgentStartPlan<R>): Promise<AgentStartResult<R>> {
   let resumeError: string | null = null;
+  if (plan.prepare) await plan.prepare().catch(() => undefined);
   if (plan.resumeId) {
     const resuming = plan.launch(plan.resumeId);
     try {

@@ -41,7 +41,13 @@ function watchFiles() {
     try {
       const watcher = watch(path, { recursive: true }, () => { dirty = true; });
       watchers.set(path, watcher);
-      watcher.on('error', () => { watcher.close(); watchers.delete(path); });
+      watcher.on('error', (error) => {
+        // Drop the broken watcher and fall back to hash reconciliation; report it to the host log.
+        try { watcher.close(); } catch { /* already closed */ }
+        watchers.delete(path);
+        dirty = true;
+        if (!closing) port.postMessage({ log: { level: 'warn', message: `search watcher for ${dir} failed and was closed`, detail: describeError(error) } });
+      });
     } catch { /* Hash reconciliation also covers unavailable watchers. */ }
   }
 }

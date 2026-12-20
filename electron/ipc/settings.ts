@@ -1,5 +1,5 @@
-import { ipcMain, webContents } from 'electron';
-import { handleStateWrite } from './validators.js';
+import { webContents } from 'electron';
+import { appWindowSenderPolicy, createIpcGuard } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
@@ -214,15 +214,13 @@ export function buildVoicePrefUpdate(
 }
 
 export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): void {
-  // No callback means no window has been authorized; permission reads and writes both deny.
+  // No callback means no window has been authorized; every settings channel denies.
   const isPerson = (id: number) => options.isPersonSender?.(id) ?? false;
-  ipcMain.handle('settings:get-agent-permissions', async (event) => {
-    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
-    return { ok: true, settings: getAgentPermissions() };
-  });
+  const ipc = createIpcGuard(appWindowSenderPolicy(isPerson));
 
-  handleStateWrite('settings:set-agent-permissions', async (event, value: unknown) => {
-    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+  ipc.handle('settings:get-agent-permissions', async () => ({ ok: true, settings: getAgentPermissions() }));
+
+  ipc.handle('settings:set-agent-permissions', async (_event, value: unknown) => {
     const result = buildAgentPermissionsUpdate(value);
     if (!result.ok) return result;
     try {
@@ -243,13 +241,9 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return { ok: true, settings: result.settings };
   });
 
-  ipcMain.handle('settings:get-cli-env', async (event) => {
-    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
-    return { ok: true, settings: getCliEnvSettings() };
-  });
+  ipc.handle('settings:get-cli-env', async () => ({ ok: true, settings: getCliEnvSettings() }));
 
-  handleStateWrite('settings:set-cli-env', async (event, value: unknown) => {
-    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+  ipc.handle('settings:set-cli-env', async (_event, value: unknown) => {
     const result = buildCliEnvUpdate(value);
     if (!result.ok) return result;
     try {
@@ -263,7 +257,7 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return { ok: true, settings: result.settings };
   });
 
-  ipcMain.handle('settings:get-voice-config', async () => {
+  ipc.handle('settings:get-voice-config', async () => {
     const settings = getSettings();
     return {
       enabled: Boolean(settings.voiceLockEnabled),
@@ -271,40 +265,40 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  handleStateWrite('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
-    await updateSettings({ voiceLockEnabled: Boolean(enabled) });
+  ipc.handle('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
+    await updateSettings({ voiceLockEnabled: enabled });
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
 
-  handleStateWrite('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
+  ipc.handle('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
     if (voicePrint) await updateSettings({ voicePrint });
     else await clearVoicePrint();
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
 
-  ipcMain.handle('voicelock:enroll-start', async () => {
+  ipc.handle('voicelock:enroll-start', async () => {
     for (const wc of webContents.getAllWebContents()) wc.send('voicelock:enroll-cmd', 'start');
     return { ok: true };
   });
 
-  ipcMain.handle('voicelock:enroll-cancel', async () => {
+  ipc.handle('voicelock:enroll-cancel', async () => {
     for (const wc of webContents.getAllWebContents()) wc.send('voicelock:enroll-cmd', 'cancel');
     return { ok: true };
   });
 
-  ipcMain.on('voicelock:enroll-state', (event, state: unknown) => {
+  ipc.on('voicelock:enroll-state', (event, state: unknown) => {
     for (const wc of webContents.getAllWebContents()) {
       if (wc.id !== event.sender.id) wc.send('voicelock:enroll-state', state);
     }
   });
 
-  ipcMain.on('voiceconfig:changed', (event) => {
+  ipc.on('voiceconfig:changed', (event) => {
     broadcastVoiceConfigChanged(event.sender.id);
   });
 
-  ipcMain.handle('settings:get-voice-input', async () => {
+  ipc.handle('settings:get-voice-input', async () => {
     const settings = getSettings();
     return {
       voicePolishEnabled: Boolean(settings.voicePolishEnabled),
@@ -319,7 +313,7 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  handleStateWrite('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
+  ipc.handle('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
     const result = buildVoicePrefUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     const next = result.next;
@@ -333,13 +327,15 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     }
   });
 
-  ipcMain.handle('settings:list-cli-inventory', async () => ({ ok: true, clis: listLocalCliInventory() }));
+  ipc.handle('settings:list-cli-inventory', async () => ({ ok: true, clis: listLocalCliInventory() }));
 
-  ipcMain.handle('settings:get-orchestration', async () => {
-    return normalizeOrchestrationSettings(getSettings().orchestration);
-  });
+  ipc.handle(
+    'settings:get-orchestration',
+    async () => normalizeOrchestrationSettings(getSettings().orchestration),
+    () => normalizeOrchestrationSettings(undefined),
+  );
 
-  handleStateWrite('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
+  ipc.handle('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
     try {
       const saved = await updateSettings(current => {
         const result = buildOrchestrationSettingsUpdate(patch, normalizeOrchestrationSettings(current.orchestration));
