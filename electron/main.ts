@@ -1454,7 +1454,11 @@ async function startApp() {
   workstreamSessionSync.onSessionsChanged(agentSessions.list());
   await workstreamStore.flushDurable();
   await deliveryReady;
-  if (swarmEndpointReady) workstreamService.runner.resumePendingMessages();
+  if (swarmEndpointReady) {
+    const preparing = workstreamService.resumeWorkspacePreparation();
+    if (preparing) console.info(`[workstream] resuming ${preparing} sub-agent worktree(s) left unfinished`);
+    workstreamService.runner.resumePendingMessages();
+  }
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},

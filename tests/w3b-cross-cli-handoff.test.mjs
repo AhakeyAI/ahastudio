@@ -53,7 +53,8 @@ test('codex → claude on a dirty real Git worktree: same agent, fresh conversat
     },
   });
   const { spawned, agent: before } = await spawnDev(rt);
-  assert.ok(spawned.worktreePath && existsSync(spawned.worktreePath));
+  assert.equal(spawned.workspace, 'preparing');
+  assert.ok(before.worktreePath && existsSync(before.worktreePath));
   assert.equal(before.cliId, 'codex');
   assert.ok(before.providerSessionId);
 

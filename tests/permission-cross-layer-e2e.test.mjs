@@ -231,7 +231,8 @@ test('raw Claude approvals cross the real Workstream adapter with held person-on
   t.after(() => orch.close());
   await orch.call('CreateTask', { title: 'Raw Claude permissions', repoId: rt.ws.primaryRepoId });
   const spawned = await orch.call('SpawnAgent', { handle: 'raw', cli: 'claude', taskId: 'TASK-1', brief: 'request approvals' });
-  assert.ok(spawned.worktreePath, 'the raw worker runs in a real isolated worktree');
+  await rt.service.runner.workspacePreparation(spawned.agentId);
+  assert.ok(rt.store.getAgent(rt.ws.id, spawned.agentId).worktreePath, 'the raw worker runs in a real isolated worktree');
   const settleHolds = (async () => {
     const seen = new Set();
     while (held.length < 3) {

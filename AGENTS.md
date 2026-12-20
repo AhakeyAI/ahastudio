@@ -157,7 +157,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   An agent waiting on the person (held approval / `onMemberRequest`) is parked: it keeps its process and
   WriterFence but its `running()` turns false, and after the answer `AgentAdmission.readmit` (priority -1) gives
   the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
-  readmit. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
+  readmit. `SpawnAgent` records a writable agent with `worktreePath: null` (`workspacePending`) and returns before
+  its worktree exists; the runner never starts it until the worktree is recorded, a failure retires it as
+  `computer-deleted` with a `[spawn-failed]` wake, and startup resumes unfinished ones. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
   queued) and `startTurn` 60s (unknown outcome, never re-sent); a timed-out process with an unconfirmed exit keeps
   its slot (`fencedHold`) until the OS exit. A sub-agent delivery the provider never took (launch / open failure,
   `not_accepted`) is retried after 5s, 30s, 2min (a hung `open` only on the next message); queued messages are
