@@ -1393,21 +1393,58 @@ export class AgentSessionManager {
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
     const { info } = session;
-    const relaunch = (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
-      session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
-    if (relaunch) {
-      const driver = session.driver;
-      session.generation++;
-      session.driver = null;
-      info.status = 'starting';
-      this.sessionsChanged();
-      await driver?.close();
-      await this.connect(session, true);
+    if (this.needsPermissionRelaunch(session)) {
+      await this.relaunchOnConversation(session);
       if (!this.sessionIdle(id)) {
         return { status: 'not_accepted', reason: info.error ?? 'Session did not restart for pending permission change' };
       }
     }
     return this.startTurn(session, text, {}, 'system');
+  }
+
+  /**
+   * Readies a Workstream Orchestrator for a system wake before the wake is claimed: a stopped one is
+   * resumed onto its own conversation and a pending permission change relaunches it, so the slow part
+   * runs outside the wake delivery timeout and `wakeSession` only starts the turn. When the queue stops
+   * waiting (`signal`) and the resume still finishes, the idle signal goes out so the wakes follow.
+   */
+  async prepareWake(id: string, signal?: AbortSignal): Promise<{ ready: true } | { ready: false; reason: string }> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { ready: false, reason: unsaved };
+    const session = this.sessions.get(id);
+    if (!session) return { ready: false, reason: '会话不存在' };
+    const { info } = session;
+    // Swarm coordinators and plain conversations are never resumed by a wake: `wakeSession` decides.
+    if (!this.orchestratorOf(info)) return { ready: true };
+    if (!this.sessionIdle(id)) {
+      if (this.sessionBusy(id) || !this.resumable(session)) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+      await this.connect(session, true);
+    }
+    if (this.sessionIdle(id) && this.needsPermissionRelaunch(session)) await this.relaunchOnConversation(session);
+    if (this.sessionIdle(id)) {
+      if (!signal?.aborted) return { ready: true };
+      this.coordinatorSettled(session);
+      return { ready: false, reason: 'the wake stopped waiting before the session was ready' };
+    }
+    // The person queued messages while it resumed: they go first, the wakes follow their idle signal.
+    this.drainQueue(session);
+    return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+  }
+
+  private needsPermissionRelaunch(session: Session): boolean {
+    const { info } = session;
+    return (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
+      session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
+  }
+
+  private async relaunchOnConversation(session: Session): Promise<void> {
+    const driver = session.driver;
+    session.generation++;
+    session.driver = null;
+    session.info.status = 'starting';
+    this.sessionsChanged();
+    await driver?.close();
+    await this.connect(session, true);
   }
 
   /** The conversation's process generation and provider thread, recorded with each persisted system wake (P4). */
