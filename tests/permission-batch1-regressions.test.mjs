@@ -70,6 +70,11 @@ test('P0-1: PascalCase Workstream MCP tools auto-approve across Claude and ACP w
     'mcp__aha__UpdateTask',
     'mcp__aha__ListTasks',
     'mcp__aha__SpaceDoc',
+    'mcp__aha__ListAgents',
+    'mcp__aha__ReadAgentTranscript',
+    'mcp__aha__AskUser',
+    'mcp__aha__WithdrawAskUser',
+    'mcp__aha__RequestAttention',
     'mcp_aha_orchestration_SendMessage',
     'aha_orchestration/SpaceDoc',
     'aha__UpdateTask',
@@ -81,7 +86,7 @@ test('P0-1: PascalCase Workstream MCP tools auto-approve across Claude and ACP w
     assert.equal(ahaToolDecision('worker', parsed, 'full-auto', { approvedTools: taskAgentApproved }), 'allow', `${rawName} full-auto`);
   }
 
-  for (const listenerTool of ['mcp__aha__CreateTask', 'mcp__aha__ListAgents']) {
+  for (const listenerTool of ['mcp__aha__CreateTask']) {
     const parsed = parseAhaMcpToolName(listenerTool);
     assert.equal(ahaToolDecision('worker', parsed, 'read-only', { approvedTools: listenerApproved }), 'allow', listenerTool);
     assert.equal(ahaToolDecision('worker', parsed, 'workspace-write', { approvedTools: taskAgentApproved }), 'ask', `${listenerTool} not in task-agent`);

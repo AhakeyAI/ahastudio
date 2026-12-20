@@ -214,6 +214,32 @@ export function sqliteSharedSpace(db: OrchestrationState, sharedSpaceRoot: strin
       });
     },
 
+    /**
+     * Deletes a document: the row goes first (authoritative), then the bytes and the UI version snapshots.
+     * Runs in the same per-path order as writes so it never interleaves with a publish.
+     */
+    async remove(input: { workstreamId: string; path: string; expectedVersion?: number; board?: BoardInput | null }) {
+      const key = `${input.workstreamId}\u0000${input.path.toLowerCase()}`;
+      return ordered(key, async () => {
+        const removed = await db.deleteSharedDoc({ workstreamId: input.workstreamId, path: input.path,
+          ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}), at: now(), board: input.board ?? null });
+        if (!removed.ok) return removed;
+        try {
+          const file = target(input.workstreamId, removed.doc.path);
+          recoverInterruptedGuardedFileOperation(file);
+          rmSync(file, { force: true });
+          syncDirectoryDurablySync(dirname(file));
+        } catch (error) {
+          // The row is gone, so a leftover file is never listed again; keep the delete and report the leak.
+          console.warn('[shared-space] removing deleted document bytes failed:', error);
+        }
+        try {
+          rmSync(contained(input.workstreamId, ['.versions', removed.doc.id], false), { recursive: true, force: true });
+        } catch { /* best-effort UI history */ }
+        return removed;
+      });
+    },
+
     /** Body plus whether it still matches the committed hash (false after an outside edit or loss). */
     async read({ workstreamId, path }: { workstreamId: string; path: string }) {
       const doc = await db.getSharedDoc({ workstreamId, path });

@@ -74,9 +74,9 @@ test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded af
   const listed = (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer');
   assert.equal(listed.turnCount, 1);
 
-  // Only the Orchestrator (and the person) may read transcripts.
+  // Task agents may read a peer's (or their own) transcript in the same Workstream.
   const agentCreds = rt.drivers[0].spec.credentials;
-  assert.equal((await rawCall(agentCreds, 'ReadAgentTranscript', { sessionId: 'writer' })).status, 403);
+  assert.equal((await rawCall(agentCreds, 'ReadAgentTranscript', { sessionId: 'writer' })).status, 200);
   await rejects(orch.call('ReadAgentTranscript', { sessionId: 'nobody' }), 'not_found');
   await rejects(orch.call('ReadAgentTranscript', { sessionId: 'writer', turnOffset: -1 }), 'invalid_argument');
 

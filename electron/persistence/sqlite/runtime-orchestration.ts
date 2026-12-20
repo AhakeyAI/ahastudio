@@ -1495,6 +1495,32 @@ export function orchestrationRepository(db: DatabaseSync) {
       });
     },
 
+    /**
+     * Removes a document row and its comments under an optional version CAS. Refused while a write to the
+     * same path has not settled; the caller removes the bytes afterwards (an orphaned file is never listed).
+     */
+    deleteSharedDoc(input: { workstreamId: string; path: string; expectedVersion?: number; at: number; board?: BoardInput | null }) {
+      return immediate(db, () => {
+        const at = time(input.at, 'at');
+        requireWorkstream(input.workstreamId);
+        const key = String(input.path).toLowerCase();
+        if (sql("SELECT 1 FROM file_operations WHERE workstream_id=? AND path_key=? AND state='pending'").get(input.workstreamId, key)) {
+          conflict('Another write to this document has not settled');
+        }
+        const row = sql('SELECT * FROM shared_space_docs WHERE workstream_id=? AND path_key=?').get(input.workstreamId, key);
+        if (!row) return { ok: false as const, code: 'not_found' as const, currentVersion: 0 };
+        const doc = docRow(row);
+        if (input.expectedVersion !== undefined && input.expectedVersion !== doc.version) {
+          return { ok: false as const, code: 'version_conflict' as const, currentVersion: doc.version };
+        }
+        sql('DELETE FROM shared_space_comments WHERE workstream_id=? AND doc_id=?').run(input.workstreamId, doc.id);
+        sql('DELETE FROM shared_space_docs WHERE id=?').run(doc.id);
+        const board = input.board ? appendBoard(input.workstreamId, input.board, at) : null;
+        touch(input.workstreamId, at);
+        return { ok: true as const, doc, board, revision: bump(input.workstreamId) };
+      });
+    },
+
     getSharedDoc({ workstreamId, path }: { workstreamId: string; path: string }): SharedDocRecord | null {
       const row = sql('SELECT * FROM shared_space_docs WHERE workstream_id=? AND path_key=?').get(workstreamId, String(path).toLowerCase());
       return row ? docRow(row) : null;
@@ -1579,7 +1605,7 @@ export function orchestrationRepository(db: DatabaseSync) {
 export type OrchestrationRepository = ReturnType<typeof orchestrationRepository>;
 export type RuntimeEdit = EditOf<Omit<OrchestrationRepository, 'commitRuntime'>>;
 type EditOf<T> = { [K in keyof T]: T[K] extends (arg: infer A) => unknown ? A extends { at: number } ?
-  K extends 'recoverRuntime' | 'recoverDelivery' | 'sweepDelivery' | 'resolveOutboxReview' | 'observeSharedEdit' | 'beginSharedWrite' | 'finishSharedWrite' | 'abortSharedWrite' | 'deleteWorkstream' ? never :
+  K extends 'recoverRuntime' | 'recoverDelivery' | 'sweepDelivery' | 'resolveOutboxReview' | 'observeSharedEdit' | 'beginSharedWrite' | 'finishSharedWrite' | 'abortSharedWrite' | 'deleteSharedDoc' | 'deleteWorkstream' ? never :
   { method: K; input: A; allocated?: number; cleared?: boolean } : never : never }[keyof T];
 export type OrchestrationCall = { [K in keyof OrchestrationRepository]: { method: K; args: Parameters<OrchestrationRepository[K]> } }[keyof OrchestrationRepository];
 export type OrchestrationState = { [K in keyof OrchestrationRepository]: (...args: Parameters<OrchestrationRepository[K]>) => Promise<ReturnType<OrchestrationRepository[K]>> };

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { describeAdmissionBlock, type AgentAdmission } from '../agent-runtime/admission.js';
 import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
@@ -36,6 +36,7 @@ import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
+import { extractMarkdownHeadings, findHeading, parseDocumentTarget } from './workstream-headings.js';
 import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
 import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
@@ -50,6 +51,7 @@ import {
 import {
   WorkstreamError,
   type AskUserAnswers,
+  type AskUserQueueItem,
   type SharedDocMime,
   type SharedSpaceDocument,
   type Workstream,
@@ -184,6 +186,54 @@ function mimeFor(path: string, explicit: unknown, sourceFile?: string): SharedDo
   return knownMime(path) ?? (sourceFile ? knownMime(sourceFile) : undefined) ?? 'text/plain';
 }
 
+/** Host-owned Shared File Space folder holding copies of SendMessage attachments (read-only to SpaceDoc). */
+export const SYSTEM_ATTACHMENTS_PREFIX = 'system/attachments/';
+export const SEND_MESSAGE_MAX_ATTACHMENTS = 8;
+export const SEND_MESSAGE_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const SEND_MESSAGE_MAX_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024;
+
+interface PreparedAttachment { name: string; mime: SharedDocMime; content: Buffer }
+interface SentAttachment { name: string; mime: SharedDocMime; sizeBytes: number; path: string; localPath?: string | null }
+
+function isUtf8Text(content: Buffer): boolean {
+  if (content.includes(0)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A Shared File Space segment for an attachment's base name, unique within one message. */
+function attachmentFileName(name: string, taken: Set<string>): string {
+  let safe = name.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/[. ]+$/, '').slice(0, 120) || 'attachment';
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(safe) || safe.startsWith('.')) safe = `_${safe}`;
+  const dot = safe.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [safe.slice(0, dot), safe.slice(dot)] : [safe, ''];
+  let candidate = safe;
+  for (let n = 2; taken.has(candidate.toLowerCase()); n += 1) candidate = `${stem}-${n}${ext}`;
+  taken.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function attachmentBlock(sent: readonly SentAttachment[], forOrchestrator: boolean): string {
+  if (sent.length === 0) return '';
+  return [
+    '',
+    '',
+    `[attachments] ${sent.length} 个附件已复制到共享空间：`,
+    ...sent.map((a, i) => `${i + 1}. ${a.name}（${a.mime}，${a.sizeBytes} 字节）→ ${a.path}${a.localPath ? `；localPath: ${a.localPath}` : ''}`),
+    forOrchestrator
+      ? '用 SpaceDoc(action="read", path) 读取，或用自己的文件工具打开 localPath（只读副本，不要修改）。'
+      : '用 SpaceDoc(action="read", path) 读取附件。',
+  ].join('\n');
+}
+
+/** Board channel of RequestAttention records (kind `ask-user`). */
+export const ATTENTION_CHANNEL = 'attention';
+const ATTENTION_NOTE_MAX = 300;
+
 /** Real-path containment; case-insensitive on Windows, where the filesystem is. */
 /** Whether `target` is `root` itself (unless `strict`) or below it; both must already be real paths. */
 export function isInsideRoot(root: string, target: string, strict: boolean): boolean {
@@ -241,6 +291,21 @@ export function workstreamAgentView(agent: WorkstreamAgent, pendingPermissions: 
     ...rest,
     hasOutcomeInspection: Boolean(outcomeInspection),
     pendingPermissions: pendingPermissions.map((p) => ({ id: p.id, summary: p.summary, reason: p.reason, at: p.at })),
+  };
+}
+
+/**
+ * What a sub-agent (task agent, listener) sees of its peers: coordination state only. Provider
+ * session ids, Git baselines / pending actions, boundary audits, permission requests and inspection
+ * tokens stay with the Orchestrator and the person.
+ */
+export function workstreamPeerAgentView(agent: WorkstreamAgent): Record<string, unknown> {
+  return {
+    id: agent.id, handle: agent.handle, title: agent.title, role: agent.role, status: agent.status, waitingOn: agent.waitingOn,
+    archived: agent.archived ?? null, cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly, repoId: agent.repoId,
+    taskId: agent.taskId, branch: agent.branch, lastOutcomeUnknown: agent.lastOutcomeUnknown, turnCount: agent.turnCount,
+    pendingMessageCount: agent.pendingMessageCount, lastTurnText: agent.lastTurnText ? excerpt(agent.lastTurnText, 600) : null,
+    updatedAt: agent.updatedAt,
   };
 }
 
@@ -969,12 +1034,14 @@ export class WorkstreamService {
     const requests = this.runner.listPermissionRequests(caller.workstreamId);
     const capacity = this.runner.admission.snapshot();
     const at = this.deps.now?.() ?? Date.now();
+    const coordinator = caller.role === 'orchestrator' || caller.role === 'user';
     return {
       agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true }).map((a) => {
         const block = this.runner.admission.waitReason(a.id);
         const stall = this.runner.stallState(a.id);
+        const view = coordinator ? workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)) : workstreamPeerAgentView(a);
         return {
-          ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)),
+          ...view,
           // Parked: waiting on the person with its running slot released (not counted in capacity.running).
           ...(this.runner.isParked(a.id) ? { parked: true, runState: '等待审批（已让出运行名额）' } : {}),
           ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}),
@@ -1053,6 +1120,8 @@ export class WorkstreamService {
     if (steer && caller.role !== 'orchestrator' && caller.role !== 'user') {
       throw new WorkstreamError('permission_denied', `@${caller.handle} 不能实时引导（steer）其他 Agent。`, { reason: 'permission_denied' });
     }
+    // Every attachment is checked and read before anything is published or delivered.
+    const prepared = this.prepareAttachments(caller, args.attachments);
 
     if (target.role === 'orchestrator') {
       if (caller.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能给自己发消息。');
@@ -1061,9 +1130,12 @@ export class WorkstreamService {
       const rawBytes = Buffer.byteLength(message, 'utf8');
       const senderPrefix = `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：`;
       const prefixBytes = Buffer.byteLength(senderPrefix, 'utf8');
+      const sent = await this.publishAttachments(ws.id, caller, prepared, true);
+      const block = attachmentBlock(sent, true);
+      const blockBytes = Buffer.byteLength(block, 'utf8');
       let overflowPath: string | null = null;
       let wakeBody = message;
-      if (prefixBytes + rawBytes > maxMsgBytes) {
+      if (prefixBytes + rawBytes + blockBytes > maxMsgBytes) {
         const overflowHeader = [
           `# Overflow Message from @${from}`,
           '',
@@ -1076,7 +1148,7 @@ export class WorkstreamService {
           '---',
           '',
         ].join('\n');
-        overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}\n`);
+        overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}${block}\n`);
         if (!overflowPath) {
           throw new WorkstreamError(
             'operation_rejected',
@@ -1084,7 +1156,7 @@ export class WorkstreamService {
             { reason: 'overflow_persist_failed' },
           );
         }
-        const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes);
+        const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes - blockBytes);
         wakeBody = formatBudgetedExcerpt(message, bodyBudget, {
           overflowPath,
           label: `@${from} 汇报正文`,
@@ -1093,19 +1165,21 @@ export class WorkstreamService {
       const refs: Array<{ type: 'task' | 'doc'; value: string }> = [
         ...(caller.taskId ? [{ type: 'task' as const, value: caller.taskId }] : []),
         ...(overflowPath ? [{ type: 'doc' as const, value: overflowPath }] : []),
+        ...sent.map((a) => ({ type: 'doc' as const, value: a.path })),
       ];
       this.store.appendBoardEvent(ws.id, {
         kind: 'agent-message', from, to: [ORCHESTRATOR_HANDLE], taskId: caller.taskId,
-        summary: excerpt(wakeBody, 8_000), refs,
+        summary: excerpt(`${wakeBody}${sent.length ? ` [附件 ${sent.length} 个：${sent.map((a) => a.name).join('、')}]` : ''}`, 8_000), refs,
       });
       this.notifyOrchestrator(ws.id, {
         priority: caller.role === 'user' ? 'P0' : 'P1', kind: 'agent-message',
-        text: `${senderPrefix}${wakeBody}`,
+        text: `${senderPrefix}${wakeBody}${block}`,
       });
       reported?.();
       return {
         delivered: 'queued',
         to: ORCHESTRATOR_HANDLE,
+        ...(sent.length ? { attachments: sent.map(({ localPath: _localPath, ...a }) => a) } : {}),
         ...(overflowPath ? { overflowPath, truncated: true } : {}),
         note: overflowPath
           ? `正文超过 ${maxMsgBytes} 字节，完整内容已自动转存到 ${overflowPath}；Orchestrator 会在下一次系统唤醒时收到摘要与文档链接。`
@@ -1156,6 +1230,9 @@ export class WorkstreamService {
       if (gate.code === 'agent_deleted') throw new WorkstreamError('agent_deleted', gate.message);
       throw await this.outcomeRefusal(gate.agent, gate.message, gate.code);
     }
+    const sent = await this.publishAttachments(ws.id, caller, prepared, false);
+    const block = attachmentBlock(sent, false);
+    const attachmentResult = sent.length ? { attachments: sent.map(({ localPath: _localPath, ...a }) => a) } : {};
     let revived = false;
     if (agent.archived === 'computer-kept') {
       const restored = this.store.restoreArchivedAgent(ws.id, agent.id);
@@ -1168,19 +1245,22 @@ export class WorkstreamService {
     const recordBoardEvent = (): void => {
       this.store.appendBoardEvent(ws.id, {
         kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
-        summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
-        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+        summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_600)}${sent.length ? ` [附件 ${sent.length} 个：${excerpt(sent.map((a) => a.name).join('、'), 200)}]` : ''}`,
+        refs: [
+          ...(agent.taskId ? [{ type: 'task' as const, value: agent.taskId }] : []),
+          ...sent.map((a) => ({ type: 'doc' as const, value: a.path })),
+        ],
       });
     };
     const prefix = newTask ? `[from @${from}] [task ${newTask.id}: ${newTask.title}] ` : `[from @${from}] `;
-    const body = `${prefix}${message}`;
+    const body = `${prefix}${message}${block}`;
     if (steer) {
       const steered = await this.runner.steerAgent(ws.id, agent.id, body);
       if (steered.outcome === 'steered') {
         recordBoardEvent();
         const current = this.store.getAgent(ws.id, agent.id) ?? agent;
         return {
-          delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged,
+          delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged, ...attachmentResult,
           ...(newTask ? { taskId: newTask.id } : {}),
         };
       }
@@ -1188,7 +1268,7 @@ export class WorkstreamService {
         // The text may already be in the running turn: re-sending it could deliver it twice.
         recordBoardEvent();
         return {
-          delivered: 'steer_unknown', to: agent.handle, agentId: agent.id, revived, acknowledged, error: steered.error,
+          delivered: 'steer_unknown', to: agent.handle, agentId: agent.id, revived, acknowledged, error: steered.error, ...attachmentResult,
           note: '无法确认实时引导是否送达，未自动重发；请用 ReadAgentTranscript 确认对方是否收到。',
           ...(newTask ? { taskId: newTask.id } : {}),
         };
@@ -1198,7 +1278,7 @@ export class WorkstreamService {
       recordBoardEvent();
       const startsNow = steered.outcome === 'not_running' && this.runner.queuedMessages(agent.id) === 1;
       return {
-        delivered: startsNow ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+        delivered: startsNow ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
         ...(steered.outcome === 'fallback_queued' ? { steerFallbackReason: steered.reason } : {}),
         ...(newTask ? { taskId: newTask.id } : {}),
       };
@@ -1206,9 +1286,110 @@ export class WorkstreamService {
     const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
     recordBoardEvent();
     return {
-      delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+      delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
       ...(newTask ? { taskId: newTask.id } : {}),
     };
+  }
+
+  /** Where a caller may attach files from: a sub-agent only inside its own workspace; the Orchestrator from its project folders or the Shared File Space copy. */
+  private attachmentRoots(caller: WorkstreamCaller): { roots: string[]; label: string; strict: boolean } {
+    const ws = this.requireWorkstream(caller.workstreamId);
+    if (caller.role === 'orchestrator' || caller.role === 'user') {
+      const roots = [ws.orchestratorCwd, ...ws.repos.map((r) => r.rootPath)];
+      if (this.space instanceof LocalSharedSpaceProvider) roots.push(this.space.spaceRoot(ws.id));
+      return { roots, label: 'Orchestrator 工作目录、已绑定仓库或共享空间只读副本', strict: false };
+    }
+    const agent = caller.agentId ? this.store.getAgent(ws.id, caller.agentId) : undefined;
+    return { roots: agent?.cwd ? [agent.cwd] : [], label: `@${caller.handle} 自己的工作区`, strict: true };
+  }
+
+  /**
+   * Validates and reads SendMessage attachments: absolute paths, no `..` steps, resolved with
+   * `realpathSync` so links cannot escape the caller's roots, regular files within the size caps.
+   */
+  private prepareAttachments(caller: WorkstreamCaller, raw: unknown): PreparedAttachment[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.some((p) => typeof p !== 'string')) {
+      throw new WorkstreamError('invalid_argument', 'attachments 必须是绝对路径字符串数组。');
+    }
+    if (raw.length > SEND_MESSAGE_MAX_ATTACHMENTS) {
+      throw new WorkstreamError('invalid_argument', `附件最多 ${SEND_MESSAGE_MAX_ATTACHMENTS} 个（收到 ${raw.length} 个）。`, { reason: 'too_many_attachments' });
+    }
+    if (raw.length === 0) return [];
+    const { roots, label, strict } = this.attachmentRoots(caller);
+    const realRoots = roots.flatMap((root) => {
+      try { return [realpathSync.native(root)]; } catch { return []; }
+    });
+    const prepared: PreparedAttachment[] = [];
+    let total = 0;
+    for (const entry of raw as string[]) {
+      const rawPath = entry.trim();
+      if (!rawPath) throw new WorkstreamError('invalid_argument', '附件路径不能为空。');
+      if (!isAbsolute(rawPath)) throw new WorkstreamError('invalid_argument', `附件必须是绝对路径：${rawPath}`);
+      if (rawPath.split(/[\\/]+/).includes('..')) {
+        throw new WorkstreamError('permission_denied', `附件路径不能包含 ..：${rawPath}`, { reason: 'permission_denied' });
+      }
+      let real: string;
+      try {
+        real = realpathSync.native(rawPath);
+      } catch {
+        throw new WorkstreamError('invalid_argument', `附件不存在或无法访问：${rawPath}`, { reason: 'file_not_found' });
+      }
+      if (!realRoots.some((root) => isInsideRoot(root, real, strict))) {
+        throw new WorkstreamError('permission_denied', `附件不在允许的范围内（${label}）：${rawPath}`, { reason: 'permission_denied' });
+      }
+      let fd: number;
+      try {
+        fd = openSync(real, 'r');
+      } catch {
+        throw new WorkstreamError('invalid_argument', `附件无法打开：${rawPath}`, { reason: 'file_not_found' });
+      }
+      let content: Buffer;
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new WorkstreamError('invalid_argument', `附件不是普通文件：${rawPath}`);
+        if (stat.size > SEND_MESSAGE_MAX_ATTACHMENT_BYTES) {
+          throw new WorkstreamError('invalid_argument', `附件超过 20 MiB 上限（${stat.size} 字节）：${rawPath}`, { reason: 'too_large' });
+        }
+        content = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      if (content.length > SEND_MESSAGE_MAX_ATTACHMENT_BYTES) {
+        throw new WorkstreamError('invalid_argument', `附件超过 20 MiB 上限（${content.length} 字节）：${rawPath}`, { reason: 'too_large' });
+      }
+      total += content.length;
+      if (total > SEND_MESSAGE_MAX_ATTACHMENTS_TOTAL_BYTES) {
+        throw new WorkstreamError('invalid_argument', '附件合计超过 50 MiB 上限。', { reason: 'too_large' });
+      }
+      const mime = knownMime(real) ?? knownMime(rawPath) ?? (isUtf8Text(content) ? 'text/plain' : undefined);
+      if (!mime) {
+        throw new WorkstreamError('invalid_argument', `不支持的附件类型（只收图片、PDF、ZIP 或 UTF-8 文本）：${rawPath}`, { reason: 'unsupported_mime' });
+      }
+      prepared.push({ name: basename(rawPath), mime, content });
+    }
+    return prepared;
+  }
+
+  /** Copies prepared attachments under one `system/attachments/<stamp>-<sender>-<rand>/` folder. */
+  private async publishAttachments(workstreamId: string, caller: WorkstreamCaller, prepared: readonly PreparedAttachment[], forOrchestrator: boolean): Promise<SentAttachment[]> {
+    if (prepared.length === 0) return [];
+    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
+    const sender = (caller.role === 'user' ? 'user' : caller.handle).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'user';
+    const dir = `${SYSTEM_ATTACHMENTS_PREFIX}${stamp}-${sender}-${randomBytes(3).toString('hex')}/`;
+    const actor = caller.role === 'user' ? 'user' : caller.agentId!;
+    const taken = new Set<string>();
+    const sent: SentAttachment[] = [];
+    for (const item of prepared) {
+      const name = attachmentFileName(item.name, taken);
+      const doc = spaceResult(await this.space.writeDoc({ workstreamId, path: `${dir}${name}`, content: item.content, mime: item.mime, actor }));
+      sent.push({
+        name, mime: doc.mime, sizeBytes: doc.sizeBytes, path: doc.path,
+        ...(forOrchestrator ? { localPath: this.space.resolveReadableLocalPath(workstreamId, doc.path) } : {}),
+      });
+    }
+    this.store.notifyChanged(workstreamId, 'doc:attachments', dir);
+    return sent;
   }
 
   /** A task an agent may be bound to: present, not deleted, open, writable and not owned by a nested Swarm. */
@@ -1708,20 +1889,35 @@ export class WorkstreamService {
     if (args.taskId !== undefined && args.taskId !== null && (typeof args.taskId !== 'string' || !args.taskId.trim())) {
       throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
     }
-    const taskId = str(args.taskId) ?? null;
+    const subAgent = caller.role !== 'orchestrator';
+    // A task agent's card is always bound to its own task (the permission layer refuses any other).
+    const taskId = subAgent ? caller.taskId : str(args.taskId) ?? null;
     if (taskId && !this.tasks.readTask(caller.workstreamId, taskId)) {
       throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
+    const supersedes = Array.isArray(args.supersedes) ? args.supersedes.map(String) : undefined;
+    if (subAgent && supersedes) {
+      for (const id of supersedes) {
+        const existing = this.askUser.get(caller.workstreamId, id.trim());
+        if (existing && existing.askedByAgentId !== caller.agentId) {
+          throw new WorkstreamError('permission_denied', `@${caller.handle} 不能替换别人的问题卡片：${id}`, { reason: 'permission_denied' });
+        }
+      }
     }
     const { item, pending, superseded } = this.askUser.enqueue(caller.workstreamId, {
       askedByAgentId: caller.agentId,
       taskId,
       questions: args.questions as never,
       replacePending: args.replacePending === true,
-      ...(Array.isArray(args.supersedes) ? { supersedes: args.supersedes.map(String) } : {}),
+      ...(supersedes ? { supersedes } : {}),
     });
+    const visible = subAgent ? pending.filter((p) => p.askedByAgentId === caller.agentId) : pending;
     return {
-      askId: item.id, status: item.status, pendingCount: pending.length, superseded,
-      note: '问题已排队给人，立即返回；继续推进不依赖它的工作，人答复后会以高优先级系统消息唤醒你。',
+      askId: item.id, status: item.status, pendingCount: visible.length, superseded,
+      askedBy: { agentId: caller.agentId, handle: caller.handle }, taskId,
+      note: subAgent
+        ? '问题已排队给人，立即返回；继续推进不依赖它的工作。人答复或跳过后，结果会作为一条消息送回你（@orchestrator 也会收到简短知会）。'
+        : '问题已排队给人，立即返回；继续推进不依赖它的工作，人答复后会以高优先级系统消息唤醒你。',
     };
   }
 
@@ -1729,30 +1925,143 @@ export class WorkstreamService {
   withdrawAskUser(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
     if (args.askIds !== undefined && !Array.isArray(args.askIds)) throw new WorkstreamError('invalid_argument', 'askIds 必须是字符串数组。');
     const askIds = Array.isArray(args.askIds) ? args.askIds.map(String) : [];
-    return this.askUser.withdraw(caller.workstreamId, askIds);
+    if (caller.role === 'orchestrator' || !caller.agentId) return this.askUser.withdraw(caller.workstreamId, askIds);
+    // Sub-agents see and take back only their own cards.
+    for (const id of askIds) {
+      const existing = this.askUser.get(caller.workstreamId, id.trim());
+      if (existing && existing.askedByAgentId !== caller.agentId) {
+        throw new WorkstreamError('permission_denied', `@${caller.handle} 不能撤回别人的问题卡片：${id}`, { reason: 'permission_denied' });
+      }
+    }
+    const result = this.askUser.withdraw(caller.workstreamId, askIds, { askedByAgentId: caller.agentId });
+    return { ...result, pending: result.pending.filter((p) => p.askedByAgentId === caller.agentId) };
   }
 
-  /** The person answered an AskUser card: recorded, then delivered to the Orchestrator as a P0 wake. */
+  /** The person answered an AskUser card: recorded, then routed to whoever asked (P0). */
   answerAskUser(workstreamId: string, askId: string, answers: AskUserAnswers): Record<string, unknown> {
     const item = this.askUser.answer(workstreamId, askId, answers);
     const lines = item.questions.map((q, i) => {
       const a = item.answers?.[i];
       return `${q.header}：${[...(a?.selectedLabels ?? []), a?.customText].filter(Boolean).join('、')}`;
     });
-    this.notifyOrchestrator(workstreamId, {
-      priority: 'P0', kind: 'ask-user-answer', dedupeKey: `ask:${item.id}`,
+    const routed = this.routeAskUserOutcome(workstreamId, item, {
+      priority: 'P0', kind: 'ask-user-answer', verb: '答复',
       text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}`,
     });
-    return { item };
+    return { item, ...routed };
   }
 
   dismissAskUser(workstreamId: string, askId: string): Record<string, unknown> {
     const item = this.askUser.dismiss(workstreamId, askId);
-    this.notifyOrchestrator(workstreamId, {
-      priority: 'P1', kind: 'ask-user-dismissed', dedupeKey: `ask:${item.id}`,
+    const routed = this.routeAskUserOutcome(workstreamId, item, {
+      priority: 'P1', kind: 'ask-user-dismissed', verb: '跳过',
       text: `人跳过了问题 ${item.id}（${item.questions.map((q) => q.header).join(' / ')}）：按你的判断推进。`,
     });
-    return { item };
+    return { item, ...routed };
+  }
+
+  /**
+   * Sends the person's answer (or skip) back to the agent that asked. The Orchestrator's own cards wake
+   * it as before. A task agent's card becomes a message to that agent (reviving a kept archive) and the
+   * Orchestrator gets a low-priority note; when the agent cannot take it (deleted, unknown outcome,
+   * lifecycle hold, queue failure) the result goes on the board and wakes the Orchestrator instead.
+   */
+  private routeAskUserOutcome(
+    workstreamId: string,
+    item: AskUserQueueItem,
+    outcome: { priority: 'P0' | 'P1'; kind: 'ask-user-answer' | 'ask-user-dismissed'; verb: string; text: string },
+  ): { routedTo: 'orchestrator' | 'agent'; fallbackReason?: string } {
+    const asker = this.store.getAgent(workstreamId, item.askedByAgentId);
+    if (!asker || asker.role === 'orchestrator') {
+      this.notifyOrchestrator(workstreamId, { priority: outcome.priority, kind: outcome.kind, dedupeKey: `ask:${item.id}`, text: outcome.text });
+      return { routedTo: 'orchestrator' };
+    }
+    const failure = this.deliverToAsker(workstreamId, asker, `[from @user] [AskUser ${item.id}] ${outcome.text}`);
+    if (failure === null) {
+      this.notifyOrchestrator(workstreamId, {
+        priority: 'P2', kind: 'notice', dedupeKey: `ask:${item.id}`,
+        text: `（知会）@${asker.handle}${asker.taskId ? `（${asker.taskId}）` : ''} 的问题 ${item.id} 已由人${outcome.verb}，结果已送回它：${excerpt(outcome.text, 600)}`,
+      });
+      return { routedTo: 'agent' };
+    }
+    try {
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-outcome', from: 'host', to: [asker.handle, ORCHESTRATOR_HANDLE], ...(item.taskId ? { taskId: item.taskId } : {}),
+        summary: `未能把问题 ${item.id} 的${outcome.verb}结果送回 @${asker.handle}（${failure}）：${excerpt(outcome.text, 600)}`,
+        ...(item.taskId ? { refs: [{ type: 'task' as const, value: item.taskId }] } : {}),
+      });
+    } catch (error) {
+      console.warn('[workstream] could not record an undelivered AskUser outcome:', error);
+    }
+    this.notifyOrchestrator(workstreamId, {
+      priority: outcome.priority, kind: outcome.kind, dedupeKey: `ask:${item.id}`,
+      text: `[ask-user] @${asker.handle} 提出的问题 ${item.id} 已由人${outcome.verb}，但未能送回它（${failure}）：${outcome.text} 请接手或在它可用时转告。`,
+    });
+    return { routedTo: 'orchestrator', fallbackReason: failure };
+  }
+
+  /** Queues `body` for a sub-agent under the same gates as SendMessage; returns why it could not, or null. */
+  private deliverToAsker(workstreamId: string, agent: WorkstreamAgent, body: string): string | null {
+    try {
+      if (this.store.isWorkstreamReadOnly(workstreamId)) return '这个 Workstream 只读';
+      if (agent.archived === 'computer-deleted') return `@${agent.handle} 已归档且工作区已删除`;
+      const hold = this.runner.lifecycleHold(agent.id);
+      if (hold) return `@${agent.handle} 正在${hold}`;
+      const gate = this.store.checkAgentWake(workstreamId, agent.id, agent.archived ? 'revive' : 'message');
+      if (!gate.allowed) return gate.message;
+      let revived = false;
+      if (agent.archived === 'computer-kept') {
+        const restored = this.store.restoreArchivedAgent(workstreamId, agent.id);
+        if (!restored.allowed) return restored.message;
+        revived = true;
+      }
+      this.runner.enqueueMessage(workstreamId, agent.id, body);
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-message', from: 'user', to: [agent.handle], taskId: agent.taskId,
+        summary: `${revived ? '（复活）' : ''}${excerpt(body, 7_900)}`,
+        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+      });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * RequestAttention: points the person at a shared document (optionally a heading) with a one-line
+   * note. Recorded as an `ask-user` board event on the `attention` channel whose doc ref is the
+   * `document://` target, so the Workstream panel can list and open it. Never blocks the caller.
+   */
+  async requestAttention(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (caller.role !== 'orchestrator' && caller.role !== 'task-agent') {
+      throw new WorkstreamError('permission_denied', `${caller.role === 'user' ? '人' : `@${caller.handle}`} 不能调用 RequestAttention。`, { reason: 'permission_denied' });
+    }
+    const note = typeof args.note === 'string' ? args.note.replace(/\s+/g, ' ').trim() : '';
+    if (!note) throw new WorkstreamError('invalid_argument', 'RequestAttention 需要非空 note。');
+    if (note.length > ATTENTION_NOTE_MAX) throw new WorkstreamError('invalid_argument', `note 过长（上限 ${ATTENTION_NOTE_MAX} 字符）。`);
+    const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
+    const parsed = parseDocumentTarget(rawTarget);
+    if (!parsed) throw new WorkstreamError('invalid_argument', `target 必须是 document://<path> 或 document://<path>#<heading>：${rawTarget || '(空)'}`);
+    this.store.assertWritable(caller.workstreamId);
+    const found = await this.space.getDoc(caller.workstreamId, parsed.path);
+    if (!found) throw new WorkstreamError('not_found', `文档不存在：${parsed.path}`);
+    const headings = found.doc.mime === 'text/markdown' ? extractMarkdownHeadings(found.content.toString('utf8')) : [];
+    const heading = parsed.heading ? findHeading(headings, parsed.heading) : null;
+    const ref = `document://${found.doc.path}${heading ? `#${heading.slug}` : ''}`;
+    const event = this.store.appendBoardEvent(caller.workstreamId, {
+      kind: 'ask-user', channel: ATTENTION_CHANNEL, from: caller.handle, to: ['user'],
+      taskId: caller.role === 'task-agent' ? caller.taskId : null,
+      summary: note, refs: [{ type: 'doc', value: ref }],
+    });
+    return {
+      path: found.doc.path,
+      heading: heading ? { slug: heading.slug, text: heading.text } : null,
+      boardEventId: event.seq,
+      ...(parsed.heading && !heading ? {
+        headings: headings.map((h) => h.slug).filter(Boolean),
+        note: `文档里没有标题 #${parsed.heading}，已指向文档开头；可用的标题锚点见 headings。`,
+      } : {}),
+    };
   }
 
   // Shared File Space (I8) ------------------------------------------------------------------------
@@ -1897,6 +2206,9 @@ export class WorkstreamService {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
           throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能写入或覆盖。`, { reason: 'overflow_read_only' });
         }
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_ATTACHMENTS_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_ATTACHMENTS_PREFIX} 是宿主保存消息附件的只读目录，不能写入或覆盖。`, { reason: 'attachments_read_only' });
+        }
         const sources = (['content', 'contentBase64', 'filePath'] as const).filter((key) => args[key] !== undefined && args[key] !== null);
         if (sources.length !== 1) {
           throw new WorkstreamError('invalid_argument', sources.length === 0
@@ -1928,6 +2240,9 @@ export class WorkstreamService {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
           throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能修改。`, { reason: 'overflow_read_only' });
         }
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_ATTACHMENTS_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_ATTACHMENTS_PREFIX} 是宿主保存消息附件的只读目录，不能修改。`, { reason: 'attachments_read_only' });
+        }
         if (typeof args.oldText !== 'string' || typeof args.newText !== 'string') {
           throw new WorkstreamError('invalid_argument', 'edit 需要 oldText 与 newText。');
         }
@@ -1939,6 +2254,33 @@ export class WorkstreamService {
         this.publishedEvent(workstreamId, from, doc);
         return { doc };
       }
+      case 'delete': {
+        if (!path.trim()) throw new WorkstreamError('invalid_argument', 'delete 需要 path。');
+        let expectedVersion: number | undefined;
+        if (args.expectedVersion !== undefined && args.expectedVersion !== null) {
+          expectedVersion = Number(args.expectedVersion);
+          if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+            throw new WorkstreamError('invalid_argument', `expectedVersion 必须是正整数：${String(args.expectedVersion)}`);
+          }
+        }
+        if (!this.space.deleteDoc) throw new WorkstreamError('operation_rejected', '当前共享空间不支持删除文档。');
+        const removed = await this.space.deleteDoc({ workstreamId, path, actor, ...(expectedVersion !== undefined ? { expectedVersion } : {}) });
+        if (!removed.ok) {
+          switch (removed.code) {
+            case 'not_found': throw new WorkstreamError('not_found', removed.message);
+            case 'version_conflict':
+              throw new WorkstreamError('operation_rejected', removed.message, { reason: 'version_conflict', currentVersion: removed.currentVersion });
+            case 'invalid_path': throw new WorkstreamError('invalid_argument', removed.message, { reason: 'invalid_path' });
+            case 'read_only': throw new WorkstreamError('state_read_only', removed.message);
+            default: throw new WorkstreamError('operation_rejected', removed.message, { reason: removed.code });
+          }
+        }
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'doc-published', from, summary: `删除 ${removed.doc.path}（v${removed.doc.version}）`,
+        });
+        this.store.notifyChanged(workstreamId, 'doc:deleted', removed.doc.path);
+        return { deleted: true, path: removed.doc.path, version: removed.doc.version };
+      }
       case 'comment': {
         const comment = await this.space.addComment(workstreamId, {
           docPath: path, author: from, body: String(args.body ?? ''),
@@ -1947,7 +2289,7 @@ export class WorkstreamService {
         return { comment };
       }
       default:
-        throw new WorkstreamError('invalid_argument', `未知的 SpaceDoc action：${String(args.action)}（list | read | write | edit | comment）`);
+        throw new WorkstreamError('invalid_argument', `未知的 SpaceDoc action：${String(args.action)}（list | read | write | edit | delete | comment）`);
     }
   }
 

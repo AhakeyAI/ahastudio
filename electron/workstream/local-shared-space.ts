@@ -11,6 +11,7 @@ import {
   SHARED_SPACE_VERSIONS_DIRNAME,
   SETUP_NOTES_MAX_BYTES,
   SETUP_NOTES_PREFIX,
+  type SharedDocDeleteResult,
   type SharedDocWriteResult,
   type SharedSpaceProvider,
 } from './shared-space-provider.js';
@@ -657,6 +658,35 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
       return { ok: false, code: 'too_large', message: '编辑后文件超过 50 MiB 上限。' };
     }
     return this.write({ workstreamId: input.workstreamId, path: existing.path, content: next, mime: existing.mime, actor: input.actor, expectedVersion: existing.version });
+  }
+
+  deleteDoc(input: { workstreamId: string; path: string; actor: string; expectedVersion?: number }): Promise<SharedDocDeleteResult> {
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve({ ok: false, code: entry.code === 'read_only' ? 'read_only' : 'invalid_path', message: entry.message });
+    const check = checkSharedSpacePath(input.path);
+    if (!check.ok) return Promise.resolve({ ok: false, code: 'invalid_path', message: check.message });
+    return this.track(input.workstreamId, async () => {
+      let removed: Awaited<ReturnType<ReturnType<typeof sqliteSharedSpace>['remove']>>;
+      try {
+        removed = await this.files.remove({ workstreamId: input.workstreamId, path: input.path,
+          ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}) });
+      } catch (error) {
+        if ((error as { code?: string }).code === 'CONFLICT') {
+          return { ok: false, code: 'busy', message: `${input.path} 有尚未完成的写入，未删除；请稍后重试。` };
+        }
+        if ((error as { code?: string }).code === 'PERMISSION') {
+          return { ok: false, code: 'invalid_path', message: `路径越出共享空间或经过符号链接：${input.path}` };
+        }
+        throw error;
+      }
+      if (!removed.ok) {
+        if (removed.code === 'not_found') return { ok: false, code: 'not_found', message: `文档不存在：${input.path}` };
+        return { ok: false, code: 'version_conflict', currentVersion: removed.currentVersion,
+          message: `${input.path} 当前是 v${removed.currentVersion}，与 expectedVersion=${String(input.expectedVersion)} 不符，未删除；请重新读取后再决定。` };
+      }
+      entry.docs.delete(docKey(removed.doc.path));
+      return { ok: true, doc: document(removed.doc) };
+    }, 'write');
   }
 
   private editConflict(

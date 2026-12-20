@@ -24,6 +24,7 @@ export const WORKSTREAM_TOOL_NAMES = [
   'ArchiveAgent',
   'AskUser',
   'WithdrawAskUser',
+  'RequestAttention',
   'SpaceDoc',
   'StartTaskSwarm',
   'swarm',
@@ -74,8 +75,11 @@ const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamTo
   // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
   // advertises them once a Swarm is mounted, and the host refuses them until then.
   orchestrator: ALL,
-  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && !WORKSTREAM_GIT_TOOLS.has(tool)),
-  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'GitCommit', 'GitPush'],
+  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && !WORKSTREAM_GIT_TOOLS.has(tool)),
+  'task-agent': [
+    'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage',
+    'AskUser', 'WithdrawAskUser', 'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',
+  ],
   'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
 };
@@ -161,7 +165,16 @@ export function isSetupNotesPath(path: unknown): boolean {
   return normalized === prefix.replace(/\/$/, '') || normalized.startsWith(prefix);
 }
 
-const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit']);
+const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit', 'delete']);
+/** Host-owned Shared File Space folder (overflow copies, message attachments). */
+export const SYSTEM_SPACE_PREFIX = 'system/';
+
+/** True for a Shared File Space path under `system/`, normalized like {@link isSetupNotesPath}. */
+export function isSystemSpacePath(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const normalized = posix.normalize(path.trim().replace(/\\/g, '/')).replace(/^(?:\.?\/)+/, '').toLowerCase();
+  return normalized === SYSTEM_SPACE_PREFIX.replace(/\/$/, '') || normalized.startsWith(SYSTEM_SPACE_PREFIX);
+}
 
 /**
  * Throws `permission_denied` (HTTP 403) unless `caller` may call `tool` with `args`. Role-level
@@ -181,6 +194,10 @@ export function assertWorkstreamToolAllowed(
     && SPACE_MUTATING_ACTIONS.has(action) && isSetupNotesPath(args.path)) {
     deny(`${label} 不能修改 ${SETUP_NOTES_PREFIX}：它会注入所有 Agent 的指令，只有 @orchestrator 或人可以改。`);
   }
+  if (tool === 'SpaceDoc' && caller.role !== 'orchestrator' && caller.role !== 'user'
+    && action === 'delete' && isSystemSpacePath(args.path)) {
+    deny(`${label} 不能删除 ${SYSTEM_SPACE_PREFIX} 下的宿主文档，只有 @orchestrator 或人可以删。`);
+  }
 
   switch (caller.role) {
     case 'task-agent':
@@ -197,6 +214,10 @@ export function assertWorkstreamToolAllowed(
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
       if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
+      // A task agent's questions always belong to its own task, so the answer can find its way back.
+      if (tool === 'AskUser' && args.taskId !== undefined && args.taskId !== null && args.taskId !== caller.taskId) {
+        deny(`${label} 只能就自己的任务${caller.taskId ? ` ${caller.taskId}` : ''}向人提问。`);
+      }
       return;
     case 'listener':
       if (tool === 'CreateTask') {

@@ -75,7 +75,7 @@ export type ActivityDetail =
     }
   | { kind: 'auto-review'; sessionId: string; denial: NonNullable<AgentSessionInfo['autoReviewDenial']> }
   | { kind: 'question'; sessionId: string; requestId: string; questions: AgentSessionQuestion[]; more: number }
-  | { kind: 'ask-user'; ask: AskUserQueueItem; readOnly: boolean }
+  | { kind: 'ask-user'; ask: AskUserQueueItem; readOnly: boolean; askedByHandle?: string | null }
   | { kind: 'terminal'; status: AgentPaneStatus }
   | { kind: 'outcome-unknown' }
   | { kind: 'queue-paused'; queued: number }
@@ -416,7 +416,7 @@ function workstreamItems(snapshot: WorkstreamSnapshot, inputs: ActivityInputs): 
       branch: null,
       workstreamId: wsId,
       workstreamTitle: ws.title,
-      detail: { kind: 'ask-user', ask, readOnly },
+      detail: { kind: 'ask-user', ask, readOnly, askedByHandle: asker && asker.role !== 'orchestrator' ? asker.handle : null },
       target: { kind: 'orchestrator', workstreamId: wsId },
       signature: `ask:${ask.id}`,
     });

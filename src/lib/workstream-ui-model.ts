@@ -3,6 +3,7 @@ import type {
   AskUserQueueItem,
   Workstream,
   WorkstreamAgentView,
+  WorkstreamBoardEvent,
   WorkstreamSnapshot,
   WorkstreamTask,
   WorkstreamTaskLink,
@@ -230,6 +231,98 @@ export function buildAskAnswers(item: Pick<AskUserQueueItem, 'questions'>, draft
     answers[index] = { selectedLabels, ...(customText ? { customText } : {}) };
   }
   return answers;
+}
+
+/**
+ * Who is waiting on an AskUser card. Answers to a task agent's card go straight back to that agent;
+ * the host falls back to the Orchestrator when the agent's workspace was deleted, so the card says
+ * so up front.
+ */
+export type AskCardAsker =
+  | { kind: 'orchestrator' }
+  | { kind: 'agent'; agentId: string; handle: string; title: string; taskId: string | null; fallback: boolean };
+
+export function askCardAsker(
+  item: Pick<AskUserQueueItem, 'askedByAgentId' | 'taskId'>,
+  agents: readonly Pick<WorkstreamAgentView, 'id' | 'role' | 'handle' | 'title' | 'taskId' | 'archived'>[],
+): AskCardAsker {
+  const agent = agents.find((a) => a.id === item.askedByAgentId);
+  if (!agent || agent.role === 'orchestrator') return { kind: 'orchestrator' };
+  return {
+    kind: 'agent',
+    agentId: agent.id,
+    handle: agent.handle,
+    title: agent.title,
+    taskId: item.taskId ?? agent.taskId ?? null,
+    fallback: agent.archived === 'computer-deleted',
+  };
+}
+
+export function askCardHint(asker: AskCardAsker): string {
+  if (asker.kind === 'orchestrator') return 'Orchestrator 不会等你，答复后立刻收到';
+  if (asker.fallback) return `@${asker.handle} 已无法接收，答复会转交 Orchestrator`;
+  return `@${asker.handle} 在等你拍板，答复直接送达它`;
+}
+
+export function askCardNotice(asker: AskCardAsker, skipped: boolean): string {
+  if (asker.kind === 'orchestrator' || asker.fallback) {
+    return skipped ? '已跳过，Orchestrator 会按自己的判断推进' : '已答复，Orchestrator 会立即收到';
+  }
+  return skipped ? `已跳过，@${asker.handle} 会按自己的判断推进` : `已答复，@${asker.handle} 会立即收到`;
+}
+
+export function askDetailToggleLabel(open: boolean): string {
+  return open ? '收起详细说明' : '查看详细说明';
+}
+
+export function hasAskDetailedContext(question: { detailedContext?: string | null }): boolean {
+  return typeof question.detailedContext === 'string' && question.detailedContext.trim().length > 0;
+}
+
+// RequestAttention ---------------------------------------------------------------------------------
+
+export const ATTENTION_CHANNEL = 'attention';
+
+export interface AttentionRequestView {
+  seq: number;
+  from: string;
+  fromLabel: string;
+  note: string;
+  path: string;
+  heading: string | null;
+  taskId: string | null;
+  createdAt: string;
+}
+
+/** A Board doc ref is a plain Shared File Space path or a `document://path#heading` link. */
+export function docRefTarget(value: string): { path: string; heading: string | null } | null {
+  if (value.startsWith(DOCUMENT_HREF_PREFIX)) return parseDocumentHref(value);
+  const path = value.replace(/\\/g, '/').replace(/^\/+/, '');
+  return path ? { path, heading: null } : null;
+}
+
+/** RequestAttention Board events, newest first; events whose doc ref cannot be parsed are skipped. */
+export function attentionRequests(
+  events: readonly Pick<WorkstreamBoardEvent, 'seq' | 'kind' | 'channel' | 'from' | 'summary' | 'refs' | 'taskId' | 'createdAt'>[],
+): AttentionRequestView[] {
+  const out: AttentionRequestView[] = [];
+  for (const event of events) {
+    if (event.kind !== 'ask-user' || event.channel !== ATTENTION_CHANNEL) continue;
+    const ref = event.refs.find((r) => r.type === 'doc');
+    const target = ref ? docRefTarget(ref.value) : null;
+    if (!target) continue;
+    out.push({
+      seq: event.seq,
+      from: event.from,
+      fromLabel: event.from === 'orchestrator' ? 'Orchestrator' : `@${event.from}`,
+      note: event.summary,
+      path: target.path,
+      heading: target.heading,
+      taskId: event.taskId,
+      createdAt: event.createdAt,
+    });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
 }
 
 // Inline chips: TASK-N and document:// ------------------------------------------------------------

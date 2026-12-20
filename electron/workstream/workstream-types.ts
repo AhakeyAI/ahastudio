@@ -227,6 +227,8 @@ export interface AskUserQuestionItem {
   question: string;
   /** 1-4 sentences explaining the stakes and the interim work. */
   context: string;
+  /** Optional Markdown the person can expand under the question (<= 16000 chars); absent on older cards. */
+  detailedContext?: string;
   multiSelect: boolean;
   options: AskUserOption[];
 }

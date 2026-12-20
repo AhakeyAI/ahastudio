@@ -15,7 +15,7 @@ import { WorkstreamError } from './workstream-types.js';
 /** Tools whose effects reach outside runtime.db (processes, worktrees, files): their receipt claim commits first. */
 // InspectAgentOutcome runs Git across awaits: claiming first keeps the store's auto commit free meanwhile.
 const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
-  'SpaceDoc', 'StartTaskSwarm', 'InspectAgentOutcome']);
+  'SpaceDoc', 'RequestAttention', 'StartTaskSwarm', 'InspectAgentOutcome']);
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(
@@ -48,6 +48,7 @@ export async function dispatchWorkstreamTool(
     case 'ArchiveAgent': return service.archiveAgent(caller, args);
     case 'AskUser': return service.askUserQuestions(caller, args);
     case 'WithdrawAskUser': return service.withdrawAskUser(caller, args);
+    case 'RequestAttention': return service.requestAttention(caller, args);
     case 'SpaceDoc': return service.spaceDoc(caller, args);
     case 'StartTaskSwarm': return service.startTaskSwarm(caller, args);
     default: throw new WorkstreamError('not_found', `未知的 Workstream 工具：${tool}`);

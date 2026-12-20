@@ -2041,6 +2041,8 @@ export interface AskUserQuestionItem {
   header: string;
   question: string;
   context: string;
+  /** Optional Markdown shown collapsed under the question; absent on older cards. */
+  detailedContext?: string;
   multiSelect: boolean;
   options: AskUserOption[];
 }

@@ -3,7 +3,7 @@
 // Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
@@ -46,11 +46,11 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', async (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 27);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 28);
   for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
-  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
+  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser', 'RequestAttention']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
@@ -237,8 +237,11 @@ test('the five roles see only their tools, and every out-of-role call is refused
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
     // The person changes Git delivery through IPC, never through agent tools.
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && !n.startsWith('Git')),
-    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc', 'GitCommit', 'GitPush'],
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && !n.startsWith('Git')),
+    'task-agent': [
+      'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage', 'AskUser', 'WithdrawAskUser',
+      'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',
+    ],
     listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   };
@@ -266,7 +269,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { priority: 'urgent' } }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { note: 'ok' } }, 200);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
-  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'WithdrawAskUser', 'ReadAgentTranscript', 'StartTaskSwarm', 'CreateTask']) {
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'StartTaskSwarm', 'CreateTask', 'DeleteTask', 'RenameAgent']) {
     await expectStatus('task-agent', tool, {}, 403);
   }
   // D7: the host no longer offers verify / publish_to_main at all.
@@ -2101,4 +2104,338 @@ test('C1: sweepInFlight reports a stuck wake once at the limit and once at twice
   release({ status: 'accepted' });
   await waitFor(() => !queue.isInFlight('ws'), { timeoutMs: 1_000 });
   assert.deepEqual(queue.sweepInFlight(60_000), []);
+});
+
+// TASK-4: Workstream tool gaps -------------------------------------------------------------------
+
+async function callRaw(creds, tool, args, expect) {
+  const res = await rawCall(creds, tool, args);
+  if (typeof expect === 'number') assert.equal(res.status, expect, `${tool} ${JSON.stringify(args)} → ${JSON.stringify(res.body)}`);
+  else if (typeof expect === 'string') assert.equal(res.body.code, expect, `${tool} ${JSON.stringify(args)} → ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+function markReadOnly(t, store, wsId) {
+  const real = store.isWorkstreamReadOnly.bind(store);
+  store.isWorkstreamReadOnly = (id) => id === wsId || real(id);
+  const restore = () => { store.isWorkstreamReadOnly = real; };
+  t.after(restore);
+  return restore;
+}
+
+test('TASK-4 SpaceDoc(delete): CAS on expectedVersion, not_found, protected prefixes, read-only and a refreshed listing', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, store, ws } = await makeRuntime(t, { root, repo });
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: repo, taskId: 'TASK-1' });
+  const orch = service.orchestratorCredentials(ws.id);
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'notes/a.md', content: '# A\n' }, 200);
+  await callRaw(orch, 'SpaceDoc', { action: 'edit', path: 'notes/a.md', oldText: '# A', newText: '# A2', baseVersion: 1 }, 200);
+  const stale = await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 1 }, 'operation_rejected');
+  assert.equal(stale.data.reason, 'version_conflict');
+  assert.equal(stale.data.currentVersion, 2);
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 0 }, 'invalid_argument');
+  assert.equal((await callRaw(devCreds, 'SpaceDoc', { action: 'read', path: 'notes/a.md' }, 200)).result.content, '# A2\n', 'a refused delete keeps the doc');
+
+  const removed = (await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 2 }, 200)).result;
+  assert.deepEqual(removed, { deleted: true, path: 'notes/a.md', version: 2 });
+  const listed = (await callRaw(orch, 'SpaceDoc', { action: 'list' }, 200)).result;
+  assert.equal(JSON.stringify(listed).includes('notes/a.md'), false, 'the listing no longer shows the deleted doc');
+  await callRaw(orch, 'SpaceDoc', { action: 'read', path: 'notes/a.md' }, 'not_found');
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/a.md' }, 'not_found');
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/never.md' }, 'not_found');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'doc-published' && /删除 notes\/a\.md（v2）/.test(e.summary)));
+  // The path is free again: a new doc starts over at v1.
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'notes/a.md', content: 'again\n' }, 200)).result.doc.version, 1);
+  // Unconditional delete (no expectedVersion) works too.
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/a.md' }, 200)).result.deleted, true);
+
+  // setup-notes/ and system/ belong to the coordinators.
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: '# Env\n' }, 200);
+  const denied = await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'setup-notes/env.md' }, 403);
+  assert.equal(denied.code, 'permission_denied');
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'System/overflow/x.md' }, 403);
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: './setup-notes/../setup-notes/env.md' }, 403);
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'setup-notes/env.md' }, 200)).result.deleted, true);
+
+  // A read-only Workstream refuses delete at the entry.
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'keep.md', content: 'k\n' }, 200);
+  const restore = markReadOnly(t, store, ws.id);
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'keep.md' }, 'state_read_only');
+  restore();
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'read', path: 'keep.md' }, 200)).result.content, 'k\n');
+});
+
+test('TASK-4 AskUser.detailedContext: validated, persisted across a restart, legacy cards unaffected', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const orch = rt.service.orchestratorCredentials(rt.ws.id);
+  const detail = '## 背景\n\n- 方案 A：快\n- 方案 B：稳\n\n```ts\nconst x = 1;\n```';
+  const asked = (await callRaw(orch, 'AskUser', { questions: [{ ...question('方案'), detailedContext: `${detail}  \n\n` }, question('旧卡')] }, 200)).result;
+  const item = rt.store.listAskUserItems(rt.ws.id).find((i) => i.id === asked.askId);
+  assert.equal(item.questions[0].detailedContext, detail, 'trailing whitespace is trimmed');
+  assert.equal('detailedContext' in item.questions[1], false, 'a question without it stays as before');
+  const blank = (await callRaw(orch, 'AskUser', { questions: [{ ...question('空白'), detailedContext: '   \n ' }] }, 200)).result;
+  assert.equal('detailedContext' in rt.store.listAskUserItems(rt.ws.id).find((i) => i.id === blank.askId).questions[0], false);
+  await callRaw(orch, 'AskUser', { questions: [{ ...question('超长'), detailedContext: 'x'.repeat(16_001) }] }, 'invalid_argument');
+  await callRaw(orch, 'AskUser', { questions: [{ ...question('类型'), detailedContext: 42 }] }, 'invalid_argument');
+  assert.equal((await callRaw(orch, 'AskUser', { questions: [{ ...question('上限'), detailedContext: 'y'.repeat(16_000) }] }, 200)).result.status, 'pending');
+
+  await rt.close();
+  const reopened = await makeRuntime(t, { root, repo, workstreamId: rt.ws.id });
+  const again = reopened.store.listAskUserItems(rt.ws.id).find((i) => i.id === asked.askId);
+  assert.equal(again.questions[0].detailedContext, detail, 'detailedContext survives a restart');
+  assert.equal('detailedContext' in again.questions[1], false);
+});
+
+test('TASK-4 SendMessage.attachments: own-workspace files only, realpath-checked, published under system/attachments/', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const state = {};
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: { reader: async ({ prompt }) => { state.prompt = prompt; return 'read it'; } },
+  });
+  const { service, store, ws, wakes } = rt;
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const agentCwd = join(root, 'dev-wt');
+  const outside = join(root, 'outside');
+  mkdirSync(agentCwd, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(agentCwd, 'notes.txt'), '日志：全部通过\n');
+  writeFileSync(join(agentCwd, 'shot.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+  writeFileSync(join(agentCwd, 'blob.bin'), Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x00, 0xc3]));
+  writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+  symlinkSync(outside, join(agentCwd, 'link'), 'junction');
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: agentCwd, taskId: 'TASK-1' });
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+  const send = (attachments, expect) => callRaw(devCreds, 'SendMessage', { sessionId: 'orchestrator', message: '附件见下', attachments }, expect);
+
+  const ok = (await send([join(agentCwd, 'notes.txt'), join(agentCwd, 'shot.png')], 200)).result;
+  assert.equal(ok.attachments.length, 2);
+  for (const a of ok.attachments) {
+    assert.match(a.path, /^system\/attachments\/[^/]+-dev-[0-9a-f]{6}\/(notes\.txt|shot\.png)$/);
+    assert.equal('localPath' in a, false, 'the sender never sees host paths');
+  }
+  assert.deepEqual(ok.attachments.map((a) => a.mime).sort(), ['image/png', 'text/plain']);
+  const textDoc = ok.attachments.find((a) => a.name === 'notes.txt');
+  const orch = service.orchestratorCredentials(ws.id);
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'read', path: textDoc.path }, 200)).result.content, '日志：全部通过\n');
+  await waitFor(() => wakes.some((w) => w.includes(textDoc.path)), { timeoutMs: 10_000, label: 'wake with the attachment list' });
+  assert.match(wakes.find((w) => w.includes(textDoc.path)), /\[attachments\]/);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-message' && e.refs.some((r) => r.type === 'doc' && r.value === textDoc.path)));
+  // Attachment copies are host-owned: nobody rewrites them.
+  for (const creds of [devCreds, orch]) {
+    const rewrite = await callRaw(creds, 'SpaceDoc', { action: 'write', path: textDoc.path, content: 'x' }, 'operation_rejected');
+    assert.equal(rewrite.data.reason, 'attachments_read_only');
+  }
+  assert.equal((await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: textDoc.path }, 403)).code, 'permission_denied');
+
+  const before = store.listBoardEvents(ws.id).length;
+  const dotdot = `${agentCwd}${sep}..${sep}dev-wt${sep}notes.txt`;
+  assert.equal((await send([dotdot], 403)).code, 'permission_denied');
+  assert.equal((await send([join(outside, 'secret.txt')], 403)).code, 'permission_denied');
+  assert.equal((await send([join(agentCwd, 'link', 'secret.txt')], 403)).code, 'permission_denied', 'a junction cannot escape the workspace');
+  assert.equal((await send([join(repo, 'README.md')], 403)).code, 'permission_denied', 'a sub-agent may not attach from the main checkout');
+  const missing = await send([join(agentCwd, 'nope.txt')], 'invalid_argument');
+  assert.equal(missing.data.reason, 'file_not_found');
+  const many = await send(Array.from({ length: 9 }, () => join(agentCwd, 'notes.txt')), 'invalid_argument');
+  assert.equal(many.data.reason, 'too_many_attachments');
+  await send(['notes.txt'], 'invalid_argument');
+  mkdirSync(join(agentCwd, 'sub'));
+  await send([join(agentCwd, 'sub')], 'invalid_argument');
+  await send([agentCwd], 403);
+  assert.equal((await send([join(agentCwd, 'blob.bin')], 'invalid_argument')).data.reason, 'unsupported_mime');
+  await send('notes.txt', 'invalid_argument');
+  assert.equal(store.listBoardEvents(ws.id).length, before, 'a refused message records nothing');
+  assert.equal(JSON.stringify((await callRaw(orch, 'SpaceDoc', { action: 'list' }, 200)).result).match(/system\/attachments\//g)?.length ?? 0, 2,
+    'refused messages publish no attachment');
+
+  // The Orchestrator attaches from its repositories; the sub-agent receives the structured list.
+  const spawned = await callRaw(orch, 'SpawnAgent', { handle: 'reader', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Wait for files.' }, 200);
+  assert.ok(spawned.result.agentId);
+  await waitFor(() => agentByHandle(store, ws.id, 'reader')?.status === 'idle', { label: 'reader idle' });
+  assert.equal((await callRaw(orch, 'SendMessage', { sessionId: 'reader', message: 'see', attachments: [join(outside, 'secret.txt')] }, 403)).code, 'permission_denied');
+  const toReader = (await callRaw(orch, 'SendMessage', { sessionId: 'reader', message: '请读 README', attachments: [join(repo, 'README.md')] }, 200)).result;
+  assert.equal(toReader.attachments.length, 1);
+  assert.match(toReader.attachments[0].path, /^system\/attachments\/.+-orchestrator-[0-9a-f]{6}\/README\.md$/);
+  await waitFor(() => state.prompt?.includes('请读 README'), { label: 'reader got the message' });
+  assert.match(state.prompt, /\[attachments\]/);
+  assert.ok(state.prompt.includes(toReader.attachments[0].path));
+  assert.equal(state.prompt.includes(repo), false, 'a sub-agent recipient never gets host-local paths');
+});
+
+test('TASK-4 RequestAttention: heading slugs with -2 dedupe, unmatched heading lists anchors, board event, roles and read-only', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, store, ws } = await makeRuntime(t, { root, repo });
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: repo, taskId: 'TASK-1' });
+  const watcher = store.insertAgent(ws.id, { role: 'listener', title: 'watcher', handle: 'watcher', cliId: 'codex', cwd: repo, readOnly: true });
+  const orch = service.orchestratorCredentials(ws.id);
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+  const doc = '# 迁移计划\n\n## Data migration\n\ntext\n\n## Data migration\n\nmore\n\n```md\n# not a heading\n```\n\nSetext *Title*\n---\n\n### [链接](https://x.test) `code`\n';
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'specs/plan.md', content: doc }, 200);
+
+  const second = (await callRaw(orch, 'RequestAttention', { note: '请看第二次迁移', target: 'document://specs/plan.md#data-migration-2' }, 200)).result;
+  assert.equal(second.path, 'specs/plan.md');
+  assert.deepEqual(second.heading, { slug: 'data-migration-2', text: 'Data migration' });
+  assert.equal(typeof second.boardEventId, 'number');
+  const event = store.listBoardEvents(ws.id).find((e) => e.seq === second.boardEventId);
+  assert.equal(event.kind, 'ask-user');
+  assert.equal(event.channel, 'attention');
+  assert.equal(event.from, 'orchestrator');
+  assert.deepEqual(event.to, ['user']);
+  assert.equal(event.summary, '请看第二次迁移');
+  assert.deepEqual(event.refs, [{ type: 'doc', value: 'document://specs/plan.md#data-migration-2' }]);
+
+  // A fragment typed from the heading text resolves to the first matching slug.
+  assert.deepEqual((await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#Data Migration' }, 200)).result.heading,
+    { slug: 'data-migration', text: 'Data migration' });
+  assert.deepEqual((await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#%E8%BF%81%E7%A7%BB%E8%AE%A1%E5%88%92' }, 200)).result.heading,
+    { slug: '迁移计划', text: '迁移计划' });
+  const miss = (await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#nope' }, 200)).result;
+  assert.equal(miss.heading, null);
+  assert.deepEqual(miss.headings, ['迁移计划', 'data-migration', 'data-migration-2', 'setext-title', '链接-code']);
+  assert.equal(store.listBoardEvents(ws.id).find((e) => e.seq === miss.boardEventId).refs[0].value, 'document://specs/plan.md');
+  const whole = (await callRaw(orch, 'RequestAttention', { note: '整篇', target: 'document://specs/plan.md' }, 200)).result;
+  assert.equal(whole.heading, null);
+  assert.equal('headings' in whole, false);
+
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/missing.md' }, 'not_found');
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'specs/plan.md' }, 'invalid_argument');
+  await callRaw(orch, 'RequestAttention', { note: '', target: 'document://specs/plan.md' }, 'invalid_argument');
+  await callRaw(orch, 'RequestAttention', { note: '长'.repeat(301), target: 'document://specs/plan.md' }, 'invalid_argument');
+  assert.equal((await callRaw(orch, 'RequestAttention', { note: '长'.repeat(300), target: 'document://specs/plan.md' }, 200)).result.path, 'specs/plan.md');
+
+  // A task agent may point the person at a doc; the event carries its task.
+  const fromDev = (await callRaw(devCreds, 'RequestAttention', { note: '报告写好了', target: 'document://specs/plan.md#setext-title' }, 200)).result;
+  const devEvent = store.listBoardEvents(ws.id).find((e) => e.seq === fromDev.boardEventId);
+  assert.equal(devEvent.from, 'dev');
+  assert.equal(devEvent.taskId, 'TASK-1');
+  // Listeners and the person cannot.
+  await callRaw(service.issueAgentCredentials(ws.id, watcher.id), 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 403);
+  await callRaw(service.userCredentials(ws.id), 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 403);
+  // Read-only Workstreams refuse it.
+  const count = store.listBoardEvents(ws.id).length;
+  markReadOnly(t, store, ws.id);
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 'state_read_only');
+  assert.equal(store.listBoardEvents(ws.id).length, count);
+});
+
+test('TASK-4 task-agent AskUser: own cards only, answers go back to the asking agent, deleted agents fall back to the Orchestrator', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const state = { prompts: [] };
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      dev: async ({ prompt, call }) => {
+        state.prompts.push(prompt);
+        if (prompt.includes('[AskUser ')) return 'got the answer';
+        state.asked = await call('AskUser', { questions: [{ ...question('数据库'), detailedContext: '## 选项\n\nA 是 SQLite。' }] });
+        return 'asked';
+      },
+    },
+  });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Build' });
+  await orch.call('CreateTask', { title: 'Other' });
+  await orch.call('SpawnAgent', { handle: 'dev', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Ask the person which database.' });
+  await waitFor(() => state.asked && agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev asked and idle' });
+  assert.equal(state.asked.status, 'pending');
+  assert.equal(state.asked.taskId, 'TASK-1', 'a task agent card is bound to its own task');
+  assert.equal(state.asked.askedBy.handle, 'dev');
+  assert.equal(state.asked.pendingCount, 1);
+  const devAsk = store.listAskUserItems(ws.id).find((i) => i.id === state.asked.askId);
+  assert.equal(devAsk.askedByAgentId, agentByHandle(store, ws.id, 'dev').id);
+  assert.equal(devAsk.questions[0].detailedContext, '## 选项\n\nA 是 SQLite。');
+
+  // The Orchestrator's own card is out of the task agent's reach.
+  const orchAsk = await orch.call('AskUser', { questions: [question('发布')] });
+  const devCreds = service.issueAgentCredentials(ws.id, agentByHandle(store, ws.id, 'dev').id);
+  await callRaw(devCreds, 'AskUser', { questions: [question('别的任务')], taskId: 'TASK-2' }, 403);
+  await callRaw(devCreds, 'AskUser', { questions: [question('替换')], supersedes: [orchAsk.askId] }, 403);
+  await callRaw(devCreds, 'WithdrawAskUser', { askIds: [orchAsk.askId] }, 403);
+  const listed = (await callRaw(devCreds, 'WithdrawAskUser', {}, 200)).result;
+  assert.deepEqual(listed.pending.map((p) => p.id), [devAsk.id], 'a task agent lists only its own cards');
+  assert.equal(store.listAskUserItems(ws.id).find((i) => i.id === orchAsk.askId).status, 'pending');
+
+  // The person answers the task agent's card: the answer reaches @dev, not a P0 Orchestrator wake.
+  const answered = service.answerAskUser(ws.id, devAsk.id, { 0: { selectedLabels: ['B'], customText: '用 Postgres' } });
+  assert.equal(answered.routedTo, 'agent');
+  assert.equal(answered.item.status, 'answered');
+  await waitFor(() => state.prompts.some((p) => p.includes(`[AskUser ${devAsk.id}]`)), { label: 'answer delivered to dev' });
+  assert.match(state.prompts.find((p) => p.includes(`[AskUser ${devAsk.id}]`)), /数据库：B、用 Postgres/);
+  assert.equal(wakes.some((w) => w.includes('[ask-user-answer]') && w.includes(devAsk.id)), false, 'no P0 answer wake for a task agent card');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-message' && e.from === 'user' && e.to?.includes('dev') && e.summary.includes(devAsk.id)));
+
+  // Orchestrator cards behave as before.
+  const own = service.answerAskUser(ws.id, orchAsk.askId, { 0: { selectedLabels: ['A'] } });
+  assert.equal(own.routedTo, 'orchestrator');
+  await waitFor(() => wakes.some((w) => /\[P0\]\[ask-user-answer\]/.test(w) && w.includes(orchAsk.askId)), { timeoutMs: 5_000, label: 'P0 wake for the Orchestrator card' });
+
+  // An agent whose workspace was deleted cannot take the answer: it goes to the Orchestrator.
+  await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle again' });
+  const gone = store.insertAgent(ws.id, { role: 'task-agent', title: 'gone', handle: 'gone', cliId: 'codex', cwd: repo, taskId: 'TASK-2' });
+  const goneAsk = (await callRaw(service.issueAgentCredentials(ws.id, gone.id), 'AskUser', { questions: [question('收尾')] }, 200)).result;
+  store.archiveAgent(ws.id, gone.id, { keepWorkspace: false });
+  assert.equal(store.getAgent(ws.id, gone.id).archived, 'computer-deleted');
+  const fallback = service.dismissAskUser(ws.id, goneAsk.askId);
+  assert.equal(fallback.routedTo, 'orchestrator');
+  assert.match(fallback.fallbackReason, /已归档且工作区已删除/);
+  await waitFor(() => wakes.some((w) => w.includes(`@gone 提出的问题 ${goneAsk.askId}`)), { timeoutMs: 5_000, label: 'fallback wake' });
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-outcome' && e.summary.includes(goneAsk.askId)));
+});
+
+test('TASK-4 task-agent ListAgents / ReadAgentTranscript: peer view without credentials, same Workstream only', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, behaviors: { writer: async () => 'drafted the notes' } });
+  const { service, store, ws } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Notes' });
+  await orch.call('CreateTask', { title: 'Review' });
+  await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft the notes.' });
+  await waitFor(() => agentByHandle(store, ws.id, 'writer')?.status === 'idle' && agentByHandle(store, ws.id, 'writer')?.lastTurnText, { label: 'writer idle' });
+  const reviewer = store.insertAgent(ws.id, { role: 'task-agent', title: 'reviewer', handle: 'reviewer', cliId: 'codex', cwd: repo, taskId: 'TASK-2' });
+  const reviewerCreds = service.issueAgentCredentials(ws.id, reviewer.id);
+  const writerCreds = rt.drivers[0].spec.credentials;
+
+  const peers = (await callRaw(reviewerCreds, 'ListAgents', {}, 200)).result;
+  const writer = peers.agents.find((a) => a.handle === 'writer');
+  assert.equal(writer.taskId, 'TASK-1');
+  assert.equal(writer.turnCount, 1);
+  assert.match(writer.lastTurnText, /drafted the notes/);
+  const raw = JSON.stringify(peers);
+  for (const secret of [writerCreds.token, reviewerCreds.token, service.orchestratorCredentials(ws.id).token, service.userCredentials(ws.id).token]) {
+    assert.equal(raw.includes(secret), false, 'no credential reaches a task agent');
+  }
+  for (const agent of peers.agents) {
+    for (const key of ['token', 'credentials', 'providerSessionId', 'cwd', 'worktreePath', 'pendingPermissions', 'lastError']) {
+      assert.equal(key in agent, false, `${agent.handle}.${key}`);
+    }
+  }
+  // The coordinators keep the full view.
+  assert.ok('cwd' in (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer'));
+
+  const transcript = (await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'writer' }, 200)).result;
+  assert.equal(transcript.handle, 'writer');
+  assert.equal(transcript.totalTurns, 1);
+  assert.match(transcript.turns[0].prompt, /Draft the notes\./);
+  await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'orchestrator' }, 'invalid_argument');
+
+  // Another Workstream's agents do not exist for this caller.
+  const other = store.createWorkstream({ title: 'Other', repos: [{ rootPath: repo, label: 'app' }] });
+  store.insertAgent(other.id, { role: 'task-agent', title: 'stranger', handle: 'stranger', cliId: 'codex', cwd: repo });
+  await store.flushDurable();
+  await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'stranger' }, 'not_found');
+  assert.equal((await callRaw(reviewerCreds, 'ListAgents', {}, 200)).result.agents.some((a) => a.handle === 'stranger'), false);
 });

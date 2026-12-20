@@ -473,3 +473,89 @@ test('Workstream lifecycle menu: built-in default and read-only Workstreams cann
   assert.equal(m.workstreamLifecycleActions({ isDefault: false, status: 'active' }, { readOnly: true }).canRename, false);
   assert.deepEqual(m.dirtyWorktreeRefusal({ ok: false, data: { reason: 'dirty_worktrees', paths: ['/w'] } }), { count: 1, paths: ['/w'] });
 });
+
+// TASK-4: sub-agent AskUser cards, detailedContext, RequestAttention list, heading slug parity ------
+
+const panel = await import(emit('workstream-panel-model'));
+const headingsHost = await import('../dist-electron/workstream/workstream-headings.js');
+
+const agentsFixture = [
+  { id: 'wsa_orch', role: 'orchestrator', handle: 'orchestrator', title: 'Orchestrator', taskId: null },
+  { id: 'wsa_dev', role: 'task-agent', handle: 'dev', title: '后端', taskId: 'TASK-2' },
+  { id: 'wsa_gone', role: 'task-agent', handle: 'gone', title: '旧', taskId: 'TASK-5', archived: 'computer-deleted' },
+  { id: 'wsa_ro', role: 'task-agent', handle: 'ro', title: '只读', taskId: 'TASK-6', readOnly: true },
+];
+
+test('TASK-4 AskUser card: @handle badge and routing text for task agent cards, Orchestrator cards unchanged', () => {
+  assert.deepEqual(m.askCardAsker({ askedByAgentId: 'wsa_orch', taskId: null }, agentsFixture), { kind: 'orchestrator' });
+  assert.deepEqual(m.askCardAsker({ askedByAgentId: 'wsa_unknown', taskId: null }, agentsFixture), { kind: 'orchestrator' });
+  const dev = m.askCardAsker({ askedByAgentId: 'wsa_dev', taskId: 'TASK-3' }, agentsFixture);
+  assert.deepEqual(dev, { kind: 'agent', agentId: 'wsa_dev', handle: 'dev', title: '后端', taskId: 'TASK-3', fallback: false });
+  assert.equal(m.askCardAsker({ askedByAgentId: 'wsa_dev', taskId: null }, agentsFixture).taskId, 'TASK-2');
+  assert.equal(m.askCardAsker({ askedByAgentId: 'wsa_ro', taskId: null }, agentsFixture).fallback, false, 'a read-only agent still takes messages');
+  const gone = m.askCardAsker({ askedByAgentId: 'wsa_gone', taskId: null }, agentsFixture);
+  assert.equal(gone.fallback, true);
+
+  assert.equal(m.askCardHint({ kind: 'orchestrator' }), 'Orchestrator 不会等你，答复后立刻收到');
+  assert.equal(m.askCardHint(dev), '@dev 在等你拍板，答复直接送达它');
+  assert.equal(m.askCardHint(gone), '@gone 已无法接收，答复会转交 Orchestrator');
+  assert.equal(m.askCardNotice({ kind: 'orchestrator' }, false), '已答复，Orchestrator 会立即收到');
+  assert.equal(m.askCardNotice({ kind: 'orchestrator' }, true), '已跳过，Orchestrator 会按自己的判断推进');
+  assert.equal(m.askCardNotice(dev, false), '已答复，@dev 会立即收到');
+  assert.equal(m.askCardNotice(dev, true), '已跳过，@dev 会按自己的判断推进');
+  assert.equal(m.askCardNotice(gone, false), '已答复，Orchestrator 会立即收到');
+});
+
+test('TASK-4 AskUser detailedContext: collapsed by default with 查看/收起 labels; blank or missing hides the toggle', () => {
+  assert.equal(m.askDetailToggleLabel(false), '查看详细说明');
+  assert.equal(m.askDetailToggleLabel(true), '收起详细说明');
+  assert.equal(m.hasAskDetailedContext({ detailedContext: '## 背景\n\n说明' }), true);
+  assert.equal(m.hasAskDetailedContext({ detailedContext: '  \n' }), false);
+  assert.equal(m.hasAskDetailedContext({}), false, 'legacy cards have no detailedContext');
+  // A legacy card still builds answers exactly as before.
+  const legacy = { questions: [{ header: '方案', question: '选哪个？', multiSelect: false, options: [{ label: 'A', description: '' }] }] };
+  assert.deepEqual(m.buildAskAnswers(legacy, { picked: { 0: ['A'] }, custom: {} }), { 0: { selectedLabels: ['A'] } });
+});
+
+test('TASK-4 RequestAttention list: attention-channel ask-user events only, newest first, document:// target parsed', () => {
+  const ev = (seq, extra) => ({ seq, workstreamId: 'ws_1', kind: 'ask-user', taskId: null, swarmSessionId: null, channel: 'attention', from: 'orchestrator', summary: 'n', refs: [], createdAt: `2026-12-06T10:0${seq}:00.000Z`, ...extra });
+  const events = [
+    ev(1, { summary: '看计划', refs: [{ type: 'doc', value: 'document://specs/plan.md#data-migration-2' }] }),
+    ev(2, { channel: 'general', summary: 'AskUser 卡片', refs: [] }),
+    ev(3, { from: 'dev', taskId: 'TASK-2', summary: '报告写好了', refs: [{ type: 'doc', value: 'document://reports/%E6%8A%A5%E5%91%8A.md' }] }),
+    ev(4, { kind: 'agent-message', refs: [{ type: 'doc', value: 'document://x.md' }] }),
+    ev(5, { refs: [{ type: 'doc', value: 'document://../escape.md' }] }),
+  ];
+  const list = m.attentionRequests(events);
+  assert.deepEqual(list.map((r) => [r.seq, r.fromLabel, r.note, r.path, r.heading, r.taskId]), [
+    [3, '@dev', '报告写好了', 'reports/报告.md', null, 'TASK-2'],
+    [1, 'Orchestrator', '看计划', 'specs/plan.md', 'data-migration-2', null],
+  ]);
+  // Board doc refs may be plain paths or document:// links.
+  assert.deepEqual(m.docRefTarget('docs/env.md'), { path: 'docs/env.md', heading: null });
+  assert.deepEqual(m.docRefTarget('document://docs/env.md#windows'), { path: 'docs/env.md', heading: 'windows' });
+  assert.equal(m.docRefTarget('document://../x.md'), null);
+});
+
+test('TASK-4 heading slugs: the host and the Docs tab agree, including -2/-3 repeats', () => {
+  const markdown = [
+    '# 迁移计划', '', '## Data migration', 'a', '## Data migration', 'b', '## Data migration', 'c',
+    '## Data migration 2', '', '```', '# not a heading', '```', '', 'Setext *Title*', '---', '',
+    '### [链接](https://x.test) `code`', '#### §5.2.2 上下文 轻量护栏!', '',
+  ].join('\n');
+  const host = headingsHost.extractMarkdownHeadings(markdown);
+  assert.deepEqual(host.map((h) => h.slug), ['迁移计划', 'data-migration', 'data-migration-2', 'data-migration-3', 'data-migration-2-2', 'setext-title', '链接-code', '522-上下文-轻量护栏']);
+  // What the Docs tab sees: the rendered heading texts, in document order.
+  const rendered = host.map((h) => h.text);
+  assert.deepEqual(panel.dedupeHeadingSlugs(rendered.map(panel.slugifyHeading)), host.map((h) => h.slug));
+  for (const [index, heading] of host.entries()) {
+    assert.equal(panel.slugifyHeading(heading.text), headingsHost.slugifyHeading(heading.text));
+    assert.equal(panel.matchHeadingAnchor(rendered, heading.slug), index, `#${heading.slug} scrolls to heading ${index}`);
+  }
+  assert.deepEqual(headingsHost.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']), panel.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']));
+  assert.deepEqual(panel.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']), ['a', 'a-2', 'a-2-2', '', 'a-3']);
+  // Typed anchors keep working as before.
+  assert.equal(panel.matchHeadingAnchor(rendered, 'Data Migration'), 1);
+  assert.equal(panel.matchHeadingAnchor(rendered, 'setext'), 5);
+  assert.equal(panel.matchHeadingAnchor(rendered, 'nope'), -1);
+});

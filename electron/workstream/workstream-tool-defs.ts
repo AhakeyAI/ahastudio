@@ -140,7 +140,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
   },
   SendMessage: {
-    description: 'Message an agent (returns immediately). Task agents and listeners may only message the orchestrator. While an agent\'s last outcome is unknown, pass acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
+    description: 'Message an agent (returns immediately). Task agents and listeners may only message the orchestrator. While an agent\'s last outcome is unknown, pass acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome. attachments: up to 8 absolute paths of regular files (images, PDF, ZIP, UTF-8 text; 20 MiB each, 50 MiB total) from your own workspace (Orchestrator: its project folders or the Shared File Space copy); the host copies them to the Shared File Space under system/attachments/ and lists them in the message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -148,6 +148,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         message: { type: 'string' },
         taskId: { type: 'string', description: 'Orchestrator only: hand this idle agent another open task (binds it and moves todo to in_progress).' },
         acknowledgeUnknownOutcome: { type: 'string' },
+        attachments: { type: 'array', items: { type: 'string' }, description: 'Absolute local file paths to attach (max 8).' },
         steer: { type: 'boolean', description: 'Orchestrator only: inject the message into the target sub-agent\'s running turn without interrupting it (returns delivered="steered"). If the agent is idle it starts normally; if its CLI cannot take a live steer right now the message is queued for its next turn (steerFallbackReason). delivered="steer_unknown" means it may already have arrived and was not re-sent; check with ReadAgentTranscript.' },
       },
       required: ['sessionId', 'message'],
@@ -190,7 +191,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   AskUser: {
-    description: 'Queue 1-4 decision questions for the person and return immediately (non-blocking). Keep working; the answer arrives as a high-priority wake.',
+    description: 'Queue 1-4 decision questions for the person and return immediately (non-blocking). Keep working; the answer arrives as a high-priority wake (task agents: as a message on their own task). Ask only what the person alone can decide.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -202,6 +203,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
               header: { type: 'string', description: '<= 12 chars' },
               question: { type: 'string' },
               context: { type: 'string', description: 'Stakes and what you will do meanwhile.' },
+              detailedContext: { type: 'string', description: 'Optional Markdown the person can expand under the question (<= 16000 chars): a comparison of the options, the evidence, or the exact wording / code / data being decided on.' },
               multiSelect: { type: 'boolean' },
               options: {
                 type: 'array',
@@ -218,6 +220,17 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       required: ['questions'],
     },
   },
+  RequestAttention: {
+    description: 'Point the person at a Shared File Space document you wrote or changed and want reviewed (non-blocking). target is document://<path> or document://<path>#<heading-slug> (heading text in lower case, punctuation removed, spaces as -, -2 / -3 for repeats). The doc must exist; an unknown heading points at the top and the result lists the headings the doc has.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: { type: 'string', description: 'One line (<= 300 chars) on why the person should look.' },
+        target: { type: 'string', description: 'document://<path> or document://<path>#<heading-slug>' },
+      },
+      required: ['note', 'target'],
+    },
+  },
   WithdrawAskUser: {
     description: 'List or withdraw your pending AskUser cards. Omit askIds to list what is still pending (read-only); pass askIds to withdraw cards that are no longer needed (you found the answer, or the plan changed). Cards the person already answered or skipped are never changed and report not_found.',
     inputSchema: {
@@ -226,11 +239,11 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
+    description: 'Shared File Space. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | delete (path, expectedVersion? — refused when the doc changed since that version; sub-agents cannot delete setup-notes/ or system/) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'read', 'write', 'edit', 'comment'] },
+        action: { type: 'string', enum: ['list', 'read', 'write', 'edit', 'delete', 'comment'] },
         path: { type: 'string' },
         prefix: { type: 'string' },
         offsetLine: { type: 'integer', description: '1-based start line for segmented text reads.' },
@@ -240,7 +253,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         contentBase64: { type: 'string' },
         filePath: { type: 'string', description: 'Absolute path of a local file to publish (write only; inside your workspace).' },
         mime: { type: 'string', description: 'Inferred from the extension when omitted.' },
-        expectedVersion: { type: 'integer' },
+        expectedVersion: { type: 'integer', description: 'write: required to replace an existing doc. delete: optional version check.' },
         baseVersion: { type: 'integer' },
         oldText: { type: 'string' },
         newText: { type: 'string' },

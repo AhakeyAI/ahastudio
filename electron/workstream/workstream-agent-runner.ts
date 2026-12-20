@@ -357,7 +357,7 @@ const MAX_RECENT_TIMELINE = 20;
 const MAX_RECENT_REQUESTS = 20;
 const PERSON_ONLY_REASON = 'only the person can answer this request';
 const READ_ONLY_POLICY: PermissionPolicySettings = { whitelistReadOnly: true, whitelistVerification: false, unattended: false, autoDenyAlertThreshold: 0 };
-const QUESTION_GUIDANCE = 'Workstream sub-agents do not ask the person directly. Send the question to the Orchestrator with SendMessage and carry on with what does not depend on it.';
+const QUESTION_GUIDANCE = 'Workstream sub-agents do not use the CLI\'s own question prompt. A task agent with a decision only the person can make queues it with the AskUser tool (non-blocking; the answer comes back as a message); anything else goes to the Orchestrator with SendMessage. Carry on with what does not depend on it.';
 
 function tail(text: string, max: number): string {
   return text.length > max ? `…${text.slice(-max)}` : text;
@@ -1996,7 +1996,7 @@ export function buildWorkstreamOrchestratorInstructions(
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, RequestAttention, SpaceDoc, StartTaskSwarm; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
@@ -2013,7 +2013,8 @@ export function buildWorkstreamOrchestratorInstructions(
     '4. Verify before you report: before telling the person a task is done or moving it to in_review, check the actual deliverables in the Shared File Space (SpaceDoc read) and the evidence the sub-agent reported yourself; never relay "done" on a sub-agent\'s word alone.',
     '',
     'Other rules:',
-    '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake. When a pending card is no longer needed (you found the answer, or the plan changed), take it back with WithdrawAskUser(askIds); WithdrawAskUser() without askIds lists what is still pending.',
+    '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake. When a pending card is no longer needed (you found the answer, or the plan changed), take it back with WithdrawAskUser(askIds); WithdrawAskUser() without askIds lists what is still pending. Task agents may also AskUser about their own task; those answers go back to them and you get a short low-priority note (or the answer itself if it could not reach them). Give a card a detailedContext (Markdown the person can expand) when the choice needs a comparison, evidence or the exact wording being decided.',
+    '- When you want the person to review a shared doc you wrote or changed, call RequestAttention(note, target="document://<path>#<heading-slug>"); it returns at once and lists the doc\'s heading slugs when the heading is not found. SendMessage(attachments=[absolute paths]) copies up to 8 files into system/attachments/ for the recipient. SpaceDoc(action="delete", path, expectedVersion?) removes a doc.',
     '- To see what a sub-agent did or where it is stuck, read its turns with ReadAgentTranscript(sessionId) instead of asking it for progress; page older turns with turnOffset.',
     '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes. Publish a local image, PDF or ZIP with SpaceDoc(action="write", path, filePath=<absolute path>) instead of base64. Link shared docs in chat as [path](document://path) so the person can open them directly.',
     '- SpaceDoc list returns localMirrorDir and read returns localPath: a read-only copy you may open with your own file tools (e.g. to view an image or PDF). Never edit files there; always write through SpaceDoc.',
@@ -2060,7 +2061,14 @@ export function buildTaskAgentPreamble(
         '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
       ]),
     ]),
-    '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
+    ...(listener ? [
+      '- Do not ask the person questions; send them to @orchestrator with SendMessage and continue with what does not depend on the answer.',
+    ] : [
+      '- Send questions to @orchestrator with SendMessage. Only for a real decision that the person alone can make about your own task (scope, trade-off, taste, access), queue it with AskUser (non-blocking; give your recommendation, what you do meanwhile, and a detailedContext when the choice needs a comparison or evidence). The answer comes back to you as a message; keep working on what does not depend on it, and take back a card you no longer need with WithdrawAskUser(askIds).',
+      '- When a shared doc you published needs the person\'s review, call RequestAttention(note, target="document://<path>#<heading-slug>").',
+      '- ListAgents shows your peers in this Workstream and ReadAgentTranscript(sessionId) reads what one of them did; use them to avoid duplicate work, not to direct other agents.',
+    ]),
+    '- SendMessage(attachments=[absolute paths inside your workspace]) attaches up to 8 files (images, PDF, ZIP, UTF-8 text) to a report; the host copies them to the Shared File Space.',
     ...(listener || agent.readOnly ? [] : [
       '- Publish a screenshot, PDF or ZIP from your workspace with SpaceDoc(action="write", path, filePath=<absolute path inside your workspace>) instead of base64.',
     ]),

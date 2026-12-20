@@ -10,6 +10,7 @@ export const ASK_USER_MAX_QUESTIONS = 4;
 export const ASK_USER_MIN_OPTIONS = 2;
 export const ASK_USER_MAX_OPTIONS = 4;
 export const ASK_USER_HEADER_MAX = 12;
+export const ASK_USER_DETAILED_CONTEXT_MAX = 16_000;
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -31,6 +32,16 @@ export function validateAskUserQuestions(questions: unknown): AskUserQuestionIte
     const header = requireText(q.header, `问题 ${index + 1} 的 header`, ASK_USER_HEADER_MAX);
     const question = requireText(q.question, `问题 ${index + 1} 的 question`, 1_000);
     const context = requireText(q.context, `问题 ${index + 1} 的 context`, 2_000);
+    let detailedContext: string | undefined;
+    if (q.detailedContext !== undefined && q.detailedContext !== null) {
+      if (typeof q.detailedContext !== 'string') throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 的 detailedContext 必须是字符串。`);
+      // Markdown keeps its indentation; only trailing blank space is dropped.
+      const trimmed = q.detailedContext.replace(/\s+$/u, '');
+      if (trimmed.length > ASK_USER_DETAILED_CONTEXT_MAX) {
+        throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 的 detailedContext 过长（上限 ${ASK_USER_DETAILED_CONTEXT_MAX} 字符）。`);
+      }
+      if (trimmed.trim()) detailedContext = trimmed;
+    }
     if (!Array.isArray(q.options) || q.options.length < ASK_USER_MIN_OPTIONS || q.options.length > ASK_USER_MAX_OPTIONS) {
       throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 需要 ${ASK_USER_MIN_OPTIONS} 到 ${ASK_USER_MAX_OPTIONS} 个选项。`);
     }
@@ -42,7 +53,7 @@ export function validateAskUserQuestions(questions: unknown): AskUserQuestionIte
       labels.add(label);
       return { label, description };
     });
-    return { header, question, context, multiSelect: q.multiSelect === true, options };
+    return { header, question, context, ...(detailedContext ? { detailedContext } : {}), multiSelect: q.multiSelect === true, options };
   });
 }
 

@@ -1031,7 +1031,9 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
       break;
     }
     case 'ask-user': {
-      description = 'Orchestrator 不会停下等你，但答复后会立刻收到。';
+      description = detail.askedByHandle
+        ? `@${detail.askedByHandle} 不会停下等你，答复后会直接送达它。`
+        : 'Orchestrator 不会停下等你，但答复后会立刻收到。';
       const questions: FormQuestion[] = detail.ask.questions.map((q) => ({
         header: q.header, prompt: q.question, context: q.context, options: q.options, multiSelect: q.multiSelect, allowOther: true,
       }));

@@ -831,13 +831,40 @@ export function slugifyHeading(text: string): string {
     .replace(/^-|-$/g, '');
 }
 
+/**
+ * First occurrence keeps its slug; repeats get `-2`, `-3`, … skipping slugs already taken. Must stay
+ * identical to electron/workstream/workstream-headings.ts, which hands these slugs to agents.
+ */
+export function dedupeHeadingSlugs(slugs: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  const used = new Set<string>();
+  return slugs.map((slug) => {
+    if (!slug) return '';
+    let n = counts.get(slug) ?? 0;
+    let out = n === 0 ? slug : `${slug}-${n + 1}`;
+    while (used.has(out)) {
+      n += 1;
+      out = `${slug}-${n + 1}`;
+    }
+    counts.set(slug, n + 1);
+    used.add(out);
+    return out;
+  });
+}
+
+/** Index of the heading an anchor names: exact deduplicated slug, then the heading's own slug, then a partial match. */
 export function matchHeadingAnchor(headings: readonly string[], rawAnchor: string | null | undefined): number {
   if (!rawAnchor) return -1;
+  const slugs = headings.map(slugifyHeading);
+  const raw = rawAnchor.trim().toLowerCase();
+  const deduped = dedupeHeadingSlugs(slugs);
+  const exactDeduped = raw ? deduped.findIndex((s) => s !== '' && s === raw) : -1;
+  if (exactDeduped >= 0) return exactDeduped;
   const target = slugifyHeading(rawAnchor);
   if (!target) return -1;
-  const exact = headings.findIndex((h) => slugifyHeading(h) === target);
+  const exact = slugs.findIndex((s) => s === target);
   if (exact >= 0) return exact;
-  return headings.findIndex((h) => slugifyHeading(h).includes(target));
+  return slugs.findIndex((s) => s.includes(target));
 }
 
 export interface TextDiffLine {

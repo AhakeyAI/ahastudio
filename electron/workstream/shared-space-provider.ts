@@ -16,6 +16,11 @@ export type SharedDocWriteResult =
       message: string;
     };
 
+export type SharedDocDeleteResult =
+  | { ok: true; doc: SharedSpaceDocument }
+  | { ok: false; code: 'version_conflict'; currentVersion: number; message: string }
+  | { ok: false; code: 'invalid_path' | 'not_found' | 'read_only' | 'busy'; message: string };
+
 /**
  * Shared File Space contract (docs/workstreams-plan-a-architecture.md §4.3). The local provider
  * stores files under `<userData>/workstreams/<id>/space/` (D3); a remote-synced provider can replace
@@ -43,6 +48,8 @@ export interface SharedSpaceProvider {
     actor: string;
     baseVersion?: number;
   }): Promise<SharedDocWriteResult>;
+  /** Deletes a document and its comments; `expectedVersion` (optional) must match the current version. */
+  deleteDoc?(input: { workstreamId: string; path: string; actor: string; expectedVersion?: number }): Promise<SharedDocDeleteResult>;
   listComments(workstreamId: string, docPath?: string): Promise<SharedDocComment[]>;
   addComment(
     workstreamId: string,

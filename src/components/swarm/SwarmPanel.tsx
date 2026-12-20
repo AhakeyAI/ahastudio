@@ -20,6 +20,8 @@ import type {
 } from '../../types';
 import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { WorkstreamAttentionList } from '../workstream/WorkstreamAttentionList';
+import { docRefTarget } from '../../lib/workstream-ui-model';
 import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
@@ -483,6 +485,10 @@ function WorkstreamFusedPanel({
     docNonceRef.current += 1;
     setRequestedDoc({ workstreamId: activeWorkstream.id, path, heading: heading ?? null, nonce: docNonceRef.current });
   };
+  const openDocRef = (value: string) => {
+    const target = docRefTarget(value);
+    if (target) openDoc(target.path, target.heading);
+  };
   const handleOpenTask = (taskId: string) => {
     onSelectTask?.(taskId);
     onOpenTask?.(activeWorkstream.id, taskId);
@@ -527,6 +533,9 @@ function WorkstreamFusedPanel({
         <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
       )}
       {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
+      {tab === 'overview' && (
+        <WorkstreamAttentionList events={boardEvents} onOpenDoc={openDoc} onOpenTask={handleOpenTask} />
+      )}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
           <SwarmOverview
@@ -542,7 +551,7 @@ function WorkstreamFusedPanel({
               onSelectTask,
               onOpenTask: handleOpenTask,
               onOpenWorkstreamAgent: handleOpenAgent,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
               onOpenGitTarget,
             }}
           />
@@ -559,7 +568,7 @@ function WorkstreamFusedPanel({
               agents,
               readOnly,
               onOpenTask: handleOpenTask,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
             }}
           />
         )}
