@@ -11,7 +11,7 @@ import { PROTOCOL_VERSION, CAPABILITIES, receive, requestSchema, send, type Desc
 import { endpointFor, atomicJson, restrictPipeAccess } from './storage.js';
 import { CrashBreadcrumbs } from '../diagnostics/crash-breadcrumbs.js';
 import { installProcessGuards } from '../diagnostics/process-guards.js';
-import { LOG_FILES, RuntimeLogger, setRuntimeLogger, type LoggerLike } from '../diagnostics/runtime-logger.js';
+import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger, type LoggerLike } from '../diagnostics/runtime-logger.js';
 
 // Skip stale Unix socket nodes without unlinking a concurrent launcher's listener.
 async function bindEndpoint(server: Server, base: string): Promise<{ endpoint: string; stalePaths: string[] }> {
@@ -244,7 +244,9 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
     });
     return finalizing;
   };
-  server.on('close', () => { void finalize('idle'); });
+  // The idle timer closes the server too; a signal shutdown records its own reason first.
+  let closeReason = 'idle';
+  server.on('close', () => { void finalize(closeReason); });
   /** Signal shutdown: refuse new peers, persist the session list, drop clients, then clean discovery and exit. */
   const shutdown = (reason: string) => {
     if (!ready && finalizing) return finalizing;
@@ -253,6 +255,7 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
     clearTimeout(idleTimer);
     void persist();
     for (const peer of peers) peer.socket.destroy();
+    closeReason = reason;
     server.close();
     // 'close' waits for every connection; never let a stuck socket keep a signalled daemon alive.
     setTimeout(() => { void finalize(`${reason} (forced)`); }, 3_000).unref();
@@ -267,6 +270,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const logDir = daemonLogDir(dataDir);
   const log = new RuntimeLogger({ dir: logDir, fileName: LOG_FILES.terminalDaemon });
   setRuntimeLogger(log);
+  // PtyHost / TerminalSessions report through console.warn / console.error.
+  mirrorConsole(log);
   // Its own trail file: two processes rotating one file would race.
   const breadcrumbs = new CrashBreadcrumbs({ file: join(logDir, 'crash-breadcrumbs.terminal-daemon.jsonl'), process: 'terminal-daemon' });
   // A PTY read on a closed pseudo-terminal (EIO) or a write to a gone client (EPIPE) is routine here.

@@ -1,14 +1,16 @@
 // Process guards, window recovery, GPU fallback bookkeeping and the quit deadline (P0 crash guard).
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_QUIT_TIMEOUT_MS, GPU_HEALTH_DEFAULTS, HangTracker, PhaseTracker, RecoveryBreaker,
   chooseSoftwareRendering, installProcessGuards, isBenignStreamError, readGpuHealth, recordGpuCrash,
-  resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
+  ShutdownTimeoutError, requireWithinDeadline, resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
 } from '../dist-electron/diagnostics/process-guards.js';
 import { createWindowRecovery } from '../dist-electron/diagnostics/window-recovery.js';
 import { RateLimiter } from '../dist-electron/diagnostics/crash-breadcrumbs.js';
@@ -275,4 +277,61 @@ test('the terminal daemon logs beside the other per-run logs under runtime/logs'
   assert.equal(daemonLogDir(join(runtime, 'terminal-daemon'), {}), join(runtime, 'logs'));
   assert.equal(daemonLogDir(join(runtime, 'other'), {}), join(runtime, 'other', 'logs'));
   assert.equal(daemonLogDir(join(runtime, 'terminal-daemon'), { AHA_TERMINAL_DAEMON_LOG_DIR: join(runtime, 'x') }), join(runtime, 'x'));
+});
+
+test('requireWithinDeadline throws ShutdownTimeoutError after recording the miss, and passes values and errors through', async () => {
+  let fired = 0;
+  const options = { phase: () => 'close-profile', onTimeout: () => { fired += 1; } };
+  await assert.rejects(
+    requireWithinDeadline(new Promise(() => {}), 30, options),
+    (error) => error instanceof ShutdownTimeoutError && error.code === 'SHUTDOWN_TIMEOUT'
+      && error.phase === 'close-profile' && error.timeoutMs === 30 && /close-profile/.test(error.message),
+  );
+  assert.equal(fired, 1);
+  assert.equal(await requireWithinDeadline(Promise.resolve(7), 1_000, options), 7);
+  await assert.rejects(requireWithinDeadline(Promise.reject(new Error('close failed')), 1_000, options), /close failed/);
+  assert.equal(fired, 1, 'only a missed deadline reports a timeout');
+  // Work that fails after the deadline must not surface as an unhandled rejection.
+  let rejectLate;
+  const late = new Promise((_, reject) => { rejectLate = reject; });
+  await assert.rejects(requireWithinDeadline(late, 20, options), ShutdownTimeoutError);
+  rejectLate(new Error('late'));
+  await new Promise((done) => setImmediate(done));
+});
+
+test('a signalled terminal daemon logs the signal instead of idle and mirrors console output into its log', { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-daemon-signal-'));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  const dataDir = join(root, 'terminal-daemon');
+  mkdirSync(dataDir);
+  writeFileSync(join(dataDir, 'credential'), randomBytes(32).toString('hex'));
+  const logs = join(root, 'logs');
+  const preload = join(root, 'signal.cjs');
+  // Windows has no real SIGTERM delivery; emitting the event runs the daemon's own handler on every platform.
+  writeFileSync(preload, [
+    "const { existsSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    'const dataDir = process.argv[process.argv.length - 1];',
+    'const timer = setInterval(() => {',
+    "  if (!existsSync(join(dataDir, 'daemon.json'))) return;",
+    '  clearInterval(timer);',
+    "  setTimeout(() => { console.warn('mirror probe from the daemon console'); process.emit('SIGTERM', 'SIGTERM'); }, 300);",
+    '}, 25);',
+    '',
+  ].join('\n'));
+  const electronDist = resolve('node_modules/electron/dist');
+  const runtime = join(electronDist, readFileSync(resolve('node_modules/electron/path.txt'), 'utf8').trim());
+  // No ConPTY warmup host (it could outlive the daemon) and a cwd outside the folder removed afterwards.
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', AHA_TERMINAL_DAEMON_LOG_DIR: logs, AHA_DISABLE_CONPTY_WARMUP: '1' };
+  const child = spawn(runtime, ['--require', preload, resolve('dist-electron/terminal-daemon/entry.js'), dataDir], {
+    env, cwd: tmpdir(), windowsHide: true, stdio: 'ignore',
+  });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const code = await new Promise((done, fail) => { child.once('error', fail); child.once('exit', done); });
+  const log = readFileSync(join(logs, 'terminal-daemon.log'), 'utf8');
+  assert.equal(code, 0, log);
+  assert.match(log, /shutting down on SIGTERM/);
+  assert.match(log, /exiting \(SIGTERM\), code 0/);
+  assert.doesNotMatch(log, /exiting \(idle\)/);
+  assert.match(log, /mirror probe from the daemon console/);
 });

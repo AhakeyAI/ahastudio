@@ -16,8 +16,8 @@ import { CrashBreadcrumbs, recordCrashBreadcrumb, setCrashBreadcrumbs } from './
 import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger } from './diagnostics/runtime-logger.js';
 import { registerSecretProvider } from './diagnostics/redaction.js';
 import {
-  PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, resolveQuitTimeoutMs,
-  softwareRenderingActive, withDeadline,
+  PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, requireWithinDeadline,
+  resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
 } from './diagnostics/process-guards.js';
 import { collectSection, exportRuntimeDiagnostics } from './diagnostics/runtime-diagnostics.js';
 import { createWindowRecovery } from './diagnostics/window-recovery.js';
@@ -178,6 +178,14 @@ try {
     }, 5000).unref();
   });
 } catch { /* non-fatal */ }
+
+/**
+ * A deliberate quit is not a GPU crash: drop the startup marker so the next cold start keeps
+ * hardware acceleration. Only a process that dies before the marker's timer leaves it behind.
+ */
+function clearGpuMarker(): void {
+  try { unlinkSync(paths.gpuMarker); } catch { /* ignore */ }
+}
 
 // The person chose software rendering after repeated GPU crashes; it expires so hardware
 // acceleration is retried after driver updates.
@@ -1847,16 +1855,38 @@ async function startApp() {
       installingUpdate = true;
       quitting = true;
       platformReady = false;
+      const timeoutMs = resolveQuitTimeoutMs();
+      mainLog.info('shutdown', 'closing the runtime for an update install', { timeoutMs });
       try {
-        await shutdownApp();
+        // A hung child process or SQLite close aborts the handoff: the installer must never run
+        // while the Profile is not confirmed closed. The updater then restarts the original version.
+        await requireWithinDeadline(drainApp(), timeoutMs, {
+          phase: () => shutdownPhases.snapshot().current,
+          onTimeout: () => {
+            const phases = shutdownPhases.snapshot();
+            recordCrashBreadcrumb({
+              kind: 'quit-timeout', severity: 'error',
+              message: `update shutdown exceeded ${timeoutMs}ms in phase ${phases.current}`,
+              detail: { ...phases, installingUpdate: true },
+            }, { sync: true });
+            mainLog.fatalSync('shutdown', 'update shutdown deadline exceeded; aborting the install handoff', {
+              timeoutMs, installingUpdate: true, ...phases,
+            });
+          },
+        });
+        await offerInitializationRecovery();
       } finally {
-        await cleanupLowLevelResources();
+        await withDeadline(cleanupLowLevelResources(), FORCED_CLEANUP_MS, () => {
+          mainLog.fatalSync('shutdown', 'low-level cleanup timed out', { installingUpdate: true });
+        });
         closeSettingsWindow();
         drained = true;
+        clearGpuMarker();
       }
     },
     onQuitAndInstallFailed: () => {
       if (!installingUpdate) return;
+      flushLogsSync();
       try { app.relaunch(); } finally { app.exit(0); }
     },
   });
@@ -1978,11 +2008,6 @@ async function drainApp() {
   shutdownPhases.enter('drained');
 }
 
-async function shutdownApp() {
-  await drainApp();
-  await offerInitializationRecovery();
-}
-
 async function offerInitializationRecovery() {
   // Never run startApp twice in one process: protocol, IPC and service registration
   // may already have happened. Only offer a directory switch after confirmed close.
@@ -2046,6 +2071,7 @@ async function quitAfterDrain(): Promise<void> {
     await withDeadline(cleanupLowLevelResources(), FORCED_CLEANUP_MS, () => {
       mainLog.fatalSync('shutdown', 'low-level cleanup also timed out');
     });
+    clearGpuMarker();
     flushLogsSync();
     drained = true;
     app.exit(0);
@@ -2072,6 +2098,7 @@ app.on('before-quit', (event) => {
     void quitAfterDrain().catch((error) => {
       // Never strand the process half-stopped.
       mainLog.fatalSync('shutdown', 'quit sequence failed', error);
+      clearGpuMarker();
       flushLogsSync();
       drained = true;
       app.exit(0);
@@ -2081,7 +2108,10 @@ app.on('before-quit', (event) => {
   void cleanupLowLevelResources();
 });
 
-app.on('will-quit', () => flushLogsSync());
+app.on('will-quit', () => {
+  clearGpuMarker();
+  flushLogsSync();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' && !installingUpdate) {

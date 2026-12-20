@@ -240,6 +240,31 @@ export async function withDeadline<T>(
   }
 }
 
+/** A bounded shutdown missed its deadline; the Profile may still be open, so nothing may overwrite it. */
+export class ShutdownTimeoutError extends Error {
+  readonly code = 'SHUTDOWN_TIMEOUT';
+
+  constructor(readonly timeoutMs: number, readonly phase: string) {
+    super(`关闭运行任务超过 ${Math.round(timeoutMs / 100) / 10} 秒仍未完成（停在 ${phase}），已中止本次操作以保护数据`);
+    this.name = 'ShutdownTimeoutError';
+  }
+}
+
+/**
+ * Like `withDeadline`, but a miss throws `ShutdownTimeoutError` (after `onTimeout`) and a failure
+ * rethrows, for callers that must not continue unless the work is confirmed finished.
+ */
+export async function requireWithinDeadline<T>(
+  work: Promise<T>,
+  ms: number,
+  options: { phase: () => string; onTimeout: () => void },
+): Promise<T> {
+  const outcome = await withDeadline(work, ms, options.onTimeout);
+  if (outcome.timedOut) throw new ShutdownTimeoutError(ms, options.phase());
+  if ('error' in outcome) throw outcome.error;
+  return outcome.value;
+}
+
 export interface GpuHealthRecord {
   version: 1;
   /** Timestamps of recent abnormal GPU process exits. */

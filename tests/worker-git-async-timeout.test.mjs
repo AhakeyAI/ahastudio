@@ -49,8 +49,10 @@ test('a failed preparation fails the next launch fast instead of probing the sam
   assert.ok(Date.now() - started < 1000);
 });
 
-test('a hung Git is bounded on both paths and the async path never blocks the event loop', { timeout: 90_000 }, async (t) => {
+test('a hung Git is bounded on both paths and the async path never blocks the event loop', { timeout: 30_000 }, async (t) => {
   assert.equal(WORKER_GIT_TIMEOUT_MS, 10_000);
+  // The production default stays 10s; the hang is exercised with a short override.
+  const HANG_TIMEOUT_MS = 600;
   const root = tempRoot(t, 'aha-worker-git-hang-');
   const hang = join(root, 'hang.cjs');
   writeFileSync(hang, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);\n');
@@ -64,19 +66,19 @@ test('a hung Git is bounded on both paths and the async path never blocks the ev
   t.after(() => { if (previous === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previous; });
 
   let ticks = 0;
-  const ticker = setInterval(() => { ticks += 1; }, 100);
+  const ticker = setInterval(() => { ticks += 1; }, 20);
   let started = Date.now();
-  const asyncFailure = await prepareWorkerGitEnvironment(root, root).then(() => null, (error) => error);
+  const asyncFailure = await prepareWorkerGitEnvironment(root, root, HANG_TIMEOUT_MS).then(() => null, (error) => error);
   clearInterval(ticker);
   const asyncMs = Date.now() - started;
   assert.ok(asyncFailure instanceof Error, 'the hung probe fails');
-  assert.ok(asyncMs >= WORKER_GIT_TIMEOUT_MS - 500 && asyncMs < WORKER_GIT_TIMEOUT_MS + 15_000, `async took ${asyncMs}ms`);
-  assert.ok(ticks >= 50, `the event loop kept running (${ticks} ticks)`);
+  assert.ok(asyncMs >= HANG_TIMEOUT_MS - 100 && asyncMs < HANG_TIMEOUT_MS + 5_000, `async took ${asyncMs}ms`);
+  assert.ok(ticks >= 10, `the event loop kept running (${ticks} ticks)`);
 
   // The remembered failure is thrown at once; the next launch probes again with the sync timeout.
-  assert.throws(() => workerGitEnvironment(root, root), (error) => error === asyncFailure);
+  assert.throws(() => workerGitEnvironment(root, root, HANG_TIMEOUT_MS), (error) => error === asyncFailure);
   started = Date.now();
-  assert.throws(() => workerGitEnvironment(root, root), (error) => error.code === 'ETIMEDOUT' || /ETIMEDOUT/.test(error.message));
+  assert.throws(() => workerGitEnvironment(root, root, HANG_TIMEOUT_MS), (error) => error.code === 'ETIMEDOUT' || /ETIMEDOUT/.test(error.message));
   const syncMs = Date.now() - started;
-  assert.ok(syncMs >= WORKER_GIT_TIMEOUT_MS - 500 && syncMs < WORKER_GIT_TIMEOUT_MS + 15_000, `sync took ${syncMs}ms`);
+  assert.ok(syncMs >= HANG_TIMEOUT_MS - 100 && syncMs < HANG_TIMEOUT_MS + 5_000, `sync took ${syncMs}ms`);
 });

@@ -75,7 +75,7 @@ function* buildEnvironment(dir: string): Generator<GitStep, Record<string, strin
  * Synchronous variant used at launch time. Takes the environment `prepareWorkerGitEnvironment`
  * built moments earlier when there is one; otherwise every Git probe has a hard timeout.
  */
-export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<string, string> {
+export function workerGitEnvironment(cwd: string, userDataDir?: string, timeoutMs = WORKER_GIT_TIMEOUT_MS): Record<string, string> {
   const binary = gitBinary();
   const key = cacheKey(cwd, userDataDir);
   const hit = prepared.get(key);
@@ -90,7 +90,7 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
   let step = steps.next();
   while (!step.done) {
     const result = spawnSync(binary, step.value.args, {
-      cwd, encoding: 'utf8', windowsHide: true, timeout: WORKER_GIT_TIMEOUT_MS, killSignal: 'SIGKILL',
+      cwd, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
       env: { ...process.env, ...step.value.env, LC_ALL: 'C' },
     });
     step = steps.next({ status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', ...(result.error ? { error: result.error } : {}) });
@@ -104,7 +104,7 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
  * result for the synchronous launch that follows. A failure is remembered for that launch so it
  * fails fast instead of blocking on the same hung Git again.
  */
-export async function prepareWorkerGitEnvironment(cwd: string, userDataDir?: string): Promise<void> {
+export async function prepareWorkerGitEnvironment(cwd: string, userDataDir?: string, timeoutMs = WORKER_GIT_TIMEOUT_MS): Promise<void> {
   const key = cacheKey(cwd, userDataDir);
   try {
     gitBinary();
@@ -113,7 +113,7 @@ export async function prepareWorkerGitEnvironment(cwd: string, userDataDir?: str
     while (!step.done) {
       let probe: GitProbe;
       try {
-        const result = await runGitCommand(step.value.args, { cwd, readOnly: true, timeoutMs: WORKER_GIT_TIMEOUT_MS, env: step.value.env });
+        const result = await runGitCommand(step.value.args, { cwd, readOnly: true, timeoutMs, env: step.value.env });
         probe = { status: result.exitCode, stdout: result.stdout, stderr: result.stderr };
       } catch (error) {
         probe = { status: null, stdout: '', stderr: '', error: error instanceof Error ? error : new Error(String(error)) };
