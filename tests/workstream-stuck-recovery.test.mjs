@@ -97,15 +97,19 @@ test('messages refused while the old process could still write go out once the O
 
 test('a turn that ends during a lifecycle hold starts the queued messages once the hold ends', async (t) => {
   const first = gate();
+  let started = false;
   const { service, store, ws, user } = await runtime(t, {
     launchDriver: (spec) => new FakeTaskDriver(spec, async ({ turn }) => {
-      if (turn === 1) await first.done;
+      if (turn === 1) {
+        started = true;
+        await first.done;
+      }
       return `turn ${turn}`;
     }, []),
   });
   const { agentId } = await service.spawnAgent(user, { handle: 'd', cli: 'codex', readOnly: true, brief: 'first' });
   const agent = () => store.getAgent(ws.id, agentId);
-  await waitFor(() => agent().status === 'running');
+  await waitFor(() => started, { label: 'turn 1 started' });
   await service.sendMessage(user, { sessionId: agentId, message: 'second' });
   assert.equal(service.runner.queuedMessages(agentId), 1);
   await service.runner.withLifecycleHold(agentId, '测试', async () => {
@@ -123,7 +127,7 @@ test('an Orchestrator wake the target refused is retried with backoff, and a spe
   let refuse = 1;
   wakeResult.value = () => (refuse-- > 0 ? { status: 'not_accepted', reason: 'Session is not idle for a system turn' } : { status: 'accepted' });
   service.wakeQueue.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: '@a [done] final report' });
-  await waitFor(() => wakes.length === 2, { label: 'retried wake' });
+  await waitFor(() => wakes.length === 2 && !service.wakeQueue.isInFlight(ws.id), { label: 'retried wake' });
   assert.equal(service.wakeQueue.pending(ws.id).length, 0);
 
   wakeResult.value = { status: 'not_accepted', reason: 'Orchestrator resume failed' };
