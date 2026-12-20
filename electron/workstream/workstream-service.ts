@@ -66,6 +66,7 @@ import {
   workstreamWakeResolver,
   type WakeDeliveryResult,
   type WakeFlushResult,
+  type WakePrepareResult,
   type WorkstreamWakeEvent,
 } from './workstream-wake-queue.js';
 
@@ -82,6 +83,11 @@ export interface WorkstreamServiceDeps {
   getActiveTurnOrigin?: (sessionId: string) => ActiveTurnOrigin | null;
   /** Starts one system turn on the Orchestrator conversation (W2a: `AgentSessionManager.wakeSession`). */
   deliverOrchestratorWake?: (input: { workstreamId: string; sessionId: string; prompt: string }) => Promise<WakeDeliveryResult>;
+  /**
+   * Resumes a stopped Orchestrator conversation before a wake is claimed (`AgentSessionManager.prepareWake`),
+   * outside the wake delivery timeout, so a slow cold start is retried instead of settled as unknown.
+   */
+  prepareOrchestratorWake?: (input: { workstreamId: string; sessionId: string; signal: AbortSignal }) => Promise<WakePrepareResult>;
   /** The Orchestrator conversation is mid-turn or the person just sent a message. */
   isOrchestratorBusy?: (workstreamId: string, sessionId: string) => boolean;
   launchDriver?: WorkstreamDriverLauncher;
@@ -118,6 +124,8 @@ export interface WorkstreamServiceDeps {
   tokens?: TokenScope<CredentialRecord>;
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
+  /** Delays between automatic retries when the Orchestrator refused a wake batch (default 5s, 30s, 2min, 10min). */
+  wakeDeliveryBackoffMs?: readonly number[];
   dormancySweepMs?: number;
   /** Turn admission (running caps, usage-limit cool-downs) shared with the Swarm service. */
   admission?: AgentAdmission;
@@ -128,6 +136,8 @@ export interface WorkstreamServiceDeps {
   /** Host-side bounds on a sub-agent's `open` / `startTurn` (defaults 120s / 60s; tests shorten them). */
   agentOpenTimeoutMs?: number;
   agentStartTurnTimeoutMs?: number;
+  /** Delays between automatic retries of a sub-agent delivery the provider never took (default 5s, 30s, 2min). */
+  agentDeliveryRetryBackoffMs?: readonly number[];
   /** The Orchestrator conversations, for idle context maintenance (W3a); late-bound, null until wired. */
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
@@ -278,6 +288,8 @@ function describeStall(agent: WorkstreamAgent, ageMs: number, info?: AgentStallI
   switch (info?.phase) {
     case 'delivering':
       return `[stalled] ${who} 的消息投递（启动进程 / 开启回合）已持续 ${minutes} 分钟仍未完成，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+    case 'queued':
+      return `[stalled] ${who} 有 ${agent.pendingMessageCount} 条消息已排队 ${minutes} 分钟，但上次投递失败（${excerpt(agent.lastError ?? '未知原因', 300)}）且自动重试已用完，宿主不会再自己投递。再次 SendMessage 会连同排队消息一起重新投递；CLI 持续失败可 HandoffAgent 换一个。`;
     case 'approval':
       return `[waiting-approval] ${who} 已等待人审批 ${minutes} 分钟（进程保持，运行名额已让给其他 Agent），宿主不会代答也不会中断它。请在主对话里提醒人到权限面板处理，其余工作照常推进。`;
     default:
@@ -353,6 +365,7 @@ export class WorkstreamService {
     this.wakeQueue = deps.wakeQueue ?? new SystemWakeQueue({
       windowMs: deps.wakeWindowMs,
       overflowBackoffMs: deps.wakeOverflowBackoffMs,
+      deliveryBackoffMs: deps.wakeDeliveryBackoffMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
     });
@@ -363,6 +376,10 @@ export class WorkstreamService {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
+      ...(deps.prepareOrchestratorWake ? {
+        prepareWake: (workstreamId: string, signal: AbortSignal) =>
+          deps.prepareOrchestratorWake!({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), signal }),
+      } : {}),
       persistOverflow: ({ workstreamId, agentId, content, key }) => this.saveOverflowDocument(workstreamId, agentId, content, key),
       generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
@@ -386,6 +403,7 @@ export class WorkstreamService {
       ...(deps.stallWarningMs ? { stallWarningMs: deps.stallWarningMs } : {}),
       ...(deps.agentOpenTimeoutMs !== undefined ? { openTimeoutMs: deps.agentOpenTimeoutMs } : {}),
       ...(deps.agentStartTurnTimeoutMs !== undefined ? { startTurnTimeoutMs: deps.agentStartTurnTimeoutMs } : {}),
+      ...(deps.agentDeliveryRetryBackoffMs ? { deliveryRetryBackoffMs: deps.agentDeliveryRetryBackoffMs } : {}),
       turnPriority: (agent) => taskPriorityRank(agent.taskId ? this.tasks.readTask(agent.workstreamId, agent.taskId) : null),
       onTurnStalled: (agent, idleMs, info) => this.hostNotice(agent, describeStall(agent, idleMs, info)),
       onDeliveryTimeout: (agent, { phase, timeoutMs, exitConfirmed }) => {
@@ -426,9 +444,17 @@ export class WorkstreamService {
         });
         this.notifyOrchestrator(agent.workstreamId, { priority: 'P1', kind: 'notice', text });
       },
-      onDeliveryFailed: (agent, delivery) => {
-        if (delivery.status === 'not_accepted') this.notifyOrchestrator(agent.workstreamId, {
-          priority: 'P1', kind: 'notice', text: `@${agent.handle} 的消息没有送达（${delivery.reason}），消息仍在排队。`,
+      onDeliveryFailed: (agent, delivery, retry) => {
+        if (delivery.status !== 'not_accepted') return;
+        // Only the first failure and the spent backoff wake the Orchestrator; retries in between stay quiet.
+        if (retry && retry.attempt > 1 && retry.retryInMs !== null) return;
+        const next = !retry
+          ? '消息仍在排队，不会自动重试：再次 SendMessage 会连同排队消息一起重新投递。'
+          : retry.retryInMs !== null
+            ? `消息仍在排队，宿主将在 ${Math.max(1, Math.round(retry.retryInMs / 1000))} 秒后自动重试（不用重发）。`
+            : `已自动重试 ${retry.attempt - 1} 次仍未送达，宿主停止重试；消息仍在排队：再次 SendMessage 会连同排队消息一起重新投递，CLI 持续失败可 HandoffAgent 换一个。`;
+        this.notifyOrchestrator(agent.workstreamId, {
+          priority: 'P1', kind: 'notice', text: `@${agent.handle} 的消息没有送达（${delivery.reason}），${next}`,
         });
       },
     });
@@ -725,7 +751,21 @@ export class WorkstreamService {
 
   /** Makes a stuck wake overflow visible on the board: on the first failure and again when retries are exhausted. */
   private onWakeFlushed(workstreamId: string, result: WakeFlushResult): void {
-    if (this.closed || result.status !== 'not_accepted' || !('overflowRetry' in result) || !result.overflowRetry) return;
+    if (this.closed || result.status !== 'not_accepted') return;
+    if ('deliveryRetry' in result && result.deliveryRetry) {
+      // Retries in between stay quiet; only a spent backoff is recorded for the person.
+      if (result.deliveryRetry.retryInMs !== null) return;
+      try {
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+          summary: `有 ${result.events} 条唤醒更新多次无法送达 Orchestrator（${excerpt(result.reason ?? '', 300)}），已停止自动重试；内容保留在队列中，打开 Orchestrator 对话或发一条消息后会继续投递。`,
+        });
+      } catch (error) {
+        console.warn('[workstream] could not record the wake delivery failure:', error);
+      }
+      return;
+    }
+    if (!('overflowRetry' in result) || !result.overflowRetry) return;
     const { attempt, retryInMs } = result.overflowRetry;
     if (attempt > 1 && retryInMs !== null) return;
     try {

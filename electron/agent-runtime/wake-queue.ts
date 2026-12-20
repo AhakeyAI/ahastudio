@@ -44,7 +44,7 @@ export type WakeDeliveryResult =
 
 export type WakeFlushResult =
   | { status: 'empty' | 'closed' | 'in_flight' | 'suspended' | 'busy' }
-  | { status: WakeDeliveryResult['status']; events: number; reason?: string; overflowRetry?: WakeOverflowRetry };
+  | { status: WakeDeliveryResult['status']; events: number; reason?: string; overflowRetry?: WakeOverflowRetry; deliveryRetry?: WakeDeliveryRetry };
 
 /** Present when the overflow document could not be saved: the batch stays queued and a retry is (or is no longer) scheduled. */
 export interface WakeOverflowRetry {
@@ -66,11 +66,26 @@ export function wakeBatchOverflowKey(batch: readonly WakeEvent[]): string {
   return `batch:${sha256(batch.map((event) => event.id ?? `text-${sha256(event.text.trim())}`).join('\n'))}`;
 }
 
+/** Present when the target refused the batch (`not_accepted`, or it could not be prepared): it stays queued and is retried. */
+export type WakeDeliveryRetry = WakeOverflowRetry;
+
+/** Target readiness before a delivery (e.g. a stopped Orchestrator resumed onto its own conversation). */
+export type WakePrepareResult = { ready: true } | { ready: false; reason: string };
+
 /** Bounded backoff for failed overflow persistence; after the last delay the queue waits for the next trigger. */
 export const DEFAULT_WAKE_OVERFLOW_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000];
 
 /** How long one `target.deliver` may stay unanswered before it is settled as an unknown outcome. */
 export const DEFAULT_WAKE_DELIVER_TIMEOUT_MS = 90_000;
+
+/**
+ * Bounded backoff after the target refused a batch (`not_accepted`, not ready, journal unavailable). Without it
+ * a refused batch would wait for an idle signal or a new event that may never come (e.g. the last report).
+ */
+export const DEFAULT_WAKE_DELIVERY_BACKOFF_MS: readonly number[] = [5_000, 30_000, 120_000, 600_000];
+
+/** How long `target.prepare` (resuming a stopped conversation) may take before the batch is retried later. */
+export const DEFAULT_WAKE_PREPARE_TIMEOUT_MS = 5 * 60_000;
 
 /** A wake batch in flight for longer than the stall limit (reported once per level). */
 export interface WakeInFlightStall {
@@ -88,6 +103,8 @@ interface QueueState {
   inFlightAt: number;
   retryTimer: ReturnType<typeof setTimeout> | null;
   overflowFailures: number;
+  /** Consecutive refused deliveries since the last handed-over batch. */
+  deliveryFailures: number;
   /** An idle signal arrived while a delivery was in flight (its turn may have ended before the outcome was recorded). */
   idleDuringDelivery: boolean;
 }
@@ -254,6 +271,12 @@ export interface WakeTarget {
   isSuspended(): boolean;
   /** Mid-turn, or the person just sent a message: keep queueing until `notifySessionIdle`. */
   isBusy(): boolean;
+  /**
+   * Makes the target ready for a turn before anything is claimed (e.g. resumes a stopped conversation).
+   * Runs outside the delivery timeout, bounded by `prepareTimeoutMs`; `signal` aborts when the queue
+   * stops waiting. Not ready: nothing was sent, the batch stays queued and is retried with backoff.
+   */
+  prepare?(signal: AbortSignal): Promise<WakePrepareResult>;
   /** Starts one system turn. A throw counts as `unknown_acceptance` unless it carries `status: 'not_accepted'`. */
   deliver(prompt: string, events: readonly WakeEvent[]): Promise<WakeDeliveryResult>;
   /**
@@ -312,6 +335,10 @@ export interface SystemWakeQueueOptions {
   maxEventBytes?: number;
   /** Delays between automatic retries after the overflow document could not be saved (default 2s, 4s, 8s). */
   overflowBackoffMs?: readonly number[];
+  /** Delays between automatic retries after the target refused a batch (default 5s, 30s, 2min, 10min). */
+  deliveryBackoffMs?: readonly number[];
+  /** Bound on `target.prepare` (default 5 min; 0 = none). */
+  prepareTimeoutMs?: number;
   journal?: WakeJournal;
   /** Host-side bound on one `target.deliver` (default 90s; 0 = none). A timeout settles as `unknown_acceptance`. */
   deliverTimeoutMs?: number;
@@ -414,7 +441,7 @@ export class SystemWakeQueue {
   private state(key: string): QueueState {
     let state = this.queues.get(key);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null, inFlightAt: 0, retryTimer: null, overflowFailures: 0, idleDuringDelivery: false };
+      state = { events: [], timer: null, inFlight: null, inFlightAt: 0, retryTimer: null, overflowFailures: 0, deliveryFailures: 0, idleDuringDelivery: false };
       this.queues.set(key, state);
     }
     return state;
@@ -614,11 +641,23 @@ export class SystemWakeQueue {
       formattedEvents = nextEvents;
     }
     state.overflowFailures = 0;
+    if (target.prepare) {
+      const blocked = requeueIfBlocked();
+      if (blocked) return blocked;
+      const ready = await this.prepareBounded(key, target);
+      if (!ready.ready) {
+        if (this.closed) {
+          state.inFlight = null;
+          return { status: 'closed' };
+        }
+        return this.deliveryRefused(key, state, batch, ready.reason);
+      }
+    }
     if (this.closed) {
       state.inFlight = null;
       return { status: 'closed' };
     }
-    // Re-check after async overflow persistence: a person message or crash may have arrived meanwhile.
+    // Re-check after async overflow persistence and preparation: a person message or crash may have arrived meanwhile.
     if (target.isSuspended()) {
       state.inFlight = null;
       state.events = [...batch, ...state.events];
@@ -639,9 +678,7 @@ export class SystemWakeQueue {
         try { generation = target.generation?.() ?? null; } catch { generation = null; }
         await journal.claim({ key, deliveryId, ids: batch.flatMap((e) => (e.id ? [e.id] : [])), generation, leaseMs: WAKE_CLAIM_LEASE_MS });
       } catch (error) {
-        state.inFlight = null;
-        state.events = [...batch, ...state.events];
-        return { status: 'not_accepted', events: batch.length, reason: `wake_journal_unavailable: ${error instanceof Error ? error.message : String(error)}` };
+        return this.deliveryRefused(key, state, batch, `wake_journal_unavailable: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     let delivery: WakeDeliveryResult;
@@ -661,11 +698,10 @@ export class SystemWakeQueue {
         await journal.settle({ deliveryId, outcome: 'not_accepted', reason: delivery.reason })
           .catch((error) => console.warn('[wake] journal settle failed:', error));
       }
-      state.inFlight = null;
-      state.events = [...batch, ...state.events];
-      return { status: 'not_accepted', events: batch.length, reason: delivery.reason };
+      return this.deliveryRefused(key, state, batch, delivery.reason);
     }
     state.inFlight = null;
+    state.deliveryFailures = 0;
     for (const event of batch) {
       try {
         event.consume?.();
@@ -695,6 +731,51 @@ export class SystemWakeQueue {
     return delivery.status === 'accepted'
       ? { status: 'accepted', events: batch.length }
       : { status: delivery.status, events: batch.length, reason: delivery.reason };
+  }
+
+  /** Runs `target.prepare` with its own bound; a timeout aborts it and counts as not ready (nothing was sent). */
+  private async prepareBounded(key: string, target: WakeTarget): Promise<WakePrepareResult> {
+    const controller = new AbortController();
+    const timeoutMs = this.opts.prepareTimeoutMs ?? DEFAULT_WAKE_PREPARE_TIMEOUT_MS;
+    const pending = target.prepare!(controller.signal).catch((error: unknown): WakePrepareResult => (
+      { ready: false, reason: error instanceof Error ? error.message : String(error) }));
+    if (!(timeoutMs > 0)) return pending;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([pending, new Promise<WakePrepareResult>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[wake] preparing ${key} did not finish within ${timeoutMs}ms; the batch stays queued`);
+          controller.abort();
+          resolve({ ready: false, reason: `wake_prepare_timeout: the target was not ready within ${Math.round(timeoutMs / 1000)}s` });
+        }, timeoutMs);
+        timer.unref?.();
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The target never took the batch: it goes back to the front untouched and a bounded backoff retries
+   * it, so a refusal never waits for an idle signal or event that may not come. Once the backoff is
+   * spent it waits for the next trigger.
+   */
+  private deliveryRefused(key: string, state: QueueState, batch: readonly WakeEvent[], reason: string): WakeFlushResult {
+    state.inFlight = null;
+    state.events = [...batch, ...state.events];
+    state.deliveryFailures += 1;
+    const backoff = this.opts.deliveryBackoffMs ?? DEFAULT_WAKE_DELIVERY_BACKOFF_MS;
+    const delay = backoff[state.deliveryFailures - 1];
+    const retryInMs = this.closed || delay === undefined ? null : Math.max(0, delay);
+    if (retryInMs !== null) {
+      if (state.retryTimer) clearTimeout(state.retryTimer);
+      state.retryTimer = setTimeout(() => {
+        state.retryTimer = null;
+        void this.flush(key);
+      }, retryInMs);
+      state.retryTimer.unref?.();
+    }
+    return { status: 'not_accepted', events: batch.length, reason, deliveryRetry: { attempt: state.deliveryFailures, retryInMs } };
   }
 
   /**
