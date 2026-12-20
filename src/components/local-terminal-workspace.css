@@ -222,10 +222,12 @@
 .terminal-profile-icon.profile-pwsh, .terminal-profile-icon.profile-powershell { color: var(--status-info-ink); }
 .terminal-profile-icon.profile-git-bash { color: var(--git-conflict); }
 .local-terminal-workspace .local-terminal-body { position: relative; grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px 0; background: var(--terminal-canvas); border: 0; border-radius: 0; box-shadow: none; overflow: hidden; }
-/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights. */
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: transparent; justify-content: center; justify-self: start; z-index: 2; }
+/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights.
+   Offset .terminal-workspace-tabs with margin-left rather than padding-left so its -webkit-app-region: drag
+   box never overlaps the toggle button and steals clicks as HTCAPTION on frameless Windows/Linux windows. */
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: var(--workspace-chrome); justify-content: center; justify-self: start; z-index: 2; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
 
 /* Retained stage tabs: every kept tab fills the body; hidden ones are display:none (set inline). */
 .workspace-stage-slot { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
@@ -396,7 +398,7 @@ html.handheld .local-terminal-workspace .terminal-tab-actions,
 html.handheld .local-terminal-workspace .terminal-workspace-toolbar-extra,
 html.handheld .local-terminal-workspace .stage-tab { height: 52px; }
 html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { width: calc(var(--titlebar-leading-inset) + 52px); }
-html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 52px); }
+html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 52px); }
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }

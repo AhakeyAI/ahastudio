@@ -230,3 +230,16 @@ test('visual style: live preview needs a full #RRGGBB, so typing a 6-digit color
   assert.equal(mod.isFullHexColor('#abc'), false);
   assert.equal(mod.normalizeHexColor('#abc'), '#AABBCC', 'short form still expands on blur / Enter');
 });
+
+test('collapsed sidebar titlebar: draggable tab bar clears the toggle button with margin-left, not overlapping padding-left', () => {
+  const css = readFileSync(new URL('../src/components/local-terminal-workspace.css', import.meta.url), 'utf8');
+  const collapsedTabsRules = [...css.matchAll(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-tabs\s*\{([^}]+)\}/g)];
+  assert.ok(collapsedTabsRules.length >= 2, 'expected desktop and handheld collapsed tab bar rules');
+  for (const [, body] of collapsedTabsRules) {
+    assert.match(body, /margin-left:\s*calc\(var\(--titlebar-leading-inset\)\s*\+\s*(?:36|52)px\)/);
+    assert.doesNotMatch(body, /padding-left:/, 'padding-left lets -webkit-app-region: drag overlap the expand button');
+  }
+  const collapsedToolbar = css.match(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-toolbar\s*\{([^}]+)\}/);
+  assert.ok(collapsedToolbar, 'expected collapsed toolbar rule');
+  assert.match(collapsedToolbar[1], /background:\s*var\(--workspace-chrome\)/);
+});
