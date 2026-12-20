@@ -354,15 +354,64 @@ test('rehydrate sequences round-trip through a real headless terminal', (t) => {
   assert.equal(normalModes.alternateScreen, false);
 });
 
+test('mouse encoding read-back follows the real xterm core service', (t) => {
+  const terminal = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => terminal.dispose());
+  writeSync(terminal, '\x1b[?1002h\x1b[?1006h');
+  let modes = readTerminalModes(terminal);
+  assert.equal(modes.sgrMouseMode, true);
+  assert.equal(modes.sgrMousePixelsMode, false);
+
+  writeSync(terminal, '\x1b[?1016h');
+  modes = readTerminalModes(terminal);
+  assert.equal(modes.sgrMousePixelsMode, true);
+  assert.equal(modes.sgrMouseMode, false);
+
+  writeSync(terminal, '\x1b[?1006l');
+  modes = readTerminalModes(terminal);
+  assert.equal(modes.sgrMouseMode, false);
+  assert.equal(modes.sgrMousePixelsMode, false);
+
+  const fresh = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => fresh.dispose());
+  const freshModes = readTerminalModes(fresh);
+  assert.equal(freshModes.sgrMouseMode, false);
+  assert.equal(freshModes.sgrMousePixelsMode, false);
+});
+
+test('rehydrate sequences reproduce mouse encoding read from a live terminal', (t) => {
+  const sgr = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => sgr.dispose());
+  writeSync(sgr, '\x1b[?1002h\x1b[?1006h');
+  assert.equal(buildRehydrateSequences(readTerminalModes(sgr)), '\x1b[?1002h\x1b[?1006h');
+
+  const pixels = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => pixels.dispose());
+  writeSync(pixels, '\x1b[?1002h\x1b[?1016h');
+  assert.equal(buildRehydrateSequences(readTerminalModes(pixels)), '\x1b[?1002h\x1b[?1016h');
+
+  const roundTrip = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => roundTrip.dispose());
+  writeSync(roundTrip, buildRehydrateSequences(readTerminalModes(sgr)));
+  const roundTripModes = readTerminalModes(roundTrip);
+  assert.equal(roundTripModes.mouseTrackingMode, 'drag');
+  assert.equal(roundTripModes.sgrMouseMode, true);
+
+  const pixelsRoundTrip = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => pixelsRoundTrip.dispose());
+  writeSync(pixelsRoundTrip, buildRehydrateSequences(readTerminalModes(pixels)));
+  assert.equal(readTerminalModes(pixelsRoundTrip).sgrMousePixelsMode, true);
+  assert.equal(readTerminalModes(pixelsRoundTrip).sgrMouseMode, false);
+});
+
 test('frame restore snapshot is exact and replays alternate screen, modes and cursor', (t) => {
   const terminal = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
   const serializer = new SerializeAddon();
   terminal.loadAddon(serializer);
   t.after(() => terminal.dispose());
   writeSync(terminal, '\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[3;4Hab');
-  // sgrMouseMode override: readTerminalMouseEncoding looks up _core.mouseStateService, which xterm 6
-  // renames coreMouseService, so the read back never sees SGR (reported as a production bug candidate).
-  const modes = { ...readTerminalModes(terminal), sgrMouseMode: true };
+  const modes = readTerminalModes(terminal);
+  assert.equal(modes.sgrMouseMode, true);
   const fields = buildFrameRestoreSnapshotFields(serializer, terminal, modes);
   assert.equal(
     fields.frameRestoreAnsi,
@@ -380,6 +429,28 @@ test('frame restore snapshot is exact and replays alternate screen, modes and cu
   assert.equal(replayed._core.coreService.isCursorHidden, true);
   assert.equal(replayed.buffer.active.cursorX, 5);
   assert.equal(replayed.buffer.active.cursorY, 2);
+  assert.equal(readTerminalModes(replayed).sgrMouseMode, true);
+
+  const pixelsTerminal = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  const pixelsSerializer = new SerializeAddon();
+  pixelsTerminal.loadAddon(pixelsSerializer);
+  t.after(() => pixelsTerminal.dispose());
+  writeSync(pixelsTerminal, '\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?25l\x1b[?1002h\x1b[?1016h\x1b[3;4Hab');
+  const pixelsModes = readTerminalModes(pixelsTerminal);
+  assert.equal(pixelsModes.sgrMousePixelsMode, true);
+  assert.equal(pixelsModes.sgrMouseMode, false);
+  const pixelsFields = buildFrameRestoreSnapshotFields(pixelsSerializer, pixelsTerminal, pixelsModes);
+  assert.equal(
+    pixelsFields.frameRestoreAnsi,
+    '\x1b[0m\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1016h\x1b[?25l\x1b[?6l\x1b[3;6H',
+  );
+  assert.ok(!pixelsFields.frameRestoreAnsi.includes('\x1b[?1006h'));
+
+  const pixelsReplayed = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
+  t.after(() => pixelsReplayed.dispose());
+  writeSync(pixelsReplayed, pixelsFields.frameRestoreAnsi);
+  assert.equal(readTerminalModes(pixelsReplayed).sgrMousePixelsMode, true);
+  assert.equal(readTerminalModes(pixelsReplayed).sgrMouseMode, false);
 
   const normal = makeTerminal({ cols: 20, rows: 5, windowsPty: {} });
   const normalSerializer = new SerializeAddon();
