@@ -12,6 +12,7 @@ import {
   validateGitRefName,
   validateLocalDirectoryPath,
   validateRepoRelativePath,
+  WORKTREE_ADD,
 } from './git-exec.js';
 import {
   type GitStatusFileEntry,
@@ -840,7 +841,7 @@ async function addWorktreeUnlocked(opts: {
     };
   }
 
-  const args = ['worktree', 'add'];
+  const args: string[] = [...WORKTREE_ADD];
   if (opts.detach) {
     args.push('--detach');
   }

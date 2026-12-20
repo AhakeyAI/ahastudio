@@ -1,7 +1,7 @@
 import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { FULL_GIT_OID, gitCapabilities, resolveBranchRefOid, runGitCommand, validateGitRefName, validateRepoRelativePath } from './git-exec.js';
+import { FULL_GIT_OID, gitCapabilities, resolveBranchRefOid, runGitCommand, validateGitRefName, validateRepoRelativePath, WORKTREE_ADD } from './git-exec.js';
 import { gitChanged, safeGitError, withGitLocks } from './git-lock.js';
 import { listGitWorktrees } from './git-service.js';
 import {
@@ -462,8 +462,8 @@ export async function prepareIntegrationWorktree(input: IntegrationHandle & { ta
     }
     await mkdir(dirname(loc.path), { recursive: true });
     const args = existing
-      ? ['worktree', 'add', loc.path, loc.branch]
-      : ['worktree', 'add', '--no-track', '-b', loc.branch, loc.path, targetOid];
+      ? [...WORKTREE_ADD, loc.path, loc.branch]
+      : [...WORKTREE_ADD, '--no-track', '-b', loc.branch, loc.path, targetOid];
     const added = await runGitCommand(args, { cwd: loc.mainRoot, timeoutMs: 60_000 });
     if (added.exitCode !== 0) return fail('git_failed', safeGitError(added.stderr || added.stdout || '创建整合工作树失败'));
     await writeMarker(loc.path, {
