@@ -3,6 +3,7 @@ import type {
   AskUserQueueItem,
   Workstream,
   WorkstreamAgentView,
+  WorkstreamBoardEvent,
   WorkstreamSnapshot,
   WorkstreamTask,
   WorkstreamTaskLink,
@@ -232,6 +233,98 @@ export function buildAskAnswers(item: Pick<AskUserQueueItem, 'questions'>, draft
   return answers;
 }
 
+/**
+ * Who is waiting on an AskUser card. Answers to a task agent's card go straight back to that agent;
+ * the host falls back to the Orchestrator when the agent's workspace was deleted, so the card says
+ * so up front.
+ */
+export type AskCardAsker =
+  | { kind: 'orchestrator' }
+  | { kind: 'agent'; agentId: string; handle: string; title: string; taskId: string | null; fallback: boolean };
+
+export function askCardAsker(
+  item: Pick<AskUserQueueItem, 'askedByAgentId' | 'taskId'>,
+  agents: readonly Pick<WorkstreamAgentView, 'id' | 'role' | 'handle' | 'title' | 'taskId' | 'archived'>[],
+): AskCardAsker {
+  const agent = agents.find((a) => a.id === item.askedByAgentId);
+  if (!agent || agent.role === 'orchestrator') return { kind: 'orchestrator' };
+  return {
+    kind: 'agent',
+    agentId: agent.id,
+    handle: agent.handle,
+    title: agent.title,
+    taskId: item.taskId ?? agent.taskId ?? null,
+    fallback: agent.archived === 'computer-deleted',
+  };
+}
+
+export function askCardHint(asker: AskCardAsker): string {
+  if (asker.kind === 'orchestrator') return 'Orchestrator 不会等你，答复后立刻收到';
+  if (asker.fallback) return `@${asker.handle} 已无法接收，答复会转交 Orchestrator`;
+  return `@${asker.handle} 在等你拍板，答复直接送达它`;
+}
+
+export function askCardNotice(asker: AskCardAsker, skipped: boolean): string {
+  if (asker.kind === 'orchestrator' || asker.fallback) {
+    return skipped ? '已跳过，Orchestrator 会按自己的判断推进' : '已答复，Orchestrator 会立即收到';
+  }
+  return skipped ? `已跳过，@${asker.handle} 会按自己的判断推进` : `已答复，@${asker.handle} 会立即收到`;
+}
+
+export function askDetailToggleLabel(open: boolean): string {
+  return open ? '收起详细说明' : '查看详细说明';
+}
+
+export function hasAskDetailedContext(question: { detailedContext?: string | null }): boolean {
+  return typeof question.detailedContext === 'string' && question.detailedContext.trim().length > 0;
+}
+
+// RequestAttention ---------------------------------------------------------------------------------
+
+export const ATTENTION_CHANNEL = 'attention';
+
+export interface AttentionRequestView {
+  seq: number;
+  from: string;
+  fromLabel: string;
+  note: string;
+  path: string;
+  heading: string | null;
+  taskId: string | null;
+  createdAt: string;
+}
+
+/** A Board doc ref is a plain Shared File Space path or a `document://path#heading` link. */
+export function docRefTarget(value: string): { path: string; heading: string | null } | null {
+  if (value.startsWith(DOCUMENT_HREF_PREFIX)) return parseDocumentHref(value);
+  const path = value.replace(/\\/g, '/').replace(/^\/+/, '');
+  return path ? { path, heading: null } : null;
+}
+
+/** RequestAttention Board events, newest first; events whose doc ref cannot be parsed are skipped. */
+export function attentionRequests(
+  events: readonly Pick<WorkstreamBoardEvent, 'seq' | 'kind' | 'channel' | 'from' | 'summary' | 'refs' | 'taskId' | 'createdAt'>[],
+): AttentionRequestView[] {
+  const out: AttentionRequestView[] = [];
+  for (const event of events) {
+    if (event.kind !== 'ask-user' || event.channel !== ATTENTION_CHANNEL) continue;
+    const ref = event.refs.find((r) => r.type === 'doc');
+    const target = ref ? docRefTarget(ref.value) : null;
+    if (!target) continue;
+    out.push({
+      seq: event.seq,
+      from: event.from,
+      fromLabel: event.from === 'orchestrator' ? 'Orchestrator' : `@${event.from}`,
+      note: event.summary,
+      path: target.path,
+      heading: target.heading,
+      taskId: event.taskId,
+      createdAt: event.createdAt,
+    });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
+}
+
 // Inline chips: TASK-N and document:// ------------------------------------------------------------
 
 export const TASK_REF_RE = /\bTASK-[1-9]\d{0,8}\b/g;
@@ -327,21 +420,12 @@ export function activeNestedSwarmId(swarms: Readonly<Record<string, { phase: str
   return live.length === 1 ? live[0]! : null;
 }
 
-// Sidebar: Workstream folders and the legacy import ---------------------------------------------------
+// Sidebar: Workstream folders ----------------------------------------------------------------------------
 
 /** Windows paths (drive letter or UNC) compare case-insensitively; POSIX paths keep their case. */
 export function normPath(path: string): string {
   const slashed = path.replace(/\\/g, '/').replace(/\/+$/, '');
   return /^[A-Za-z]:\//.test(slashed) || slashed.startsWith('//') ? slashed.toLowerCase() : slashed;
-}
-
-export const LEGACY_IMPORT_BATCH = 50;
-
-/** Splits the legacy folders into IPC-sized batches (the host accepts at most 50 per call). */
-export function legacyImportBatches(directories: readonly string[], size = LEGACY_IMPORT_BATCH): string[][] {
-  const batches: string[][] = [];
-  for (let i = 0; i < directories.length; i += size) batches.push(directories.slice(i, i + size));
-  return batches;
 }
 
 export function isPathWithin(root: string, path: string): boolean {
@@ -352,8 +436,7 @@ export function isPathWithin(root: string, path: string): boolean {
 
 /**
  * Folders the sidebar shows for the active Workstream: its repos (in binding order) plus known folders
- * inside them. The built-in default Workstream also keeps every folder no other Workstream owns, so
- * legacy directories stay visible without changing their data (D1 / I10).
+ * inside them. The built-in default Workstream also keeps every folder no other Workstream owns (D1 / I10).
  */
 export function workstreamFolders(folders: readonly string[], active: Workstream | null, all: readonly Workstream[]): string[] {
   if (!active) return [...folders];
@@ -365,56 +448,6 @@ export function workstreamFolders(folders: readonly string[], active: Workstream
     else if (active.isDefault && !all.some((ws) => !ws.isDefault && ws.id !== active.id && owned(folder, ws))) result = add(result, folder);
   }
   return result;
-}
-
-export const LEGACY_DIRECTORIES_KEY = 'aha.terminal.directories';
-export const LEGACY_IMPORT_MARKER_KEY = 'aha.workstreams.legacyImported';
-
-/** Parses `localStorage['aha.terminal.directories']` (absolute paths, de-duplicated, order kept). */
-export function readLegacyDirectories(raw: string | null | undefined): string[] {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw ?? '[]');
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'string' || !/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(entry)) continue;
-    const key = normPath(entry);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(entry);
-  }
-  return result;
-}
-
-/** Directories the one-time import still has to bind into the default Workstream. */
-export function planLegacyImport(directories: readonly string[], defaultWorkstream: Workstream | null): string[] {
-  if (!defaultWorkstream) return [];
-  return directories.filter((dir) => !defaultWorkstream.repos.some((repo) => normPath(repo.rootPath) === normPath(dir)));
-}
-
-/**
- * Guards automatic legacy-directory import so a failed IPC never triggers an endless re-render
- * retry loop (N-4): automatic import runs at most once per startup; retries are explicit user clicks.
- */
-export function shouldAutoAttemptLegacyImport(input: {
-  hasDefaultWorkstream: boolean;
-  readOnly: boolean;
-  inFlight: boolean;
-  attemptedThisLaunch: boolean;
-  markerPresent: boolean;
-}): boolean {
-  return (
-    input.hasDefaultWorkstream &&
-    !input.readOnly &&
-    !input.inFlight &&
-    !input.attemptedThisLaunch &&
-    !input.markerPresent
-  );
 }
 
 // SendMessage / SpawnAgent cards and received inter-agent messages ------------------------------
@@ -626,7 +659,7 @@ export interface ParsedWorkstreamWake {
 const WAKE_TITLE_RE = /^\[(?:Workstream|Swarm) (.+) · system wake\]$/;
 const WAKE_EVENT_RE = /^- \[(P\d)\]\[([\w-]+)\] ?(.*)$/;
 const WAKE_FOOTER_RE = /^Act on what concerns you with the (?:Workstream|Swarm) tools, then give the person a one-line status here\.$/;
-const WAKE_HOST_HEADER_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+const WAKE_HOST_HEADER_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake (agent-runtime/wake-queue.ts `formatSystemWake`) into its events. */
 export function parseWorkstreamWake(prompt: string): ParsedWorkstreamWake | null {
@@ -665,6 +698,73 @@ export function parseAgentMessageEvent(text: string): IncomingAgentMessage | nul
   const body = text.slice(match[0].length).trim();
   if (!body) return null;
   return { from: match[1]!, taskId: match[2] ?? null, taskTitle: null, body };
+}
+
+// Wake kinds (electron/agent-runtime/wake-queue.ts `WakeEvent.kind`): row label and summary count.
+const WAKE_KIND_TEXT: Record<string, { label: string; count: (n: number) => string }> = {
+  'agent-message': { label: '消息', count: (n) => `${n} 条消息` },
+  notice: { label: '提示', count: (n) => `${n} 条提示` },
+  'task-in-review': { label: '待验收', count: (n) => `${n} 个任务待验收` },
+  'ask-user-answer': { label: '你的回答', count: (n) => `${n} 个回答` },
+  'ask-user-dismissed': { label: '提问已关闭', count: (n) => `${n} 个提问已关闭` },
+  'doc-comment': { label: '文档评论', count: (n) => `${n} 条文档评论` },
+  'swarm-post': { label: '看板', count: (n) => `${n} 条看板消息` },
+  'automation-digest': { label: '自动化摘要', count: (n) => `${n} 份自动化摘要` },
+};
+
+export interface SystemWakeRowView {
+  kind: string;
+  label: string;
+  /** Sender of an `agent-message` event. */
+  message: IncomingAgentMessage | null;
+  /** First non-empty line, shown on the collapsed row. */
+  head: string;
+  /** Full text, shown when the row is opened; '' when the head already says everything. */
+  detail: string;
+}
+
+export interface SystemWakeView {
+  /** `2 条消息（@a、@b） · 1 条提示`; for an unrecognised wake, its first line. */
+  summary: string;
+  rows: SystemWakeRowView[];
+  notes: string[];
+  /** Markdown body of a wake that is not in the queue's format; null otherwise. */
+  body: string | null;
+}
+
+const firstTextLine = (text: string) => text.split('\n').find((line) => line.trim())?.trim() ?? '';
+
+/** One collapsed line for a system wake turn, plus flat rows for its events (no cards). */
+export function describeSystemWake(body: string): SystemWakeView {
+  const wake = parseWorkstreamWake(body);
+  if (!wake) return { summary: firstTextLine(body).replace(/^[#>*\-\s]+/, ''), rows: [], notes: [], body: body.trim() || null };
+  const rows = wake.events.map((event): SystemWakeRowView => {
+    const message = event.kind === 'agent-message' ? parseAgentMessageEvent(event.text) : null;
+    const text = message ? message.body : event.text;
+    const head = firstTextLine(text);
+    return {
+      kind: event.kind,
+      label: WAKE_KIND_TEXT[event.kind]?.label ?? event.kind,
+      message,
+      head,
+      detail: text.trim() === head ? '' : text.trim(),
+    };
+  });
+  const order: string[] = [];
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (!counts.has(row.kind)) order.push(row.kind);
+    counts.set(row.kind, (counts.get(row.kind) ?? 0) + 1);
+  }
+  const summary = order.map((kind) => {
+    const n = counts.get(kind)!;
+    const text = WAKE_KIND_TEXT[kind]?.count(n) ?? `${n} 条 ${kind}`;
+    if (kind !== 'agent-message') return text;
+    const senders = [...new Set(rows.flatMap((row) => (row.message ? [`@${row.message.from}`] : [])))];
+    if (!senders.length) return text;
+    return `${text}（${senders.slice(0, 2).join('、')}${senders.length > 2 ? ` 等 ${senders.length} 位` : ''}）`;
+  }).join(' · ');
+  return { summary, rows, notes: wake.notes, body: null };
 }
 
 // Sidebar: flat Workstreams list -------------------------------------------------------------------

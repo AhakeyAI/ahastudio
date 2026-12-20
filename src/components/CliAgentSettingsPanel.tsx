@@ -1,33 +1,28 @@
-import { RotateCw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import type {
-  LocalCliInventoryEntry,
-  OrchestrationSettings,
-  OrchestrationSettingsPatch,
-} from '../types';
-import { isPermissionAgentId } from '../lib/agent-permissions';
+import type { OrchestrationSettings, OrchestrationSettingsPatch } from '../types';
 import { AgentHooksPanel } from './AgentHooksPanel';
-import { AgentPermissionRow, AgentPermissionsSettingsSection, useAgentPermissionsSettings } from './AgentPermissionsSettingsSection';
+import { LocalToolsPage } from './LocalToolsPage';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
-import { CodexRuntimePanel } from './CodexRuntimePanel';
-import { SpinnerFrame } from './ui';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/Tabs';
 
 /**
- * CLI detection plus the collaboration-platform switches. The v1 orchestration review /
- * publication / verification settings are retired with the runtime (W4b / ADR D7): the host
- * never verifies, merges, or publishes, so there is nothing left to configure for it.
+ * CLI 与 Agent: unified local tools page (discovery, versions, updates, permissions, launch args,
+ * default env, sign-in, guides, defaults), collaboration scheduling, and status reporting hooks.
  */
-export function CliAgentSettingsPanel() {
-  const orchApi = window.vibeMeet.orchestrationSettings;
-  const [clis, setClis] = useState<LocalCliInventoryEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshToken, setRefreshToken] = useState(0);
+export type CliAgentTab = 'tools' | 'collaboration' | 'hooks';
 
+/** A deep link from the quick start; `nonce` remounts the panel for each request. */
+export interface CliAgentFocus {
+  tab: 'tools' | 'collaboration';
+  toolId?: string;
+  nonce: number;
+}
+
+function CollaborationSettings() {
+  const orchApi = window.vibeMeet.orchestrationSettings;
   const [orchSettings, setOrchSettings] = useState<OrchestrationSettings>({});
   const [orchSaving, setOrchSaving] = useState(false);
   const [orchError, setOrchError] = useState<string | null>(null);
-  const permissions = useAgentPermissionsSettings();
 
   const loadOrchestrationSettings = useCallback(async () => {
     if (!orchApi) return;
@@ -42,25 +37,9 @@ export function CliAgentSettingsPanel() {
     }
   }, [orchApi]);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await window.vibeMeet.cliInventory.list();
-      if (result.ok) setClis(result.clis);
-      else setError(result.error);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setLoading(false);
-    }
-    await loadOrchestrationSettings();
-    setRefreshToken((n) => n + 1);
-  }, [loadOrchestrationSettings]);
-
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void loadOrchestrationSettings();
+  }, [loadOrchestrationSettings]);
 
   useEffect(() => {
     if (!orchApi?.onChanged) return;
@@ -93,73 +72,67 @@ export function CliAgentSettingsPanel() {
   );
 
   return (
-    <div className="settings-panel">
-      <div className="settings-panel-heading settings-heading-with-action">
-        <div>
-          <h2>CLI 与 Agent</h2>
-          <p>查看本机 CLI 检测结果，配置 Workstream / Swarm 协作与状态上报集成。</p>
-        </div>
-        <button
-          type="button"
-          className="settings-button"
-          disabled={loading}
-          onClick={() => void refresh()}
-        >
-          <SpinnerFrame spinning={loading}><RotateCw size={14} aria-hidden /></SpinnerFrame>
-          重新检测
-        </button>
-      </div>
-
+    <>
       {orchError && (
         <div className="settings-error" role="alert">
           {orchError}
         </div>
       )}
-      <AgentPermissionsSettingsSection model={permissions} />
-      {orchApi && (
+      {orchApi ? (
         <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+      ) : (
+        <section className="settings-card">
+          <p className="settings-muted">当前环境暂不支持修改协作与调度设置。</p>
+        </section>
       )}
+      <p className="cli-mgr-note">
+        所有 Agent 默认权限以及单个 CLI 的权限覆写、启动参数和默认环境变量，请在「本机工具」标签页中设置。
+      </p>
+    </>
+  );
+}
 
-      <section className="settings-card">
-        <div className="settings-card-title">
-          <h3>本机 CLI</h3>
-          <p>各 CLI 继续使用自己的模型和认证配置；Swarm 与 Workstream 在启动成员时逐个指定模型。每个 CLI 可以单独设置权限和终端启动参数。</p>
+export function CliAgentSettingsPanel({
+  initialTab = 'tools',
+  focusTool,
+  onOpenQuickStart,
+}: {
+  initialTab?: CliAgentTab;
+  /** Expands and scrolls to this CLI on the tools tab. */
+  focusTool?: string;
+  /** Only inside the main window, where the quick start lives. */
+  onOpenQuickStart?: () => void;
+}) {
+  const [tab, setTab] = useState<CliAgentTab>(initialTab);
+  return (
+    <div className="settings-panel cli-agent-panel">
+      <div className="settings-panel-heading settings-heading-with-action">
+        <div>
+          <h2>CLI 与 Agent</h2>
+          <p>管理本机编程 CLI、启动配置与更新检测、协作调度，以及状态上报集成。</p>
         </div>
-        {error && (
-          <div className="settings-error" role="alert">
-            {error}
-          </div>
+        {onOpenQuickStart && (
+          <button type="button" className="settings-button" onClick={onOpenQuickStart}>快速开始</button>
         )}
-        {!error && clis.length === 0 && loading && <p className="settings-muted">正在检测…</p>}
-        <div className="settings-cli-list">
-          {clis.map((cli) => (
-            <div className="settings-cli-row" key={cli.id}>
-              <div className="settings-cli-row-header">
-                <div className="settings-cli-info">
-                  <div className="settings-cli-name">
-                    <strong>{cli.label}</strong>
-                    <span className={cli.installed ? 'settings-status is-ok' : 'settings-status'}>
-                      {cli.installed ? '已检测' : '未检测'}
-                    </span>
-                  </div>
-                  <div className="settings-path" title={cli.binaryPath ?? cli.command}>
-                    {cli.binaryPath ?? `命令：${cli.command}`}
-                  </div>
-                </div>
-              </div>
-              {isPermissionAgentId(cli.id) && <AgentPermissionRow agent={cli.id} model={permissions} />}
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className="settings-card settings-hooks-card">
-        <AgentHooksPanel />
-      </section>
-
-      <section className="settings-card">
-        <CodexRuntimePanel refreshToken={refreshToken} />
-      </section>
+      </div>
+      <Tabs value={tab} onValueChange={(value) => setTab(value as CliAgentTab)}>
+        <TabsList aria-label="CLI 与 Agent" className="cli-agent-tabs">
+          <TabsTrigger value="tools">本机工具</TabsTrigger>
+          <TabsTrigger value="collaboration">协作与调度</TabsTrigger>
+          <TabsTrigger value="hooks">状态上报</TabsTrigger>
+        </TabsList>
+        <TabsContent value="tools" className="cli-agent-tab-panel">
+          <LocalToolsPage {...(focusTool ? { focusTool } : {})} />
+        </TabsContent>
+        <TabsContent value="collaboration" className="cli-agent-tab-panel">
+          <CollaborationSettings />
+        </TabsContent>
+        <TabsContent value="hooks" className="cli-agent-tab-panel">
+          <section className="settings-card settings-hooks-card">
+            <AgentHooksPanel />
+          </section>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

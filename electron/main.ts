@@ -1,33 +1,31 @@
-import { app, BrowserWindow, Menu, nativeTheme, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
+import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { workbenchFrame } from './workbench-frame.js';
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  AgentHookServer,
-  formatAdditionalContextHookStdout,
-  formatPostToolContextHookStdout,
-  supportsPostToolContextInjection,
-} from './agent/agent-hook-server.js';
 import { AgentHookInstaller } from './agent/agent-hook-installer.js';
+import { AgentHookServer } from './agent/agent-hook-server.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
+import { registerActivityIpc } from './ipc/activity.js';
+import { stopStateIpc } from './ipc/validators.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
 import { registerAsrIpc } from './ipc/asr.js';
 import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
-import { registerGitIpc } from './ipc/git.js';
+import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
-import { registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
+import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
+import { registerAppUpdateIpc } from './ipc/app-update.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
 import { mainWindowChromeOptions } from './window-chrome.js';
-import { getPtyHost } from './pty-host.js';
+import { getPtyHost, resolveDefaultShell } from './pty-host.js';
 import {
   buildRendererSecurityHeaders,
   resolveAppAssetPath,
@@ -35,13 +33,40 @@ import {
 } from './renderer-security.js';
 import {
   getAgentPermissions,
+  getAppUpdateSettings,
+  getCliEnv,
   getSettings,
+  installSettings,
+  updateSettings,
+  settingsSettled, searchSecrets, observeSearchSecrets,
   normalizeOrchestrationSettings,
 } from './store.js';
-import { getDefaultWorkspaceStateStore } from './persistence/workspace-state-store.js';
+import { installWorkspaceState } from './persistence/workspace-state-store.js';
+import { openProfile, rollbackUpgrade } from './persistence/sqlite/client.js';
+import { createProfileBackup, listBackups, prepareRestore, requestRestore, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
+import {
+  BACKUP_SCOPE_NOTE, describeStartup, diagnoseProfile, exportDiagnostics, startupError, restoreAtStartup, rollbackUpgradeAtStartup, startProfile,
+  type ProfileDiagnostics, type StartupError, type StartupResult,
+} from './persistence/profile-startup.js';
+import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
+import { registerProfileSearchIpc } from './ipc/profile-search.js';
+import { registerProfileBackupIpc } from './ipc/profile-backup.js';
+import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
-import { plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
+import { agentScheduling, plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
 import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { appPaths } from './app-paths.js';
+import { localTools, requireMcpNode } from './local-tools/service.js';
+import { safeCliEnvOverlay } from './local-tools/cli-env.js';
+import { setLocalCliEnvProvider } from './local-cli.js';
+import { registerLocalToolsIpc } from './ipc/local-tools.js';
+import { registerOnboardingIpc } from './ipc/onboarding.js';
+import { createOnboardingHost } from './onboarding.js';
+import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveBootstrapUserData } from './app-identity.js';
+import { AppUpdaterService } from './updater/app-updater-service.js';
+import { collectBusyWork, formatBusyWorkBrief } from './updater/busy-work.js';
+import { createElectronUpdaterBackend } from './updater/electron-updater-adapter.js';
+import { describeUpdateContextForStartupRecovery } from './updater/update-attempt-store.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -63,16 +88,40 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
+// ADR-01: the app owns only profiles/ and runtime/ under <userData>. Chromium session data moves
+// into runtime/ too, so nothing a retired build left in <userData> is ever read or rewritten.
+// The root is settled before anything reads userData or takes the single-instance lock, which is keyed by it.
+const bootstrapUserData = resolveBootstrapUserData(app);
+const userDataRoot = bootstrapUserData.userDataRoot;
+if (bootstrapUserData.electronDefault) {
+  discardUnusedDefaultDir(bootstrapUserData.electronDefault, bootstrapUserData.electronDefaultExisted, userDataRoot);
+}
+app.setPath('userData', userDataRoot);
+app.setName(APP_NAME);
+// Matches the AUMID electron-builder gives the installed shortcuts, so Windows attributes notifications to AhaStudio.
+if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId(APP_ID);
+const paths = appPaths(userDataRoot);
+mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
+localTools.configure({ configFile: paths.localTools });
+setLocalCliEnvProvider(getCliEnv);
+app.setPath('sessionData', paths.sessionData);
+const profileRoot = paths.profile;
+let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
+const onboarding = createOnboardingHost({
+  read: () => getSettings().onboarding,
+  write: (record) => updateSettings({ onboarding: record }),
+});
+let platformReady = false;
+
 if (process.platform === 'linux') {
   app.disableHardwareAcceleration();
 }
 
 try {
-  const marker = join(app.getPath('userData'), '.gpu-init-marker');
+  const marker = paths.gpuMarker;
   if (existsSync(marker)) {
     app.disableHardwareAcceleration();
   }
-  mkdirSync(app.getPath('userData'), { recursive: true });
   writeFileSync(marker, String(Date.now()), 'utf8');
   app.once('browser-window-created', () => {
     setTimeout(() => {
@@ -81,39 +130,23 @@ try {
   });
 } catch { /* non-fatal */ }
 
-/** Only report simple user-level defaults; never expose the configuration document or place these hints in launch arguments. */
-function localWorkerDefaults(): Record<string, { model?: string; effort?: string }> {
-  const defaults: Record<string, { model?: string; effort?: string }> = {};
-  function read(path: string): string {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size <= 256 * 1024 ? readFileSync(path, 'utf8') : '';
-  }
-  const option = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9][\w./:-]{0,127}$/.test(value) ? value : undefined;
-  try {
-    const toml = read(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'));
-    const root = toml.split(/^\s*\[/m, 1)[0];
-    defaults.codex = {
-      model: option(/^model\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
-      effort: option(/^model_reasoning_effort\s*=\s*["']([^"']+)["']/m.exec(root)?.[1]),
-    };
-  } catch { /* Missing or unreadable configuration leaves the CLI default unknown. */ }
-  try {
-    const config = JSON.parse(read(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')));
-    defaults.claude = { model: option(config.model), effort: option(config.effortLevel) };
-  } catch { /* The roster is still available without local settings. */ }
-  return defaults;
-}
-
 let mainWindow: BrowserWindow | null = null;
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
 let agentHookServer: AgentHookServer | null = null;
 let disposeAgentIpc: (() => void) | null = null;
+let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
+let disposeLocalTools: (() => void) | null = null;
+let disposeAppUpdate: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
-let stopCodexWorkersOnQuit: (() => Promise<void> | null) | null = null;
-let waitingForCodexShutdown = false;
+let stopPlatform: (() => Promise<void>) | undefined;
+let startup: Promise<void> | undefined;
+let initializationFailure: StartupError | undefined;
+let quitting = false;
+let drained = false;
+let installingUpdate = false;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -195,6 +228,7 @@ let embedded: ReturnType<NonNullable<typeof workbenchFrame>> | undefined;
 const nativeWindow = () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
 
 function liveWorkbench(): ReturnType<IpcContext['liveWindow']> {
+  if (installingUpdate) return null;
   const frame = nativeWindow();
   if (!frame || !embedded) return frame;
   const wc = embedded.view.webContents;
@@ -257,21 +291,196 @@ function createWindow(): void {
 }
 
 const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+if (gotLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-    } else if (app.isReady()) {
+    } else if (platformReady && app.isReady()) {
       createWindow();
     }
   });
+} else {
+  app.quit();
 }
 
-app.whenReady().then(async () => {
-  if (!gotLock) return;
+type StartupChoice = 'retry' | 'create' | 'quit' | 'again';
+
+type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean; title?: string };
+
+/** The last button cancels. Confirmations of a change default to it, so a stray Enter changes nothing. */
+async function askIndex(options: AskOptions) {
+  const cancelId = options.buttons.length - 1;
+  const { response } = await dialog.showMessageBox({
+    type: options.type ?? 'warning', title: options.title ?? 'AhaStudio', message: options.message, detail: options.detail,
+    buttons: options.buttons, defaultId: options.confirm ? cancelId : 0, cancelId, noLink: true,
+  });
+  return response;
+}
+
+async function ask(options: AskOptions) {
+  return options.buttons[await askIndex(options)];
+}
+
+async function exportStartupDiagnostics(diagnostics: ProfileDiagnostics, error?: StartupError) {
+  const picked = await dialog.showOpenDialog({ title: '选择导出位置', properties: ['openDirectory', 'createDirectory'] });
+  if (picked.canceled || !picked.filePaths[0]) return;
+  try {
+    const dir = await exportDiagnostics({ diagnostics, error, destination: picked.filePaths[0],
+      versions: { app: app.getVersion(), electron: process.versions.electron, node: process.versions.node } });
+    shell.showItemInFolder(join(dir, 'diagnostics.json'));
+  } catch (err) {
+    dialog.showErrorBox('导出失败', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function openDataFolder() {
+  const target = [paths.profile, paths.profiles].find(dir => existsSync(dir)) ?? paths.userData;
+  void shell.openPath(target);
+}
+
+/** Lets the person pick a backup generation (this Profile's or any folder) and switches it in. */
+async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Promise<boolean> {
+  const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
+  const orderedBackups = [...diagnostics.backups].sort((a, b) => {
+    if (updateCtx?.backupId && a.id === updateCtx.backupId) return -1;
+    if (updateCtx?.backupId && b.id === updateCtx.backupId) return 1;
+    return b.createdAt - a.createdAt;
+  });
+  const shown = orderedBackups.slice(0, 3);
+  const label = (b: (typeof shown)[number]) => {
+    const prefix = updateCtx?.backupId && b.id === updateCtx.backupId ? '更新前自动备份 · ' : '';
+    return `${prefix}${new Date(b.createdAt).toLocaleString()}${b.complete ? '' : '（不完整）'}`;
+  };
+  const buttons = [...shown.map(label), '选择备份文件夹…', '取消'];
+  // Two generations of the same second share a label: pick by button index, never by text.
+  const index = await askIndex({
+    type: 'question', message: '从备份恢复',
+    detail: (updateCtx ? `${updateCtx.note}\n\n` : '')
+      + (shown.length ? '选择一个备份，或选择其他位置的备份文件夹（包含 manifest.json）。' : '此工作区下没有找到备份。请选择备份文件夹（包含 manifest.json）。')
+      + BACKUP_SCOPE_NOTE,
+    buttons,
+  });
+  let generationDir: string | undefined = shown[index]?.dir;
+  if (index === shown.length) {
+    const picked = await dialog.showOpenDialog({ title: '选择备份文件夹', properties: ['openDirectory'] });
+    generationDir = picked.canceled ? undefined : picked.filePaths[0];
+  }
+  if (!generationDir) return false;
+  let manifest: BackupManifest;
+  try { manifest = await verifyBackup(generationDir); } catch (err) {
+    dialog.showErrorBox('备份无效', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  const confirm = await ask({
+    message: `恢复到 ${new Date(manifest.createdAt).toLocaleString()} 的备份？`,
+    detail: (manifest.complete ? '' : `此备份不完整：${manifest.missing.map(m => m.path).join('、')}。\n`)
+      + '当前工作区目录会原样保留为 default.before-restore-*，不会删除。' + BACKUP_SCOPE_NOTE
+      + '恢复后不会自动重发任何未确认的外部调用，旧的一次性授权需要重新确认。',
+    buttons: [manifest.complete ? '恢复' : '仍然恢复', '取消'], confirm: true,
+  });
+  if (confirm === '取消') return false;
+  try {
+    const result = await restoreAtStartup({ generationDir, profilesRoot: paths.profiles, profileRoot, openProfile, allowIncomplete: !manifest.complete });
+    console.info('[profile] restored backup generation', result.manifest.id, 'previous Profile kept at', result.preservedAs);
+    return true;
+  } catch (err) {
+    dialog.showErrorBox('恢复失败', `${err instanceof Error ? err.message : String(err)}\n当前工作区目录保持不变。`);
+    return false;
+  }
+}
+
+async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 'opened' }>): Promise<StartupChoice> {
+  const restore = '从备份恢复…', exportLabel = '导出诊断与数据库副本…', folder = '打开数据目录', quit = '退出';
+  if (result.kind === 'first-start') {
+    const text = describeStartup('first-start');
+    const create = '新建工作区';
+    const choice = await ask({ type: 'info', title: text.title, message: text.message, detail: text.detail, buttons: [create, restore, quit] });
+    if (choice === create) return 'create';
+    if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
+    return choice === quit ? 'quit' : 'retry';
+  }
+  const text = describeStartup(result.kind === 'newer' ? 'newer' : result.problem);
+  const error = result.kind === 'failed' ? result.error : undefined;
+  const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
+  const updatePrefix = updateCtx ? `${updateCtx.note}\n\n` : '';
+  const detail = error
+    ? `${updatePrefix}${text.detail}\n\n${error.code ? `[${error.code}] ` : ''}${error.message}`
+    : `${updatePrefix}${text.detail}`;
+  const actions = result.kind === 'newer' ? [exportLabel, folder, quit]
+    : result.problem === 'upgrade-failed' ? ['重试升级', '整组回滚到升级前', restore, exportLabel, folder, quit]
+      : ['busy', 'permission', 'disk-full', 'io'].includes(result.problem) ? ['重试', exportLabel, folder, quit]
+        : [restore, '重试', exportLabel, folder, quit];
+  const choice = await ask({ type: result.kind === 'newer' ? 'info' : 'error', message: text.message, detail, buttons: actions });
+  if (choice === quit) return 'quit';
+  if (choice === exportLabel) await exportStartupDiagnostics(result.diagnostics, error);
+  else if (choice === folder) openDataFolder();
+  else if (choice === restore) return await restoreFromBackupAtStartup(result.diagnostics) ? 'retry' : 'again';
+  else if (choice === '整组回滚到升级前') {
+    const confirm = await ask({ message: '把两个数据库整组回滚到升级前？',
+      detail: '会用升级前自动备份的两个数据库替换当前数据库；升级留下的数据库移到 upgrade/failed-* 保留，不会删除。', buttons: ['回滚', '取消'], confirm: true });
+    if (confirm === '回滚') {
+      try {
+        const rolled = await rollbackUpgradeAtStartup(profileRoot, rollbackUpgrade);
+        console.info('[profile] upgrade rolled back', rolled.result);
+        await ask({ type: 'info', message: rolled.notice.message, detail: rolled.notice.detail, buttons: ['退出'] });
+        return rolled.next;
+      } catch (err) {
+        dialog.showErrorBox('回滚失败', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+  return choice === exportLabel || choice === folder ? 'again' : 'retry';
+}
+
+/** Opens the Profile, asking the person how to proceed on first start or any failure. */
+async function openProfileAtStartup() {
+  let create = false;
+  for (;;) {
+    const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
+    if (result.kind === 'opened') {
+      if (result.restored.applied) console.info('[profile] restored backup generation', result.restored.generation, 'previous Profile kept at', result.restored.preservedAs);
+      return { profile: result.profile, created: result.created };
+    }
+    if (quitting) return undefined;
+    const next = await recoverAtStartup(result);
+    if (next === 'quit' || quitting) return undefined;
+    create = next === 'create';
+  }
+}
+
+async function startApp() {
+  const started = await openProfileAtStartup();
+  if (!started) {
+    if (!quitting) app.quit();
+    return;
+  }
+  const { profile } = started;
+  appProfile = profile;
+  if (quitting) return;
+  const db = profile.appState;
+  const memoryRoot = paths.memory;
+  const workspace = await installWorkspaceState(db);
+  if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
+  if (started.created) {
+    // Only a Profile this run created opens the quick start; a failed write just leaves it closed.
+    await onboarding.profileCreated().catch((error) => console.warn('[onboarding] could not record first start:', error));
+  }
+  await initializeMemoryState(db, memoryRoot);
+  const deferred = new Set<string>();
+  const conflicts = await recoverMemory(db, memoryRoot, async (file, missing) => {
+    if (quitting) return false;
+    const choice = await askIndex({
+      message: '记忆文件与上次未完成的写入冲突',
+      detail: `${file}\n${missing ? '文件已不存在。' : '文件已被外部修改。'}保留现状会放弃这次未确认的写入，不会覆盖文件或记录为已应用。继续暂停会在下次启动时再次询问，期间备份会标记为不完整。`,
+      buttons: ['保留现状并恢复写入', '继续暂停'], confirm: true,
+    });
+    if (choice !== 0) deferred.add(file);
+    return !quitting && choice === 0;
+  });
+  if (quitting) return;
+  const changed = conflicts.filter(file => !deferred.has(file));
+  if (changed.length) dialog.showErrorBox('记忆文件再次变化', `以下文件仍暂停写入，下次启动时会再次询问。\n${changed.join('\n')}`);
   registerAppProtocol();
 
   session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
@@ -296,11 +505,11 @@ app.whenReady().then(async () => {
   const agentStatusStore = new AgentStatusStore();
   agentHookServer = new AgentHookServer(agentStatusStore);
   try {
-    agentHookServer.setPaneKeyFile(join(app.getPath('userData'), 'orchestration-pane.key'));
+    agentHookServer.setPaneKeyFile(paths.paneKey);
   } catch (error) {
     console.warn('[orchestration] could not retain pane identities across restarts:', error);
   }
-  agentHookServer.setEndpointFile(join(app.getPath('userData'), 'agent-hook-endpoint.json'));
+  agentHookServer.setEndpointFile(paths.hookEndpoint);
 
   try {
     await agentHookServer.start();
@@ -312,26 +521,34 @@ app.whenReady().then(async () => {
     liveWindow: liveWorkbench,
     getCurrentCwd: () => currentCwd,
     daemon: {
-      dataDir: join(app.getPath('userData'), 'terminal-daemon'),
+      dataDir: paths.terminalDaemon,
       runtimePath: process.execPath,
     },
-    userDataDir: () => app.getPath('userData'),
+    userDataDir: () => paths.runtime,
     agentStatusStore,
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
 
+  const setup = new WorktreeSetup(db, async (message, detail, action) => {
+    const win = nativeWindow();
+    if (!win || installingUpdate) return false;
+    const answer = await dialog.showMessageBox(win, {
+      type: 'warning', message, detail, buttons: ['取消', action], defaultId: 0, cancelId: 0,
+    });
+    return answer.response === 1;
+  });
+  installWorktreeSetup(setup);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
     store: agentStatusStore,
     hookServer: agentHookServer,
     sendInput: shellPtyCtrl.sendInput,
   }).dispose;
+  disposeActivityIpc = registerActivityIpc({ liveWindow: nativeWindow, renderer: liveWorkbench }).dispose;
 
   const { launchCodexPilot } = await import('./orchestration/codex-app-server-pilot.js');
-  const { DriverRegistry, nativeDriverEntries, headlessWorkerCommand } =
+  const { DriverRegistry, nativeDriverEntries } =
     await import('./agent-drivers/driver-registry.js');
-  const { resolveAgentCommand } = await import('./agent-drivers/agent-process.js');
-  const { resolveBinaryFromPath } = await import('./bin-resolve.js');
   const { dispatchCompanionHttpAction } = await import(
     './orchestration/companion-cli-router.js'
   );
@@ -366,21 +583,23 @@ app.whenReady().then(async () => {
       context
     )
   );
-  // Swarm 2.0 (docs/swarm-v2-architecture.md): its own state file, HTTP endpoint and MCP server.
-  const { SwarmStore } = await import('./swarm/swarm-store.js');
-  const { WorkstreamMeshStore } = await import('./workstream/workstream-mesh-store.js');
+  const { RuntimeSwarms } = await import('./workstream/runtime-swarms.js');
   const { SwarmService } = await import('./swarm/swarm-service.js');
   const { swarmControlMount } = await import('./swarm/swarm-http.js');
   const { AgentControlPlaneServer } = await import('./agent-runtime/control-plane.js');
+  const { AgentAdmission } = await import('./agent-runtime/admission.js');
+  const { FileOverlapTracker } = await import('./agent-runtime/file-overlap.js');
   const { AgentTokenTable } = await import('./agent-runtime/token-table.js');
   const { agentMcpEnv } = await import('./agent-runtime/driver-launcher.js');
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
   const controlPlane = new AgentControlPlaneServer();
   const agentTokens = new AgentTokenTable();
-  const { BRAIN_QUERY, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
+  const { MEMORY_READ, MEMORY_WRITE_TOOLS, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
-  const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions } = await import('./swarm/swarm-coordinator.js');
+  const { SwarmCoordinatorWakes, buildSwarmCoordinatorInstructions, buildSwarmLobbyInstructions, reviveCoordinatorWake } = await import('./swarm/swarm-coordinator.js');
+  // Late-bound: the conversation generation recorded with each persisted wake (AgentSessionManager is created further down).
+  let agentSessionGeneration: ((sessionId: string) => string | null) | null = null;
   const { SystemWakeQueue } = await import('./agent-runtime/wake-queue.js');
   // U3: one system-turn wake queue for every coordinating conversation (Orchestrators and Swarm coordinators).
   const systemWakes = new SystemWakeQueue();
@@ -391,14 +610,14 @@ app.whenReady().then(async () => {
     start: (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }) => Promise<{ swarmId: string }>;
   } | null = null;
   const { registerSwarmIpc } = await import('./ipc/swarm.js');
-  // External node cannot read inside app.asar, so the stateless agent MCP server runs from userData.
+  // External node cannot read inside app.asar, so the stateless agent MCP server runs from runtime/.
   const agentMcpServerPath = (() => {
     const source = join(__dirname, 'agent-runtime', 'agent-mcp-server.cjs');
     try {
-      const target = join(app.getPath('userData'), 'agent-runtime', 'agent-mcp-server.cjs');
+      const target = join(paths.agentRuntime, 'agent-mcp-server.cjs');
       const text = readFileSync(source, 'utf8');
       if (!existsSync(target) || readFileSync(target, 'utf8') !== text) {
-        mkdirSync(join(app.getPath('userData'), 'agent-runtime'), { recursive: true });
+        mkdirSync(paths.agentRuntime, { recursive: true });
         writeFileSync(target, text, 'utf8');
       }
       return target;
@@ -407,21 +626,15 @@ app.whenReady().then(async () => {
       return source;
     }
   })();
+  const mcpServerReady = () => existsSync(agentMcpServerPath);
   const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
-  let swarmCliCache: { at: number; clis: string[] } | null = null;
-  const swarmAvailableClis = (): string[] => {
-    if (swarmCliCache && Date.now() - swarmCliCache.at < 30_000) return swarmCliCache.clis;
-    const clis = SWARM_CLIS.filter((cli) => resolveAgentCommand(cli === 'codex' ? 'codex' : headlessWorkerCommand(cli)) !== null);
-    swarmCliCache = { at: Date.now(), clis };
-    return clis;
-  };
+  // Same answer as settings and the launch menus: the CLI can start as a desktop process.
+  const swarmAvailableClis = (): string[] => SWARM_CLIS.filter((cli) => localTools.get(cli).launch !== null);
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
   const swarmTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
   let swarmWakes: InstanceType<typeof SwarmCoordinatorWakes> | null = null;
 
-  // Workstreams platform (docs/workstreams-plan-a-architecture.md, W2a): its own `<userData>/workstreams/`
-  // store, loopback endpoint and stateless MCP server. `workstreamsEnabled: false` keeps plain S2.
-  const workstreamsEnabled = swarmSettings().workstreamsEnabled !== false;
+  // One runtime.db for conversations, Workstreams and both Swarm coordination modes.
   const { WorkstreamStore } = await import('./workstream/workstream-store.js');
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
   const { workstreamControlMount } = await import('./workstream/workstream-http.js');
@@ -429,9 +642,8 @@ app.whenReady().then(async () => {
   const {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
-  const { registerDisabledWorkstreamIpc, registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
   const {
-    resolveAgentSessionStorageFiles,
     shutdownAgentPlatform,
     WorkstreamSessionSync,
   } = await import('./workstream/workstream-session-sync.js');
@@ -440,22 +652,100 @@ app.whenReady().then(async () => {
   let workstreamSessions: {
     turn: (sessionId: string) => { origin: 'person' | 'system'; startedAt: number; prompt: string } | null;
     wake: (sessionId: string, prompt: string) => Promise<import('./orchestration/agent-session-driver.js').TurnDelivery>;
+    prepare: (sessionId: string, signal: AbortSignal) => Promise<import('./agent-runtime/wake-queue.js').WakePrepareResult>;
     busy: (sessionId: string) => boolean;
     maintenance: import('./workstream/workstream-rollover.js').RolloverSessionPort;
   } | null = null;
   const workstreamTimelineListeners = new Set<(change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => void>();
-  const workstreamStore = workstreamsEnabled ? WorkstreamStore.forUserDataDir(() => app.getPath('userData')) : null;
-  try {
-    for (const notice of workstreamStore?.load() ?? []) console.warn('[workstream]', notice);
-  } catch (error) {
-    console.warn('[workstream] failed to load Workstreams:', error);
+  const workstreamStore = new WorkstreamStore({ db: profile.orchestration, rootDir: () => profileRoot });
+  // P4: crash reconciliation of receipts, wakes and the outbox runs before any record is loaded into memory.
+  const { RuntimeDeliveryLedger } = await import('./workstream/runtime-delivery-ledger.js');
+  const deliveryLedger = new RuntimeDeliveryLedger(workstreamStore);
+  const deliveryReport = await deliveryLedger.recover();
+  if (deliveryReport.restored || deliveryReport.wakes.unknown.length || deliveryReport.outbox.unknown.length || deliveryReport.outbox.cancelled.length) {
+    console.info('[delivery] recovery', JSON.stringify(deliveryReport));
   }
+  systemWakes.attachJournal(deliveryLedger.wakeJournal());
+  const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
+    .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
+  await workstreamStore.load({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
   // Both services are constructed before their shared session resolver. Delivery starts after wiring.
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
-  const workstreamService = workstreamStore ? new WorkstreamService({
+  // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
+  const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
+  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }] = await Promise.all([
+    import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
+    import('./project-brain/memory-turn-end.js'),
+  ]);
+  let memoryTurnSince: (key: string) => number | null = () => null;
+  const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets(), turnSince: (key) => memoryTurnSince(key) });
+  const memoryProjects = await MemoryProjects.open(db);
+  let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
+  const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
+  let notifyMemoryChanged: (key?: string) => void = () => {};
+  const memoryTurnEnd = new MemoryTurnEnd({
+    memory: autoMemory,
+    keyOf: (sessionId) => memorySync.cachedKey(sessionId),
+    versionAtStart: (sessionId, key) => memorySync.versionAtStart(sessionId, key),
+    selfChanged: (sessionId, key, change) => memorySync.selfChanged(sessionId, key, change),
+    changed: (key) => notifyMemoryChanged(key),
+    noted: (sessionId, turnKey, note) => agentSessions.noteMemoryUpdate(sessionId, note, turnKey),
+    secrets: () => agentTokens.redactionSecrets(),
+  });
+  // P2: every conversation and sub-agent timeline lives in runtime.db; no session JSON is read or written.
+  const { TimelineJournal, DurableTimelines } = await import('./agent-runtime/timeline-journal.js');
+  const { attachmentKey } = await import('./agent-runtime/attachment-gc.js');
+  const sessionHistory = profile.history;
+  // A turn still running in storage can never finish now: it is marked interrupted before anything reads it.
+  await sessionHistory.recoverHistory({ now: Date.now() });
+  let stoppingAgents = false;
+  const timelineJournal = new TimelineJournal({
+    port: sessionHistory,
+    onPressure: paused => { if (!stoppingAgents) setAgentOutputPaused(paused); },
+  });
+  const [directSessionRows, workstreamAgentRows, swarmMemberRows] = await Promise.all([
+    sessionHistory.historySessions({ kind: 'direct' }),
+    sessionHistory.historySessions({ kind: 'workstream-agent', includeClosed: true }),
+    sessionHistory.historySessions({ kind: 'swarm-member', includeClosed: true }),
+  ]);
+  const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
+  const attachmentsRoot = paths.attachments;
+  // One admission table and one changed-file table for every sub-agent, Workstream or Swarm.
+  const agentAdmission = new AgentAdmission({
+    limits: () => {
+      const scheduling = agentScheduling(swarmSettings());
+      return { maxRunning: scheduling.maxRunningAgents, maxRunningPerCli: scheduling.maxRunningAgentsPerCli };
+    },
+  });
+  const agentOverlaps = new FileOverlapTracker();
+  const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
+  const workstreamService = new WorkstreamService({
+    admission: agentAdmission,
+    overlaps: agentOverlaps,
+    stallWarningMs: agentStallWarningMs,
+    assertDeletable: id => {
+      if (ensuringOrchestrator.has(id) || agentSessions.list().some(s => s.workstreamId === id && s.sessionRole !== 'orchestrator')) {
+        throw new Error('请先关闭工作流中的普通会话，并等待协调器启动完成。');
+      }
+    },
+    closeOrchestrators: async id => {
+      // A closed transport can leave a resident session and an unconfirmed process.
+      for (const session of agentSessions.list()) {
+        if (session.workstreamId === id && session.sessionRole === 'orchestrator') {
+          await agentSessions.close(session.id, { requireExit: true });
+        }
+      }
+    },
+    drainTimelines: async (id) => {
+      await timelineJournal.flush();
+      subAgentTimelines.detachWorkstream(id);
+    },
     brainPrompt,
+    timelineHistory: subAgentTimelines,
     store: workstreamStore,
     wakeQueue: systemWakes,
+    outbox: deliveryLedger.outbox(),
+    orchestratorWakeGeneration: (_workstreamId, sessionId) => (sessionId ? agentSessionGeneration?.(sessionId) ?? null : null),
     endpointUrl: () => (controlPlane.listening ? controlPlane.url('workstream') : ''),
     tokens: agentTokens.scope('workstream'),
     // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
@@ -464,16 +754,32 @@ app.whenReady().then(async () => {
     deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    prepareOrchestratorWake: async ({ sessionId, signal }) => (workstreamSessions
+      ? workstreamSessions.prepare(sessionId, signal)
+      : { ready: false, reason: 'Orchestrator 会话尚未就绪' }),
+    launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode }), { propose: true }),
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
-  }) : null;
-  const defaultOrchestratorCli = () => ['codex', 'claude', ...swarmAvailableClis()]
-    .find((cli) => swarmAvailableClis().includes(cli) && canServeAsOrchestrator(cli)) ?? 'codex';
+  });
+  // Install a partial shutdown as soon as a service exists. A failed startup can
+  // spend time in recovery dialogs and must not leave timers or writers running.
+  const partial: Parameters<typeof shutdownAgentPlatform>[0] = {
+    workstream: { service: workstreamService, store: workstreamStore }, endpoint: controlPlane,
+  };
+  let stopPartialSessions: (() => Promise<void>) | undefined;
+  stopPlatform = async () => {
+    stoppingAgents = true;
+    setAgentOutputPaused(false);
+    swarmWakes?.dispose();
+    systemWakes.close();
+    await Promise.allSettled([stopPartialSessions?.(), shutdownAgentPlatform(partial)]);
+    await timelineJournal.close();
+  };
+  await workstreamService.recoverSpace();
   const orchestrationToggleDefaults = () => {
     const settings = swarmSettings();
     return { autoTeamForComplexTasks: settings.swarmAutoTeam !== false, autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
@@ -488,7 +794,6 @@ app.whenReady().then(async () => {
   };
   // swarmAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
   const syncWorkstreamAutonomy = () => {
-    if (!workstreamStore) return;
     const wanted = orchestrationToggleDefaults();
     for (const ws of workstreamStore.listWorkstreams()) {
       if (workstreamStore.isWorkstreamReadOnly(ws.id)) continue;
@@ -505,26 +810,20 @@ app.whenReady().then(async () => {
       // A Swarm nested in a Workstream wakes its Orchestrator only through the unified wake queue,
       // so the plain-chat coordinator bridge never gets it (no double wake).
       swarmWakes?.notify(swarmId);
-      for (const listener of swarmChangeListeners) listener(swarmId, reason);
+      // Let the current synchronous mutation stage all its edits before publishing to IPC.
+      queueMicrotask(() => {
+        void workstreamStore.flushDurable().then(() => {
+          for (const listener of swarmChangeListeners) listener(swarmId, reason);
+        }).catch(error => console.warn('[swarm] change publication failed:', error));
+      });
     },
     onMemberTimeline: (change: import('./orchestration/worker-timeline.js').WorkerTimelineChange) => {
       for (const listener of swarmTimelineListeners) listener(change);
     },
     coordinatorTurn: (sessionId: string) => swarmSessionHost?.turn(sessionId) ?? null,
   };
-  // With Workstreams on, every Swarm belongs to a Workstream: its session is a record in that Workstream,
-  // members are its agents and posts its board events (P2). The legacy `<userData>/swarm-state.json` is
-  // imported read-only once and never written again; with Workstreams off it stays the only state file.
-  const legacySwarmFile = () => join(app.getPath('userData'), 'swarm-state.json');
-  try {
-    // D1: the built-in 「未分类 Workstream」 always exists and hosts quick and migrated conversations (and their Swarms).
-    if (workstreamStore && !workstreamStore.isReadOnly()) workstreamStore.ensureUncategorizedWorkstream({ orchestratorCwd: app.getPath('home'), cliId: defaultOrchestratorCli() });
-  } catch (error) {
-    console.warn('[workstream] could not prepare the default Workstream:', error);
-  }
   let swarmOwnerSessions: ((sessionId: string) => string | null) | null = null;
-  const swarmStore: import('./swarm/swarm-store.js').SwarmRepository = workstreamStore
-    ? new WorkstreamMeshStore({
+  const swarmStore = new RuntimeSwarms({
       store: workstreamStore,
       ownerFor: (session) => {
         const nested = workstreamStore.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id));
@@ -533,38 +832,54 @@ app.whenReady().then(async () => {
         return owner && workstreamStore.getWorkstream(owner) ? owner : workstreamStore.getDefaultWorkstreamId();
       },
       taskForSwarm: (workstreamId, swarmId) => workstreamService?.tasks.listTasks(workstreamId).find((t) => t.swarmSessionId === swarmId) ?? null,
-      legacyFile: legacySwarmFile,
-    })
-    : new SwarmStore(legacySwarmFile);
-  try {
-    const notice = swarmStore.load();
-    if (notice) console.warn('[swarm]', notice);
-  } catch (error) {
-    console.warn('[swarm] failed to load Swarm state:', error);
-  }
+  });
+  await swarmStore.hydrate();
   const swarmService = new SwarmService({
     brainPrompt,
+    outbox: deliveryLedger.outbox(),
     store: swarmStore,
-    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: app.getPath('userData'), mcpServerPath: agentMcpServerPath, nodePath: resolveBinaryFromPath('node') ?? 'node' })),
+    launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode })),
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
-    ...(workstreamService ? workstreamService.swarmHooks(swarmDownstream) : swarmDownstream),
+    ...workstreamService.swarmHooks(swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
       return swarmSessionHost.start(sessionId, input);
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
+    admission: agentAdmission,
+    overlaps: agentOverlaps,
+    history: subAgentTimelines,
+    historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
+  partial.swarm = swarmService;
+  partial.swarmStore = swarmStore;
   const brainDeps: import('./project-brain-host.js').BrainHostDeps = {
-    root: join(app.getPath('userData'), 'project-brain'), sessions: { list: () => agentSessions.list() },
+    root: memoryRoot, sessions: { list: () => agentSessions.list() },
     swarm: swarmStore, secrets: () => agentTokens.redactionSecrets(),
   };
-  const brain = createBrainMcp(brainDeps, workstreamService ?? undefined);
+  const memoryContext = (await import('./project-brain-host.js')).brainContext(brainDeps, workstreamService ?? undefined);
+  memoryCwdOf = (target) => memoryContext.resolve(target).cwd;
+  const brain = createBrainMcp({
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, sync: memorySync, enabled: memoryEnabled,
+    ownerWords: (sessionId) => {
+      const turn = agentSessions.activeTurnOrigin(sessionId);
+      return turn?.origin === 'person' ? turn.prompt : undefined;
+    },
+    noted: (sessionId, note) => agentSessions.noteMemoryUpdate(sessionId, note),
+    changed: (key) => notifyMemoryChanged(key),
+  }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
   brainPrompt.reset = brain.prompt.reset;
+  brainPrompt.prepare = brain.prompt.prepare;
+  // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
+  controlPlane.useReceipts(deliveryLedger.receipts());
   controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
-  if (workstreamService) controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
+  controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
+  // Plain conversations get project memory on its own plane, without any coordination tools.
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'));
+  controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
     await controlPlane.listen();
@@ -573,41 +888,43 @@ app.whenReady().then(async () => {
   } catch (error) {
     console.warn('[agent-runtime] failed to start the agent control-plane endpoint:', error);
   }
-  if (workstreamService && workstreamStore) {
-    workstreamService.attachSwarm(swarmService);
-    try {
-      syncWorkstreamAutonomy();
-    } catch (error) {
-      console.warn('[workstream] could not sync Workstream autonomy:', error);
-    }
-  }
+  workstreamService.attachSwarm(swarmService);
+  syncWorkstreamAutonomy();
+  await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
-    const node = resolveBinaryFromPath('node');
-    if (!node || !workstreamService) throw new Error('Workstream MCP Server needs node on PATH');
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
+    const node = requireMcpNode();
+    if (!workstreamService) throw new Error('Workstream 服务尚未就绪');
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
   const swarmCoordinatorMcp = (sessionId: string) => {
-    const node = resolveBinaryFromPath('node');
-    if (!node) throw new Error('Swarm MCP Server needs node on PATH');
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
+    const node = requireMcpNode();
     const credentials = swarmService.sessionCredentials(sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, BRAIN_QUERY], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
-  const swarmIdleSweep = setInterval(() => {
-    void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
-  }, 60_000);
-  swarmIdleSweep.unref?.();
-  let cachedCodexModels = (): string[] => [];
+  const brainOnlyMcp = (sessionId: string) => {
+    if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
+    const node = requireMcpNode();
+    const credentials = brainPlane.credentials(sessionId);
+    return {
+      serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
+      env: agentMcpEnv(credentials),
+      // Memory is optional: a missing tool never blocks a plain conversation.
+      requiredTool: null, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+    };
+  };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
   const { registerAgentSessionsIpc } = await import('./ipc/agent-sessions.js');
   const { driverCapabilities } = await import('./agent-drivers/driver-capabilities.js');
@@ -615,16 +932,21 @@ app.whenReady().then(async () => {
   const driverRegistry = new DriverRegistry([
     {
       id: 'codex', label: 'Codex', command: 'codex', capabilities: driverCapabilities('codex'),
-      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId }) => {
+      launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp, env }) => {
+        const userEnv = env && Object.keys(env).length ? { env } : {};
         if (workstreamId) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
-          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (swarmId || swarmLobby) {
-          const { serverPath, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
-          return launchCodexPilot({ cwd, events, mcp: { serverPath, env, requiredTool, approvedTools, secrets } });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
-        return launchCodexPilot({ cwd, events });
+        if (brainMcp) {
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets, optional: true } });
+        }
+        return launchCodexPilot({ cwd, events, ...userEnv });
       },
     },
     ...nativeDriverEntries({
@@ -637,6 +959,10 @@ app.whenReady().then(async () => {
           const { command, args, env, requiredTool, approvedTools, secrets } = swarmCoordinatorMcp(sessionId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
+        if (options?.brainMcp) {
+          const { command, args, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return { command, args, env, requiredTool, approvedTools, secrets };
+        }
         throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
       },
     }),
@@ -647,16 +973,19 @@ app.whenReady().then(async () => {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   };
-  const sessionStorage = resolveAgentSessionStorageFiles({ userDataDir: app.getPath('userData'), workstreamsEnabled });
-  if (sessionStorage.ensureWorkstreamsDir) mkdirSync(join(app.getPath('userData'), 'workstreams'), { recursive: true });
   const agentSessions = new AgentSessionManager({
     brainPrompt,
-    launch: (sessionId, cwd, events, options) => driverRegistry.launch(sessionId, cwd, events, options),
+    launch: (sessionId, cwd, events, options) => {
+      const cliEnv = options.executionScope === 'direct' ? safeCliEnvOverlay(getCliEnv(normalizeDriverId(options.provider))) : undefined;
+      const merged = cliEnv && Object.keys(cliEnv).length ? { ...options, env: cliEnv } : options;
+      return driverRegistry.launch(sessionId, cwd, events, merged);
+    },
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
       buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
+    onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
       if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
@@ -682,20 +1011,48 @@ app.whenReady().then(async () => {
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
-    swarmLobby: () => swarmEndpointReady && Boolean(resolveBinaryFromPath('node')) && plainConversationAutoTeam(swarmSettings()),
+    swarmLobby: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
-    // D1 / I10: with Workstreams the sessions live in their own file; the pre-Workstream
-    // agent-sessions.json is imported read-only once and never written again.
-    storageFile: () => sessionStorage.storageFile,
-    ...(sessionStorage.legacyStorageFile ? { legacyStorageFile: () => sessionStorage.legacyStorageFile! } : {}),
-    workstreamsEnabled: () => workstreamsEnabled,
-    defaultWorkstreamId: () => workstreamStore?.getActiveWorkstreamId() ?? workstreamStore?.getDefaultWorkstreamId() ?? null,
+    // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
+    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
+    modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
+    history: {
+      journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
+      attachmentKey: (path) => attachmentKey(attachmentsRoot, path),
+    },
+    flushOrchestration: async (id, dispatchOrchestrator) => {
+      await workstreamStore.flushWorkstreamDurable(id);
+      const ws = workstreamStore.getWorkstream(id);
+      if (!ws || workstreamService.isDeleting(id)) throw new Error('工作流正在删除。');
+      if (dispatchOrchestrator) {
+        const agent = workstreamStore.getAgent(id, ws.orchestratorAgentId);
+        if (agent?.lastOutcomeUnknown || agent?.status !== 'running') throw new Error('协调器未就绪或上轮结果未知，请先核对。');
+      }
+    },
+    defaultWorkstreamId: () => workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId(),
+    // A turn that edited its memory file with its own tools gets the record's turn end (put back, keep out, attribute).
+    // Returned so the session's next turn reads memory only after it (bounded).
+    onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
+  agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
+  stopPartialSessions = () => agentSessions.dispose();
+  // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
+  memoryTurnSince = (key) => {
+    let since: number | null = null;
+    for (const info of agentSessions.list()) {
+      if (info.status !== 'running' && info.status !== 'starting') continue;
+      if (key !== USER_MEMORY_KEY && memorySync.cachedKey(info.id) !== key) continue;
+      const at = agentSessions.activeTurnOrigin(info.id)?.startedAt;
+      if (at !== undefined && (since === null || at < since)) since = at;
+    }
+    return since;
+  };
   // A new plain-conversation Swarm belongs to the Workstream of the conversation that coordinates it.
   swarmOwnerSessions = (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.workstreamId ?? null;
   workstreamSessions = {
     turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSession(sessionId, prompt),
+    prepare: (sessionId, signal) => agentSessions.prepareWake(sessionId, signal),
     busy: (sessionId) => agentSessions.sessionBusy(sessionId),
     maintenance: {
       sessionFor: (workstreamId) => orchestratorSessionFor(workstreamId),
@@ -719,10 +1076,28 @@ app.whenReady().then(async () => {
       if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
     }
   }
+  // D7.1 restart reconciliation of write-ahead Git records (read-only snapshots are skipped inside).
+  const deliveryReady = (async () => {
+    try {
+      if (workstreamService) {
+        for (const item of await workstreamService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[workstream] Git delivery recovery', item);
+      }
+      for (const item of await swarmService.recoverGitDelivery()) if (item.outcome !== 'none') console.info('[swarm] Git delivery recovery', item);
+    } catch (error) {
+      console.warn('[git-delivery] restart reconciliation failed:', error);
+    }
+    // P4: verifiable intents (Shared Space, Git WAL) of an older run that their owners could not settle stay for review.
+    try {
+      const swept = await deliveryLedger.sweep();
+      if (swept.unknown.length) console.warn('[delivery] unverified side effects need review:', swept.unknown);
+    } catch (error) {
+      console.warn('[delivery] sweep failed:', error);
+    }
+  })();
   /** I10: a session or Swarm owned by a newer-version (read-only) Workstream takes no writes or side effects. */
   const readOnlyRefusal = (workstreamId: string | null | undefined) => {
-    if (workstreamId && workstreamService?.store.isWorkstreamReadOnly(workstreamId)) {
-      throw new Error('这个会话所属的 Workstream 快照来自更新版本，只能查看，不能发送或启动进程。');
+    if (workstreamId && (workstreamService.isDeleting(workstreamId) || workstreamStore.isWorkstreamReadOnly(workstreamId))) {
+      throw new Error('工作流正在删除或不可写，不能发送或启动进程。');
     }
   };
   const assertSessionWritable = (sessionId: string | null) => {
@@ -736,6 +1111,7 @@ app.whenReady().then(async () => {
   let agentSessionsIpcRef: { checkAttachments: (sessionId: string, attachments: readonly import('./orchestration/agent-session-driver.js').AgentTurnAttachment[]) => Promise<void> } | null = null;
   const ensuringOrchestrator = new Map<string, Promise<string>>();
   const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
+    readOnlyRefusal(workstreamId);
     const existing = orchestratorSessionFor(workstreamId);
     if (existing) return Promise.resolve(existing);
     const inFlight = ensuringOrchestrator.get(workstreamId);
@@ -746,7 +1122,7 @@ app.whenReady().then(async () => {
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
       workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
-      const info = await agentSessions.create({
+      const info = await agentSessions.createReady({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
@@ -763,9 +1139,16 @@ app.whenReady().then(async () => {
     queue: systemWakes,
     isIdle: (sessionId) => agentSessions.swarmCoordinatorIdle(sessionId),
     wake: (sessionId, prompt) => agentSessions.wakeSwarm(sessionId, prompt),
+    generation: (sessionId) => agentSessions.wakeGeneration(sessionId),
     // A Swarm nested in a Workstream wakes its Orchestrator under the Workstream's key (no double wake).
     isNested: (swarmId) => Boolean(workstreamService?.bridge.workstreamForSwarm(swarmId)),
   });
+  // Persisted wakes never handed over before the last exit go back into the queue (callbacks re-attached),
+  // only now that every wake target (Orchestrator sessions, Swarm coordinators) is wired and rebound: a
+  // restored P0 wake that found no target would wait for an idle signal that may never come.
+  systemWakes.addReviver((_key, event) => reviveCoordinatorWake(swarmService, event));
+  const restoredWakes = systemWakes.restore(await deliveryLedger.pendingWakes());
+  if (restoredWakes) console.info(`[delivery] ${restoredWakes} queued system wake(s) restored`);
   /** Creates a Swarm for a main conversation and binds the conversation as its coordinator. */
   const createBoundSwarm = async (sessionId: string, input: { mode: 'swarm' | 'teamwork'; objective: string; title?: string }, opts: { midTurn: boolean }) => {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
@@ -819,13 +1202,12 @@ app.whenReady().then(async () => {
       return () => swarmChangeListeners.delete(listener);
     },
   });
-  if (workstreamService) ipcCtx.workstreamService = workstreamService;
-  const workstreamIpc = workstreamService ? registerWorkstreamIpc(ipcCtx, {
+  ipcCtx.workstreamService = workstreamService;
+  const workstreamIpc = registerWorkstreamIpc(ipcCtx, {
     service: workstreamService,
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
     ensureOrchestratorSession,
-    closeOrchestratorSession: (sessionId) => agentSessions.close(sessionId),
     checkAttachments: (sessionId, attachments) => {
       if (!agentSessionsIpcRef) throw new Error('附件校验尚未就绪');
       return agentSessionsIpcRef.checkAttachments(sessionId, attachments);
@@ -836,7 +1218,7 @@ app.whenReady().then(async () => {
       return { accepted: true, queued: res.queued };
     },
     interruptOrchestrator: (sessionId) => agentSessions.interrupt(sessionId),
-    orchestratorTimeline: (sessionId) => agentSessions.getTimeline(sessionId),
+    orchestratorTimeline: (sessionId) => agentSessions.timeline(sessionId),
     onAgentTimeline: (listener) => {
       workstreamTimelineListeners.add(listener);
       return () => workstreamTimelineListeners.delete(listener);
@@ -854,33 +1236,37 @@ app.whenReady().then(async () => {
       });
       if (!res.ok) console.warn('[workstream] could not tell the Orchestrator about the new Swarm:', res.error);
     },
-  }) : registerDisabledWorkstreamIpc(ipcCtx);
-  const workstreamSessionSync = workstreamService ? new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id)) : null;
+  });
+  const workstreamSessionSync = new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id));
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
-    workstreamSessionSync?.onSessionsChanged(sessions);
+    workstreamSessionSync.onSessionsChanged(sessions);
     for (const info of sessions) {
       // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
-      if (workstreamSessionSync && info.sessionRole === 'orchestrator' && info.workstreamId) continue;
+      if (info.sessionRole === 'orchestrator' && info.workstreamId) continue;
       if (!info.swarmId || !swarmService.store.getSession(info.swarmId)) continue;
       // Members follow what the coordinator really runs; a pick that has not landed counts as ask.
       swarmService.setMemberCeiling(info.swarmId, snapshotRunningPermission(info));
     }
   });
-  workstreamSessionSync?.onSessionsChanged(agentSessions.list());
+  workstreamSessionSync.onSessionsChanged(agentSessions.list());
+  await workstreamStore.flushDurable();
+  await deliveryReady;
+  if (swarmEndpointReady) workstreamService.runner.resumePendingMessages();
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},
     onRequest: async () => ({ decision: 'decline' as const }),
   };
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
-  const codexCatalog = new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
-  cachedCodexModels = () => codexCatalog.cachedModelIds();
+  const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
+  const codexCatalog = createCodexCatalog();
+  const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
-    runtimeCwd: () => resolveRuntimeCwd(getDefaultWorkspaceStateStore(() => app.getPath('userData')), app.getPath('home')),
+    runtimeCwd: () => resolveRuntimeCwd(workspace, app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
       return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));
     },
@@ -888,7 +1274,9 @@ app.whenReady().then(async () => {
       const file = join(process.env.CODEX_HOME || join(app.getPath('home'), '.codex'), 'config.toml');
       shell.showItemInFolder(file);
     },
-    attachmentsDir: () => join(app.getPath('userData'), 'agent-session-attachments'),
+    attachmentsDir: () => attachmentsRoot,
+    attachmentClaims: sessionHistory,
+    history: subAgentTimelines,
     assertWritable: assertSessionWritable,
     terminal: {
       // Main opens the pane with the resume arguments it built, so the renderer never supplies argv.
@@ -900,21 +1288,243 @@ app.whenReady().then(async () => {
     },
   });
   agentSessionsIpcRef = agentSessionsIpc;
-  const [{ BrainProjects }, { registerBrainIpc }] = await Promise.all([
-    import('./project-brain/projects.js'),
+  const [
+    { registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP },
+    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose }, { MemorySalvage }, { hostOwnerNames },
+  ] = await Promise.all([
     import('./ipc/project-brain.js'),
+    import('./project-brain/tidy-up-runner.js'),
+    import('./project-brain/tidy-up-chats.js'),
+    import('./memory-tidy-up-cli.js'),
+    import('./orchestration/orchestration-settings.js'),
+    import('./project-brain/memory-watcher.js'),
+    import('./project-brain/memory-journal.js'),
+    import('./memory-journal-host.js'),
+    import('./project-brain/memory-salvage-store.js'),
+    import('./project-brain/memory-owner-names.js'),
   ]);
-  const brainProjects = new BrainProjects(join(app.getPath('userData'), 'project-brain'), {
+  const sendMemory = (channel: string, payload: unknown) => {
+    const win = ipcCtx.liveWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+  };
+  // Outside edits (the person's editor) reach History and the panel at once, not at the next turn.
+  const memoryWatcher = new MemoryWatcher({
+    memory: autoMemory,
+    userKey: USER_MEMORY_KEY,
+    keys: () => (memoryEnabled() ? [USER_MEMORY_KEY, ...memoryProjects.list().map((p) => p.projectId)] : []),
+    changed: (key) => notifyMemoryChanged(key),
+  });
+  notifyMemoryChanged = (key) => {
+    sendMemory('memory:changed', { ...(key ? { key } : {}) });
+    // A memory written for the first time has a folder to watch now.
+    memoryWatcher.refresh();
+  };
+  memoryWatcher.refresh();
+  // One journal line per closed task (or task-less completed Swarm), in its repository's memory.
+  const memoryJournal = new MemoryJournal({
+    fs: autoMemory.fs,
+    database: db,
+    memoryOf: async (cwd) => {
+      if (!memoryEnabled()) return null;
+      const key = await memoryProjects.bind(cwd).catch(() => null);
+      if (!key) return null;
+      await autoMemory.ensure(key);
+      return { key, folder: autoMemory.paths(key).folder };
+    },
+    changed: (key) => notifyMemoryChanged(key),
+  });
+  const swarmHasTask = (swarmId: string) => Boolean(workstreamService && workstreamStore?.listWorkstreams()
+    .some((ws) => workstreamService.tasks.listTasks(ws.id, { includeDeleted: true }).some((task) => task.swarmSessionId === swarmId)));
+  const swarmJournalClose = (session: import('./swarm/swarm-types.js').SwarmSession) =>
+    (session.phase === 'completed' && !swarmHasTask(session.id) ? swarmSessionClose(session) : null);
+  const offJournalTasks = workstreamStore && workstreamService ? workstreamStore.onChanged((workstreamId, reason, entityId) => {
+    if ((reason !== 'task:updated' && reason !== 'task:created') || !entityId) return;
+    const ws = workstreamStore.getWorkstream(workstreamId);
+    const task = ws ? workstreamService.tasks.readTask(workstreamId, entityId) : null;
+    const close = ws && task ? workstreamTaskClose(ws, task) : null;
+    if (close) void memoryJournal.note(close);
+  }) : () => {};
+  const journalSwarmChange = (swarmId: string) => {
+    const session = swarmStore.getSession(swarmId);
+    const close = session ? swarmJournalClose(session) : null;
+    if (close) void memoryJournal.note(close);
+  };
+  swarmChangeListeners.add(journalSwarmChange);
+  try {
+    const closes = [
+      ...(workstreamStore && workstreamService ? workstreamStore.listWorkstreams().flatMap((ws) => workstreamService.tasks.listTasks(ws.id)
+        .flatMap((task) => workstreamTaskClose(ws, task) ?? [])) : []),
+      ...swarmStore.listSessions().flatMap((session) => swarmJournalClose(session) ?? []),
+    ];
+    void memoryJournal.catchUp(closes);
+  } catch (error) {
+    console.warn('[memory] journal catch-up skipped:', error);
+  }
+  // Never in a sleeping machine: a run cut short by sleep is recorded as missed and tried again.
+  let machineAwake = true;
+  let lastSuspendAt = 0;
+  powerMonitor.on('suspend', () => { machineAwake = false; lastSuspendAt = Date.now(); });
+  powerMonitor.on('resume', () => { machineAwake = true; });
+  // A project is busy while any conversation or Workstream agent working in one of its checkouts runs a turn.
+  const memoryProjectBusy = async (key: string) => {
+    const cwds = new Set(agentSessions.list().filter((s) => s.status === 'running' || s.status === 'starting').map((s) => s.cwd));
+    for (const ws of workstreamService?.store.listWorkstreams() ?? []) {
+      if (ws.status === 'archived') continue;
+      for (const agent of workstreamService!.store.listAgents(ws.id)) {
+        if (agent.status === 'running') cwds.add(agent.worktreePath ?? agent.cwd);
+      }
+    }
+    // With Workstreams off, Swarm members live only in the Swarm store (with them on, these are the agents above).
+    for (const session of swarmStore.listSessions()) {
+      for (const member of swarmStore.listMembers(session.id)) {
+        if (member.state === 'working') cwds.add(member.worktreePath ?? member.cwd);
+      }
+    }
+    for (const cwd of cwds) if (await memoryProjects.bind(cwd, false).catch(() => null) === key) return true;
+    return false;
+  };
+  const tidyUpSetting = () => {
+    const stored = swarmSettings().memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP;
+    return { on: memoryEnabled() && stored.on, every: stored.every, at: stored.at };
+  };
+  const memorySalvage = new MemorySalvage({
+    memory: autoMemory,
+    ownerNames: hostOwnerNames,
+    changed: (key) => notifyMemoryChanged(key),
     secrets: () => agentTokens.redactionSecrets(),
   });
-  const disposeBrain = registerBrainIpc(ipcCtx, { ...brainDeps, projects: brainProjects }, () => brain.reader.invalidate(),
-    change => {
-      brain.reader.corrections.invalidate(change);
-      agentSessions.invalidateBrainQuotes(change);
+  const memoryProjectKeys = () => memoryProjects.list().map((p) => p.projectId).filter((key) => existsSync(autoMemory.paths(key).file));
+  const memoryTidyUp = new TidyUpRunner({
+    memory: autoMemory,
+    projects: memoryProjectKeys,
+    salvage: memorySalvage,
+    setting: tidyUpSetting,
+    chats: (key, since) => tidyUpChats({
+      sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
+    }, key, since),
+    run: async (prompt, signal) => {
+      const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);
+      if (!cli) throw new Error('需要安装 Codex、Claude Code 或 Pi');
+      return runToollessTurn({ cli, prompt, signal });
+    },
+    awake: () => machineAwake,
+    sleptSince: (at) => lastSuspendAt >= at,
+    busy: memoryProjectBusy,
+    changed: (key) => notifyMemoryChanged(key),
+    applied: (key, summary) => sendMemory('memory:tidied', { key, at: summary.at, rowId: summary.rowId }),
+  });
+  const memoryTidyTimer = setInterval(() => {
+    void memoryTidyUp.tick().catch(error => console.warn('[memory] tick failed', error));
+    if (memoryEnabled()) void memorySalvage.tick(memoryProjectKeys()).catch(error => console.warn('[memory] salvage tick failed', error));
+    memoryWatcher.refresh();
+  }, 60_000);
+  memoryTidyTimer.unref?.();
+  let tidyWasOn = tidyUpSetting().on;
+  const offMemorySettings = onOrchestrationSettingsChanged(() => {
+    const on = tidyUpSetting().on;
+    // Turning the schedule back on lifts the automatic stop after repeated failures.
+    if (on && !tidyWasOn) for (const { projectId } of memoryProjects.list()) {
+      void memoryTidyUp.resume(projectId).catch(error => console.warn('[memory] resume failed', error));
+    }
+    tidyWasOn = on;
+    notifyMemoryChanged();
+  });
+  const disposeBrain = registerBrainIpc(ipcCtx, {
+    ...brainDeps, memory: autoMemory, projects: memoryProjects, tidyUp: memoryTidyUp, salvage: memorySalvage, enabled: memoryEnabled,
+    changed: (key) => notifyMemoryChanged(key),
+  });
+  const profilesRoot = paths.profiles;
+  const backupsRoot = paths.backups;
+  const summary = (g: BackupGeneration) => ({ id: g.id, createdAt: g.manifest.createdAt, complete: g.manifest.complete,
+    assets: g.manifest.assets.length, missing: g.manifest.missing });
+  // The optional index never participates in the startup or durability barrier.
+  let disposeSearch = () => {};
+  try {
+    const search = profile.startSearch({ secrets: searchSecrets() });
+    observeSearchSecrets(values => { void search.secrets(values).catch(() => {}); });
+    const unregister = registerProfileSearchIpc({
+      isPersonSender: id => liveWorkbench()?.webContents.id === id,
+      search, clearModels: db.clearModels,
     });
-  stopCodexWorkersOnQuit = () => {
+    disposeSearch = () => { observeSearchSecrets(undefined); unregister(); };
+  } catch { console.warn('[search] 搜索不可用，业务存储仍可正常使用。'); }
+  const runWholeProfileBackup = () => createProfileBackup(profile, {
+    profileRoot, backupsRoot,
+    // Pause new agent writes, then drain the runtime batch, history and memory before the worker copies both databases.
+    quiesce: async () => {
+      const release = controlPlane.hold();
+      try {
+        // Writes already executing finish (and commit) before the snapshot; new ones wait.
+        await controlPlane.drainWrites();
+        await workstreamStore.flushDurable();
+        await timelineJournal.flush();
+        await autoMemory.record.historySettled();
+        await memoryJournal.settled();
+        await memorySalvage.settled();
+      } catch (error) {
+        release();
+        throw error;
+      }
+      return release;
+    },
+  });
+  const disposeProfileBackup = registerProfileBackupIpc({
+    isPersonSender: (id) => liveWorkbench()?.webContents.id === id,
+    create: async () => summary(await runWholeProfileBackup()),
+    list: async () => (await listBackups(backupsRoot)).map(summary),
+    restore: async (id) => {
+      const generation = (await listBackups(backupsRoot)).find((g) => g.id === id);
+      if (!generation) throw new Error('备份不存在');
+      const choice = await dialog.showMessageBox({
+        type: 'warning', buttons: ['恢复并重启', '取消'], defaultId: 1, cancelId: 1,
+        message: `恢复到 ${new Date(generation.manifest.createdAt).toLocaleString()} 的备份？`,
+        detail: '此后的所有改动不会出现在恢复后的工作区；当前工作区目录会原样保留（default.before-restore-*），不会删除。'
+          + '备份不包含 Git 工作树、仓库与各 CLI 自有的会话历史。恢复后不会自动重发任何未确认的外部调用，旧的一次性授权和整合进度需要重新确认。',
+      });
+      if (choice.response !== 0) return { scheduled: false };
+      const prepared = await prepareRestore({ generationDir: generation.dir, profilesRoot, openProfile });
+      requestRestore(profilesRoot, prepared);
+      app.relaunch();
+      app.quit();
+      return { scheduled: true };
+    },
+    reviews: async () => (await deliveryLedger.openReviews()).map((r) => ({ id: r.id, kind: r.kind, workstreamId: r.workstreamId,
+      agentId: r.agentId, target: r.target, reason: r.reason, createdAt: r.createdAt })),
+    resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
+  });
+  const stopReceiptRetention = deliveryLedger.startRetention();
+  const swarmIdleSweep = setInterval(() => {
+    void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
+    try {
+      swarmService.sweepStalled(agentStallWarningMs());
+    } catch (error) {
+      console.warn('[swarm] stall sweep failed:', error);
+    }
+    try {
+      // Wakes stuck in flight on the shared queue (Orchestrators and Swarm coordinators): reported, never re-sent.
+      workstreamService.sweepStalledWakes(agentStallWarningMs());
+    } catch (error) {
+      console.warn('[wake] stall sweep failed:', error);
+    }
+  }, 60_000);
+  swarmIdleSweep.unref?.();
+  stopPlatform = () => {
+    // Interrupt acknowledgements share stdout with streamed output. Keep the pipes
+    // flowing even if final journal writes cross the high water mark again.
+    stoppingAgents = true;
+    setAgentOutputPaused(false);
+    stopReceiptRetention();
+    disposeSearch();
+    disposeProfileBackup();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
+    clearInterval(memoryTidyTimer);
+    memoryWatcher.close();
+    offJournalTasks();
+    swarmChangeListeners.delete(journalSwarmChange);
+    // The run in flight is cut off first, so its History row (if any) is among those flushed.
+    const tidyStopped = memoryTidyUp.close();
+    const setupStopped = setup.stop();
     clearInterval(swarmIdleSweep);
     swarmWakes?.dispose();
     systemWakes.close();
@@ -922,32 +1532,175 @@ app.whenReady().then(async () => {
     const platform = shutdownAgentPlatform({
       swarm: swarmService,
       swarmStore,
-      workstream: workstreamService || workstreamStore ? { service: workstreamService, store: workstreamStore } : null,
+      workstream: { service: workstreamService, store: workstreamStore },
       endpoint: controlPlane,
     });
-    return Promise.all([sessions, platform, codexCatalog.dispose()]).then(() => undefined);
+    return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped, ...Array.from(accountCatalogs, catalog => catalog.dispose())]).then(async results => {
+      const shutdownErrors: unknown[] = [];
+      for (const result of results) if (result.status === 'rejected') shutdownErrors.push(result.reason);
+      // Every timeline producer has stopped: hand over buffered output tails, then drain history.
+      workstreamService?.flushTimelineHistory();
+      swarmService.flushTimelineHistory();
+      try {
+        await timelineJournal.close();
+      } catch (error) {
+        shutdownErrors.push(error);
+      }
+      const writes = await Promise.allSettled([
+        workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped,
+        memoryJournal.settled(), memorySalvage.settled(),
+      ]);
+      for (const result of writes) if (result.status === 'rejected') shutdownErrors.push(result.reason);
+      await autoMemory.record.historySettled();
+      for (const error of shutdownErrors) console.warn('[shutdown]', error);
+      if (installingUpdate && shutdownErrors.length) throw new AggregateError(shutdownErrors, '部分运行任务或数据未能正常关闭');
+    });
   };
   disposeOrchestration = () => {
     agentSessionsIpc.dispose();
     disposeBrain();
+    offMemorySettings();
     offSwarmCeiling();
     offWorkstreamSettings();
     workstreamIpc?.dispose();
     swarmIpc.dispose();
   };
-  disposeAgentHooks = registerAgentHooksIpc().dispose;
+  disposeAgentHooks = registerAgentHooksIpc(
+    new AgentHookInstaller({ nodeCommand: () => localTools.nodePath() ?? 'node' }),
+  ).dispose;
   registerGitIpc(ipcCtx);
+  app.on('browser-window-focus', (_event, win) => {
+    if (win === nativeWindow() && ipcCtx.liveWindow()) notifyGitRefresh(ipcCtx);
+  });
   registerWorkspaceFsIpc(ipcCtx);
   registerDialogIpc({ liveWindow: nativeWindow, getCurrentCwd: ipcCtx.getCurrentCwd });
   registerAsrIpc();
+  const isAppWindowSender = (id: number) =>
+    id === settingsWindowSenderId() || (liveWorkbench()?.webContents.id === id);
+
+  const inspectUpdaterBusyWork = () => collectBusyWork({
+    agentSessions: () => agentSessions.list(),
+    workstreamAgents: () => workstreamStore.listWorkstreams()
+      .filter((ws) => ws.status !== 'archived')
+      .flatMap((ws) => workstreamStore.listAgents(ws.id)),
+    swarmMembers: () => swarmStore.listSessions()
+      .flatMap((session) => swarmStore.listMembers(session.id).map((member) => ({ ...member, swarmTitle: session.title }))),
+    workstreamTasks: () => workstreamStore.listWorkstreams()
+      .filter((ws) => ws.status !== 'archived')
+      .flatMap((ws) => workstreamService.tasks.listTasks(ws.id)),
+    terminals: () => shellPtyCtrl.tracker.listTerminals(),
+    backgroundJobs: () => memoryTidyUp.activeProjects().map((key) => ({
+      id: `memory-tidy:${key}`,
+      label: `记忆整理 (${key})`,
+    })),
+  });
+
+  const updaterBackend = createElectronUpdaterBackend({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+  });
+  const appUpdater = new AppUpdaterService({
+    currentVersion: app.getVersion(),
+    currentExecutablePath: process.execPath,
+    updateStatePath: paths.updateState,
+    backend: updaterBackend,
+    forceRunAfterInstall: !(updaterBackend.allowedLocalFeedUrl && process.env.AHA_UPDATE_TEST_SKIP_RELAUNCH === '1'),
+    getSettings: () => getAppUpdateSettings(app.getVersion()),
+    saveSettings: async (next) => {
+      await updateSettings({ appUpdate: next });
+      return getAppUpdateSettings(app.getVersion());
+    },
+    inspectBusyWork: inspectUpdaterBusyWork,
+    createPreUpdateBackup: async () => {
+      const generation = await runWholeProfileBackup();
+      return {
+        id: generation.id,
+        createdAt: generation.manifest.createdAt,
+        complete: generation.manifest.complete,
+      };
+    },
+    confirmForceInstall: async (busyWork, targetVersion) => {
+      const preview = busyWork.items.slice(0, 6).map((item) => `• ${item.label}${item.detail ? `（${item.detail}）` : ''}`).join('\n');
+      const extra = busyWork.items.length > 6 ? `\n… 另有 ${busyWork.items.length - 6} 项正在运行` : '';
+      const choice = await ask({
+        type: 'warning',
+        title: '确认停止任务并安装更新',
+        message: `立即重启并安装 AhaStudio v${targetVersion}？`,
+        detail: `${formatBusyWorkBrief(busyWork)}\n\n${preview}${extra}\n\n强行重启会中断这些运行中的 Agent、终端或任务。安装前仍会自动完成 V3 工作区完整备份；如果不想中断，请点击「取消」并选择「等待空闲后自动安装」。`,
+        buttons: ['停止任务并安装', '取消'],
+        confirm: true,
+      });
+      return choice === '停止任务并安装';
+    },
+    prepareForQuitAndInstall: async () => {
+      if (quitting) throw new Error('应用正在退出');
+      installingUpdate = true;
+      quitting = true;
+      platformReady = false;
+      try {
+        await shutdownApp();
+      } finally {
+        await cleanupLowLevelResources();
+        closeSettingsWindow();
+        drained = true;
+      }
+    },
+    onQuitAndInstallFailed: () => {
+      if (!installingUpdate) return;
+      try { app.relaunch(); } finally { app.exit(0); }
+    },
+  });
+
+  const offUpdaterSessions = agentSessions.onSessionsChanged(() => appUpdater.notifyActivityChanged());
+  const offUpdaterWorkstream = workstreamStore.onChanged(() => appUpdater.notifyActivityChanged());
+  const offUpdaterPtyExit = shellPtyCtrl.onPtyExit(() => appUpdater.notifyActivityChanged());
+  const onUpdaterSwarmChange = () => appUpdater.notifyActivityChanged();
+  swarmChangeListeners.add(onUpdaterSwarmChange);
+
+  const unregisterAppUpdateIpc = registerAppUpdateIpc({
+    service: appUpdater,
+    isPersonSender: isAppWindowSender,
+  });
+  disposeAppUpdate = () => {
+    offUpdaterSessions();
+    offUpdaterWorkstream();
+    offUpdaterPtyExit();
+    swarmChangeListeners.delete(onUpdaterSwarmChange);
+    unregisterAppUpdateIpc();
+    appUpdater.dispose();
+  };
+
   registerSettingsIpc({
-    isPersonSender: (id) => id === settingsWindowSenderId() || (liveWorkbench()?.webContents.id === id),
+    isPersonSender: isAppWindowSender,
   });
   registerSettingsWindowIpc();
+  registerOnboardingIpc({
+    host: onboarding,
+    isMainWindow: (id) => liveWorkbench()?.webContents.id === id,
+  });
+  disposeLocalTools = registerLocalToolsIpc({
+    isPersonSender: isAppWindowSender,
+    drivers: () => driverRegistry.list(),
+    controlPlaneReady: () => swarmEndpointReady,
+    shellPath: () => resolveDefaultShell(),
+    mcpServerReady,
+    terminalScriptDir: paths.terminalScripts,
+    codexAccount: () => {
+      const catalog = createCodexCatalog();
+      accountCatalogs.add(catalog);
+      return {
+        readAccount: () => catalog.readAccount(),
+        readRateLimits: () => catalog.readRateLimits(),
+        dispose: async () => {
+          try { await catalog.dispose(); } finally { accountCatalogs.delete(catalog); }
+        },
+      };
+    },
+  }).dispose;
   registerDesktopIpc();
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
-    userDataDir: () => app.getPath('userData'),
+    bootstrapDir: () => paths.bootstrap,
   });
   // The renderer draws the Windows/Linux titlebar; the native File/Edit/View bar must not reappear
   // (Alt) or steal terminal keys. macOS keeps its standard app menu for Cmd+C/V/X/A/Z/Q.
@@ -965,61 +1718,109 @@ app.whenReady().then(async () => {
   screen.on('display-added', broadcastDisplayChanged);
   screen.on('display-removed', broadcastDisplayChanged);
 
+  if (quitting) return;
+  platformReady = true;
   createWindow();
+  appUpdater.start();
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!quitting && BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
+}
+
+void app.whenReady().then(() => {
+  if (!gotLock || quitting) return;
+  startup = startApp().catch(error => {
+    if (quitting) return;
+    if (appProfile) initializationFailure = startupError(error);
+    else dialog.showErrorBox('无法打开工作区', startupError(error).message);
+    app.quit();
+  });
 });
 
-app.on('before-quit', (event) => {
-  if (waitingForCodexShutdown) {
-    event.preventDefault();
-    return;
-  }
-  const close = stopCodexWorkersOnQuit?.();
-  stopCodexWorkersOnQuit = null;
-  if (close) {
-    event.preventDefault();
-    waitingForCodexShutdown = true;
-    void close.catch((error) => {
-      console.warn('[orchestration] Codex shutdown did not complete:', error);
-    }).finally(() => {
-      waitingForCodexShutdown = false;
-      app.quit();
-    });
-    return;
-  }
+async function shutdownApp() {
+  // Fence admission synchronously, before waiting for startup or any producer to stop.
+  const accepted = stopStateIpc();
   try {
-    disposeOrchestration?.();
-    disposeOrchestration = null;
+    await startup;
+    await accepted;
+    let disposeError: unknown;
+    try { disposeOrchestration?.(); } catch (error) { disposeError = error; console.warn('[shutdown]', error); }
+    await stopPlatform?.().catch(error => {
+      if (installingUpdate) throw error;
+      console.warn('[shutdown] platform', error);
+    });
+    if (installingUpdate && disposeError) throw disposeError;
+  } finally {
+    // Also covers quit during openProfile, partial startup and failed initialization.
+    await appProfile?.close();
+  }
+  // Never run startApp twice in one process: protocol, IPC and service registration
+  // may already have happened. Only offer a directory switch after confirmed close.
+  if (initializationFailure) {
+    for (;;) {
+      const next = await recoverAtStartup({
+        kind: 'failed', problem: 'initialization', error: initializationFailure,
+        diagnostics: await diagnoseProfile(profileRoot, paths.backups),
+      });
+      if (next === 'again') continue;
+      if (next === 'retry') app.relaunch();
+      break;
+    }
+  }
+}
+
+async function cleanupLowLevelResources() {
+  try {
+    disposeAppUpdate?.();
+    disposeAppUpdate = null;
   } catch { /* ignore */ }
   try {
     disposeAgentHooks?.();
     disposeAgentHooks = null;
+    disposeLocalTools?.();
+    disposeLocalTools = null;
   } catch { /* ignore */ }
   try {
     disposeAgentIpc?.();
     disposeAgentIpc = null;
   } catch { /* ignore */ }
   try {
-    void agentHookServer?.stop();
+    disposeActivityIpc?.();
+    disposeActivityIpc = null;
+  } catch { /* ignore */ }
+  try {
+    const server = agentHookServer;
     agentHookServer = null;
+    await server?.stop();
   } catch { /* ignore */ }
   try {
     getPtyHost().killAll();
   } catch { /* ignore */ }
-  try {
-    getDefaultWorkspaceStateStore(() => app.getPath('userData')).flushSync();
-  } catch (error) {
-    console.error('[workspace-state] flush on quit failed:', error);
+}
+
+app.on('before-quit', (event) => {
+  if (!drained) {
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    platformReady = false;
+    void shutdownApp().catch(error => {
+      console.warn('[shutdown]', error);
+      if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
+    }).finally(() => {
+      drained = true;
+      app.quit();
+    });
+    return;
   }
+  void cleanupLowLevelResources();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && !installingUpdate) {
     app.quit();
   }
 });

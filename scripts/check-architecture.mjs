@@ -101,6 +101,45 @@ const FORBIDDEN_TRACKED_PATH_PATTERNS = [
   /\.aha-worktrees\//,
 ];
 
+/** P6: retired JSON stores, one-time importers and their fallback paths stay deleted. */
+export const RETIRED_MODULES = [
+  'electron/persistence/atomic-snapshot-writer',
+  'electron/persistence/versioned-snapshot-repository',
+  'electron/project-brain/memory-legacy-import',
+  'electron/project-brain/snapshot',
+  'electron/settings-migration',
+];
+/** Legacy business files under the old `<userData>` layout. ADR-01: never read, written, migrated or deleted. */
+export const RETIRED_FILE_NAMES = [
+  'orchestration-state.json', 'swarm-state.json', 'agent-sessions.json', 'brain.json', 'workspace-state.json',
+  'auto-history.json', 'user-history.json', 'projects.json', 'legacy-brain-imported.json', 'swarm-legacy-import.json',
+  'worktree-setup.json', 'sqlite-preview',
+];
+export const RETIRED_IDENTIFIERS = [
+  'AtomicSnapshotWriter', 'VersionedSnapshotRepository', 'BrainSnapshot', 'readLegacyBrainStatus', 'legacyBrainLines',
+  'migrateSettings', 'legacyStorageFile', 'storageFile', 'importLegacy', 'LEGACY_IMPORT_MARKER', 'LEGACY_IMPORT_MARKER_KEY',
+  'LEGACY_DIRECTORIES_KEY', 'readLegacyDirectories', 'planLegacyImport', 'createMemoryHistory', 'memoryHistoryFiles',
+];
+
+function retiredMentions(path, relativePath, violations) {
+  const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  const names = new Set(RETIRED_IDENTIFIERS);
+  const fileName = (text) => RETIRED_FILE_NAMES.find((name) => text === name || text.endsWith(`/${name}`) || text.endsWith(`\\${name}`));
+  const report = (node, what) => {
+    const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+    violations.push(`${relativePath}:${line}: ${what} belongs to a retired JSON store or importer (P6).`);
+  };
+  function visit(node) {
+    if (ts.isIdentifier(node) && names.has(node.text)) report(node, `"${node.text}"`);
+    else if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+      const name = fileName(node.text) ?? (node.text === 'workstream:import-legacy' ? node.text : undefined);
+      if (name) report(node, `"${name}"`);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
+
 function walkSourceFiles(dirPath) {
   if (!existsSync(dirPath)) return [];
   const results = [];
@@ -235,6 +274,49 @@ function workstreamToolNames(file, declarationName) {
   return null;
 }
 
+function staticSpecifier(node) {
+  if (!node) return;
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isParenthesizedExpression(node)) return staticSpecifier(node.expression);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticSpecifier(node.left), right = staticSpecifier(node.right);
+    if (left !== undefined && right !== undefined) return left + right;
+  }
+}
+
+function sqliteModuleArgument(node) {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return node.moduleSpecifier;
+  if (ts.isExternalModuleReference(node)) return node.expression;
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) return node.argument.literal;
+  if (!ts.isCallExpression(node)) return;
+  const callee = node.expression;
+  const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text
+    : ts.isElementAccessExpression(callee) ? staticSpecifier(callee.argumentExpression) : undefined;
+  if (callee.kind === ts.SyntaxKind.ImportKeyword || name === 'require' || name === 'getBuiltinModule') return node.arguments[0];
+}
+
+const sqliteWorkerModule = /^electron\/persistence\/sqlite\/(kernel|profile|worker|files|upgrade|app-state|runtime-sessions|runtime-orchestration|runtime-delivery|search-changes|search-worker|search-index|search-sources)$/;
+
+function checkSqliteBoundary(root, path, relativePath, violations) {
+  if (sqliteWorkerModule.test(stripModuleExt(relativePath))) return;
+  const sf = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
+  function visit(node) {
+    const value = staticSpecifier(sqliteModuleArgument(node));
+    if (value) {
+      const target = resolveRepoRelativeTarget(root, path, value);
+      const privateTarget = target && (sqliteWorkerModule.test(target) ||
+        (target === 'electron/persistence/sqlite/search-client' && relativePath !== 'electron/persistence/sqlite/client.ts'));
+      const protocolType = relativePath === 'electron/persistence/sqlite/client.ts' && ((ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) || (ts.isExportDeclaration(node) && node.isTypeOnly));
+      if (value === 'node:sqlite' || (privateTarget && !protocolType)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push(`${relativePath}:${line}: ${value} is private to the SQLite worker; use sqlite/client.`);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
+
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const root = repoRoot ?? join(dirname(fileURLToPath(import.meta.url)), '..');
   const violations = [];
@@ -246,7 +328,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     label,
     { allowInternalHelpers = false, forbidSwarm = false, forbidWorkstream = false } = {},
   ) => {
-    if (/^electron(?:\/|$)/.test(imp.specifier) || imp.specifier === 'node:sqlite') {
+    const privateSqlite = imp.specifier === 'node:sqlite' && !rel(fullPath).startsWith('electron/persistence/sqlite/');
+    if (/^electron(?:\/|$)/.test(imp.specifier) || privateSqlite) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import ${imp.specifier}`);
       return;
     }
@@ -393,6 +476,27 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
           forbidWorkstream: false,
         });
       }
+    }
+  }
+
+  // P0: keep synchronous SQLite and worker implementation details off the main thread.
+  for (const tree of ['electron', 'src']) {
+    for (const path of walkSourceFiles(join(root, tree))) checkSqliteBoundary(root, path, rel(path), violations);
+  }
+
+  // P6: retired JSON stores and importers must not come back, by file, import or name.
+  for (const stem of RETIRED_MODULES) {
+    for (const ext of ['.ts', '.tsx', '.js', '.mjs', '.cjs']) {
+      if (existsSync(join(root, ...`${stem}${ext}`.split('/')))) violations.push(`${stem}${ext}: retired module must stay deleted (P6).`);
+    }
+  }
+  for (const tree of ['electron', 'src']) {
+    for (const path of walkSourceFiles(join(root, tree))) {
+      for (const imp of collectImports(path, readFileSync(path, 'utf8'))) {
+        const target = resolveRepoRelativeTarget(root, path, imp.specifier);
+        if (target && RETIRED_MODULES.includes(target)) violations.push(`${rel(path)}:${imp.line}: imports retired module "${imp.specifier}" (P6).`);
+      }
+      retiredMentions(path, rel(path), violations);
     }
   }
 

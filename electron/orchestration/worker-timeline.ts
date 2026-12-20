@@ -5,11 +5,11 @@
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 
 /**
- * First line of every system turn AhaStation starts in an orchestrating Agent session. The session
+ * First line of every system turn AhaStudio starts in an orchestrating Agent session. The session
  * view hides it (src/lib/worker-timeline-model.ts `splitSystemWake`) and labels the turn instead.
  */
 export const SESSION_WAKE_HEADER =
-  '[AhaStation system wake-up — not a message from the user. The user has not replied; do not treat this as their confirmation.]';
+  '[AhaStudio system wake-up — not a message from the user. The user has not replied; do not treat this as their confirmation.]';
 
 export type WorkerTimelineTurnStatus = 'running' | 'completed' | 'interrupted' | 'failed';
 export type WorkerTimelineItemStatus = 'running' | 'completed' | 'failed' | 'declined';
@@ -19,6 +19,11 @@ interface ItemBase {
   id: string;
   startedAt: number | null;
   completedAt: number | null;
+  /**
+   * Fields whose full redacted text outgrew the live cap and is kept in durable history:
+   * field name (`files.<n>.diff` for file diffs) → total characters.
+   */
+  fullText?: Record<string, number>;
 }
 
 export interface WorkerTimelineReasoningItem extends ItemBase {
@@ -113,10 +118,22 @@ export interface WorkerTimelineMessageItem extends ItemBase {
   text: string;
 }
 
+/** What one turn changed in project memory, for its collapsed receipt; values already redacted. */
+export interface WorkerTimelineMemoryNote {
+  added: string[];
+  removed: string[];
+  topics: string[];
+  /** Facts the turn's own write lost, put back at its end. */
+  restored?: string[];
+  /** Lines the turn added back that a recent change took out, kept out at its end. */
+  keptOut?: string[];
+}
+
 export interface WorkerTimelineNoticeItem extends ItemBase {
   kind: 'notice';
   level: 'info' | 'warning' | 'error';
   text: string;
+  memory?: WorkerTimelineMemoryNote;
 }
 
 export interface WorkerTimelineSettlementItem extends ItemBase {
@@ -156,7 +173,7 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
-  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  /** `system`: AhaStudio started the turn (a wake-up), not the person or a dispatch brief. */
   origin?: 'system';
   /** True when `/clear` started a fresh provider thread before this turn while keeping prior history visible. */
   freshContext?: boolean;
@@ -171,6 +188,10 @@ export interface WorkerTimelineTurn {
   usage: Record<string, number> | null;
   error: string | null;
   itemsTrimmed?: boolean;
+  /** Durable history holds earlier items of this turn, before this item ordinal. */
+  itemsBefore?: number;
+  /** Turn fields kept in full only in durable history (`prompt`) → total characters. */
+  fullText?: Record<string, number>;
   items: WorkerTimelineItem[];
 }
 
@@ -185,6 +206,8 @@ export interface WorkerTimelineSnapshot {
   network?: boolean;
   alive: boolean;
   seq: number;
+  /** Durable history holds turns older than the oldest one here. */
+  olderHistory?: boolean;
   turns: WorkerTimelineTurn[];
 }
 
@@ -219,7 +242,7 @@ export type WorkerTimelineEvent =
       field: 'text' | 'summary' | 'output' | 'progress';
       delta: string;
     }
-  | { type: 'notice'; id?: string; level: 'info' | 'warning' | 'error'; text: string };
+  | { type: 'notice'; id?: string; level: 'info' | 'warning' | 'error'; text: string; memory?: WorkerTimelineMemoryNote };
 
 export const TIMELINE_LIMITS = {
   output: 64 * 1024,
@@ -317,11 +340,16 @@ function shrinkItem(item: WorkerTimelineItem): WorkerTimelineItem {
 /**
  * Returns a copy of the snapshot that serializes within maxBytes. Older turns lose bulky
  * fields first, then their items, so the most recent activity survives intact.
+ *
+ * `durable`: every turn and item is kept in durable history, so nothing is cut short; whole
+ * oldest turns leave the copy first (`olderHistory`), then the newest turn's oldest items
+ * (`itemsBefore`), and both stay readable page by page.
  */
-export function trimTimelineSnapshot(snapshot: WorkerTimelineSnapshot, maxBytes: number): WorkerTimelineSnapshot {
+export function trimTimelineSnapshot(snapshot: WorkerTimelineSnapshot, maxBytes: number, options: { durable?: boolean } = {}): WorkerTimelineSnapshot {
   const copy: WorkerTimelineSnapshot = structuredClone(snapshot);
   let size = Buffer.byteLength(JSON.stringify(copy));
   if (size <= maxBytes) return copy;
+  if (options.durable) return trimDurableSnapshot(copy, size, maxBytes);
   for (const turn of copy.turns) {
     turn.prompt = capHead(turn.prompt, BULKY_LIMIT);
   }
@@ -355,6 +383,26 @@ export function trimTimelineSnapshot(snapshot: WorkerTimelineSnapshot, maxBytes:
   // Pass 3: drop the oldest turn headers.
   while (copy.turns.length > 1 && Buffer.byteLength(JSON.stringify(copy)) > maxBytes) {
     copy.turns.shift();
+  }
+  return copy;
+}
+
+function trimDurableSnapshot(copy: WorkerTimelineSnapshot, size: number, maxBytes: number): WorkerTimelineSnapshot {
+  while (copy.turns.length > 1 && size > maxBytes) {
+    size -= Buffer.byteLength(JSON.stringify(copy.turns.shift())) + 1;
+    copy.olderHistory = true;
+  }
+  const turn = copy.turns[0];
+  if (!turn) return copy;
+  // Only a prefix may go: history pages a turn's items by ordinal, and the kept ones follow on.
+  let dropped = 0;
+  while (size > maxBytes && turn.items.length > 1 && turn.items[0]!.kind !== 'settlement') {
+    size -= itemBytes(turn.items.shift()!) + 1;
+    dropped += 1;
+  }
+  if (dropped) {
+    turn.itemsBefore = (turn.itemsBefore ?? 0) + dropped;
+    turn.itemsTrimmed = true;
   }
   return copy;
 }
@@ -400,6 +448,65 @@ function defaultItem(id: string, kind: WorkerTimelineItemKind, now: number): Wor
   }
 }
 
+/** One run of a field's full text: chunks `start..` starting at character `offset`. */
+export interface WorkerTimelineTextWrite {
+  turnKey: string;
+  /** Empty for turn-level fields such as `prompt`. */
+  itemId: string;
+  field: string;
+  start: number;
+  offset: number;
+  chunks: string[];
+  /** Drop stored chunks after this run (a replacement or the final run). */
+  truncate: boolean;
+}
+
+export interface WorkerTimelineTurnMeta {
+  /** Monotonic per-session ordinal so out-of-order batches or retries never invert turns. */
+  ordinal?: number;
+  /** Provider thread bound to this turn when known, for exact epoch attribution. */
+  identity?: { cliId: string; threadId: string } | null;
+}
+
+/**
+ * Durable history of a timeline. It receives every change before live caps and eviction apply to
+ * what it keeps: turn and item states (live references; the sink copies them when it writes) and
+ * the full redacted text of fields that outgrow their live cap.
+ */
+export interface WorkerTimelineHistorySink {
+  turn(turn: WorkerTimelineTurn, meta?: WorkerTimelineTurnMeta): void;
+  item(turn: WorkerTimelineTurn, item: WorkerTimelineItem, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta): void;
+  text(write: WorkerTimelineTextWrite): void;
+  meta?(header: WorkerTimelineHeader): void;
+  /** A turn ended: what it buffered should reach storage without waiting for the batch timer. */
+  settled?(turn: WorkerTimelineTurn): void;
+}
+
+// Full text is redacted on a rolling window: the newest FULL_HOLD characters stay buffered so a
+// secret split across streamed fragments is still seen whole before anything is committed.
+const FULL_HOLD = 16 * 1024;
+const FULL_COMMIT = 64 * 1024;
+const FULL_CHUNK = 64 * 1024;
+
+const FULL_FIELDS: Partial<Record<WorkerTimelineItemKind, Record<string, number>>> = {
+  command: { output: TIMELINE_LIMITS.output, command: TIMELINE_LIMITS.args },
+  tool_call: { output: TIMELINE_LIMITS.output, args: TIMELINE_LIMITS.args },
+  reasoning: { text: TIMELINE_LIMITS.text, summary: TIMELINE_LIMITS.text },
+  message: { text: TIMELINE_LIMITS.text },
+  notice: { text: TIMELINE_LIMITS.text },
+  plan: { text: TIMELINE_LIMITS.text },
+  settlement: { diff: TIMELINE_LIMITS.diff, summary: TIMELINE_LIMITS.text },
+  approval: { input: TIMELINE_LIMITS.args },
+};
+
+function splitChunks(text: string): string[] {
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += FULL_CHUNK) chunks.push(text.slice(i, i + FULL_CHUNK));
+  return chunks.length ? chunks : [''];
+}
+
+interface FullStream { next: number; offset: number; tail: string }
+
 export interface WorkerTimelineOptions {
   workerHandle: string;
   cliId: string;
@@ -412,6 +519,14 @@ export interface WorkerTimelineOptions {
   onPatch?: (patch: WorkerTimelineChange) => void;
   /** Earlier turns to continue from, e.g. a session saved before the app restarted. */
   initial?: WorkerTimelineSnapshot;
+  /** Durable history; `initial` turns are written to it as new history. */
+  history?: WorkerTimelineHistorySink;
+  /** Highest turn generation already used in durable history (new turn keys continue after it). */
+  generationBase?: number;
+  /** Durable history holds turns that are not loaded into this timeline. */
+  olderHistory?: boolean;
+  /** Header seq to continue from when this timeline replaces a released one for the same handle (patch consumers drop seqs they already saw). */
+  seqBase?: number;
 }
 
 /** One mutation's effect; item and turn are live references, cloned when a patch is flushed. */
@@ -428,6 +543,12 @@ export class WorkerTimeline {
   private readonly redact: (text: string) => string;
   private readonly now: () => number;
   private readonly onPatch?: (change: WorkerTimelineChange) => void;
+  private readonly history?: WorkerTimelineHistorySink;
+  private readonly streams = new Map<string, FullStream>();
+  private readonly turnOrdinals = new Map<string, number>();
+  private readonly turnIdentities = new Map<string, { cliId: string; threadId: string }>();
+  private readonly itemOrdinals = new Map<string, { next: number; byId: Map<string, number> }>();
+  private nextTurnOrdinal = 0;
   private generation = 0;
   private noticeSeq = 0;
 
@@ -441,12 +562,36 @@ export class WorkerTimeline {
       ...(options.policy !== undefined ? { policy: options.policy } : {}),
       ...(options.network !== undefined ? { network: options.network } : {}),
       alive: true,
-      seq: 0,
+      seq: Math.max(0, options.seqBase ?? 0),
+      ...(options.olderHistory ? { olderHistory: true } : {}),
     };
     this.redact = options.redact ?? ((text) => text);
     this.now = options.now ?? Date.now;
     this.onPatch = options.onPatch;
-    if (options.initial) this.restore(options.initial);
+    this.history = options.history;
+    this.generation = Math.max(0, options.generationBase ?? 0);
+    this.nextTurnOrdinal = this.generation;
+    if (options.initial) {
+      this.restore(options.initial);
+      if (this.history) for (const turn of this.turns) {
+        const meta = this.turnMeta(turn.key);
+        this.history.turn(turn, meta);
+        for (const item of turn.items) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
+      }
+    }
+  }
+
+  private static settleRestored(turn: WorkerTimelineTurn): WorkerTimelineTurn {
+    // A turn still running when the snapshot was taken can never finish now.
+    if (turn.status === 'running') {
+      turn.status = 'interrupted';
+      turn.stopReason = 'interrupted';
+      turn.completedAt ??= turn.startedAt;
+      for (const item of turn.items) {
+        if ('status' in item && item.status === 'running') item.status = 'failed';
+      }
+    }
+    return turn;
   }
 
   private restore(initial: WorkerTimelineSnapshot): void {
@@ -454,17 +599,73 @@ export class WorkerTimeline {
     if (initial.policy !== undefined && this.header.policy === undefined) this.header.policy = initial.policy;
     if (initial.network !== undefined && this.header.network === undefined) this.header.network = initial.network;
     for (const turn of structuredClone(initial.turns)) {
-      // A turn still running when the snapshot was taken can never finish now.
-      if (turn.status === 'running') {
-        turn.status = 'interrupted';
-        turn.stopReason = 'interrupted';
-        turn.completedAt ??= turn.startedAt;
-        for (const item of turn.items) {
-          if ('status' in item && item.status === 'running') item.status = 'failed';
-        }
+      const settled = WorkerTimeline.settleRestored(turn);
+      this.turns.push(settled);
+      this.generation = Math.max(this.generation, settled.generation);
+      const ord = Math.max(this.nextTurnOrdinal + 1, settled.generation);
+      this.nextTurnOrdinal = ord;
+      this.turnOrdinals.set(settled.key, ord);
+      if (this.header.providerSessionId) {
+        this.turnIdentities.set(settled.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
       }
-      this.turns.push(turn);
+      this.seedItemOrdinals(settled);
+    }
+  }
+
+  /**
+   * Puts turns read back from durable history in front of the loaded ones (they are not written
+   * again). `more`: history still holds older turns than these.
+   */
+  hydrate(turns: readonly WorkerTimelineTurn[], more: boolean): void {
+    const known = new Set(this.turns.map((turn) => turn.key));
+    const older = structuredClone(turns.filter((turn) => !known.has(turn.key))).map((turn) => WorkerTimeline.settleRestored(turn));
+    this.turns.unshift(...older);
+    for (const turn of older) {
       this.generation = Math.max(this.generation, turn.generation);
+      this.nextTurnOrdinal = Math.max(this.nextTurnOrdinal, turn.generation);
+      this.seedItemOrdinals(turn);
+    }
+    while (this.turns.length > TIMELINE_LIMITS.maxTurns) {
+      this.forgetTurn(this.turns.shift());
+      more = true;
+    }
+    if (more) this.header.olderHistory = true;
+    else delete this.header.olderHistory;
+    this.changed(null, null);
+  }
+
+  private seedItemOrdinals(turn: WorkerTimelineTurn): void {
+    const base = turn.itemsBefore ?? 0;
+    const byId = new Map<string, number>();
+    turn.items.forEach((item, index) => byId.set(item.id, base + index));
+    this.itemOrdinals.set(turn.key, { next: base + turn.items.length, byId });
+  }
+
+  private forgetTurn(turn: WorkerTimelineTurn | undefined): void {
+    if (!turn) return;
+    this.turnOrdinals.delete(turn.key);
+    this.turnIdentities.delete(turn.key);
+    this.itemOrdinals.delete(turn.key);
+  }
+
+  private turnMeta(turnKey: string): WorkerTimelineTurnMeta {
+    const ordinal = this.turnOrdinals.get(turnKey);
+    const identity = this.turnIdentities.get(turnKey);
+    return {
+      ...(ordinal !== undefined ? { ordinal } : {}),
+      ...(identity ? { identity } : {}),
+    };
+  }
+
+  private itemOrdinal(turnKey: string, itemId: string): number | undefined {
+    return this.itemOrdinals.get(turnKey)?.byId.get(itemId);
+  }
+
+  /** Commits every buffered full-text tail to durable history (e.g. before the app exits). */
+  flushHistory(): void {
+    for (const [key, stream] of this.streams) {
+      const [turnKey, itemId, field] = key.split('\u0000') as [string, string, string];
+      this.commitStream(turnKey, itemId, field, stream, false);
     }
   }
 
@@ -487,6 +688,13 @@ export class WorkerTimeline {
     Object.assign(this.header, meta);
     if (meta.policy !== undefined) this.header.readOnly = meta.policy === 'read-only';
     this.changed(null, null);
+    // If a driver reports its thread id during a running turn (e.g. Claude/ACP after /clear or handoff),
+    // bind that identity to the active turn immediately so its epoch follows the new thread.
+    const active = this.activeTurn;
+    if (active && this.header.providerSessionId && !this.turnIdentities.has(active.key)) {
+      this.turnIdentities.set(active.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
+      this.history?.turn(active, this.turnMeta(active.key));
+    }
   }
 
   beginTurn(input: {
@@ -497,12 +705,14 @@ export class WorkerTimeline {
     const running = this.activeTurn;
     if (running) this.finishTurn(running, { status: 'interrupted', stopReason: 'superseded' });
     this.generation += 1;
+    const prompt = this.redact(input.prompt);
     const turn: WorkerTimelineTurn = {
       key: `${input.dispatchId}#${this.generation}`,
       dispatchId: input.dispatchId,
       turnId: null,
       generation: this.generation,
-      prompt: capHead(this.redact(input.prompt), TIMELINE_LIMITS.prompt),
+      prompt: capHead(prompt, TIMELINE_LIMITS.prompt),
+      ...(this.history && prompt.length > TIMELINE_LIMITS.prompt ? { fullText: { prompt: prompt.length } } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.commandKind ? { commandKind: input.commandKind } : {}),
@@ -517,9 +727,22 @@ export class WorkerTimeline {
       error: null,
       items: [],
     };
+    const ord = Math.max(this.nextTurnOrdinal + 1, this.generation);
+    this.nextTurnOrdinal = ord;
+    this.turnOrdinals.set(turn.key, ord);
+    this.itemOrdinals.set(turn.key, { next: 0, byId: new Map() });
+    if (this.header.providerSessionId) {
+      this.turnIdentities.set(turn.key, { cliId: this.header.cliId, threadId: this.header.providerSessionId });
+    }
     this.turns.push(turn);
-    while (this.turns.length > TIMELINE_LIMITS.maxTurns) this.turns.shift();
+    while (this.turns.length > TIMELINE_LIMITS.maxTurns) {
+      this.forgetTurn(this.turns.shift());
+      if (this.history) this.header.olderHistory = true;
+    }
     this.changed(turn, null);
+    if (this.history && prompt.length > TIMELINE_LIMITS.prompt) {
+      this.history.text({ turnKey: turn.key, itemId: '', field: 'prompt', start: 0, offset: 0, chunks: splitChunks(prompt), truncate: true });
+    }
     return turn;
   }
 
@@ -545,10 +768,23 @@ export class WorkerTimeline {
         return;
       case 'notice': {
         const id = event.id ?? `notice-${++this.noticeSeq}`;
-        this.upsertItem(turn, { id, kind: 'notice', level: event.level, text: event.text, completedAt: this.now() });
+        this.upsertItem(turn, { id, kind: 'notice', level: event.level, text: event.text, ...(event.memory ? { memory: event.memory } : {}), completedAt: this.now() });
         return;
       }
     }
+  }
+
+  /** A notice on the turn `turnKey`, running or ended (a turn end's own receipt); false once it is gone. */
+  noticeOnTurn(turnKey: string, notice: { id: string; level: 'info' | 'warning' | 'error'; text: string; memory?: WorkerTimelineMemoryNote }): boolean {
+    const turn = this.turns.find((entry) => entry.key === turnKey);
+    if (!turn) return false;
+    this.upsertItem(turn, { id: notice.id, kind: 'notice', level: notice.level, text: notice.text, ...(notice.memory ? { memory: notice.memory } : {}), completedAt: this.now() });
+    return true;
+  }
+
+  /** The turn `turnKey`, if the timeline still has it. */
+  turnByKey(turnKey: string): WorkerTimelineTurn | null {
+    return this.turns.find((entry) => entry.key === turnKey) ?? null;
   }
 
   completeTurn(input: {
@@ -605,11 +841,11 @@ export class WorkerTimeline {
   }
 
   snapshot(maxBytes = TIMELINE_LIMITS.liveBytes): WorkerTimelineSnapshot {
-    return trimTimelineSnapshot({ ...this.header, turns: this.turns }, maxBytes);
+    return trimTimelineSnapshot({ ...this.header, turns: this.turns }, maxBytes, { durable: Boolean(this.history) });
   }
 
   archive(maxBytes = TIMELINE_LIMITS.archiveBytes): WorkerTimelineSnapshot {
-    return trimTimelineSnapshot({ ...this.header, turns: this.turns }, maxBytes);
+    return trimTimelineSnapshot({ ...this.header, turns: this.turns }, maxBytes, { durable: Boolean(this.history) });
   }
 
   private turnForDispatch(dispatchId: string): WorkerTimelineTurn | null {
@@ -654,7 +890,9 @@ export class WorkerTimeline {
         this.changed(turn, item);
       }
     }
+    this.finishStreams(turn.key, null);
     this.changed(turn, null);
+    this.history?.settled?.(turn);
   }
 
   // Provider item ids are only trusted to be unique within one turn, so lookups stay turn-scoped.
@@ -665,21 +903,41 @@ export class WorkerTimeline {
       if (turn.items.length >= TIMELINE_LIMITS.maxItemsPerTurn) {
         removedItemId = turn.items.shift()?.id;
         turn.itemsTrimmed = true;
+        // History keeps every item in arrival order, so the evicted count is the first live ordinal.
+        if (this.history) turn.itemsBefore = (turn.itemsBefore ?? 0) + 1;
       }
       const created = defaultItem(update.id, update.kind, this.now());
       turn.items.push(created);
+      let tracker = this.itemOrdinals.get(turn.key);
+      if (!tracker) {
+        tracker = { next: turn.itemsBefore ?? 0, byId: new Map() };
+        this.itemOrdinals.set(turn.key, tracker);
+      }
+      tracker.byId.set(created.id, tracker.next++);
       found = { turn, item: created };
     }
     const { item } = found;
     if (item.kind !== update.kind) return;
+    const limits = this.history ? FULL_FIELDS[item.kind] : undefined;
     for (const [key, raw] of Object.entries(update)) {
       if (key === 'id' || key === 'kind' || raw === undefined) continue;
       let value: unknown = raw;
       if (typeof value === 'string' && STRING_FIELDS.has(key)) value = this.redact(value);
+      if (typeof value === 'string' && limits?.[key] !== undefined) {
+        // A completion event with an empty or provider-truncated summary must not wipe fuller streamed deltas.
+        if (!this.replaceFull(found.turn, item, key, value, limits[key]!)) continue;
+      }
+      if (key === 'files' && this.history && Array.isArray(value)) {
+        (value as WorkerTimelineFileChange[]).forEach((file, index) => {
+          const diff = this.redact(typeof file?.diff === 'string' ? file.diff : '');
+          this.replaceFull(found.turn, item, `files.${index}.diff`, diff, TIMELINE_LIMITS.diff);
+        });
+      }
       (item as unknown as Record<string, unknown>)[key] = value;
     }
     this.normalize(item);
     this.changed(found.turn, item, removedItemId);
+    if ('status' in item && item.status !== 'running' && item.kind !== 'approval') this.finishStreams(found.turn.key, item);
   }
 
   private appendDelta(turn: WorkerTimelineTurn, event: Extract<WorkerTimelineEvent, { type: 'delta' }>): void {
@@ -693,9 +951,81 @@ export class WorkerTimeline {
     const record = found.item as unknown as Record<string, unknown>;
     const current = typeof record[event.field] === 'string' ? record[event.field] as string : '';
     // Redact the joined text: a secret can straddle two streamed fragments.
-    record[event.field] = this.redact(current + event.delta);
+    const joined = this.redact(current + event.delta);
+    record[event.field] = joined;
+    const limit = this.history ? FULL_FIELDS[found.item.kind]?.[event.field] : undefined;
+    if (limit !== undefined) {
+      const key = streamKey(found.turn.key, found.item.id, event.field);
+      const stream = this.streams.get(key);
+      if (stream) {
+        stream.tail = this.redact(stream.tail + event.delta);
+        this.commitStream(found.turn.key, found.item.id, event.field, stream, false, FULL_COMMIT);
+        this.noteFull(found.item, event.field, stream.offset + stream.tail.length);
+      } else if (joined.length > limit) {
+        const started: FullStream = { next: 0, offset: 0, tail: joined };
+        this.streams.set(key, started);
+        this.commitStream(found.turn.key, found.item.id, event.field, started, false, FULL_COMMIT);
+        this.noteFull(found.item, event.field, started.offset + started.tail.length);
+      }
+    }
     this.normalize(found.item);
     this.changed(found.turn, found.item);
+  }
+
+  /**
+   * A field set as a whole: replaces stored full text unless a fuller streamed version already exists.
+   * Returns false when the incoming value is shorter than active streamed output and should be ignored.
+   */
+  private replaceFull(turn: WorkerTimelineTurn, item: WorkerTimelineItem, field: string, text: string, limit: number): boolean {
+    const key = streamKey(turn.key, item.id, field);
+    const stream = this.streams.get(key);
+    if (stream && text.length < stream.offset + stream.tail.length) return false;
+    if (!text && item.fullText?.[field]) return false;
+    if (text.length <= limit) {
+      if (item.fullText?.[field] !== undefined) {
+        this.history!.text({ turnKey: turn.key, itemId: item.id, field, start: 0, offset: 0, chunks: [], truncate: true });
+        this.streams.delete(key);
+        const rest = { ...item.fullText };
+        delete rest[field];
+        if (Object.keys(rest).length) item.fullText = rest;
+        else delete item.fullText;
+      }
+      return true;
+    }
+    const chunks = splitChunks(text);
+    this.history!.text({ turnKey: turn.key, itemId: item.id, field, start: 0, offset: 0, chunks, truncate: true });
+    this.streams.set(key, { next: chunks.length, offset: text.length, tail: '' });
+    this.noteFull(item, field, text.length);
+    return true;
+  }
+
+  private noteFull(item: WorkerTimelineItem, field: string, chars: number): void {
+    item.fullText = { ...item.fullText, [field]: chars };
+  }
+
+  /** Writes the committed part of a stream; `keep` characters stay buffered unless the tail exceeds `threshold`. */
+  private commitStream(turnKey: string, itemId: string, field: string, stream: FullStream, final: boolean, threshold = 0): void {
+    if (!this.history) return;
+    const keep = final || threshold === 0 ? 0 : FULL_HOLD;
+    if (!final && stream.tail.length <= threshold) return;
+    const commit = stream.tail.slice(0, stream.tail.length - keep);
+    if (!commit && !final) return;
+    const chunks = commit ? splitChunks(commit) : [];
+    this.history.text({ turnKey, itemId, field, start: stream.next, offset: stream.offset, chunks, truncate: final });
+    stream.next += chunks.length;
+    stream.offset += commit.length;
+    stream.tail = stream.tail.slice(commit.length);
+  }
+
+  /** Final runs for one item (or every item of a turn) once it stops streaming. */
+  private finishStreams(turnKey: string, item: WorkerTimelineItem | null): void {
+    const prefix = item ? `${turnKey}\u0000${item.id}\u0000` : `${turnKey}\u0000`;
+    for (const [key, stream] of [...this.streams]) {
+      if (!key.startsWith(prefix)) continue;
+      const [, itemId, field] = key.split('\u0000') as [string, string, string];
+      if (stream.tail) this.commitStream(turnKey, itemId, field, stream, true);
+      this.streams.delete(key);
+    }
   }
 
   /** Re-applies caps after a mutation; redaction runs on each fragment before it is stored. */
@@ -750,9 +1080,20 @@ export class WorkerTimeline {
 
   private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null, removedItemId?: string): void {
     this.header.seq += 1;
+    if (this.history) {
+      if (turn) {
+        const meta = this.turnMeta(turn.key);
+        this.history.turn(turn, meta);
+        if (item) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
+      } else {
+        this.history.meta?.({ ...this.header });
+      }
+    }
     this.onPatch?.({ timeline: this, turn, item, removedItemId });
   }
 }
+
+const streamKey = (turnKey: string, itemId: string, field: string) => `${turnKey}\u0000${itemId}\u0000${field}`;
 
 /**
  * Merges per-mutation changes per worker and flushes one patch per worker at most every

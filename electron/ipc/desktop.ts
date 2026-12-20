@@ -1,5 +1,8 @@
 import { app, clipboard, ipcMain, nativeTheme, webContents } from 'electron';
+import { release } from 'node:os';
+import { APP_NAME } from '../app-identity.js';
 import { requestMicrophoneAccess } from '../microphone-access.js';
+import { handleStateWrite } from './validators.js';
 import { getSettings, updateSettings, type Settings } from '../store.js';
 
 export interface UiPreferencesPatch {
@@ -24,6 +27,14 @@ export function buildUiPreferencesUpdate(
 
 export function registerDesktopIpc(): void {
   ipcMain.handle('app:version', () => app.getVersion());
+  ipcMain.handle('app:info', () => ({
+    name: APP_NAME,
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    node: process.versions.node,
+    os: `${process.platform} ${release()} ${process.arch}`,
+  }));
 
   ipcMain.handle('clipboard:read', async () => {
     const [text, hasPng, hasJpeg] = await Promise.all([
@@ -40,7 +51,7 @@ export function registerDesktopIpc(): void {
 
   ipcMain.handle('app:relaunch', () => {
     app.relaunch();
-    app.exit(0);
+    app.quit();
   });
 
   ipcMain.handle('mic:request-permission', async () => {
@@ -58,11 +69,11 @@ export function registerDesktopIpc(): void {
     handheldMode: getSettings().handheldMode ?? 'auto',
   }));
 
-  ipcMain.handle('settings:set-ui-preferences', (_event, patch: UiPreferencesPatch) => {
+  handleStateWrite('settings:set-ui-preferences', async (_event, patch: UiPreferencesPatch) => {
     const result = buildUiPreferencesUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     try {
-      updateSettings(result.next);
+      await updateSettings(result.next);
       for (const wc of webContents.getAllWebContents()) wc.send('settings:ui-preferences-changed');
       return { ok: true };
     } catch (error) {

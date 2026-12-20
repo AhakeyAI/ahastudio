@@ -1,36 +1,28 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { win32 } from 'node:path';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { toolIdForCommand } from '../local-tools/catalog.js';
+import { localTools } from '../local-tools/service.js';
 import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from './process-tree.js';
 import { StreamingSecretRedactor } from './secret-redaction.js';
 
+export { npmShimEntry, npmShimExecutable } from '../local-tools/launch-plan.js';
+
 export type AgentChild = ChildProcessWithoutNullStreams;
 
-/** The JavaScript entry an npm `.cmd` shim runs, so it can be started with node and no shell. */
-export function npmShimEntry(shimPath: string, read: (path: string) => string = (path) => readFileSync(path, 'utf8')): string | null {
-  let text: string;
-  try {
-    text = read(shimPath);
-  } catch {
-    return null;
-  }
-  const match = /"%(?:~?dp0)%\\([^"%]+\.(?:c|m)?js)"/iu.exec(text);
-  return match ? win32.join(win32.dirname(shimPath), match[1]!) : null;
-}
-
-/** Where a CLI resolves on this machine, or null when it is not installed. */
+/** Where a CLI starts from on this machine (a program the person chose wins), or null when it cannot start. */
 export function resolveAgentCommand(command: string): string | null {
-  return resolveBinaryFromPath(command);
+  const id = toolIdForCommand(command);
+  if (!id) return localTools.resolveCommand(command);
+  const status = localTools.get(id);
+  return status.launch ? status.path : null;
 }
 
-/** Environment for an agent process: the person's own, minus AhaStation's terminal and token plumbing. */
+/** Environment for an agent process: the person's own, minus AhaStudio's terminal and token plumbing. */
 export function agentEnvironment(
   extra: Readonly<Record<string, string>> = {},
   envToDelete: readonly string[] = [],
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   const drop = new Set(envToDelete.map((key) => key.toUpperCase()));
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
@@ -53,17 +45,10 @@ export function spawnAgentProcess(input: {
   command: string; args: readonly string[]; cwd: string; env?: Readonly<Record<string, string>>;
   envToDelete?: readonly string[];
 }): AgentChild {
-  const resolved = resolveAgentCommand(input.command);
-  if (!resolved) throw new Error(`没有找到 ${input.command} 命令，请先安装并登录对应 CLI`);
-  let file = resolved;
-  let args = [...input.args];
-  if (/\.(cmd|bat)$/iu.test(resolved)) {
-    const entry = npmShimEntry(resolved);
-    const node = resolveBinaryFromPath('node');
-    if (!entry || !existsSync(entry) || !node) throw new Error(`无法解析 ${input.command} 的启动脚本`);
-    file = node;
-    args = [entry, ...args];
-  }
+  // npm shims run through node (or the package's own exe) so no shell sits between us and the CLI.
+  const launch = localTools.launchCommand(input.command);
+  const file = launch.file;
+  const args = [...launch.args, ...input.args];
   const env = agentEnvironment(input.env, input.envToDelete);
   return process.platform === 'win32'
     ? spawnWindowsCodexJob(file, args, input.cwd, env)

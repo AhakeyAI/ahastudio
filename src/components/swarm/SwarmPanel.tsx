@@ -18,7 +18,11 @@ import type {
   WorkstreamBoardEvent,
   WorkstreamSnapshot,
 } from '../../types';
+import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { WorkstreamAttentionList } from '../workstream/WorkstreamAttentionList';
+import { docRefTarget } from '../../lib/workstream-ui-model';
+import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
@@ -161,6 +165,8 @@ function SwarmSwitcher({ items, currentId, onChoose, label }: {
 }
 
 export function SwarmPanel({
+  mode = 'workstream',
+  workstreamId,
   cwd,
   activeSessionId,
   requestedSwarmId,
@@ -176,6 +182,8 @@ export function SwarmPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  mode?: 'workstream' | 'project';
+  workstreamId?: string | null;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
@@ -193,13 +201,12 @@ export function SwarmPanel({
 }) {
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
 
-  // Preserve pure S2 4-tab view when Workstreams are disabled (`workstreamsEnabled === false`).
-  if (!wsState.loaded) {
-    return <div className="swarm-panel"><div className="swarm-empty">Loading workstream…</div></div>;
-  }
-  if (!wsState.available) {
+  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
+  const selected = swarmState.swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
+  if (selected && !nested.has(selected.id)) {
     return (
-      <S2SwarmPanel
+      <ConversationSwarmPanel
         cwd={cwd}
         activeSessionId={activeSessionId}
         requestedSwarmId={requestedSwarmId}
@@ -208,8 +215,15 @@ export function SwarmPanel({
       />
     );
   }
+  if (mode === 'project') {
+    return <div className="swarm-panel"><div className="swarm-empty">当前会话没有活跃的 Swarm</div></div>;
+  }
+  if (!wsState.loaded || !wsState.available) {
+    return <div className="swarm-panel"><div className="swarm-empty">{wsState.error ?? '正在加载工作流…'}</div></div>;
+  }
   return (
     <WorkstreamFusedPanel
+      workstreamId={workstreamId}
       snapshot={wsState.snapshot}
       spaces={wsState.spaces}
       error={wsState.error}
@@ -230,6 +244,7 @@ export function SwarmPanel({
 }
 
 function WorkstreamFusedPanel({
+  workstreamId,
   snapshot,
   spaces,
   error,
@@ -246,6 +261,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  workstreamId?: string | null;
   snapshot: WorkstreamSnapshot | null;
   spaces: Readonly<Record<string, WorkstreamSnapshot>>;
   error: string | null;
@@ -270,6 +286,7 @@ function WorkstreamFusedPanel({
     onActiveTabChange?.(next);
   };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [requestedDoc, setRequestedDoc] = useState<RequestedDocTarget | null>(null);
   const [boardState, setBoardState] = useState<{ workstreamId: string | null; events: WorkstreamBoardEvent[] }>({
     workstreamId: null,
@@ -288,13 +305,17 @@ function WorkstreamFusedPanel({
     setRequestedDoc((prev) => consumeRequestedDoc(prev, nonce));
   }, []);
 
-  const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
+  const activeWorkstreamId = workstreamId ?? snapshot?.activeWorkstreamId ?? null;
   // Scope rendered board/graph events strictly to the active Workstream (P1-06: zero cross-space leak).
   const boardEvents = activeWorkstreamId && boardState.workstreamId === activeWorkstreamId ? boardState.events : [];
-  const activeSpace = snapshot ?? (activeWorkstreamId ? spaces[activeWorkstreamId] : null);
+  const activeSpace = activeWorkstreamId
+    ? (spaces[activeWorkstreamId] ?? (snapshot?.activeWorkstreamId === activeWorkstreamId ? snapshot : null))
+    : null;
   const activeWorkstream: Workstream | null = useMemo(
-    () => (activeWorkstreamId && activeSpace ? activeSpace.workstreams.find((w) => w.id === activeWorkstreamId) ?? null : null),
-    [activeWorkstreamId, activeSpace],
+    () => (activeWorkstreamId && (activeSpace ?? snapshot)
+      ? (activeSpace ?? snapshot)!.workstreams.find((w) => w.id === activeWorkstreamId) ?? null
+      : null),
+    [activeWorkstreamId, activeSpace, snapshot],
   );
 
   // Follow external tab / document navigation requests (e.g. clicking a `document://` chip).
@@ -464,6 +485,10 @@ function WorkstreamFusedPanel({
     docNonceRef.current += 1;
     setRequestedDoc({ workstreamId: activeWorkstream.id, path, heading: heading ?? null, nonce: docNonceRef.current });
   };
+  const openDocRef = (value: string) => {
+    const target = docRefTarget(value);
+    if (target) openDoc(target.path, target.heading);
+  };
   const handleOpenTask = (taskId: string) => {
     onSelectTask?.(taskId);
     onOpenTask?.(activeWorkstream.id, taskId);
@@ -491,11 +516,25 @@ function WorkstreamFusedPanel({
         </div>
       )}
 
+      {tab === 'overview' && (
+        <div className="ws-context-bar ws-delivery-bar">
+          <span className="ws-context-label">Git</span>
+          <GitDeliveryChip scope={{ kind: 'workstream', id: activeWorkstream.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+        </div>
+      )}
+      {tab === 'overview' && deliveryOpen && (
+        <GitDeliverySettings key={activeWorkstream.id} scope={{ kind: 'workstream', id: activeWorkstream.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
+
       {readOnly && (
         <div className="swarm-banner">This workstream snapshot comes from a newer version or could not be read, so it is read-only and changes are disabled.</div>
       )}
       {!readOnly && activeWorkstream.status === 'archived' && (
         <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
+      )}
+      {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
+      {tab === 'overview' && (
+        <WorkstreamAttentionList events={boardEvents} onOpenDoc={openDoc} onOpenTask={handleOpenTask} />
       )}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
@@ -512,7 +551,7 @@ function WorkstreamFusedPanel({
               onSelectTask,
               onOpenTask: handleOpenTask,
               onOpenWorkstreamAgent: handleOpenAgent,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
               onOpenGitTarget,
             }}
           />
@@ -529,7 +568,7 @@ function WorkstreamFusedPanel({
               agents,
               readOnly,
               onOpenTask: handleOpenTask,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
             }}
           />
         )}
@@ -587,8 +626,8 @@ function WorkstreamFusedPanel({
   );
 }
 
-/** Pure S2 4-tab Swarm panel preserved verbatim for `workstreamsEnabled === false` rollback mode. */
-function S2SwarmPanel({
+/** Plain conversation Swarms use the same runtime, but their coordinator owns their Git scope. */
+function ConversationSwarmPanel({
   cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
 }: {
   cwd?: string;
@@ -600,6 +639,7 @@ function S2SwarmPanel({
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [chosen, setChosen] = useState<string | null>(null);
   const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>('overview');
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
   const current = pickSwarm(state.swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
   const swarmId = current?.id ?? null;
@@ -652,6 +692,13 @@ function S2SwarmPanel({
         <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
         <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
       </PanelSubbar>
+      <div className="ws-context-bar ws-delivery-bar">
+        <span className="ws-context-label">Git</span>
+        <GitDeliveryChip scope={{ kind: 'swarm', id: detail.session.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+      </div>
+      {deliveryOpen && (
+        <GitDeliverySettings key={detail.session.id} scope={{ kind: 'swarm', id: detail.session.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}

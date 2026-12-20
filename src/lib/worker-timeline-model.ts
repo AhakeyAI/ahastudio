@@ -239,7 +239,7 @@ const SPEC_OPEN_RE = /^=== (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 const SPEC_CLOSE_RE = /^=== END (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 
 // The header line electron/orchestration/coordinator-prompt.ts puts on a session wake-up.
-const SYSTEM_WAKE_HEAD_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+const SYSTEM_WAKE_HEAD_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake-up prompt into the messages it carries and the header meant for the agent. */
 export function splitSystemWake(prompt: string): { body: string; header: string | null } {
@@ -359,6 +359,23 @@ export function totalTokenUsage(snapshot: WorkerTimelineSnapshot | null): { inpu
 export function activeTimelineTurn(snapshot: WorkerTimelineSnapshot | null): WorkerTimelineTurn | null {
   const last = snapshot?.turns.at(-1);
   return last && last.status === 'running' ? last : null;
+}
+
+export type PlanItem = Extract<WorkerTimelineItem, { kind: 'plan' }>;
+
+/**
+ * The checklist docked above the composer: the latest step plan of the newest turn, while that turn
+ * runs or some step is unfinished. An older turn's plan never lingers once a new turn starts.
+ */
+export function activePlan(snapshot: WorkerTimelineSnapshot | null): PlanItem | null {
+  const turn = snapshot?.turns.at(-1);
+  if (!turn) return null;
+  for (let i = turn.items.length - 1; i >= 0; i -= 1) {
+    const item = turn.items[i]!;
+    if (item.kind !== 'plan' || item.steps.length === 0) continue;
+    return turn.status === 'running' || item.steps.some((step) => step.status !== 'completed') ? item : null;
+  }
+  return null;
 }
 
 type ApprovalItem = Extract<WorkerTimelineItem, { kind: 'approval' }>;

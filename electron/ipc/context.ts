@@ -16,6 +16,6 @@ export interface IpcContext {
   agentHookEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>;
   sendPtyInput?: PtyWriteFn;
   terminalTracker?: TerminalRuntimeTracker;
-  /** Workstreams runtime (W2a); absent when `workstreamsEnabled` is off. */
+  /** Workstreams runtime; populated during desktop startup. */
   workstreamService?: WorkstreamService;
 }

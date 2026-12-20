@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { resolveBinaryFromPath } from '../bin-resolve.js';
+import { localTools } from '../local-tools/service.js';
 import type { CodexRuntimeReport, RuntimeFinding, RuntimeState } from './codex-runtime-types.js';
 export type { CodexRuntimeReport } from './codex-runtime-types.js';
 export interface RuntimeConnection {
@@ -73,7 +73,7 @@ export async function inspectCodexRuntime(cwd: string, probe: boolean, launch: (
   if (!systemHome) { try { systemHome = userInfo().homedir; } catch { systemHome = home; } }
   const configHome = env.CODEX_HOME || join(home, '.codex');
   const report: CodexRuntimeReport = {
-    cwd, cli: options.cli === undefined ? resolveBinaryFromPath('codex') : options.cli,
+    cwd, cli: options.cli === undefined ? localTools.resolveCommand('codex') : options.cli,
     configFile: join(configHome, 'config.toml'), separateProfile: resolve(configHome) !== resolve(systemHome, '.codex'),
     findings: [], configSources: [], checkedAt: Date.now(),
   };
@@ -129,7 +129,7 @@ export async function inspectCodexRuntime(cwd: string, probe: boolean, launch: (
   return report;
 }
 
-export function resolveRuntimeCwd(store: WorkspaceStateStore, home: string): string {
+export function resolveRuntimeCwd(store: Pick<WorkspaceStateStore, 'read'>, home: string): string {
   try {
     const state = store.read();
     const windows = Array.isArray(state?.windows) ? state.windows : [];

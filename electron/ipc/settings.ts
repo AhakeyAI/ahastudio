@@ -1,8 +1,12 @@
 import { ipcMain, webContents } from 'electron';
+import { handleStateWrite } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
+import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
+import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
+  getCliEnvSettings,
   getSettings,
   updateSettings,
   clearVoicePrint,
@@ -66,6 +70,13 @@ export function buildAgentPermissionsUpdate(
   return parsed.ok ? { ok: true, settings: parsed.value } : parsed;
 }
 
+export function buildCliEnvUpdate(
+  value: unknown,
+): { ok: true; settings: CliEnvSettings } | { ok: false; error: string } {
+  const parsed = parseCliEnvSettings(value);
+  return parsed.ok ? { ok: true, settings: parsed.value } : parsed;
+}
+
 export interface RegisterSettingsIpcOptions {
   /** Only the person's own windows (main and settings) may change agent permissions. */
   isPersonSender?: (webContentsId: number) => boolean;
@@ -74,13 +85,19 @@ export interface RegisterSettingsIpcOptions {
 export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
-  workstreamsEnabled?: boolean;
+  autoMemoryEnabled?: boolean;
+  memoryTidyUp?: Partial<MemoryTidyUpSettings>;
+  maxRunningAgents?: number;
+  maxRunningAgentsPerCli?: number;
+  agentStallWarningMinutes?: number;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
   'swarmAutoTeam',
   'swarmAutoCleanup',
-  'workstreamsEnabled',
+  'autoMemoryEnabled',
+  'memoryTidyUp',
+  ...AGENT_SCHEDULING_KEYS,
 ]);
 
 export function buildOrchestrationSettingsUpdate(
@@ -99,13 +116,34 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
-  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'workstreamsEnabled'] as const) {
+  for (const key of ['swarmAutoTeam', 'swarmAutoCleanup', 'autoMemoryEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     // swarmAutoTeam defaults off, so turning it on is what gets stored; the others default on.
     if (key === 'swarmAutoTeam') next.swarmAutoTeam = patchObj[key] as boolean;
     else if (patchObj[key]) delete next[key];
     else next[key] = false;
+  }
+
+  for (const key of AGENT_SCHEDULING_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
+    const value = patchObj[key];
+    if (!isAgentSchedulingValue(key, value)) return { ok: false, error: `${key} must be an integer from 0 to ${AGENT_SCHEDULING_MAX[key]}` };
+    next[key] = value;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'memoryTidyUp')) {
+    const value = patchObj.memoryTidyUp;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'memoryTidyUp must be an object' };
+    const fields = value as Record<string, unknown>;
+    for (const key of Object.keys(fields)) {
+      if (!['on', 'every', 'at', 'cli'].includes(key)) return { ok: false, error: `unknown memoryTidyUp field: ${key}` };
+    }
+    if (fields.on !== undefined && typeof fields.on !== 'boolean') return { ok: false, error: 'memoryTidyUp.on must be a boolean' };
+    if (fields.every !== undefined && fields.every !== 'night' && fields.every !== 'week') return { ok: false, error: 'memoryTidyUp.every is invalid' };
+    if (fields.at !== undefined && (typeof fields.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(fields.at))) return { ok: false, error: 'memoryTidyUp.at is invalid' };
+    if (fields.cli !== undefined && fields.cli !== 'codex' && fields.cli !== 'claude' && fields.cli !== 'pi') return { ok: false, error: 'memoryTidyUp.cli is invalid' };
+    next.memoryTidyUp = { ...(next.memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP), ...fields } as MemoryTidyUpSettings;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };
@@ -183,12 +221,12 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return { ok: true, settings: getAgentPermissions() };
   });
 
-  ipcMain.handle('settings:set-agent-permissions', async (event, value: unknown) => {
+  handleStateWrite('settings:set-agent-permissions', async (event, value: unknown) => {
     if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
     const result = buildAgentPermissionsUpdate(value);
     if (!result.ok) return result;
     try {
-      updateSettings({ agentPermissions: result.settings });
+      await updateSettings({ agentPermissions: result.settings });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -205,6 +243,26 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return { ok: true, settings: result.settings };
   });
 
+  ipcMain.handle('settings:get-cli-env', async (event) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    return { ok: true, settings: getCliEnvSettings() };
+  });
+
+  handleStateWrite('settings:set-cli-env', async (event, value: unknown) => {
+    if (!isPerson(event.sender.id)) return { ok: false, error: 'Sender is not an authorized application window' };
+    const result = buildCliEnvUpdate(value);
+    if (!result.ok) return result;
+    try {
+      await updateSettings({ cliEnv: Object.keys(result.settings).length ? result.settings : undefined });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    for (const wc of webContents.getAllWebContents()) {
+      if (isPerson(wc.id)) wc.send('settings:cli-env-changed', result.settings);
+    }
+    return { ok: true, settings: result.settings };
+  });
+
   ipcMain.handle('settings:get-voice-config', async () => {
     const settings = getSettings();
     return {
@@ -213,15 +271,15 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  ipcMain.handle('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
-    updateSettings({ voiceLockEnabled: Boolean(enabled) });
+  handleStateWrite('settings:set-voice-lock-enabled', async (event, enabled: boolean) => {
+    await updateSettings({ voiceLockEnabled: Boolean(enabled) });
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
 
-  ipcMain.handle('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
-    if (voicePrint) updateSettings({ voicePrint });
-    else clearVoicePrint();
+  handleStateWrite('settings:set-voice-print', async (event, voicePrint: VoicePrint | null) => {
+    if (voicePrint) await updateSettings({ voicePrint });
+    else await clearVoicePrint();
     broadcastVoiceConfigChanged(event.sender.id);
     return { ok: true };
   });
@@ -261,15 +319,13 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     };
   });
 
-  ipcMain.handle('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
+  handleStateWrite('settings:set-voice-input', async (_event, patch: VoicePrefPatch) => {
     const result = buildVoicePrefUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     const next = result.next;
-    if (next.xfyunAsr) {
-      next.xfyunAsr = { ...(getSettings().xfyunAsr ?? {}), ...next.xfyunAsr };
-    }
     try {
-      updateSettings(next);
+      await updateSettings(current => next.xfyunAsr
+        ? { ...next, xfyunAsr: { ...current.xfyunAsr, ...next.xfyunAsr } } : next);
       broadcastVoiceInputChanged();
       return { ok: true };
     } catch (error) {
@@ -283,14 +339,15 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     return normalizeOrchestrationSettings(getSettings().orchestration);
   });
 
-  ipcMain.handle('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
-    const current = normalizeOrchestrationSettings(getSettings().orchestration);
-    const result = buildOrchestrationSettingsUpdate(patch, current);
-    if (!result.ok) return { ok: false, error: result.error };
+  handleStateWrite('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
     try {
-      updateSettings({ orchestration: result.settings });
+      const saved = await updateSettings(current => {
+        const result = buildOrchestrationSettingsUpdate(patch, normalizeOrchestrationSettings(current.orchestration));
+        if (!result.ok) throw new Error(result.error);
+        return { orchestration: result.settings };
+      });
       broadcastOrchestrationSettingsChanged();
-      return { ok: true, settings: result.settings };
+      return { ok: true, settings: saved.orchestration };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

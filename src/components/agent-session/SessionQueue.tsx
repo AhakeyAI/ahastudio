@@ -12,8 +12,6 @@ const QueuedRow = memo(function QueuedRow({ message, index, busy, onEdit, onRemo
     <li className="asv-queue-row">
       <span className="asv-queue-index" aria-hidden="true">{index + 1}</span>
       <span className="asv-queue-text" title={message.text}>{firstLine || '（仅附件）'}</span>
-      {message.brainQuote && <span className="asv-queue-files">含记忆引用</span>}
-      {message.brainQuoteInvalid && <span className="asv-queue-files">引用失效，请取回编辑</span>}
       {files > 0 && (
         <span className="asv-queue-files" title={`${files} 个附件`}><Paperclip size={11} aria-hidden="true" />{files}</span>
       )}

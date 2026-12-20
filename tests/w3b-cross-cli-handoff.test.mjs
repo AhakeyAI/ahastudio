@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { buildHandoffBrief, capUtf8, HANDOFF_REASON_MAX_CHARS } from '../dist-electron/workstream/workstream-handoff.js';
 import { workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
+import { insertTestMember } from './helpers/sqlite-runtime.mjs';
 import { FakeTaskDriver, git, makeRepo, makeRuntime, rawCall, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const byHandle = (store, wsId, handle) => store.listAgents(wsId, { includeArchived: true }).find((a) => a.handle === handle);
@@ -20,7 +21,7 @@ const reasonOf = (code, reason) => (error) => {
 };
 
 /** Spawns a writable codex agent `dev` on TASK-1 and waits for its first turn. */
-async function spawnDev(rt, { behavior } = {}) {
+async function spawnDev(rt) {
   rt.service.tasks.createTask(rt.ws.id, { title: 'Fix the parser', notes: 'Keep the public API; add a regression test.' });
   const spawned = await rt.service.spawnAgent(userCaller(rt.service, rt.ws.id), {
     handle: 'dev', cli: 'codex', model: 'gpt-5-codex', effort: 'high', taskId: 'TASK-1', brief: 'Fix the parser bug.',
@@ -168,7 +169,8 @@ test('I4: an unknown outcome needs a fresh ackToken before the old CLI is stoppe
   const { agent } = await spawnDev(rt);
   const orch = orchCaller(rt.service, rt.ws.id);
   await rt.service.sendMessage(orch, { sessionId: 'dev', message: 'continue' });
-  await waitFor(() => byHandle(rt.store, rt.ws.id, 'dev').status === 'running', { label: 'running' });
+  // The durable running marker precedes dispatch. Interrupt only after the provider actually wrote.
+  await waitFor(() => existsSync(join(agent.worktreePath, 'half.txt')), { label: 'second turn started writing' });
   await assert.rejects(rt.service.handoffAgent(orch, { sessionId: 'dev', targetCli: 'claude' }), reasonOf('operation_rejected', 'agent_busy'));
   await rt.service.interruptAgent(orch, { sessionId: 'dev', force: true });
   await waitFor(() => byHandle(rt.store, rt.ws.id, 'dev').lastOutcomeUnknown === true, { label: 'unknown' });
@@ -228,7 +230,7 @@ test('refusals: role 403, uninstalled CLI, orchestrator, swarm member, archived,
   const orch = service.orchestratorCredentials(ws.id);
   const devCreds = service.issueAgentCredentials(ws.id, agent.id);
   const listener = store.insertAgent(ws.id, { role: 'listener', title: 'watch', handle: 'watcher', cliId: 'codex', cwd: repo, readOnly: true });
-  const member = store.insertAgent(ws.id, { role: 'swarm-member', title: 'be', handle: 'backend', cliId: 'codex', cwd: repo, swarmSessionId: 'sw_x', swarmMemberId: 'swm_x' });
+  const member = insertTestMember(store, ws, 'backend');
   assert.equal((await rawCall(devCreds, 'HandoffAgent', { sessionId: 'dev', targetCli: 'claude' })).status, 403);
   assert.equal((await rawCall(service.issueAgentCredentials(ws.id, listener.id), 'HandoffAgent', { sessionId: 'dev', targetCli: 'claude' })).status, 403);
   assert.equal((await rawCall(service.issueAgentCredentials(ws.id, member.id), 'HandoffAgent', { sessionId: 'dev', targetCli: 'claude' })).status, 403);
@@ -245,11 +247,8 @@ test('refusals: role 403, uninstalled CLI, orchestrator, swarm member, archived,
   assert.equal((await call({ sessionId: 'watcher', targetCli: 'claude' })).data?.reason, 'agent_archived');
 
   await first.close();
-  const file = join(root, 'workstreams', ws.id, 'workstream.json');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
   const second = await makeRuntime(t, { root, workstreamId: ws.id });
+  second.store.close();
   const res = await rawCall(second.service.orchestratorCredentials(ws.id), 'HandoffAgent', { sessionId: 'dev', targetCli: 'claude' });
   assert.equal(res.body.code, 'state_read_only');
 });

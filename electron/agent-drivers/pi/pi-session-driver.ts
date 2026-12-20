@@ -1,4 +1,4 @@
-// Pi's native JSON-lines RPC (`pi --mode rpc`) as an AhaStation session driver.
+// Pi's native JSON-lines RPC (`pi --mode rpc`) as an AhaStudio session driver.
 // Adapted from Orca (MIT, Copyright (c) 2026 Lovecast Inc.):
 // - src/main/pi/rpc/rpc-protocol.ts, rpc-messages.ts, rpc-turns.ts, rpc-extension-dialogs.ts
 // - src/main/pi/rpc/launch/rpc-launch.ts, src/main/pi/rpc/rpc-compaction.ts

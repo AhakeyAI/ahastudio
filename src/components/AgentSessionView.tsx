@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
 import { useOffscreenAnimationRef } from '../hooks/useOffscreenAnimationRef';
+import { useTimelineHistory } from '../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
@@ -10,7 +11,8 @@ import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
 import { composerDrafts } from '../lib/composer-drafts';
-import type { BrainQuote } from '../types';
+import { TidyUpLine } from './agent-session/TidyUpLine';
+import { SalvageLine } from './agent-session/SalvageLine';
 import { composerTargets } from '../lib/composer-targets';
 import { createSessionFileLinkChecker } from '../lib/session-file-link-checker';
 import { folderName } from '../lib/session-title';
@@ -25,6 +27,7 @@ import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import {
+  activePlan,
   activeTimelineTurn,
   currentThreadHasTurns,
   deriveSessionStageBadge,
@@ -32,7 +35,6 @@ import {
   totalTokenUsage,
 } from '../lib/worker-timeline-model';
 import type {
-  AgentDriverId,
   AgentPermissionState,
   AgentSessionInfo,
   AgentSessionPolicy,
@@ -53,6 +55,7 @@ import {
 import { agentPermissionsClient } from '../lib/agent-permissions-client';
 import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { SessionTurnList } from './agent-session/SessionTurnList';
+import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
 import {
   SessionDisclosureContext,
@@ -83,7 +86,7 @@ export function AgentSessionView({
   interactive?: boolean;
 }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
+  const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
   // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
   const direct = isStandaloneSession(win.workerId);
   const info = useSyncExternalStore(
@@ -101,18 +104,19 @@ export function AgentSessionView({
   const handoff = info?.handoff ?? null;
   const resumable = !handoff && Boolean(info?.providerSessionId) && (info?.status === 'suspended' || info?.status === 'failed');
   const title = info?.title || win.title;
-  const usageTotals = totalTokenUsage(timeline);
+  const usageTotals = totalTokenUsage(liveTimeline);
   // Value-stable: a streaming patch without new token counts must not re-render the composer.
   const usage = useMemo(
     () => usageTotals,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [usageTotals?.input, usageTotals?.output, usageTotals?.total],
   );
-  const activeTurn = activeTimelineTurn(timeline);
+  const activeTurn = activeTimelineTurn(liveTimeline);
   const running = Boolean(activeTurn);
   const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
-  const approvals = useShallowStableArray(useMemo(() => pendingApprovals(timeline), [timeline]));
+  const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
+  const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
@@ -150,12 +154,6 @@ export function AgentSessionView({
     }
   }, [fileLinkExistence, running]);
 
-  const [replyIndex] = useState(createReplyIndex);
-  const { rowKeys, loadedIds, latestResponseKey } = useMemo(
-    () => replyIndex(timeline?.turns), [replyIndex, timeline?.turns],
-  );
-  const replyReveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
-
   const dockRef = useRef<HTMLDivElement>(null);
   const [dockHeight, setDockHeight] = useState(0);
   useLayoutEffect(() => {
@@ -174,8 +172,16 @@ export function AgentSessionView({
     return () => observer.disconnect();
   }, []);
   const composerInset = dockHeight + DOCK_GAP;
-  const scroll = useTimelineScroll({ lastTurnKey: timeline?.turns.at(-1)?.key ?? null, composerInset });
+  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset });
   const { scrollToEnd } = scroll;
+  const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
+  const { timeline } = history;
+
+  const [replyIndex] = useState(createReplyIndex);
+  const { rowKeys, loadedIds, latestResponseKey } = useMemo(
+    () => replyIndex(timeline?.turns), [replyIndex, timeline?.turns],
+  );
+  const replyReveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
 
   const session = useMemo(() => ({
     cwd, appearance, onNotify, fileLinkExistence,
@@ -236,7 +242,7 @@ export function AgentSessionView({
     };
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
-  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => {
+  const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -244,7 +250,6 @@ export function AgentSessionView({
       const deliver = sessions.enqueue ?? sessions.send;
       const ok = await run('send', () => deliver({
         id: sessionId, text,
-        ...(options?.brainQuote ? { brainQuote: options.brainQuote } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(options?.freshContext ? { freshContext: true } : {}),
         ...(nextPolicy && nextPolicy !== info?.policy ? { policy: nextPolicy } : {}),
@@ -384,9 +389,8 @@ export function AgentSessionView({
       const draft = composerDrafts.get(oldId);
       draft.attachments.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
       composerDrafts.set(res.session.id, { text: draft.text, attachments: [], freshContext: false });
-      composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false, brainQuote: null });
-      const detached = [draft.attachments.length && `${draft.attachments.length} 个附件`, draft.brainQuote && '项目记忆引用'].filter(Boolean);
-      if (detached.length) onNotify?.(`已换成 ${agent.label}，草稿里的${detached.join('和')}需要重新添加`);
+      composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false });
+      if (draft.attachments.length) onNotify?.(`已换成 ${agent.label}，草稿里的 ${draft.attachments.length} 个附件需要重新添加`);
       const defaultTitle = win.title === `${DRIVER_LABELS[info.provider]} 会话`;
       stageWindowStore.retargetAgentSession(win.id, {
         workerId: res.session.id,
@@ -553,9 +557,9 @@ export function AgentSessionView({
     );
   }, [sessionId, onNotify]);
 
-  // Workstream role only while the host serves Workstreams (`workstreamsEnabled`); otherwise plain S2.
+  // Session ownership does not depend on snapshot availability.
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const orchestratorOf = workstreamState.available && info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
+  const orchestratorOf = info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   const scopeWorkstreamId = workstreamState.available ? info?.workstreamId ?? null : null;
   useEffect(() => (scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [scopeWorkstreamId]);
   // A nested /teamwork blueprint is confirmed in chat through the existing dock (actions stay gated by the host).
@@ -682,6 +686,7 @@ export function AgentSessionView({
     <AgentSessionContext.Provider value={session}>
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
+        <TimelineHistoryContext.Provider value={history.controls}>
       <div className="agent-session-view" data-running={running || undefined}>
         <header className="asv-header">
           <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
@@ -759,6 +764,15 @@ export function AgentSessionView({
                 )
             )}
             {timeline?.turns.length ? (
+              <TimelineOlderSlot
+                more={Boolean(timeline.olderHistory && history.controls)}
+                exhausted={history.exhausted}
+                loading={history.olderLoading}
+                error={history.olderError}
+                onLoad={history.loadOlder}
+              />
+            ) : null}
+            {timeline?.turns.length ? (
               <SessionTurnList
                 turns={timeline.turns}
                 scrollerRef={scroll.scrollerRef}
@@ -801,6 +815,13 @@ export function AgentSessionView({
               </button>
             </div>
           )}
+          {direct && info?.storageError && info.status !== 'closed' && (
+            <div className="asv-storage-error" role="alert">
+              会话记录暂时无法保存（{info.storageError.message}），正在重试；恢复前不会发送新消息。
+            </div>
+          )}
+          {direct && sessionId && <TidyUpLine target={{ kind: 'session', id: sessionId }} />}
+          {direct && sessionId && <SalvageLine target={{ kind: 'session', id: sessionId }} />}
           <SessionComposer
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}
@@ -810,6 +831,7 @@ export function AgentSessionView({
             steering={steering}
             interrupting={busy === 'interrupt'}
             approvals={approvals}
+            plan={plan}
             readOnly={timeline?.readOnly}
             direct={direct}
             {...(queue ? { queue } : {})}
@@ -826,6 +848,7 @@ export function AgentSessionView({
             {...(slashControl ? { slash: slashControl } : {})}
             usage={usage}
             contextUsage={info?.contextUsage ?? null}
+            brainContext={info?.brainContext ?? null}
             {...(contextMaintenance ? { contextMaintenance } : {})}
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}
@@ -839,6 +862,7 @@ export function AgentSessionView({
           <SessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
         )}
       </div>
+        </TimelineHistoryContext.Provider>
         </SessionReplyRevealsContext.Provider>
       </SessionDisclosureContext.Provider>
     </AgentSessionContext.Provider>

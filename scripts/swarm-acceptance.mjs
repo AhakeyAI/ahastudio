@@ -10,7 +10,7 @@
 //   - the throwaway repo's main checkout HEAD and `calc.js` stay completely untouched so the person
 //     can inspect the diff and commit/merge by hand.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,7 +19,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = (p) => pathToFileURL(join(root, 'dist-electron', p)).href;
 const { SwarmService } = await import(dist('swarm/swarm-service.js'));
 const { SwarmHttpServer } = await import(dist('swarm/swarm-http.js'));
-const { SwarmStore } = await import(dist('swarm/swarm-store.js'));
+const { RuntimeSwarms } = await import(dist('workstream/runtime-swarms.js'));
+const { WorkstreamStore } = await import(dist('workstream/workstream-store.js'));
+const { openProfile } = await import(dist('persistence/sqlite/client.js'));
 const { createSwarmDriverLauncher } = await import(dist('swarm/swarm-drivers.js'));
 const { resolveBinaryFromPath } = await import(dist('bin-resolve.js'));
 
@@ -50,8 +52,11 @@ console.log(`[acceptance] throwaway repo: ${repo}`);
 
 const node = resolveBinaryFromPath('node');
 if (!node) throw new Error('node is not on PATH');
-const store = new SwarmStore(() => join(parent, 'swarm-state.json'));
-store.load();
+const profile = await openProfile(join(parent, 'profile'));
+const runtime = new WorkstreamStore({ db: profile.orchestration, rootDir: () => parent });
+await runtime.load({ orchestratorCwd: repo, cliId: 'codex' });
+const store = new RuntimeSwarms({ store: runtime, ownerFor: () => runtime.getDefaultWorkstreamId() });
+await store.hydrate();
 let http;
 const service = new SwarmService({
   store,
@@ -147,8 +152,8 @@ try {
   }
   await service.dispose();
   await http.close();
-  store.close();
+  try { await store.flushDurable(); } finally { runtime.close(); await profile.close(); }
   if (!flag('keep')) rmSync(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  else console.log(`[acceptance] kept ${parent} (state: ${readFileSync(join(parent, 'swarm-state.json'), 'utf8').length} bytes)`);
+  else console.log(`[acceptance] kept ${parent}`);
   process.exit(exitCode);
 }

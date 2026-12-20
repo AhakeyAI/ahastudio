@@ -1,6 +1,7 @@
 /**
  * Keyboard routing for the workspace. Global and tab-level shortcuts work whatever the active tab
  * is (terminal, desktop conversation, or the empty landing); split and pane shortcuts need a PTY tab.
+ * Mod+\ toggles the main-stage split (two tabs side by side), separate from a terminal's own panes.
  * `Mod` is ⌘ on macOS and Ctrl elsewhere.
  */
 
@@ -10,6 +11,8 @@ export type WorkspaceShortcut =
   | 'toggle-sidebar'
   | 'new-conversation'
   | 'toggle-right-panel'
+  | 'toggle-activity'
+  | 'toggle-stage-split'
   | 'prev-tab'
   | 'next-tab'
   | 'close-tab'
@@ -60,8 +63,15 @@ export function resolveWorkspaceShortcut(event: ShortcutKeyEvent, ctx: ShortcutC
     return key === 'k' ? 'quick-jump' : 'new-conversation';
   }
 
+  if (mod && !event.shiftKey && !event.altKey && event.key === '\\') {
+    // Ctrl+\ is SIGQUIT inside a shell; only ⌘\ is free there.
+    if (ctx.inTerminal && !ctx.mac) return null;
+    return ctx.activeKind === 'none' ? null : 'toggle-stage-split';
+  }
+
   if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return null;
   if (key === 'g') return 'toggle-right-panel';
+  if (key === 'a') return 'toggle-activity';
   if (event.key === 'PageUp') return ctx.activeKind === 'none' ? null : 'prev-tab';
   if (event.key === 'PageDown') return ctx.activeKind === 'none' ? null : 'next-tab';
   if (key === 'w') return ctx.activeKind === 'none' ? null : 'close-tab';
@@ -88,6 +98,7 @@ export function overlayShortcutAction(shortcut: WorkspaceShortcut): OverlayShort
     case 'quick-jump':
     case 'new-conversation':
     case 'toggle-right-panel':
+    case 'toggle-activity':
       return 'dismiss-and-run';
     default:
       return 'blocked';

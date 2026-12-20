@@ -1,8 +1,8 @@
 {
-  "name": "ahastation-local-cli",
+  "name": "ahastudio",
   "version": "0.1.0",
   "private": true,
-  "description": "Standalone Local CLI Workspace with Voice ASR Input extracted from AhaStation",
+  "description": "AhaStudio：在一个工作台里使用本机 AI 编程工具",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -16,6 +16,7 @@
     "build": "node scripts/fetch-speaker-model.mjs --optional && vite build && npm run build:electron",
     "test": "npm run build:electron && node scripts/run-tests.mjs",
     "test:fast": "npm run build:electron && node scripts/run-tests.mjs --fast",
+    "eval:workstream": "npm run build:electron && node --import ./tests/register-electron-stub.mjs scripts/workstream-eval.mjs",
     "test:e2e": "npm run build:electron && node scripts/run-tests.mjs --e2e",
     "dist": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/dist-current-platform.mjs",
     "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs",
@@ -40,6 +41,7 @@
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "cmdk": "^1.1.1",
+    "electron-updater": "^6.8.11",
     "fft.js": "^4.0.4",
     "lucide-react": "^1.16.0",
     "onnxruntime-web": "1.26.0",

@@ -74,7 +74,7 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
   const open = ['agents', 'tasks', 'graph', 'docs'];
   const items = m.launcherItems(open, { gitAvailable: false });
-  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'board', 'docs', 'changes', 'files', 'worktrees']);
+  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
   assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);
@@ -93,19 +93,80 @@ test('persistence stores only closable tools and survives bad storage', () => {
   assert.doesNotThrow(() => m.saveOpenTools(throwing, ['docs']));
 });
 
+test('project mode pins Changes / Files / Memory, hides Workstream-only tools, and follows standalone Swarm only when present', () => {
+  assert.deepEqual(m.DEFAULT_PROJECT_TOOLS, ['changes', 'files', 'memory']);
+  assert.deepEqual(m.normalizeOpenTools(undefined, 'project'), ['changes', 'files', 'memory']);
+  assert.deepEqual(
+    m.normalizeOpenTools(['tasks', 'graph', 'board', 'docs', 'agents', 'worktrees'], 'project'),
+    ['changes', 'files', 'memory', 'worktrees'],
+  );
+  assert.deepEqual(
+    m.normalizeOpenTools(['tasks', 'agents', 'worktrees'], 'project', { hasSwarm: true }),
+    ['changes', 'files', 'memory', 'agents', 'worktrees'],
+  );
+  assert.equal(m.isPinnedTool('changes', 'project'), true);
+  assert.equal(m.isPinnedTool('agents', 'project'), false);
+  assert.equal(m.toolForView('swarm', 'overview', 'project'), 'agents');
+  assert.equal(m.toolMetaForMode('agents', 'project').label, 'Swarm');
+  assert.equal(m.toolMetaForMode('agents', 'workstream').label, 'Agents');
+
+  const noSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: false });
+  assert.deepEqual(noSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees']);
+
+  const withSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: true });
+  assert.deepEqual(withSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees', 'agents']);
+  assert.equal(withSwarmItems.find((i) => i.id === 'agents').label, 'Swarm');
+
+  // Closing a non-pinned project tool activates its left neighbour; pinned tools stay open.
+  assert.deepEqual(
+    m.closeTool(['changes', 'files', 'memory', 'worktrees'], 'worktrees', 'worktrees', 'project'),
+    { open: ['changes', 'files', 'memory'], active: 'memory' },
+  );
+  assert.deepEqual(
+    m.closeTool(['changes', 'files', 'memory'], 'changes', 'changes', 'project'),
+    { open: ['changes', 'files', 'memory'], active: null },
+  );
+});
+
+test('per-mode tab persistence keeps Workstream and standalone project tabs independent', () => {
+  const storage = memoryStorage();
+  assert.equal(m.readRightPanelTabForMode(storage, 'workstream'), 'swarm');
+  assert.equal(m.readRightPanelTabForMode(storage, 'project'), 'changes');
+
+  m.writeRightPanelTabForMode(storage, 'workstream', 'swarm');
+  m.writeRightPanelTabForMode(storage, 'project', 'files');
+  assert.equal(m.readRightPanelTabForMode(storage, 'workstream'), 'swarm');
+  assert.equal(m.readRightPanelTabForMode(storage, 'project'), 'files');
+
+  // Legacy 'swarm' stored under aha.rightPanel.tab never traps project mode on Workstream tools.
+  const legacySwarm = memoryStorage({ [m.RIGHT_PANEL_TAB_STORAGE_KEY]: 'swarm' });
+  assert.equal(m.readRightPanelTabForMode(legacySwarm, 'workstream'), 'swarm');
+  assert.equal(m.readRightPanelTabForMode(legacySwarm, 'project'), 'changes');
+
+  // Legacy non-Swarm tab migrates cleanly into project mode once.
+  const legacyFiles = memoryStorage({ [m.RIGHT_PANEL_TAB_STORAGE_KEY]: 'files' });
+  assert.equal(m.readRightPanelTabForMode(legacyFiles, 'project'), 'files');
+
+  // Switching from a standalone Swarm conversation to a plain conversation falls back off 'swarm'.
+  assert.equal(m.sanitizeViewForMode('swarm', 'project', { hasSwarm: true }), 'swarm');
+  assert.equal(m.sanitizeViewForMode('swarm', 'project', { hasSwarm: false }), 'changes');
+  assert.equal(m.sanitizeViewForMode('swarm', 'workstream', { hasSwarm: false }), 'swarm');
+});
+
 test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps the nav contracts', () => {
   const src = readFileSync(new URL('../src/components/WorkspaceRightPanel.tsx', import.meta.url), 'utf8');
   assert.match(src, /className="wrp-add-tab"/);
   assert.match(src, /wrp-launcher/);
-  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\) \}\)/);
+  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\), mode, hasSwarm: hasStandaloneSwarm \}\)/);
   assert.match(src, /PanelRightClose/);
   assert.match(src, /Maximize2/);
   for (const contract of ['openGitTarget', 'openDocInPanel', 'onTabChange(view)']) assert.ok(src.includes(contract), contract);
-  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab\)\)/);
+  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab, mode\), mode, \{ hasSwarm: hasStandaloneSwarm \}\)/);
   const panel = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
-  const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function S2SwarmPanel'));
+  const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function ConversationSwarmPanel'));
   assert.ok(fused.length > 0);
   assert.equal(fused.includes('<PanelSubbar'), false, 'the fused Workstream view has no nested sub-tab bar');
+  assert.match(panel, /if \(mode === 'project'\)/, 'SwarmPanel never falls through to WorkstreamFusedPanel in project mode');
 });
 
 test('right panel keeps task detail tabs only; sub-agents never open as right-panel tabs', () => {

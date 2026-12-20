@@ -580,15 +580,21 @@ function quotePosixArg(value: string): string {
   return `'${value.replace(/'/gu, `'"'"'`)}'`;
 }
 
+function quotePowerShellArg(value: string): string {
+  if (value && /^[A-Za-z0-9_@%+=:,./\\-]+$/u.test(value)) return value;
+  return `'${value.replace(/'/gu, "''")}'`;
+}
+
 /**
  * Lifts an exact preset recipe out of custom arguments into a stored choice, keeping the rest of
  * the text. Anything else that sets a permission leaves the text whole (choice null).
  */
 export function liftPermissionArgsFromCustomArgs(
-  agent: PermissionAgentId, text: string | null | undefined,
+  agent: PermissionAgentId, text: string | null | undefined, platform?: string,
 ): { choice: AgentPermissionChoice | null; readOnly: boolean; args: string } {
   const original = text?.trim() ?? '';
-  const parsed = tokenizePermissionArgs(original, 'posix');
+  const win32 = platform === 'win32';
+  const parsed = tokenizePermissionArgs(original, win32 ? 'powershell' : 'posix');
   if (!original || !parsed.ok) return { choice: null, readOnly: false, args: original };
   const recipe = TERMINAL_PERMISSION_ARGS[agent];
   const candidates: { choice: AgentPermissionChoice; readOnly: boolean; words: readonly string[] }[] = [
@@ -598,6 +604,7 @@ export function liftPermissionArgsFromCustomArgs(
   const tokens = parsed.tokens;
   const terminator = tokens.indexOf('--');
   const limit = terminator < 0 ? tokens.length : terminator;
+  const quote = win32 ? quotePowerShellArg : quotePosixArg;
   for (const candidate of candidates) {
     for (let start = 0; start + candidate.words.length <= limit; start += 1) {
       if (!candidate.words.every((word, offset) => tokens[start + offset] === word)) continue;
@@ -605,7 +612,7 @@ export function liftPermissionArgsFromCustomArgs(
       if (permissionCarrierIndices(agent, rest).length > 0) return { choice: null, readOnly: false, args: original };
       // The recipe must start at an option boundary, not inside another option's value.
       if (!permissionCarrierIndices(agent, tokens).includes(start)) continue;
-      return { choice: candidate.choice, readOnly: candidate.readOnly, args: rest.map(quotePosixArg).join(' ') };
+      return { choice: candidate.choice, readOnly: candidate.readOnly, args: rest.map(quote).join(' ') };
     }
   }
   return { choice: null, readOnly: false, args: original };

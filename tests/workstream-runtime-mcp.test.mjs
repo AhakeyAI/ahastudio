@@ -3,12 +3,12 @@
 // Sub-agents are scripted drivers that act only through the MCP server with their own tokens.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { insertTestMember, runtimeStore } from './helpers/sqlite-runtime.mjs';
 import {
   DEFAULT_WAKE_BATCH_MAX_BYTES,
   formatWorkstreamWake,
@@ -45,17 +45,18 @@ async function rejects(promise, code) {
 
 // ---------------------------------------------------------------------------------------------
 
-test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 22);
+test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', async (t) => {
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 28);
+  for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
+  for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
-  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
+  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser', 'RequestAttention']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
 
   const root = tmpDir(t);
-  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  store.load();
+  const store = await runtimeStore(t, root);
   t.after(() => store.close());
   const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
   const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
@@ -76,7 +77,8 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /Auto-teaming is OFF/,
     /always get their own Git worktree \(host-enforced\)/,
     /worktree and Git boundaries are never grantable/,
-    /The host never merges into the main checkout and never pushes to a remote/,
+    /The host never merges into the main checkout, never verifies or reviews for you/,
+    /GitMergePreview\(sources\)/,
   ]) {
     assert.match(prompt, needle);
   }
@@ -97,7 +99,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   assert.match(unisolatedPrompt, /run in the repository directly \(isolation is off for this Workstream\)/);
   assert.doesNotMatch(unisolatedPrompt, /always get their own Git worktree/);
   assert.doesNotMatch(unisolatedPrompt, /Auto-teaming is OFF/);
-  assert.match(unisolatedPrompt, /The host never merges into the main checkout and never pushes to a remote/);
+  assert.match(unisolatedPrompt, /The host never merges into the main checkout, never verifies or reviews for you/);
 });
 
 test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-blocking AskUser → P0 wake → SpaceDoc → in_review → archive → SendMessage revives', async (t) => {
@@ -105,6 +107,8 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const repo = makeRepo(root);
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
+  let drafted;
+  const draftWritten = new Promise((resolve) => { drafted = resolve; });
   const rt = await makeRuntime(t, {
     root, repo,
     behaviors: {
@@ -113,6 +117,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
         if (!prompt.includes('Windows section')) {
           assert.match(prompt, /You are @writer/);
           await call('SpaceDoc', { action: 'write', path: 'docs/env.md', content: '# Env\n\nNode 22.\n' });
+          drafted();
           await gate;
           await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review', appendNotes: 'draft in docs/env.md' });
           await call('SendMessage', { sessionId: 'orchestrator', message: 'TASK-1 ready: docs/env.md v1' });
@@ -157,6 +162,8 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   assert.match(wakes.at(-1), /\[P0\]\[ask-user-answer\].*文档语言：A/);
 
   // Shared File Space: optimistic edit, refused stale whole-doc write (kept as a conflict copy), comment.
+  // The writer drafts the doc inside its turn; `running` alone does not mean the write has landed.
+  await draftWritten;
   const read = await orch.call('SpaceDoc', { action: 'read', path: 'docs/env.md' });
   assert.equal(read.doc.version, 1);
   assert.equal(read.content, '# Env\n\nNode 22.\n');
@@ -218,7 +225,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   const insert = (role, handle, extra = {}) => store.insertAgent(ws.id, { role, title: handle, handle, cliId: 'codex', cwd: repo, ...extra });
   const taskAgent = insert('task-agent', 'dev', { taskId: 'TASK-1' });
   const listener = insert('listener', 'watcher', { readOnly: true });
-  const member = insert('swarm-member', 'backend', { swarmSessionId: 'sw_x', swarmMemberId: 'swm_x' });
+  const member = insertTestMember(store, ws, 'backend');
   const creds = {
     orchestrator: orchCreds,
     user,
@@ -229,8 +236,12 @@ test('the five roles see only their tools, and every out-of-role call is refused
 
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser'),
-    'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
+    // The person changes Git delivery through IPC, never through agent tools.
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && !n.startsWith('Git')),
+    'task-agent': [
+      'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage', 'AskUser', 'WithdrawAskUser',
+      'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',
+    ],
     listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
     'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   };
@@ -254,8 +265,11 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', status: 'done' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-2', notes: 'x' }, 403);
   await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', assigneeAgentId: null }, 403);
+  // A3: priority is a reserved scheduling field in either form.
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { priority: 'urgent' } }, 403);
+  await expectStatus('task-agent', 'UpdateTask', { taskId: 'TASK-1', fields: { note: 'ok' } }, 200);
   await expectStatus('task-agent', 'SendMessage', { sessionId: 'watcher', message: 'hi' }, 403);
-  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'AskUser', 'WithdrawAskUser', 'ReadAgentTranscript', 'StartTaskSwarm', 'CreateTask']) {
+  for (const tool of ['SpawnAgent', 'ArchiveAgent', 'InspectAgentOutcome', 'StartTaskSwarm', 'CreateTask', 'DeleteTask', 'RenameAgent']) {
     await expectStatus('task-agent', tool, {}, 403);
   }
   // D7: the host no longer offers verify / publish_to_main at all.
@@ -268,6 +282,8 @@ test('the five roles see only their tools, and every out-of-role call is refused
   await expectStatus('listener', 'CreateTask', { title: 'alert', assigneeAgentId: taskAgent.id }, 403);
   await expectStatus('listener', 'CreateTask', { title: 'alert', status: 'done' }, 403);
   await expectStatus('listener', 'SendMessage', { sessionId: 'dev', message: 'x' }, 403);
+  await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #13', fields: { priority: 'urgent' } }, 403);
+  await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', fields: { priority: 'high' } }, 403);
   assert.equal((await expectStatus('listener', 'CreateTask', { title: 'Sentry alert #12', fields: { severity: 'high' } }, 200)).result.task.status, 'todo');
   assert.match((await expectStatus('listener', 'UpdateTask', { taskId: 'TASK-2', appendNotes: 'seen again', fields: { repeats: 2 } }, 200)).result.task.notes, /seen again/);
   await expectStatus('listener', 'SpaceDoc', { action: 'list' }, 200);
@@ -383,7 +399,8 @@ test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard bound
   const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');
   assert.match(preamble, /leave the changes uncommitted/);
   assert.match(preamble, /Never run git commit, reset, rebase, checkout, merge, push or stash/);
-  assert.match(preamble, /the person reviews your diff in the right panel's Changes \/ Worktrees tabs and commits or merges it themselves/);
+  assert.match(preamble, /By default leave the changes uncommitted: the person reviews your diff in the right panel's Changes \/ Worktrees tabs/);
+  assert.match(preamble, /use the GitCommit tool/);
   assert.doesNotMatch(preamble, /host owns|host-owned|syncs and lands/i);
   assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
   assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');
@@ -532,7 +549,8 @@ test('wake queue: P0 flushes at once, P1 coalesces in the 2 s window, one wake i
   // unknown_acceptance: consumed, Orchestrator flagged, never re-sent, later wakes suspended.
   next = () => Promise.resolve({ status: 'unknown_acceptance', reason: 'timeout after send' });
   queue.notifySessionIdle('ws');
-  await waitFor(() => deliveries.length === 6, { label: 'unknown' });
+  // The delivery is recorded when the target is called; wait for its outcome to be settled.
+  await waitFor(() => deliveries.length === 6 && marked.length === 1, { label: 'unknown' });
   assert.deepEqual(kept, ['x'], 'the cursor is committed so it is never re-sent (I4)');
   assert.equal(queue.pending('ws').length, 0);
   assert.equal(marked.length, 1);
@@ -683,19 +701,15 @@ function userCaller(service, wsId) {
   return service.authenticate(service.userCredentials(wsId).token);
 }
 
-test('review: archiving in a read-only (newer-version) snapshot is refused before any process stops or worktree is deleted', async (t) => {
+test('review: archiving in a fenced runtime is refused before any process stops or worktree is deleted', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const first = await makeRuntime(t, { root, repo, behaviors: { dev: async () => 'done' } });
   const spawned = await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', brief: 'work' });
   await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
   await first.close();
-  const file = join(root, 'workstreams', first.ws.id, 'workstream.json');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
-
   const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
+  second.store.close();
   assert.equal(second.store.isWorkstreamReadOnly(first.ws.id), true);
   await assert.rejects(second.service.archiveAgent(userCaller(second.service, first.ws.id), { sessionId: 'dev', keepWorkspace: false }), (error) => error.code === 'state_read_only');
   assert.ok(existsSync(spawned.worktreePath), 'the worktree is untouched');
@@ -1090,12 +1104,7 @@ test('W2a: spawnAgent pre-checks a read-only task before any worktree, and rolls
   const { service, store, ws, repo, user } = rt;
   service.tasks.createTask(ws.id, { title: 'newer' });
   service.tasks.createTask(ws.id, { title: 'flaky' });
-  const file = service.tasks.taskFile(ws.id, 'TASK-1');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
-  writeFileSync(`${file}.bak`, JSON.stringify(parsed));
-  service.tasks.invalidate(ws.id);
+  service.tasks.isTaskReadOnly = (_id, taskId) => taskId === 'TASK-1';
   const worktrees = () => git(repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length;
   await assert.rejects(service.spawnAgent(user, { handle: 'dev1', cli: 'codex', taskId: 'TASK-1', brief: 'x' }), (error) => error.code === 'state_read_only');
   assert.equal(worktrees(), 1, 'refused before a worktree was created');
@@ -1175,18 +1184,24 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   await orch.tools();
 
   await orch.call('SpawnAgent', { handle: 'soft', cli: 'codex', brief: 'long job' });
-  await waitFor(() => agentByHandle(store, ws.id, 'soft')?.status === 'running', { label: 'soft running' });
+  // `running` is durable before the dispatch hands the turn over; an interrupt in that window only
+  // cancels the dispatch (nothing reached the provider). Interrupt once the driver holds the turn.
+  await waitFor(() => agentByHandle(store, ws.id, 'soft')?.status === 'running'
+    && drivers.find((d) => d.spec.handle === 'soft')?.busy, { label: 'soft turn started' });
   const soft = drivers.find((d) => d.spec.handle === 'soft');
   const softResult = await orch.call('InterruptAgent', { sessionId: 'soft' });
   assert.deepEqual([softResult.interrupted, softResult.via], [true, 'turn']);
   assert.equal(agentByHandle(store, ws.id, 'soft').status, 'idle');
   assert.equal(agentByHandle(store, ws.id, 'soft').lastOutcomeUnknown, false);
+  assert.equal(service.wakeQueue.pending(ws.id).some((e) => /@soft/.test(e.text)), false, 'the Orchestrator is not woken about its own interrupt');
+  assert.equal(rt.wakes.some((prompt) => /@soft/.test(prompt)), false);
   assert.equal(soft.alive, true, 'the process and its conversation stay');
   assert.equal((await rawCall(soft.spec.credentials, '_context')).status, 200, 'credentials are not revoked');
   assert.equal((await orch.call('InterruptAgent', { sessionId: 'soft' })).interrupted, false, 'idempotent when idle');
 
   const spawned = await orch.call('SpawnAgent', { handle: 'hard', cli: 'codex', brief: 'stuck job' });
-  await waitFor(() => agentByHandle(store, ws.id, 'hard')?.status === 'running', { label: 'hard running' });
+  await waitFor(() => agentByHandle(store, ws.id, 'hard')?.status === 'running'
+    && drivers.find((d) => d.spec.handle === 'hard')?.hung, { label: 'hard turn started' });
   const hard = drivers.find((d) => d.spec.handle === 'hard');
   const hardResult = await orch.call('InterruptAgent', { sessionId: 'hard' });
   assert.deepEqual([hardResult.interrupted, hardResult.via], [true, 'process']);
@@ -1202,24 +1217,18 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.equal(drivers.at(-1).openInput.resumeSessionId, hard.sessionId, 'the same conversation resumes');
 });
 
-test('W2a: ListTasks lists unreadable task files without blocking the rest', async (t) => {
+test('W2a: ListTasks omits soft-deleted tasks without reusing their numbers', async (t) => {
   const rt = await makePausable(t);
   const { service, ws } = rt;
   service.tasks.createTask(ws.id, { title: 'ok' });
   service.tasks.createTask(ws.id, { title: 'broken' });
-  const file = service.tasks.taskFile(ws.id, 'TASK-2');
-  writeFileSync(file, '{ not json');
-  writeFileSync(`${file}.bak`, '{ not json');
-  service.tasks.invalidate(ws.id);
+  service.tasks.deleteTask(ws.id, 'TASK-2');
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
   await orch.tools();
   const listed = await orch.call('ListTasks');
   assert.deepEqual(listed.tasks.map((task) => task.id), ['TASK-1']);
-  assert.equal(listed.unreadable.length, 1);
-  assert.equal(listed.unreadable[0].taskId, 'TASK-2');
-  assert.match(listed.unreadable[0].reason, /JSON/);
-  assert.equal(service.tasks.createTask(ws.id, { title: 'next' }).id, 'TASK-3', 'the unreadable number stays reserved');
+  assert.equal(service.tasks.createTask(ws.id, { title: 'next' }).id, 'TASK-3', 'the deleted number stays reserved');
 });
 
 test('W2a: SendMessage(taskId) hands an idle agent another open task; closed tasks and sub-agent callers are refused', async (t) => {
@@ -1254,7 +1263,9 @@ test('W2a: a person taking over a sub-agent (message or stop) sends the Orchestr
   const dev = agentByHandle(store, ws.id, 'dev');
   await service.personSendToAgent(ws.id, dev.id, 'please hold on and use plan B');
   await waitFor(() => wakes.some((w) => /\[P1\]\[notice\] \[human-takeover\] 人直接给 @dev/.test(w)), { timeoutMs: 10_000, label: 'takeover sync' });
-  await waitFor(() => agentByHandle(store, ws.id, 'dev').status === 'running', { label: 'running' });
+  // `running` is durable before the turn is handed over; stop once the driver is inside the turn.
+  await waitFor(() => agentByHandle(store, ws.id, 'dev').status === 'running'
+    && rt.drivers.some((d) => d.spec.handle === 'dev' && d.hung), { label: 'running' });
   const stopped = await service.personInterruptAgent(ws.id, dev.id);
   assert.equal(stopped.interrupted, true);
   assert.equal(stopped.lastOutcomeUnknown, true, 'the scripted driver cannot stop a turn: force-killed, outcome unknown');
@@ -1269,11 +1280,8 @@ test('W2a I10: a newer-version Workstream refuses every write at the HTTP entry 
   await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', taskId: 'TASK-1', brief: 'work' });
   await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
   await first.close();
-  const file = join(root, 'workstreams', first.ws.id, 'workstream.json');
-  const parsed = JSON.parse(readFileSync(file, 'utf8'));
-  parsed.version = 99;
-  writeFileSync(file, JSON.stringify(parsed));
   const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
+  second.store.close();
   const orch = second.service.orchestratorCredentials(first.ws.id);
   const dev = agentByHandle(second.store, first.ws.id, 'dev');
   const devCreds = second.service.issueAgentCredentials(first.ws.id, dev.id);
@@ -1816,4 +1824,618 @@ test('SpawnAgent rejects an unknown policyCap instead of silently widening the a
     return true;
   });
   assert.equal(store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.handle === 'dev').length, 0, 'no agent was created');
+});
+
+test('standalone turn wakes distinguish reports, silent turns, failures and a lost writer', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    probe: async ({ turn, call, driver }) => {
+      if (turn === 1 || turn === 3) await call('SendMessage', { sessionId: 'orchestrator', message: 'report ' + turn });
+      if (turn === 3) throw new Error('model crashed');
+      if (turn === 4) {
+        driver.hung = true;
+        driver.spec.events.onExit('transport lost');
+        driver.confirmExit();
+      }
+      return 'tail ' + turn;
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(user, { handle: 'probe', cli: 'codex', readOnly: true, brief: 'first' });
+  const notices = () => service.wakeQueue.pending(ws.id).filter(e => e.kind === 'notice').map(e => e.text);
+  const agent = () => store.getAgent(ws.id, agentId);
+  await waitFor(() => agent().turnCount === 1);
+  assert.deepEqual(notices(), []);
+  for (const turn of [2, 3, 4]) {
+    await service.sendMessage(user, { sessionId: agentId, message: 'next ' + turn });
+    await waitFor(() => turn === 4 ? agent().lastOutcomeUnknown : agent().turnCount === turn);
+  }
+  assert.equal(notices().length, 3);
+  assert.match(notices()[0], /\[silent\].*tail 2/);
+  assert.match(notices()[1], /\[failed\].*model crashed/);
+  assert.match(notices()[2], /\[exited\].*probe.*InspectAgentOutcome/);
+  assert.equal(service.wakeQueue.pending(ws.id).filter(e => e.kind === 'agent-message').length, 2);
+  assert.ok(store.listBoardEvents(ws.id).some(e => e.to?.includes('orchestrator') && e.summary.includes('结果未知')));
+});
+
+test('a listener that ends a turn quietly does not wake the Orchestrator, a failed turn does', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    watch: async ({ turn }) => {
+      if (turn === 2) throw new Error('quota exceeded');
+      return 'nothing new';
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(user, { handle: 'watch', cli: 'codex', role: 'listener', readOnly: true, brief: 'watch alerts' });
+  const notices = () => service.wakeQueue.pending(ws.id).filter(e => e.kind === 'notice').map(e => e.text);
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 1);
+  assert.deepEqual(notices(), []);
+  await service.sendMessage(user, { sessionId: agentId, message: 'check again' });
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 2);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0], /\[failed\].*quota exceeded/);
+});
+
+test('moving the task to in_review counts as the turn report; a turn the CLI interrupted itself is told apart from a failure', async t => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: {
+    dev: async ({ turn, call, driver }) => {
+      if (turn === 1) {
+        await call('UpdateTask', { taskId: 'TASK-1', status: 'in_review' });
+        return 'ready for review';
+      }
+      driver.hung = true;
+      driver.busy = false;
+      driver.spec.events.onTurnCompleted(driver.latestTurnKey, { turnId: driver.latestTurnKey, stopReason: 'interrupted', finalText: '', diff: null, usage: null, error: null });
+      return '';
+    },
+  } });
+  rt.busy.value = true;
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  service.createTask(user, { title: 'feature' });
+  const { agentId } = await service.spawnAgent(user, { handle: 'dev', cli: 'codex', readOnly: true, brief: 'build', taskId: 'TASK-1' });
+  const wakes = () => service.wakeQueue.pending(ws.id);
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 1);
+  assert.deepEqual(wakes().map(e => e.kind), ['task-in-review'], 'one wake for the turn, no [silent] notice');
+  await service.sendMessage(user, { sessionId: agentId, message: 'one more thing' });
+  await waitFor(() => store.getAgent(ws.id, agentId).turnCount === 2);
+  const notices = wakes().filter(e => e.kind === 'notice').map(e => e.text);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /@dev TASK-1 \[interrupted\]/);
+  assert.doesNotMatch(notices[0], /\[failed\]/);
+});
+
+test('B2: archiving frees the runner timeline maps; a revived agent keeps its seqs rising; deleting the Workstream forgets them', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let turns = 0;
+  const rt = await makeRuntime(t, { root, repo, behaviors: { keeper: async () => { turns += 1; return `turn ${turns}`; } } });
+  const { service, store, ws } = rt;
+  const user = service.personCaller(ws.id);
+  const runner = service.runner;
+  const spawned = await service.spawnAgent(user, { handle: 'keeper', cli: 'codex', readOnly: true, brief: 'first' });
+  const id = spawned.agentId;
+  const idleAfter = (n) => waitFor(() => store.getAgent(ws.id, id)?.turnCount === n && store.getAgent(ws.id, id).status === 'idle'
+    && !runner.isRunning(id), { label: `turn ${n} idle` });
+  await idleAfter(1);
+  const live = runner.agentTimeline(id);
+  assert.equal(live.turns.length, 1);
+  assert.equal(runner.timelineFootprint(id).live, true);
+  assert.ok(runner.timelineFootprint(id).recent > 0);
+
+  await service.archiveAgent(user, { sessionId: id, keepWorkspace: true });
+  const releasedSeq = runner.timelineSeq(id);
+  assert.ok(releasedSeq > 0);
+  assert.deepEqual(runner.timelineFootprint(id), { live: false, recent: 0, seq: true, released: true },
+    'the live timeline and recent lines are freed; only the two seq numbers stay');
+  assert.equal(runner.agentTimeline(id), null);
+  const measured = await runner.measureOutcome(store.getAgent(ws.id, id));
+  assert.equal(measured.snapshot.timelineSeq, releasedSeq, 'the outcome seq ackTokens bind does not restart at 0 after archive');
+
+  // The archived transcript is rebuilt from durable history, after the header seq the renderer already saw.
+  const reloaded = await service.loadedAgentTimeline({ workstreamId: ws.id, id });
+  assert.equal(reloaded.turns.length, 1);
+  assert.equal(reloaded.turns[0].key, live.turns[0].key);
+  assert.ok(reloaded.seq > live.seq, `rebuilt header seq ${reloaded.seq} must exceed the released ${live.seq}`);
+  assert.equal(runner.timelineFootprint(id).released, false, 'the rebuilt timeline carries the seq now');
+
+  const revived = await service.sendMessage(user, { sessionId: id, message: 'second' });
+  assert.equal(revived.revived, true);
+  await idleAfter(2);
+  const after = runner.agentTimeline(id);
+  assert.deepEqual(after.turns.map((turn) => turn.key).slice(0, 1), [live.turns[0].key], 'earlier turns stay in front');
+  assert.equal(after.turns.length, 2);
+  assert.ok(after.turns[1].generation > after.turns[0].generation, 'new turn keys continue after the stored ones');
+  assert.ok(after.seq > reloaded.seq);
+  assert.ok(runner.timelineSeq(id) > releasedSeq, 'the outcome seq keeps rising across the revival');
+
+  await service.deleteWorkstream(ws.id, { force: true });
+  assert.deepEqual(runner.timelineFootprint(id), { live: false, recent: 0, seq: false, released: false }, 'a deleted Workstream leaves nothing behind');
+});
+
+test('A6: wake overflow is written only to an idle target, under one deterministic path per wake', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { store, ws, service, wakes, wakeResult, busy } = await makeRuntime(t, { root, repo });
+
+  // 1. A busy target gets no overflow write at all.
+  let orchBusy = true;
+  let busyAfterNextWrite = false;
+  const keys = [];
+  let delivered = 0;
+  const q = new WorkstreamWakeQueue({
+    store,
+    isBusy: () => orchBusy,
+    persistOverflow: async ({ key }) => {
+      keys.push(key);
+      if (busyAfterNextWrite) {
+        busyAfterNextWrite = false;
+        orchBusy = true;
+      }
+      return `system/overflow/${key.replace(/[^a-z0-9]/gi, '_').slice(0, 40)}.md`;
+    },
+    deliverWake: async () => { delivered += 1; return { status: 'accepted' }; },
+    maxEventBytes: 300,
+    windowMs: 5,
+  });
+  t.after(() => q.close());
+  q.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: 'A'.repeat(600) });
+  q.enqueue(ws.id, { priority: 'P1', kind: 'notice', text: 'B'.repeat(600) });
+  assert.deepEqual(await q.flush(ws.id), { status: 'busy' });
+  assert.equal(keys.length, 0, 'no overflow document is written for a busy target');
+
+  // 2. The target turns busy after the first event document: the second one is not written this attempt.
+  orchBusy = false;
+  busyAfterNextWrite = true;
+  assert.deepEqual(await q.flush(ws.id), { status: 'busy' });
+  assert.equal(keys.length, 1, 'stops before the next overflow write');
+  assert.equal(q.pending(ws.id).length, 2, 'the batch goes back untouched');
+  assert.equal(delivered, 0);
+
+  // 3. The retry derives the same keys from the same events.
+  orchBusy = false;
+  const firstKey = keys[0];
+  keys.length = 0;
+  const ok = await q.flush(ws.id);
+  assert.equal(ok.status, 'accepted');
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], firstKey, 'the same event persists under the same key on retry');
+  assert.match(firstKey, /^event:/);
+  assert.notEqual(keys[0], keys[1]);
+
+  // 4. End to end: a refused delivery is retried with the same overflow document, never a second one.
+  const overflowDocs = async () => (await service.space.listDocs(ws.id)).filter((d) => d.path.startsWith('system/overflow/'));
+  const docsBefore = (await overflowDocs()).length;
+  wakeResult.value = { status: 'not_accepted', reason: 'driver not ready' };
+  busy.value = false;
+  service.wakeQueue.enqueue(ws.id, { priority: 'P0', kind: 'doc-comment', text: `LONG_${'Z'.repeat(6_000)}_END` });
+  await waitFor(() => wakes.length >= 1, { label: 'first (refused) wake' });
+  wakeResult.value = { status: 'accepted' };
+  service.wakeQueue.notifySessionIdle(ws.id);
+  await waitFor(() => wakes.length >= 2, { label: 'retried wake' });
+  const link = (prompt) => /\[查看完整内容\]\(document:\/\/(system\/overflow\/[^)]+\.md)\)/.exec(prompt)?.[1];
+  assert.ok(link(wakes[0]), wakes[0]);
+  assert.equal(link(wakes[1]), link(wakes[0]), 'the retry links the same overflow document');
+  assert.match(link(wakes[0]), /^system\/overflow\/wake-[A-Za-z0-9_-]+-[0-9a-f]{24}\.md$/);
+  const docs = await overflowDocs();
+  assert.equal(docs.length, docsBefore + 1, 'one overflow document per wake event, however often it is retried');
+  assert.equal(docs.find((d) => d.path === link(wakes[0])).version, 1, 'identical bytes are not rewritten');
+  const saved = await service.space.getDoc(ws.id, link(wakes[0]));
+  assert.match(saved.content.toString('utf8'), /LONG_Z+_END/);
+});
+
+test('A5: a wake delivery that never answers settles as unknown after the host timeout, is never re-sent, and later wakes flow again', async (t) => {
+  let suspended = false;
+  const marked = [];
+  const deliveries = [];
+  let next = () => new Promise(() => {});
+  const queue = new WorkstreamWakeQueue({
+    windowMs: 10,
+    deliverTimeoutMs: 80,
+    store: {
+      isWakeSuspended: () => suspended,
+      markAgentOutcomeUnknown: (_ws, id, reason) => { suspended = true; marked.push({ id, reason }); },
+      getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+    },
+    isBusy: () => false,
+    deliverWake: async (_ws, prompt) => {
+      deliveries.push(prompt);
+      return next();
+    },
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'first wake' });
+  await waitFor(() => deliveries.length === 1, { timeoutMs: 1_000, label: 'first delivery' });
+  assert.equal(queue.isInFlight('ws'), true);
+  await waitFor(() => marked.length === 1, { timeoutMs: 2_000, label: 'timeout settled as unknown' });
+  assert.equal(marked[0].id, 'orch');
+  assert.match(marked[0].reason, /wake_deliver_timeout/);
+  assert.equal(queue.isInFlight('ws'), false, 'the in-flight slot is released');
+  assert.deepEqual(queue.pending('ws'), [], 'the batch is consumed, not put back');
+
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'second wake' });
+  await delay(150);
+  assert.equal(deliveries.length, 1, 'nothing is re-sent while the outcome is unknown');
+  assert.deepEqual(queue.pending('ws').map((e) => e.text), ['second wake']);
+
+  // The person clears the unknown outcome: the next wake goes out normally, without the first batch.
+  suspended = false;
+  next = async () => ({ status: 'accepted' });
+  queue.notifySessionIdle('ws');
+  await waitFor(() => deliveries.length === 2, { timeoutMs: 1_000, label: 'next wake delivered' });
+  assert.match(deliveries[1], /second wake/);
+  assert.doesNotMatch(deliveries[1], /first wake/);
+  await waitFor(() => !queue.isInFlight('ws'), { timeoutMs: 1_000 });
+  assert.deepEqual(queue.pending('ws'), []);
+});
+
+test('C1: sweepInFlight reports a stuck wake once at the limit and once at twice it, without cancelling it', async (t) => {
+  let clock = 1_000_000;
+  let release;
+  const queue = new WorkstreamWakeQueue({
+    windowMs: 10,
+    deliverTimeoutMs: 0,
+    now: () => clock,
+    store: {
+      isWakeSuspended: () => false,
+      markAgentOutcomeUnknown: () => {},
+      getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+    },
+    isBusy: () => false,
+    deliverWake: () => new Promise((resolve) => { release = resolve; }),
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'stuck' });
+  await waitFor(() => queue.isInFlight('ws') && release, { timeoutMs: 1_000 });
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
+  clock += 61_000;
+  assert.deepEqual(queue.sweepInFlight(60_000), [{ key: 'ws', ageMs: 61_000, escalated: false }]);
+  assert.deepEqual(queue.sweepInFlight(60_000), [], 'once per level');
+  clock += 60_000;
+  assert.deepEqual(queue.sweepInFlight(60_000), [{ key: 'ws', ageMs: 121_000, escalated: true }]);
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
+  assert.equal(queue.isInFlight('ws'), true, 'observability only: still in flight');
+  release({ status: 'accepted' });
+  await waitFor(() => !queue.isInFlight('ws'), { timeoutMs: 1_000 });
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
+});
+
+// TASK-4: Workstream tool gaps -------------------------------------------------------------------
+
+async function callRaw(creds, tool, args, expect) {
+  const res = await rawCall(creds, tool, args);
+  if (typeof expect === 'number') assert.equal(res.status, expect, `${tool} ${JSON.stringify(args)} → ${JSON.stringify(res.body)}`);
+  else if (typeof expect === 'string') assert.equal(res.body.code, expect, `${tool} ${JSON.stringify(args)} → ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+function markReadOnly(t, store, wsId) {
+  const real = store.isWorkstreamReadOnly.bind(store);
+  store.isWorkstreamReadOnly = (id) => id === wsId || real(id);
+  const restore = () => { store.isWorkstreamReadOnly = real; };
+  t.after(restore);
+  return restore;
+}
+
+test('TASK-4 SpaceDoc(delete): CAS on expectedVersion, not_found, protected prefixes, read-only and a refreshed listing', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, store, ws } = await makeRuntime(t, { root, repo });
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: repo, taskId: 'TASK-1' });
+  const orch = service.orchestratorCredentials(ws.id);
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'notes/a.md', content: '# A\n' }, 200);
+  await callRaw(orch, 'SpaceDoc', { action: 'edit', path: 'notes/a.md', oldText: '# A', newText: '# A2', baseVersion: 1 }, 200);
+  const stale = await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 1 }, 'operation_rejected');
+  assert.equal(stale.data.reason, 'version_conflict');
+  assert.equal(stale.data.currentVersion, 2);
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 0 }, 'invalid_argument');
+  assert.equal((await callRaw(devCreds, 'SpaceDoc', { action: 'read', path: 'notes/a.md' }, 200)).result.content, '# A2\n', 'a refused delete keeps the doc');
+
+  const removed = (await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'notes/a.md', expectedVersion: 2 }, 200)).result;
+  assert.deepEqual(removed, { deleted: true, path: 'notes/a.md', version: 2 });
+  const listed = (await callRaw(orch, 'SpaceDoc', { action: 'list' }, 200)).result;
+  assert.equal(JSON.stringify(listed).includes('notes/a.md'), false, 'the listing no longer shows the deleted doc');
+  await callRaw(orch, 'SpaceDoc', { action: 'read', path: 'notes/a.md' }, 'not_found');
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/a.md' }, 'not_found');
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/never.md' }, 'not_found');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'doc-published' && /删除 notes\/a\.md（v2）/.test(e.summary)));
+  // The path is free again: a new doc starts over at v1.
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'notes/a.md', content: 'again\n' }, 200)).result.doc.version, 1);
+  // Unconditional delete (no expectedVersion) works too.
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'notes/a.md' }, 200)).result.deleted, true);
+
+  // setup-notes/ and system/ belong to the coordinators.
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'setup-notes/env.md', content: '# Env\n' }, 200);
+  const denied = await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'setup-notes/env.md' }, 403);
+  assert.equal(denied.code, 'permission_denied');
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: 'System/overflow/x.md' }, 403);
+  await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: './setup-notes/../setup-notes/env.md' }, 403);
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'setup-notes/env.md' }, 200)).result.deleted, true);
+
+  // A read-only Workstream refuses delete at the entry.
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'keep.md', content: 'k\n' }, 200);
+  const restore = markReadOnly(t, store, ws.id);
+  await callRaw(orch, 'SpaceDoc', { action: 'delete', path: 'keep.md' }, 'state_read_only');
+  restore();
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'read', path: 'keep.md' }, 200)).result.content, 'k\n');
+});
+
+test('TASK-4 AskUser.detailedContext: validated, persisted across a restart, legacy cards unaffected', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo });
+  const orch = rt.service.orchestratorCredentials(rt.ws.id);
+  const detail = '## 背景\n\n- 方案 A：快\n- 方案 B：稳\n\n```ts\nconst x = 1;\n```';
+  const asked = (await callRaw(orch, 'AskUser', { questions: [{ ...question('方案'), detailedContext: `${detail}  \n\n` }, question('旧卡')] }, 200)).result;
+  const item = rt.store.listAskUserItems(rt.ws.id).find((i) => i.id === asked.askId);
+  assert.equal(item.questions[0].detailedContext, detail, 'trailing whitespace is trimmed');
+  assert.equal('detailedContext' in item.questions[1], false, 'a question without it stays as before');
+  const blank = (await callRaw(orch, 'AskUser', { questions: [{ ...question('空白'), detailedContext: '   \n ' }] }, 200)).result;
+  assert.equal('detailedContext' in rt.store.listAskUserItems(rt.ws.id).find((i) => i.id === blank.askId).questions[0], false);
+  await callRaw(orch, 'AskUser', { questions: [{ ...question('超长'), detailedContext: 'x'.repeat(16_001) }] }, 'invalid_argument');
+  await callRaw(orch, 'AskUser', { questions: [{ ...question('类型'), detailedContext: 42 }] }, 'invalid_argument');
+  assert.equal((await callRaw(orch, 'AskUser', { questions: [{ ...question('上限'), detailedContext: 'y'.repeat(16_000) }] }, 200)).result.status, 'pending');
+
+  await rt.close();
+  const reopened = await makeRuntime(t, { root, repo, workstreamId: rt.ws.id });
+  const again = reopened.store.listAskUserItems(rt.ws.id).find((i) => i.id === asked.askId);
+  assert.equal(again.questions[0].detailedContext, detail, 'detailedContext survives a restart');
+  assert.equal('detailedContext' in again.questions[1], false);
+});
+
+test('TASK-4 SendMessage.attachments: own-workspace files only, realpath-checked, published under system/attachments/', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const state = {};
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: { reader: async ({ prompt }) => { state.prompt = prompt; return 'read it'; } },
+  });
+  const { service, store, ws, wakes } = rt;
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const agentCwd = join(root, 'dev-wt');
+  const outside = join(root, 'outside');
+  mkdirSync(agentCwd, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(agentCwd, 'notes.txt'), '日志：全部通过\n');
+  writeFileSync(join(agentCwd, 'shot.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+  writeFileSync(join(agentCwd, 'blob.bin'), Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x00, 0xc3]));
+  writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+  symlinkSync(outside, join(agentCwd, 'link'), 'junction');
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: agentCwd, taskId: 'TASK-1' });
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+  const send = (attachments, expect) => callRaw(devCreds, 'SendMessage', { sessionId: 'orchestrator', message: '附件见下', attachments }, expect);
+
+  const ok = (await send([join(agentCwd, 'notes.txt'), join(agentCwd, 'shot.png')], 200)).result;
+  assert.equal(ok.attachments.length, 2);
+  for (const a of ok.attachments) {
+    assert.match(a.path, /^system\/attachments\/[^/]+-dev-[0-9a-f]{6}\/(notes\.txt|shot\.png)$/);
+    assert.equal('localPath' in a, false, 'the sender never sees host paths');
+  }
+  assert.deepEqual(ok.attachments.map((a) => a.mime).sort(), ['image/png', 'text/plain']);
+  const textDoc = ok.attachments.find((a) => a.name === 'notes.txt');
+  const orch = service.orchestratorCredentials(ws.id);
+  assert.equal((await callRaw(orch, 'SpaceDoc', { action: 'read', path: textDoc.path }, 200)).result.content, '日志：全部通过\n');
+  await waitFor(() => wakes.some((w) => w.includes(textDoc.path)), { timeoutMs: 10_000, label: 'wake with the attachment list' });
+  assert.match(wakes.find((w) => w.includes(textDoc.path)), /\[attachments\]/);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-message' && e.refs.some((r) => r.type === 'doc' && r.value === textDoc.path)));
+  // Attachment copies are host-owned: nobody rewrites them.
+  for (const creds of [devCreds, orch]) {
+    const rewrite = await callRaw(creds, 'SpaceDoc', { action: 'write', path: textDoc.path, content: 'x' }, 'operation_rejected');
+    assert.equal(rewrite.data.reason, 'attachments_read_only');
+  }
+  assert.equal((await callRaw(devCreds, 'SpaceDoc', { action: 'delete', path: textDoc.path }, 403)).code, 'permission_denied');
+
+  const before = store.listBoardEvents(ws.id).length;
+  const dotdot = `${agentCwd}${sep}..${sep}dev-wt${sep}notes.txt`;
+  assert.equal((await send([dotdot], 403)).code, 'permission_denied');
+  assert.equal((await send([join(outside, 'secret.txt')], 403)).code, 'permission_denied');
+  assert.equal((await send([join(agentCwd, 'link', 'secret.txt')], 403)).code, 'permission_denied', 'a junction cannot escape the workspace');
+  assert.equal((await send([join(repo, 'README.md')], 403)).code, 'permission_denied', 'a sub-agent may not attach from the main checkout');
+  const missing = await send([join(agentCwd, 'nope.txt')], 'invalid_argument');
+  assert.equal(missing.data.reason, 'file_not_found');
+  const many = await send(Array.from({ length: 9 }, () => join(agentCwd, 'notes.txt')), 'invalid_argument');
+  assert.equal(many.data.reason, 'too_many_attachments');
+  await send(['notes.txt'], 'invalid_argument');
+  mkdirSync(join(agentCwd, 'sub'));
+  await send([join(agentCwd, 'sub')], 'invalid_argument');
+  await send([agentCwd], 403);
+  assert.equal((await send([join(agentCwd, 'blob.bin')], 'invalid_argument')).data.reason, 'unsupported_mime');
+  await send('notes.txt', 'invalid_argument');
+  assert.equal(store.listBoardEvents(ws.id).length, before, 'a refused message records nothing');
+  assert.equal(JSON.stringify((await callRaw(orch, 'SpaceDoc', { action: 'list' }, 200)).result).match(/system\/attachments\//g)?.length ?? 0, 2,
+    'refused messages publish no attachment');
+
+  // The Orchestrator attaches from its repositories; the sub-agent receives the structured list.
+  const spawned = await callRaw(orch, 'SpawnAgent', { handle: 'reader', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Wait for files.' }, 200);
+  assert.ok(spawned.result.agentId);
+  await waitFor(() => agentByHandle(store, ws.id, 'reader')?.status === 'idle', { label: 'reader idle' });
+  assert.equal((await callRaw(orch, 'SendMessage', { sessionId: 'reader', message: 'see', attachments: [join(outside, 'secret.txt')] }, 403)).code, 'permission_denied');
+  const toReader = (await callRaw(orch, 'SendMessage', { sessionId: 'reader', message: '请读 README', attachments: [join(repo, 'README.md')] }, 200)).result;
+  assert.equal(toReader.attachments.length, 1);
+  assert.match(toReader.attachments[0].path, /^system\/attachments\/.+-orchestrator-[0-9a-f]{6}\/README\.md$/);
+  await waitFor(() => state.prompt?.includes('请读 README'), { label: 'reader got the message' });
+  assert.match(state.prompt, /\[attachments\]/);
+  assert.ok(state.prompt.includes(toReader.attachments[0].path));
+  assert.equal(state.prompt.includes(repo), false, 'a sub-agent recipient never gets host-local paths');
+});
+
+test('TASK-4 RequestAttention: heading slugs with -2 dedupe, unmatched heading lists anchors, board event, roles and read-only', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const { service, store, ws } = await makeRuntime(t, { root, repo });
+  service.tasks.createTask(ws.id, { title: 'mine' });
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: repo, taskId: 'TASK-1' });
+  const watcher = store.insertAgent(ws.id, { role: 'listener', title: 'watcher', handle: 'watcher', cliId: 'codex', cwd: repo, readOnly: true });
+  const orch = service.orchestratorCredentials(ws.id);
+  const devCreds = service.issueAgentCredentials(ws.id, dev.id);
+  const doc = '# 迁移计划\n\n## Data migration\n\ntext\n\n## Data migration\n\nmore\n\n```md\n# not a heading\n```\n\nSetext *Title*\n---\n\n### [链接](https://x.test) `code`\n';
+  await callRaw(orch, 'SpaceDoc', { action: 'write', path: 'specs/plan.md', content: doc }, 200);
+
+  const second = (await callRaw(orch, 'RequestAttention', { note: '请看第二次迁移', target: 'document://specs/plan.md#data-migration-2' }, 200)).result;
+  assert.equal(second.path, 'specs/plan.md');
+  assert.deepEqual(second.heading, { slug: 'data-migration-2', text: 'Data migration' });
+  assert.equal(typeof second.boardEventId, 'number');
+  const event = store.listBoardEvents(ws.id).find((e) => e.seq === second.boardEventId);
+  assert.equal(event.kind, 'ask-user');
+  assert.equal(event.channel, 'attention');
+  assert.equal(event.from, 'orchestrator');
+  assert.deepEqual(event.to, ['user']);
+  assert.equal(event.summary, '请看第二次迁移');
+  assert.deepEqual(event.refs, [{ type: 'doc', value: 'document://specs/plan.md#data-migration-2' }]);
+
+  // A fragment typed from the heading text resolves to the first matching slug.
+  assert.deepEqual((await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#Data Migration' }, 200)).result.heading,
+    { slug: 'data-migration', text: 'Data migration' });
+  assert.deepEqual((await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#%E8%BF%81%E7%A7%BB%E8%AE%A1%E5%88%92' }, 200)).result.heading,
+    { slug: '迁移计划', text: '迁移计划' });
+  const miss = (await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md#nope' }, 200)).result;
+  assert.equal(miss.heading, null);
+  assert.deepEqual(miss.headings, ['迁移计划', 'data-migration', 'data-migration-2', 'setext-title', '链接-code']);
+  assert.equal(store.listBoardEvents(ws.id).find((e) => e.seq === miss.boardEventId).refs[0].value, 'document://specs/plan.md');
+  const whole = (await callRaw(orch, 'RequestAttention', { note: '整篇', target: 'document://specs/plan.md' }, 200)).result;
+  assert.equal(whole.heading, null);
+  assert.equal('headings' in whole, false);
+
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/missing.md' }, 'not_found');
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'specs/plan.md' }, 'invalid_argument');
+  await callRaw(orch, 'RequestAttention', { note: '', target: 'document://specs/plan.md' }, 'invalid_argument');
+  await callRaw(orch, 'RequestAttention', { note: '长'.repeat(301), target: 'document://specs/plan.md' }, 'invalid_argument');
+  assert.equal((await callRaw(orch, 'RequestAttention', { note: '长'.repeat(300), target: 'document://specs/plan.md' }, 200)).result.path, 'specs/plan.md');
+
+  // A task agent may point the person at a doc; the event carries its task.
+  const fromDev = (await callRaw(devCreds, 'RequestAttention', { note: '报告写好了', target: 'document://specs/plan.md#setext-title' }, 200)).result;
+  const devEvent = store.listBoardEvents(ws.id).find((e) => e.seq === fromDev.boardEventId);
+  assert.equal(devEvent.from, 'dev');
+  assert.equal(devEvent.taskId, 'TASK-1');
+  // Listeners and the person cannot.
+  await callRaw(service.issueAgentCredentials(ws.id, watcher.id), 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 403);
+  await callRaw(service.userCredentials(ws.id), 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 403);
+  // Read-only Workstreams refuse it.
+  const count = store.listBoardEvents(ws.id).length;
+  markReadOnly(t, store, ws.id);
+  await callRaw(orch, 'RequestAttention', { note: 'x', target: 'document://specs/plan.md' }, 'state_read_only');
+  assert.equal(store.listBoardEvents(ws.id).length, count);
+});
+
+test('TASK-4 task-agent AskUser: own cards only, answers go back to the asking agent, deleted agents fall back to the Orchestrator', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const state = { prompts: [] };
+  const rt = await makeRuntime(t, {
+    root, repo,
+    behaviors: {
+      dev: async ({ prompt, call }) => {
+        state.prompts.push(prompt);
+        if (prompt.includes('[AskUser ')) return 'got the answer';
+        state.asked = await call('AskUser', { questions: [{ ...question('数据库'), detailedContext: '## 选项\n\nA 是 SQLite。' }] });
+        return 'asked';
+      },
+    },
+  });
+  const { service, store, ws, wakes } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Build' });
+  await orch.call('CreateTask', { title: 'Other' });
+  await orch.call('SpawnAgent', { handle: 'dev', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Ask the person which database.' });
+  await waitFor(() => state.asked && agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev asked and idle' });
+  assert.equal(state.asked.status, 'pending');
+  assert.equal(state.asked.taskId, 'TASK-1', 'a task agent card is bound to its own task');
+  assert.equal(state.asked.askedBy.handle, 'dev');
+  assert.equal(state.asked.pendingCount, 1);
+  const devAsk = store.listAskUserItems(ws.id).find((i) => i.id === state.asked.askId);
+  assert.equal(devAsk.askedByAgentId, agentByHandle(store, ws.id, 'dev').id);
+  assert.equal(devAsk.questions[0].detailedContext, '## 选项\n\nA 是 SQLite。');
+
+  // The Orchestrator's own card is out of the task agent's reach.
+  const orchAsk = await orch.call('AskUser', { questions: [question('发布')] });
+  const devCreds = service.issueAgentCredentials(ws.id, agentByHandle(store, ws.id, 'dev').id);
+  await callRaw(devCreds, 'AskUser', { questions: [question('别的任务')], taskId: 'TASK-2' }, 403);
+  await callRaw(devCreds, 'AskUser', { questions: [question('替换')], supersedes: [orchAsk.askId] }, 403);
+  await callRaw(devCreds, 'WithdrawAskUser', { askIds: [orchAsk.askId] }, 403);
+  const listed = (await callRaw(devCreds, 'WithdrawAskUser', {}, 200)).result;
+  assert.deepEqual(listed.pending.map((p) => p.id), [devAsk.id], 'a task agent lists only its own cards');
+  assert.equal(store.listAskUserItems(ws.id).find((i) => i.id === orchAsk.askId).status, 'pending');
+
+  // The person answers the task agent's card: the answer reaches @dev, not a P0 Orchestrator wake.
+  const answered = service.answerAskUser(ws.id, devAsk.id, { 0: { selectedLabels: ['B'], customText: '用 Postgres' } });
+  assert.equal(answered.routedTo, 'agent');
+  assert.equal(answered.item.status, 'answered');
+  await waitFor(() => state.prompts.some((p) => p.includes(`[AskUser ${devAsk.id}]`)), { label: 'answer delivered to dev' });
+  assert.match(state.prompts.find((p) => p.includes(`[AskUser ${devAsk.id}]`)), /数据库：B、用 Postgres/);
+  assert.equal(wakes.some((w) => w.includes('[ask-user-answer]') && w.includes(devAsk.id)), false, 'no P0 answer wake for a task agent card');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-message' && e.from === 'user' && e.to?.includes('dev') && e.summary.includes(devAsk.id)));
+
+  // Orchestrator cards behave as before.
+  const own = service.answerAskUser(ws.id, orchAsk.askId, { 0: { selectedLabels: ['A'] } });
+  assert.equal(own.routedTo, 'orchestrator');
+  await waitFor(() => wakes.some((w) => /\[P0\]\[ask-user-answer\]/.test(w) && w.includes(orchAsk.askId)), { timeoutMs: 5_000, label: 'P0 wake for the Orchestrator card' });
+
+  // An agent whose workspace was deleted cannot take the answer: it goes to the Orchestrator.
+  await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle again' });
+  const gone = store.insertAgent(ws.id, { role: 'task-agent', title: 'gone', handle: 'gone', cliId: 'codex', cwd: repo, taskId: 'TASK-2' });
+  const goneAsk = (await callRaw(service.issueAgentCredentials(ws.id, gone.id), 'AskUser', { questions: [question('收尾')] }, 200)).result;
+  store.archiveAgent(ws.id, gone.id, { keepWorkspace: false });
+  assert.equal(store.getAgent(ws.id, gone.id).archived, 'computer-deleted');
+  const fallback = service.dismissAskUser(ws.id, goneAsk.askId);
+  assert.equal(fallback.routedTo, 'orchestrator');
+  assert.match(fallback.fallbackReason, /已归档且工作区已删除/);
+  await waitFor(() => wakes.some((w) => w.includes(`@gone 提出的问题 ${goneAsk.askId}`)), { timeoutMs: 5_000, label: 'fallback wake' });
+  assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'agent-outcome' && e.summary.includes(goneAsk.askId)));
+});
+
+test('TASK-4 task-agent ListAgents / ReadAgentTranscript: peer view without credentials, same Workstream only', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  const rt = await makeRuntime(t, { root, repo, behaviors: { writer: async () => 'drafted the notes' } });
+  const { service, store, ws } = rt;
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Notes' });
+  await orch.call('CreateTask', { title: 'Review' });
+  await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', readOnly: true, brief: 'Draft the notes.' });
+  await waitFor(() => agentByHandle(store, ws.id, 'writer')?.status === 'idle' && agentByHandle(store, ws.id, 'writer')?.lastTurnText, { label: 'writer idle' });
+  const reviewer = store.insertAgent(ws.id, { role: 'task-agent', title: 'reviewer', handle: 'reviewer', cliId: 'codex', cwd: repo, taskId: 'TASK-2' });
+  const reviewerCreds = service.issueAgentCredentials(ws.id, reviewer.id);
+  const writerCreds = rt.drivers[0].spec.credentials;
+
+  const peers = (await callRaw(reviewerCreds, 'ListAgents', {}, 200)).result;
+  const writer = peers.agents.find((a) => a.handle === 'writer');
+  assert.equal(writer.taskId, 'TASK-1');
+  assert.equal(writer.turnCount, 1);
+  assert.match(writer.lastTurnText, /drafted the notes/);
+  const raw = JSON.stringify(peers);
+  for (const secret of [writerCreds.token, reviewerCreds.token, service.orchestratorCredentials(ws.id).token, service.userCredentials(ws.id).token]) {
+    assert.equal(raw.includes(secret), false, 'no credential reaches a task agent');
+  }
+  for (const agent of peers.agents) {
+    for (const key of ['token', 'credentials', 'providerSessionId', 'cwd', 'worktreePath', 'pendingPermissions', 'lastError']) {
+      assert.equal(key in agent, false, `${agent.handle}.${key}`);
+    }
+  }
+  // The coordinators keep the full view.
+  assert.ok('cwd' in (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer'));
+
+  const transcript = (await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'writer' }, 200)).result;
+  assert.equal(transcript.handle, 'writer');
+  assert.equal(transcript.totalTurns, 1);
+  assert.match(transcript.turns[0].prompt, /Draft the notes\./);
+  await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'orchestrator' }, 'invalid_argument');
+
+  // Another Workstream's agents do not exist for this caller.
+  const other = store.createWorkstream({ title: 'Other', repos: [{ rootPath: repo, label: 'app' }] });
+  store.insertAgent(other.id, { role: 'task-agent', title: 'stranger', handle: 'stranger', cliId: 'codex', cwd: repo });
+  await store.flushDurable();
+  await callRaw(reviewerCreds, 'ReadAgentTranscript', { sessionId: 'stranger' }, 'not_found');
+  assert.equal((await callRaw(reviewerCreds, 'ListAgents', {}, 200)).result.agents.some((a) => a.handle === 'stranger'), false);
 });

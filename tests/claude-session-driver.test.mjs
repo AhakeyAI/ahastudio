@@ -28,6 +28,7 @@ import {
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
 import { JsonlRpc, JsonlRpcError } from '../dist-electron/agent-drivers/jsonl-rpc.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 import { WorkerTimeline } from '../dist-electron/orchestration/worker-timeline.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1073,7 +1074,7 @@ test('delivery safety: disconnect after write before evidence is unknown_accepta
 test('AgentSessionManager: Claude session switches policy live, saves/restores as claude, hands off with --resume, and clears cancelled questions', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-claude-mgr-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const storageFile = join(dir, 'agent-sessions.json');
+  const store = await sessionHistory();
 
   const launches = [];
   let activeCancel;
@@ -1104,7 +1105,7 @@ test('AgentSessionManager: Claude session switches policy live, saves/restores a
     return new ClaudeSessionDriver(child, events, { sessionId: sid, policy: options.policy });
   };
 
-  const manager = new AgentSessionManager({ launch, storageFile: () => storageFile });
+  const manager = new AgentSessionManager({ launch, ...await store.start() });
   const session = await manager.create({ cwd: dir, policy: 'workspace-write', provider: 'claude' });
   assert.equal(session.provider, 'claude');
   assert.equal(session.policy, 'workspace-write');
@@ -1138,8 +1139,8 @@ test('AgentSessionManager: Claude session switches policy live, saves/restores a
   assert.equal(launches.at(-1).resumeSessionId, 'claude-sid-1');
   await manager.dispose();
 
-  // Reloading from disk preserves `provider: 'claude'` and Claude capabilities.
-  const restored = new AgentSessionManager({ launch, storageFile: () => storageFile });
+  // Reloading from runtime.db preserves `provider: 'claude'` and Claude capabilities.
+  const restored = new AgentSessionManager({ launch, ...await store.start() });
   const [saved] = restored.list();
   assert.equal(saved.provider, 'claude');
   assert.equal(saved.capabilities.terminalResume, true);
@@ -1514,7 +1515,7 @@ test('open clears stale effortLevel when active model does not support effort, a
 
 test('resume preserves saved effort, model-switch adapts inherited effort, conversation_reset syncs sessionId, and Windows job silences CLIXML', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-claude-resume-sync-'));
-  const storageFile = join(dir, 'agent-sessions.json');
+  const store = await sessionHistory();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const seenControls = [];
@@ -1543,15 +1544,15 @@ test('resume preserves saved effort, model-switch adapts inherited effort, conve
     });
   };
 
-  // 1. Set effort: 'max' on Opus, dispose (persisting to disk), reload in new manager, and send without explicit effort.
-  const manager1 = new AgentSessionManager({ launch, storageFile: () => storageFile });
+  // 1. Set effort: 'max' on Opus, dispose (persisting to runtime.db), reload in new manager, and send without explicit effort.
+  const manager1 = new AgentSessionManager({ launch, ...await store.start() });
   const created = await manager1.create({ cwd: dir, policy: 'workspace-write', provider: 'claude' });
   assert.equal((await manager1.send(created.id, { text: 'turn 1', effort: 'max' })).status, 'accepted');
   await until(() => manager1.list()[0].status === 'idle');
   assert.equal(manager1.list()[0].effort, 'max');
   await manager1.dispose();
 
-  const manager2 = new AgentSessionManager({ launch, storageFile: () => storageFile });
+  const manager2 = new AgentSessionManager({ launch, ...await store.start() });
   assert.equal(manager2.list()[0].effort, 'max');
   assert.equal((await manager2.send(created.id, { text: 'turn 2 after restart' })).status, 'accepted');
   await until(() => manager2.list()[0].status === 'idle');

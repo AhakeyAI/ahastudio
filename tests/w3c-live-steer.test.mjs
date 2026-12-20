@@ -457,8 +457,9 @@ test('nested Workstream Swarm: the Orchestrator steers a running member through 
   const repo = makeRepo(root);
   const rt = await makeRuntime(t, { root, repo });
   const drivers = [];
-  const swarmStore = new SwarmStore();
-  swarmStore.load();
+  const { RuntimeSwarms } = await import('../dist-electron/workstream/runtime-swarms.js');
+  const swarmStore = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.ws.id });
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarm = new SwarmService({
     store: swarmStore,

@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { sameCeiling, snapshotRunningPermission, type AgentPermissionState, type EffectivePermissionState } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
@@ -22,27 +20,6 @@ export interface WorkstreamSessionLike {
 
 export function isOrchestratorSession(info: WorkstreamSessionLike): boolean {
   return Boolean(info.workstreamId) && info.sessionRole === 'orchestrator';
-}
-
-/**
- * Picks which `agent-sessions.json` file main loads and writes (D1 / I10). Once sessions moved
- * into `<userData>/workstreams/agent-sessions.json` they stay there across on → off → on toggles,
- * so turning Workstreams off never drops sessions and the legacy file is never rewritten.
- */
-export function resolveAgentSessionStorageFiles(input: {
-  userDataDir: string;
-  workstreamsEnabled: boolean;
-  exists?: (path: string) => boolean;
-}): { storageFile: string; legacyStorageFile?: string; ensureWorkstreamsDir: boolean } {
-  const legacyFile = join(input.userDataDir, 'agent-sessions.json');
-  const workstreamFile = join(input.userDataDir, 'workstreams', 'agent-sessions.json');
-  const fileExists = input.exists ?? existsSync;
-  const useWorkstreamFile = input.workstreamsEnabled || fileExists(workstreamFile);
-  return {
-    storageFile: useWorkstreamFile ? workstreamFile : legacyFile,
-    ...(input.workstreamsEnabled ? { legacyStorageFile: legacyFile } : {}),
-    ensureWorkstreamsDir: useWorkstreamFile,
-  };
 }
 
 /**
@@ -158,13 +135,14 @@ export class WorkstreamSessionSync {
         this.service.store.updateAgent(workstreamId, orchestratorId, { status: 'idle' });
       } else {
         const detail = info.error?.trim() ? `：${info.error.trim()}` : '';
-        const reason = info.status === 'failed' || info.lastTurnStatus === 'failed'
-          ? `Orchestrator 回合异常结束（failed${detail}），本轮结果未知`
-          : info.status === 'suspended'
-            ? 'Orchestrator 回合在执行中挂起（suspended），本轮结果未知'
-            : info.status === 'closed'
-              ? 'Orchestrator 会话在回合执行中关闭（closed），本轮结果未知'
-              : `Orchestrator 回合未正常返回空闲态（${info.status}${detail}），本轮结果未知`;
+        let reason = `Orchestrator 回合未正常返回空闲态（${info.status}${detail}），本轮结果未知`;
+        if (info.status === 'failed' || info.lastTurnStatus === 'failed') {
+          reason = `Orchestrator 回合异常结束（failed${detail}），本轮结果未知`;
+        } else if (info.status === 'suspended') {
+          reason = 'Orchestrator 回合在执行中挂起（suspended），本轮结果未知';
+        } else if (info.status === 'closed') {
+          reason = 'Orchestrator 会话在回合执行中关闭（closed），本轮结果未知';
+        }
         this.service.store.markAgentOutcomeUnknown(workstreamId, orchestratorId, reason);
       }
     }

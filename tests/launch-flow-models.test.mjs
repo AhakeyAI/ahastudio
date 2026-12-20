@@ -96,6 +96,82 @@ test('agents: one row per agent, orchestrator mode lists only drivers allowed to
   assert.deepEqual(catalogMod.filterLauncherAgents(session, 'AID').map((a) => a.id), ['aider']);
 });
 
+const use = (ok, reason = null) => ({ ok, reason });
+const tool = (id, { path = `C:/bin/${id}.exe`, source = 'auto', terminal = use(true), desktop = use(true), orchestration = use(true), problemText = null } = {}) => ({
+  id, kind: 'cli', label: id, command: id, path, source, chosenPath: source === 'chosen' ? `D:/mine/${id}.exe` : null, foundBy: path ? 'path' : null,
+  launch: path ? { file: path, args: [] } : null, problem: problemText ? 'x' : null, problemText, checkedAt: 0,
+  uses: { terminal, desktop, orchestration },
+});
+
+test('agents: host tool status decides each surface and explains why a row cannot launch', () => {
+  const drivers = [
+    driver('codex', true, ['workspace-write', 'read-only', 'full-auto']),
+    driver('claude', true, ['workspace-write', 'read-only', 'full-auto']),
+  ];
+  const tools = [
+    tool('codex', { path: 'D:/mine/codex.cmd', source: 'chosen', orchestration: use(false, '协作服务没有启动，请重启 AhaStudio 后再试。') }),
+    tool('claude', {
+      path: null, source: 'chosen', problemText: '你选择的程序已不存在',
+      terminal: use(false, '你选择的程序已不存在'), desktop: use(false, '你选择的程序已不存在'), orchestration: use(false, '你选择的程序已不存在'),
+    }),
+    tool('gemini', { path: null, source: 'chosen', terminal: use(false, '你选择的程序已不存在：gemini'), desktop: use(false, 'x'), orchestration: use(false, 'x') }),
+    tool('kimi', { path: null, terminal: use(false, '没有找到 kimi'), desktop: use(false, 'x'), orchestration: use(false, 'x') }),
+  ];
+  // listClis only reports CLIs that were found; claude's chosen program is gone.
+  const state = { clis: [cli('codex')], drivers, tools };
+
+  const orch = catalogMod.launcherAgents(state, 'orchestrator');
+  const codex = orch.find((a) => a.id === 'codex');
+  assert.equal(codex.binaryPath, 'D:/mine/codex.cmd', 'the path comes from the tool status, the same one the process uses');
+  assert.equal(codex.desktop, true);
+  assert.equal(catalogMod.canLaunchAgent(codex, 'orchestrator'), false, 'no control plane, no Orchestrator');
+  assert.match(catalogMod.launchUnavailableReason(codex, 'orchestrator'), /协作服务没有启动/);
+  assert.equal(catalogMod.canLaunchAgent(codex, 'session'), true);
+  assert.equal(catalogMod.launchUnavailableReason(codex, 'session'), null);
+
+  const session = catalogMod.launcherAgents(state, 'session');
+  const claude = session.find((a) => a.id === 'claude');
+  assert.deepEqual([claude.installed, claude.desktop, claude.terminal], [false, false, false], 'a missing choice never falls back');
+  assert.equal(catalogMod.launchUnavailableReason(claude, 'session'), '你选择的程序已不存在');
+  assert.equal(catalogMod.launchUnavailableReason(claude, 'session', true), '你选择的程序已不存在');
+  const gemini = session.find((a) => a.id === 'gemini');
+  assert.ok(gemini, 'a terminal-only CLI whose chosen program vanished stays visible');
+  assert.equal(catalogMod.launchUnavailableReason(gemini, 'session'), '你选择的程序已不存在：gemini');
+  assert.equal(session.some((a) => a.id === 'kimi'), false, 'never-installed terminal-only CLIs stay hidden');
+  assert.equal(catalogMod.resolveDefaultAgent('claude', session, 'session'), 'codex');
+});
+
+test('catalog: tool changes from the host update the menu and rescan, including mid-scan', async () => {
+  let listCalls = 0;
+  let release;
+  let onChange;
+  const api = {
+    listClis: async () => {
+      listCalls += 1;
+      if (listCalls === 1) await new Promise((resolve) => { release = resolve; });
+      return { ok: true, clis: [cli('codex')] };
+    },
+    listShells: async () => ({ ok: true, shells: [], defaultCwd: 'C:/' }),
+    tools: async () => ({ ok: true, tools: [tool('codex')] }),
+  };
+  const catalog = catalogMod.createLauncherCatalog({
+    api: () => api,
+    watch: (fn) => { onChange = fn; return () => {}; },
+  });
+  const first = catalog.ready();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof onChange, 'function', 'the catalog subscribes on its first scan');
+  onChange([tool('codex', { path: 'D:/mine/codex.exe', source: 'chosen' })]);
+  assert.equal(catalog.getSnapshot().tools[0].path, 'D:/mine/codex.exe', 'pushed tools apply at once');
+  release();
+  await first;
+  for (let i = 0; i < 5 && listCalls < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 2, 'a change during a scan triggers one more scan afterwards');
+  await catalog.ready();
+  onChange([tool('codex')]);
+  for (let i = 0; i < 5 && listCalls < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 3);
+});
 test('policy: a new conversation always starts in a tier the driver enforces', () => {
   assert.equal(catalogMod.resolveLaunchPolicy('pi', null, 'workspace-write'), 'read-only', 'Pi has no workspace-write');
   assert.equal(catalogMod.resolveLaunchPolicy('pi', caps(['read-only', 'full-auto']), 'full-auto'), 'full-auto');
@@ -105,10 +181,28 @@ test('policy: a new conversation always starts in a tier the driver enforces', (
 });
 
 test('prefs: parse defensively, persist updates, fall back when the saved default cannot launch', () => {
-  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), { defaultOrchestratorCli: null, defaultSessionCli: null, defaultSessionSurface: 'desktop' });
+  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), {
+    defaultOrchestratorCli: null,
+    defaultSessionCli: null,
+    defaultSessionSurface: 'desktop',
+    disabledClis: [],
+    defaultSurfaces: {},
+  });
   assert.deepEqual(
-    catalogMod.parseLauncherPrefs(JSON.stringify({ defaultOrchestratorCli: 'claude', defaultSessionCli: '../evil', defaultSessionSurface: 'terminal' })),
-    { defaultOrchestratorCli: 'claude', defaultSessionCli: null, defaultSessionSurface: 'terminal' },
+    catalogMod.parseLauncherPrefs(JSON.stringify({
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: '../evil',
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok', '../bad', 'grok'],
+      defaultSurfaces: { codex: 'terminal', '../evil': 'desktop', claude: 'invalid' },
+    })),
+    {
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: null,
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok'],
+      defaultSurfaces: { codex: 'terminal' },
+    },
   );
   const data = new Map();
   const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
@@ -156,6 +250,8 @@ test('shortcuts: global keys work on every tab kind; pane keys need a terminal; 
 
   const cs = { ctrlKey: true, shiftKey: true };
   assert.equal(keys.resolveWorkspaceShortcut(ev('G', cs), ctx()), 'toggle-right-panel');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('A', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'toggle-activity');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('a', { ctrlKey: true }), ctx()), null, 'plain Ctrl+A stays select-all');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageDown', cs), ctx({ activeKind: 'session' })), 'next-tab');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageUp', cs), ctx({ activeKind: 'none' })), null);
   assert.equal(keys.resolveWorkspaceShortcut(ev('W', cs), ctx({ activeKind: 'session' })), 'close-tab');

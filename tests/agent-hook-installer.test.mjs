@@ -59,7 +59,7 @@ test('Claude hooks install next to user hooks, are idempotent, and uninstall res
   const status = installer.install('claude');
   assert.equal(status.state, 'installed');
   assert.ok(existsSync(installer.relayPath), 'relay script copied');
-  assert.ok(existsSync(`${path}.ahastation.bak`), 'original backed up');
+  assert.ok(existsSync(`${path}.ahastudio.bak`), 'original backed up');
 
   const after = JSON.parse(readFileSync(path, 'utf8'));
   assert.equal(after.model, 'opus');
@@ -67,7 +67,7 @@ test('Claude hooks install next to user hooks, are idempotent, and uninstall res
   assert.deepEqual(after.hooks.PreToolUse[0], original.hooks.PreToolUse[0], 'user hook kept first');
   for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'SubagentStop']) {
     const ours = after.hooks[event].flatMap((g) => g.hooks).filter((h) => h.command.includes(RELAY_FILE_NAME));
-    assert.equal(ours.length, 1, `${event} has exactly one AhaStation hook`);
+    assert.equal(ours.length, 1, `${event} has exactly one AhaStudio hook`);
     assert.equal(ours[0].timeout, 5);
     assert.match(ours[0].command, /^node ".+aha-agent-hook\.cjs" claude$/);
     assert.ok(!ours[0].command.includes('\\'), 'forward slashes only');
@@ -99,9 +99,46 @@ test('CLAUDE_CONFIG_DIR, CODEX_HOME, and GROK_HOME overrides are respected', (t)
   });
   assert.equal(installer.configPath('claude'), join(home, 'cc', 'settings.json'));
   assert.equal(installer.configPath('codex'), join(home, 'cx', 'hooks.json'));
-  assert.equal(installer.configPath('grok'), join(home, 'gk', 'hooks', 'ahastation-agent-status.json'));
+  assert.equal(installer.configPath('grok'), join(home, 'gk', 'hooks', 'ahastudio-agent-status.json'));
 });
 
+test('Hooks installed under the pre-rename AhaStation names are reported outdated and replaced on install', (t) => {
+  const { home, installer } = makeHome(t);
+  assert.equal(installer.relayPath, join(home, '.ahastudio', 'agent-hooks', RELAY_FILE_NAME));
+  const oldCommand = (cli) => `node "${join(home, '.ahastation', 'agent-hooks', RELAY_FILE_NAME).replace(/\\/g, '/')}" ${cli}`;
+
+  // Claude: old relay folder in the command, old hook name nowhere it matters.
+  const claudePath = join(home, '.claude', 'settings.json');
+  writeFile(claudePath, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: oldCommand('claude'), timeout: 5 }] }] } }));
+  assert.equal(installer.status('claude').state, 'outdated');
+  assert.equal(installer.install('claude').state, 'installed');
+  const claude = JSON.parse(readFileSync(claudePath, 'utf8'));
+  const stopHooks = claude.hooks.Stop.flatMap((g) => g.hooks).filter((h) => h.command.includes(RELAY_FILE_NAME));
+  assert.equal(stopHooks.length, 1);
+  assert.ok(stopHooks[0].command.includes('/.ahastudio/agent-hooks/'));
+
+  // Grok: one file per hook name, so the old file is cleaned up on its own.
+  const legacyGrok = join(home, '.grok', 'hooks', 'ahastation-agent-status.json');
+  writeFile(legacyGrok, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: oldCommand('grok'), timeout: 5 }] }] } }));
+  assert.equal(installer.configPath('grok'), join(home, '.grok', 'hooks', 'ahastudio-agent-status.json'));
+  assert.equal(installer.status('grok').state, 'outdated');
+  assert.equal(installer.install('grok').state, 'installed');
+  assert.equal(existsSync(legacyGrok), false, 'old Grok hook file removed once it held only our hooks');
+
+  // A legacy file that also holds the person's hooks keeps them; uninstall cleans it without a new file.
+  const userHook = { type: 'command', command: 'echo mine' };
+  writeFile(legacyGrok, JSON.stringify({ hooks: { Stop: [{ hooks: [userHook, { type: 'command', command: oldCommand('grok') }] }] } }));
+  rmSync(installer.configPath('grok'));
+  assert.equal(installer.status('grok').state, 'outdated');
+  assert.equal(installer.uninstall('grok').state, 'not-installed');
+  assert.deepEqual(JSON.parse(readFileSync(legacyGrok, 'utf8')).hooks.Stop[0].hooks, [userHook]);
+
+  // A file under the old name that never held our hooks is left alone.
+  writeFile(legacyGrok, '// not json');
+  assert.equal(installer.status('grok').state, 'not-installed');
+  assert.equal(installer.install('grok').state, 'installed');
+  assert.equal(readFileSync(legacyGrok, 'utf8'), '// not json');
+});
 test('Grok Build installs drop-in hooks file preserving user hook files and removes empty file on uninstall', (t) => {
   const { home, installer } = makeHome(t);
   const userHookFile = join(home, '.grok', 'hooks', 'user-hooks.json');
@@ -157,7 +194,7 @@ test('Antigravity installs bundle into hooks.json preserving sibling bundles and
   const hooksJson = JSON.parse(readFileSync(antigravityPath, 'utf8'));
   const qwen = JSON.parse(readFileSync(join(home, '.qwen', 'settings.json'), 'utf8'));
   assert.deepEqual(hooksJson['aha-sibling-status'], sibling['aha-sibling-status'], 'preserves unrelated bundles');
-  const bundle = hooksJson['ahastation-agent-status'];
+  const bundle = hooksJson['ahastudio-agent-status'];
   assert.deepEqual(Object.keys(bundle).sort(), ['PostInvocation', 'PostToolUse', 'PreInvocation', 'PreToolUse', 'Stop']);
   for (const event of ['PreInvocation', 'PostInvocation', 'Stop']) {
     assert.equal(bundle[event].length, 1);
@@ -176,7 +213,7 @@ test('Antigravity installs bundle into hooks.json preserving sibling bundles and
   assert.equal(readFileSync(antigravityPath, 'utf8'), once, 'second install is a no-op');
 
   assert.equal(qwen.hooks.PermissionRequest[0].hooks[0].timeout, 5);
-  assert.equal(qwen.hooks.PermissionRequest[0].hooks[0].name, 'ahastation-agent-status');
+  assert.equal(qwen.hooks.PermissionRequest[0].hooks[0].name, 'ahastudio-agent-status');
   assert.equal(installer.status('qwen').state, 'installed');
 
   assert.equal(installer.uninstall('antigravity').state, 'not-installed');
@@ -227,7 +264,7 @@ test('Codex hooks install into hooks.json alongside sibling hooks and ignore for
   assert.deepEqual(after.hooks.Stop[0], siblingHooks.hooks.Stop[0], 'sibling Stop hook preserved');
   for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'PostToolUse', 'SubagentStart', 'SubagentStop', 'Stop', 'Interrupt']) {
     const ours = after.hooks[event].flatMap((g) => g.hooks).filter((h) => h.command.includes(RELAY_FILE_NAME));
-    assert.equal(ours.length, 1, `${event} has exactly one AhaStation hook`);
+    assert.equal(ours.length, 1, `${event} has exactly one AhaStudio hook`);
     assert.match(ours[0].command, /^node ".+aha-agent-hook\.cjs" codex$/);
   }
   assert.equal(after.hooks.PermissionRequest[0].hooks[0].timeout, 130);
@@ -260,7 +297,7 @@ test('Codex migrates legacy AhaStation config.toml notify to hooks.json and remo
   assert.equal(readFileSync(configToml, 'utf8'), restToml);
 });
 
-test('Relay is silent outside AhaStation terminals and returns required Antigravity JSON replies', async () => {
+test('Relay is silent outside AhaStudio terminals and returns required Antigravity JSON replies', async () => {
   const env = { AHA_AGENT_HOOK_URL: '', AHA_AGENT_HOOK_TOKEN: '', AHA_TERMINAL_ID: '' };
   const claude = await runRelay([RELAY_SOURCE, 'claude'], { env, stdin: '{"hook_event_name":"Stop"}' });
   assert.deepEqual(claude, { code: 0, stdout: '' });
@@ -442,4 +479,32 @@ test('Relay content drift marks status outdated and refreshRelayIfInstalled/IPC 
   assert.equal(statusRes.ok, true);
   assert.equal(statusRes.statuses.find((s) => s.cliId === 'claude')?.state, 'installed');
   assert.equal(readFileSync(installer.relayPath, 'utf8'), '// relay v3\n');
+});
+
+test('AgentHookInstaller resolves dynamic nodeCommand paths, quotes spaces, and marks changed Node outdated', (t) => {
+  const { home } = makeHome(t);
+  let nodePath = 'C:\\Program Files\\nodejs\\node.exe';
+  const installer = new AgentHookInstaller({
+    homeDir: home,
+    env: {},
+    relaySourcePath: RELAY_SOURCE,
+    nodeCommand: () => nodePath,
+  });
+  const claudeCmd = installer.commandFor('claude');
+  assert.match(claudeCmd, /^"C:\/Program Files\/nodejs\/node\.exe" ".+aha-agent-hook\.cjs" claude$/);
+  assert.equal(installer.install('claude').state, 'installed');
+
+  const agyCmd = installer.commandFor('antigravity', 'PreToolUse');
+  if (process.platform === 'win32') {
+    assert.match(agyCmd, /^powershell\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand /);
+    const decoded = Buffer.from(agyCmd.split('-EncodedCommand ')[1], 'base64').toString('utf16le');
+    assert.ok(decoded.includes("C:\\Program Files\\nodejs\\node.exe"));
+  } else {
+    assert.match(agyCmd, /^'C:\/Program Files\/nodejs\/node\.exe'/);
+  }
+
+  // Changing the chosen Node path marks already-installed hooks outdated.
+  nodePath = 'C:\\Tools\\node\\node.exe';
+  assert.equal(installer.status('claude').state, 'outdated');
+  assert.equal(installer.install('claude').state, 'installed');
 });

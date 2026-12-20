@@ -1,11 +1,12 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import type { MutationReceiptPort } from '../agent-runtime/delivery-ports.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { SWARM_TOOL_DEFS } from './swarm-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import { effectiveMemberPolicy } from '../agent-runtime/autonomy.js';
 import { buildSwarmCoordinatorInstructions } from './swarm-coordinator.js';
-import { assertSwarmToolAllowed, swarmToolsForRole } from './swarm-permissions.js';
+import { assertSwarmToolAllowed, SWARM_GIT_TOOLS, swarmToolsForRole } from './swarm-permissions.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmCaller, SwarmPost } from './swarm-types.js';
 
@@ -20,6 +21,11 @@ function postView(p: SwarmPost) {
     seq: p.seq, channel: p.channel, from: p.from, text: p.text, mentions: p.mentions, refs: p.refs, isDone: p.isDone,
     ...(p.replyToSeq ? { replyTo: p.replyToSeq } : {}), createdAt: p.createdAt,
   };
+}
+
+export function isSwarmReadCall(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === '_context' || tool === 'read_board' || tool === 'board_wait' || tool === 'GitMergePreview') return true;
+  return tool === 'swarm' && str(args.action) === 'status';
 }
 
 /** Posts the coordinator read itself never come back to it as a wake. */
@@ -48,10 +54,17 @@ export async function dispatchSwarmTool(
     return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis()) };
   }
   assertSwarmToolAllowed(caller, tool, args);
+  if (SWARM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
   switch (tool) {
     case 'swarm': {
       const action = str(args.action) ?? '';
       if (action === 'status') return service.status(caller.swarmId);
+      if (action === 'complete') {
+        if (!service.tryComplete(caller.swarmId)) {
+          throw new OrchestrationError('operation_rejected', '团队还有进行中的工作、待投消息或待核查的结果，暂时不能结束。');
+        }
+        return { phase: 'completed' };
+      }
       if (action === 'add') {
         if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {
           throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(args.policy)}`);
@@ -59,15 +72,19 @@ export async function dispatchSwarmTool(
         const member = await service.addMember(caller, {
           name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
           model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true || args.policy === 'read-only',
-          ...(args.workspace === 'inherit' || args.workspace === 'worktree' ? { workspace: args.workspace } : {}),
+          ...(args.workspace === 'inherit' || args.workspace === 'worktree' || args.workspace === 'integration' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
           ...(isWorkerPolicyCap(args.policy) ? { policy: args.policy } : {}),
         });
-        return { name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd, policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member) };
+        return {
+          name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd,
+          policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member),
+          ...(member.integrationId ? { integrationId: member.integrationId } : {}),
+        };
       }
       if (action === 'kill') {
-        await service.killMember(caller.swarmId, str(args.name) ?? '', { force: args.force === true });
+        await service.killMember(caller.swarmId, str(args.name) ?? '', { force: caller.role === 'user' && args.force === true });
         return { killed: str(args.name) };
       }
       if (action === 'plan') return { plan: service.setPlan(caller, args) };
@@ -91,7 +108,9 @@ export async function dispatchSwarmTool(
         ...(Array.isArray(args.seqs) ? { seqs: args.seqs.map(Number) } : {}),
         ...(Number.isFinite(Number(args.limit)) ? { limit: Number(args.limit) } : {}),
       });
-      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false && !service.store.isReadOnly() && !service.store.isSessionReadOnly(caller.swarmId)) {
+        markCoordinatorRead(service, caller, posts, args.channel);
+      }
       return { posts: posts.map(postView), lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     case 'board_wait': {
@@ -101,7 +120,9 @@ export async function dispatchSwarmTool(
         mentionsOnly: args.mentions_only !== false,
         ...(Number.isFinite(Number(args.timeoutMs)) ? { timeoutMs: Number(args.timeoutMs) } : {}),
       }, signal);
-      if (opts.persistCursor !== false) markCoordinatorRead(service, caller, posts, args.channel);
+      if (opts.persistCursor !== false && !service.store.isReadOnly() && !service.store.isSessionReadOnly(caller.swarmId)) {
+        markCoordinatorRead(service, caller, posts, args.channel);
+      }
       return { posts: posts.map(postView), timedOut: posts.length === 0, lastSeq: service.requireSession(caller.swarmId).nextSeq - 1 };
     }
     default:
@@ -121,9 +142,39 @@ function statusFor(error: unknown): number {
 export function swarmControlMount(service: SwarmService): ControlPlaneMount<SwarmCaller> {
   return {
     prefix: 'swarm',
-    toolPattern: /^[a-z_]+$/,
+    toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchSwarmTool(service, caller, tool, args, signal),
+    receiptScope: (caller) => caller.role === 'lobby' || !caller.swarmId
+      ? `swarm-lobby:${caller.sessionId ?? caller.name}`
+      : `swarm:${caller.swarmId}:${caller.memberId ?? caller.role}${caller.sessionId ? `:${caller.sessionId}` : ''}`,
+    isReadCall: (tool, args) => isSwarmReadCall(tool, args),
+    // Members, worktrees, processes and Git are external; posts and plans live in runtime.db.
+    durableClaim: (tool, args) => tool === 'start_swarm' || SWARM_GIT_TOOLS.has(tool)
+      || (tool === 'swarm' && ['add', 'kill'].includes(str(args.action) ?? ''))
+      // A live steer reaches the provider (driver.steer) mid-call.
+      || (tool === 'post_message' && args.steer === true),
+    dispatch: async (caller, tool, args, signal, ctx) => {
+      const settleForRead = () => (service.store.settleForRead
+        ? service.store.settleForRead()
+        : service.store.flushDurable().catch(() => undefined));
+      const readOnlyCall = isSwarmReadCall(tool, args);
+      if (readOnlyCall) await settleForRead();
+      try {
+        const result = await dispatchSwarmTool(service, caller, tool, args, signal, {
+          persistCursor: !service.store.isReadOnly() && (!caller.swarmId || !service.store.isSessionReadOnly(caller.swarmId)),
+        });
+        if (readOnlyCall) await settleForRead();
+        else {
+          ctx?.beforeCommit?.({ ok: true, result });
+          await service.store.flushDurable();
+        }
+        return result;
+      } catch (error) {
+        if (!readOnlyCall) ctx?.beforeCommit?.({ ok: false, error });
+        await settleForRead();
+        throw error;
+      }
+    },
     failure: (error, scrub) => ({
       status: statusFor(error),
       body: {
@@ -143,7 +194,8 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
 export class SwarmHttpServer {
   private readonly server = new AgentControlPlaneServer();
 
-  constructor(service: SwarmService) {
+  constructor(service: SwarmService, opts: { receipts?: MutationReceiptPort } = {}) {
+    if (opts.receipts) this.server.useReceipts(opts.receipts);
     this.server.mount(swarmControlMount(service));
   }
 

@@ -42,7 +42,14 @@ import { collectSessionTargets, type PtyPromptTarget } from '../lib/agent-prompt
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
-import { clampRightPanelWidth, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import { clampRightPanelWidth, type BrainPanelRequest, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import {
+  readRightPanelTabForMode,
+  sanitizeViewForMode,
+  writeRightPanelTabForMode,
+  type RightPanelMode,
+} from '../lib/right-panel-tabs-model';
+import { onOpenBrain } from '../lib/brain-panel-events';
 import { OPEN_SWARM_EVENT, swarmClient } from '../lib/swarm-client';
 import { memberActivity } from '../lib/swarm-view-model';
 import {
@@ -72,23 +79,19 @@ import {
   OPEN_WORKSTREAM_TASK_EVENT,
   workstreamClient,
 } from '../lib/workstream-client';
+import { gitDeliveryClient } from '../lib/git-delivery-client';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
-  LEGACY_DIRECTORIES_KEY,
-  LEGACY_IMPORT_MARKER_KEY,
-  legacyImportBatches,
-  planLegacyImport,
-  readLegacyDirectories,
-  shouldAutoAttemptLegacyImport,
   workstreamFolders,
   workstreamLifecycleActions,
 } from '../lib/workstream-ui-model';
 import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
 import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
+import { QuickStartView, type QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
-import { canLaunchAgent, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, type LauncherAgent } from '../lib/launcher-catalog';
+import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
@@ -110,12 +113,33 @@ import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
-import { WorkspaceStage, type TerminalStageActions } from './workspace/WorkspaceStage';
+import { WorkspaceStage, type StageSplitActions, type StageSplitView, type TerminalStageActions } from './workspace/WorkspaceStage';
+import {
+  closeStageSplit,
+  focusStageSplit,
+  openInStageSplit,
+  pruneStageSplit,
+  resolveStageSplit,
+  selectStageSplitTab,
+  setStageSplitRatio,
+  stageSplitAfterClose,
+  swapStageSplit,
+  toggleStageSplit,
+  toggleStageSplitDirection,
+  type StageSplitResult,
+  type StageSplitState,
+} from '../lib/stage-split-model';
+import { readStageSplit, writeStageSplit } from '../lib/stage-split-store';
 import { WorkspaceTabHeader } from './workspace/WorkspaceTabHeader';
 import { StageAgentView } from './workspace/StageAgentView';
 import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageStripTab } from './workspace/WorkstreamStageStrip';
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
+import { ActivityCenter } from './activity/ActivityCenter';
+import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
+import { useActivityAttention } from '../hooks/useActivityAttention';
+import { useActivityFeed } from '../hooks/useActivityFeed';
+import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
 
 function readDirectories(): string[] {
@@ -127,13 +151,6 @@ function readDirectories(): string[] {
   } catch {
     return [];
   }
-}
-
-function readRightPanelTab(): RightPanelTab {
-  const value = localStorage.getItem('aha.rightPanel.tab');
-  // The v1 `board` tab was replaced in place by Swarm (Phase S2).
-  if (value === 'board') return 'swarm';
-  return value === 'files' || value === 'worktrees' || value === 'swarm' ? value : 'changes';
 }
 
 function paneCwd(win: { cwd?: string; panes?: Record<string, { cwd?: string }> }, leafId: string) {
@@ -162,6 +179,19 @@ function onTitlebarDoubleClick(event: ReactMouseEvent<HTMLElement>) {
   toggleWindowMaximize();
 }
 
+export interface QuickStartControl {
+  open: boolean;
+  /** The first-run guide is still pending (offers 跳过引导). */
+  firstRun: boolean;
+  /** Setup never finished: the landing offers to continue it. */
+  pending: boolean;
+  onOpen: () => void;
+  onClose: (reason: 'skip' | 'dismiss') => void;
+  /** Work started from the guide succeeded. */
+  onFinished: (outcome: 'chat' | 'workstream' | 'terminal') => void;
+  onOpenSettings: (focus: QuickStartSettingsFocus) => void;
+}
+
 export function LocalTerminalWorkspace({
   onBack,
   sidebarFooter,
@@ -169,6 +199,7 @@ export function LocalTerminalWorkspace({
   onOpenSettings,
   overlay,
   onCloseOverlay,
+  quickStart,
 }: {
   onBack?: () => void;
   /** Bottom-left sidebar utility bar (settings and voice controls). */
@@ -180,6 +211,8 @@ export function LocalTerminalWorkspace({
   /** Full-width view laid over the workspace body (embedded settings); the tabs stay mounted. */
   overlay?: ReactNode;
   onCloseOverlay?: () => void;
+  /** The quick start guide, laid over the stage below any settings overlay. */
+  quickStart?: QuickStartControl;
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
@@ -200,8 +233,10 @@ export function LocalTerminalWorkspace({
   const [pendingClosePane, setPendingClosePane] = useState<{ windowId: string; leafId: string } | null>(null);
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
+  const [brainRequest, setBrainRequest] = useState<BrainPanelRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
-  const [rightTab, setRightTab] = useState<RightPanelTab>(readRightPanelTab);
+  const [workstreamRightTab, setWorkstreamRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'workstream'));
+  const [projectRightTab, setProjectRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'project'));
   const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [landingBusy, setLandingBusy] = useState(false);
@@ -252,6 +287,25 @@ export function LocalTerminalWorkspace({
   // close confirmation) away from conversations and file / diff previews.
   const activeLeafId = active && isPtyStageWindow(active) ? stage.getActiveLeafId(active) : undefined;
   const activeLeafIds = active && isPtyStageWindow(active) ? stage.getWindowLeafIds(active.id) : [];
+  // The tab the main stage shows (the split's primary pane); null shows the landing.
+  const stagePrimaryId = active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null;
+  // Main-stage split: stored as the person left it, shown only when it resolves against this stage.
+  const [splitState, setSplitState] = useState<StageSplitState>(() => readStageSplit(localStorage));
+  useEffect(() => writeStageSplit(localStorage, splitState), [splitState]);
+  // Drop a secondary tab that closed elsewhere (sidebar, archive, worktree release). Wait for the
+  // saved workspace: before it loads the tab list is the initial one and would drop every pair.
+  const splitLiveKey = windows.map((win) => win.id).join('\n');
+  useEffect(() => {
+    if (!stageWindowStore.isHydrated()) return;
+    const liveIds = splitLiveKey ? splitLiveKey.split('\n') : [];
+    setSplitState((prev) => pruneStageSplit(prev, liveIds));
+  }, [splitLiveKey]);
+  const splitStateRef = useRef(splitState);
+  splitStateRef.current = splitState;
+  const recentPrimaryRef = useRef<{ current: string | null; previous: string | null }>({ current: null, previous: null });
+  if (recentPrimaryRef.current.current !== stagePrimaryId) {
+    recentPrimaryRef.current = { previous: recentPrimaryRef.current.current, current: stagePrimaryId };
+  }
   const workstreamsOn = workstreamState.available && Boolean(workstreamSnapshot);
   const orchestratorWorkstreamOf = (windowId: string): string | null => {
     const win = windows.find((item) => item.id === windowId);
@@ -271,6 +325,31 @@ export function LocalTerminalWorkspace({
   const stageContext = resolveStageContext({ activeWindowId: active?.id ?? null, orchestratorWorkstreamOf, state: stageTabs });
   const stageEntry = contextTabs(stageTabs, stageContext?.key);
   const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
+  const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId : null;
+  const rightPanelMode: RightPanelMode = stageWorkstreamId ? 'workstream' : 'project';
+  const nestedSwarmIds = useMemo(
+    () => new Set(workstreamSnapshot?.workstreams.flatMap((ws) => ws.swarmSessionIds) ?? []),
+    [workstreamSnapshot],
+  );
+  const activeStandaloneSwarmId = !stageWorkstreamId && activeIsSession && active?.workerId
+    ? swarmState.swarms.find((sw) => sw.coordinatorSessionId === active.workerId && !nestedSwarmIds.has(sw.id))?.id ?? null
+    : null;
+  const hasStandaloneSwarm = Boolean(
+    activeStandaloneSwarmId || (swarmRequest?.swarmId && !nestedSwarmIds.has(swarmRequest.swarmId)),
+  );
+  const rightTab: RightPanelTab = sanitizeViewForMode(
+    rightPanelMode === 'workstream' ? workstreamRightTab : projectRightTab,
+    rightPanelMode,
+    { hasSwarm: hasStandaloneSwarm },
+  );
+  const rightPanelModeRef = useRef<RightPanelMode>(rightPanelMode);
+  rightPanelModeRef.current = rightPanelMode;
+  useEffect(() => {
+    if (!stageWorkstreamId || !workstreamSnapshot) return;
+    if (workstreamSnapshot.activeWorkstreamId === stageWorkstreamId) return;
+    if (!workstreamSnapshot.workstreams.some((ws) => ws.id === stageWorkstreamId)) return;
+    void workstreamClient.setActive(stageWorkstreamId);
+  }, [stageWorkstreamId, workstreamSnapshot?.activeWorkstreamId, workstreamSnapshot?.workstreams]);
   // Event listeners and the right panel call this before the implementation below is (re)assigned.
   const openAgentInStageImpl = useRef<(target: StageAgentTarget) => void>(() => {});
   const openAgentInStage = useStableCallback((target: StageAgentTarget) => openAgentInStageImpl.current(target));
@@ -326,6 +405,20 @@ export function LocalTerminalWorkspace({
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
+  const [activityOpen, setActivityOpen] = useState(false);
+  const activityTerminals: ActivityTerminalInput[] = windows.filter((win) => isPtyStageWindow(win)).flatMap((win) =>
+    stage.getWindowLeafIds(win.id).flatMap((leafId) => {
+      const ptyId = ptyIdForLeaf(leafId);
+      const status = agents.get(ptyId);
+      if (!status) return [];
+      const leafCwd = terminalSessionStore.getState(leafId)?.cwd ?? win.panes?.[leafId]?.cwd ?? win.cwd ?? null;
+      return [{ ptyId, title: win.title, cliId: win.localCliId ?? null, cwd: leafCwd, status }];
+    }),
+  );
+  const activityFeed = useActivityFeed({ expanded: activityOpen, terminals: activityTerminals, projects: projectFolders });
+  const [activityFocus, setActivityFocus] = useState<{ id: string; nonce: number } | null>(null);
+  /** Shown after jumping from the center to a row, until the person goes back or dismisses it. */
+  const [activityReturn, setActivityReturn] = useState(false);
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   const ptyTargets: PtyPromptTarget[] = folderWindows.filter((win) => isPtyStageWindow(win)).flatMap((win) => {
@@ -391,9 +484,11 @@ export function LocalTerminalWorkspace({
     });
   }, []);
 
-  const changeRightTab = useCallback((tab: RightPanelTab) => {
-    localStorage.setItem('aha.rightPanel.tab', tab);
-    setRightTab(tab);
+  const changeRightTab = useCallback((tab: RightPanelTab, targetMode?: RightPanelMode) => {
+    const mode = targetMode ?? rightPanelModeRef.current;
+    writeRightPanelTabForMode(localStorage, mode, tab);
+    if (mode === 'workstream') setWorkstreamRightTab(tab);
+    else setProjectRightTab(tab);
   }, []);
 
   const changeRightWidth = useCallback((width: number, persist: boolean) => {
@@ -455,6 +550,7 @@ export function LocalTerminalWorkspace({
     focus: (ptyId) => {
       const hit = findLeafByPtyId(ptyId);
       if (!hit) return;
+      setActivityOpen(false);
       const folder = windowFolder(hit.win);
       if (folder) selectFolder(folder);
       stage.setActiveWindow(hit.win.id);
@@ -511,7 +607,7 @@ export function LocalTerminalWorkspace({
       } else {
         return;
       }
-      changeRightTab('swarm');
+      changeRightTab('swarm', 'workstream');
       toggleRightPanel(true);
     };
     window.addEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
@@ -525,6 +621,13 @@ export function LocalTerminalWorkspace({
       window.removeEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
     };
   }, [changeRightTab, toggleRightPanel, openAgentInStage]);
+
+  useEffect(() => onOpenBrain((detail) => {
+    navNonceRef.current += 1;
+    setBrainRequest({ ...detail, nonce: navNonceRef.current });
+    changeRightTab('memory');
+    toggleRightPanel(true);
+  }), [changeRightTab, toggleRightPanel]);
 
   // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
   const watchedTargets = watchedStageTargets(stageTabs);
@@ -605,17 +708,50 @@ export function LocalTerminalWorkspace({
     if (selected) selectFolder(selected, true);
   };
 
+  /** The selected folder when it is a project of the person's (not an internal Orchestrator folder). */
+  const landingFolder = selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? selectedCwd : undefined;
+  // The home folder is only where the workspace falls back to; the quick start never offers it as a project.
+  const isHomeFolder = (path: string) => Boolean(defaultCwd) && path.replace(/[\\/]+$/, '').toLowerCase() === defaultCwd!.replace(/[\\/]+$/, '').toLowerCase();
+  const quickStartFolder = landingFolder && !isHomeFolder(landingFolder) ? landingFolder : undefined;
+
   const overlayOpen = Boolean(overlay);
-  const dismissOverlay = () => {
+  const quickStartOpen = Boolean(quickStart?.open);
+  // Settings, the quick start and the activity center cover the stage; keys and tool buttons must not reach the tab underneath.
+  const stageCovered = overlayOpen || activityOpen || quickStartOpen;
+  useEffect(() => {
+    if (activityOpen) setActivityReturn(false);
+  }, [activityOpen]);
+  const showActivityReturn = activityReturn && !activityOpen && !overlayOpen;
+  const toggleActivity = () => {
+    if (overlayOpen) {
+      onCloseOverlay?.();
+      setActivityOpen(true);
+    } else {
+      setActivityOpen((open) => !open);
+    }
+  };
+  const dismissOverlay = (keepQuickStart = false) => {
+    setActivityOpen(false);
     if (overlayOpen) onCloseOverlay?.();
+    if (quickStartOpen && !keepQuickStart) quickStart?.onClose('dismiss');
   };
 
-  const openNewConversation = (tab: NewConversationTab, prefill: { cwd?: string | undefined } = {}) => {
-    dismissOverlay();
+  const openNewConversation = (
+    tab: NewConversationTab,
+    prefill: { cwd?: string | undefined; orchestratorCli?: string | null; fromQuickStart?: boolean } = {},
+  ) => {
+    // The form opened from the quick start sits on top of it, so cancelling returns there.
+    dismissOverlay(prefill.fromQuickStart === true);
     navNonceRef.current += 1;
     const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) ? prefill.cwd : undefined;
     setQuickJumpOpen(false);
-    setNewConversation({ tab, nonce: navNonceRef.current, ...(path ? { cwd: path, repos: [path] } : {}) });
+    setNewConversation({
+      tab,
+      nonce: navNonceRef.current,
+      ...(path ? { cwd: path, repos: [path] } : {}),
+      ...(prefill.orchestratorCli ? { orchestratorCli: prefill.orchestratorCli } : {}),
+      ...(prefill.fromQuickStart ? { source: 'quick-start' as const } : {}),
+    });
   };
 
   function findLeafByPtyId(ptyId: string) {
@@ -674,6 +810,38 @@ export function LocalTerminalWorkspace({
     });
   });
 
+  // Opens a preview in the secondary split pane; the active conversation / terminal stays primary.
+  const openPreviewInSplit = useStableCallback((preview: StagePreview) => {
+    dismissOverlay();
+    const primaryAtOpen = stagePrimaryId;
+    if (!primaryAtOpen) {
+      openPreviewInStage(preview);
+      return;
+    }
+    const ownerCtx = stageContext && !(stageContext.kind === 'window' && active?.type === 'file' && active.id === stageContext.windowId)
+      ? stageContext.key
+      : null;
+    const owner = resolvePreviewOwner({
+      rootPath: preview.rootPath,
+      selectedCwd,
+      projectFolders: folders,
+      internalCwds,
+      existingCwd: stageWindowStore.findPreview(preview)?.cwd,
+    });
+    const candidates = splitCandidateIds;
+    const preferred = [recentPrimaryRef.current.previous, workTabId];
+    void stageWindowStore.openPreview(preview, owner, { activate: false }).then((id) => {
+      if (!id) {
+        toast.error('路径过长，无法在主舞台打开这个预览');
+        return;
+      }
+      // Recorded without focusing it, so the Workstream strip lists it and the split can show it.
+      if (ownerCtx) setStageTabs((prev) => openPreviewTab(prev, ownerCtx, id, false));
+      const ids = candidates.includes(id) ? candidates : [...candidates, id];
+      applySplitResult(openInStageSplit(splitStateRef.current, primaryAtOpen, id, ids, preferred));
+    });
+  });
+
   const closeStageTab = useStableCallback((id: string) => closeTab(id));
   const previewActions = useMemo(() => ({
     agentTargets,
@@ -694,6 +862,7 @@ export function LocalTerminalWorkspace({
   };
 
   const openTerminalAt = (path: string) => {
+    setActivityOpen(false);
     selectFolder(path);
     stage.createWindow('terminal', {
       localCliId: 'shell',
@@ -722,14 +891,15 @@ export function LocalTerminalWorkspace({
     });
   };
 
-  const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session'));
+  const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
   const defaultSessionAgentId = resolveDefaultAgent(prefs.defaultSessionCli, sessionAgents, 'session');
   const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
 
   const quickChat = (agent: LauncherAgent, path: string) => {
+    setActivityOpen(false);
     selectFolder(path, true);
-    const desktop = agent.desktop && agent.driverId && !(prefs.defaultSessionSurface === 'terminal' && agent.terminal);
-    if (desktop && agent.driverId) {
+    const surface = resolveSessionSurface(agent, prefs);
+    if (surface === 'desktop' && agent.driverId) {
       void launchDesktopSession({ provider: agent.driverId, cwd: path }).then((res) => {
         if (!res.ok) toast.error(res.error);
       });
@@ -813,66 +983,8 @@ export function LocalTerminalWorkspace({
   }), []);
   const consumeSwarmRequest = useCallback((nonce: number) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr)), []);
   const consumeWorkstreamNavRequest = useCallback((nonce: number) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
+  const consumeBrainRequest = useCallback((nonce: number) => setBrainRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
   const closeRightPanel = useCallback(() => toggleRightPanel(false), [toggleRightPanel]);
-
-  // One-time, read-only import of the legacy sidebar folders into the built-in 「未分类 Workstream」
-  // (D1 / I10): automatic import tries at most once per launch to avoid high-frequency IPC retry loops;
-  // on failure a manual retry entry is shown in the sidebar.
-  const defaultWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.defaultWorkstreamId) ?? null;
-  const legacyImporting = useRef(false);
-  const legacyImportAttempted = useRef(false);
-  const [legacyImportError, setLegacyImportError] = useState<string | null>(null);
-  const [legacyImportBusy, setLegacyImportBusy] = useState(false);
-
-  const runLegacyImport = useCallback(async (target: NonNullable<typeof defaultWorkstream>) => {
-    if (legacyImporting.current || workstreamSnapshot?.readOnly) return;
-    const pending = planLegacyImport(readLegacyDirectories(localStorage.getItem(LEGACY_DIRECTORIES_KEY)), target);
-    if (!pending.length) {
-      localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-      setLegacyImportError(null);
-      return;
-    }
-    legacyImporting.current = true;
-    setLegacyImportBusy(true);
-    setLegacyImportError(null);
-    let anySucceeded = false;
-    let firstError: string | null = null;
-    try {
-      for (const batch of legacyImportBatches(pending)) {
-        const res = await getWorkstreamTransport().importLegacy({ directories: batch });
-        if (res.ok) {
-          anySucceeded = true;
-        } else {
-          firstError = res.error || '导入旧项目目录失败';
-          break;
-        }
-      }
-      if (!firstError) {
-        localStorage.setItem(LEGACY_IMPORT_MARKER_KEY, new Date().toISOString());
-        setLegacyImportError(null);
-      } else {
-        setLegacyImportError(firstError);
-      }
-      if (anySucceeded) void workstreamClient.refresh();
-    } catch (error) {
-      setLegacyImportError(error instanceof Error ? error.message : String(error));
-    } finally {
-      legacyImporting.current = false;
-      setLegacyImportBusy(false);
-    }
-  }, [workstreamSnapshot?.readOnly]);
-
-  useEffect(() => {
-    if (!shouldAutoAttemptLegacyImport({
-      hasDefaultWorkstream: Boolean(defaultWorkstream),
-      readOnly: Boolean(workstreamSnapshot?.readOnly),
-      inFlight: legacyImporting.current,
-      attemptedThisLaunch: legacyImportAttempted.current,
-      markerPresent: Boolean(localStorage.getItem(LEGACY_IMPORT_MARKER_KEY)),
-    })) return;
-    legacyImportAttempted.current = true;
-    void runLegacyImport(defaultWorkstream!);
-  }, [defaultWorkstream, workstreamSnapshot?.readOnly, runLegacyImport]);
 
   const openOrchestratorSession = (sessionId: string, orchestratorCwd: string, cliId?: string, workstreamId?: string) => {
     const existing = windows.find((win) => win.type === 'agent-session' && win.workerId === sessionId);
@@ -926,17 +1038,95 @@ export function LocalTerminalWorkspace({
     return () => window.removeEventListener(OPEN_WORKSTREAM_ORCHESTRATOR_EVENT, onOpen);
   }, [openOrchestratorOf]);
 
-  const selectTab = (id: string) => {
+  /** Shows a tab as the stage's primary (active) tab, switching to its folder. */
+  const showStageWindow = (id: string) => {
     onCloseOverlay?.();
+    setActivityOpen(false);
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
     stage.setActiveWindow(id);
   };
 
+  /** A tab already in the secondary split pane takes focus there instead of opening twice. */
+  const selectTab = (id: string) => {
+    const result = selectStageSplitTab(splitState, stagePrimaryId, id, splitCandidateIds);
+    if (result.state !== splitState) setSplitState(result.state);
+    if (result.primaryId === stagePrimaryId && id !== stagePrimaryId) {
+      onCloseOverlay?.();
+      setActivityOpen(false);
+      return;
+    }
+    showStageWindow(id);
+  };
+
+  const applySplitResult = (result: StageSplitResult) => {
+    setSplitState(result.state);
+    if (result.primaryId && result.primaryId !== stagePrimaryId) showStageWindow(result.primaryId);
+  };
+
+  /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
+  const openActivityItem = (item: ActivityItem) => {
+    const target = item.target;
+    if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
+    setActivityOpen(false);
+    setActivityReturn(true);
+    if (target.kind === 'pane') {
+      agentEventsRef.current?.focus(target.ptyId);
+      return;
+    }
+    if (target.kind === 'workstream-agent') {
+      openAgentInStage({ kind: 'workstream-agent', workstreamId: target.workstreamId, agentId: target.agentId });
+      return;
+    }
+    if (target.kind === 'orchestrator') {
+      openOrchestratorOf(target.workstreamId);
+      return;
+    }
+    if (target.kind === 'git-delivery') {
+      if (target.workstreamId) {
+        const latest = workstreamClient.getSnapshot().snapshot;
+        if (!latest?.workstreams.some((entry) => entry.id === target.workstreamId)) return handleNotify('这个 Workstream 已不存在');
+        if (latest.activeWorkstreamId !== target.workstreamId) void workstreamClient.setActive(target.workstreamId);
+      }
+      const scope = target.workstreamId
+        ? { kind: 'workstream' as const, id: target.workstreamId }
+        : target.swarmId ? { kind: 'swarm' as const, id: target.swarmId } : null;
+      if (scope) gitDeliveryClient.requestFocus(scope, target.repoRootPath);
+      changeRightTab('worktrees');
+      toggleRightPanel(true);
+      return;
+    }
+    if (target.orchestrator && target.workstreamId) {
+      const latest = workstreamClient.getSnapshot().snapshot;
+      const ws = latest?.workstreams.find((entry) => entry.id === target.workstreamId);
+      if (!ws) return handleNotify('这个 Workstream 已不存在');
+      if (latest?.activeWorkstreamId !== ws.id) void workstreamClient.setActive(ws.id);
+      openOrchestratorSession(target.sessionId, ws.orchestratorCwd, target.provider, ws.id);
+      return;
+    }
+    const open = windows.find((win) => win.type === 'agent-session' && win.workerId === target.sessionId);
+    if (open) return selectTab(open.id);
+    const archived = archivedWindows.find((win) => win.type === 'agent-session' && win.workerId === target.sessionId);
+    if (archived) return windowActionsRef.current.restore(archived.id);
+    dismissOverlay();
+    if (target.cwd) selectFolder(target.cwd);
+    void stageWindowStore.createWindow('agent-session', { cwd: target.cwd, workerId: target.sessionId, localCliId: target.provider, title: target.title });
+  };
+
   const handleNotify = useCallback((message: string) => {
     toast.info(message);
   }, []);
+
+  useActivityAttention({
+    visible: activityFeed.visible,
+    badge: activityFeed.badge,
+    onOpenItem: (id) => {
+      dismissOverlay();
+      setActivityFocus({ id, nonce: Date.now() });
+      setActivityOpen(true);
+    },
+  });
 
   const requestClosePane = useCallback(
     (windowId: string, leafId: string) => {
@@ -958,6 +1148,14 @@ export function LocalTerminalWorkspace({
       void window.vibeMeet?.agentSessions?.close({ id: closing.workerId });
     }
     if (closing?.type === 'agent-session' && closing.workerId) timelineSnapshotStore.forget(closing.workerId);
+    // Closing the secondary ends the split; closing the primary promotes the secondary.
+    const splitAfter = stageSplitAfterClose(resolvedSplit, stagePrimaryId, id);
+    if (splitAfter.state !== resolvedSplit || splitState.secondaryId === id) setSplitState((prev) => closeStageSplit(prev));
+    const promoted = resolvedSplit.open && id === stagePrimaryId ? splitAfter.primaryId : null;
+    if (promoted) {
+      void stageWindowStore.closeWindow(id).then(() => showStageWindow(promoted));
+      return;
+    }
     stage.closeWindow(id);
   };
 
@@ -1071,6 +1269,7 @@ export function LocalTerminalWorkspace({
     },
     restore: (id) => {
       const win = stage.windows.find((item) => item.id === id);
+      setActivityOpen(false);
       stageWindowStore.setWindowArchived(id, false);
       if (win?.cwd) selectFolder(win.cwd);
       stage.setActiveWindow(id);
@@ -1104,9 +1303,9 @@ export function LocalTerminalWorkspace({
   }), []);
 
   const toggleChangesPanel = () => {
-    if (overlayOpen) {
+    if (stageCovered) {
       // The panel may already be open under the overlay; revealing it must not close it.
-      onCloseOverlay?.();
+      dismissOverlay();
       changeRightTab('changes');
       toggleRightPanel(true);
       return;
@@ -1135,8 +1334,14 @@ export function LocalTerminalWorkspace({
       case 'new-conversation':
         openNewConversation(lastNewConversationTab(), { cwd: selectedCwd });
         return;
+      case 'toggle-activity':
+        toggleActivity();
+        return;
       case 'toggle-right-panel':
         toggleChangesPanel();
+        return;
+      case 'toggle-stage-split':
+        toggleSplit();
         return;
       case 'prev-tab':
       case 'next-tab': {
@@ -1203,7 +1408,7 @@ export function LocalTerminalWorkspace({
     }
 
     const focus = shortcutFocusContext(event.target);
-    if (!overlayOpen && active && activeLeafId && isTerminalSearchShortcut(event)) {
+    if (!stageCovered && active && activeLeafId && isTerminalSearchShortcut(event)) {
       const inSearch = event.target instanceof Element && Boolean(event.target.closest('[role="search"]'));
       if ((focus.inTextField || focus.inDialog) && !inSearch) return;
       event.preventDefault();
@@ -1218,7 +1423,8 @@ export function LocalTerminalWorkspace({
       activeKind: active ? (activeLeafId ? 'terminal' : 'session') : 'none',
     });
     if (!shortcut) return;
-    if (overlayOpen && overlayShortcutAction(shortcut) === 'blocked') return;
+    // The sidebar stays visible beside the activity center, so it may still be toggled there.
+    if (stageCovered && overlayShortcutAction(shortcut) === 'blocked' && (overlayOpen || shortcut !== 'toggle-sidebar')) return;
     event.preventDefault();
     event.stopPropagation();
     runShortcut(shortcut);
@@ -1339,6 +1545,87 @@ export function LocalTerminalWorkspace({
     customStrip = { node };
   }
 
+  // Tabs the split may pair: this folder's tabs plus the stage context's own (the Orchestrator and
+  // the previews opened from it live in other folders). Never a tab of another folder or Workstream.
+  const stageWindowIds = new Set(stageWindows.map((win) => win.id));
+  const splitCandidateIds = [
+    ...new Set([
+      ...folderWindows.map((win) => win.id),
+      ...(stagePrimaryWindow ? [stagePrimaryWindow.id] : []),
+      ...stageEntry.tabs.flatMap((tab) => (tab.kind === 'preview' ? [tab.windowId] : [])),
+    ]),
+  ].filter((id) => stageWindowIds.has(id));
+  const resolvedSplit = resolveStageSplit(splitState, stagePrimaryId, splitCandidateIds);
+  const splitSecondaryWin = resolvedSplit.open ? stageWindows.find((win) => win.id === resolvedSplit.secondaryId) : undefined;
+
+  const openTerminalInSplit = () => {
+    // File it under the folder the stage shows, or it would land outside the split's candidates.
+    const at = selectedCwd ?? activePaneCwd;
+    const before = new Set(stageWindowStore.getSnapshot().windows.map((win) => win.id));
+    void stageWindowStore.createWindow('terminal', {
+      localCliId: 'shell',
+      shellId: 'default',
+      ...(at ? { cwd: at } : {}),
+      title: '终端',
+      activate: false,
+    }).then(() => {
+      const created = stageWindowStore.getSnapshot().windows.find((win) => win.type === 'terminal' && !before.has(win.id));
+      if (created) setSplitState((prev) => ({ ...prev, open: true, secondaryId: created.id, focused: 'secondary' }));
+    });
+  };
+
+  const toggleSplit = () => {
+    dismissOverlay();
+    if (!stagePrimaryId) {
+      handleNotify('先打开一个对话、终端或文件，再分屏对照');
+      return;
+    }
+    if (resolvedSplit.open) {
+      setSplitState((prev) => closeStageSplit(prev));
+      return;
+    }
+    const next = toggleStageSplit(splitState, stagePrimaryId, splitCandidateIds, [
+      splitState.secondaryId,
+      recentPrimaryRef.current.previous,
+      workTabId,
+    ]);
+    // Only one tab here: put a fresh terminal beside it.
+    if (!next.open) openTerminalInSplit();
+    else setSplitState(next);
+  };
+
+  const splitActionsLatest: StageSplitActions = {
+    focus: (slot) => setSplitState((prev) => focusStageSplit(prev, slot)),
+    setRatio: (ratio) => setSplitState((prev) => setStageSplitRatio(prev, ratio)),
+    pick: (id) => applySplitResult(openInStageSplit(splitState, stagePrimaryId, id, splitCandidateIds)),
+    newTerminal: openTerminalInSplit,
+    swap: () => applySplitResult(swapStageSplit(splitState, stagePrimaryId, splitCandidateIds)),
+    toggleDirection: () => setSplitState((prev) => toggleStageSplitDirection(prev)),
+    close: () => setSplitState((prev) => closeStageSplit(prev)),
+  };
+  const splitActionsRef = useRef(splitActionsLatest);
+  splitActionsRef.current = splitActionsLatest;
+  // One object for the workspace's lifetime; each call runs the latest closure.
+  const splitActions = useMemo<StageSplitActions>(() => ({
+    focus: (slot) => splitActionsRef.current.focus(slot),
+    setRatio: (ratio) => splitActionsRef.current.setRatio(ratio),
+    pick: (id) => splitActionsRef.current.pick(id),
+    newTerminal: () => splitActionsRef.current.newTerminal(),
+    swap: () => splitActionsRef.current.swap(),
+    toggleDirection: () => splitActionsRef.current.toggleDirection(),
+    close: () => splitActionsRef.current.close(),
+  }), []);
+  const splitView: StageSplitView = {
+    secondaryId: splitSecondaryWin ? splitSecondaryWin.id : null,
+    direction: resolvedSplit.direction,
+    ratio: resolvedSplit.ratio,
+    focused: resolvedSplit.focused,
+    candidates: splitCandidateIds.flatMap((id) => {
+      const win = stageWindows.find((item) => item.id === id);
+      return win ? [win] : [];
+    }),
+    actions: splitActions,
+  };
   const agentView = stageContext && stageFocus.kind === 'agent' ? (
     <StageAgentView
       key={stageFocus.tab.key}
@@ -1363,7 +1650,7 @@ export function LocalTerminalWorkspace({
       data-sidebar={sidebar}
       data-right-panel={rightPanel}
       data-chrome={chromeKind}
-      data-overlay={overlay ? 'true' : undefined}
+      data-overlay={stageCovered ? 'true' : undefined}
       style={{
         '--right-panel-width': rightPanel ? `${rightWidth}px` : '0px',
         ...(sidebar ? { '--sidebar-width': `${sidebarWidth}px` } : {}),
@@ -1401,7 +1688,10 @@ export function LocalTerminalWorkspace({
           isLeafUnread={(leafId) => Boolean(agents.get(ptyIdForLeaf(leafId))?.unread)}
           projectMenuModel={projectMenuModel}
           onToggleProject={toggleProject}
-          onSelectFolder={(path) => selectFolder(path, true)}
+          onSelectFolder={(path) => {
+            setActivityOpen(false);
+            selectFolder(path, true);
+          }}
           onSelectTab={selectTab}
           onNewConversationIn={(path) => {
             selectFolder(path, true);
@@ -1420,20 +1710,15 @@ export function LocalTerminalWorkspace({
           }}
           archivedWindows={archivedWindows}
           windowActions={sidebarWindowActions}
-          legacyImport={{
-            error: legacyImportError,
-            busy: legacyImportBusy,
-            visible: Boolean(defaultWorkstream && !workstreamSnapshot?.readOnly),
-            onRetry: () => { if (defaultWorkstream) void runLegacyImport(defaultWorkstream); },
-            onDismiss: () => setLegacyImportError(null),
-          }}
           footer={sidebarFooter}
+          activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
         />
       )}
 
       <WorkspaceTabHeader
         windows={folderWindows}
         activeWindowId={active?.id ?? null}
+        splitWindowId={splitView.secondaryId}
         onSelect={selectTab}
         onClose={closeTab}
         renderTabBadge={(win) => (isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null)}
@@ -1449,7 +1734,7 @@ export function LocalTerminalWorkspace({
             if (!res.ok) handleNotify(res.error);
           });
         }}
-        terminal={active && activeLeafId && !overlayOpen ? {
+        terminal={active && activeLeafId && !stageCovered ? {
           searchOpen,
           searchShortcut,
           canEqualize: activeLeafIds.length > 1,
@@ -1457,25 +1742,42 @@ export function LocalTerminalWorkspace({
           onSplit: (direction) => stage.splitPane(active.id, activeLeafId, direction),
           onEqualize: () => stage.equalizePanes(active.id),
         } : null}
+        stageSplit={stagePrimaryId ? {
+          open: Boolean(splitView.secondaryId),
+          shortcut: formatShortcut(['Mod', '\\']),
+          onToggle: toggleSplit,
+        } : null}
         rightPanelOpen={rightPanel}
         onToggleRightPanel={() => {
-          if (overlayOpen) {
-            onCloseOverlay?.();
+          if (stageCovered) {
+            dismissOverlay();
             toggleRightPanel(true);
           } else {
             toggleRightPanel();
           }
         }}
-        toolbarExtra={sidebar ? undefined : toolbarExtra}
+        toolbarExtra={sidebar && !showActivityReturn ? undefined : (
+          <>
+            {showActivityReturn && (
+              <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
+            )}
+            {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
+            {!sidebar && toolbarExtra}
+          </>
+        )}
         onDoubleClick={onTitlebarDoubleClick}
         {...(customStrip ? { customStrip } : {})}
       />
       <WorkspaceRightPanelHost
         open={rightPanel}
+        mode={rightPanelMode}
+        workstreamId={stageWorkstreamId}
         swarmRequest={swarmRequest}
         onConsumeSwarmRequest={consumeSwarmRequest}
         workstreamNavRequest={workstreamNavRequest}
         onConsumeWorkstreamNavRequest={consumeWorkstreamNavRequest}
+        brainRequest={brainRequest}
+        onConsumeBrainRequest={consumeBrainRequest}
         activeSessionId={activeIsSession ? active?.workerId : undefined}
         cwd={panelCwd}
         tab={rightTab}
@@ -1489,15 +1791,50 @@ export function LocalTerminalWorkspace({
         agentTargets={agentTargets}
         onAgentPromptSent={focusAgentTarget}
         onOpenPreviewInStage={openPreviewInStage}
+        onOpenPreviewInSplit={openPreviewInSplit}
         onOpenAgentInStage={openAgentInStage}
       />
 
+      {quickStart?.open && (
+        <div className="workspace-overlay is-quick-start">
+          <QuickStartView
+            firstRun={quickStart.firstRun}
+            hidden={overlayOpen}
+            selectedCwd={quickStartFolder}
+            projectFolders={projectFolders.filter((path) => !isHomeFolder(path))}
+            pickFolder={pickCwd}
+            onClose={quickStart.onClose}
+            onStarted={(outcome, path) => {
+              if (path) selectFolder(path);
+              else if (defaultCwd) setCwd(defaultCwd);
+              quickStart.onFinished(outcome);
+            }}
+            onOpenWorkstream={({ cwd: path, orchestratorCli }) =>
+              openNewConversation('workstream', { cwd: path, orchestratorCli, fromQuickStart: true })}
+            onOpenSettings={quickStart.onOpenSettings}
+          />
+        </div>
+      )}
+
       {overlay && <div className="workspace-overlay">{overlay}</div>}
+
+      {activityOpen && (
+        <div className="workspace-activity">
+          <ActivityCenter
+            feed={activityFeed}
+            onClose={() => setActivityOpen(false)}
+            onOpen={openActivityItem}
+            onNotify={handleNotify}
+            focusRequest={activityFocus}
+          />
+        </div>
+      )}
+
 
       <WorkspaceStage
         windows={stageWindows}
-        activeId={active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null}
-        overlayOpen={overlayOpen}
+        activeId={stagePrimaryId}
+        overlayOpen={stageCovered}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}
         getLeafCount={getLeafCount}
@@ -1505,15 +1842,17 @@ export function LocalTerminalWorkspace({
         previewActions={previewActions}
         onNotify={handleNotify}
         agentView={agentView}
+        split={splitView}
         landing={(
           <WorkspaceLanding
-            folder={selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? folderName(selectedCwd) : null}
+            folder={landingFolder ? folderName(landingFolder) : null}
             workstream={activeWorkstream && !workstreamSnapshot?.readOnly ? { title: activeWorkstream.title } : null}
             busy={landingBusy}
             onEnterOrchestrator={() => { if (activeWorkstream) void enterOrchestrator(activeWorkstream); }}
             onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
             onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
             onAddFolder={() => void addFolder()}
+            {...(quickStart ? { onQuickStart: quickStart.onOpen, setupPending: quickStart.pending } : {})}
           />
         )}
       >
@@ -1561,6 +1900,9 @@ export function LocalTerminalWorkspace({
         pickFolder={pickCwd}
         onOpenOrchestrator={openOrchestratorSession}
         onLaunched={(path) => { if (path) selectFolder(path); }}
+        onWorkstreamCreated={(request) => {
+          if (request.source === 'quick-start' && quickStartOpen) quickStart?.onFinished('workstream');
+        }}
         onNotify={handleNotify}
       />
       <WorkstreamLifecycleDialogs onNotify={handleNotify} onLeft={handleWorkstreamLeft} />
@@ -1583,6 +1925,7 @@ export function LocalTerminalWorkspace({
         onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
         onAddFolder={() => void addFolder()}
         onToggleRightPanel={() => toggleRightPanel()}
+        {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
       />
       {pickerModal}
     </div>

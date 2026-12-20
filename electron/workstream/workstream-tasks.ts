@@ -1,6 +1,3 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import {
   WorkstreamError,
@@ -11,10 +8,6 @@ import {
   type WorkstreamTaskLink,
   type WorkstreamTaskStatus,
 } from './workstream-types.js';
-
-export const WORKSTREAM_TASKS_DIRNAME = 'tasks';
-export const WORKSTREAM_TASK_FILENAME = 'task.json';
-export const WORKSTREAM_TASK_VERSION = 1;
 
 const TASK_ID_RE = /^TASK-([1-9]\d{0,8})$/;
 const FIELD_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
@@ -32,15 +25,7 @@ export const TASK_NOTES_PREVIEW_CHARS = 240;
 /** Max closed (`done`/`canceled`) tasks returned on page 1 when `statuses` is omitted (§5.2.2). */
 export const DEFAULT_CLOSED_TASKS_LIMIT = 10;
 
-interface TaskFile {
-  version: number;
-  task: WorkstreamTask;
-}
-
-type CachedTask =
-  | { task: WorkstreamTask; readOnly: false }
-  | { task: WorkstreamTask | null; readOnly: true };
-
+type CachedTask = { task: WorkstreamTask; version: number };
 export function isTaskId(id: unknown): id is string {
   return typeof id === 'string' && TASK_ID_RE.test(id);
 }
@@ -229,130 +214,38 @@ function parseListTasksCursor(cursor: string | null | undefined): number {
   return offset;
 }
 
-/**
- * `WorkstreamTask` records. `workstreams/<id>/tasks/TASK-<N>/task.json` is the single source of
- * truth for task metadata: it is never mirrored into the Shared File Space, whose
- * `tasks/TASK-<N>/` folder holds attachments only (and refuses `task.json` writes).
- *
- * Deletion: `deleteTask` soft-deletes by default (sets `deletedAt`, hides the task from default
- * listings and refuses further updates); `{ purge: true }` removes the task folder. Either way the
- * number is never handed out again, because allocation is committed before the folder exists.
- */
 export class WorkstreamTaskStore {
   private readonly cache = new Map<string, Map<string, CachedTask>>();
-  private readonly unreadable = new Map<string, UnreadableWorkstreamTask[]>();
-
   constructor(private readonly store: WorkstreamStore, private readonly now: () => number = () => Date.now()) {}
 
   private nowIso(): string {
     return new Date(this.now()).toISOString();
   }
-
-  tasksDir(workstreamId: string): string {
-    return join(this.store.workstreamDir(workstreamId), WORKSTREAM_TASKS_DIRNAME);
-  }
-
-  taskFile(workstreamId: string, taskId: string): string {
-    if (!isTaskId(taskId)) throw new WorkstreamError('invalid_argument', `无效的任务编号：${String(taskId)}`);
-    return join(this.tasksDir(workstreamId), taskId, WORKSTREAM_TASK_FILENAME);
-  }
-
   private requireWorkstream(workstreamId: string): void {
     if (!this.store.getWorkstream(workstreamId)) {
       throw new WorkstreamError('not_found', `Workstream 不存在：${workstreamId}`);
     }
   }
 
-  /** Drops cached tasks so the next read rescans disk (e.g. after a store reload). */
-  invalidate(workstreamId?: string): void {
-    if (workstreamId) {
-      this.cache.delete(workstreamId);
-      this.unreadable.delete(workstreamId);
-    } else {
-      this.cache.clear();
-      this.unreadable.clear();
+  invalidate(id: string): void { this.cache.delete(id); }
+  private tasksFor(id: string): Map<string, CachedTask> {
+    this.requireWorkstream(id);
+    const existing = this.cache.get(id);
+    if (existing) return existing;
+    const tasks = new Map<string, CachedTask>();
+    for (const row of this.store.initialTasks.get(id) ?? []) {
+      const { number: _number, version, ...data } = row;
+      // SAFETY: task fields and links are validated on write, with SQLite timestamps and null optionals normalized here.
+      const task = { ...data, fields: Object.keys(row.fields).length ? row.fields : undefined,
+        createdAt: new Date(row.createdAt).toISOString(), updatedAt: new Date(row.updatedAt).toISOString(),
+        completedAt: row.completedAt === null ? null : new Date(row.completedAt).toISOString(),
+        deletedAt: row.deletedAt === null ? undefined : new Date(row.deletedAt).toISOString(), stage: row.stage ?? undefined } as unknown as WorkstreamTask;
+      tasks.set(task.id, { task, version });
     }
-  }
-
-  /** Reads a task file (falling back to its `.bak` twin); on failure returns why, for `unreadable`. */
-  private readTaskFile(file: string, taskId: string, workstreamId: string): CachedTask | { failed: string } {
-    let reason = '文件不存在';
-    for (const candidate of [file, `${file}.bak`]) {
-      let parsed: Partial<TaskFile>;
-      try {
-        parsed = JSON.parse(readFileSync(candidate, 'utf8')) as Partial<TaskFile>;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT' || candidate === file) {
-          reason = (error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? '文件不存在' : `无法解析 JSON：${error instanceof Error ? error.message : String(error)}`;
-        }
-        continue;
-      }
-      const version = parsed?.version;
-      const task = parsed?.task;
-      if (typeof version !== 'number' || !Number.isSafeInteger(version) || version <= 0) {
-        reason = '缺少有效的 version';
-        continue;
-      }
-      const readOnly = version > WORKSTREAM_TASK_VERSION;
-      if (!task || typeof task !== 'object' || task.id !== taskId || task.workstreamId !== workstreamId) {
-        if (readOnly) return { task: null, readOnly: true };
-        reason = '任务编号或所属 Workstream 与目录不符';
-        continue;
-      }
-      if (typeof task.title !== 'string' || typeof task.status !== 'string') {
-        reason = '任务字段不完整（title / status）';
-        continue;
-      }
-      return {
-        task: { ...task, links: Array.isArray(task.links) ? task.links : [] },
-        readOnly,
-      };
-    }
-    return { failed: reason };
-  }
-
-  private tasksFor(workstreamId: string): Map<string, CachedTask> {
-    this.requireWorkstream(workstreamId);
-    let tasks = this.cache.get(workstreamId);
-    if (tasks) return tasks;
-    tasks = new Map();
-    const unreadable: UnreadableWorkstreamTask[] = [];
-    let maxNumber = 0;
-    let names: string[] = [];
-    try {
-      names = readdirSync(this.tasksDir(workstreamId)).filter(isTaskId);
-    } catch {
-      // No tasks yet.
-    }
-    for (const id of names) {
-      maxNumber = Math.max(maxNumber, taskNumber(id));
-      const file = this.taskFile(workstreamId, id);
-      const cached = this.readTaskFile(file, id, workstreamId);
-      if ('failed' in cached) {
-        unreadable.push({ taskId: id, path: file, reason: cached.failed });
-        console.warn(`[workstream] ${workstreamId}/${id}/task.json is unreadable; left untouched`);
-      } else if (cached.task === null) {
-        unreadable.push({ taskId: id, path: file, reason: '由更新版本写入且内容无法识别（只读保留）' });
-        tasks.set(id, cached);
-      } else {
-        tasks.set(id, cached);
-      }
-    }
-    if (maxNumber > 0) this.store.ensureTaskNumberAtLeast(workstreamId, maxNumber + 1);
-    this.cache.set(workstreamId, tasks);
-    this.unreadable.set(workstreamId, unreadable);
+    this.store.initialTasks.delete(id);
+    this.cache.set(id, tasks);
     return tasks;
   }
-
-  private writeTask(task: WorkstreamTask): void {
-    const file = this.taskFile(task.workstreamId, task.id);
-    mkdirSync(join(this.tasksDir(task.workstreamId), task.id), { recursive: true });
-    const json = JSON.stringify({ version: WORKSTREAM_TASK_VERSION, task } satisfies TaskFile, null, 2);
-    // Primary first, then the `.bak` twin used when the primary is torn by a crash.
-    writeFileDurableSync(durableWriteTempPath(file), file, json);
-    writeFileDurableSync(durableWriteTempPath(`${file}.bak`), `${file}.bak`, json);
-  }
-
   private validateRepo(workstreamId: string, repoId: string | null | undefined): void {
     if (repoId === undefined || repoId === null) return;
     if (!this.store.getWorkstream(workstreamId)?.repos.some((r) => r.repoId === repoId)) {
@@ -364,6 +257,13 @@ export class WorkstreamTaskStore {
     if (agentId === undefined || agentId === null) return;
     if (!this.store.getAgent(workstreamId, agentId)) {
       throw new WorkstreamError('invalid_argument', `Agent 不存在：${agentId}`);
+    }
+  }
+
+  private validateSwarm(workstreamId: string, swarmId: string | null | undefined): void {
+    if (swarmId === undefined || swarmId === null) return;
+    if (typeof swarmId !== 'string' || !this.store.hasSwarm(workstreamId, swarmId)) {
+      throw new WorkstreamError('invalid_argument', `Swarm 不存在：${String(swarmId)}`);
     }
   }
 
@@ -389,8 +289,9 @@ export class WorkstreamTaskStore {
     const repoId = input.repoId === undefined ? this.store.getWorkstream(workstreamId)!.primaryRepoId : input.repoId;
     this.validateRepo(workstreamId, repoId);
     this.validateAssignee(workstreamId, input.assigneeAgentId);
+    this.validateSwarm(workstreamId, input.swarmSessionId);
 
-    const number = this.store.allocateTaskNumber(workstreamId, (n) => tasks.has(`TASK-${n}`) || existsSync(join(this.tasksDir(workstreamId), `TASK-${n}`)));
+    const number = this.store.allocateTaskNumber(workstreamId);
     const at = this.nowIso();
     const status = input.status ?? 'todo';
     const task: WorkstreamTask = {
@@ -412,8 +313,8 @@ export class WorkstreamTaskStore {
       updatedAt: at,
       completedAt: TERMINAL_STATUSES.has(status) ? at : null,
     };
-    this.writeTask(task);
-    tasks.set(task.id, { task, readOnly: false });
+    this.store.stage({ method: 'createTask', allocated: number, input: { ...task, at: Date.parse(at), links: task.links.map(link => ({ ...link })) } });
+    tasks.set(task.id, { task, version: 1 });
     this.store.notifyChanged(workstreamId, 'task:created', task.id);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'task-transition',
@@ -432,22 +333,11 @@ export class WorkstreamTaskStore {
     return clone(cached.task);
   }
 
-  /** Task folders whose `task.json` (and backup) could not be read; the rest of the list still loads. */
-  listUnreadable(workstreamId: string): UnreadableWorkstreamTask[] {
-    this.tasksFor(workstreamId);
-    return (this.unreadable.get(workstreamId) ?? []).map((u) => ({ ...u }));
-  }
-
-  isTaskReadOnly(workstreamId: string, taskId: string): boolean {
-    return this.tasksFor(workstreamId).get(taskId)?.readOnly === true;
-  }
-
-  private requireWritableTask(workstreamId: string, taskId: string): Extract<CachedTask, { readOnly: false }> {
+  listUnreadable(_id: string): UnreadableWorkstreamTask[] { return []; }
+  isTaskReadOnly(id: string, _task: string): boolean { return this.store.isWorkstreamReadOnly(id); }
+  private requireWritableTask(workstreamId: string, taskId: string): CachedTask {
     this.store.assertWritable(workstreamId);
     const cached = isTaskId(taskId) ? this.tasksFor(workstreamId).get(taskId) : undefined;
-    if (cached?.readOnly) {
-      throw new WorkstreamError('state_read_only', `${taskId} 由更新版本写入，只能查看不能修改。`);
-    }
     if (!cached || cached.task.deletedAt) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
     return cached;
   }
@@ -458,8 +348,13 @@ export class WorkstreamTaskStore {
     WorkstreamTaskStore.validateEnum(TASK_STATUSES, patch.status, 'status');
     WorkstreamTaskStore.validateEnum(EXECUTION_MODES, patch.executionMode, 'executionMode');
     WorkstreamTaskStore.validateEnum(DELIVERY_TARGETS, patch.deliveryTarget, 'deliveryTarget');
-    if (patch.repoId !== undefined) this.validateRepo(workstreamId, patch.repoId);
-    if (patch.assigneeAgentId !== undefined) this.validateAssignee(workstreamId, patch.assigneeAgentId);
+    const repoChanged = patch.repoId !== undefined && patch.repoId !== current.repoId;
+    if (repoChanged) this.validateRepo(workstreamId, patch.repoId);
+    if (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== current.assigneeAgentId) {
+      this.validateAssignee(workstreamId, patch.assigneeAgentId);
+    }
+    const swarmChanged = patch.swarmSessionId !== undefined && patch.swarmSessionId !== current.swarmSessionId;
+    if (swarmChanged) this.validateSwarm(workstreamId, patch.swarmSessionId);
 
     const next: WorkstreamTask = clone(current);
     if (patch.title !== undefined) next.title = requireText(patch.title, 'title', 200);
@@ -494,7 +389,13 @@ export class WorkstreamTaskStore {
     }
     next.updatedAt = at;
 
-    this.writeTask(next);
+    this.store.stage({ method: 'updateTask', input: { workstreamId, taskId, expectedVersion: cached.version++, at: Date.parse(at),
+      patch: { title: next.title, notes: next.notes, status: next.status, stage: next.stage ?? null, fields: next.fields ?? {},
+        executionMode: next.executionMode,
+        ...(repoChanged ? { repoId: next.repoId } : {}),
+        ...(patch.assigneeAgentId !== undefined && next.assigneeAgentId !== current.assigneeAgentId ? { assigneeAgentId: next.assigneeAgentId } : {}),
+        ...(swarmChanged ? { swarmSessionId: next.swarmSessionId } : {}),
+        deliveryTarget: next.deliveryTarget, links: next.links.map(link => ({ ...link })) } } });
     cached.task = next;
     this.store.notifyChanged(workstreamId, 'task:updated', taskId);
     if (statusChanged) {
@@ -507,6 +408,15 @@ export class WorkstreamTaskStore {
       });
     }
     return clone(next);
+  }
+
+  /** Live (not deleted) tasks per status, without cloning them (sidebar counters). */
+  statusCounts(workstreamId: string): Partial<Record<WorkstreamTask['status'], number>> {
+    const counts: Partial<Record<WorkstreamTask['status'], number>> = {};
+    for (const { task } of this.tasksFor(workstreamId).values()) {
+      if (task && !task.deletedAt) counts[task.status] = (counts[task.status] ?? 0) + 1;
+    }
+    return counts;
   }
 
   listTasks(workstreamId: string, filter: ListTasksFilter = {}): WorkstreamTask[] {
@@ -597,29 +507,19 @@ export class WorkstreamTaskStore {
     };
   }
 
-  /** Soft delete by default; `purge` removes `tasks/TASK-N/` (Shared File Space attachments stay). */
-  deleteTask(workstreamId: string, taskId: string, opts: { purge?: boolean } = {}): boolean {
+  deleteTask(workstreamId: string, taskId: string): boolean {
     this.store.assertWritable(workstreamId);
     const tasks = this.tasksFor(workstreamId);
     const cached = isTaskId(taskId) ? tasks.get(taskId) : undefined;
-    if (!cached) return false;
-    if (cached.readOnly) {
-      throw new WorkstreamError('state_read_only', `${taskId} 由更新版本写入，只能查看不能修改。`);
-    }
-    if (opts.purge) {
-      rmSync(join(this.tasksDir(workstreamId), taskId), { recursive: true, force: true });
-      tasks.delete(taskId);
-    } else {
-      if (cached.task.deletedAt) return false;
-      const next = { ...clone(cached.task), deletedAt: this.nowIso(), updatedAt: this.nowIso() };
-      this.writeTask(next);
-      cached.task = next;
-    }
+    if (!cached || cached.task.deletedAt) return false;
+    const at = this.now();
+    this.store.stage({ method: 'deleteTask', input: { workstreamId, taskId, at, expectedVersion: cached.version++ } });
+    cached.task.deletedAt = cached.task.updatedAt = new Date(at).toISOString();
     this.store.appendBoardEvent(workstreamId, {
       kind: 'task-transition',
       from: 'host',
       taskId,
-      summary: opts.purge ? `${taskId} 已彻底删除` : `${taskId} 已删除（可在已删除列表查看）`,
+      summary: taskId + ' 已删除（可在已删除列表查看）',
       refs: [{ type: 'task', value: taskId }],
     });
     return true;

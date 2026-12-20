@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
+import { useTimelineHistory } from '../../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage, isBrainCommand } from '../../lib/composer-slash-commands';
 import { useBrainReceipt } from '../agent-session/BrainReceipt';
@@ -22,6 +23,7 @@ import type {
 } from '../../types';
 import { TurnView } from '../agent-session/SessionTurnView';
 import { AgentSessionContext } from '../agent-session/session-context';
+import { TimelineHistoryContext, TimelineOlderSlot } from '../agent-session/timeline-history';
 import {
   SessionDisclosureContext,
   SessionReplyRevealsContext,
@@ -232,11 +234,13 @@ export function SwarmMemberSessionView({
     isStandalone ? workstreamAgent!.agent.id : null,
     reloadKey,
   );
-  const { timeline, loading, error } = isStandalone ? wsTimeline : swarmTimeline;
+  const { timeline: liveTimeline, loading, error } = isStandalone ? wsTimeline : swarmTimeline;
 
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
-  const scroll = useTimelineScroll({ lastTurnKey: timeline?.turns.at(-1)?.key ?? null, composerInset: 12 });
+  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset: 12 });
+  const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
+  const { timeline } = history;
 
   const wsAgent = workstreamAgent?.agent ?? null;
   const readOnly = isStandalone ? Boolean(workstreamAgent?.readOnly) : Boolean(detail?.readOnly);
@@ -421,6 +425,7 @@ export function SwarmMemberSessionView({
     <AgentSessionContext.Provider value={session}>
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={reveals}>
+        <TimelineHistoryContext.Provider value={history.controls}>
           <div className="swarm-member-session agent-session-view" data-running={activity === 'working' || undefined}>
             <header className="swarm-ms-head">
               <SwarmAvatar name={handle} size={26} activity={activity} retired={retired} />
@@ -531,8 +536,17 @@ export function SwarmMemberSessionView({
                     {loading && !timeline && <div className="asv-empty">正在加载过程记录…</div>}
                     {error && <div className="asv-empty">{error}<button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button></div>}
                     {!loading && !error && !timeline?.turns.length && (
-                      <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除；进程记录只保留在本次应用运行期间。' : '还没有本次运行中的回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
+                      <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除，没有保存的过程记录。' : '还没有回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
                     )}
+                    {timeline?.turns.length ? (
+                      <TimelineOlderSlot
+                        more={Boolean(timeline.olderHistory && history.controls)}
+                        exhausted={history.exhausted}
+                        loading={history.olderLoading}
+                        error={history.olderError}
+                        onLoad={history.loadOlder}
+                      />
+                    ) : null}
                     {timeline?.turns.map((turn) => (
                       <TurnView key={turn.key} turn={turn} minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined} latestResponseKey={latestResponseKey?.startsWith(`${turn.key}:`) ? latestResponseKey : null} />
                     ))}
@@ -569,6 +583,7 @@ export function SwarmMemberSessionView({
               </div>
             )}
           </div>
+        </TimelineHistoryContext.Provider>
         </SessionReplyRevealsContext.Provider>
       </SessionDisclosureContext.Provider>
     </AgentSessionContext.Provider>

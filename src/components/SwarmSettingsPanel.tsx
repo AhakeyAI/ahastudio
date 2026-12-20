@@ -35,10 +35,58 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           <input
             type="checkbox"
             disabled={saving}
-            checked={settings.workstreamsEnabled !== false}
-            onChange={(e) => void onSave({ workstreamsEnabled: e.target.checked })}
+            checked={settings.autoMemoryEnabled !== false}
+            onChange={(e) => void onSave({ autoMemoryEnabled: e.target.checked })}
           />
-          <span>启用 Workstreams（默认开启）：左栏按 Workstream 组织仓库，Orchestrator 统一派发任务 Agent 与嵌套 Swarm。关闭后重启应用回到纯 Swarm 直聊模式，已有数据保留不动</span>
+          <span>自动记忆（默认开启）：会话开始时加载项目的 MEMORY.md（前 200 行）和跨项目偏好；模型可以直接记一条或删一条，无需审批，每次修改都记入右侧「记忆 › 历史」并可一键撤回。你写的规则、偏好、决策和无日期行，模型与定期整理都改不了。关闭后已保存的记忆保留不动</span>
+        </label>
+        <label className="settings-row" htmlFor="max-running-agents">
+          <div>
+            <h3>同时运行的子 Agent</h3>
+            <p>Workstream 子 Agent 和 Swarm 成员合计同时执行的回合数（默认 4）。超出的会排队，有空位时按任务优先级依次开始。</p>
+          </div>
+          <select
+            id="max-running-agents"
+            className="settings-select"
+            disabled={saving}
+            value={settings.maxRunningAgents ?? 4}
+            onChange={(e) => void onSave({ maxRunningAgents: Number(e.target.value) })}
+          >
+            {[1, 2, 3, 4, 6, 8, 12, 16].map((n) => <option key={n} value={n}>{n}</option>)}
+            <option value={0}>不限制</option>
+          </select>
+        </label>
+        <label className="settings-row" htmlFor="max-running-agents-per-cli">
+          <div>
+            <h3>每个 CLI 同时运行</h3>
+            <p>同一个 CLI 同时执行的回合数（默认 2），用来避开单家的用量限额。某个 CLI 报告限额后，宿主会暂停给它开新回合，冷却结束后自动继续。</p>
+          </div>
+          <select
+            id="max-running-agents-per-cli"
+            className="settings-select"
+            disabled={saving}
+            value={settings.maxRunningAgentsPerCli ?? 2}
+            onChange={(e) => void onSave({ maxRunningAgentsPerCli: Number(e.target.value) })}
+          >
+            {[1, 2, 3, 4, 6, 8].map((n) => <option key={n} value={n}>{n}</option>)}
+            <option value={0}>不限制</option>
+          </select>
+        </label>
+        <label className="settings-row" htmlFor="agent-stall-warning">
+          <div>
+            <h3>卡住提醒</h3>
+            <p>子 Agent 的回合连续这么久没有任何输出时提醒协调者（默认 10 分钟）。只提醒，不会中断它。</p>
+          </div>
+          <select
+            id="agent-stall-warning"
+            className="settings-select"
+            disabled={saving}
+            value={settings.agentStallWarningMinutes ?? 10}
+            onChange={(e) => void onSave({ agentStallWarningMinutes: Number(e.target.value) })}
+          >
+            {[5, 10, 20, 30, 60].map((n) => <option key={n} value={n}>{n} 分钟</option>)}
+            <option value={0}>不提醒</option>
+          </select>
         </label>
         <p className="settings-orchestration-hint">
           蓝图批准和成员的一次性权限放行，都可以直接在主对话里回复确认；只有你亲自发出的那条消息才算数，协调者自己发起的回合不能代替你确认。宿主永不合并或发布：成员改动保持未提交，由你在「变更 / 工作树」查看 diff 后自行提交合并。

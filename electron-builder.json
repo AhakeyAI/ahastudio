@@ -1,6 +1,14 @@
 {
-  "appId": "com.ahastation.localcli",
-  "productName": "AhaStation Local CLI",
+  "appId": "com.ahastudio.desktop",
+  "productName": "AhaStudio",
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "AhakeyAI",
+      "repo": "ahastudio",
+      "releaseType": "release"
+    }
+  ],
   "directories": {
     "output": "release"
   },
@@ -19,6 +27,11 @@
     "dist-electron/agent/agent-hook-relay.cjs"
   ],
   "mac": {
+    "target": [
+      "dmg",
+      "zip"
+    ],
+    "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
     "category": "public.app-category.developer-tools",
     "icon": "build/icon.icns",
     "entitlements": "build/entitlements.mac.plist",
@@ -27,17 +40,27 @@
       "NSMicrophoneUsageDescription": "需要使用麦克风进行语音识别输入与声纹锁定。"
     }
   },
+  "dmg": {
+    "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
+  },
   "win": {
     "target": [
       "nsis"
     ],
     "icon": "build/icon.ico"
   },
+  "nsis": {
+    "artifactName": "${productName}-${version}-win-${arch}.${ext}"
+  },
   "linux": {
     "target": [
       "AppImage"
     ],
     "category": "Development",
-    "icon": "build/icon.png"
+    "icon": "build/icon.png",
+    "executableName": "ahastudio"
+  },
+  "appImage": {
+    "artifactName": "${productName}-${version}-linux-${arch}.${ext}"
   }
 }

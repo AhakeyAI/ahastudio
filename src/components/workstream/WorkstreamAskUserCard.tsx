@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import { ChevronLeft, ChevronRight, MessageCircleQuestion } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, MessageCircleQuestion } from 'lucide-react';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
+import { SessionMarkdown } from '../agent-session/SessionMarkdown';
 import {
+  askCardAsker,
   askCardCounter,
+  askCardHint,
+  askCardNotice,
+  askDetailToggleLabel,
   buildAskAnswers,
+  hasAskDetailedContext,
   isRecommendedOption,
   pendingAskCards,
   toggleAskOption,
@@ -28,12 +34,14 @@ export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId
   const [index, setIndex] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, AskDraft>>({});
   const [busy, setBusy] = useState(false);
+  const [openDetails, setOpenDetails] = useState<Record<string, boolean>>({});
   useEffect(() => {
     if (index >= cards.length) setIndex(Math.max(0, cards.length - 1));
   }, [cards.length, index]);
   const item = cards[Math.min(index, cards.length - 1)];
   if (!item || snapshot?.readOnly) return null;
   const draft = drafts[item.id] ?? EMPTY_DRAFT;
+  const asker = askCardAsker(item, snapshot?.agents ?? []);
   const answers = buildAskAnswers(item, draft);
   const setDraft = (next: AskDraft) => setDrafts((all) => ({ ...all, [item.id]: next }));
 
@@ -42,7 +50,7 @@ export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId
     try {
       const res = await getWorkstreamTransport().answerAskUser({ workstreamId, askId: item.id, answers: skip ? null : answers });
       if (!res.ok) onNotify?.(res.error);
-      else onNotify?.(skip ? '已跳过，Orchestrator 会按自己的判断推进' : '已答复，Orchestrator 会立即收到');
+      else onNotify?.(askCardNotice(asker, skip));
     } finally {
       setBusy(false);
     }
@@ -53,7 +61,10 @@ export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId
       <div className="ws-ask-head">
         <MessageCircleQuestion size={13} aria-hidden="true" />
         <strong>{askCardCounter(index, cards.length)}</strong>
-        <span>Orchestrator 不会等你，答复后立刻收到</span>
+        {asker.kind === 'agent' && (
+          <span className="ws-ask-asker" title={asker.title}>@{asker.handle}{asker.taskId ? ` · ${asker.taskId}` : ''}</span>
+        )}
+        <span>{askCardHint(asker)}</span>
         {cards.length > 1 && (
           <span className="ws-ask-nav">
             <button type="button" className="ws-btn is-ghost" aria-label="上一组" disabled={index === 0} onClick={() => setIndex((i) => i - 1)}><ChevronLeft size={13} /></button>
@@ -71,6 +82,28 @@ export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId
               {question.multiSelect && <span className="ws-ask-context">（可多选）</span>}
             </div>
             {question.context && <p className="ws-ask-context">{question.context}</p>}
+            {hasAskDetailedContext(question) && (() => {
+              const key = `${item.id}:${qi}`;
+              const open = Boolean(openDetails[key]);
+              return (
+                <div className="ws-ask-detail">
+                  <button
+                    type="button"
+                    className="ws-ask-detail-toggle"
+                    aria-expanded={open}
+                    onClick={() => setOpenDetails((all) => ({ ...all, [key]: !open }))}
+                  >
+                    {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                    {askDetailToggleLabel(open)}
+                  </button>
+                  {open && (
+                    <div className="ws-ask-detail-body">
+                      <SessionMarkdown text={question.detailedContext!} variant="muted" />
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             <div className="ws-ask-options">
               {question.options.map((option) => {
                 const recommended = isRecommendedOption(option);

@@ -10,10 +10,12 @@ import {
   Folder,
   Gauge,
   History,
+  Layers,
   MessageSquareWarning,
   Minimize2,
   Package,
   PencilLine,
+  Search,
   Settings,
   Sparkles,
   Target,
@@ -33,19 +35,21 @@ export type ComposerSuggestion =
   | { kind: 'skill'; id: string; skill: CodexSkillOption; sourceKind: SkillSourceKind }
   | { kind: 'file'; id: string; file: CodexFileMatch };
 
-const MENU_HEADINGS: Record<ComposerTrigger['kind'], string> = {
+type MenuKind = ComposerTrigger['kind'];
+
+const MENU_HEADINGS: Record<MenuKind, string> = {
   slash: '斜杠命令',
   skill: '技能',
   file: '文件',
 };
 
-const MENU_LOADING: Record<ComposerTrigger['kind'], string> = {
+const MENU_LOADING: Record<MenuKind, string> = {
   slash: '正在读取技能…',
   skill: '正在读取技能…',
   file: '正在搜索文件…',
 };
 
-const MENU_EMPTY: Record<ComposerTrigger['kind'], string> = {
+const MENU_EMPTY: Record<MenuKind, string> = {
   slash: '没有匹配的命令',
   skill: '没有匹配的技能，可输入 / 浏览命令',
   file: '没有匹配的文件',
@@ -152,13 +156,17 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu({
   items,
   activeItemId,
   loading,
+  heading,
+  empty,
   onHighlight,
   onSelect,
 }: {
-  triggerKind: ComposerTrigger['kind'];
+  triggerKind: MenuKind;
   items: readonly ComposerSuggestion[];
   activeItemId: string | null;
   loading: boolean;
+  heading?: string;
+  empty?: string;
   onHighlight: (id: string) => void;
   onSelect: (suggestion: ComposerSuggestion) => void;
 }) {
@@ -174,9 +182,9 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu({
   }, [activeItemId]);
 
   return (
-    <div className="asv-suggest" role="listbox" aria-label={MENU_HEADINGS[triggerKind]}>
+    <div className="asv-suggest" role="listbox" aria-label={heading ?? MENU_HEADINGS[triggerKind]}>
       <div className="asv-suggest-head">
-        <span>{MENU_HEADINGS[triggerKind]}</span>
+        <span>{heading ?? MENU_HEADINGS[triggerKind]}</span>
         {loading && <span className="asv-suggest-head-status">{MENU_LOADING[triggerKind]}</span>}
       </div>
       {items.length > 0 ? (
@@ -192,7 +200,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu({
           ))}
         </div>
       ) : (
-        <div className="asv-suggest-empty">{loading ? MENU_LOADING[triggerKind] : MENU_EMPTY[triggerKind]}</div>
+        <div className="asv-suggest-empty">{loading ? MENU_LOADING[triggerKind] : empty ?? MENU_EMPTY[triggerKind]}</div>
       )}
       <div className="asv-suggest-foot">↑↓ 选择 · Tab / Enter 确认 · Esc 关闭</div>
     </div>

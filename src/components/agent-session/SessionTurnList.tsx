@@ -10,6 +10,8 @@ export const VIRTUALIZE_TURNS_MIN = 16;
 const TURN_ESTIMATE = 320;
 /** Matches the `.asv-content` / `.asv-turn-list` flex gap. */
 const TURN_GAP = 28;
+/** A turn's time stamp stays visible only when the next turn came at least this long after it. */
+const QUIET_TIME_GAP_MS = 10 * 60_000;
 
 /**
  * Windowed list of turns laid out in normal flow (spacer padding above and below), so
@@ -37,14 +39,14 @@ export const SessionTurnList = memo(function SessionTurnList({
 }) {
   const listRef = useRef<HTMLDivElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const hasTurns = turns.length > 0;
   useLayoutEffect(() => {
     const list = listRef.current;
     const scroller = scrollerRef.current;
     if (!list || !scroller) return;
     const next = Math.round(list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop);
     if (next >= 0) setScrollMargin((prev) => (prev === next ? prev : next));
-  }, [hasTurns, scrollerRef]);
+    // Rows above the list (the older-records slot) can come and go, so re-measure as turns change.
+  }, [turns, scrollerRef]);
 
   const virtualize = useMemo(
     () => shouldVirtualizeTurns(turns, { minTurns: VIRTUALIZE_TURNS_MIN }),
@@ -80,6 +82,8 @@ export const SessionTurnList = memo(function SessionTurnList({
       {items.map((item) => {
         const turn = turns[item.index];
         if (!turn) return null;
+        const next = turns[item.index + 1];
+        const quietTime = Boolean(next && turn.completedAt && next.startedAt - turn.completedAt < QUIET_TIME_GAP_MS);
         return (
           <div key={item.key} className="asv-turn-slot" data-index={item.index} ref={virtualizer.measureElement}>
             <TurnView
@@ -87,6 +91,8 @@ export const SessionTurnList = memo(function SessionTurnList({
               minHeight={turn.key === anchoredTurnKey ? anchoredMinHeight : undefined}
               stopping={stopping && turn.status === 'running'}
               latestResponseKey={latestResponseKey?.startsWith(`${turn.key}:`) ? latestResponseKey : null}
+              quietTime={quietTime}
+              latest={item.index === turns.length - 1}
             />
           </div>
         );

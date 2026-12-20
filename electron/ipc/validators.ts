@@ -1,5 +1,19 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import type { z } from 'zod';
+import { PendingTasks } from '../shared/pending-tasks.js';
+
+const stateWrites = new PendingTasks();
+let stopping = false;
+const closing = { ok: false, error: '应用正在退出' };
+
+export function stopStateIpc() {
+  stopping = true;
+  return stateWrites.settled();
+}
+
+export function handleStateWrite<T>(channel: string, handler: (event: IpcMainInvokeEvent, input: T) => Promise<unknown>) {
+  ipcMain.handle(channel, (event, input) => stopping ? closing : stateWrites.track(handler(event, input)));
+}
 
 export type SenderPolicy = (event: IpcMainInvokeEvent) => boolean | { ok: boolean; error?: string };
 
@@ -20,13 +34,16 @@ export function mainWindowSenderPolicy(getMainWindowId: () => number | null): Se
 export function handleSecure<T extends z.ZodTypeAny>(
   channel: string,
   opts: {
+    stateWrite?: boolean;
     authorize?: SenderPolicy;
     authorizeError?: string;
     schema?: T;
     handler: (input: z.infer<T>, event: IpcMainInvokeEvent) => unknown | Promise<unknown>;
   },
 ): void {
-  ipcMain.handle(channel, async (event, rawInput) => {
+  const handle = opts.stateWrite ? handleStateWrite : ipcMain.handle.bind(ipcMain);
+  handle(channel, async (event: IpcMainInvokeEvent, rawInput: unknown) => {
+    if (stopping) return closing;
     if (opts.authorize) {
       const verdict = opts.authorize(event);
       const allowed = typeof verdict === 'boolean' ? verdict : verdict.ok;

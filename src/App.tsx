@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from 'react';
-import { Mic, MicOff, RotateCw, Settings, Volume2, VolumeX } from 'lucide-react';
-import { LocalTerminalWorkspace } from './components/LocalTerminalWorkspace';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes } from 'react';
+import { Mic, MicOff, RotateCw, Search, Settings, Volume2, VolumeX } from 'lucide-react';
+import { ProfileSearchDialog } from './components/ProfileSearchDialog';
+import { LocalTerminalWorkspace, type QuickStartControl } from './components/LocalTerminalWorkspace';
+import type { CliAgentFocus } from './components/CliAgentSettingsPanel';
+import { onboardingClient } from './lib/onboarding-client';
+import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
 import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
@@ -37,7 +41,23 @@ export function App() {
 
   const [micEnabled, setMicEnabled] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+  const [cliFocus, setCliFocus] = useState<CliAgentFocus | null>(null);
+  const onboarding = useSyncExternalStore(onboardingClient.subscribe, onboardingClient.getSnapshot);
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const setupPending = onboarding.snapshot.status === 'pending';
+
+  // The guide opens by itself only when the main process says this run created the Profile.
+  useEffect(() => {
+    let cancelled = false;
+    void onboardingClient.load().then((state) => {
+      if (!cancelled && state.snapshot.autoShow) setQuickStartOpen(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const speakingRef = useRef(false);
   const { preferences } = useVoiceInputPreferences();
@@ -154,7 +174,41 @@ export function App() {
   }, [micEnabled]);
 
   const openSettings = useCallback(() => setSettingsSection((current) => current ?? 'appearance'), []);
-  const closeSettings = useCallback(() => setSettingsSection(null), []);
+  const closeSettings = useCallback(() => {
+    setSettingsSection(null);
+    setCliFocus(null);
+  }, []);
+
+  const openQuickStart = useCallback(() => {
+    setSettingsSection(null);
+    setCliFocus(null);
+    setQuickStartOpen(true);
+  }, []);
+  const closeQuickStart = useCallback((reason: 'skip' | 'dismiss') => {
+    setQuickStartOpen(false);
+    // Only the pending first-run guide records anything; a skip ends it for good.
+    if (onboardingClient.getSnapshot().snapshot.status === 'pending' || reason === 'dismiss') {
+      void onboardingClient.report(reason === 'skip' ? 'skipped' : 'dismissed');
+    }
+  }, []);
+  const finishQuickStart = useCallback((outcome: 'chat' | 'workstream' | 'terminal') => {
+    setQuickStartOpen(false);
+    if (onboardingClient.getSnapshot().snapshot.status === 'pending') void onboardingClient.report(outcome);
+    else void onboardingClient.report('dismissed');
+  }, []);
+  const openSettingsFromQuickStart = useCallback((focus: { tab: 'tools' | 'collaboration'; toolId?: string }) => {
+    setCliFocus({ ...focus, nonce: Date.now() });
+    setSettingsSection('cli-agents');
+  }, []);
+  const quickStart = useMemo<QuickStartControl>(() => ({
+    open: quickStartOpen,
+    firstRun: setupPending,
+    pending: setupPending,
+    onOpen: openQuickStart,
+    onClose: closeQuickStart,
+    onFinished: finishQuickStart,
+    onOpenSettings: openSettingsFromQuickStart,
+  }), [quickStartOpen, setupPending, openQuickStart, closeQuickStart, finishQuickStart, openSettingsFromQuickStart]);
 
   // Surface ASR failures once as a toast instead of a permanent status line.
   useEffect(() => {
@@ -177,8 +231,14 @@ export function App() {
     : asr.lastError ?? (micMuted ? '按空格恢复' : asr.listening ? `${asr.mode === 'xfyun' ? '讯飞 ASR' : asr.mode} · 写入当前终端或对话输入框` : '正在连接麦克风');
   const settingsShortcut = formatShortcut(['Mod', ',']);
 
+  const searchButton = window.vibeMeet?.profileSearch && (
+    <VoiceIconButton className="terminal-sidebar-icon-btn" label="全局搜索与存储" onClick={() => setSearchOpen(true)}>
+      <Search size={15} />
+    </VoiceIconButton>
+  );
   const sidebarFooter = (
     <>
+      {searchButton}
       <VoiceIconButton
         label={`设置 (${settingsShortcut})`}
         tooltipSide="top"
@@ -281,6 +341,7 @@ export function App() {
         {micEnabled ? <Mic size={15} /> : <MicOff size={15} />}
       </VoiceIconButton>
 
+      {searchButton}
       <VoiceIconButton
         label={`设置 (${settingsShortcut})`}
         aria-pressed={Boolean(settingsSection)}
@@ -294,17 +355,23 @@ export function App() {
   return (
     <>
       <OrchestrationPersistenceBanner />
+      <AppUpdateBanner onOpenUpdates={() => setSettingsSection('updates')} />
+      {searchOpen && <ProfileSearchDialog onClose={() => setSearchOpen(false)} />}
       <LocalTerminalWorkspace
         sidebarFooter={sidebarFooter}
         toolbarExtra={toolbarExtra}
         onOpenSettings={openSettings}
         onCloseOverlay={closeSettings}
+        quickStart={quickStart}
         overlay={settingsSection ? (
           <EmbeddedSettingsView
             section={settingsSection}
             onSectionChange={setSettingsSection}
             onClose={closeSettings}
             voiceLock={embeddedVoiceLock}
+            cliFocus={cliFocus}
+            onOpenQuickStart={openQuickStart}
+            {...(quickStartOpen ? { backLabel: '返回快速开始' } : {})}
           />
         ) : null}
       />

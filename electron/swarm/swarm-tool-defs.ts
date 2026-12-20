@@ -1,4 +1,5 @@
 import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
+import { GIT_DELIVERY_TOOL_DEFS } from '../agent-runtime/git-delivery-tools.js';
 
 /** Swarm MCP tools (members, coordinators, lobby conversations). */
 export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
@@ -16,11 +17,11 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   swarm: {
-    description: 'Team and workspace management. action: status | add | kill | plan | approve_plan | grant (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"), inheritFrom?, channels?. kill: name, force?. plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add. There is no sync/land/verify/publish: members leave changes uncommitted in their worktrees and the person reviews and merges them.',
+    description: 'Team and workspace management. action: status | add | kill | plan | approve_plan | grant | complete (coordinator), status (members). approve_plan / grant: only in the turn where the person just confirmed in chat. add: name, cli, brief, model?, effort?, readOnly?, workspace? ("worktree"|"inherit"|"integration": a temporary writer that resolves a conflicted GitMerge in the integration worktree), inheritFrom?, channels?. kill: name (never forced; a dirty or unproven worktree is kept for the person). plan: summary, threads [{ title, members }], inScope?, outOfScope?, acceptanceChecks? — in /teamwork this is the blueprint the person must approve before any add. There is no sync/land/verify/publish_to_main: delivery goes only through GitCommit / GitPush / GitMergePreview / GitMerge / GitCleanup, within the person\'s delivery ceiling (keep-changes by default for older Swarms).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'title', 'models', 'model', 'channel'] },
+        action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'complete', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
@@ -28,11 +29,10 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
         model: { type: 'string' },
         effort: { type: 'string' },
         readOnly: { type: 'boolean' },
-        workspace: { type: 'string', enum: ['worktree', 'inherit'] },
+        workspace: { type: 'string', enum: ['worktree', 'inherit', 'integration'] },
         inheritFrom: { type: 'string' },
         policy: { type: 'string', enum: ['workspace-write', 'full-auto'], description: 'add: lower this writer below the Swarm ceiling (the coordinator conversation\'s tier); never above it.' },
         channels: { type: 'array', items: { type: 'string' } },
-        force: { type: 'boolean' },
         summary: { type: 'string', description: 'plan: one-paragraph goal and approach.' },
         threads: {
           type: 'array',
@@ -84,4 +84,5 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
       required: ['since'],
     },
   },
+  ...GIT_DELIVERY_TOOL_DEFS,
 };

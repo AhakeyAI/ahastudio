@@ -4,7 +4,6 @@ import { ipcMain } from 'electron';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
-import * as settingsMigration from '../dist-electron/settings-migration.js';
 import * as localCli from '../dist-electron/local-cli.js';
 
 test('agent permission IPC denies every sender when no trust callback is configured', async () => {
@@ -35,7 +34,7 @@ test('UI preference validation keeps handheld mode out of voice preferences', ()
 
 test('settings deep links accept only real sections', () => {
   assert.equal(typeof settingsWindow.normalizeSettingsSection, 'function');
-  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents']) {
+  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents', 'updates']) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), section);
   }
   for (const section of ['backends-unconfigured', 'voice', '', null, 42]) {
@@ -58,18 +57,17 @@ test('CLI inventory includes unsupported or uninstalled entries with detection s
   }
 });
 
-test('orchestration settings validation and v2 migration preserve valid preferences', () => {
+test('orchestration settings validation preserves valid preferences', () => {
   assert.equal(typeof settingsIpc.buildOrchestrationSettingsUpdate, 'function');
   const updated = settingsIpc.buildOrchestrationSettingsUpdate({
     swarmAutoTeam: false,
     swarmAutoCleanup: false,
-    workstreamsEnabled: false,
   });
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: false }).ok, false);
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, {
     swarmAutoTeam: false,
     swarmAutoCleanup: false,
-    workstreamsEnabled: false,
   });
   const reenabled = settingsIpc.buildOrchestrationSettingsUpdate(
     { swarmAutoTeam: true, swarmAutoCleanup: true },
@@ -77,17 +75,21 @@ test('orchestration settings validation and v2 migration preserve valid preferen
   );
   assert.equal(reenabled.ok, true);
   // swarmAutoTeam now defaults off for plain conversations, so an explicit true is stored.
-  assert.deepEqual(reenabled.settings, { swarmAutoTeam: true, workstreamsEnabled: false });
+  assert.deepEqual(reenabled.settings, { swarmAutoTeam: true });
 
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ swarmAutoTeam: 'no' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
+});
 
-  const migrated = settingsMigration.migrateSettings({
-    schemaVersion: 2,
-    orchestration: updated.settings,
-  });
-  assert.equal(migrated.changed, false);
-  assert.deepEqual(migrated.settings.orchestration, updated.settings);
+test('agent scheduling settings accept bounded integers and store only non-default values', () => {
+  const build = settingsIpc.buildOrchestrationSettingsUpdate;
+  const updated = build({ maxRunningAgents: 8, maxRunningAgentsPerCli: 0, agentStallWarningMinutes: 10 });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(updated.settings, { maxRunningAgents: 8, maxRunningAgentsPerCli: 0 });
+  assert.deepEqual(build({ maxRunningAgents: 4 }, updated.settings).settings, { maxRunningAgentsPerCli: 0 });
+  for (const patch of [{ maxRunningAgents: -1 }, { maxRunningAgents: 1.5 }, { maxRunningAgentsPerCli: 99 }, { agentStallWarningMinutes: '10' }]) {
+    assert.equal(build(patch).ok, false);
+  }
 });

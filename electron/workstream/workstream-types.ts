@@ -1,6 +1,8 @@
-import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
-import type { SwarmGrantRequest, SwarmMemberRoleKind, SwarmMemberState, SwarmSession } from '../swarm/swarm-types.js';
+import type { SwarmGrantRequest, SwarmMemberRoleKind, SwarmMemberState } from '../swarm/swarm-types.js';
+import type { GitIntegrationRecord, GitPendingAction } from '../agent-runtime/git-delivery-tools.js';
+import type { GitDeliveryCeiling, GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
+import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
 
 /**
  * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
@@ -58,7 +60,7 @@ export interface Workstream {
   orchestratorAgentId: string;
   /** Fixed Orchestrator working directory; never drifts with sidebar repo switches (D6). */
   orchestratorCwd: string;
-  /** Nested SwarmSession ids (records live in swarm-state.json). */
+  /** Nested SwarmSession ids (excludes plain conversation Swarms). */
   swarmSessionIds: string[];
   autonomy: WorkstreamAutonomyConfig;
   /** Monotonic counter for TASK-1, TASK-2, ... */
@@ -69,6 +71,15 @@ export interface Workstream {
   updatedAt: string;
   archivedAt: string | null;
   hostId: HostId;
+  /**
+   * D7.1 managed Git delivery, set only by the person. Missing (a Workstream saved before D7.1) =
+   * `keep-changes`; new Workstreams start at `newProjectGitDeliveryConfig()`.
+   */
+  gitDeliveryConfig?: GitDeliveryTargetConfig | null;
+  /** The delivery level the person asked for (task goal); null = local commits only. */
+  gitDeliveryGoal?: GitDeliveryCeiling | null;
+  /** The Orchestrator's integration (`aha/integration/<id>`) with its write-ahead `pendingAction`. */
+  gitIntegration?: GitIntegrationRecord | null;
 }
 
 export type WorkstreamAgentRole =
@@ -141,6 +152,12 @@ export interface WorkstreamAgent {
   outcomeInspection?: WorkstreamOutcomeInspection | null;
   /** Mesh (Swarm) protocol state of a `swarm-member`; the member IS this agent record (U4/P2). */
   mesh?: WorkstreamMeshMemberState;
+  /** Worktree state captured when the worktree was created; `GitCommit` refuses without it. */
+  gitBaseline?: WorktreeBaseline | null;
+  /** Write-ahead record of this agent's own managed commit / push (I4). */
+  gitPendingAction?: GitPendingAction | null;
+  /** Set for a temporary integration agent working in the integration worktree. */
+  integrationId?: string | null;
   lastError: string | null;
   lastTurnText: string | null;
   turnCount: number;
@@ -150,7 +167,7 @@ export interface WorkstreamAgent {
   updatedAt: string;
 }
 
-/** First-class task; `workstreams/<wsId>/tasks/<taskId>/task.json` is its only source of truth. */
+/** First-class task backed by a versioned runtime.db row. */
 export type WorkstreamTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
 
 export type WorkstreamTaskLink =
@@ -175,7 +192,7 @@ export interface WorkstreamTask {
   status: WorkstreamTaskStatus;
   /** Optional free-form stage label, e.g. "scoping" | "implementing" | "verifying". */
   stage?: string;
-  /** Extra structured fields such as priority, severity, dedupeKey, sourceAlertId. */
+  /** Extra structured fields such as severity, dedupeKey, sourceAlertId; `priority` and `blockedBy` are reserved for scheduling. */
   fields?: Record<string, WorkstreamTaskFieldValue>;
   executionMode: 'standalone' | 'swarm';
   repoId: string | null;
@@ -210,6 +227,8 @@ export interface AskUserQuestionItem {
   question: string;
   /** 1-4 sentences explaining the stakes and the interim work. */
   context: string;
+  /** Optional Markdown the person can expand under the question (<= 16000 chars); absent on older cards. */
+  detailedContext?: string;
   multiSelect: boolean;
   options: AskUserOption[];
 }
@@ -349,24 +368,6 @@ export interface WorkstreamBoardEvent {
   /** `swarm-post` events written since P2 carry the whole post; older projections only the summary. */
   post?: WorkstreamBoardPost;
   createdAt: string;
-}
-
-/** Persisted shape of `workstreams/index.json`. */
-export interface WorkstreamIndexState {
-  version: number;
-  workstreamIds: string[];
-  activeWorkstreamId: string | null;
-  defaultWorkstreamId: string | null;
-}
-
-/** Persisted shape of `workstreams/<id>/workstream.json`. */
-export interface WorkstreamPersistedState {
-  version: number;
-  workstream: Workstream;
-  agents: WorkstreamAgent[];
-  askUserQueue: AskUserQueueItem[];
-  /** Swarms this Workstream owns (schema v2): nested ones and those of its plain conversations. */
-  swarms?: SwarmSession[];
 }
 
 export type WorkstreamErrorCode =

@@ -100,12 +100,12 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import { evaluateUnattendedCommand } from '../orchestration/permission-policy.js';`,
         `import { WorkerTimeline } from '../orchestration/worker-timeline.js';`,
         `import { OrchestrationError } from '../orchestration/orchestration-types.js';`,
-        `import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';`,
+        `import { writeFileDurable } from '../persistence/durable-file-write.js';`,
         `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
         `import type { AppSettings } from '../store.js';`,
         `export type Settings = OrchestrationSettings | AppSettings;`,
         `import { normalizeLegacyPolicy } from '../orchestration/agent-permissions.js';`,
-        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, normalizeLegacyPolicy, WorkerTimeline, OrchestrationError, VersionedSnapshotRepository, launchHeadlessWorkerDriver];`,
+        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, normalizeLegacyPolicy, WorkerTimeline, OrchestrationError, writeFileDurable, launchHeadlessWorkerDriver];`,
       ].join('\n'),
     );
 
@@ -244,7 +244,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
     `  await import('./dist-electron/orchestration/' + stem + '.js');`,
     `}`,
     `await import('./dist-electron/agent-drivers/driver-registry.js');`,
-    `await import('./dist-electron/persistence/versioned-snapshot-repository.js');`,
+    `await import('./dist-electron/persistence/durable-file-write.js');`,
     `await import('./dist-electron/git/git-service.js');`,
     `await import('./dist-electron/agent-runtime/autonomy.js');`,
     `for (const name of ['swarm-types', 'swarm-board', 'swarm-permissions', 'swarm-prompts', 'swarm-store', 'swarm-drivers', 'swarm-service', 'swarm-http', 'swarm-coordinator', 'swarm-view']) {`,
@@ -275,7 +275,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';`,
         `import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';`,
         `import { evaluateUnattendedCommand } from '../orchestration/permission-policy.js';`,
-        `import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';`,
+        `import { writeFileDurable } from '../persistence/durable-file-write.js';`,
         `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
         `import { GitService } from '../git/git-service.js';`,
         `import { effectiveMemberPolicy } from '../swarm/swarm-autonomy.js';`,
@@ -283,7 +283,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import type { AppSettings } from '../store.js';`,
         `import { other } from './sub/helper.js';`,
         `export type P = AgentSessionPolicy | SwarmSession | AppSettings;`,
-        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, VersionedSnapshotRepository, launchHeadlessWorkerDriver, GitService, effectiveMemberPolicy, other];`,
+        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, writeFileDurable, launchHeadlessWorkerDriver, GitService, effectiveMemberPolicy, other];`,
       ].join('\n'),
     );
     writeFileSync(join(dir, 'electron', 'workstream', 'sub', 'helper.ts'), `export const other = 1;\n`);
@@ -440,6 +440,40 @@ test('Project Brain stays headless and cannot import either orchestration platfo
   writeFileSync(join(dir, 'probe.ts'), targets.map(p => "import '" + p + "';").join('\n'));
   const { violations } = checkArchitecture({ repoRoot: root, trackedFiles: [] });
   assert.equal(violations.filter(v => v.includes('Project Brain module')).length, targets.length);
+});
+
+test('P6: retired JSON stores and importers cannot come back by file, import or name', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-retired-stores-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const sub of ['electron/persistence', 'electron/project-brain', 'src/lib']) mkdirSync(join(root, ...sub.split('/')), { recursive: true });
+  const check = () => checkArchitecture({ repoRoot: root, trackedFiles: [] }).violations.filter((v) => v.includes('P6'));
+  writeFileSync(join(root, 'electron', 'clean.ts'), [
+    '// orchestration-state.json in a comment is fine',
+    "import { join } from 'node:path';",
+    "export const ok = join('profiles', 'default', 'app-state.db');",
+  ].join('\n'));
+  assert.deepEqual(check(), []);
+
+  writeFileSync(join(root, 'electron', 'persistence', 'atomic-snapshot-writer.ts'), 'export class Writer {}');
+  writeFileSync(join(root, 'electron', 'project-brain', 'memory.ts'), [
+    "import { Writer } from '../persistence/atomic-snapshot-writer.js';",
+    "const legacy = join(root, 'brain.json');",
+    'const marker = `${root}/legacy-brain-imported.json`;',
+    'export const opts = { storageFile: () => legacy, marker, Writer };',
+  ].join('\n'));
+  writeFileSync(join(root, 'src', 'lib', 'sidebar.ts'), [
+    "export const preview = 'sqlite-preview';",
+    "export function importLegacy() { return window.aha.invoke('workstream:import-legacy'); }",
+  ].join('\n'));
+  const found = check().join('\n');
+  assert.match(found, /electron\/persistence\/atomic-snapshot-writer\.ts: retired module must stay deleted/);
+  assert.match(found, /electron\/project-brain\/memory\.ts:1: imports retired module/);
+  assert.match(found, /memory\.ts:2: "brain\.json"/);
+  assert.match(found, /memory\.ts:3: "legacy-brain-imported\.json"/);
+  assert.match(found, /memory\.ts:4: "storageFile"/);
+  assert.match(found, /sidebar\.ts:1: "sqlite-preview"/);
+  assert.match(found, /sidebar\.ts:2: "importLegacy"/);
+  assert.match(found, /sidebar\.ts:2: "workstream:import-legacy"/);
 });
 
 test('Workstream MCP tools and permissions must be declared together and have the same names', (t) => {

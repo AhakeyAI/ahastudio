@@ -60,8 +60,7 @@ jobs:
               'dist-electron/main.js',
               'dist-electron/preload.cjs',
               'dist-electron/agent/agent-hook-relay.cjs',
-              'dist-electron/swarm/swarm-mcp-server.cjs',
-              'dist-electron/workstream/workstream-mcp-server.cjs',
+              'dist-electron/agent-runtime/agent-mcp-server.cjs',
               'dist-electron/terminal-daemon/windows-pipe-acl.ps1',
             ];
             const missing = required.filter((p) => !fs.existsSync(p));

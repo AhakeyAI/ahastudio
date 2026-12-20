@@ -21,7 +21,7 @@ import type {
   WorkstreamTaskStatus,
 } from '../types';
 
-export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string; disabled?: boolean };
+export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string };
 
 /**
  * Everything the Workstream UI reads and does, independent of how it travels
@@ -32,7 +32,8 @@ export interface WorkstreamTransport {
   // Reads and events
   snapshot(opts?: { workstreamId?: string }): Promise<TransportResult<{ snapshot: WorkstreamSnapshot }>>;
   onEvent(cb: (event: WorkstreamEvent) => void): () => void;
-  boardSince(opts: { workstreamId: string; since: number; limit: number; channel?: string }): Promise<TransportResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>>;
+  boardSince(opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }): Promise<TransportResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>>;
+  askPage(opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }): Promise<TransportResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>>;
   agentTimeline(opts: { workstreamId: string; agentId: string }): Promise<TransportResult<{ timeline: WorkerTimelineSnapshot | null }>>;
   onAgentTimelinePatch(cb: (patch: WorkerTimelinePatch) => void): () => void;
 
@@ -47,7 +48,6 @@ export interface WorkstreamTransport {
   deleteWorkstream(input: { workstreamId: string; force?: boolean }): Promise<WorkstreamDeleteResult>;
   bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
   unbindRepo(input: { workstreamId: string; repoId: string }): Promise<TransportResult<{ removed: boolean }>>;
-  importLegacy(input: { directories: string[] }): Promise<TransportResult<{ workstreamId: string; imported: string[]; skipped: string[] }>>;
   ensureOrchestrator(input: { workstreamId: string }): Promise<TransportResult<{ sessionId: string }>>;
 
   // Conversation, tasks and decisions
@@ -107,6 +107,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   snapshot: via('snapshot'),
   onEvent: (cb) => ipc()?.onEvent?.(cb) ?? (() => {}),
   boardSince: via('boardSince'),
+  askPage: via('askPage'),
   agentTimeline: via('agentTimeline'),
   onAgentTimelinePatch: (cb) => ipc()?.onAgentTimelinePatch?.(cb) ?? (() => {}),
   setActive: via('setActive'),
@@ -117,7 +118,6 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   deleteWorkstream: via('deleteWorkstream') as WorkstreamTransport['deleteWorkstream'],
   bindRepo: via('bindRepo'),
   unbindRepo: via('unbindRepo'),
-  importLegacy: via('importLegacy'),
   ensureOrchestrator: via('ensureOrchestrator'),
   sendToAgent: via('sendToAgent'),
   interruptAgent: via('interruptAgent'),

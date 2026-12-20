@@ -1,4 +1,4 @@
-// ACP `elicitation/create` forms as AhaStation question cards.
+// ACP `elicitation/create` forms as AhaStudio question cards.
 // Adapted from Orca (MIT, Copyright (c) 2026 Lovecast Inc.): src/main/acp/requests/acp-form-elicitation.ts
 import type { AgentQuestion } from '../../orchestration/agent-session-driver.js';
 
@@ -7,7 +7,7 @@ export const ACP_FORM_ELICITATION_METHOD = 'elicitation/create';
 export const MAX_FORM_QUESTIONS = 4;
 const OTHER_SUFFIXES = ['__other', '_custom', '_other'] as const;
 const OTHER_CHOICE = 'other';
-const NOT_SHOWN_ANSWER = `Not shown to the user: AhaStation shows at most ${MAX_FORM_QUESTIONS} questions at once. Ask again.`;
+const NOT_SHOWN_ANSWER = `Not shown to the user: AhaStudio shows at most ${MAX_FORM_QUESTIONS} questions at once. Ask again.`;
 const YES = '是';
 const NO = '否';
 

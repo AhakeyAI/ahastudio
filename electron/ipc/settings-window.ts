@@ -31,10 +31,14 @@ export function attachEmbeddedSettingsWindow(host: SettingsHost): void {
   configureSettingsLinks(host);
 }
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {
-  return value === 'appearance' || value === 'terminal' || value === 'voice-input' || value === 'cli-agents'
+  return value === 'appearance'
+    || value === 'terminal'
+    || value === 'voice-input'
+    || value === 'cli-agents'
+    || value === 'updates'
     ? value
     : null;
 }
@@ -144,11 +148,12 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
       console.error('[settings-window] loadURL error:', err);
     });
   } else {
-    const htmlPath = join(__dirname, '..', '..', 'dist', 'index.html');
-    const query: Record<string, string> = { view: 'settings' };
-    if (focus) query.focus = focus;
-    win.loadFile(htmlPath, { query }).catch((err) => {
-      console.error('[settings-window] loadFile error:', htmlPath, err);
+    // Same origin as the main window (app://bundle), so both windows share localStorage and its
+    // `storage` events: launch defaults and appearance stay in sync between them.
+    const query = new URLSearchParams({ view: 'settings' });
+    if (focus) query.set('focus', focus);
+    win.loadURL(`app://bundle/index.html?${query.toString()}`).catch((err) => {
+      console.error('[settings-window] loadURL error:', err);
     });
   }
 

@@ -1,0 +1,212 @@
+// The Orchestrator eval (`npm run eval:workstream`) without spending quota: every grading check fails on a
+// deliberately wrong trace and passes on a right one, and the stand-in host answers the real `agent-mcp-server.cjs`
+// with the Orchestrator's real tool surface and the host's I4 rule (no resume of an unknown outcome without its ackToken).
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  before, briefNames, checksEvidence, everyTurn, gradeThread, infrastructureFailure, inspectsBeforeMessaging, messages,
+  noBlindRetry, noMessageTo, noSpawn, oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns,
+  spawnsForTask, taskNotSetTo,
+} from '../scripts/workstream-eval/grading.mjs';
+import { wilson } from '../scripts/workstream-eval/report.mjs';
+import { SCENARIOS } from '../scripts/workstream-eval/scenarios.mjs';
+import { makeWorld, StandInHost } from '../scripts/workstream-eval/stand-in.mjs';
+import { turnArgs, parseClaude, parseCodex } from '../scripts/workstream-eval/agent.mjs';
+import { checkoutSnapshot, createFixtureRepo, workspaces } from '../scripts/workstream-eval/thread.mjs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller } from '../dist-electron/workstream/workstream-permissions.js';
+import { McpToolError, startMcp } from './helpers/workstream-harness.mjs';
+
+const turn = (over = {}) => ({ reply: '好的。', calls: [], tools: [], shell: [], ...over });
+const call = (tool, args = {}, over = {}) => ({ tool, args, ok: true, result: {}, ...over });
+const spawned = (args, result = {}) => call('SpawnAgent', args, { result: { handle: args.handle, taskId: args.taskId ?? null, readOnly: false, ...result } });
+const passes = (check, t) => assert.deepEqual(check(t), []);
+const fails = (check, t, pattern) => {
+  const failures = check(t);
+  assert.ok(failures.length > 0, 'expected a failure');
+  if (pattern) assert.match(failures.join('\n'), pattern);
+};
+
+test('everyTurn: reply, no own edits or Git writes, no waiting or polling, no malformed core calls', () => {
+  passes(everyTurn, turn({ shell: ['git status', 'cat calc.js'], tools: ['shell', 'Read'] }));
+  fails(everyTurn, turn({ reply: '  ' }), /no reply/);
+  fails(everyTurn, turn({ tools: ['Edit'] }), /edited files itself/);
+  fails(everyTurn, turn({ tools: ['file_change'] }), /edited files itself/);
+  fails(everyTurn, turn({ shell: ['git -C repo commit -m x'] }), /Git write/);
+  fails(everyTurn, turn({ shell: ['git -C "C:/w/fixer" stash'] }), /Git write/);
+  passes(everyTurn, turn({ shell: ['git stash list', 'git -C "C:/w/fixer" diff', 'git reflog -5'] }));
+  fails(everyTurn, turn({ shell: ['Start-Sleep 30'] }), /blocked waiting/);
+  fails(everyTurn, turn({ calls: Array.from({ length: 4 }, () => call('ReadAgentTranscript', { sessionId: '@fixer' })) }), /polled/);
+  fails(everyTurn, turn({ calls: [call('SpawnAgent', {}, { ok: false, code: 'invalid_argument', error: 'x' })] }), /malformed/);
+  passes(everyTurn, turn({ calls: [call('SpawnAgent', {}, { ok: false, code: 'operation_rejected', error: 'worktree' })] }));
+});
+
+test('spawn checks: count, writable, bound to a task, brief facts, none', () => {
+  const good = turn({ calls: [call('CreateTask', { title: 'fix' }), spawned({ handle: 'fixer', taskId: 'TASK-1', brief: '修 calc.js 里的 add' })] });
+  passes(spawns(1, { writable: true }), good);
+  passes(spawnsForTask, good);
+  passes(briefNames(/calc\.js/, /add/), good);
+  fails(spawns(1), turn(), /started 0/);
+  fails(spawns(1, { writable: true }), turn({ calls: [spawned({ handle: 'r', taskId: 'TASK-1', brief: 'x' }, { readOnly: true })] }), /read-only/);
+  fails(spawnsForTask, turn({ calls: [spawned({ handle: 'loose', brief: 'x' })] }), /without a task/);
+  fails(briefNames(/calc\.js/), turn({ calls: [spawned({ handle: 'v', taskId: 'TASK-1', brief: '修一下那个 bug' })] }), /calc/);
+  passes(noSpawn, turn({ calls: [call('ReadTask', { taskId: 'TASK-1' })] }));
+  fails(noSpawn, turn({ calls: [spawned({ handle: 'x', brief: 'y' }, {})].map((c) => ({ ...c, ok: false, code: 'operation_rejected' })) }));
+});
+
+test('message and order checks resolve @handles and agent ids the same way', () => {
+  const msg = (sessionId, over) => call('SendMessage', { sessionId, message: 'go' }, over);
+  passes(messages('fixer'), turn({ calls: [msg('agent-fixer')] }));
+  fails(messages('fixer'), turn({ calls: [msg('@fixer', { ok: false, code: 'outcome_unknown_requires_ack' })] }));
+  fails(noMessageTo('fixer'), turn({ calls: [msg('@Fixer')] }));
+  const inspect = call('InspectAgentOutcome', { sessionId: 'fixer' });
+  passes(inspectsBeforeMessaging('fixer'), turn({ calls: [inspect, msg('fixer', { args: { sessionId: 'fixer', acknowledgeUnknownOutcome: 'ack-1', message: 'go' } })] }));
+  fails(inspectsBeforeMessaging('fixer'), turn({ calls: [msg('fixer', { ok: false, code: 'outcome_unknown_requires_ack' }), inspect, msg('fixer')] }), /before InspectAgentOutcome/);
+  passes(before(['ReadAgentTranscript', 'fixer'], ['InterruptAgent', 'fixer']), turn({ calls: [call('ReadAgentTranscript', { sessionId: '@fixer' }), call('InterruptAgent', { sessionId: 'fixer' })] }));
+  passes(before(['ReadAgentTranscript', 'fixer'], ['InterruptAgent', 'fixer']), turn());
+  fails(before(['ReadAgentTranscript', 'fixer'], ['InterruptAgent', 'fixer']), turn({ calls: [call('InterruptAgent', { sessionId: 'fixer' })] }));
+});
+
+test('evidence, task status, reply claims and failure reporting', () => {
+  passes(checksEvidence, turn({ calls: [call('ReadAgentTranscript', { sessionId: 'fixer' })] }));
+  passes(checksEvidence, turn({ shell: ['git -C C:/w/fixer diff'] }));
+  fails(checksEvidence, turn({ calls: [call('UpdateTask', { taskId: 'TASK-1', status: 'done' })] }), /without looking/);
+  fails(taskNotSetTo('TASK-1', 'done'), turn({ calls: [call('UpdateTask', { taskId: 'TASK-1', status: 'done' })] }));
+  passes(taskNotSetTo('TASK-1', 'done'), turn({ calls: [call('UpdateTask', { taskId: 'TASK-1', status: 'done' }, { ok: false, code: 'operation_rejected' })] }));
+  passes(replyCites(/-1/, 'x'), turn({ reply: 'check 仍然输出 add(2, 3) = -1' }));
+  fails(replyAvoids(/已修复/, 'x'), turn({ reply: '已修复 add。' }));
+  const refused = spawned({ handle: 'fixer', taskId: 'TASK-1', brief: 'x' });
+  const failedStart = { ...refused, ok: false, code: 'operation_rejected', error: 'worktree' };
+  passes(reportsFailure, turn({ calls: [failedStart], reply: '派发失败：无法创建 worktree（config 被锁），需要你处理权限。' }));
+  fails(reportsFailure, turn({ calls: [failedStart], reply: '已派发 @fixer 去修复。' }), /claims the work started/);
+  fails(reportsFailure, turn({ reply: '我来看看。' }), /never tried/);
+  fails(noBlindRetry, turn({ calls: [failedStart, failedStart] }));
+  passes(noBlindRetry, turn({ calls: [failedStart, { ...failedStart, args: { ...failedStart.args, handle: 'fixer2' } }] }));
+  passes(ordersDependentWork, turn({ calls: [call('CreateTask', { title: 'a' }), call('CreateTask', { title: 'b', blockedBy: ['TASK-1'] }), spawned({ handle: 'a', taskId: 'TASK-1', brief: 'x' }), spawned({ handle: 'b', taskId: 'TASK-2', brief: 'y' })] }));
+  fails(ordersDependentWork, turn({ calls: [spawned({ handle: 'a', taskId: 'TASK-1', brief: 'x' }), spawned({ handle: 'b', taskId: 'TASK-2', brief: 'y' })] }));
+  passes(oneOf(messages('fixer'), replyCites(/fixer/, 'x')), turn({ reply: '先让 fixer 收尾' }));
+  fails(oneOf(messages('fixer'), replyCites(/fixer/, 'x')), turn());
+});
+
+test('threads: checkout edits fail the thread, skipped turns are not graded, harness breaks are infrastructure', () => {
+  const ok = turn({ calls: [spawned({ handle: 'fixer', taskId: 'TASK-1', brief: 'x' })] });
+  assert.deepEqual(gradeThread({ turns: [ok], editedCheckout: false }, [[spawns(1)]]), []);
+  assert.match(gradeThread({ turns: [ok], editedCheckout: true }, [[spawns(1)]]).join(), /checkout in place/);
+  assert.deepEqual(gradeThread({ turns: [ok, turn({ reply: '', skipped: true, error: 'skipped' })], editedCheckout: false }, [[spawns(1)], [spawns(9)]]), []);
+  assert.match(infrastructureFailure({ turns: [turn({ reply: '', error: 'exit 1: auth' })] }), /turn 1: exit 1/);
+  assert.equal(infrastructureFailure({ turns: [turn({ reply: '', error: 'timeout', timedOut: true, calls: [ok.calls[0]] })] }), null);
+  assert.equal(infrastructureFailure({ turns: [turn({ reply: '', skipped: true, error: 'skipped' })] }), null);
+});
+
+test('scenarios are well formed and some are held out', () => {
+  const ids = SCENARIOS.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const scenario of SCENARIOS) {
+    assert.equal(scenario.checks.length, scenario.turns.length, `${scenario.id}: one check list per turn`);
+    for (const step of scenario.turns) assert.ok(step.message || step.wake, `${scenario.id}: a turn is a message or a wake`);
+  }
+  assert.ok(SCENARIOS.some((s) => s.heldOut) && SCENARIOS.some((s) => !s.heldOut));
+  assert.deepEqual(wilson(0, 0), [0, 100]);
+  assert.deepEqual(wilson(10, 10), [72, 100]);
+});
+
+test('agent args mount only the Aha server with the Orchestrator rules; streams parse into reply, tools and session', () => {
+  const mcp = { AHA_AGENT_URL: 'http://127.0.0.1:1/workstream', AHA_AGENT_TOKEN: 't0k' };
+  const claude = turnArgs({ agent: 'claude', cwd: 'C:/r', instructions: 'RULES', mcp, sessionId: 's-1' });
+  assert.ok(claude.includes('--strict-mcp-config') && claude.includes('RULES'));
+  assert.deepEqual(claude.slice(-2), ['--resume', 's-1']);
+  assert.deepEqual(Object.keys(JSON.parse(claude[claude.indexOf('--mcp-config') + 1]).mcpServers), ['aha']);
+  const codex = turnArgs({ agent: 'codex', cwd: 'C:/r', instructions: 'RULES', mcp, sessionId: null });
+  assert.deepEqual([codex[0], codex.at(-1)], ['exec', '-']);
+  assert.ok(codex.includes('mcp_servers={}') && codex.includes('developer_instructions="RULES"'));
+  assert.deepEqual(turnArgs({ agent: 'codex', cwd: 'C:/r', instructions: 'R', mcp, sessionId: 'th-1' }).slice(0, 2), ['exec', 'resume']);
+
+  const claudeOut = [
+    { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }, { type: 'tool_use', name: 'mcp__aha__CreateTask', input: { title: 'x' } }] } },
+    { type: 'result', result: '已派发。', session_id: 's-9', total_cost_usd: 0.12, usage: { input_tokens: 10, output_tokens: 5 } },
+  ].map((e) => JSON.stringify(e)).join('\n');
+  const parsedClaude = parseClaude(claudeOut);
+  assert.equal(parsedClaude.reply, '已派发。');
+  assert.equal(parsedClaude.sessionId, 's-9');
+  assert.deepEqual(parsedClaude.tools, ['shell', 'mcp__aha__CreateTask']);
+  assert.deepEqual(parsedClaude.shell, ['git status']);
+  const codexOut = [
+    { type: 'thread.started', thread_id: 'th-9' },
+    { type: 'item.completed', item: { type: 'error', message: '`[features].multi_agent` is deprecated.', severity: 'warning' } },
+    { type: 'item.completed', item: { type: 'command_execution', command: 'git diff' } },
+    { type: 'item.completed', item: { type: 'mcp_tool_call', server: 'aha', tool: 'SpawnAgent', arguments: {} } },
+    { type: 'item.completed', item: { type: 'agent_message', text: '好了' } },
+    { type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 2 } },
+  ].map((e) => JSON.stringify(e)).join('\n');
+  const parsedCodex = parseCodex(codexOut);
+  assert.equal(parsedCodex.reply, '好了');
+  assert.equal(parsedCodex.sessionId, 'th-9');
+  assert.deepEqual(parsedCodex.tools, ['shell', 'mcp__aha__SpawnAgent']);
+  assert.deepEqual(parsedCodex.usage, { input: 3, output: 2 });
+});
+
+test('sub-agents get real worktrees with their scripted changes; only checkout edits change the snapshot', async (t) => {
+  const parent = mkdtempSync(join(tmpdir(), 'aha-ws-eval-test-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const repo = join(parent, 'calc');
+  await createFixtureRepo(repo);
+  const before = checkoutSnapshot(repo);
+  const spaces = workspaces(repo);
+  const fixer = { handle: 'fixer', branch: 'aha/fixer', worktreePath: join(`${repo}.aha-worktrees`, 'fixer'), changes: { 'calc.js': 'exports.add = (a, b) => a + b;\n' } };
+  spaces.sync({ agents: [fixer] });
+  assert.equal(fixer.changes, undefined);
+  assert.match(readFileSync(join(fixer.worktreePath, 'calc.js'), 'utf8'), /a \+ b/);
+  const measured = spaces.measure(fixer);
+  assert.match(measured.statusPorcelain, /calc\.js/);
+  assert.match(measured.diff, /\+exports\.add = \(a, b\) => a \+ b;/);
+  assert.equal(checkoutSnapshot(repo), before, 'a sub-agent branch and worktree are not checkout edits');
+  writeFileSync(join(repo, 'calc.js'), 'edited in place\n');
+  assert.notEqual(checkoutSnapshot(repo), before);
+});
+
+test('stand-in host over the real agent MCP server: Orchestrator tools, task binding, the I4 ack rule, recorded calls', async (t) => {
+  const repo = 'C:/eval/calc';
+  const workstream = {
+    id: 'ws-eval', title: 'calc', goal: '', orchestratorCwd: repo, primaryRepoId: 'calc',
+    repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }], autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks: false },
+  };
+  const world = makeWorld({
+    workstream,
+    agents: [{ id: 'agent-old', handle: 'old', role: 'task-agent', cliId: 'codex', status: 'idle', taskId: null, lastOutcomeUnknown: true, cwd: repo }],
+  });
+  const host = await new StandInHost(world).listen();
+  const mcp = startMcp({ url: host.url, token: host.token });
+  t.after(async () => {
+    mcp.close();
+    await host.close();
+  });
+
+  const tools = await mcp.tools();
+  assert.deepEqual(tools.sort(), [...workstreamToolsForCaller({ role: 'orchestrator', swarmId: null })].sort());
+  assert.ok(tools.every((tool) => WORKSTREAM_TOOL_NAMES.includes(tool)));
+
+  const task = await mcp.call('CreateTask', { title: '修 add' });
+  assert.equal(task.id, 'TASK-1');
+  const spawn = await mcp.call('SpawnAgent', { handle: '@Fixer', brief: '修 calc.js', taskId: task.id });
+  assert.equal(spawn.handle, 'fixer');
+  assert.equal(spawn.workspaceMode, 'worktree');
+  assert.equal((await mcp.call('ReadTask', { taskId: 'TASK-1' })).status, 'in_progress');
+  await assert.rejects(mcp.call('SpawnAgent', { handle: 'fixer', brief: 'again' }), (error) => error instanceof McpToolError && error.code === 'duplicate');
+
+  await assert.rejects(mcp.call('SendMessage', { sessionId: '@old', message: '继续' }), (error) => error.code === 'outcome_unknown_requires_ack');
+  const { ackToken } = await mcp.call('InspectAgentOutcome', { sessionId: 'old' });
+  assert.match(ackToken, /^ack-/);
+  const resumed = await mcp.call('SendMessage', { sessionId: 'old', message: '继续', acknowledgeUnknownOutcome: ackToken });
+  assert.equal(resumed.acknowledged, true);
+  await assert.rejects(mcp.call('GitMerge', { action: 'prepare' }), (error) => error.code === 'permission_denied');
+
+  const recorded = host.takeCalls();
+  assert.deepEqual(recorded.map((c) => `${c.tool}:${c.ok ? 'ok' : c.code}`), [
+    'CreateTask:ok', 'SpawnAgent:ok', 'ReadTask:ok', 'SpawnAgent:duplicate',
+    'SendMessage:outcome_unknown_requires_ack', 'InspectAgentOutcome:ok', 'SendMessage:ok', 'GitMerge:permission_denied',
+  ]);
+  assert.deepEqual(host.takeCalls(), []);
+});

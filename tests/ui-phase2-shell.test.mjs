@@ -87,6 +87,8 @@ test('visual style: persisted JSON round-trips; corrupt, unknown, or invalid val
   const { mod } = await loadVisualStyle('-parse');
   const state = { preset: 'orca', overrides: { light: { bg: '#FFFFFF' }, dark: { accent: '#112233', fg: '#EEEEEE' } } };
   assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(state)), state);
+  const graphite = { preset: 'graphite', overrides: { light: {}, dark: {} } };
+  assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(graphite)), graphite);
   for (const raw of [null, undefined, '', '{', '[]', '42', 'null']) {
     assert.deepEqual(mod.parseVisualStyle(raw), mod.DEFAULT_VISUAL_STYLE, `fallback for ${String(raw)}`);
   }
@@ -207,7 +209,7 @@ test('composer targets: the latest registration wins and a stale unregister leav
 
 test('shortcuts with embedded settings open: Mod+, returns to the workspace, openers dismiss it, stage keys are blocked', () => {
   assert.equal(keys.overlayShortcutAction('open-settings'), 'close-overlay');
-  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel']) {
+  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel', 'toggle-activity']) {
     assert.equal(keys.overlayShortcutAction(shortcut), 'dismiss-and-run', shortcut);
   }
   for (const shortcut of ['toggle-sidebar', 'prev-tab', 'next-tab', 'close-tab', 'split-horizontal', 'split-vertical', 'prev-pane', 'next-pane']) {
@@ -227,4 +229,17 @@ test('visual style: live preview needs a full #RRGGBB, so typing a 6-digit color
   assert.equal(mod.isFullHexColor('1e1e2e'), true);
   assert.equal(mod.isFullHexColor('#abc'), false);
   assert.equal(mod.normalizeHexColor('#abc'), '#AABBCC', 'short form still expands on blur / Enter');
+});
+
+test('collapsed sidebar titlebar: draggable tab bar clears the toggle button with margin-left, not overlapping padding-left', () => {
+  const css = readFileSync(new URL('../src/components/local-terminal-workspace.css', import.meta.url), 'utf8');
+  const collapsedTabsRules = [...css.matchAll(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-tabs\s*\{([^}]+)\}/g)];
+  assert.ok(collapsedTabsRules.length >= 2, 'expected desktop and handheld collapsed tab bar rules');
+  for (const [, body] of collapsedTabsRules) {
+    assert.match(body, /margin-left:\s*calc\(var\(--titlebar-leading-inset\)\s*\+\s*(?:36|52)px\)/);
+    assert.doesNotMatch(body, /padding-left:/, 'padding-left lets -webkit-app-region: drag overlap the expand button');
+  }
+  const collapsedToolbar = css.match(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-toolbar\s*\{([^}]+)\}/);
+  assert.ok(collapsedToolbar, 'expected collapsed toolbar rule');
+  assert.match(collapsedToolbar[1], /background:\s*var\(--workspace-chrome\)/);
 });

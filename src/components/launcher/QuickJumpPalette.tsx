@@ -4,7 +4,7 @@
 // (MIT, Copyright (c) 2026 Lovecast Inc.; see THIRD_PARTY_NOTICES.md).
 
 import { Command } from 'cmdk';
-import { Activity, FolderOpen, FolderPlus, Globe, Layers, MessageSquarePlus, PanelRight, Search } from 'lucide-react';
+import { Activity, FolderOpen, FolderPlus, Globe, Layers, MessageSquarePlus, PanelRight, Rocket, Search } from 'lucide-react';
 import { quickJumpWorkstreams } from '../../lib/new-conversation-model';
 import { folderName } from '../../lib/session-title';
 import type { StageWindow } from '../../lib/stage-window-store';
@@ -30,6 +30,7 @@ export interface QuickJumpPaletteProps {
   onNewSession: () => void;
   onAddFolder: () => void;
   onToggleRightPanel: () => void;
+  onQuickStart?: () => void;
 }
 
 function TabIcon({ win }: { win: StageWindow }) {
@@ -55,6 +56,7 @@ export function QuickJumpPalette({
   onNewSession,
   onAddFolder,
   onToggleRightPanel,
+  onQuickStart,
 }: QuickJumpPaletteProps) {
   const run = (action: () => void) => () => {
     onOpenChange(false);
@@ -148,6 +150,13 @@ export function QuickJumpPalette({
                   <span className="qjp-item-label">切换右侧面板</span>
                   <ShortcutChip keys={['Ctrl', 'Shift', 'G']} />
                 </Command.Item>
+                {onQuickStart && (
+                  <Command.Item value="command:quick-start" keywords={['快速开始', '引导', '检测', 'onboarding', 'welcome']} onSelect={run(onQuickStart)} className="qjp-item">
+                    <Rocket size={14} aria-hidden="true" />
+                    <span className="qjp-item-label">快速开始</span>
+                    <span className="qjp-item-meta">检查本机工具，选择项目后开始</span>
+                  </Command.Item>
+                )}
               </Command.Group>
             </Command.List>
           </Command>

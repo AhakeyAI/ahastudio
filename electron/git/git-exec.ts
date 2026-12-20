@@ -1,20 +1,20 @@
-import { spawn } from 'node:child_process';
-import { basename, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+// Non-interactive Git environment adapted from stablyai/orca git-no-prompt-env.ts (MIT, THIRD_PARTY_NOTICES.md).
+import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
+import { execFile, spawn } from 'node:child_process';
+import { killProcessTree, markProcessGroupLeader, SPAWN_AGENT_PROCESS_GROUP } from '../agent-drivers/process-tree.js';
+import { basename, join, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
+import { augmentedPath } from '../bin-resolve.js';
+import { localTools } from '../local-tools/service.js';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
 
-const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
 const WINDOWS_DEVICE_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
 const WINDOWS_DRIVE_ABS_RE = /^[a-zA-Z]:[\\/]/;
 
-let cachedGitBinary: string | null | undefined;
-
-function getGitBinary(): string {
-  if (cachedGitBinary === undefined) {
-    cachedGitBinary = resolveBinaryFromPath('git');
-  }
-  return cachedGitBinary ?? 'git';
+/** The Git program every host Git command runs (a program the person chose wins). */
+export function gitBinary(): string {
+  return localTools.requireRuntimePath('git');
 }
 
 export function hasWindowsReservedDeviceSegment(candidate: string): boolean {
@@ -35,11 +35,15 @@ export function hasAlternateDataStreamColon(candidate: string): boolean {
   return withoutDrive.includes(':');
 }
 
+/** `worktree add` prefix: parallel checkout (a worker per core) checks out large repositories several times faster. */
+export const WORKTREE_ADD = ['-c', 'checkout.workers=0', 'worktree', 'add'] as const;
+
 export const FULL_GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export interface GitCommandOptions {
   cwd: string;
   stdin?: string | Buffer;
+  signal?: AbortSignal;
   timeoutMs?: number;
   maxBytes?: number;
   readOnly?: boolean;
@@ -54,63 +58,58 @@ export interface GitCommandResult {
 }
 
 export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<GitCommandResult> {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (opts.signal?.aborted) return Promise.reject(opts.signal.reason);
+  const network = ['fetch', 'pull', 'push', 'ls-remote'].includes(args[0]);
+  const timeoutMs = opts.timeoutMs ?? (network ? 120_000 : args[0] === 'commit' ? 60_000 : DEFAULT_TIMEOUT_MS);
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
-  const gitBin = getGitBinary();
 
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(gitBin, args, {
-      cwd: opts.cwd,
-      shell: false,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        PATH: augmentedPath(),
-        GIT_TERMINAL_PROMPT: '0',
-        GCM_INTERACTIVE: 'never',
-        LC_ALL: 'C.UTF-8',
-        ...(opts.readOnly ? { GIT_OPTIONAL_LOCKS: '0' } : {}),
-        ...(opts.env ?? {}),
-      },
-    });
+    const gitBin = gitBinary();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: augmentedPath(),
+      ...(opts.readOnly ? { GIT_OPTIONAL_LOCKS: '0' } : {}),
+      ...opts.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      LC_ALL: 'C.UTF-8',
+    };
+    for (const key of Object.keys(env)) {
+      if (/^(GIT_ASK_YESNO|GIT_ASKPASS|SSH_ASKPASS)$/i.test(key)) delete env[key];
+    }
+    if (network && !env.GIT_SSH_COMMAND && !env.GIT_SSH) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+    // The job closes the whole tree even when a hook has outlived Git.
+    const job = process.platform === 'win32' && isAbsolute(gitBin) && (network || args[0] === 'commit');
+    const child = job ? spawnWindowsCodexJob(gitBin, args, opts.cwd, env)
+      : markProcessGroupLeader(spawn(gitBin, args, {
+        detached: SPAWN_AGENT_PROCESS_GROUP, cwd: opts.cwd, shell: false, windowsHide: true, env,
+      }));
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let truncated = false;
-    let settled = false;
-    let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
-
+    let stopping = false;
+    let failure: Error | undefined;
+    // Keep the caller's lock until close, even when cancellation precedes OS exit.
     const killChild = () => {
-      if (child.killed) return;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore already-exited child errors.
-      }
-      forceKillTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore already-exited child errors.
-        }
-      }, 500);
-      forceKillTimer.unref?.();
+      if (stopping) return;
+      stopping = true;
+      if (!job && process.platform === 'win32' && child.pid && child.exitCode === null && child.signalCode === null) {
+        execFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+          ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 },
+          error => { if (error) killProcessTree(child); });
+      } else killProcessTree(child);
     };
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
+    const stop = (reason: string) => {
+      failure ??= new Error(reason + (opts.readOnly ? '' : '，结果未知，请先刷新核对'));
       killChild();
-      rejectPromise(new Error(`Git 命令超时 (${timeoutMs}ms): git ${args[0] ?? ''}`.trim()));
-    }, timeoutMs);
-    timer.unref?.();
-
-    const cleanupTimers = () => {
-      clearTimeout(timer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
     };
+    const abort = () => stop('Git 操作已取消');
+    opts.signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => stop('Git 命令超时 (' + timeoutMs + 'ms)'), timeoutMs);
+    timer.unref?.();
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (truncated) return;
@@ -140,17 +139,25 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
       stderrBytes += slice.length;
     });
 
-    child.on('error', (error) => {
-      if (settled) return;
+    let settled = false;
+    const settle = () => {
+      if (settled) return false;
       settled = true;
-      cleanupTimers();
-      rejectPromise(error);
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', abort);
+      return true;
+    };
+
+    child.on('error', (error) => {
+      failure ??= error;
+      // No pid means no process was created, and Node does not promise a later 'close'; waiting
+      // for it would hold the caller's Git lock forever. With a pid, keep waiting for the OS exit.
+      if (!child.pid && settle()) rejectPromise(failure);
     });
 
     child.on('close', (exitCode) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
+      if (!settle()) return;
+      if (failure) return rejectPromise(failure);
       resolvePromise({
         exitCode,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
@@ -168,6 +175,21 @@ export function runGitCommand(args: string[], opts: GitCommandOptions): Promise<
       child.stdin?.end();
     }
   });
+}
+
+const probes = new Map<string, Promise<{ version: string; mergeTree: boolean }>>();
+export async function gitCapabilities(cwd: string) {
+  const bin = gitBinary();
+  let probe = probes.get(bin);
+  if (!probe) {
+    probe = Promise.all([['--version'], ['merge-tree', '-h']].map(args => runGitCommand(args, { cwd, readOnly: true })))
+      .then(([version, help]) => ({
+        version: version.stdout.trim(),
+        mergeTree: ['--write-tree', '--name-only', '-z'].every(flag => (help.stdout + help.stderr).includes(flag)),
+      })).catch(error => { probes.delete(bin); throw error; });
+    probes.set(bin, probe);
+  }
+  return probe;
 }
 
 export function validateLocalDirectoryPath(rawPath: string): string | null {

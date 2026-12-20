@@ -1,10 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { localTools, requireMcpNode } from '../local-tools/service.js';
+import { appClientInfo } from '../app-identity.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -35,6 +35,8 @@ const AUTO_SANDBOX_TIMEOUT_MS = 2_000;
  */
 export const CODEX_QUERY_METHODS = new Set([
   'model/list', 'skills/list', 'skills/config/write', 'plugin/installed', 'fuzzyFileSearch', 'account/rateLimits/read',
+  // Read-only, called with refreshToken: false so it never refreshes or rewrites the stored login.
+  'account/read',
   'thread/list', 'thread/read', 'thread/archive', 'thread/unarchive', 'feedback/upload', 'config/read', 'mcpServerStatus/list',
 ]);
 const OUTPUT_LIMIT = 512 * 1024;
@@ -192,7 +194,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
       return {
         id, kind: 'command', command: codexCommandText(item.command) ?? string(item.command) ?? '', cwd: string(item.cwd) ?? null,
         status: codexStatus(item.status),
-        ...(typeof item.aggregatedOutput === 'string' ? { output: item.aggregatedOutput } : {}),
+        ...(typeof item.aggregatedOutput === 'string' && item.aggregatedOutput ? { output: item.aggregatedOutput } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
         ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
         ...done,
@@ -356,7 +358,7 @@ export function codexTurnInput(prompt: string, attachments: readonly AgentTurnAt
 }
 
 export function codexMcpConfigArgs(
-  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[] },
+  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
 ): string[] {
   const mcpEnv = Object.entries(mcp.env).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ');
   return [
@@ -364,22 +366,28 @@ export function codexMcpConfigArgs(
     '-c', `mcp_servers.aha.args=${JSON.stringify([mcp.serverPath])}`,
     '-c', `mcp_servers.aha.env={ ${mcpEnv} }`,
     '-c', 'mcp_servers.aha.enabled=true',
-    '-c', 'mcp_servers.aha.required=true',
-    // Disable Codex's built-in multi-agent and collaboration-mode instructions whenever Aha MCP is
-    // attached: Codex 0.172+ ignores deprecated features.multi_agent alone and still appends
-    // <multi_agent_role>/<multi_agent_mode> developer messages after developerInstructions unless
-    // agents.enabled and include_collaboration_mode_instructions are also disabled.
-    '-c', 'agents.enabled=false',
-    '-c', 'include_collaboration_mode_instructions=false',
-    '-c', 'features.multi_agent=false',
-    '-c', 'features.multi_agent_v2=false',
+    // An optional server (project memory in a plain conversation) must never fail the conversation
+    // or change how Codex itself works.
+    ...(mcp.optional ? [] : codexCoordinationArgs),
     ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)
       .flatMap((tool) => ['-c', `mcp_servers.aha.tools.${tool}.approval_mode="approve"`]),
   ];
 }
 
+const codexCoordinationArgs = [
+  '-c', 'mcp_servers.aha.required=true',
+  // Disable Codex's built-in multi-agent and collaboration-mode instructions whenever Aha MCP is
+  // attached: Codex 0.172+ ignores deprecated features.multi_agent alone and still appends
+  // <multi_agent_role>/<multi_agent_mode> developer messages after developerInstructions unless
+  // agents.enabled and include_collaboration_mode_instructions are also disabled.
+  '-c', 'agents.enabled=false',
+  '-c', 'include_collaboration_mode_instructions=false',
+  '-c', 'features.multi_agent=false',
+  '-c', 'features.multi_agent_v2=false',
+];
+
 export function codexAppServerArgs(
-  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[] },
+  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
 ): string[] {
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
@@ -410,16 +418,16 @@ export function launchCodexPilot(options: {
     requiredTool?: string | null;
     approvedTools?: readonly string[];
     secrets?: readonly string[];
+    /** Not required at startup and no change to Codex's own multi-agent defaults. */
+    optional?: boolean;
   };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
-  const codex = resolveBinaryFromPath('codex');
-  if (!codex) throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
-  const wrapper = /\.(cmd|bat)$/i.test(codex);
-  const node = wrapper || options.mcp ? resolveBinaryFromPath('node') : null;
-  if ((wrapper || options.mcp) && !node) throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
-  const entry = join(dirname(codex), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-  if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
+  const codex = localTools.get('codex', { fresh: true });
+  if (codex.problem === 'not-found') throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
+  if (codex.problem === 'node-missing') throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
+  if (!codex.launch) throw new Error(codex.problemText ?? '无法启动 Codex');
+  const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
   if (options.roomTools && !options.visualOnly) throw new Error('Room tools require visual scope');
@@ -430,15 +438,15 @@ export function launchCodexPilot(options: {
     }
     args.push('-c', 'web_search="disabled"', '-c', 'mcp_servers={}');
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_')) delete env[key];
   }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ASAR;
   Object.assign(env, options.env);
-  const executable = wrapper ? node! : codex;
-  const argv = wrapper ? [entry, ...args] : args;
+  const executable = codex.launch.file;
+  const argv = [...codex.launch.args, ...args];
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
@@ -492,6 +500,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private stopPromise: Promise<void> | null = null;
   private initialized: Promise<void> | null = null;
   private readonly childClosed: Promise<void>;
+  private readonly untrackOutput: () => void;
   private exited = false;
   /** Resolves only when the OS reports the app-server gone; transport loss alone never resolves it. */
   readonly exitConfirmed: Promise<void>;
@@ -539,6 +548,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       this.stderrTail = (this.stderrTail + this.stderrRedactor.push(text)).slice(-STDERR_LIMIT);
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.untrackOutput = trackAgentOutput(child.stdout);
     lines.on('line', (line) => {
       try {
         this.receive(object(JSON.parse(line)));
@@ -752,7 +762,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
   private initialize(): Promise<void> {
     this.initialized ??= this.request('initialize', {
-      clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
+      clientInfo: appClientInfo(),
       ...(this.diagnostics || this.roomTools ? { capabilities: { experimentalApi: true } } : {}),
     }).then(
       () => this.write({ method: 'initialized' }),
@@ -997,6 +1007,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.untrackOutput();
     this.stopPromise = Promise.resolve().then(() => this.stop(interrupt));
     return this.stopPromise;
   }
@@ -1305,7 +1316,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       mcpConfirmation;
     if (!approval) {
       if (turn) this.append(`\n[Unsupported Codex request: ${method}]\n`);
-      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStation pilot' } });
+      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStudio pilot' } });
       return;
     }
     const schema = object(params.requestedSchema);

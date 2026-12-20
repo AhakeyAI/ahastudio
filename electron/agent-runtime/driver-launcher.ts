@@ -25,13 +25,20 @@ export interface AgentDriverLaunch {
   events: AgentSessionEvents;
 }
 
+export interface AgentDriverLauncherOptions {
+  mcpServerPath: string;
+  /** Node for the MCP server; a function is read at each launch so a newly chosen Node applies. */
+  nodePath: string | (() => string);
+  userDataDir?: string;
+}
+
 /**
  * Real-CLI launch for every sub-agent (Swarm members and Workstream sub-agents alike): Codex through
  * its app-server, Claude / Antigravity / Grok through their native drivers. Each process's MCP server
  * (`agent-mcp-server.cjs`) gets only its own credentials. Null for a CLI that cannot run headless.
  */
 export function launchAgentDriver(
-  opts: { mcpServerPath: string; nodePath: string; userDataDir?: string },
+  opts: AgentDriverLauncherOptions,
   spec: AgentDriverLaunch,
 ): AgentSessionDriver | null {
   const common = {
@@ -46,7 +53,7 @@ export function launchAgentDriver(
       ...(spec.permission ? { permission: spec.permission } : {}),
       ...(spec.developerInstructions ? { developerInstructions: spec.developerInstructions } : {}),
       ...(spec.resumeSessionId ? { resumeSessionId: spec.resumeSessionId } : {}),
-      mcp: { command: opts.nodePath, args: [opts.mcpServerPath], ...common },
+      mcp: { command: typeof opts.nodePath === 'function' ? opts.nodePath() : opts.nodePath, args: [opts.mcpServerPath], ...common },
     });
   }
   return null;

@@ -107,12 +107,20 @@ class StageWindowStore {
   // Persisting before the saved state is read would overwrite it with the initial one-tab state.
   private hydrated = false;
 
+  // The standalone settings window imports this store but never owns the main window's layout.
+  private readonly settingsOnly = typeof window !== 'undefined' && new URLSearchParams(window.location?.search).get('view') === 'settings';
+
   constructor() {
-    if (typeof window !== 'undefined' && window.vibeMeet?.workspaceState) {
+    if (!this.settingsOnly && typeof window !== 'undefined' && window.vibeMeet?.workspaceState) {
       void this.hydrateFromDisk();
     } else {
       this.hydrated = true;
     }
+  }
+
+  /** True once the saved workspace has been read (or there is none to read). */
+  isHydrated(): boolean {
+    return this.hydrated;
   }
 
   private async hydrateFromDisk(): Promise<void> {
@@ -160,7 +168,7 @@ class StageWindowStore {
 
   private persistWorkspace(): void {
     const api = typeof window !== 'undefined' ? window.vibeMeet?.workspaceState : undefined;
-    if (!api || !this.hydrated) return;
+    if (this.settingsOnly || !api || !this.hydrated) return;
     const windows = this.state.windows
       .filter((w) =>
         w.type === 'activity' ||
@@ -693,8 +701,10 @@ class StageWindowStore {
    * Opens a file / diff preview as a main-stage tab owned by `ownerCwd` (the project folder it
    * shows under). The same target focuses its existing tab instead of opening another one.
    * Returns the tab id, or null when the target cannot be saved in the workspace layout.
+   * `activate: false` opens (or finds) the tab without changing the active one (split view).
    */
-  async openPreview(preview: StagePreview, ownerCwd: string | undefined): Promise<string | null> {
+  async openPreview(preview: StagePreview, ownerCwd: string | undefined, opts?: { activate?: boolean }): Promise<string | null> {
+    const activate = opts?.activate !== false;
     const existing = this.findPreview(preview);
     if (existing) {
       // The caller resolves the owner from the existing tab first, so this only repairs a tab filed
@@ -702,12 +712,12 @@ class StageWindowStore {
       if (ownerCwd && existing.cwd !== ownerCwd) {
         this.update({ windows: this.state.windows.map((w) => (w.id === existing.id ? { ...w, cwd: ownerCwd } : w)) });
       }
-      await this.setActiveWindow(existing.id);
+      if (activate) await this.setActiveWindow(existing.id);
       return existing.id;
     }
     const filePath = encodeStagePreview(preview);
     if (!filePath) return null;
-    await browserStore.setVisible(false);
+    if (activate) await browserStore.setVisible(false);
     const id = genId();
     const window: StageWindow = {
       id,
@@ -716,7 +726,7 @@ class StageWindowStore {
       filePath,
       ...(ownerCwd ? { cwd: ownerCwd } : {}),
     };
-    this.update({ windows: [...this.state.windows, window], activeWindowId: id });
+    this.update(activate ? { windows: [...this.state.windows, window], activeWindowId: id } : { windows: [...this.state.windows, window] });
     return id;
   }
 

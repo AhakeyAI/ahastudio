@@ -10,6 +10,7 @@ export const ASK_USER_MAX_QUESTIONS = 4;
 export const ASK_USER_MIN_OPTIONS = 2;
 export const ASK_USER_MAX_OPTIONS = 4;
 export const ASK_USER_HEADER_MAX = 12;
+export const ASK_USER_DETAILED_CONTEXT_MAX = 16_000;
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -31,6 +32,16 @@ export function validateAskUserQuestions(questions: unknown): AskUserQuestionIte
     const header = requireText(q.header, `问题 ${index + 1} 的 header`, ASK_USER_HEADER_MAX);
     const question = requireText(q.question, `问题 ${index + 1} 的 question`, 1_000);
     const context = requireText(q.context, `问题 ${index + 1} 的 context`, 2_000);
+    let detailedContext: string | undefined;
+    if (q.detailedContext !== undefined && q.detailedContext !== null) {
+      if (typeof q.detailedContext !== 'string') throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 的 detailedContext 必须是字符串。`);
+      // Markdown keeps its indentation; only trailing blank space is dropped.
+      const trimmed = q.detailedContext.replace(/\s+$/u, '');
+      if (trimmed.length > ASK_USER_DETAILED_CONTEXT_MAX) {
+        throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 的 detailedContext 过长（上限 ${ASK_USER_DETAILED_CONTEXT_MAX} 字符）。`);
+      }
+      if (trimmed.trim()) detailedContext = trimmed;
+    }
     if (!Array.isArray(q.options) || q.options.length < ASK_USER_MIN_OPTIONS || q.options.length > ASK_USER_MAX_OPTIONS) {
       throw new WorkstreamError('invalid_argument', `问题 ${index + 1} 需要 ${ASK_USER_MIN_OPTIONS} 到 ${ASK_USER_MAX_OPTIONS} 个选项。`);
     }
@@ -42,7 +53,7 @@ export function validateAskUserQuestions(questions: unknown): AskUserQuestionIte
       labels.add(label);
       return { label, description };
     });
-    return { header, question, context, multiSelect: q.multiSelect === true, options };
+    return { header, question, context, ...(detailedContext ? { detailedContext } : {}), multiSelect: q.multiSelect === true, options };
   });
 }
 
@@ -90,9 +101,19 @@ export interface EnqueueAskUserInput {
   supersedes?: string[];
 }
 
+/** Drops settled cards from the in-memory queue: only pending cards stay resident (history pages from SQLite). */
+function dropSettled(queue: AskUserQueueItem[], ids: ReadonlySet<string>): void {
+  if (ids.size === 0) return;
+  let kept = 0;
+  for (const item of queue) if (!ids.has(item.id)) queue[kept++] = item;
+  queue.length = kept;
+}
+
 /**
  * Non-blocking AskUser decision queue (I7). Enqueueing returns at once with the queue state; the
- * asker keeps working on unrelated branches. Persisted in `workstream.json` via `WorkstreamStore`.
+ * asker keeps working on unrelated branches. Persisted in `runtime.db` via `WorkstreamStore`; memory
+ * holds only pending cards, answered / skipped / withdrawn / superseded ones are read through
+ * `WorkstreamStore.askPage` (SQLite cursor pages).
  */
 export class AskUserQueue {
   constructor(private readonly store: WorkstreamStore, private readonly now: () => number = () => Date.now()) {}
@@ -106,7 +127,13 @@ export class AskUserQueue {
     const questions = validateAskUserQuestions(input.questions);
     const asker = this.store.getAgent(workstreamId, input.askedByAgentId);
     if (!asker) throw new WorkstreamError('not_found', `Agent 不存在：${input.askedByAgentId}`);
-    const taskId = input.taskId ?? null;
+    if (input.taskId !== undefined && input.taskId !== null && (typeof input.taskId !== 'string' || !input.taskId.trim())) {
+      throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
+    }
+    const taskId = input.taskId ? input.taskId.trim() : null;
+    if (taskId !== null && !this.store.hasTask(workstreamId, taskId)) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
     const explicit = new Set(input.supersedes ?? []);
     const item: AskUserQueueItem = {
       id: workstreamEntityId('ask'),
@@ -135,11 +162,12 @@ export class AskUserQueue {
           replaced.push(existing.id);
         }
       }
+      dropSettled(state.askUserQueue, new Set(replaced));
       state.askUserQueue.push(item);
-      this.store.pruneAskUserQueue(state);
+      this.store.stage({ method: 'enqueueAskUser', input: { workstreamId, id: item.id, askedByAgentId: asker.id,
+        taskId, questions: questions.map(q => ({ ...q })), supersedes: replaced, at: Date.parse(item.createdAt) } });
       return replaced;
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: asker.handle,
@@ -152,10 +180,11 @@ export class AskUserQueue {
     return { item: clone(item), pending: this.listPending(workstreamId), superseded };
   }
 
+  /** Pending cards in SQLite page order (createdAt, then id). */
   listPending(workstreamId: string): AskUserQueueItem[] {
     return this.store.listAskUserItems(workstreamId)
       .filter((i) => i.status === 'pending')
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
   /**
@@ -185,11 +214,12 @@ export class AskUserQueue {
         withdrawn.push(clone(item));
         results.push({ askId, status: 'withdrawn' });
       }
-      if (withdrawn.length) this.store.pruneAskUserQueue(state);
+      for (const item of withdrawn) this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id,
+        byAgentId: item.askedByAgentId, status: 'withdrawn', at: Date.parse(at) } });
+      dropSettled(state.askUserQueue, new Set(withdrawn.map((item) => item.id)));
       return { results, withdrawn };
     });
     if (withdrawn.length) {
-      this.store.flushWorkstreamSync(workstreamId);
       const asker = this.store.getAgent(workstreamId, withdrawn[0]!.askedByAgentId);
       this.store.appendBoardEvent(workstreamId, {
         kind: 'ask-user',
@@ -203,6 +233,7 @@ export class AskUserQueue {
     return { results, pending: this.listPending(workstreamId) };
   }
 
+  /** A pending card (settled cards are no longer resident; see `WorkstreamStore.askPage`). */
   get(workstreamId: string, askId: string): AskUserQueueItem | null {
     return this.store.listAskUserItems(workstreamId).find((i) => i.id === askId) ?? null;
   }
@@ -215,12 +246,15 @@ export class AskUserQueue {
     this.store.assertWritable(workstreamId);
     return this.store.runMutation(workstreamId, (state) => {
       const item = state.askUserQueue.find((i) => i.id === askId);
-      if (!item) throw new WorkstreamError('not_found', `问题不存在：${askId}`);
+      if (!item) throw new WorkstreamError('not_found', `问题不存在或已处理：${askId}`);
       if (item.status !== 'pending') {
         throw new WorkstreamError('invalid_argument', `问题 ${askId} 已是 ${item.status}，不能再处理。`);
       }
       apply(item);
       item.answeredAt = this.nowIso();
+      this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id, at: Date.parse(item.answeredAt),
+        status: item.status as 'answered' | 'dismissed', answers: item.answers } });
+      dropSettled(state.askUserQueue, new Set([item.id]));
       return clone(item);
     });
   }
@@ -228,19 +262,18 @@ export class AskUserQueue {
   /** Records the person's answer; W1b's wake queue delivers it to the asker as a P0 wake. */
   answer(workstreamId: string, askId: string, answers: AskUserAnswers): AskUserQueueItem {
     const current = this.get(workstreamId, askId);
-    if (!current) throw new WorkstreamError('not_found', `问题不存在：${askId}`);
+    if (!current) throw new WorkstreamError('not_found', `问题不存在或已处理：${askId}`);
     const validated = validateAnswers(current.questions, answers);
     const summary = `已答复：${current.questions.map((q, i) => `${q.header}=${[...validated[i]!.selectedLabels, validated[i]!.customText].filter(Boolean).join('、')}`).join('；')}`;
     const item = this.settle(workstreamId, askId, (live) => {
       live.status = 'answered';
       live.answers = validated;
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',
       taskId: item.taskId,
-      summary: summary.length > 8000 ? summary.slice(0, 7999) + '…' : summary,
+      summary: summary.length > 8000 ? `${summary.slice(0, 7999)}…` : summary,
       refs: item.taskId ? [{ type: 'task', value: item.taskId }] : [],
     });
     return item;
@@ -251,7 +284,6 @@ export class AskUserQueue {
     const item = this.settle(workstreamId, askId, (live) => {
       live.status = 'dismissed';
     });
-    this.store.flushWorkstreamSync(workstreamId);
     this.store.appendBoardEvent(workstreamId, {
       kind: 'ask-user',
       from: 'user',

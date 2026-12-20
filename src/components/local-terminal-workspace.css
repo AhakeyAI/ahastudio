@@ -222,13 +222,51 @@
 .terminal-profile-icon.profile-pwsh, .terminal-profile-icon.profile-powershell { color: var(--status-info-ink); }
 .terminal-profile-icon.profile-git-bash { color: var(--git-conflict); }
 .local-terminal-workspace .local-terminal-body { position: relative; grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px 0; background: var(--terminal-canvas); border: 0; border-radius: 0; box-shadow: none; overflow: hidden; }
-/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights. */
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: transparent; justify-content: center; justify-self: start; z-index: 2; }
+/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights.
+   Offset .terminal-workspace-tabs with margin-left rather than padding-left so its -webkit-app-region: drag
+   box never overlaps the toggle button and steals clicks as HTCAPTION on frameless Windows/Linux windows. */
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: var(--workspace-chrome); justify-content: center; justify-self: start; z-index: 2; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
 
 /* Retained stage tabs: every kept tab fills the body; hidden ones are display:none (set inline). */
 .workspace-stage-slot { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* Main-stage split: the primary and secondary tabs side by side (or stacked). Slots keep their DOM
+   order and are placed with CSS order, so opening, swapping or closing the split never remounts them. */
+.workspace-stage-split { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.workspace-stage-split[data-direction="horizontal"] { flex-direction: row; }
+.workspace-stage-split[data-split="on"] { padding-bottom: 8px; }
+.workspace-stage-agent { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.workspace-stage-split[data-split="on"] > .workspace-stage-slot,
+.workspace-stage-split[data-split="on"] > .workspace-stage-agent { position: relative; overflow: hidden; border-radius: var(--radius-sm, 6px); }
+.workspace-stage-split[data-split="on"] > [data-split-slot]::after { content: ''; position: absolute; inset: 0; z-index: 5; border: 1px solid var(--workspace-line); border-radius: inherit; pointer-events: none; transition: border-color 0.12s ease; }
+.workspace-stage-split[data-split="on"] > [data-split-focused]::after { border-color: color-mix(in srgb, var(--workspace-accent) 55%, transparent); }
+.workspace-stage-split[data-split="on"] .stage-agent-view { margin: 0; }
+.stage-split-divider { position: relative; order: 1; flex: 0 0 8px; cursor: col-resize; touch-action: none; outline: none; }
+.stage-split-divider::before { content: ''; position: absolute; top: 4px; bottom: 4px; left: 50%; width: 2px; transform: translateX(-50%); border-radius: 1px; background: transparent; transition: background-color 0.12s ease; }
+.workspace-stage-split[data-direction="vertical"] > .stage-split-divider { cursor: row-resize; }
+.workspace-stage-split[data-direction="vertical"] > .stage-split-divider::before { top: 50%; bottom: auto; left: 4px; right: 4px; width: auto; height: 2px; transform: translateY(-50%); }
+.stage-split-divider:hover::before, .stage-split-divider[data-dragging]::before, .stage-split-divider:focus-visible::before { background: var(--workspace-accent); }
+.workspace-stage-split:has(> .stage-split-divider[data-dragging]) { cursor: col-resize; user-select: none; }
+.workspace-stage-split[data-direction="vertical"]:has(> .stage-split-divider[data-dragging]) { cursor: row-resize; }
+.workspace-stage-split:has(> .stage-split-divider[data-dragging]) > [data-split-slot] { pointer-events: none; }
+
+/* Secondary pane header: which tab it shows, swap, direction, close. */
+.stage-split-header { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; height: 30px; min-width: 0; padding: 0 4px; border-bottom: 1px solid var(--workspace-line); background: var(--workspace-chrome); }
+.stage-split-header button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--workspace-muted); cursor: pointer; }
+.stage-split-header button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
+.stage-split-header .stage-split-switcher { flex-shrink: 1; gap: 6px; width: auto; min-width: 0; max-width: 100%; padding: 0 6px; color: var(--workspace-ink-strong); font-size: var(--fs-dense, 13px); font-weight: 500; }
+.stage-split-header .stage-split-switcher[data-state="open"] { background: var(--workspace-hover); }
+.stage-split-switcher-icon { display: inline-flex; flex-shrink: 0; color: var(--workspace-muted); }
+.stage-split-switcher-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-split-header-spacer { flex: 1; min-width: 4px; }
+.stage-split-menu { min-width: 220px; max-width: 360px; }
+.stage-split-menu-icon { display: inline-flex; flex-shrink: 0; width: 16px; justify-content: center; opacity: 0.75; }
+.stage-split-menu-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-split-menu-hint { flex-shrink: 0; margin-left: 12px; font-size: 11px; opacity: 0.6; }
+/* The tab shown in the secondary pane: a lighter mark than the active tab's indicator. */
+.local-terminal-workspace .stage-tab-split { color: var(--workspace-ink-strong); box-shadow: inset 0 -2px color-mix(in srgb, var(--workspace-tab-indicator) 40%, transparent); }
 
 /* Split panes */
 .split-pane-branch { display: flex; flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; }
@@ -360,7 +398,7 @@ html.handheld .local-terminal-workspace .terminal-tab-actions,
 html.handheld .local-terminal-workspace .terminal-workspace-toolbar-extra,
 html.handheld .local-terminal-workspace .stage-tab { height: 52px; }
 html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { width: calc(var(--titlebar-leading-inset) + 52px); }
-html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 52px); }
+html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 52px); }
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }

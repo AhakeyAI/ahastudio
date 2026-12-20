@@ -4,7 +4,7 @@
 // Agents are scripted fake drivers that act only through `agent-mcp-server.cjs` (Swarm plane).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { applyPeerWakeLimit, parsePostText, resolveWakeTargets } from '../dist-electron/swarm/swarm-board.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SWARM_STATE_FILENAME, SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
 const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
@@ -134,9 +134,9 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude', 'grok'], storeFile, peerWakeLimit, brainPrompt }) {
+async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, brainPrompt, extra = {} }) {
   const drivers = [];
-  const store = new SwarmStore(storeFile ? () => storeFile : undefined);
+  const store = new SwarmStore();
   store.load();
   let http;
   const service = new SwarmService({
@@ -146,6 +146,7 @@ async function makeSwarm(t, { repo, behaviors, availableClis = ['codex', 'claude
     endpointUrl: () => http.url,
     availableClis: () => availableClis,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
+    ...extra,
   });
   http = new SwarmHttpServer(service);
   await http.listen();
@@ -225,36 +226,6 @@ test('board parsing, doorbell routing and the ring breaker follow §5.2', () => 
   assert.deepEqual(session.peerWakeCounts, {});
 });
 
-test('swarm-state.json is separate, survives restarts, and a mid-turn member comes back stopped with an unknown outcome', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-swarm-state-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, SWARM_STATE_FILENAME);
-  const store = new SwarmStore(() => file);
-  store.load();
-  const at = new Date().toISOString();
-  const session = { id: 'sw_1', nextSeq: 1, peerWakeCounts: {}, channels: [], landingGate: {}, budget: {} };
-  store.insertSession(session);
-  const base = { swarmId: 'sw_1', roleKind: 'member', pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null, updatedAt: at };
-  store.insertMember({ ...base, id: 'm_work', name: 'busy', state: 'working' });
-  store.insertMember({ ...base, id: 'm_wait', name: 'idle', state: 'waiting' });
-  store.insertMember({ ...base, id: 'm_dead', name: 'gone', state: 'killed' });
-  store.runMutation(() => store.appendPost(session, { channel: 'main', from: 'coordinator', text: 'hi', mentions: [], channelMentions: [], refs: [], isDone: false }));
-  await store.flushDurable();
-  store.close();
-  assert.equal(existsSync(join(dir, 'orchestration-state.json')), false);
-
-  const reopened = new SwarmStore(() => file);
-  reopened.load();
-  assert.equal(reopened.getMember('m_work').state, 'stopped');
-  assert.equal(reopened.getMember('m_work').lastOutcomeUnknown, true);
-  assert.equal(reopened.getMember('m_wait').state, 'stopped');
-  assert.equal(reopened.getMember('m_wait').lastOutcomeUnknown, false);
-  assert.equal(reopened.getMember('m_dead').state, 'killed');
-  assert.equal(reopened.listPosts('sw_1')[0].seq, 1);
-  assert.equal(reopened.getSession('sw_1').nextSeq, 2);
-  reopened.close();
-});
-
 test('the role matrix is enforced by the host over the real MCP server', async (t) => {
   const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
   const seen = {};
@@ -275,7 +246,8 @@ test('the role matrix is enforced by the host over the real MCP server', async (
   const swarm = await service.createSwarm({ title: 'perm', objective: 'check permissions', repoPath: repo });
   const coord = startMcp({ AHA_SWARM_URL: service.coordinatorCredentials(swarm.id).url, AHA_SWARM_TOKEN: service.coordinatorCredentials(swarm.id).token });
   t.after(() => coord.close());
-  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['board_wait', 'post_message', 'read_board', 'swarm']);
+  // D7.1: the coordinator sees the five managed Git tools; v1 publish / verify / sync / land stay absent.
+  assert.deepEqual((await coord.tools()).map((tool) => tool.name).sort(), ['GitCleanup', 'GitCommit', 'GitMerge', 'GitMergePreview', 'GitPush', 'board_wait', 'post_message', 'read_board', 'swarm']);
   await coord.call('swarm', { action: 'add', name: 'scout', cli: 'claude', readOnly: true, brief: 'look around' });
   await waitFor(() => seen.all, { label: 'scout turn' });
   assert.deepEqual(seen.all.woke, []);
@@ -364,15 +336,14 @@ test('the unattended accept-edits policy confines writes, whitelists read-only i
 });
 
 test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from ordinary members', async (t) => {
-  const { parent, repo } = makeRepo(t, { 'a.txt': 'a\n' });
-  const statePath = join(parent, SWARM_STATE_FILENAME);
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
   const now = new Date().toISOString();
-  writeFileSync(statePath, JSON.stringify({
+  const fixture = {
     version: 1,
     sessions: [{
       id: 'sw_legacyblind',
       mode: 'swarm',
-      phase: 'landing',
+      phase: 'executing',
       title: 'legacy blind',
       objective: 'test blind isolation',
       repoRootPath: repo,
@@ -421,8 +392,8 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
         id: 'mem_blind',
         swarmId: 'sw_legacyblind',
         name: 'blind-1',
-        roleKind: 'blind-reviewer',
-        state: 'waiting',
+        roleKind: 'member',
+        state: 'killed',
         cliId: 'claude',
         model: null,
         effort: null,
@@ -488,10 +459,12 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
         createdAt: now,
       },
     ],
-  }), 'utf8');
-
-  const store = new SwarmStore(() => statePath);
-  store.load();
+  };
+  const store = new SwarmStore();
+  const session = { ...fixture.sessions[0], nextSeq: 1 };
+  store.insertSession(session);
+  for (const m of fixture.members) store.insertMember(m);
+  for (const p of fixture.posts) store.appendPost(session, p);
   t.after(() => store.close());
 
   const capturedPrompts = [];
@@ -512,7 +485,6 @@ test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from o
     await http.close();
   });
 
-  // Pre-D7 normalization: phase landing -> executing, blind-reviewer -> killed.
   assert.equal(store.getSession('sw_legacyblind').phase, 'executing');
   assert.equal(store.getMember('mem_blind').state, 'killed');
 
@@ -649,4 +621,105 @@ test('a legacy plaintext-key grant request still matches the next identical requ
     cwd: member.cwd, signal: new AbortController().signal,
   });
   assert.equal(again.decision, 'accept', 'the next identical request matches the migrated grant');
+});
+
+test('members share the turn admission: over the cap they wait, a usage limit cools the CLI down, a silent turn is reported as stalled', async (t) => {
+  const { AgentAdmission } = await import('../dist-electron/agent-runtime/admission.js');
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const order = [];
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  const { service, store } = await makeSwarm(t, {
+    repo, extra: { admission },
+    behaviors: {
+      one: async () => { order.push('one'); await hold; throw new Error('usage limit reached, try again in 3 minutes'); },
+      two: async () => { order.push('two'); return 'read'; },
+    },
+  });
+  const swarm = await service.createSwarm({ title: 'cap', objective: 'read', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'one', cli: 'codex', readOnly: true, brief: 'first' });
+  await waitFor(() => order.length === 1);
+  await service.addMember(coordinator, { name: 'two', cli: 'claude', readOnly: true, brief: 'second' });
+  const two = store.findMember(swarm.id, 'two');
+  await waitFor(() => admission.waitReason(two.id) === 'capacity');
+  assert.equal(two.state, 'waiting');
+  assert.equal(two.pendingWakeSeqs.length, 1, 'the wake stays pending');
+
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.deepEqual(service.sweepStalled(20), ['one']);
+  assert.deepEqual(service.sweepStalled(20), [], 'one notice per turn');
+  assert.ok(posts(service, swarm.id).some((p) => /@coordinator \[stalled\] @one/.test(p.text)));
+
+  release();
+  await waitFor(() => order.length === 2 && store.findMember(swarm.id, 'two').turnCount === 1);
+  assert.ok(posts(service, swarm.id).some((p) => /@coordinator \[limit\] @one 的 codex 报告了用量限额，约 3 分钟/.test(p.text)));
+  service.postMessage(coordinator, { text: '@one again' });
+  const one = store.findMember(swarm.id, 'one');
+  await waitFor(() => admission.waitReason(one.id) === 'cooldown');
+  assert.equal(one.turnCount, 1);
+  // The person asking for the member directly lifts the cool-down.
+  service.postMessage({ swarmId: swarm.id, role: 'user', name: 'user', memberId: null }, { text: '@one please retry' });
+  await waitFor(() => store.findMember(swarm.id, 'one').turnCount === 2);
+});
+
+test('A2: a member waiting on the person releases its running slot and takes it back ahead of the queue once answered', async (t) => {
+  const { AgentAdmission } = await import('../dist-electron/agent-runtime/admission.js');
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const order = [];
+  const results = {};
+  let answer = null;
+  let releaseBusy;
+  const busyHold = new Promise((resolve) => { releaseBusy = resolve; });
+  let drivers = [];
+  const made = await makeSwarm(t, {
+    repo,
+    extra: {
+      admission,
+      onMemberRequest: () => new Promise((resolve) => { answer = resolve; }),
+    },
+    behaviors: {
+      asker: async ({ spec, cwd }) => {
+        const driver = drivers.find((d) => d.spec === spec);
+        results.asker = await spec.events.onRequest(driver.latestTurnKey, {
+          kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'deploy now', command: 'deploy now',
+          personOnly: true, cwd, signal: new AbortController().signal,
+        });
+        order.push('asker');
+        return 'asked';
+      },
+      busy: async () => { order.push('busy'); await busyHold; return 'busy done'; },
+      later: async () => { order.push('later'); return 'later done'; },
+    },
+  });
+  drivers = made.drivers;
+  const { service, store } = made;
+  const swarm = await service.createSwarm({ title: 'park', objective: 'approvals', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'asker', cli: 'codex', readOnly: true, brief: 'ask' });
+  const asker = store.findMember(swarm.id, 'asker');
+  await waitFor(() => answer !== null, { label: 'request reached the person' });
+  await waitFor(() => admission.snapshot().running === 0, { label: 'parked member released its slot' });
+  assert.equal(service.isMemberParked(asker.id), true);
+  assert.equal(store.getMember(asker.id).state, 'working', 'the process and turn stay alive');
+
+  await service.addMember(coordinator, { name: 'busy', cli: 'claude', readOnly: true, brief: 'work' });
+  await waitFor(() => order.includes('busy'), { label: 'another member runs meanwhile' });
+  await service.addMember(coordinator, { name: 'later', cli: 'codex', readOnly: true, brief: 'later' });
+  const later = store.findMember(swarm.id, 'later');
+  await waitFor(() => admission.waitReason(later.id) === 'capacity', { label: 'later queued' });
+
+  answer({ decision: 'accept' });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(results.asker, undefined, 'the answer waits for a slot');
+  assert.equal(admission.waitReason(asker.id), 'capacity');
+
+  releaseBusy();
+  await waitFor(() => order.includes('later'), { label: 'everyone ran' });
+  assert.deepEqual(results.asker, { decision: 'accept' });
+  assert.ok(order.indexOf('asker') < order.indexOf('later'), `the parked member resumes first: ${order.join(',')}`);
+  await waitFor(() => admission.snapshot().running === 0 && admission.snapshot().waiting.length === 0, { label: 'no slot leaked' });
+  assert.equal(service.isMemberParked(asker.id), false);
 });

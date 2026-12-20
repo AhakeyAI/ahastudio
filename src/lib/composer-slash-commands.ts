@@ -14,10 +14,10 @@ import type { CodexSkillOption } from '../types';
 import { insertRankedSearchResult, normalizeSearchQuery, scoreQueryMatch } from './search-ranking';
 
 export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork' | 'brain';
-export const isBrainCommand = (text: string): boolean => /^\/brain\b/iu.test(text.trimStart());
+export const isBrainCommand = (text: string): boolean => /^\/(?:brain|memory)\b/iu.test(text.trimStart());
 export const isBrainBoardMessage = (text: string): boolean =>
-  /^\s*(?:@#?[\w.-]+[\s,，:：]+)*\/brain\b/iu.test(text);
-export const BRAIN_LOCAL_NOTICE = '项目记忆命令只能在会话输入框本地执行';
+  /^\s*(?:@#?[\w.-]+[\s,，:：]+)*\/(?:brain|memory)\b/iu.test(text);
+export const BRAIN_LOCAL_NOTICE = '记忆命令只能在会话输入框本地执行';
 export type ProviderSlashCommandId = 'compact' | 'usage-limits' | 'goal' | 'feedback';
 export type SkillSourceKind = 'app' | 'repo' | 'project' | 'personal' | 'system' | 'other';
 
@@ -206,8 +206,8 @@ export function slashCommandItemsForPromptPosition(
 export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[] {
   const builtIns: SlashCommandItem[] = [
     ...(ctx.canBrain ? [{
-      type: 'builtin' as const, id: 'slash:brain', command: 'brain' as const, label: '/brain',
-      description: '查看与管理本地项目记忆', keywords: ['brain', '记忆', '决策'], promptStartOnly: true,
+      type: 'builtin' as const, id: 'slash:brain', command: 'brain' as const, label: '/memory',
+      description: '记住一条、忘记一条、立即整理，或打开记忆面板', hint: '记住 · 忘记 · 整理', keywords: ['memory', 'brain', '记忆', '记住', '忘记', '整理'], promptStartOnly: true,
     }] : []),
     ...(ctx.canModel !== false
       ? [{

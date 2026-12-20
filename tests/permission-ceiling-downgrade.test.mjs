@@ -63,7 +63,7 @@ class GatedSwarmDriver {
 async function swarmWithMember(t, gate) {
   const root = tmpDir(t, 'aha-ceiling-swarm-');
   const repo = makeRepo(root);
-  const store = new SwarmStore(() => join(root, 'swarm-state.json'));
+  const store = new SwarmStore();
   store.load();
   const drivers = [];
   const service = new SwarmService({

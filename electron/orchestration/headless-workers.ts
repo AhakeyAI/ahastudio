@@ -88,7 +88,7 @@ export function headlessResumeError(
 }
 
 /**
- * The provider's ids for an AhaStation-owned conversation. AhaStation ids stay the identity;
+ * The provider's ids for an AhaStudio-owned conversation. AhaStudio ids stay the identity;
  * these are evidence for resuming or reconciling, never keys.
  */
 export interface ProviderRefs {
@@ -129,7 +129,7 @@ export const HEADLESS_DRIVER_LABELS: Readonly<Record<HeadlessWorkerDriver, strin
  * ask at all; the orchestration service gates the ones that change Workers or Git history instead
  * (`sessionGateDecision`), so every driver gets the same rules.
  */
-export const AHA_TOOL_DENIED = 'Full-auto cannot ask the person, and this AhaStation tool needs their approval. Ask them to run it, or to switch the session to another permission tier.';
+export const AHA_TOOL_DENIED = 'Full-auto cannot ask the person, and this AhaStudio tool needs their approval. Ask them to run it, or to switch the session to another permission tier.';
 
 export function ahaToolDecision(
   role: 'coordinator' | 'worker', tool: string, policy: AgentSessionPolicy,

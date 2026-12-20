@@ -1,13 +1,21 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
+import type { MutationReceiptPort } from '../agent-runtime/delivery-ports.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
 import {
   assertWorkstreamCallWritable,
   assertWorkstreamToolAllowed,
+  isWorkstreamReadCall,
+  WORKSTREAM_GIT_TOOLS,
   WORKSTREAM_SWARM_TOOLS,
   type WorkstreamCaller,
 } from './workstream-permissions.js';
 import type { WorkstreamService } from './workstream-service.js';
 import { WorkstreamError } from './workstream-types.js';
+
+/** Tools whose effects reach outside runtime.db (processes, worktrees, files): their receipt claim commits first. */
+// InspectAgentOutcome runs Git across awaits: claiming first keeps the store's auto commit free meanwhile.
+const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
+  'SpaceDoc', 'RequestAttention', 'StartTaskSwarm', 'InspectAgentOutcome']);
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(
@@ -15,14 +23,19 @@ export async function dispatchWorkstreamTool(
 ): Promise<unknown> {
   if (tool === '_context') return service.context(caller);
   assertWorkstreamToolAllowed(caller, tool, args);
+  if (service.isDeleting(caller.workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
   // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
   assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
+  if (WORKSTREAM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
   switch (tool) {
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);
-    case 'ReadTask': return { task: service.readTask(caller, args) };
-    case 'UpdateTask': return { task: service.updateTask(caller, args) };
+    case 'ReadTask': {
+      const task = service.readTask(caller, args);
+      return { task, ...service.taskBlockInfo(task) };
+    }
+    case 'UpdateTask': return service.updateTaskReply(caller, args);
     case 'DeleteTask': return service.deleteTask(caller, args);
     case 'SpawnAgent': return service.spawnAgent(caller, args);
     case 'ListAgents': return service.listAgents(caller, args);
@@ -35,6 +48,7 @@ export async function dispatchWorkstreamTool(
     case 'ArchiveAgent': return service.archiveAgent(caller, args);
     case 'AskUser': return service.askUserQuestions(caller, args);
     case 'WithdrawAskUser': return service.withdrawAskUser(caller, args);
+    case 'RequestAttention': return service.requestAttention(caller, args);
     case 'SpaceDoc': return service.spaceDoc(caller, args);
     case 'StartTaskSwarm': return service.startTaskSwarm(caller, args);
     default: throw new WorkstreamError('not_found', `未知的 Workstream 工具：${tool}`);
@@ -64,7 +78,30 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
     prefix: 'workstream',
     toolPattern: /^[A-Za-z_]+$/,
     authenticate: (token) => service.authenticate(token),
-    dispatch: (caller, tool, args, signal) => dispatchWorkstreamTool(service, caller, tool, args, signal),
+    receiptScope: (caller) => `workstream:${caller.workstreamId}:${caller.agentId ?? 'user'}`,
+    isReadCall: (tool, args) => isWorkstreamReadCall(tool, args),
+    durableClaim: (tool) => WORKSTREAM_EXTERNAL_TOOLS.has(tool) || WORKSTREAM_GIT_TOOLS.has(tool) || WORKSTREAM_SWARM_TOOLS.has(tool),
+    dispatch: async (caller, tool, args, signal, ctx) => {
+      const settleForRead = () => (typeof service.store.settleForRead === 'function'
+        ? service.store.settleForRead()
+        : service.store.flushDurable().catch(() => undefined));
+      const readOnlyCall = isWorkstreamReadCall(tool, args);
+      if (readOnlyCall) await settleForRead();
+      try {
+        const result = await dispatchWorkstreamTool(service, caller, tool, args, signal);
+        if (readOnlyCall) await settleForRead();
+        else {
+          // A receipted call commits its receipt with this final batch (P4).
+          ctx?.beforeCommit?.({ ok: true, result });
+          await service.store.flushDurable();
+        }
+        return result;
+      } catch (error) {
+        if (!readOnlyCall) ctx?.beforeCommit?.({ ok: false, error });
+        await settleForRead();
+        throw error;
+      }
+    },
     refusal: (status, error) => ({ ok: false, code: status === 404 ? 'not_found' : status === 401 ? 'unauthorized' : 'invalid_argument', error }),
     failure: (error, scrub) => {
       const status = workstreamHttpStatus(error);
@@ -92,7 +129,8 @@ export function workstreamControlMount(service: WorkstreamService): ControlPlane
 export class WorkstreamHttpServer {
   private readonly server = new AgentControlPlaneServer();
 
-  constructor(service: WorkstreamService) {
+  constructor(service: WorkstreamService, opts: { receipts?: MutationReceiptPort } = {}) {
+    if (opts.receipts) this.server.useReceipts(opts.receipts);
     this.server.mount(workstreamControlMount(service));
   }
 
