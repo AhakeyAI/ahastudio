@@ -111,6 +111,7 @@ const routedNamespaces = {
   localTools: 'local-tools',
   appUpdate: 'app-update',
   windowControls: 'window',
+  diagnostics: 'diagnostics',
 };
 const channelSuffixOverrides = {
   git: {
@@ -191,7 +192,7 @@ test('every non-subscription bridge function produces exactly one IPC invoke or 
   assert.ok(callableCount >= 200, `expected at least 200 bridge functions, got ${callableCount}`);
 });
 
-test('diagnostics bridge routing is ready when the branch carrying it is merged', { skip: !('diagnostics' in loadPreload().api) && 'diagnostics bridge not on this branch yet' }, () => {
+test('diagnostics bridge routes report payloads by reference and maps the persistence-fatal listener', () => {
   const harness = loadPreload();
   const { api } = harness;
   const report = { message: 'renderer failed' };
@@ -304,6 +305,7 @@ function collectMainProcessChannels() {
       [/\bhandleSecure\(\s*['`]([^'`]+)/g, invoke],
       [/\bhandleStateWrite\(\s*['`]([^'`]+)/g, invoke],
       [/\bipc\.handle\(\s*['`]([^'`]+)/g, invoke],
+      [/\bipc\.on\(\s*['`]([^'`]+)/g, send],
     ];
     for (const [pattern, target] of directPatterns) {
       for (const match of source.matchAll(pattern)) target.add(match[1]);
@@ -316,6 +318,11 @@ function collectMainProcessChannels() {
       }
     }
     for (const match of source.matchAll(/\bhandle\(\s*'(memory:[^']+)'/g)) invoke.add(match[1]);
+    if (file === 'asr.ts') {
+      // asr.ts registers through local wrappers delegating to the guard or ipcMain.
+      for (const match of source.matchAll(/\bhandle\(\s*'(asr:[^']+)'/g)) invoke.add(match[1]);
+      for (const match of source.matchAll(/\bon\(\s*'(asr:[^']+)'/g)) send.add(match[1]);
+    }
     if (file === 'profile-search.ts') {
       for (const match of source.matchAll(/'(profile-search:[^']+)'/g)) invoke.add(match[1]);
     }

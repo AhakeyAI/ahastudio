@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
@@ -331,8 +330,6 @@ test('after close input and resize stay fenced, and a failed dispose can be retr
 });
 
 const DIAGNOSTICS_SOURCE = new URL('../src/lib/renderer-diagnostics.ts', import.meta.url);
-const diagnosticsOnBranch = existsSync(DIAGNOSTICS_SOURCE);
-const diagnosticsSkip = { skip: !diagnosticsOnBranch && 'renderer-diagnostics is not on this branch yet' };
 
 let diagnosticsModulePromise;
 const loadDiagnostics = () => {
@@ -367,7 +364,7 @@ const diagnosticsEnv = (t, win) => {
   return rejections;
 };
 
-test('renderer-diagnostics reportRendererError never throws and never leaks rejections', diagnosticsSkip, async (t) => {
+test('renderer-diagnostics reportRendererError never throws and never leaks rejections', async (t) => {
   const { reportRendererError } = await loadDiagnostics();
   const rejections = diagnosticsEnv(t, undefined);
   delete globalThis.window;
@@ -390,7 +387,7 @@ test('renderer-diagnostics reportRendererError never throws and never leaks reje
   assert.equal(rejections.count, 0);
 });
 
-test('renderer-diagnostics clips reports to the IPC caps and handles non-Error input', diagnosticsSkip, async (t) => {
+test('renderer-diagnostics clips reports to the IPC caps and handles non-Error input', async (t) => {
   const { reportRendererError } = await loadDiagnostics();
   const reports = [];
   diagnosticsEnv(t, {
@@ -422,7 +419,7 @@ test('renderer-diagnostics clips reports to the IPC caps and handles non-Error i
   assert.equal(reports.at(-1).boundaryId, 'unknown');
 });
 
-test('renderer-diagnostics exportDiagnosticsBundle toast and result contract', diagnosticsSkip, async (t) => {
+test('renderer-diagnostics exportDiagnosticsBundle toast and result contract', async (t) => {
   const { exportDiagnosticsBundle } = await loadDiagnostics();
 
   diagnosticsEnv(t, { vibeMeet: {} });
@@ -455,7 +452,7 @@ test('renderer-diagnostics exportDiagnosticsBundle toast and result contract', d
   assert.deepEqual(globalThis.__diagToasts.map(([kind]) => kind), ['success']);
 });
 
-test('renderer-diagnostics openLogsDirectory toast and result contract', diagnosticsSkip, async (t) => {
+test('renderer-diagnostics openLogsDirectory toast and result contract', async (t) => {
   const { openLogsDirectory } = await loadDiagnostics();
 
   diagnosticsEnv(t, { vibeMeet: {} });
