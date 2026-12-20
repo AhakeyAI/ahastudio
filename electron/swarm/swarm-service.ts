@@ -169,6 +169,8 @@ interface MemberRuntime {
   lastActivity: number;
   /** Approval requests waiting on `onMemberRequest` (the person): the turn is paused and never steered. */
   pendingRequests: number;
+  /** The person answered; the answer waits until admission gives the member its running slot back (A2). */
+  resuming?: boolean;
 }
 
 /** What a Swarm MCP token stands for: a fixed caller, or a main conversation (lobby until a Swarm binds it). */
@@ -922,6 +924,23 @@ export class SwarmService {
     return member;
   }
 
+  /**
+   * Whether the member occupies an admission slot: a delivery or a working turn, unless it is parked
+   * on the person (`onMemberRequest` pending, or answered and waiting for its slot back). A parked
+   * member keeps its process and writer fence (A2).
+   */
+  private memberHoldsSlot(memberId: string): boolean {
+    const rt = this.runtime.get(memberId);
+    if (rt && (rt.pendingRequests > 0 || rt.resuming)) return false;
+    return this.delivering.has(memberId) || this.store.getMember(memberId)?.state === 'working';
+  }
+
+  /** Whether the member is parked on the person (its running slot released). */
+  isMemberParked(memberId: string): boolean {
+    const rt = this.runtime.get(memberId);
+    return Boolean(rt && (rt.pendingRequests > 0 || rt.resuming));
+  }
+
   /** Whether the member could start a queued turn right now (admission asks before holding others back for it). */
   private mayDeliver(memberId: string): boolean {
     const member = this.store.getMember(memberId);
@@ -943,7 +962,7 @@ export class SwarmService {
       if (!turnKey) continue;
       live.add(turnKey);
       if (!(limitMs > 0) || rt.stopping || this.stalled.has(turnKey)) continue;
-      if (rt.pendingRequests > 0) {
+      if (rt.pendingRequests > 0 || rt.resuming) {
         rt.lastActivity = this.now();
         continue;
       }
@@ -1097,6 +1116,8 @@ export class SwarmService {
   private async stopRuntime(memberId: string): Promise<void> {
     const rt = this.runtime.get(memberId);
     if (!rt) return;
+    // A parked member waiting for its slot back takes none: its answer is moot once the process stops.
+    this.admission.cancelReadmit(memberId);
     const timeline = this.timelines.get(memberId);
     timeline?.endActiveTurn('interrupted', 'stopped');
     timeline?.setMeta({ alive: false });
@@ -1314,7 +1335,7 @@ export class SwarmService {
     const rt = member ? this.runtime.get(member.id) : undefined;
     if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
     if (rt.stopping || this.gitHeld.has(member.id) || this.disposed || this.git.integrationHalt(session, member)) return Promise.resolve('stopping');
-    if (rt.pendingRequests > 0) return Promise.resolve('permission_paused');
+    if (rt.pendingRequests > 0 || rt.resuming) return Promise.resolve('permission_paused');
     const target = resolveSteerTurn(rt, this.timelines.get(member.id)?.activeTurn);
     if ('reason' in target) return Promise.resolve(target.reason);
     const { turnId } = target;
@@ -1576,7 +1597,7 @@ export class SwarmService {
       if (!this.admission.admit({
         id: memberId, cliId: member.cliId,
         eligible: () => this.mayDeliver(memberId),
-        running: () => this.delivering.has(memberId) || this.store.getMember(memberId)?.state === 'working',
+        running: () => this.memberHoldsSlot(memberId),
         pump: () => this.pump(memberId),
       })) {
         gated = true;
@@ -1981,12 +2002,32 @@ export class SwarmService {
     }
     if (this.deps.onMemberRequest) {
       const rt = this.runtime.get(memberId);
-      if (rt) rt.pendingRequests += 1;
-      try {
-        return await this.deps.onMemberRequest(member, request);
-      } finally {
-        if (rt) rt.pendingRequests = Math.max(0, rt.pendingRequests - 1);
+      if (rt) {
+        rt.pendingRequests += 1;
+        // Parked: the running slot goes to someone else while the person decides.
+        this.admission.poke();
       }
+      let response: AgentRuntimeResponse;
+      try {
+        response = await this.deps.onMemberRequest(member, request);
+      } catch (error) {
+        if (rt) rt.pendingRequests = Math.max(0, rt.pendingRequests - 1);
+        this.admission.poke();
+        throw error;
+      }
+      if (!rt) return response;
+      rt.pendingRequests = Math.max(0, rt.pendingRequests - 1);
+      // Another request still waits on the person: the member stays parked, this answer goes out now.
+      if (rt.pendingRequests > 0) return response;
+      rt.resuming = true;
+      const admitted = await new Promise<boolean>((resolve) => this.admission.readmit({
+        id: memberId, cliId: member.cliId,
+        eligible: () => !this.disposed && this.runtime.get(memberId) === rt && !rt.stopping && rt.turnKey !== null,
+        running: () => this.memberHoldsSlot(memberId),
+      }, resolve));
+      rt.resuming = false;
+      if (!admitted) this.admission.poke();
+      return admitted ? response : { decision: 'decline', reason: 'the member stopped before it could resume' };
     }
     return { decision: 'decline', reason: request.kind === 'question' ? questionGuidance : UNATTENDED_DECLINE };
   }

@@ -41,7 +41,7 @@ import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { launchAgentDriver } from '../agent-runtime/driver-launcher.js';
-import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
+import { deliverSteer, HostTimeoutError, resolveSteerTurn, startTurnClassified, withHostTimeout } from '../agent-runtime/turn-delivery.js';
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
@@ -245,15 +245,36 @@ export interface WorkstreamAgentRunnerDeps {
   admission?: AgentAdmission;
   /** Start order when turns wait for a slot (lower first). */
   turnPriority?: (agent: WorkstreamAgent) => number;
-  /** A running turn that produced nothing for this long is reported once through `onTurnStalled` (0: off). */
+  /**
+   * A running turn that produced nothing, a delivery that has not handed its turn over, or an approval
+   * the person has not answered for this long is reported once through `onTurnStalled`, and once more
+   * (`escalated`) at twice the limit (0: off). Never stops anything.
+   */
   stallWarningMs?: () => number;
-  onTurnStalled?: (agent: WorkstreamAgent, idleMs: number) => void;
+  onTurnStalled?: (agent: WorkstreamAgent, idleMs: number, info?: AgentStallInfo) => void;
+  /** Host-side bound on `driver.open` (default 120s; 0 = none): the process is stopped behind the exit fence and the messages stay queued. */
+  openTimeoutMs?: number;
+  /** Host-side bound on `driver.startTurn` (default 60s; 0 = none): an unknown outcome, never re-sent (I4). */
+  startTurnTimeoutMs?: number;
+  /** `open` / `startTurn` timed out. `exitConfirmed` false: the process may still run, so its fence and running slot stay held. */
+  onDeliveryTimeout?: (agent: WorkstreamAgent, info: { phase: 'open' | 'startTurn'; timeoutMs: number; exitConfirmed: boolean }) => void;
   /** Changed-file bookkeeping shared with Swarm members; absent: no overlap warnings. */
   overlaps?: FileOverlapTracker;
   onFileOverlap?: (agent: WorkstreamAgent, overlaps: FileOverlap[]) => void;
   /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
   lstat?: typeof lstatSync;
   now?: () => number;
+}
+
+export const DEFAULT_AGENT_OPEN_TIMEOUT_MS = 120_000;
+export const DEFAULT_AGENT_START_TURN_TIMEOUT_MS = 60_000;
+
+/** What a stall notice is about: a silent running turn, a delivery stuck before its turn, or an unanswered approval. */
+export type AgentStallPhase = 'turn' | 'delivering' | 'approval';
+export interface AgentStallInfo {
+  phase: AgentStallPhase;
+  /** At least twice the warning limit: a louder notice, still no forced stop. */
+  escalated: boolean;
 }
 
 interface QueuedMessage { id: string; text: string }
@@ -321,6 +342,8 @@ export type SteerAgentResult =
 
 interface HeldRequest {
   record: PendingPermissionRequest;
+  /** When the request started waiting for the person (stall sweep). */
+  since: number;
   resolve: (response: AgentRuntimeResponse) => void;
   /** What was asked, so a later approval is checked against the ceiling at that moment. */
   facts: PermissionRequestFacts;
@@ -397,7 +420,16 @@ export class WorkstreamAgentRunner {
   });
   private readonly queues = new Map<string, AgentQueue>();
   private readonly delivering = new Set<string>();
+  /** When each delivery in `delivering` began (stall sweep of the delivering phase). */
+  private readonly deliveringSince = new Map<string, { since: number; workstreamId: string }>();
+  /**
+   * Agents whose `open` / `startTurn` timed out and whose process exit could not be confirmed: the
+   * process may still run, so the agent keeps its running slot until the OS confirms the exit.
+   */
+  private readonly fencedHold = new Set<string>();
   private readonly held = new Map<string, HeldRequest>();
+  /** Answers the person gave to parked agents, handed to the CLI once the agent has its slot back (A2). */
+  private readonly resuming = new Map<string, Array<{ held: HeldRequest; response: AgentRuntimeResponse }>>();
   private readonly recentRequests = new Map<string, PendingPermissionRequest>();
   private readonly grants = new Map<string, Set<string>>();
   private readonly timelineSeqs = new Map<string, number>();
@@ -413,8 +445,8 @@ export class WorkstreamAgentRunner {
   private readonly pendingBriefs = new Map<string, QueuedMessage>();
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
   readonly admission: AgentAdmission;
-  /** Turn keys already reported as stalled. */
-  private readonly stalled = new Set<string>();
+  /** Stalls already reported (turn key, `deliver:` or `approval:` key) and at which level. */
+  private readonly stallMarks = new Map<string, { agentId: string; phase: AgentStallPhase; level: 'warned' | 'escalated'; ageMs: number }>();
   private closed = false;
 
   constructor(private readonly deps: WorkstreamAgentRunnerDeps) {
@@ -547,6 +579,33 @@ export class WorkstreamAgentRunner {
   }
 
   /**
+   * Waiting on the person: a held approval, or an answer waiting for the agent's slot back. A parked
+   * agent keeps its process and writer fence but releases its admission slot (A2).
+   */
+  isParked(agentId: string): boolean {
+    return this.resuming.has(agentId) || [...this.held.values()].some((h) => h.record.agentId === agentId);
+  }
+
+  /**
+   * Whether the agent occupies an admission slot: a delivery or turn that is not parked, or a process
+   * whose timed-out `open` / `startTurn` left an unconfirmed exit (held until the OS confirms it).
+   */
+  private holdsSlot(agentId: string): boolean {
+    if (this.fencedHold.has(agentId)) return true;
+    return !this.isParked(agentId) && (this.delivering.has(agentId) || Boolean(this.runtimes.get(agentId)?.turnKey));
+  }
+
+  /** The stall the last sweep reported for this agent, if it is still going on. */
+  stallState(agentId: string): { phase: AgentStallPhase; minutes: number; escalated: boolean } | null {
+    let found: { phase: AgentStallPhase; level: 'warned' | 'escalated'; ageMs: number } | null = null;
+    for (const mark of this.stallMarks.values()) {
+      if (mark.agentId !== agentId || (found && found.level === 'escalated')) continue;
+      found = mark;
+    }
+    return found ? { phase: found.phase, minutes: Math.max(1, Math.round(found.ageMs / 60_000)), escalated: found.level === 'escalated' } : null;
+  }
+
+  /**
    * True while a process of this agent may still write: a runtime is registered (possibly with a
    * stop that could not be confirmed) or a host stop is in flight. Outcome checks wait for false (I4).
    */
@@ -633,7 +692,7 @@ export class WorkstreamAgentRunner {
     if (rt.stopping || this.runtimes.isStopInFlight(agentId) || this.holds.has(agentId) || this.closed || this.integrationHalt(workstreamId, agentId)) return fallback('stopping');
     const agent = this.deps.store.getAgent(workstreamId, agentId);
     if (!agent || agent.lastOutcomeUnknown) return fallback('turn_not_ready');
-    if (agent.waitingOn === 'permission' || [...this.held.values()].some((h) => h.record.agentId === agentId)) return fallback('permission_paused');
+    if (agent.waitingOn === 'permission' || this.isParked(agentId)) return fallback('permission_paused');
     if (agent.waitingOn === 'ask-user') return fallback('waiting_on_user');
     const target = resolveSteerTurn(rt, this.workerTimelines.get(agentId)?.activeTurn);
     if ('reason' in target) return fallback(target.reason);
@@ -707,8 +766,10 @@ export class WorkstreamAgentRunner {
   private async deliver(agentId: string): Promise<void> {
     if (this.audits.has(agentId)) await this.audits.get(agentId);
     if (this.closed || this.delivering.has(agentId) || this.runtimes.get(agentId)?.turnKey) return;
-    if (!this.queues.get(agentId)?.messages.length) return;
+    const pending = this.queues.get(agentId);
+    if (!pending?.messages.length) return;
     this.delivering.add(agentId);
+    this.deliveringSince.set(agentId, { since: this.now(), workstreamId: pending.workstreamId });
     let admitted = false;
     try {
       // Single-writer fence: a host stop in flight (dormancy, interrupt, archive) finishes first.
@@ -731,7 +792,7 @@ export class WorkstreamAgentRunner {
       if (!this.admission.admit({
         id: agentId, cliId: gated.cliId, priority: this.deps.turnPriority?.(gated),
         eligible: () => this.mayStart(agentId) && !this.runtimes.get(agentId)?.turnKey && !this.integrationHalt(workstreamId, agentId),
-        running: () => this.delivering.has(agentId) || Boolean(this.runtimes.get(agentId)?.turnKey),
+        running: () => this.holdsSlot(agentId),
         pump: () => this.pump(agentId),
       })) return;
       admitted = true;
@@ -754,6 +815,8 @@ export class WorkstreamAgentRunner {
       } catch (error) {
         // Nothing was handed to the provider yet, so the messages stay queued.
         const reason = error instanceof Error ? error.message : String(error);
+        // A timed-out open already stopped its process behind the exit fence (`startAgentProcess`).
+        if (error instanceof HostTimeoutError) this.onHostTimeout(workstreamId, agentId, error);
         const current = this.deps.store.getAgent(workstreamId, agentId);
         if (current && !current.lastOutcomeUnknown && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
           this.deps.store.updateAgent(workstreamId, agentId, { status: 'idle', pendingMessageCount: queue.messages.length, lastError: reason });
@@ -874,7 +937,12 @@ export class WorkstreamAgentRunner {
         return;
       }
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission });
+      // A startTurn that does not answer in time is unknown too: never re-sent.
+      const turnTimeout: { error: HostTimeoutError | null } = { error: null };
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission }, {
+        timeoutMs: this.deps.startTurnTimeoutMs ?? DEFAULT_AGENT_START_TURN_TIMEOUT_MS, label: latestAgent.cliId,
+        onTimeout: (error) => { turnTimeout.error = error; },
+      });
       settleMessages(delivery.status === 'unknown_acceptance' ? 'unknown' : delivery.status);
       settle?.(delivery.status !== 'not_accepted');
       if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
@@ -911,6 +979,7 @@ export class WorkstreamAgentRunner {
         await this.stopInstance(agentId, rt, 'delivery outcome unknown').catch((error) => {
           this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
         });
+        if (turnTimeout.error) this.onHostTimeout(workstreamId, agentId, turnTimeout.error);
       } else {
         if (this.queues.get(agentId) !== queue) return;
         queue.messages.unshift(...messages);
@@ -919,9 +988,32 @@ export class WorkstreamAgentRunner {
       this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery);
     } finally {
       this.delivering.delete(agentId);
+      this.deliveringSince.delete(agentId);
       this.release(this.deliverWaiters, agentId);
       if (admitted) this.admission.poke();
     }
+  }
+
+  /**
+   * `open` / `startTurn` timed out and its process was stopped behind the exit fence. An exit that
+   * could not be confirmed keeps the fence closed and the running slot held until the OS confirms it.
+   */
+  private onHostTimeout(workstreamId: string, agentId: string, error: HostTimeoutError): void {
+    const exitConfirmed = !this.runtimes.hasLiveWriter(agentId);
+    if (!exitConfirmed) this.fencedHold.add(agentId);
+    this.bumpTimeline(agentId, `${error.message}; ${exitConfirmed ? 'process stopped, exit confirmed' : 'process exit not confirmed: writer fence and running slot stay held'}`);
+    const agent = this.deps.store.getAgent(workstreamId, agentId);
+    if (!agent || this.deps.store.isWorkstreamReadOnly(workstreamId)) return;
+    try {
+      this.deps.onDeliveryTimeout?.(agent, { phase: error.phase, timeoutMs: error.timeoutMs, exitConfirmed });
+    } catch (listenerError) {
+      console.warn('[workstream] delivery timeout listener failed:', listenerError);
+    }
+  }
+
+  /** The OS confirmed the exit of a timed-out process: its running slot frees. */
+  private releaseFencedHold(agentId: string): void {
+    if (!this.runtimes.hasLiveWriter(agentId) && this.fencedHold.delete(agentId)) this.admission.poke();
   }
 
   private preamble(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy): string {
@@ -981,11 +1073,11 @@ export class WorkstreamAgentRunner {
   }
 
   private openRuntime(rt: AgentRuntime, workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, resumeSessionId: string | null): Promise<string> {
-    return rt.driver.open({
+    return withHostTimeout(rt.driver.open({
       cwd: agent.cwd, model: agent.model, effort: agent.effort, policy: rt.policy, permission: rt.permission, network: rt.network, executionScope: 'sandboxed-worker',
       developerInstructions: this.preamble(workstream, agent, policy),
       ...(resumeSessionId ? { resumeSessionId } : {}),
-    });
+    }), this.deps.openTimeoutMs ?? DEFAULT_AGENT_OPEN_TIMEOUT_MS, 'open', agent.cliId);
   }
 
   /**
@@ -1005,6 +1097,8 @@ export class WorkstreamAgentRunner {
       if (launchId && !this.deps.store.isWorkstreamReadOnly(workstream.id)) this.deps.outbox!.settle(launchId, outcome);
     };
     let started: Awaited<ReturnType<typeof startAgentProcess<AgentRuntime>>>;
+    // A hung CLI is not retried in a fresh conversation: that would drop the stored one on a hang.
+    let openTimedOut = false;
     try {
       started = await startAgentProcess<AgentRuntime>({
         resumeId,
@@ -1013,9 +1107,12 @@ export class WorkstreamAgentRunner {
           if (resume) resuming.add(rt);
           return rt;
         },
-        open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume),
+        open: (rt, resume) => this.openRuntime(rt, workstream, agent, policy, resume).catch((error: unknown) => {
+          if (error instanceof HostTimeoutError) openTimedOut = true;
+          throw error;
+        }),
         stop: (rt) => this.stopInstance(agent.id, rt, resuming.has(rt) ? 'resume failed' : 'open failed').then(() => undefined),
-        mayRetry: () => !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
+        mayRetry: () => !openTimedOut && !this.closed && !this.holds.has(agent.id) && !this.runtimes.has(agent.id),
         // Recorded before the fresh start, so a fresh start that also fails never loses why the resume failed.
         onResumeFailed: (reason) => {
           this.bumpTimeline(agent.id, `could not resume conversation ${resumeId} (${tail(reason, 160)}); starting a new one in a fresh process`);
@@ -1073,7 +1170,7 @@ export class WorkstreamAgentRunner {
       }).catch(error => console.warn('[workstream] turn audit failed:', error)).finally(() => this.audits.delete(agentId));
       this.audits.set(agentId, audit);
     }
-    this.stalled.delete(turnKey);
+    this.stallMarks.delete(turnKey);
     const failure = classifyTurnFailure(result);
     if (failure?.kind === 'usage-limit') {
       this.admission.noteLimit(agent.cliId, this.now() + usageLimitCooldownMs(failure), result.error ?? result.stopReason);
@@ -1101,33 +1198,57 @@ export class WorkstreamAgentRunner {
     }).catch(error => console.warn('[workstream] overlap check failed:', error));
   }
 
-  /** Reports each running turn once when it produced nothing for `stallWarningMs`; never stops it. */
+  /**
+   * Observability only (never stops anything): reports a running turn that produced nothing, a
+   * delivery that has not handed its turn over (opening the process, starting the turn), and an
+   * approval the person has not answered, once at `stallWarningMs` and once more at twice it.
+   */
   sweepStalled(): string[] {
     const limit = this.deps.stallWarningMs?.() ?? 0;
     const found: string[] = [];
     const live = new Set<string>();
-    for (const [agentId, rt] of this.runtimes.entries()) {
-      const turnKey = rt.turnKey;
-      if (!turnKey) continue;
-      live.add(turnKey);
-      if (!(limit > 0) || rt.stopping || this.stalled.has(turnKey) || !this.runtimes.isCurrent(agentId, rt)) continue;
-      const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
-      // Waiting for an approval is not a stall, and the clock restarts when it is answered.
-      if (!agent || agent.waitingOn || [...this.held.values()].some((h) => h.record.agentId === agentId)) {
-        rt.lastActivity = this.now();
-        continue;
-      }
-      const idleMs = this.now() - rt.lastActivity;
-      if (idleMs < limit) continue;
-      this.stalled.add(turnKey);
+    const now = this.now();
+    const report = (key: string, agentId: string, workstreamId: string, phase: AgentStallPhase, ageMs: number) => {
+      live.add(key);
+      if (!(limit > 0) || ageMs < limit) return;
+      const level = ageMs >= 2 * limit ? 'escalated' : 'warned';
+      const previous = this.stallMarks.get(key);
+      if (previous) previous.ageMs = ageMs;
+      if (previous && (previous.level === 'escalated' || previous.level === level)) return;
+      const agent = this.deps.store.getAgent(workstreamId, agentId);
+      if (!agent || agent.archived) return;
+      this.stallMarks.set(key, { agentId, phase, level, ageMs });
       found.push(agentId);
       try {
-        this.deps.onTurnStalled?.(agent, idleMs);
+        this.deps.onTurnStalled?.(agent, ageMs, { phase, escalated: level === 'escalated' });
       } catch (error) {
         console.warn('[workstream] stall listener failed:', error);
       }
+    };
+    for (const [agentId, { since, workstreamId }] of this.deliveringSince) {
+      // Once the turn key is set the turn clock below covers it.
+      if (this.runtimes.get(agentId)?.turnKey) continue;
+      report(`deliver:${agentId}:${since}`, agentId, workstreamId, 'delivering', now - since);
     }
-    for (const key of this.stalled) if (!live.has(key)) this.stalled.delete(key);
+    for (const [agentId, rt] of this.runtimes.entries()) {
+      if (rt.turnKey) live.add(rt.turnKey);
+      if (rt.stopping || !this.runtimes.isCurrent(agentId, rt)) continue;
+      let oldest: HeldRequest | null = null;
+      for (const held of this.held.values()) if (held.record.agentId === agentId && (!oldest || held.since < oldest.since)) oldest = held;
+      // Waiting for the person is not a stall of the turn: its clock restarts when the answer goes out.
+      if (oldest || this.resuming.has(agentId)) {
+        rt.lastActivity = now;
+        if (oldest) report(`approval:${oldest.record.id}`, agentId, rt.workstreamId, 'approval', now - oldest.since);
+        continue;
+      }
+      const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
+      if (!agent || agent.waitingOn) {
+        rt.lastActivity = now;
+        continue;
+      }
+      if (rt.turnKey) report(rt.turnKey, agentId, rt.workstreamId, 'turn', now - rt.lastActivity);
+    }
+    for (const key of this.stallMarks.keys()) if (!live.has(key)) this.stallMarks.delete(key);
     return found;
   }
 
@@ -1143,6 +1264,7 @@ export class WorkstreamAgentRunner {
   /** The OS confirmed the process gone: the writer slot of that runtime is free. */
   private onProcessExited(agentId: string, rt: AgentRuntime, hostStopped: boolean): void {
     this.release(this.turnWaiters, agentId);
+    this.releaseFencedHold(agentId);
     // Exited without a host stop or a transport notice: same as an unexpected exit.
     if (!hostStopped) this.onUnexpectedExitBookkeeping(agentId, rt, 'process exited');
   }
@@ -1429,8 +1551,10 @@ export class WorkstreamAgentRunner {
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
-      const onAbort = () => this.settle(record.id, 'decline', 'aborted', 'the turn ended before a decision');
-      this.held.set(record.id, { record, resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true, signal: request.signal, onAbort });
+      const onAbort = () => this.settleHeld(record.id, 'decline', 'aborted', 'the turn ended before a decision', false);
+      this.held.set(record.id, { record, since: this.now(), resolve, facts, toolInput: request.toolInput, personOnly: request.personOnly === true, signal: request.signal, onAbort });
+      // Parked: the process and its writer fence stay, but the running slot goes to someone else (A2).
+      this.admission.poke();
       this.recentRequests.set(record.id, record);
       while (this.recentRequests.size > MAX_RECENT_REQUESTS) this.recentRequests.delete(this.recentRequests.keys().next().value!);
       request.signal.addEventListener('abort', onAbort, { once: true });
@@ -1461,19 +1585,33 @@ export class WorkstreamAgentRunner {
 
   /** The person approved or denied a held request (right-side panel, or a chat grant already person-checked). */
   settle(requestId: string, decision: 'accept' | 'decline', via: string, reason?: string): boolean {
+    return this.settleHeld(requestId, decision, via, reason, true);
+  }
+
+  /**
+   * Settles one held request. `resume`: the turn carries on after the answer, so once the agent's
+   * last held request is answered the answer waits until admission gives the parked agent its slot
+   * back (ahead of every other waiter). Without `resume` (the turn ended, the process is stopping or
+   * the host shuts down) the answer goes out at once and no slot is taken.
+   */
+  private settleHeld(requestId: string, decision: 'accept' | 'decline', via: string, reason: string | undefined, resume: boolean): boolean {
     const held = this.held.get(requestId);
     if (!held) return false;
     const problem = decision === 'accept' ? this.settlementProblem(held) : null;
     if (problem) {
       // The ceiling dropped after the request was raised: an approval now would exceed it.
-      this.settle(requestId, 'decline', 'host', `Not allowed for Workstream sub-agents: ${problem}.`);
+      this.settleHeld(requestId, 'decline', 'host', `Not allowed for Workstream sub-agents: ${problem}.`, resume);
       return false;
     }
     this.held.delete(requestId);
     if (held.onAbort) held.signal?.removeEventListener('abort', held.onAbort);
-    held.resolve(decision === 'accept' ? { decision: 'accept' } : { decision: 'decline', ...(reason ? { reason } : {}) });
+    const response: AgentRuntimeResponse = decision === 'accept' ? { decision: 'accept' } : { decision: 'decline', ...(reason ? { reason } : {}) };
     const { workstreamId, agentId } = held.record;
-    if (![...this.held.values()].some((h) => h.record.agentId === agentId)) {
+    const stillHeld = [...this.held.values()].some((h) => h.record.agentId === agentId);
+    // With another request still waiting on the person the agent stays parked: answer this one now.
+    if (resume && !stillHeld) this.resumeParked(workstreamId, agentId, held, response);
+    else held.resolve(response);
+    if (!stillHeld) {
       const agent = this.deps.store.getAgent(workstreamId, agentId);
       if (agent?.waitingOn === 'permission' && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
         try {
@@ -1555,8 +1693,45 @@ export class WorkstreamAgentRunner {
 
   private declineHeld(agentId: string, reason: string): void {
     for (const held of [...this.held.values()]) {
-      if (held.record.agentId === agentId) this.settle(held.record.id, 'decline', 'host', reason);
+      if (held.record.agentId === agentId) this.settleHeld(held.record.id, 'decline', 'host', reason, false);
     }
+    // An answer still waiting for the slot is moot now: decline it and end the readmit (no slot taken).
+    this.admission.cancelReadmit(agentId);
+    this.flushResume(agentId, false);
+  }
+
+  /** The person answered a parked agent's last held request: it re-enters admission first (A2). */
+  private resumeParked(workstreamId: string, agentId: string, held: HeldRequest, response: AgentRuntimeResponse): void {
+    const list = this.resuming.get(agentId) ?? [];
+    list.push({ held, response });
+    this.resuming.set(agentId, list);
+    const rt = this.runtimes.get(agentId);
+    this.admission.readmit({
+      id: agentId,
+      cliId: this.deps.store.getAgent(workstreamId, agentId)?.cliId ?? '',
+      eligible: () => this.resuming.has(agentId) && !this.closed && Boolean(rt) && this.runtimes.isCurrent(agentId, rt!) && !rt!.stopping &&
+        (rt!.turnKey !== null || this.delivering.has(agentId)),
+      running: () => this.holdsSlot(agentId),
+    }, (admitted) => this.flushResume(agentId, admitted));
+  }
+
+  /** Hands the parked agent's answers to its CLI (admitted) or declines them (it stopped meanwhile). */
+  private flushResume(agentId: string, admitted: boolean): void {
+    const list = this.resuming.get(agentId);
+    if (!list) return;
+    this.resuming.delete(agentId);
+    for (const { held, response } of list) {
+      if (!admitted) {
+        held.resolve({ decision: 'decline', reason: 'the agent stopped before it could resume' });
+        continue;
+      }
+      // The ceiling may have dropped while the agent waited for its slot.
+      const problem = 'decision' in response && response.decision === 'accept' ? this.settlementProblem(held) : null;
+      if (problem) this.bumpTimeline(agentId, `permission ${held.record.id} declined on resume: ${problem}`);
+      held.resolve(problem ? { decision: 'decline', reason: `Not allowed for Workstream sub-agents: ${problem}.` } : response);
+    }
+    if (admitted) this.bumpTimeline(agentId, 'resumed after the approval (running slot taken back)');
+    else this.admission.poke();
   }
 
   // Lifecycle ------------------------------------------------------------------------------------
@@ -1574,7 +1749,11 @@ export class WorkstreamAgentRunner {
    */
   private async stopInstance(agentId: string, expected: AgentRuntime | null, reason: string): Promise<{ midTurn: boolean }> {
     if (this.runtimes.isStopInFlight(agentId)) {
-      await this.runtimes.stop(agentId);
+      try {
+        await this.runtimes.stop(agentId);
+      } finally {
+        this.releaseFencedHold(agentId);
+      }
       return { midTurn: false };
     }
     const rt = this.runtimes.get(agentId);
@@ -1593,6 +1772,7 @@ export class WorkstreamAgentRunner {
     } finally {
       // Waiters learn the outcome now, also when the stop is refused as `stop_unconfirmed`.
       this.release(this.turnWaiters, agentId);
+      this.releaseFencedHold(agentId);
     }
     return { midTurn };
   }
@@ -1749,7 +1929,7 @@ export class WorkstreamAgentRunner {
       if (!this.runtimes.isCurrent(agentId, rt) || rt.stopping) continue;
       const idleMs = overrideIdleMs ?? this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0;
       if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0 || this.holds.has(agentId)) continue;
-      if ([...this.held.values()].some((h) => h.record.agentId === agentId)) continue;
+      if (this.isParked(agentId)) continue;
       if (this.now() - rt.lastActivity < idleMs) continue;
       const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
       if (!agent?.providerSessionId) continue;
@@ -1773,13 +1953,20 @@ export class WorkstreamAgentRunner {
   async close(): Promise<void> {
     this.closed = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
-    for (const held of [...this.held.values()]) this.settle(held.record.id, 'decline', 'host', 'host shutting down');
+    for (const held of [...this.held.values()]) this.settleHeld(held.record.id, 'decline', 'host', 'host shutting down', false);
+    for (const agentId of [...this.resuming.keys()]) {
+      this.admission.cancelReadmit(agentId);
+      this.flushResume(agentId, false);
+    }
     // Keep queue identity until any in-flight pre-send cancellation has settled.
     const [, { released, unconfirmed }] = await Promise.all([
       Promise.all(this.audits.values()),
       this.runtimes.closeAll((agentId) => this.deps.revokeCredentials(agentId)),
     ]);
-    for (const [agentId] of released) this.release(this.turnWaiters, agentId);
+    for (const [agentId] of released) {
+      this.release(this.turnWaiters, agentId);
+      this.fencedHold.delete(agentId);
+    }
     // Never clear the table on a failed shutdown: what is left may still be writing.
     if (unconfirmed.length) {
       throw new WorkstreamError('operation_rejected', `关闭时无法确认 ${unconfirmed.length} 个子 Agent 进程已退出：${unconfirmed.join(', ')}；写入栅栏保持关闭，请先在系统进程管理器中人工确认并结束残留进程后再继续。`, { reason: 'stop_unconfirmed', agentIds: unconfirmed });
@@ -1835,7 +2022,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- Scheduling is the host\'s job: it caps how many sub-agent turns run at once (overall and per CLI) and pauses a CLI that reported a usage limit. Extra agents stay pending and start on their own, urgent / high priority tasks first; ListAgents shows `queuedFor` and `capacity`. Do not re-send or re-spawn because an agent is pending.',
     '- Task order: CreateTask / UpdateTask take `blockedBy` (task ids that must be done first) and `priority` (urgent | high | normal | low). A blocked task cannot be dispatched; you are woken with `[unblocked]` once its prerequisites are done, or `[blocked]` when one was canceled.',
-    '- Host notices that wake you: `[silent]` / `[failed]` (a sub-agent turn ended without a report, or with an error), `[exited]` (outcome unknown), `[stalled]` (a running turn produced nothing for a while: read its transcript before interrupting) and `[overlap]` (two writers changed the same files: settle who owns them before merging).',
+    '- Host notices that wake you: `[silent]` / `[failed]` (a sub-agent turn ended without a report, or with an error), `[exited]` (outcome unknown), `[stalled]` (a running turn produced nothing for a while, or a delivery did not hand its turn over: read its transcript before interrupting; the host never stops it), `[waiting-approval]` (a sub-agent has waited long for an approval only the person can give: remind the person, you cannot answer it) and `[overlap]` (two writers changed the same files: settle who owns them before merging).',
     '- When you coordinate several nested Swarms at once, pass `swarmId` to swarm / post_message / read_board / board_wait.',
     '- Git delivery (D7.1) follows the person\'s delivery ceiling for this Workstream (keep-changes for Workstreams saved before it existed). The host never merges into the main checkout, never verifies or reviews for you, and pushes only through GitPush within the allowed remotes and branches. Under keep-changes agents leave their changes in their own worktree and branch and the person reviews and merges them in the Changes / Worktrees tabs. With local-commit or higher, task agents commit with GitCommit; you compare branches with GitMergePreview(sources) and integrate them with GitMerge(prepare → merge one source at a time) in a host-owned aha/integration/<id> worktree. On a conflict, SpawnAgent(integration=true) a temporary agent to resolve it, ArchiveAgent it, then GitMerge(continue, resolvedFiles) or abort. finalize (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target; GitCleanup removes finished worktrees only when proven safe. A paused or person-taken-over integration waits for the person. Ask a reviewer agent for a review only when the person wants one.',
     ...setupNotesSection(opts.setupNotes),

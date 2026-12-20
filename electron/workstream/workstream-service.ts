@@ -26,6 +26,7 @@ import {
   resolveAgentTier,
   WorkstreamAgentRunner,
   type AgentOutcomeMeasurement,
+  type AgentStallInfo,
   type PendingPermissionRequest,
   type WorkstreamDriverLauncher,
   type WorktreeFactory,
@@ -122,6 +123,9 @@ export interface WorkstreamServiceDeps {
   overlaps?: FileOverlapTracker;
   /** How long a running sub-agent turn may stay silent before the Orchestrator is told (0: never). */
   stallWarningMs?: () => number;
+  /** Host-side bounds on a sub-agent's `open` / `startTurn` (defaults 120s / 60s; tests shorten them). */
+  agentOpenTimeoutMs?: number;
+  agentStartTurnTimeoutMs?: number;
   /** The Orchestrator conversations, for idle context maintenance (W3a); late-bound, null until wired. */
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
@@ -217,6 +221,20 @@ function spaceResult(result: SharedDocWriteResult): SharedSpaceDocument {
 }
 
 /** Public view of an agent: the one-time `ackToken` never leaves the host this way. */
+/** The host notice for one stall the runner reported (warning, or the louder 2x one); never a forced stop. */
+function describeStall(agent: WorkstreamAgent, ageMs: number, info?: AgentStallInfo): string {
+  const who = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}${info?.escalated ? '（升级：已超过提醒阈值 2 倍）' : ''}`;
+  const minutes = Math.max(1, Math.round(ageMs / 60_000));
+  switch (info?.phase) {
+    case 'delivering':
+      return `[stalled] ${who} 的消息投递（启动进程 / 开启回合）已持续 ${minutes} 分钟仍未完成，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+    case 'approval':
+      return `[waiting-approval] ${who} 已等待人审批 ${minutes} 分钟（进程保持，运行名额已让给其他 Agent），宿主不会代答也不会中断它。请在主对话里提醒人到权限面板处理，其余工作照常推进。`;
+    default:
+      return `[stalled] ${who} 的回合已 ${minutes} 分钟没有任何输出，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+  }
+}
+
 export function workstreamAgentView(agent: WorkstreamAgent, pendingPermissions: PendingPermissionRequest[] = []): Record<string, unknown> {
   const { outcomeInspection, ...rest } = agent;
   return {
@@ -301,8 +319,21 @@ export class WorkstreamService {
       ...(deps.admission ? { admission: deps.admission } : {}),
       ...(deps.overlaps ? { overlaps: deps.overlaps } : {}),
       ...(deps.stallWarningMs ? { stallWarningMs: deps.stallWarningMs } : {}),
+      ...(deps.agentOpenTimeoutMs !== undefined ? { openTimeoutMs: deps.agentOpenTimeoutMs } : {}),
+      ...(deps.agentStartTurnTimeoutMs !== undefined ? { startTurnTimeoutMs: deps.agentStartTurnTimeoutMs } : {}),
       turnPriority: (agent) => taskPriorityRank(agent.taskId ? this.tasks.readTask(agent.workstreamId, agent.taskId) : null),
-      onTurnStalled: (agent, idleMs) => this.hostNotice(agent, `[stalled] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 的回合已 ${Math.round(idleMs / 60_000)} 分钟没有任何输出，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`),
+      onTurnStalled: (agent, idleMs, info) => this.hostNotice(agent, describeStall(agent, idleMs, info)),
+      onDeliveryTimeout: (agent, { phase, timeoutMs, exitConfirmed }) => {
+        if (this.closed || this.store.isWorkstreamReadOnly(agent.workstreamId)) return;
+        const who = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}`;
+        const outcome = phase === 'open' ? '消息仍在排队，可重新发送或稍后重试' : '本轮结果未知，宿主不会重发';
+        const fence = exitConfirmed ? '进程已停止并确认退出' : '进程退出尚未确认：写入栅栏与运行名额保持占用，请人在系统进程管理器中确认并结束残留进程';
+        // Board only: the Orchestrator is woken once by the delivery failure / unknown-outcome notice itself.
+        this.store.appendBoardEvent(agent.workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+          summary: `[stalled] ${who} 的 ${agent.cliId} ${phase} 超过 ${Math.round(timeoutMs / 1000)} 秒没有返回，宿主已按超时处理：${fence}；${outcome}。`,
+        });
+      },
       onFileOverlap: (agent, overlaps) => this.hostNotice(agent, describeOverlap(`@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}`, overlaps)),
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
@@ -941,7 +972,14 @@ export class WorkstreamService {
     return {
       agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true }).map((a) => {
         const block = this.runner.admission.waitReason(a.id);
-        return { ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)), ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}) };
+        const stall = this.runner.stallState(a.id);
+        return {
+          ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)),
+          // Parked: waiting on the person with its running slot released (not counted in capacity.running).
+          ...(this.runner.isParked(a.id) ? { parked: true, runState: '等待审批（已让出运行名额）' } : {}),
+          ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}),
+          ...(stall ? { stall } : {}),
+        };
       }),
       capacity: {
         maxRunning: capacity.limits.maxRunning, maxRunningPerCli: capacity.limits.maxRunningPerCli,
@@ -2281,6 +2319,26 @@ export class WorkstreamService {
     if (this.space instanceof LocalSharedSpaceProvider) this.space.removeBodies(ws.id);
     return { deleted: true as const, activeWorkstreamId, keptWorktrees: [...kept] };
   }
+  /**
+   * Observability only: Orchestrator system wakes in flight for at least `limitMs` (the delivery has a
+   * host bound; what remains stuck is overflow saving or the durable claim). Recorded on the board once,
+   * and once more at twice the limit; nothing is cancelled or re-sent.
+   */
+  sweepStalledWakes(limitMs: number): string[] {
+    if (this.closed) return [];
+    const found: string[] = [];
+    for (const stall of this.wakeQueue.sweepInFlight(limitMs)) {
+      const ws = this.store.getWorkstream(stall.key);
+      if (!ws || this.store.isWorkstreamReadOnly(ws.id)) continue;
+      found.push(ws.id);
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+        summary: `[stalled] 给 Orchestrator 的系统唤醒已 ${Math.max(1, Math.round(stall.ageMs / 60_000))} 分钟没有完成投递${stall.escalated ? '（超过提醒阈值 2 倍）' : ''}，之后的系统唤醒都在排队。宿主不会重发或强制中断；请人查看 Orchestrator 会话状态。`,
+      });
+    }
+    return found;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;

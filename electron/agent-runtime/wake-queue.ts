@@ -69,10 +69,23 @@ export function wakeBatchOverflowKey(batch: readonly WakeEvent[]): string {
 /** Bounded backoff for failed overflow persistence; after the last delay the queue waits for the next trigger. */
 export const DEFAULT_WAKE_OVERFLOW_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000];
 
+/** How long one `target.deliver` may stay unanswered before it is settled as an unknown outcome. */
+export const DEFAULT_WAKE_DELIVER_TIMEOUT_MS = 90_000;
+
+/** A wake batch in flight for longer than the stall limit (reported once per level). */
+export interface WakeInFlightStall {
+  key: string;
+  ageMs: number;
+  /** In flight for at least twice the limit. */
+  escalated: boolean;
+}
+
 interface QueueState {
   events: WakeEvent[];
   timer: ReturnType<typeof setTimeout> | null;
   inFlight: WakeEvent[] | null;
+  /** When the batch in flight was taken off the queue (stall sweep). */
+  inFlightAt: number;
   retryTimer: ReturnType<typeof setTimeout> | null;
   overflowFailures: number;
   /** An idle signal arrived while a delivery was in flight (its turn may have ended before the outcome was recorded). */
@@ -300,6 +313,9 @@ export interface SystemWakeQueueOptions {
   /** Delays between automatic retries after the overflow document could not be saved (default 2s, 4s, 8s). */
   overflowBackoffMs?: readonly number[];
   journal?: WakeJournal;
+  /** Host-side bound on one `target.deliver` (default 90s; 0 = none). A timeout settles as `unknown_acceptance`. */
+  deliverTimeoutMs?: number;
+  now?: () => number;
 }
 
 /**
@@ -314,6 +330,8 @@ export class SystemWakeQueue {
   private readonly queues = new Map<string, QueueState>();
   private readonly resolvers = new Set<WakeTargetResolver>();
   private readonly revivers = new Set<WakeReviver>();
+  /** In-flight batches already reported by `sweepInFlight` (`key@inFlightAt` -> level). */
+  private readonly inFlightMarks = new Map<string, 'warned' | 'escalated'>();
   private closed = false;
   private journal: WakeJournal | null;
 
@@ -396,7 +414,7 @@ export class SystemWakeQueue {
   private state(key: string): QueueState {
     let state = this.queues.get(key);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null, retryTimer: null, overflowFailures: 0, idleDuringDelivery: false };
+      state = { events: [], timer: null, inFlight: null, inFlightAt: 0, retryTimer: null, overflowFailures: 0, idleDuringDelivery: false };
       this.queues.set(key, state);
     }
     return state;
@@ -420,6 +438,57 @@ export class SystemWakeQueue {
   isInFlight(key: string): boolean {
     return Boolean(this.queues.get(key)?.inFlight);
   }
+
+  private now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  /**
+   * Observability only: batches in flight for at least `limitMs` (overflow saving, the journal claim or
+   * the delivery itself has not returned). Each is reported once, and once more at twice the limit,
+   * with a diagnostic log line. Nothing is cancelled or re-sent here.
+   */
+  sweepInFlight(limitMs: number): WakeInFlightStall[] {
+    const found: WakeInFlightStall[] = [];
+    const live = new Set<string>();
+    const now = this.now();
+    for (const [key, state] of this.queues) {
+      if (!state.inFlight) continue;
+      const mark = `${key}@${state.inFlightAt}`;
+      live.add(mark);
+      const ageMs = now - state.inFlightAt;
+      if (!(limitMs > 0) || ageMs < limitMs) continue;
+      const level = ageMs >= 2 * limitMs ? 'escalated' : 'warned';
+      const previous = this.inFlightMarks.get(mark);
+      if (previous === 'escalated' || previous === level) continue;
+      this.inFlightMarks.set(mark, level);
+      console.warn(`[wake] delivery to ${key} has been in flight for ${Math.round(ageMs / 1000)}s (${state.inFlight.length} event(s))${level === 'escalated' ? ', over twice the stall limit' : ''}`);
+      found.push({ key, ageMs, escalated: level === 'escalated' });
+    }
+    for (const mark of this.inFlightMarks.keys()) if (!live.has(mark)) this.inFlightMarks.delete(mark);
+    return found;
+  }
+
+  /**
+   * Calls the target with a host-side bound. A delivery that does not return in time may already have
+   * started the turn, so it is `unknown_acceptance` (same as a crash between claim and settle); its
+   * late answer is ignored and nothing is re-sent.
+   */
+  private deliverBounded(key: string, target: WakeTarget, prompt: string, batch: readonly WakeEvent[]): Promise<WakeDeliveryResult> {
+    const started = target.deliver(prompt, batch);
+    const timeoutMs = this.opts.deliverTimeoutMs ?? DEFAULT_WAKE_DELIVER_TIMEOUT_MS;
+    if (!(timeoutMs > 0)) return started;
+    return new Promise<WakeDeliveryResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        console.warn(`[wake] delivery to ${key} timed out after ${timeoutMs}ms; settled as unknown, not re-sent`);
+        resolve({ status: 'unknown_acceptance', reason: `wake_deliver_timeout: the target did not answer within ${Math.round(timeoutMs / 1000)}s` });
+      }, timeoutMs);
+      timer.unref?.();
+      // A late answer (or failure) after the timeout is ignored: settling twice is a no-op.
+      started.then((result) => { clearTimeout(timer); resolve(result); }, (error) => { clearTimeout(timer); reject(error); });
+    });
+  }
+
 
   /** P0 flushes now; otherwise one window timer per target (not reset by later events). */
   private schedule(key: string): void {
@@ -497,6 +566,7 @@ export class SystemWakeQueue {
     const batch = ordered.slice(0, MAX_WAKE_EVENTS);
     state.events = ordered.slice(MAX_WAKE_EVENTS);
     state.inFlight = batch;
+    state.inFlightAt = this.now();
     const { scope, title } = target;
     const maxBatchBytes = Math.max(256, target.maxBatchBytes ?? this.opts.maxBatchBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES);
     const maxEventBytes = Math.max(256, target.maxEventBytes ?? this.opts.maxEventBytes ?? DEFAULT_WAKE_EVENT_MAX_BYTES);
@@ -577,7 +647,7 @@ export class SystemWakeQueue {
     let delivery: WakeDeliveryResult;
     state.idleDuringDelivery = false;
     try {
-      delivery = await target.deliver(prompt, batch);
+      delivery = await this.deliverBounded(key, target, prompt, batch);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       delivery = (error as { status?: unknown } | null)?.status === 'not_accepted'

@@ -663,3 +663,63 @@ test('members share the turn admission: over the cap they wait, a usage limit co
   service.postMessage({ swarmId: swarm.id, role: 'user', name: 'user', memberId: null }, { text: '@one please retry' });
   await waitFor(() => store.findMember(swarm.id, 'one').turnCount === 2);
 });
+
+test('A2: a member waiting on the person releases its running slot and takes it back ahead of the queue once answered', async (t) => {
+  const { AgentAdmission } = await import('../dist-electron/agent-runtime/admission.js');
+  const { repo } = makeRepo(t, { 'a.txt': 'a\n' });
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const order = [];
+  const results = {};
+  let answer = null;
+  let releaseBusy;
+  const busyHold = new Promise((resolve) => { releaseBusy = resolve; });
+  let drivers = [];
+  const made = await makeSwarm(t, {
+    repo,
+    extra: {
+      admission,
+      onMemberRequest: () => new Promise((resolve) => { answer = resolve; }),
+    },
+    behaviors: {
+      asker: async ({ spec, cwd }) => {
+        const driver = drivers.find((d) => d.spec === spec);
+        results.asker = await spec.events.onRequest(driver.latestTurnKey, {
+          kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'deploy now', command: 'deploy now',
+          personOnly: true, cwd, signal: new AbortController().signal,
+        });
+        order.push('asker');
+        return 'asked';
+      },
+      busy: async () => { order.push('busy'); await busyHold; return 'busy done'; },
+      later: async () => { order.push('later'); return 'later done'; },
+    },
+  });
+  drivers = made.drivers;
+  const { service, store } = made;
+  const swarm = await service.createSwarm({ title: 'park', objective: 'approvals', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  await service.addMember(coordinator, { name: 'asker', cli: 'codex', readOnly: true, brief: 'ask' });
+  const asker = store.findMember(swarm.id, 'asker');
+  await waitFor(() => answer !== null, { label: 'request reached the person' });
+  await waitFor(() => admission.snapshot().running === 0, { label: 'parked member released its slot' });
+  assert.equal(service.isMemberParked(asker.id), true);
+  assert.equal(store.getMember(asker.id).state, 'working', 'the process and turn stay alive');
+
+  await service.addMember(coordinator, { name: 'busy', cli: 'claude', readOnly: true, brief: 'work' });
+  await waitFor(() => order.includes('busy'), { label: 'another member runs meanwhile' });
+  await service.addMember(coordinator, { name: 'later', cli: 'codex', readOnly: true, brief: 'later' });
+  const later = store.findMember(swarm.id, 'later');
+  await waitFor(() => admission.waitReason(later.id) === 'capacity', { label: 'later queued' });
+
+  answer({ decision: 'accept' });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(results.asker, undefined, 'the answer waits for a slot');
+  assert.equal(admission.waitReason(asker.id), 'capacity');
+
+  releaseBusy();
+  await waitFor(() => order.includes('later'), { label: 'everyone ran' });
+  assert.deepEqual(results.asker, { decision: 'accept' });
+  assert.ok(order.indexOf('asker') < order.indexOf('later'), `the parked member resumes first: ${order.join(',')}`);
+  await waitFor(() => admission.snapshot().running === 0 && admission.snapshot().waiting.length === 0, { label: 'no slot leaked' });
+  assert.equal(service.isMemberParked(asker.id), false);
+});

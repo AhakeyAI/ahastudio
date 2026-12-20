@@ -92,6 +92,7 @@ export class WorkstreamWakeQueue extends SystemWakeQueue {
   constructor(deps: WorkstreamWakeQueueDeps) {
     super({
       windowMs: deps.windowMs, maxBatchBytes: deps.maxBatchBytes, maxEventBytes: deps.maxEventBytes, overflowBackoffMs: deps.overflowBackoffMs,
+      deliverTimeoutMs: deps.deliverTimeoutMs, now: deps.now,
     });
     this.addResolver(workstreamWakeResolver(deps));
   }

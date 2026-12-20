@@ -546,7 +546,8 @@ test('wake queue: P0 flushes at once, P1 coalesces in the 2 s window, one wake i
   // unknown_acceptance: consumed, Orchestrator flagged, never re-sent, later wakes suspended.
   next = () => Promise.resolve({ status: 'unknown_acceptance', reason: 'timeout after send' });
   queue.notifySessionIdle('ws');
-  await waitFor(() => deliveries.length === 6, { label: 'unknown' });
+  // The delivery is recorded when the target is called; wait for its outcome to be settled.
+  await waitFor(() => deliveries.length === 6 && marked.length === 1, { label: 'unknown' });
   assert.deepEqual(kept, ['x'], 'the cursor is committed so it is never re-sent (I4)');
   assert.equal(queue.pending('ws').length, 0);
   assert.equal(marked.length, 1);
@@ -2024,4 +2025,80 @@ test('A6: wake overflow is written only to an idle target, under one determinist
   assert.equal(docs.find((d) => d.path === link(wakes[0])).version, 1, 'identical bytes are not rewritten');
   const saved = await service.space.getDoc(ws.id, link(wakes[0]));
   assert.match(saved.content.toString('utf8'), /LONG_Z+_END/);
+});
+
+test('A5: a wake delivery that never answers settles as unknown after the host timeout, is never re-sent, and later wakes flow again', async (t) => {
+  let suspended = false;
+  const marked = [];
+  const deliveries = [];
+  let next = () => new Promise(() => {});
+  const queue = new WorkstreamWakeQueue({
+    windowMs: 10,
+    deliverTimeoutMs: 80,
+    store: {
+      isWakeSuspended: () => suspended,
+      markAgentOutcomeUnknown: (_ws, id, reason) => { suspended = true; marked.push({ id, reason }); },
+      getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+    },
+    isBusy: () => false,
+    deliverWake: async (_ws, prompt) => {
+      deliveries.push(prompt);
+      return next();
+    },
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'first wake' });
+  await waitFor(() => deliveries.length === 1, { timeoutMs: 1_000, label: 'first delivery' });
+  assert.equal(queue.isInFlight('ws'), true);
+  await waitFor(() => marked.length === 1, { timeoutMs: 2_000, label: 'timeout settled as unknown' });
+  assert.equal(marked[0].id, 'orch');
+  assert.match(marked[0].reason, /wake_deliver_timeout/);
+  assert.equal(queue.isInFlight('ws'), false, 'the in-flight slot is released');
+  assert.deepEqual(queue.pending('ws'), [], 'the batch is consumed, not put back');
+
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'second wake' });
+  await delay(150);
+  assert.equal(deliveries.length, 1, 'nothing is re-sent while the outcome is unknown');
+  assert.deepEqual(queue.pending('ws').map((e) => e.text), ['second wake']);
+
+  // The person clears the unknown outcome: the next wake goes out normally, without the first batch.
+  suspended = false;
+  next = async () => ({ status: 'accepted' });
+  queue.notifySessionIdle('ws');
+  await waitFor(() => deliveries.length === 2, { timeoutMs: 1_000, label: 'next wake delivered' });
+  assert.match(deliveries[1], /second wake/);
+  assert.doesNotMatch(deliveries[1], /first wake/);
+  await waitFor(() => !queue.isInFlight('ws'), { timeoutMs: 1_000 });
+  assert.deepEqual(queue.pending('ws'), []);
+});
+
+test('C1: sweepInFlight reports a stuck wake once at the limit and once at twice it, without cancelling it', async (t) => {
+  let clock = 1_000_000;
+  let release;
+  const queue = new WorkstreamWakeQueue({
+    windowMs: 10,
+    deliverTimeoutMs: 0,
+    now: () => clock,
+    store: {
+      isWakeSuspended: () => false,
+      markAgentOutcomeUnknown: () => {},
+      getWorkstream: () => ({ title: 'T', orchestratorAgentId: 'orch' }),
+    },
+    isBusy: () => false,
+    deliverWake: () => new Promise((resolve) => { release = resolve; }),
+  });
+  t.after(() => queue.close());
+  queue.enqueue('ws', { priority: 'P0', kind: 'notice', text: 'stuck' });
+  await waitFor(() => queue.isInFlight('ws') && release, { timeoutMs: 1_000 });
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
+  clock += 61_000;
+  assert.deepEqual(queue.sweepInFlight(60_000), [{ key: 'ws', ageMs: 61_000, escalated: false }]);
+  assert.deepEqual(queue.sweepInFlight(60_000), [], 'once per level');
+  clock += 60_000;
+  assert.deepEqual(queue.sweepInFlight(60_000), [{ key: 'ws', ageMs: 121_000, escalated: true }]);
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
+  assert.equal(queue.isInFlight('ws'), true, 'observability only: still in flight');
+  release({ status: 'accepted' });
+  await waitFor(() => !queue.isInFlight('ws'), { timeoutMs: 1_000 });
+  assert.deepEqual(queue.sweepInFlight(60_000), []);
 });

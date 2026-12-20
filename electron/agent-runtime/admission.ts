@@ -13,6 +13,10 @@ export interface AdmissionLimits {
 
 export const DEFAULT_ADMISSION_LIMITS: AdmissionLimits = { maxRunning: 4, maxRunningPerCli: 2 };
 export const DEFAULT_TASK_PRIORITY = 2;
+/** A waiter gains one priority step for every this long it has waited (never past urgent). */
+export const DEFAULT_ADMISSION_AGING_MS = 5 * 60_000;
+/** A parked agent taking its slot back after the person answered: ahead of every aged or urgent waiter. */
+export const PARKED_RESUME_PRIORITY = -1;
 
 export type AdmissionBlock = 'capacity' | 'cli-capacity' | 'cooldown' | 'queue';
 
@@ -27,7 +31,12 @@ export interface AdmissionRequest {
   running: () => boolean;
   /** Re-enters the owner's dispatch path, which calls `admit` again. */
   pump: () => void;
+  /** The table forgot this waiter without admitting it (no longer eligible, `forget`, `close`). */
+  onDropped?: () => void;
 }
+
+/** A parked agent's slot request: it is mid-turn already, so the table pumps it itself. */
+export type ReadmitRequest = Pick<AdmissionRequest, 'id' | 'cliId' | 'eligible' | 'running'>;
 
 interface Waiter extends AdmissionRequest {
   priority: number;
@@ -59,14 +68,41 @@ export class AgentAdmission {
   private readonly active = new Map<string, { cliId: string; running: () => boolean }>();
   private readonly waiting = new Map<string, Waiter>();
   private readonly cooldowns = new Map<string, AdmissionCooldown>();
+  /** Parked agents waiting for their slot back, and who to tell the outcome. */
+  private readonly readmits = new Map<string, Array<(admitted: boolean) => void>>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private scheduled = false;
   private closed = false;
 
-  constructor(private readonly opts: { limits?: () => AdmissionLimits; now?: () => number } = {}) {}
+  constructor(private readonly opts: { limits?: () => AdmissionLimits; now?: () => number; agingMs?: number } = {}) {}
 
   private now(): number {
     return this.opts.now?.() ?? Date.now();
+  }
+
+  /** Priority after aging: one step better per `agingMs` waited, never better than urgent (0). */
+  private effective(priority: number, since: number): number {
+    const aging = this.opts.agingMs ?? DEFAULT_ADMISSION_AGING_MS;
+    if (priority <= 0 || !(aging > 0)) return priority;
+    return Math.max(0, priority - Math.floor(Math.max(0, this.now() - since) / aging));
+  }
+
+  private drop(waiter: Waiter): void {
+    if (this.waiting.get(waiter.id) === waiter) this.waiting.delete(waiter.id);
+    try {
+      waiter.onDropped?.();
+    } catch (error) {
+      console.warn('[admission] drop listener failed:', error);
+    }
+  }
+
+  private stillEligible(waiter: Pick<AdmissionRequest, 'eligible'>): boolean {
+    try {
+      return waiter.eligible();
+    } catch (error) {
+      console.warn('[admission] eligibility check failed:', error);
+      return false;
+    }
   }
 
   limits(): AdmissionLimits {
@@ -102,14 +138,17 @@ export class AgentAdmission {
     const priority = request.priority ?? DEFAULT_TASK_PRIORITY;
     const known = this.waiting.get(request.id);
     const since = known?.since ?? this.now();
+    const mine = this.effective(priority, since);
     let block = this.blockFor(request.cliId, request.id);
     if (!block) {
-      for (const other of this.waiting.values()) {
+      for (const other of [...this.waiting.values()]) {
         if (other.id === request.id || other.pumped) continue;
-        const ahead = other.priority < priority || (other.priority === priority && other.since < since);
+        const theirs = this.effective(other.priority, other.since);
+        const ahead = theirs < mine || (theirs === mine && other.since < since);
         if (!ahead || this.blockFor(other.cliId, other.id)) continue;
-        if (!other.eligible()) {
-          this.waiting.delete(other.id);
+        // One waiter whose check throws must not keep the others out.
+        if (!this.stillEligible(other)) {
+          this.drop(other);
           continue;
         }
         block = 'queue';
@@ -144,16 +183,14 @@ export class AgentAdmission {
   private notify(): void {
     if (this.closed) return;
     this.prune();
-    const order = [...this.waiting.values()].sort((a, b) => a.priority - b.priority || a.since - b.since);
+    const order = [...this.waiting.values()]
+      .map((waiter) => ({ waiter, rank: this.effective(waiter.priority, waiter.since) }))
+      .sort((a, b) => a.rank - b.rank || a.waiter.since - b.waiter.since)
+      .map((entry) => entry.waiter);
     for (const waiter of order) {
-      let eligible = false;
-      try {
-        eligible = waiter.eligible();
-      } catch {
-        eligible = false;
-      }
-      if (!eligible) {
-        this.waiting.delete(waiter.id);
+      if (this.waiting.get(waiter.id) !== waiter) continue;
+      if (!this.stillEligible(waiter)) {
+        this.drop(waiter);
         continue;
       }
       if (this.blockFor(waiter.cliId, waiter.id)) continue;
@@ -165,6 +202,64 @@ export class AgentAdmission {
       }
     }
     this.armTimer();
+  }
+
+  /**
+   * A parked agent (mid-turn, waiting on the person, its slot released) wants its slot back before
+   * it carries on. It queues ahead of everyone (`PARKED_RESUME_PRIORITY`, never aged) and `done`
+   * learns the outcome exactly once: true when admitted (synchronously if a slot is free now), false
+   * when it stopped being eligible, was forgotten or cancelled, or the table closed.
+   */
+  readmit(request: ReadmitRequest, done: (admitted: boolean) => void): void {
+    const pending = this.readmits.get(request.id);
+    if (pending) {
+      pending.push(done);
+      return;
+    }
+    const listeners = [done];
+    this.readmits.set(request.id, listeners);
+    const finish = (admitted: boolean) => {
+      if (this.readmits.get(request.id) !== listeners) return;
+      this.readmits.delete(request.id);
+      for (const listener of listeners) {
+        try {
+          listener(admitted);
+        } catch (error) {
+          console.warn('[admission] readmit listener failed:', error);
+        }
+      }
+    };
+    const attempt = () => {
+      if (this.readmits.get(request.id) !== listeners) return;
+      if (!this.stillEligible(request)) {
+        if (this.waiting.get(request.id)?.pump === attempt) this.waiting.delete(request.id);
+        finish(false);
+        return;
+      }
+      if (this.admit({ ...request, priority: PARKED_RESUME_PRIORITY, pump: attempt, onDropped: () => finish(false) })) finish(true);
+    };
+    attempt();
+  }
+
+  /** The parked agent stopped (interrupt, archive, exit): its pending readmit ends as not admitted. */
+  cancelReadmit(id: string): void {
+    const listeners = this.readmits.get(id);
+    if (!listeners) return;
+    const waiter = this.waiting.get(id);
+    if (waiter?.priority === PARKED_RESUME_PRIORITY) this.waiting.delete(id);
+    this.readmits.delete(id);
+    for (const listener of listeners) {
+      try {
+        listener(false);
+      } catch (error) {
+        console.warn('[admission] readmit listener failed:', error);
+      }
+    }
+  }
+
+  /** Whether a parked agent is still waiting for its slot back. */
+  isReadmitting(id: string): boolean {
+    return this.readmits.has(id);
   }
 
   /** Why the agent is waiting for a turn, or null when it is not held back here. */
@@ -222,7 +317,9 @@ export class AgentAdmission {
   }
 
   forget(id: string): void {
-    this.waiting.delete(id);
+    const waiter = this.waiting.get(id);
+    if (waiter) this.drop(waiter);
+    this.cancelReadmit(id);
     if (this.active.delete(id)) this.poke();
   }
 
@@ -231,8 +328,11 @@ export class AgentAdmission {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.active.clear();
+    const waiters = [...this.waiting.values()];
     this.waiting.clear();
     this.cooldowns.clear();
+    for (const waiter of waiters) this.drop(waiter);
+    for (const id of [...this.readmits.keys()]) this.cancelReadmit(id);
   }
 }
 

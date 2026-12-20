@@ -9,7 +9,7 @@ import { AgentAdmission } from '../dist-electron/agent-runtime/admission.js';
 import { classifyTurnFailure, usageLimitCooldownMs } from '../dist-electron/agent-runtime/turn-failure.js';
 import { FileOverlapTracker } from '../dist-electron/agent-runtime/file-overlap.js';
 import { dependencyFieldPatch, openBlockers, taskPriorityRank } from '../dist-electron/workstream/workstream-task-deps.js';
-import { delay, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+import { delay, FakeTaskDriver, makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 function gate() {
@@ -339,4 +339,305 @@ test('Workstream: deleting a blocker drops it from blockedBy and wakes [unblocke
   // D's remaining blocker closes normally.
   service.updateTaskReply(user, { taskId: c.id, status: 'done' });
   assert.match(notices().at(-1), new RegExp(`\\[unblocked\\] ${d.id}「D」的前置任务已全部完成`));
+});
+
+// Kernel batch 2: anti-stall and admission release ----------------------------------------------
+
+test('admission aging: a long-waiting low-priority waiter overtakes newer urgent arrivals', async () => {
+  let now = 0;
+  const running = new Set();
+  const pumped = [];
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }), now: () => now, agingMs: 1_000 });
+  const request = (id, priority) => ({ id, cliId: 'codex', priority, eligible: () => true, running: () => running.has(id), pump: () => pumped.push(id) });
+  const start = (id, priority) => {
+    const ok = admission.admit(request(id, priority));
+    if (ok) running.add(id);
+    return ok;
+  };
+  assert.equal(start('busy', 2), true);
+  assert.equal(start('low', 3), false);
+  now += 1_500;
+  assert.equal(start('hot', 0), false, 'a fresh urgent arrival is ahead while the low one has aged only one step');
+  running.delete('busy');
+  admission.poke();
+  await tick();
+  assert.equal(pumped[0], 'hot');
+  assert.equal(start('hot', 0), true);
+  assert.equal(start('low', 3), false, 'the pumped low waiter is back at the gate (its age is kept)');
+
+  // The low waiter has now waited 3 steps (3 -> 0) and is older than any new urgent arrival.
+  now += 1_500;
+  running.delete('hot');
+  assert.equal(start('hot2', 0), false, 'the aged waiter keeps the slot from a newer urgent arrival');
+  assert.equal(admission.waitReason('hot2'), 'queue');
+  pumped.length = 0;
+  await tick();
+  assert.equal(pumped[0], 'low', 'the aged low-priority waiter is pumped first');
+  assert.equal(start('low', 3), true);
+  admission.close();
+});
+
+test('admission: a waiter whose eligibility check throws never blocks the others', async () => {
+  const running = new Set(['busy']);
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const base = (id, priority) => ({ id, cliId: 'codex', priority, running: () => running.has(id), pump: () => {} });
+  admission.admit({ ...base('busy', 2), eligible: () => true });
+  assert.equal(admission.admit({ ...base('broken', 0), eligible: () => { throw new Error('boom'); } }), false);
+  running.delete('busy');
+  assert.equal(admission.admit({ ...base('good', 2), eligible: () => true }), true, 'the throwing waiter ahead is dropped, not fatal');
+  assert.deepEqual(admission.snapshot().waiting, []);
+  admission.close();
+});
+
+test('admission readmit: a parked agent takes its slot back ahead of urgent waiters; cancel ends it without a slot', async () => {
+  const running = new Set();
+  const pumped = [];
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const request = (id, priority) => ({ id, cliId: 'codex', priority, eligible: () => true, running: () => running.has(id), pump: () => pumped.push(id) });
+  assert.equal(admission.admit(request('other', 2)), true);
+  running.add('other');
+  assert.equal(admission.admit(request('urgent', 0)), false);
+  const outcomes = [];
+  admission.readmit({ id: 'parked', cliId: 'codex', eligible: () => true, running: () => running.has('parked') }, (ok) => {
+    outcomes.push(ok);
+    if (ok) running.add('parked');
+  });
+  assert.deepEqual(outcomes, [], 'no slot yet');
+  assert.equal(admission.waitReason('parked'), 'capacity');
+  running.delete('other');
+  admission.poke();
+  await tick();
+  assert.deepEqual(outcomes, [true], 'the parked agent resumes first');
+  assert.deepEqual(pumped, [], 'the urgent waiter stays queued behind it');
+  assert.equal(admission.snapshot().running, 1);
+
+  const cancelled = [];
+  admission.readmit({ id: 'gone', cliId: 'codex', eligible: () => true, running: () => false }, (ok) => cancelled.push(ok));
+  admission.cancelReadmit('gone');
+  assert.deepEqual(cancelled, [false]);
+  assert.equal(admission.waitReason('gone'), null);
+  running.delete('parked');
+  admission.poke();
+  await tick();
+  assert.deepEqual(pumped, ['urgent']);
+  admission.close();
+});
+
+/** A scripted driver whose first `hangOpens` opens never answer (a hung CLI). */
+function hangingOpenLauncher(drivers, { hangOpens = 1, holdExit = false } = {}) {
+  let left = hangOpens;
+  return (spec) => {
+    const driver = new (class extends FakeTaskDriver {
+      async open(input) {
+        if (left > 0) {
+          left -= 1;
+          this.hungOpen = true;
+          this.openInput = input;
+          return new Promise(() => {});
+        }
+        return super.open(input);
+      }
+    })(spec, async () => 'done', drivers);
+    driver.holdExit = holdExit && driver.spec.handle === 'hang';
+    return driver;
+  };
+}
+
+test('Workstream A1: an open that never answers times out, the process exit is confirmed before the slot frees, and the message stays queued', async (t) => {
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const drivers = [];
+  const { service, store, ws, user, notices } = await runtime(t, {}, {
+    admission, agentOpenTimeoutMs: 150, launchDriver: hangingOpenLauncher(drivers),
+  });
+  const { agentId } = await service.spawnAgent(user, { handle: 'hang', cli: 'codex', readOnly: true, brief: 'go' });
+  const agent = () => store.getAgent(ws.id, agentId);
+  await waitFor(() => /open 超时/.test(agent().lastError ?? ''), { label: 'open timeout' });
+  assert.equal(drivers[0].hungOpen, true);
+  assert.equal(drivers[0].processExited, true, 'the hung process was stopped and its OS exit confirmed');
+  assert.equal(service.runner.hasLiveWriter(agentId), false);
+  assert.equal(service.runner.isRunning(agentId), false, 'no delivering lock is left behind');
+  assert.equal(service.runner.queuedMessages(agentId), 1, 'nothing reached the provider: the brief stays queued for a retry');
+  assert.equal(agent().lastOutcomeUnknown, false);
+  await waitFor(() => admission.snapshot().running === 0, { label: 'slot freed' });
+  assert.ok(store.listBoardEvents(ws.id).some((e) => /^\[stalled\] @hang 的 codex open 超过/.test(e.summary) && /确认退出/.test(e.summary)));
+  assert.ok(notices().some((text) => /@hang 的消息没有送达.*open 超时/.test(text)));
+
+  await service.sendMessage(user, { sessionId: agentId, message: 'again' });
+  await waitFor(() => agent().turnCount === 1, { label: 'retried turn' });
+  assert.equal(drivers.length, 2, 'the retry runs in a fresh process');
+  await waitFor(() => admission.snapshot().running === 0 && admission.snapshot().waiting.length === 0);
+});
+
+test('Workstream A1: a timed-out open whose exit stays unconfirmed keeps the writer fence and the running slot until the OS exit', async (t) => {
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const drivers = [];
+  const { service, store, ws, user } = await runtime(t, { other: async () => 'other done' }, {
+    admission, agentOpenTimeoutMs: 100, launchDriver: hangingOpenLauncher(drivers, { holdExit: true }),
+  });
+  const { agentId } = await service.spawnAgent(user, { handle: 'hang', cli: 'codex', readOnly: true, brief: 'go' });
+  // The bounded exit wait (EXIT_CONFIRM_MS) runs out before the error surfaces.
+  await waitFor(() => /open 超时/.test(store.getAgent(ws.id, agentId).lastError ?? ''), { label: 'open timeout' });
+  assert.equal(drivers[0].processExited, false);
+  assert.equal(service.runner.hasLiveWriter(agentId), true, 'the fence stays closed while the process may still write');
+  assert.equal(service.runner.isRunning(agentId), false);
+  assert.equal(admission.snapshot().running, 1, 'the running slot stays held while the process may run');
+  assert.ok(store.listBoardEvents(ws.id).some((e) => /^\[stalled\] @hang .*退出尚未确认/.test(e.summary)));
+
+  const other = await service.spawnAgent(user, { handle: 'other', cli: 'claude', readOnly: true, brief: 'next' });
+  await waitFor(() => admission.waitReason(other.agentId) === 'capacity', { label: 'other waits for the held slot' });
+  drivers[0].confirmExit();
+  await waitFor(() => !service.runner.hasLiveWriter(agentId), { label: 'fence released on the OS exit' });
+  await waitFor(() => store.getAgent(ws.id, other.agentId).turnCount === 1, { label: 'the freed slot goes to the next agent' });
+  await waitFor(() => admission.snapshot().running === 0 && admission.snapshot().waiting.length === 0);
+});
+
+test('Workstream A1: a startTurn that never answers is an unknown outcome: never re-sent, process stopped, slot freed', async (t) => {
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 1, maxRunningPerCli: 0 }) });
+  const drivers = [];
+  const { service, store, ws, user } = await runtime(t, {}, {
+    admission, agentStartTurnTimeoutMs: 150,
+    launchDriver: (spec) => new (class extends FakeTaskDriver {
+      async startTurn({ turnKey, prompt }) {
+        this.turns += 1;
+        this.prompts.push(prompt);
+        this.latestTurnKey = turnKey;
+        return new Promise(() => {});
+      }
+    })(spec, async () => 'never', drivers),
+  });
+  const { agentId } = await service.spawnAgent(user, { handle: 'stuck', cli: 'codex', readOnly: true, brief: 'go' });
+  const agent = () => store.getAgent(ws.id, agentId);
+  await waitFor(() => agent().lastOutcomeUnknown, { label: 'unknown outcome' });
+  assert.match(agent().lastError, /startTurn 超时/);
+  await waitFor(() => !service.runner.hasLiveWriter(agentId), { label: 'old writer stopped' });
+  assert.equal(drivers[0].processExited, true);
+  assert.equal(service.runner.queuedMessages(agentId), 0, 'the prompt may be with the provider: consumed, not re-queued');
+  await delay(250);
+  assert.equal(drivers.length, 1);
+  assert.equal(drivers[0].turns, 1, 'never re-sent');
+  assert.equal(service.runner.isRunning(agentId), false);
+  await waitFor(() => admission.snapshot().running === 0, { label: 'slot freed' });
+  assert.ok(store.listBoardEvents(ws.id).some((e) => /^\[stalled\] @stuck 的 codex startTurn 超过.*结果未知/.test(e.summary)));
+});
+
+test('Workstream A2: four agents waiting on approvals release their slots; answered ones resume ahead of the queue, interrupt while resuming leaks nothing', async (t) => {
+  const admission = new AgentAdmission({ limits: () => ({ maxRunning: 4, maxRunningPerCli: 0 }) });
+  const answers = {};
+  const gates = { b1: gate(), b2: gate(), b3: gate(), b4: gate() };
+  const p1After = gate();
+  const order = [];
+  const parker = (handle) => async ({ request, cwd }) => {
+    answers[handle] = await request({ command: 'npm install left-pad', cwd });
+    // p1 keeps its slot after resuming, so the next resume has to wait for another one.
+    if (handle === 'p1') await p1After.done;
+    order.push(handle);
+    return 'ok';
+  };
+  const blocker = (handle) => async () => { await gates[handle].done; return 'ok'; };
+  const { service, store, ws, user } = await runtime(t, {
+    p1: parker('p1'), p2: parker('p2'), p3: parker('p3'), p4: parker('p4'),
+    free: async () => { order.push('free'); return 'ok'; },
+    b1: blocker('b1'), b2: blocker('b2'), b3: blocker('b3'), b4: blocker('b4'),
+    w: async () => { order.push('w'); return 'ok'; },
+  }, { admission });
+  const ids = {};
+  const spawn = async (handle) => { ids[handle] = (await service.spawnAgent(user, { handle, cli: 'codex', readOnly: true, brief: 'go' })).agentId; };
+  const requestOf = (handle) => service.listPermissionRequests(ws.id).find((r) => r.handle === handle);
+  for (const handle of ['p1', 'p2', 'p3', 'p4']) await spawn(handle);
+  await waitFor(() => service.listPermissionRequests(ws.id).length === 4, { label: 'four held approvals' });
+  await waitFor(() => admission.snapshot().running === 0, { label: 'every parked agent released its slot' });
+  const listed = service.listAgents(user);
+  for (const handle of ['p1', 'p2', 'p3', 'p4']) {
+    const view = listed.agents.find((a) => a.handle === handle);
+    assert.equal(view.parked, true, `${handle} is shown as parked`);
+    assert.equal(view.status, 'running');
+    assert.equal(view.waitingOn, 'permission');
+  }
+  assert.equal(listed.capacity.running, 0);
+  assert.equal(service.runner.hasRuntime(ids.p1), true, 'the parked process stays alive');
+
+  await spawn('free');
+  await waitFor(() => store.getAgent(ws.id, ids.free).turnCount === 1, { label: 'a fifth agent still starts' });
+  for (const handle of ['b1', 'b2', 'b3', 'b4']) await spawn(handle);
+  await waitFor(() => admission.snapshot().running === 4, { label: 'blockers hold every slot' });
+  await spawn('w');
+  await waitFor(() => admission.waitReason(ids.w) === 'capacity', { label: 'w queued' });
+
+  // Answered while full: the answer waits until the agent has a slot again.
+  assert.equal(service.runner.settle(requestOf('p1').id, 'accept', 'person'), true);
+  assert.equal(service.runner.settle(requestOf('p2').id, 'accept', 'person'), true);
+  await delay(80);
+  assert.equal(answers.p1, undefined, 'not resumed without a slot');
+  assert.equal(admission.waitReason(ids.p1), 'capacity');
+  assert.equal(service.listAgents(user).agents.find((a) => a.handle === 'p1').parked, true);
+
+  gates.b1.release();
+  await waitFor(() => answers.p1, { label: 'p1 resumes first' });
+  assert.deepEqual(answers.p1, { decision: 'accept' });
+  assert.equal(answers.p2, undefined, 'one freed slot, one resume');
+  assert.equal(store.getAgent(ws.id, ids.w).turnCount, 0, 'w stays behind the parked agents');
+
+  // Interrupting p2 while it waits for its slot declines the answer and takes no slot.
+  await service.runner.interrupt(ws.id, ids.p2);
+  await waitFor(() => answers.p2, { label: 'p2 answered on stop' });
+  assert.equal(answers.p2.decision, 'decline');
+  assert.equal(service.runner.isParked(ids.p2), false);
+
+  assert.equal(service.runner.settle(requestOf('p3').id, 'accept', 'person'), true);
+  assert.equal(service.runner.settle(requestOf('p4').id, 'decline', 'person', 'no'), true);
+  for (const handle of ['b2', 'b3', 'b4']) gates[handle].release();
+  p1After.release();
+  await waitFor(() => ['p1', 'p3', 'p4', 'w'].every((h) => store.getAgent(ws.id, ids[h]).turnCount === 1), { label: 'everyone finished' });
+  assert.equal(answers.p4.decision, 'decline');
+  assert.ok(order.indexOf('p3') < order.indexOf('w') && order.indexOf('p4') < order.indexOf('w'), `resumes go first: ${order.join(',')}`);
+  await waitFor(() => admission.snapshot().running === 0 && admission.snapshot().waiting.length === 0, { label: 'no slot leaked' });
+  assert.ok(['p1', 'p2', 'p3', 'p4'].every((h) => !service.runner.isParked(ids[h])));
+});
+
+test('Workstream C1: the stall sweep covers delivering and unanswered approvals, escalates at 2x, and never stops anything', async (t) => {
+  const clock = { offset: 0 };
+  const drivers = [];
+  const hold = gate();
+  const { service, store, ws, user, notices } = await runtime(t, {}, {
+    now: () => Date.now() + clock.offset,
+    stallWarningMs: () => 60_000,
+    agentOpenTimeoutMs: 0,
+    launchDriver: (spec) => {
+      if (spec.handle === 'hang') return hangingOpenLauncher(drivers, { hangOpens: 1 })(spec);
+      const behaviors = {
+        ask: async ({ request, cwd }) => { await request({ command: 'npm install left-pad', cwd }); return 'ok'; },
+        slow: async () => { await hold.done; return 'ok'; },
+      };
+      return new FakeTaskDriver(spec, behaviors[spec.handle], drivers);
+    },
+  });
+  const hang = await service.spawnAgent(user, { handle: 'hang', cli: 'codex', readOnly: true, brief: 'go' });
+  const ask = await service.spawnAgent(user, { handle: 'ask', cli: 'claude', readOnly: true, brief: 'go' });
+  const slow = await service.spawnAgent(user, { handle: 'slow', cli: 'codex', readOnly: true, brief: 'go' });
+  await waitFor(() => drivers.some((d) => d.hungOpen) && service.listPermissionRequests(ws.id).length === 1 && drivers.some((d) => d.spec.handle === 'slow' && d.turns === 1));
+  assert.deepEqual(service.runner.sweepStalled(), [], 'nothing is old enough yet');
+
+  clock.offset = 61_000;
+  assert.deepEqual(service.runner.sweepStalled().sort(), [hang.agentId, ask.agentId, slow.agentId].sort());
+  assert.deepEqual(service.runner.sweepStalled(), [], 'one notice per level');
+  const first = notices();
+  assert.ok(first.some((text) => /^\[stalled\] @hang 的消息投递/.test(text)));
+  assert.ok(first.some((text) => /^\[waiting-approval\] @ask 已等待人审批/.test(text)));
+  assert.ok(first.some((text) => /^\[stalled\] @slow 的回合/.test(text)));
+  assert.deepEqual(service.listAgents(user).agents.find((a) => a.handle === 'ask').stall, { phase: 'approval', minutes: 1, escalated: false });
+
+  clock.offset = 125_000;
+  assert.deepEqual(service.runner.sweepStalled().sort(), [hang.agentId, ask.agentId, slow.agentId].sort(), 'escalated once at 2x');
+  assert.deepEqual(service.runner.sweepStalled(), []);
+  const escalated = notices().filter((text) => text.includes('升级'));
+  assert.equal(escalated.length, 3);
+  assert.equal(service.listAgents(user).agents.find((a) => a.handle === 'hang').stall.escalated, true);
+
+  // Alerts only: nothing was stopped or answered.
+  assert.equal(service.runner.isRunning(hang.agentId), true, 'the delivery is still in progress');
+  assert.equal(drivers.find((d) => d.hungOpen).alive, true);
+  assert.equal(service.listPermissionRequests(ws.id).length, 1, 'the approval still waits for the person');
+  assert.equal(store.getAgent(ws.id, slow.agentId).status, 'running');
+  hold.release();
+  await waitFor(() => store.getAgent(ws.id, slow.agentId).turnCount === 1);
 });

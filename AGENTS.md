@@ -144,8 +144,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   driver's `stopReason` / `error` only), `file-overlap.ts` (`FileOverlapTracker`: after-the-fact `[overlap]`
   warning when two live writers changed the same file; never blocks). The gate sits in
   `WorkstreamAgentRunner.deliver` and `SwarmService.deliver`: a refused agent keeps its durable queue and is
-  pumped again by the admission table. `sweepStalled` (runner sweep timer, Swarm idle sweep) reports a silent
-  running turn once and never stops it. Task order lives in two reserved task fields, `blockedBy` and
+  pumped again by the admission table. Waiters age one priority step per `agingMs` (5 min, never past urgent).
+  An agent waiting on the person (held approval / `onMemberRequest`) is parked: it keeps its process and
+  WriterFence but its `running()` turns false, and after the answer `AgentAdmission.readmit` (priority -1) gives
+  the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
+  readmit. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
+  queued) and `startTurn` 60s (unknown outcome, never re-sent); a timed-out process with an unconfirmed exit keeps
+  its slot (`fencedHold`) until the OS exit. `SystemWakeQueue` bounds `target.deliver` at 90s (`unknown`, never
+  re-sent). `sweepStalled` (runner sweep timer, Swarm idle sweep) reports a silent running turn, a stuck delivery
+  and an unanswered approval once and again at 2x, and never stops anything; `sweepStalledWakes` reports wakes
+  stuck in flight. Task order lives in two reserved task fields, `blockedBy` and
   `priority` (`workstream/workstream-task-deps.ts`, no schema change): a blocked task cannot be dispatched and
   closing a blocker wakes the Orchestrator (`[unblocked]` / `[blocked]`). An Orchestrator coordinating several
   unfinished nested Swarms must pass `swarmId` to the Swarm tools. Settings: `maxRunningAgents` (4),

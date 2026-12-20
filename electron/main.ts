@@ -1445,6 +1445,12 @@ async function startApp() {
     } catch (error) {
       console.warn('[swarm] stall sweep failed:', error);
     }
+    try {
+      // Wakes stuck in flight on the shared queue (Orchestrators and Swarm coordinators): reported, never re-sent.
+      workstreamService.sweepStalledWakes(agentStallWarningMs());
+    } catch (error) {
+      console.warn('[wake] stall sweep failed:', error);
+    }
   }, 60_000);
   swarmIdleSweep.unref?.();
   stopPlatform = () => {
