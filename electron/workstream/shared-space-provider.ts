@@ -62,6 +62,11 @@ export interface SharedSpaceProvider {
   collectSetupNotes?(workstreamId: string, maxBytes?: number): string;
   /** Drops cached state of a deleted Workstream so nothing is written for it again. */
   forget?(workstreamId: string): Promise<void>;
+  /**
+   * Monotonic marker of the Workstream's documents and comments: it moves before and after every
+   * write, edit, delete, comment, observed disk edit and recovery. Read caches keyed by it are exact.
+   */
+  changeRevision?(workstreamId: string): number;
 }
 
 /** Shared-space folder whose Markdown notes are injected into every agent's instructions. */

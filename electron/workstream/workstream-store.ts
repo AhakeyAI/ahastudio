@@ -243,6 +243,9 @@ export class WorkstreamStore {
   private index: { workstreamIds: string[]; activeWorkstreamId: string | null; defaultWorkstreamId: string | null } = { workstreamIds: [], activeWorkstreamId: null, defaultWorkstreamId: null };
   private readonly now: () => number;
   private readonly changeListeners = new Set<(workstreamId: string, reason: string, entityId?: string) => void>();
+  /** Per-Workstream dirty marker for read-side caches, bumped synchronously by every `notifyChanged`. */
+  private readonly generations = new Map<string, number>();
+  private changeSeq = 0;
   /** Synchronous so the wake joins the transaction that sets the sticky I4 flag. */
   onStandaloneOutcomeUnknown?: (agent: WorkstreamAgent) => void;
   private memberChanged?: (agent: WorkstreamAgent) => void;
@@ -484,6 +487,15 @@ export class WorkstreamStore {
     return this.options.rootDir();
   }
 
+  /**
+   * Monotonic marker of the Workstream's in-memory state: it changes in the same JS turn as any
+   * mutation that notifies (state, tasks, agents, AskUser), before observers are told. Read caches
+   * keyed by it never serve a value older than the state they were computed from.
+   */
+  changeGeneration(workstreamId: string): number {
+    return this.generations.get(workstreamId) ?? 0;
+  }
+
   /** Observes committed changes (state mutations, board events, task writes); used by the desktop push channel. */
   onChanged(listener: (workstreamId: string, reason: string, entityId?: string) => void): () => void {
     this.changeListeners.add(listener);
@@ -492,6 +504,7 @@ export class WorkstreamStore {
 
   /** Tells observers that something of the Workstream changed (task files and the space call this too). */
   notifyChanged(workstreamId: string, reason: string, entityId?: string): void {
+    this.generations.set(workstreamId, ++this.changeSeq);
     this.changes.push([workstreamId, reason, entityId]);
     this.schedule();
   }
@@ -909,6 +922,18 @@ export class WorkstreamStore {
     return agent ? clone(agent) : undefined;
   }
 
+  /** Counts agents without cloning them (sidebar counters). */
+  countAgents(workstreamId: string, predicate: (agent: Readonly<WorkstreamAgent>) => boolean): number {
+    let count = 0;
+    for (const agent of this.entries.get(workstreamId)?.state?.agents.values() ?? []) if (predicate(agent)) count += 1;
+    return count;
+  }
+
+  /** The Workstream's nested Swarm ids without cloning the record. */
+  nestedSwarmIds(workstreamId: string): readonly string[] {
+    return [...(this.entries.get(workstreamId)?.state?.workstream.swarmSessionIds ?? [])];
+  }
+
   listAgents(workstreamId: string, opts: { includeArchived?: boolean } = {}): WorkstreamAgent[] {
     const agents = [...(this.entries.get(workstreamId)?.state?.agents.values() ?? [])];
     return agents.filter((a) => opts.includeArchived || !a.archived).map(clone);
@@ -1254,8 +1279,16 @@ export class WorkstreamStore {
 
   // AskUser queue storage (validated by ask-user-queue.ts) ---------------------------------------
 
+  /** The resident (pending) cards; settled history is paged from SQLite with `askPage`. */
   listAskUserItems(workstreamId: string): AskUserQueueItem[] {
     return (this.entries.get(workstreamId)?.state?.askUserQueue ?? []).map(clone);
+  }
+
+  /** Pending cards without cloning them (sidebar counters). */
+  pendingAskCount(workstreamId: string): number {
+    let count = 0;
+    for (const item of this.entries.get(workstreamId)?.state?.askUserQueue ?? []) if (item.status === 'pending') count += 1;
+    return count;
   }
 
   async askPage(workstreamId: string, opts: { after?: { createdAt: number; id: string } | null; limit?: number; status?: string } = {}) {

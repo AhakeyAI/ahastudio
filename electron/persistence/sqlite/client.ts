@@ -35,7 +35,7 @@ const orchestrationWrites = new Set<keyof OrchestrationState>([
   'archiveAgent', 'restoreAgent', 'createSwarm', 'updateSwarm', 'createTask', 'updateTask', 'deleteTask',
   'appendBoardEvent', 'enqueueAskUser', 'settleAskUser', 'beginSharedWrite', 'finishSharedWrite',
   'abortSharedWrite', 'observeSharedEdit', 'deleteSharedDoc', 'addSharedComment', 'resolveSharedComment',
-  'claimMutation', 'settleMutation', 'pruneReceipts', 'recordWake', 'claimWakes', 'settleWakes',
+  'claimMutation', 'settleMutation', 'pruneReceipts', 'pruneDelivery', 'recordWake', 'claimWakes', 'settleWakes',
   'confirmWakes', 'dropWakes', 'beginOutbox', 'claimOutbox', 'settleOutbox', 'resolveOutboxReview',
   'recoverDelivery', 'sweepDelivery',
 ]);
@@ -217,6 +217,7 @@ export async function openProfile(directory: string, restoreFrom?: string) {
       orchestrationRevisions: orchestrationOperation('orchestrationRevisions'), receipt: orchestrationOperation('receipt'),
       claimMutation: orchestrationOperation('claimMutation'), settleMutation: orchestrationOperation('settleMutation'),
       mutationReceipt: orchestrationOperation('mutationReceipt'), pruneReceipts: orchestrationOperation('pruneReceipts'),
+      pruneDelivery: orchestrationOperation('pruneDelivery'),
       recordWake: orchestrationOperation('recordWake'), claimWakes: orchestrationOperation('claimWakes'),
       settleWakes: orchestrationOperation('settleWakes'), confirmWakes: orchestrationOperation('confirmWakes'),
       dropWakes: orchestrationOperation('dropWakes'), pendingWakes: orchestrationOperation('pendingWakes'),

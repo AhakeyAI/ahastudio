@@ -322,6 +322,107 @@ test('W2b N-6: WorkstreamClient refreshSpace ordering + cache cleanup', async ()
   unwatchDisabled();
 });
 
+test('B1: WorkstreamClient fetches one snapshot per relevant push and patches other Workstreams from the push itself', async () => {
+  const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  writeFileSync(join(dir, 'workstream-transport.mjs'), transportOut, 'utf8');
+  const clientOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-client.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+    .replace(/import\s+\{\s*createContext\s*\}\s+from\s+'react';/, 'const createContext = (value) => ({ _default: value });')
+    .replace(/from '\.\/workstream-transport'/g, "from './workstream-transport.mjs'");
+  writeFileSync(join(dir, 'workstream-client-b1.mjs'), clientOut, 'utf8');
+  const { WorkstreamClient } = await import(pathToFileURL(join(dir, 'workstream-client-b1.mjs')).href);
+
+  const ids = ['ws_a', 'ws_b', 'ws_c'];
+  const counts = (inProgress = 0, readOnly = false) => ({ inProgress, inReview: 0, pendingAsks: 0, waitingOnYou: 0, readOnly });
+  const host = { summaries: Object.fromEntries(ids.map((id) => [id, counts()])) };
+  const record = (id, title = id) => ({ id, title, updatedAt: '2026-12-01T00:00:00.000Z', repos: [] });
+  const snap = (active) => ({
+    workstreams: ids.map((id) => record(id)), activeWorkstreamId: active, defaultWorkstreamId: 'ws_a', summaries: { ...host.summaries },
+    tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], swarms: {}, permissionRequests: [],
+    orchestratorSessionId: null, readOnly: false, persistenceHealth: null,
+  });
+  let listener = null;
+  let hold = null;
+  const calls = [];
+  const transport = {
+    onEvent: (cb) => { listener = cb; return () => { listener = null; }; },
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      calls.push(workstreamId ?? null);
+      const result = { ok: true, snapshot: snap(workstreamId ?? 'ws_a') };
+      if (hold === 'ARM') return new Promise((resolve) => { hold = () => resolve(result); });
+      return Promise.resolve(result);
+    },
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const settle = () => wait(140);
+  const client = new WorkstreamClient({ transport: () => transport, isAvailable: () => true });
+  const off = client.subscribe(() => {});
+  await settle();
+  const unwatchA = client.watchSpace('ws_a');
+  await settle();
+  calls.length = 0;
+  const push = (workstreamId, reasons, extra = {}) => listener({ workstreamId, reason: reasons.at(-1), reasons, workstream: record(workstreamId), summary: counts(), ...extra });
+
+  // The active and watched Workstream: one snapshot, never a second one for its space.
+  push('ws_a', ['state']);
+  push('ws_a', ['board:event']);
+  await settle();
+  assert.deepEqual(calls, ['ws_a'], 'active + watched collapse into a single refresh');
+  assert.equal(client.getSnapshot().spaces.ws_a, client.getSnapshot().snapshot, 'the watched space follows the active snapshot');
+
+  // Another Workstream nobody shows: no snapshot at all, its list entry and counters are patched.
+  calls.length = 0;
+  push('ws_b', ['task:updated', 'board:event'], { workstream: record('ws_b', 'B renamed'), summary: counts(3) });
+  await settle();
+  assert.deepEqual(calls, [], 'a non-active, unwatched Workstream never costs a full snapshot');
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_b.inProgress, 3);
+  assert.equal(client.getSnapshot().snapshot.workstreams.find((w) => w.id === 'ws_b').title, 'B renamed');
+  assert.equal(client.getSnapshot().spaces.ws_a.summaries.ws_b.inProgress, 3, 'cached spaces see the counters too');
+
+  // List-level changes, pushes without a record (older host / deleted) and a read-only flip refresh once.
+  for (const event of [
+    { workstreamId: 'ws_c', reason: 'workstream:created', reasons: ['workstream:created'], workstream: record('ws_c'), summary: counts() },
+    { workstreamId: 'ws_c', reason: 'state' },
+    { workstreamId: 'ws_c', reason: 'state', reasons: ['state'], workstream: record('ws_c'), summary: counts(0, true) },
+  ]) {
+    calls.length = 0;
+    listener(event);
+    await settle();
+    assert.deepEqual(calls, ['ws_a'], JSON.stringify(event));
+  }
+
+  // A watched, non-active Workstream refreshes its own space only.
+  const unwatchB = client.watchSpace('ws_b');
+  await settle();
+  calls.length = 0;
+  push('ws_b', ['state'], { summary: counts(4) });
+  await settle();
+  assert.deepEqual(calls, ['ws_b']);
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_b.inProgress, 4);
+  unwatchB();
+
+  // A snapshot requested before a push never rolls that Workstream's counters back.
+  hold = 'ARM';
+  const inflight = client.refresh();
+  push('ws_c', ['task:created'], { summary: counts(9) });
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 9);
+  hold();
+  hold = null;
+  await inflight;
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 9, 'the stale response is patched with the newer push');
+  host.summaries.ws_c = counts(9);
+  await client.refresh();
+  host.summaries.ws_c = counts(1);
+  await client.refresh();
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 1, 'a later snapshot is authoritative again');
+  unwatchA();
+  off();
+});
+
 const agents = [
   { id: 'wsa_orc', handle: 'orchestrator', title: 'Orchestrator', role: 'orchestrator', cliId: 'codex' },
   { id: 'wsa_ui', handle: 'ui-dev', title: 'Sidebar redesign', role: 'task-agent', cliId: 'claude' },

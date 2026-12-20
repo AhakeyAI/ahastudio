@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
 import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
-import { createReadStream, existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
+import { createReadStream, existsSync, type Stats } from 'node:fs';
+import { lstat as lstatAsync, readFile, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   AGENT_DRIVER_CAPABILITIES,
@@ -208,7 +209,26 @@ export interface AgentOutcomeMeasurement {
     recentTimeline: string[];
     lastTurnText: string | null;
     lastError: string | null;
+    /** Set when the untracked files exceeded the hashing caps: the snapshot then never matches any measurement. */
+    untrackedTruncated?: OutcomeUntrackedTruncation;
   };
+}
+
+/** Untracked files above these caps are not read: the measurement is marked truncated instead of blocking. */
+export const OUTCOME_UNTRACKED_MAX_FILES = 500;
+export const OUTCOME_UNTRACKED_MAX_BYTES = 32 * 1024 * 1024;
+/** Prefix of the `dirtyHash` of a truncated measurement (followed by a fresh random nonce). */
+export const OUTCOME_TRUNCATED_HASH_PREFIX = 'untracked-truncated:';
+
+export interface OutcomeUntrackedTruncation {
+  truncated: true;
+  reason: 'files' | 'bytes';
+  untrackedFiles: number;
+  hashedFiles: number;
+  hashedBytes: number;
+  maxFiles: number;
+  maxBytes: number;
+  note: string;
 }
 
 export interface WorkstreamAgentRunnerDeps {
@@ -261,8 +281,10 @@ export interface WorkstreamAgentRunnerDeps {
   /** Changed-file bookkeeping shared with Swarm members; absent: no overlap warnings. */
   overlaps?: FileOverlapTracker;
   onFileOverlap?: (agent: WorkstreamAgent, overlaps: FileOverlap[]) => void;
-  /** Optional `lstatSync` seam for outcome-measurement fault injection (tests). */
-  lstat?: typeof lstatSync;
+  /** Optional `lstat` seam for outcome-measurement fault injection (tests); sync or async. */
+  lstat?: (path: string) => Stats | Promise<Stats>;
+  /** Caps on the untracked files whose bytes an outcome measurement reads (defaults 500 files / 32 MiB). */
+  outcomeHashLimits?: { maxFiles?: number; maxBytes?: number };
   now?: () => number;
 }
 
@@ -373,19 +395,34 @@ export function workstreamAgentTimelineHandle(agentId: string): string {
   return `workstream:${agentId}`;
 }
 
-const STREAM_HASH_BYTES = 8 * 1024 * 1024;
+const STREAM_HASH_BYTES = 1024 * 1024;
 export { EXIT_CONFIRM_MS };
 
-/** Hashes a file's bytes; large files are streamed in chunks instead of read at once. */
-async function hashFileInto(hash: Hash, file: string, size: number): Promise<void> {
+/**
+ * Hashes a file's bytes without blocking the main process (async read; larger files streamed).
+ * Returns the bytes hashed, or null once the file holds more than `budget` bytes (it may grow while read).
+ */
+async function hashFileInto(hash: Hash, file: string, size: number, budget: number): Promise<number | null> {
+  if (size > budget) return null;
   if (size <= STREAM_HASH_BYTES) {
-    hash.update(readFileSync(file));
-    return;
+    const bytes = await readFile(file);
+    if (bytes.length > budget) return null;
+    hash.update(bytes);
+    return bytes.length;
   }
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<number | null>((resolve, reject) => {
+    let read = 0;
     const stream = createReadStream(file);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolve());
+    stream.on('data', (chunk) => {
+      read += chunk.length;
+      if (read > budget) {
+        stream.destroy();
+        resolve(null);
+        return;
+      }
+      hash.update(chunk);
+    });
+    stream.on('end', () => resolve(read));
     stream.on('error', reject);
   });
 }
@@ -1418,7 +1455,10 @@ export class WorkstreamAgentRunner {
    *
    * Fail-closed: for an agent that owns a workspace or repository, a missing directory, a failed
    * `git status` / `git diff` or a truncated diff throws `outcome_unmeasurable` instead of producing a
-   * hash that could match later. Untracked files above 8 MiB are hashed by streaming their bytes.
+   * hash that could match later. Untracked files are read asynchronously (streamed above 1 MiB) up
+   * to `OUTCOME_UNTRACKED_MAX_FILES` files and `OUTCOME_UNTRACKED_MAX_BYTES` bytes; beyond that the
+   * measurement carries `untrackedTruncated` and a nonce `dirtyHash` that never equals any other
+   * measurement, so it can never be read as clean or as unchanged.
    */
   async measureOutcome(agent: WorkstreamAgent): Promise<AgentOutcomeMeasurement> {
     const cwd = agent.worktreePath ?? agent.cwd;
@@ -1462,27 +1502,50 @@ export class WorkstreamAgentRunner {
     const hash = createHash('sha256').update(status.stdout).update('\0index\0').update(staged.stdout).update('\0worktree\0').update(unstaged.stdout).update('\0');
     // `-z` entries are `XY path`, NUL-separated and never quoted (renames add the source as its own entry).
     const entries = status.stdout.split('\0').filter(Boolean);
-    for (const entry of entries) {
-      if (!entry.startsWith('?? ')) continue;
-      const rel = entry.slice(3);
+    const untracked = entries.filter((entry) => entry.startsWith('?? ')).map((entry) => entry.slice(3));
+    const maxFiles = this.deps.outcomeHashLimits?.maxFiles ?? OUTCOME_UNTRACKED_MAX_FILES;
+    const maxBytes = this.deps.outcomeHashLimits?.maxBytes ?? OUTCOME_UNTRACKED_MAX_BYTES;
+    let hashedFiles = 0;
+    let hashedBytes = 0;
+    let overflow: 'files' | 'bytes' | null = untracked.length > maxFiles ? 'files' : null;
+    for (const rel of overflow ? [] : untracked) {
       const file = join(cwd, rel);
       hash.update(`\0${rel}\0`);
       try {
         // Never follow a symlink (it may point outside the worktree): bind its literal target instead.
-        const info = (this.deps.lstat ?? lstatSync)(file);
-        if (info.isSymbolicLink()) hash.update(`symlink:${readlinkSync(file)}`);
-        else if (info.isFile()) await hashFileInto(hash, file, info.size);
-        else hash.update(`${info.isDirectory() ? 'dir' : 'other'}:${info.size}`);
+        const info = await (this.deps.lstat ?? lstatAsync)(file);
+        if (info.isSymbolicLink()) hash.update(`symlink:${await readlink(file)}`);
+        else if (info.isFile()) {
+          const read = await hashFileInto(hash, file, info.size, maxBytes - hashedBytes);
+          if (read === null) {
+            overflow = 'bytes';
+            break;
+          }
+          hashedFiles += 1;
+          hashedBytes += read;
+        } else hash.update(`${info.isDirectory() ? 'dir' : 'other'}:${info.size}`);
       } catch (error) {
         // A path that vanished while measuring means the tree is still changing: measure again later.
         throw unmeasurable((error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? `未跟踪文件 ${rel} 在测量中消失` : `无法读取未跟踪文件 ${rel}`);
       }
     }
     const statusText = entries.join('\n');
-    return {
-      snapshot: { worktreeHead: head, dirtyHash: hash.digest('hex'), timelineSeq },
-      summary: { ...base, worktreeHead: head, statusPorcelain: tail(statusText, 4_000), diffStat: tail(stat.stdout.trim(), 4_000) },
-    };
+    const summary = { ...base, worktreeHead: head, statusPorcelain: tail(statusText, 4_000), diffStat: tail(stat.stdout.trim(), 4_000) };
+    if (overflow) {
+      const limit = overflow === 'files'
+        ? `${untracked.length} 个未跟踪文件超过 ${maxFiles} 个上限`
+        : `未跟踪文件内容超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`;
+      // Fail-closed: a partial hash could match a later state whose unread files changed, so this
+      // snapshot is bound to a fresh nonce instead (never null, never equal to another measurement).
+      return {
+        snapshot: { worktreeHead: head, dirtyHash: `${OUTCOME_TRUNCATED_HASH_PREFIX}${randomBytes(16).toString('hex')}`, timelineSeq },
+        summary: { ...summary, untrackedTruncated: {
+          truncated: true, reason: overflow, untrackedFiles: untracked.length, hashedFiles, hashedBytes, maxFiles, maxBytes,
+          note: `${limit}，未完整哈希（工作区并非干净）；此快照不会与任何后续测量匹配，不能用 ackToken 核验，需由人在界面核对后确认，或清理 / 忽略这些文件后重试。`,
+        } },
+      };
+    }
+    return { snapshot: { worktreeHead: head, dirtyHash: hash.digest('hex'), timelineSeq }, summary };
   }
 
   // Permission guard -----------------------------------------------------------------------------

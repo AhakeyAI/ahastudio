@@ -155,6 +155,30 @@ test('IPC: change pushes are throttled to one per Workstream per 120 ms; dispose
   assert.equal(sent.filter((m) => m.channel === 'workstream:changed').length, 1, 'nothing is sent after dispose');
 });
 
+test('IPC B1: one push per window carries every reason, the Workstream record and its counters', async (t) => {
+  const rt = await setup(t);
+  const { sent, service, ws, store } = rt;
+  service.tasks.updateTask(ws.id, service.tasks.createTask(ws.id, { title: 'a' }).id, { status: 'in_progress' });
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  const [push] = sent.filter((m) => m.channel === 'workstream:changed');
+  assert.equal(push.payload.reason, 'board:event', 'the last reason stays for older listeners');
+  for (const reason of ['task:created', 'task:updated', 'state', 'board:event']) assert.ok(push.payload.reasons.includes(reason), reason);
+  assert.equal(push.payload.workstream.id, ws.id);
+  assert.equal(push.payload.workstream.updatedAt, store.getWorkstream(ws.id).updatedAt);
+  assert.equal(push.payload.summary.inProgress, 1);
+  assert.equal(push.payload.summary.readOnly, false);
+  // A deleted Workstream carries no record: the renderer falls back to a full refresh.
+  const other = store.createWorkstream({ title: 'Gone', orchestratorCwd: rt.root });
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  sent.length = 0;
+  await service.deleteWorkstream(other.id);
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  const gone = sent.filter((m) => m.channel === 'workstream:changed' && m.payload.workstreamId === other.id);
+  assert.equal(gone.length, 1);
+  assert.ok(gone[0].payload.reasons.includes('workstream:deleted'));
+  assert.equal('summary' in gone[0].payload, false);
+});
+
 test('IPC: sub-agent timeline patches are coalesced (40 ms) and the timeline is readable', async (t) => {
   const rt = await setup(t, {
     behaviors: {

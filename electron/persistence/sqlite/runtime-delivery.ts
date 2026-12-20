@@ -23,6 +23,9 @@ export const OUTBOX_KINDS = ['cli-launch', 'cli-turn', 'cli-steer', 'git-action'
 export const OUTBOX_RECOVERY = ['verify', 'receiver-dedupe', 'manual'] as const;
 export const OUTBOX_STATES = ['pending', 'sending', 'acked', 'failed', 'unknown', 'cancelled'] as const;
 export const RECEIPT_STATES = ['pending', 'completed', 'failed'] as const;
+/** Settled delivery rows a retention pass may delete. Open rows and every `unknown` row (reviewed or not) are never pruned. */
+export const WAKE_PRUNABLE_STATES = ['confirmed', 'dropped', 'accepted'] as const;
+export const OUTBOX_PRUNABLE_STATES = ['acked', 'failed', 'cancelled'] as const;
 /** Set in a backup copy; the first recovery after a restore sanitizes runtime authorizations, then drops it. */
 export const RESTORE_MARKER = 'restore-pending';
 const EPOCH = 'delivery-epoch';
@@ -172,6 +175,8 @@ export interface DeliveryRecoveryReport {
   wakes: { queued: number; unknown: string[]; dropped: number };
   outbox: { unknown: string[]; cancelled: string[]; requeued: string[] };
   receipts: { pending: number; pruned: number };
+  /** Settled wakes and outbox rows dropped by retention (0 when no `deliveryBefore` was given). */
+  delivery: { wakesPruned: number; outboxPruned: number };
 }
 
 /** Helpers the orchestration repository lends to delivery recovery (Board events and I4 flags). */
@@ -268,6 +273,20 @@ export function deliveryRepository(host: DeliveryHost) {
     return String(row.id);
   }
 
+  /**
+   * Retention of settled delivery rows (`settled_at` before the cut-off). `queued` / `sending` wakes,
+   * `pending` / `sending` intents and every `unknown` row stay: an unknown outcome is evidence for a
+   * person, never garbage. The newest wake is kept so `MAX(seq)+1` never hands out a used seq again.
+   */
+  function pruneSettledDelivery(before: number) {
+    const cut = time(before, 'deliveryBefore');
+    const wakesPruned = Number(sql(`DELETE FROM system_wakes WHERE state IN (${list(WAKE_PRUNABLE_STATES)}) AND settled_at IS NOT NULL
+      AND settled_at<? AND seq<(SELECT MAX(seq) FROM system_wakes)`).run(cut).changes);
+    const outboxPruned = Number(sql(`DELETE FROM outbox WHERE state IN (${list(OUTBOX_PRUNABLE_STATES)}) AND review IS NULL
+      AND settled_at IS NOT NULL AND settled_at<?`).run(cut).changes);
+    return { wakesPruned, outboxPruned };
+  }
+
   function sanitizeRestored(at: number, report: DeliveryRecoveryReport) {
     report.restored = true;
     report.wakes.dropped += sql(`UPDATE system_wakes SET state='dropped', reason='restored_from_backup', settled_at=? WHERE state='queued'`).run(at).changes as number;
@@ -326,6 +345,10 @@ export function deliveryRepository(host: DeliveryHost) {
         const pending = sql("DELETE FROM mutation_receipts WHERE state='pending' AND created_at<?").run(time(pendingBefore, 'pendingBefore')).changes;
         return { pruned: Number(settled) + Number(pending) };
       });
+    },
+    /** Periodic retention of settled wakes and outbox rows (see `pruneSettledDelivery`). */
+    pruneDelivery({ settledBefore }: { settledBefore: number }) {
+      return tx(() => pruneSettledDelivery(settledBefore));
     },
 
     // System wakes -------------------------------------------------------------------------------
@@ -453,12 +476,14 @@ export function deliveryRepository(host: DeliveryHost) {
      * outcome-unknown), an unsent manual intent is cancelled, a receiver-dedupe intent may be sent again,
      * verifiable intents wait for their owner's reconciliation (see `sweepDelivery`).
      */
-    recoverDelivery({ at, settledBefore, pendingBefore }: { at: number; settledBefore: number; pendingBefore: number }): DeliveryRecoveryReport {
+    recoverDelivery({ at, settledBefore, pendingBefore, deliveryBefore }:
+      { at: number; settledBefore: number; pendingBefore: number; deliveryBefore?: number | null }): DeliveryRecoveryReport {
       return tx(() => {
         time(at, 'at');
         const next = num(sql(`INSERT INTO domain_revisions VALUES ('${EPOCH}',1) ON CONFLICT(domain) DO UPDATE SET revision=revision+1 RETURNING revision`).get()!.revision);
         const report: DeliveryRecoveryReport = { epoch: next, restored: false, wakes: { queued: 0, unknown: [], dropped: 0 },
-          outbox: { unknown: [], cancelled: [], requeued: [] }, receipts: { pending: 0, pruned: 0 } };
+          outbox: { unknown: [], cancelled: [], requeued: [] }, receipts: { pending: 0, pruned: 0 },
+          delivery: { wakesPruned: 0, outboxPruned: 0 } };
         if (sql('SELECT 1 FROM domain_revisions WHERE domain=?').get(RESTORE_MARKER)) sanitizeRestored(at, report);
         for (const row of sql("SELECT * FROM system_wakes WHERE state='sending' AND epoch<? ORDER BY seq").all(next)) {
           sql(`UPDATE system_wakes SET state='unknown', reason='restart_during_delivery', lease_until=NULL, settled_at=? WHERE id=?`).run(at, String(row.id));
@@ -486,6 +511,8 @@ export function deliveryRepository(host: DeliveryHost) {
         report.receipts.pruned = Number(sql("DELETE FROM mutation_receipts WHERE state<>'pending' AND created_at<?").run(time(settledBefore, 'settledBefore')).changes)
           + Number(sql("DELETE FROM mutation_receipts WHERE state='pending' AND created_at<?").run(time(pendingBefore, 'pendingBefore')).changes);
         report.receipts.pending = num(sql("SELECT COUNT(*) AS n FROM mutation_receipts WHERE state='pending'").get()!.n);
+        // After reclassification, so rows this pass turned `unknown` are already out of reach.
+        if (deliveryBefore != null) report.delivery = pruneSettledDelivery(deliveryBefore);
         return report;
       });
     },

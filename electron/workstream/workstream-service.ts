@@ -1070,7 +1070,8 @@ export class WorkstreamService {
       archived: agent.archived ?? null,
       lastError: agent.lastError,
       worktree: measured
-        ? { cwd: measured.summary.cwd, head: measured.summary.worktreeHead, statusPorcelain: measured.summary.statusPorcelain, diffStat: measured.summary.diffStat }
+        ? { cwd: measured.summary.cwd, head: measured.summary.worktreeHead, statusPorcelain: measured.summary.statusPorcelain, diffStat: measured.summary.diffStat,
+          ...(measured.summary.untrackedTruncated ? { untrackedTruncated: measured.summary.untrackedTruncated } : {}) }
         : null,
       timeline: measured?.summary.recentTimeline ?? [],
       lastTurnText: agent.lastTurnText,
@@ -1094,6 +1095,8 @@ export class WorkstreamService {
     const measured = await this.measure(agent);
     const view = { agentId: agent.id, handle: agent.handle, lastOutcomeUnknown: agent.lastOutcomeUnknown, snapshot: measured.snapshot, ...measured.summary };
     if (!agent.lastOutcomeUnknown) return { ...view, ackToken: null, note: '结果已知，无需确认。' };
+    // A truncated measurement is never bound to a token: it cannot be checked again, only by the person.
+    if (measured.summary.untrackedTruncated) return { ...view, ackToken: null, note: measured.summary.untrackedTruncated.note };
     const inspection = this.store.recordOutcomeInspection(caller.workstreamId, agent.id, measured.snapshot);
     return {
       ...view,

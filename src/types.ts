@@ -2161,9 +2161,15 @@ export interface WorkstreamHandoffResult {
 
 export interface WorkstreamEvent {
   workstreamId: string;
+  /** The last reason of the throttle window (kept for older listeners). */
   reason: string;
+  /** Every reason of the throttle window (`workstream:*` ones change the list itself). */
+  reasons?: string[];
   seq?: number;
   entityId?: string;
+  /** The Workstream's record and counters as of the push (absent once it is gone). */
+  workstream?: Workstream;
+  summary?: WorkstreamSummaryCounts;
 }
 
 /** `workstream:delete`: a refusal keeps its code and data (`dirty_worktrees` lists the paths). */

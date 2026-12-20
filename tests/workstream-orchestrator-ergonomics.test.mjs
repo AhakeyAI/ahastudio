@@ -264,9 +264,10 @@ test('WithdrawAskUser: lists pending cards, withdraws pending ones, never touche
     { askId: 'ask_missing', status: 'not_found' },
   ]);
   assert.deepEqual(withdrawn.pending, []);
-  const items = store.listAskUserItems(ws.id);
+  assert.deepEqual(store.listAskUserItems(ws.id), [], 'settled cards leave memory');
+  const items = (await store.askPage(ws.id, { limit: 50 })).items;
   assert.equal(items.find((i) => i.id === a.askId).status, 'answered', 'an answered card stays answered');
-  assert.equal(items.find((i) => i.id === b.askId)?.status ?? 'withdrawn', 'withdrawn');
+  assert.equal(items.find((i) => i.id === b.askId).status, 'withdrawn');
   assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'ask-user' && /撤回 1 个/.test(e.summary)));
 
   // A withdrawn card can no longer be answered.

@@ -101,9 +101,19 @@ export interface EnqueueAskUserInput {
   supersedes?: string[];
 }
 
+/** Drops settled cards from the in-memory queue: only pending cards stay resident (history pages from SQLite). */
+function dropSettled(queue: AskUserQueueItem[], ids: ReadonlySet<string>): void {
+  if (ids.size === 0) return;
+  let kept = 0;
+  for (const item of queue) if (!ids.has(item.id)) queue[kept++] = item;
+  queue.length = kept;
+}
+
 /**
  * Non-blocking AskUser decision queue (I7). Enqueueing returns at once with the queue state; the
- * asker keeps working on unrelated branches. Persisted in `runtime.db` via `WorkstreamStore`.
+ * asker keeps working on unrelated branches. Persisted in `runtime.db` via `WorkstreamStore`; memory
+ * holds only pending cards, answered / skipped / withdrawn / superseded ones are read through
+ * `WorkstreamStore.askPage` (SQLite cursor pages).
  */
 export class AskUserQueue {
   constructor(private readonly store: WorkstreamStore, private readonly now: () => number = () => Date.now()) {}
@@ -152,6 +162,7 @@ export class AskUserQueue {
           replaced.push(existing.id);
         }
       }
+      dropSettled(state.askUserQueue, new Set(replaced));
       state.askUserQueue.push(item);
       this.store.stage({ method: 'enqueueAskUser', input: { workstreamId, id: item.id, askedByAgentId: asker.id,
         taskId, questions: questions.map(q => ({ ...q })), supersedes: replaced, at: Date.parse(item.createdAt) } });
@@ -169,10 +180,11 @@ export class AskUserQueue {
     return { item: clone(item), pending: this.listPending(workstreamId), superseded };
   }
 
+  /** Pending cards in SQLite page order (createdAt, then id). */
   listPending(workstreamId: string): AskUserQueueItem[] {
     return this.store.listAskUserItems(workstreamId)
       .filter((i) => i.status === 'pending')
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
   /**
@@ -204,6 +216,7 @@ export class AskUserQueue {
       }
       for (const item of withdrawn) this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id,
         byAgentId: item.askedByAgentId, status: 'withdrawn', at: Date.parse(at) } });
+      dropSettled(state.askUserQueue, new Set(withdrawn.map((item) => item.id)));
       return { results, withdrawn };
     });
     if (withdrawn.length) {
@@ -220,6 +233,7 @@ export class AskUserQueue {
     return { results, pending: this.listPending(workstreamId) };
   }
 
+  /** A pending card (settled cards are no longer resident; see `WorkstreamStore.askPage`). */
   get(workstreamId: string, askId: string): AskUserQueueItem | null {
     return this.store.listAskUserItems(workstreamId).find((i) => i.id === askId) ?? null;
   }
@@ -232,7 +246,7 @@ export class AskUserQueue {
     this.store.assertWritable(workstreamId);
     return this.store.runMutation(workstreamId, (state) => {
       const item = state.askUserQueue.find((i) => i.id === askId);
-      if (!item) throw new WorkstreamError('not_found', `问题不存在：${askId}`);
+      if (!item) throw new WorkstreamError('not_found', `问题不存在或已处理：${askId}`);
       if (item.status !== 'pending') {
         throw new WorkstreamError('invalid_argument', `问题 ${askId} 已是 ${item.status}，不能再处理。`);
       }
@@ -240,6 +254,7 @@ export class AskUserQueue {
       item.answeredAt = this.nowIso();
       this.store.stage({ method: 'settleAskUser', input: { workstreamId, id: item.id, at: Date.parse(item.answeredAt),
         status: item.status as 'answered' | 'dismissed', answers: item.answers } });
+      dropSettled(state.askUserQueue, new Set([item.id]));
       return clone(item);
     });
   }
@@ -247,7 +262,7 @@ export class AskUserQueue {
   /** Records the person's answer; W1b's wake queue delivers it to the asker as a P0 wake. */
   answer(workstreamId: string, askId: string, answers: AskUserAnswers): AskUserQueueItem {
     const current = this.get(workstreamId, askId);
-    if (!current) throw new WorkstreamError('not_found', `问题不存在：${askId}`);
+    if (!current) throw new WorkstreamError('not_found', `问题不存在或已处理：${askId}`);
     const validated = validateAnswers(current.questions, answers);
     const summary = `已答复：${current.questions.map((q, i) => `${q.header}=${[...validated[i]!.selectedLabels, validated[i]!.customText].filter(Boolean).join('、')}`).join('；')}`;
     const item = this.settle(workstreamId, askId, (live) => {

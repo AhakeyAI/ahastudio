@@ -11,6 +11,8 @@ const WAKE_PRIORITIES = new Set<string>(['P0', 'P1', 'P2']);
 const MAX_PERSISTED_WAKE_BYTES = 512 * 1024;
 const OUTBOX_LEASE_MS = 10 * 60 * 1000;
 const RETENTION_SWEEP_MS = 60 * 60 * 1000;
+/** Default retention of settled wakes (confirmed / dropped / accepted) and outbox rows (acked / failed / cancelled). */
+export const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * Binds the agent runtime's delivery ports (P4) to runtime.db through the Workstream store: every
@@ -20,9 +22,16 @@ const RETENTION_SWEEP_MS = 60 * 60 * 1000;
  */
 export class RuntimeDeliveryLedger {
   private readonly now: () => number;
+  /** 0 or less turns delivery retention off (receipt retention is unchanged). */
+  private readonly deliveryRetentionMs: number;
 
-  constructor(private readonly store: WorkstreamStore, opts: { now?: () => number } = {}) {
+  constructor(private readonly store: WorkstreamStore, opts: { now?: () => number; deliveryRetentionMs?: number } = {}) {
     this.now = opts.now ?? Date.now;
+    this.deliveryRetentionMs = opts.deliveryRetentionMs ?? DELIVERY_RETENTION_MS;
+  }
+
+  private deliveryBefore(at: number): number | null {
+    return this.deliveryRetentionMs > 0 ? Math.max(0, at - this.deliveryRetentionMs) : null;
   }
 
   receipts(): MutationReceiptPort {
@@ -84,12 +93,22 @@ export class RuntimeDeliveryLedger {
     };
   }
 
-  /** Startup or reopen: one recovery transaction (new delivery epoch, crash reclassification, receipt retention). */
+  /** Startup or reopen: one recovery transaction (new delivery epoch, crash reclassification, receipt and delivery retention). */
   async recover(): Promise<DeliveryRecoveryReport> {
     const at = this.now();
     await this.store.settleForRead();
     return this.store.db.recoverDelivery({ at, settledBefore: Math.max(0, at - MUTATION_RECEIPT_RETENTION_MS),
+      pendingBefore: Math.max(0, at - MUTATION_PENDING_RETENTION_MS), deliveryBefore: this.deliveryBefore(at) });
+  }
+
+  /** One retention pass: settled receipts plus settled wakes / outbox rows; open and `unknown` rows always stay. */
+  async pruneRetention(): Promise<{ receipts: number; wakes: number; outbox: number }> {
+    const at = this.now();
+    const receipts = await this.store.db.pruneReceipts({ settledBefore: Math.max(0, at - MUTATION_RECEIPT_RETENTION_MS),
       pendingBefore: Math.max(0, at - MUTATION_PENDING_RETENTION_MS) });
+    const before = this.deliveryBefore(at);
+    const settled = before === null ? { wakesPruned: 0, outboxPruned: 0 } : await this.store.db.pruneDelivery({ settledBefore: before });
+    return { receipts: receipts.pruned, wakes: settled.wakesPruned, outbox: settled.outboxPruned };
   }
 
   /** Persisted wakes never handed to a target, for `SystemWakeQueue.restore`. */
@@ -115,13 +134,11 @@ export class RuntimeDeliveryLedger {
     await this.store.db.resolveOutboxReview({ id, note, at: this.now() });
   }
 
-  /** Periodic receipt retention for a long-running process; returns the stop function. */
+  /** Periodic receipt and delivery retention for a long-running process; returns the stop function. */
   startRetention(intervalMs = RETENTION_SWEEP_MS): () => void {
     const timer = setInterval(() => {
       if (this.store.isReadOnly()) return;
-      const at = this.now();
-      void this.store.db.pruneReceipts({ settledBefore: Math.max(0, at - MUTATION_RECEIPT_RETENTION_MS), pendingBefore: Math.max(0, at - MUTATION_PENDING_RETENTION_MS) })
-        .catch((error) => console.warn('[delivery] receipt retention failed:', error));
+      void this.pruneRetention().catch((error) => console.warn('[delivery] retention failed:', error));
     }, intervalMs);
     timer.unref?.();
     return () => clearInterval(timer);

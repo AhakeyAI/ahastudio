@@ -4,7 +4,7 @@ import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTim
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
-import { buildWorkstreamSnapshot } from '../workstream/workstream-view.js';
+import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
 import type { IpcContext } from './context.js';
 import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
 import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
@@ -403,20 +403,35 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     if (ctx.liveWindow()) patches.push(change);
   }) ?? (() => {});
   // Bursts (a turn ends, a task moves, a board event lands) collapse into one refresh per Workstream.
-  const pending = new Map<string, { reason: string; entityId?: string; timer: ReturnType<typeof setTimeout> }>();
+  // The push carries every reason of the window plus the Workstream record and its sidebar counters,
+  // so the renderer can patch a Workstream it is not showing without asking for a full snapshot.
+  const pending = new Map<string, { reason: string; reasons: Set<string>; entityId?: string; timer: ReturnType<typeof setTimeout> }>();
+  const listEntry = (id: string) => {
+    const workstream = service.store.getWorkstream(id);
+    if (!workstream) return {};
+    try {
+      return { workstream, summary: summarizeWorkstream(service, id) };
+    } catch {
+      return {};
+    }
+  };
   const offChanged = service.store.onChanged((id, reason, entityId) => {
     const entry = pending.get(id);
     if (entry) {
       entry.reason = reason;
+      entry.reasons.add(reason);
       entry.entityId = entityId;
       return;
     }
     pending.set(id, {
-      reason, entityId,
+      reason, reasons: new Set([reason]), entityId,
       timer: setTimeout(() => {
         const latest = pending.get(id);
         pending.delete(id);
-        send('workstream:changed', { workstreamId: id, reason: latest?.reason ?? reason, ...(latest?.entityId ? { entityId: latest.entityId } : {}) });
+        send('workstream:changed', {
+          workstreamId: id, reason: latest?.reason ?? reason, reasons: [...(latest?.reasons ?? [reason])],
+          ...(latest?.entityId ? { entityId: latest.entityId } : {}), ...listEntry(id),
+        });
       }, WORKSTREAM_CHANGE_THROTTLE_MS),
     });
   });

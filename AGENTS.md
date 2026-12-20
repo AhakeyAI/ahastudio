@@ -263,6 +263,17 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     calls as unknown, never re-executing. Mounts call `ctx.beforeCommit` right before their final
     `flushDurable()`. Startup runs `recoverDelivery` before `store.load()` and `sweepDelivery` after
     Shared Space / Git recovery; unknown outcomes only block dispatch and wait for a person.
+    Retention (`recoverDelivery` and the hourly `RuntimeDeliveryLedger.startRetention`) deletes settled wakes
+    (confirmed / dropped / accepted) and outbox rows (acked / failed / cancelled) older than
+    `DELIVERY_RETENTION_MS` (30 days, `deliveryRetentionMs` option); open rows, every `unknown` row and the
+    newest wake (seq allocation) always stay.
+  - Workstream read paths (kernel batch 3, `tests/workstream-kernel-batch3.test.mjs`): only pending AskUser cards
+    stay in memory (history via `askPage`); sidebar counters are cached per Workstream on
+    `WorkstreamStore.changeGeneration` and docs / comments on the provider's `changeRevision`; `workstream:changed`
+    pushes carry `reasons`, the Workstream record and its `summary`, so `WorkstreamClient` fetches a snapshot only
+    for the active / watched Workstream or list-level (`workstream:*`) changes. `measureOutcome` reads untracked
+    files asynchronously up to 500 files / 32 MiB; beyond that it returns `untrackedTruncated` with a nonce
+    `dirtyHash` (never matchable, no ackToken).
     Whole-Profile backup / restore: `electron/persistence/profile-backup.ts` (IPC `profile-backup:*`,
     `delivery:*` in `electron/ipc/profile-backup.ts`); restores switch at the next start by renames and
     keep the old directory. Tests: `tests/sqlite-p4.test.mjs` (crash children in

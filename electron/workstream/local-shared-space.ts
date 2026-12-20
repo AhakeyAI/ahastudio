@@ -342,6 +342,14 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   private coordinator?: ReturnType<typeof sqliteSharedSpace>;
   private readonly active = new Map<string, Set<Promise<unknown>>>();
   private readonly removing = new Set<string>();
+  private readonly revisions = new Map<string, number>();
+  private revisionSeq = 0;
+  private bump(id: string): void {
+    this.revisions.set(id, ++this.revisionSeq);
+  }
+  changeRevision(workstreamId: string): number {
+    return this.revisions.get(workstreamId) ?? 0;
+  }
   private get db(): OrchestrationState {
     return this.options.db;
   }
@@ -350,7 +358,10 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   }
   async recover(): Promise<void> {
     await this.files.recover();
-    for (const ws of await this.db.listWorkstreams()) await this.listDocs(ws.id);
+    for (const ws of await this.db.listWorkstreams()) {
+      this.bump(ws.id);
+      await this.listDocs(ws.id);
+    }
   }
   constructor(private readonly options: LocalSharedSpaceOptions) {
     this.now = options.now ?? (() => Date.now());
@@ -392,9 +403,13 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     const active = this.active.get(id) ?? new Set<Promise<unknown>>();
     this.active.set(id, active);
     const drain = mode === 'read' ? () => this.flushForRead() : this.options.flush;
+    if (mode === 'write') this.bump(id);
     const pending = Promise.resolve().then(drain).then(work);
     active.add(pending);
-    try { return await pending; } finally { active.delete(pending); }
+    try { return await pending; } finally {
+      active.delete(pending);
+      if (mode === 'write') this.bump(id);
+    }
   }
   private safeFile(entry: SpaceEntry, logicalPath: string): string | null {
     const check = checkSharedSpacePath(logicalPath);
@@ -538,10 +553,15 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
       return { doc: structuredClone(doc), content: found.content };
     }, 'read');
   }
-  private observe(row: SharedDocRecord, bytes: Buffer) {
+  private async observe(row: SharedDocRecord, bytes: Buffer) {
     this.options.assertWritable?.(row.workstreamId);
-    return this.db.observeSharedEdit({ workstreamId: row.workstreamId, id: row.id, version: row.version,
-      sha256: sha256(bytes), sizeBytes: bytes.length, at: this.now() });
+    this.bump(row.workstreamId);
+    try {
+      return await this.db.observeSharedEdit({ workstreamId: row.workstreamId, id: row.id, version: row.version,
+        sha256: sha256(bytes), sizeBytes: bytes.length, at: this.now() });
+    } finally {
+      this.bump(row.workstreamId);
+    }
   }
   writeDoc(input: Parameters<SharedSpaceProvider['writeDoc']>[0]): Promise<SharedDocWriteResult> {
     const entry = this.openForWrite(input.workstreamId);
@@ -793,12 +813,17 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   }
 
   async forget(id: string): Promise<void> {
+    this.bump(id);
     this.removing.add(id);
     await Promise.allSettled(this.active.get(id) ?? []);
     this.active.delete(id);
   }
-  cancelRemoval(id: string): void { this.removing.delete(id); }
+  cancelRemoval(id: string): void {
+    this.removing.delete(id);
+    this.bump(id);
+  }
   removeBodies(id: string): void {
+    this.bump(id);
     const root = this.open(id).root;
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     this.spaces.delete(id);

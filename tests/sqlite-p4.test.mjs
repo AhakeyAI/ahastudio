@@ -353,6 +353,75 @@ test('P4: wake journal states — not sent, received, unknown, confirmed — and
   assert.equal((await rt.db.listWakes({ queueKey: 'k:3' }))[0].state, 'queued');
 });
 
+test('P4 B3: retention drops settled wakes and outbox rows only; open and unknown rows (reviewed or not) always stay', async (t) => {
+  const root = tmp(t);
+  let rt = await openRuntime(t, root);
+  const day = 24 * 60 * 60 * 1000;
+  const old = Date.now() - 40 * day;
+  const recent = Date.now() - day;
+  const wake = async (id, key, at, settle) => {
+    await rt.db.recordWake({ id, queueKey: key, priority: 'P1', kind: 'notice', text: id, at });
+    if (settle === 'dropped') await rt.db.dropWakes({ ids: [id], reason: 'test', at });
+    else if (settle) {
+      await rt.db.claimWakes({ queueKey: key, deliveryId: `d-${id}`, ids: [id], leaseUntil: at + 1000, at });
+      if (settle !== 'sending') await rt.db.settleWakes({ deliveryId: `d-${id}`, outcome: settle === 'confirmed' ? 'accepted' : settle, at });
+      if (settle === 'confirmed') await rt.db.confirmWakes({ queueKey: key, at });
+    }
+  };
+  await wake('w-confirmed', 'k:a', old, 'confirmed');
+  await wake('w-accepted', 'k:b', old, 'accepted');
+  await wake('w-dropped', 'k:c', old, 'dropped');
+  await wake('w-unknown', 'k:d', old, 'unknown');
+  await wake('w-queued', 'k:e', old, null);
+  await wake('w-sending', 'k:f', old, 'sending');
+  await wake('w-recent', 'k:g', recent, 'confirmed');
+  await wake('w-newest', 'k:h', old, 'dropped');
+  const intent = async (id, at, settle, recovery = 'manual', state = 'sending') => {
+    await rt.db.beginOutbox({ id, kind: 'cli-turn', target: 'x', dedupeKey: id, recovery, state, leaseUntil: state === 'sending' ? at + 1000 : null, at });
+    if (settle) await rt.db.settleOutbox({ id, state: settle, at });
+  };
+  await intent('o-acked', old, 'acked');
+  await intent('o-failed', old, 'failed');
+  await intent('o-cancelled', old, 'cancelled');
+  await intent('o-unknown-open', old, 'unknown');
+  await intent('o-unknown-resolved', old, 'unknown');
+  await rt.db.resolveOutboxReview({ id: 'o-unknown-resolved', note: 'checked', at: old });
+  await intent('o-recent', recent, 'acked');
+  await intent('o-sending', old, null);
+  await intent('o-pending', old, null, 'receiver-dedupe', 'pending');
+  await rt.close();
+
+  // Startup recovery: reclassification first, then retention in the same transaction.
+  rt = await openRuntime(t, root);
+  assert.deepEqual(rt.report.delivery, { wakesPruned: 3, outboxPruned: 3 });
+  assert.deepEqual(rt.report.wakes.unknown, ['w-sending'], 'a wake mid-send becomes unknown, never pruned');
+  assert.deepEqual(rt.report.outbox.unknown, ['o-sending']);
+  const wakeStates = async () => Object.fromEntries((await rt.db.listWakes({ limit: 1000 })).map((w) => [w.id, w.state]));
+  const outboxStates = async () => Object.fromEntries((await rt.db.listOutbox({ limit: 1000 })).map((o) => [o.id, `${o.state}${o.review ? `/${o.review}` : ''}`]));
+  assert.deepEqual(await wakeStates(), {
+    'w-unknown': 'unknown', 'w-queued': 'queued', 'w-sending': 'unknown', 'w-recent': 'confirmed', 'w-newest': 'dropped',
+  }, 'the newest wake is kept so seq allocation never repeats');
+  assert.deepEqual(await outboxStates(), {
+    'o-unknown-open': 'unknown/open', 'o-unknown-resolved': 'unknown/resolved', 'o-recent': 'acked', 'o-sending': 'unknown/open', 'o-pending': 'pending',
+  });
+  assert.equal((await rt.ledger.openReviews()).length, 2, 'unreviewed unknown outcomes remain for the person');
+
+  // The periodic pass: off when retention is 0, and nothing open or unknown goes even with a huge cut-off.
+  await wake('w-late', 'k:i', old, 'dropped');
+  await wake('w-tail', 'k:j', Date.now(), null);
+  await intent('o-late', old, 'failed');
+  assert.deepEqual(await new RuntimeDeliveryLedger(rt.store, { deliveryRetentionMs: 0 }).pruneRetention(), { receipts: 0, wakes: 0, outbox: 0 });
+  assert.deepEqual(await rt.ledger.pruneRetention(), { receipts: 0, wakes: 2, outbox: 1 }, 'w-late, and w-newest once it is no longer the newest');
+  const future = new RuntimeDeliveryLedger(rt.store, { now: () => Date.now() + 365 * day });
+  assert.deepEqual(await future.pruneRetention(), { receipts: 0, wakes: 1, outbox: 1 }, 'w-recent and o-recent age out');
+  assert.deepEqual(await wakeStates(), { 'w-unknown': 'unknown', 'w-queued': 'queued', 'w-sending': 'unknown', 'w-tail': 'queued' });
+  assert.deepEqual(await outboxStates(), { 'o-unknown-open': 'unknown/open', 'o-unknown-resolved': 'unknown/resolved', 'o-sending': 'unknown/open', 'o-pending': 'pending' });
+  await rt.db.recordWake({ id: 'w-after', queueKey: 'k:z', priority: 'P1', kind: 'notice', text: 'after', at: Date.now() });
+  const seqs = (await rt.db.listWakes({ limit: 1000 })).map((w) => w.seq);
+  assert.equal(new Set(seqs).size, seqs.length);
+  assert.ok(seqs.at(-1) > Math.max(...seqs.slice(0, -1)), 'seq allocation stays monotonic after pruning');
+});
+
 test('P4 fault 3b: a CLI turn sent without acknowledgement becomes unknown, marks the agent, and is never re-dispatched', async (t) => {
   const root = tmp(t);
   const child = await crashChild(root, 'cli-turn');

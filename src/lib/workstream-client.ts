@@ -1,6 +1,6 @@
 import { createContext } from 'react';
 import { getWorkstreamTransport, workstreamAvailable, type WorkstreamTransport } from './workstream-transport';
-import type { OrchestratorRolloverMode, WorkstreamSnapshot, WorkstreamTask } from '../types';
+import type { OrchestratorRolloverMode, WorkstreamEvent, WorkstreamSnapshot, WorkstreamTask } from '../types';
 
 export interface WorkstreamClientState {
   /** False until the first snapshot attempt finished. */
@@ -39,6 +39,9 @@ export class WorkstreamClient {
   private inflight: Promise<void> | null = null;
   private again = false;
   private wanted: string | null = null;
+  /** List patches from pushes, replayed over any snapshot whose request started before them. */
+  private patchSeq = 0;
+  private readonly listPatches = new Map<string, { seq: number; workstream: NonNullable<WorkstreamEvent['workstream']>; summary: NonNullable<WorkstreamEvent['summary']> }>();
   private readonly transport: () => WorkstreamTransport;
   private readonly isAvailable: () => boolean;
 
@@ -92,11 +95,56 @@ export class WorkstreamClient {
       this.set({ loaded: true, available: false });
       return;
     }
-    this.offEvent = this.transport().onEvent((event) => {
-      this.schedule();
-      if (this.watched.has(event.workstreamId)) void this.refreshSpace(event.workstreamId);
-    });
+    this.offEvent = this.transport().onEvent((event) => this.onEvent(event));
     void this.refresh();
+  }
+
+  /**
+   * One full snapshot per relevant change: the active Workstream (and list-level changes) go through
+   * the debounced `refresh`, which also keeps a watched `spaces[active]` in step, so an active and
+   * watched Workstream is never fetched twice. A watched non-active one refreshes its own space. Any
+   * other Workstream only patches its list entry and counters from the push itself.
+   */
+  private onEvent(event: WorkstreamEvent): void {
+    const id = event.workstreamId;
+    const activeId = this.wanted ?? this.state.snapshot?.activeWorkstreamId ?? null;
+    const reasons = event.reasons ?? [event.reason];
+    const listLevel = reasons.some((reason) => typeof reason === 'string' && reason.startsWith('workstream:'));
+    if (id === activeId || listLevel || !this.patchListEntry(event)) this.schedule();
+    if (id !== activeId && this.watched.has(id)) void this.refreshSpace(id);
+  }
+
+  /** Patches a non-active Workstream's record and counters into the cached snapshots; false: a full refresh is needed. */
+  private patchListEntry(event: WorkstreamEvent): boolean {
+    const { workstream, summary } = event;
+    const snapshot = this.state.snapshot;
+    if (!snapshot || !workstream || !summary || workstream.id !== event.workstreamId) return false;
+    const previous = snapshot.summaries[workstream.id];
+    // Unknown to this list, or the Workstream just became read-only (a fence also changes the active view).
+    if (!previous || !snapshot.workstreams.some((ws) => ws.id === workstream.id) || previous.readOnly !== summary.readOnly) return false;
+    this.listPatches.set(workstream.id, { seq: ++this.patchSeq, workstream, summary });
+    let spaces = this.state.spaces;
+    for (const [key, snap] of Object.entries(spaces)) {
+      if (key === workstream.id || !snap.summaries[workstream.id]) continue;
+      if (spaces === this.state.spaces) spaces = { ...spaces };
+      (spaces as Record<string, WorkstreamSnapshot>)[key] = patchEntry(snap, workstream, summary);
+    }
+    this.set({ snapshot: patchEntry(snapshot, workstream, summary), spaces });
+    return true;
+  }
+
+  /** A snapshot requested before a push must not roll that Workstream's entry back; later requests already include it. */
+  private replayPatches(snapshot: WorkstreamSnapshot, startedSeq: number): WorkstreamSnapshot {
+    let out = snapshot;
+    for (const [id, patch] of [...this.listPatches]) {
+      if (patch.seq <= startedSeq) {
+        this.listPatches.delete(id);
+        continue;
+      }
+      if (id === snapshot.activeWorkstreamId || !snapshot.summaries[id]) continue;
+      out = patchEntry(out, patch.workstream, patch.summary);
+    }
+    return out;
   }
 
   private disconnect(): void {
@@ -123,7 +171,9 @@ export class WorkstreamClient {
     const run = (async () => {
       const prevActiveId = this.state.snapshot?.activeWorkstreamId ?? null;
       const workstreamId = this.wanted ?? prevActiveId ?? undefined;
-      const res = await this.transport().snapshot(workstreamId ? { workstreamId } : {});
+      const startedSeq = this.patchSeq;
+      const fetched = await this.transport().snapshot(workstreamId ? { workstreamId } : {});
+      const res = fetched.ok ? { ...fetched, snapshot: this.replayPatches(fetched.snapshot, startedSeq) } : fetched;
       if (res.ok) {
         const activeId = res.snapshot.activeWorkstreamId;
         const existingIds = new Set(res.snapshot.workstreams.map((ws) => ws.id));
@@ -244,6 +294,14 @@ export class WorkstreamClient {
   findTask(taskId: string, workstreamId: string | null | undefined): WorkstreamTask | null {
     return this.spaceSnapshot(workstreamId)?.tasks.find((task) => task.id === taskId) ?? null;
   }
+}
+
+function patchEntry(snap: WorkstreamSnapshot, workstream: NonNullable<WorkstreamEvent['workstream']>, summary: NonNullable<WorkstreamEvent['summary']>): WorkstreamSnapshot {
+  return {
+    ...snap,
+    workstreams: snap.workstreams.map((ws) => (ws.id === workstream.id ? workstream : ws)),
+    summaries: { ...snap.summaries, [workstream.id]: summary },
+  };
 }
 
 export const workstreamClient = new WorkstreamClient();

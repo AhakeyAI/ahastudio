@@ -457,10 +457,12 @@ test('AskUser queue: validation, multiple pending groups, supersede, answer/dism
   const replacement = queue.enqueue(ws.id, { askedByAgentId: orch, taskId: 'TASK-1', questions: [question('存储v2')], replacePending: true });
   assert.deepEqual(replacement.superseded, [first.item.id]);
   assert.deepEqual(queue.listPending(ws.id).map((i) => i.id), [other.item.id, replacement.item.id]);
-  const old = queue.get(ws.id, first.item.id);
+  // Settled cards leave memory (B6); their history is read from SQLite.
+  assert.equal(queue.get(ws.id, first.item.id), null);
+  const old = (await store.askPage(ws.id, { status: 'superseded', limit: 10 })).items.find((i) => i.id === first.item.id);
   assert.equal(old.status, 'superseded');
   assert.equal(old.supersededById, replacement.item.id);
-  assertCode(() => queue.answer(ws.id, first.item.id, { 0: { selectedLabels: ['A'] } }), 'invalid_argument');
+  assertCode(() => queue.answer(ws.id, first.item.id, { 0: { selectedLabels: ['A'] } }), 'not_found');
   assertCode(() => queue.enqueue(ws.id, { askedByAgentId: orch, questions: [question()], supersedes: [first.item.id] }), 'not_found');
 
   assertCode(() => queue.answer(ws.id, other.item.id, { 0: { selectedLabels: ['A'] } }), 'invalid_argument');
@@ -470,7 +472,8 @@ test('AskUser queue: validation, multiple pending groups, supersede, answer/dism
   const answered = queue.answer(ws.id, other.item.id, { 0: { selectedLabels: [], customText: '都不要，换方案 C' }, 1: { selectedLabels: ['A', 'B'] } });
   assert.equal(answered.status, 'answered');
   assert.deepEqual(answered.answers[1].selectedLabels, ['A', 'B']);
-  assertCode(() => queue.answer(ws.id, other.item.id, { 0: { selectedLabels: ['A'] }, 1: { selectedLabels: ['A'] } }), 'invalid_argument');
+  assertCode(() => queue.answer(ws.id, other.item.id, { 0: { selectedLabels: ['A'] }, 1: { selectedLabels: ['A'] } }), 'not_found');
+  assertCode(() => queue.dismiss(ws.id, other.item.id), 'not_found');
   const dismissed = queue.dismiss(ws.id, replacement.item.id);
   assert.equal(dismissed.status, 'dismissed');
   assert.deepEqual(queue.listPending(ws.id), []);

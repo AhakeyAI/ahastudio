@@ -44,26 +44,91 @@ export interface WorkstreamSnapshotView {
   persistenceHealth: PersistenceHealth | null;
 }
 
+/** The store-owned part of a summary, valid while `WorkstreamStore.changeGeneration` stays put. */
+interface StoreCounts { generation: number; inProgress: number; inReview: number; pendingAsks: number; outcomeUnknown: number }
+interface DocsEntry { revision: number; docs: SharedSpaceDocument[]; docComments: SharedDocComment[] }
+interface ViewCache { counts: Map<string, StoreCounts>; docs: Map<string, DocsEntry> }
+
+const viewCaches = new WeakMap<WorkstreamService, ViewCache>();
+
+function viewCache(service: WorkstreamService): ViewCache {
+  let cache = viewCaches.get(service);
+  if (!cache) viewCaches.set(service, cache = { counts: new Map(), docs: new Map() });
+  return cache;
+}
+
+/** Store-owned counters, recomputed only for a Workstream whose change generation moved (no clones). */
+function storeCounts(service: WorkstreamService, workstreamId: string): StoreCounts {
+  const cache = viewCache(service).counts;
+  const store = service.store;
+  const generation = store.changeGeneration(workstreamId);
+  const cached = cache.get(workstreamId);
+  if (cached && cached.generation === generation) return cached;
+  const tasks = service.tasks.statusCounts(workstreamId);
+  const counts: StoreCounts = {
+    generation,
+    inProgress: tasks.in_progress ?? 0,
+    inReview: tasks.in_review ?? 0,
+    pendingAsks: store.pendingAskCount(workstreamId),
+    outcomeUnknown: store.countAgents(workstreamId, (a) => !a.archived && a.lastOutcomeUnknown),
+  };
+  cache.set(workstreamId, counts);
+  return counts;
+}
+
+/**
+ * Sidebar counters. Tasks, AskUser cards and unknown outcomes are cached per Workstream and marked
+ * dirty by the store's change generation; permission requests, nested-Swarm grants and the read-only
+ * flag live outside the store and are read fresh every time.
+ */
 export function summarizeWorkstream(service: WorkstreamService, workstreamId: string): WorkstreamSummaryCounts {
-  const tasks = service.tasks.listTasks(workstreamId);
-  const agents = service.store.listAgents(workstreamId);
+  const counts = storeCounts(service, workstreamId);
   let swarmGrants = 0;
   const swarm = service.bridge.swarm;
-  const ws = service.store.getWorkstream(workstreamId);
-  if (swarm && ws) {
-    for (const swarmId of ws.swarmSessionIds) {
+  if (swarm) {
+    for (const swarmId of service.store.nestedSwarmIds(workstreamId)) {
       for (const member of swarm.store.listMembers(swarmId)) {
         if (member.state !== 'killed') swarmGrants += (member.grantRequests ?? []).length;
       }
     }
   }
   return {
-    inProgress: tasks.filter((t) => t.status === 'in_progress').length,
-    inReview: tasks.filter((t) => t.status === 'in_review').length,
-    pendingAsks: service.store.listAskUserItems(workstreamId).filter((item) => item.status === 'pending').length,
-    waitingOnYou: service.listPermissionRequests(workstreamId).length + agents.filter((a) => a.lastOutcomeUnknown).length + swarmGrants,
+    inProgress: counts.inProgress,
+    inReview: counts.inReview,
+    pendingAsks: counts.pendingAsks,
+    waitingOnYou: service.listPermissionRequests(workstreamId).length + counts.outcomeUnknown + swarmGrants,
     readOnly: service.store.isWorkstreamReadOnly(workstreamId),
   };
+}
+
+/**
+ * Documents and comments of one Workstream, re-queried from SQLite only after the provider's change
+ * revision moved (any doc / comment write, delete, observed edit or recovery invalidates at once).
+ * A read that overlapped a change is returned but not cached.
+ */
+async function docsAndComments(service: WorkstreamService, workstreamId: string): Promise<{ docs: SharedSpaceDocument[]; docComments: SharedDocComment[] }> {
+  const space = service.space;
+  const revisionOf = typeof space.changeRevision === 'function' ? (id: string) => space.changeRevision!(id) : null;
+  const cache = viewCache(service).docs;
+  const revision = revisionOf?.(workstreamId);
+  const cached = cache.get(workstreamId);
+  if (revisionOf && cached && cached.revision === revision) return { docs: [...cached.docs], docComments: [...cached.docComments] };
+  let failed = false;
+  const [docs, docComments] = await Promise.all([
+    space.listDocs(workstreamId).catch(() => { failed = true; return []; }),
+    space.listComments(workstreamId).catch(() => { failed = true; return []; }),
+  ]);
+  if (revisionOf && revision !== undefined && !failed && revisionOf(workstreamId) === revision) {
+    cache.set(workstreamId, { revision, docs, docComments });
+  }
+  return { docs: [...docs], docComments: [...docComments] };
+}
+
+function pruneViewCache(service: WorkstreamService, ids: ReadonlySet<string>): void {
+  const cache = viewCache(service);
+  for (const map of [cache.counts, cache.docs]) {
+    for (const id of map.keys()) if (!ids.has(id)) map.delete(id);
+  }
 }
 
 /** Builds the renderer snapshot of every Workstream (list + counters) and the details of the active one. */
@@ -84,6 +149,7 @@ export async function buildWorkstreamSnapshot(
     ?? null;
   const summaries: Record<string, WorkstreamSummaryCounts> = {};
   for (const ws of workstreams) summaries[ws.id] = summarizeWorkstream(service, ws.id);
+  pruneViewCache(service, new Set(workstreams.map((ws) => ws.id)));
   const persistenceHealth = typeof service.store.getPersistenceHealth === 'function'
     ? service.store.getPersistenceHealth()
     : null;
@@ -103,13 +169,9 @@ export async function buildWorkstreamSnapshot(
       if (active.swarmSessionIds.includes(summary.id)) swarms[summary.id] = summary;
     }
   }
-  const [asks, docs, docComments] = await Promise.all([
-    service.store.askPage(active.id, { status: 'pending', limit: 50 }).catch(() => ({
-      items: service.store.listAskUserItems(active.id).filter((item) => item.status === 'pending').slice(0, 50),
-    })),
-    service.space.listDocs(active.id).catch(() => []),
-    service.space.listComments(active.id).catch(() => []),
-  ]);
+  // Every pending card is resident (settled ones leave memory), so the first page needs no SQLite read.
+  const asks = { items: service.askUser.listPending(active.id).slice(0, 50) };
+  const { docs, docComments } = await docsAndComments(service, active.id);
   return {
     ...empty,
     tasks: service.tasks.listTasks(active.id),

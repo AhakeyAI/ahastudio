@@ -410,6 +410,15 @@ export class WorkstreamTaskStore {
     return clone(next);
   }
 
+  /** Live (not deleted) tasks per status, without cloning them (sidebar counters). */
+  statusCounts(workstreamId: string): Partial<Record<WorkstreamTask['status'], number>> {
+    const counts: Partial<Record<WorkstreamTask['status'], number>> = {};
+    for (const { task } of this.tasksFor(workstreamId).values()) {
+      if (task && !task.deletedAt) counts[task.status] = (counts[task.status] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   listTasks(workstreamId: string, filter: ListTasksFilter = {}): WorkstreamTask[] {
     const statuses = filter.statuses ? new Set(filter.statuses) : null;
     const query = filter.query?.trim().toLowerCase();
