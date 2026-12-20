@@ -3,7 +3,7 @@ import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
 import { getSwarmTransport } from '../../lib/swarm-transport';
-import { filterPosts, hostEvent, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
+import { filterPosts, hostEvent, memoryCandidates, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { workstreamClient } from '../../lib/workstream-client';
 import {
@@ -16,7 +16,7 @@ import {
   type UnifiedBoardEntry,
   type UnifiedBoardFilter,
 } from '../../lib/workstream-panel-model';
-import type { SwarmPost, WorkstreamAgentView, WorkstreamBoardEvent, WorkstreamTask } from '../../types';
+import type { BrainTarget, SwarmPost, WorkstreamAgentView, WorkstreamBoardEvent, WorkstreamTask } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
 import { SwarmPostText } from './SwarmPostText';
 import { useBoardVirtualizer } from './useBoardVirtualizer';
@@ -81,10 +81,31 @@ function PostAuthor({ from }: { from: string }) {
   return <SwarmAvatar name={from} size={28} />;
 }
 
+/** One fact a member offered for memory: the person keeps it with one click (a dated line, undone from History). */
+function MemoryCandidate({ fact, target }: { fact: string; target: BrainTarget }) {
+  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const keep = async () => {
+    setState('saving');
+    const result = await window.vibeMeet?.memory?.quickAdd({ target, scope: 'project', fact });
+    setError(result && !result.ok ? result.error : null);
+    setState(result?.ok ? 'saved' : 'idle');
+  };
+  return (
+    <div className="swarm-candidate">
+      <span>{fact}</span>
+      <button type="button" className="swarm-link" disabled={state !== 'idle'} title={error ?? '写入本项目的 MEMORY.md，可在记忆面板的历史里撤回'} onClick={() => void keep()}>
+        {state === 'saved' ? '已记住' : error ? '重试' : '记住'}
+      </button>
+    </div>
+  );
+}
+
 const BoardPost = memo(function BoardPost({
-  post, highlighted, onRef, knownSeqs,
-}: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number> }) {
+  post, highlighted, onRef, knownSeqs, memoryTarget,
+}: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number>; memoryTarget?: BrainTarget | null }) {
   const [expanded, setExpanded] = useState(false);
+  const candidates = useMemo(() => (post.isDone && memoryTarget ? memoryCandidates(post.text) : []), [post.isDone, post.text, memoryTarget]);
   const event = hostEvent(post);
   const long = post.text.length > LONG_POST_CHARS || post.text.split('\n').length > 9;
   const targets = post.mentions.length > 0 ? post.mentions.map((m) => `@${m}`).join(' ') : `#${post.channel}`;
@@ -106,6 +127,12 @@ const BoardPost = memo(function BoardPost({
         </div>
         {long && (
           <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? '收起' : '展开全文'}</button>
+        )}
+        {candidates.length > 0 && memoryTarget && (
+          <div className="swarm-candidates">
+            <span className="swarm-post-meta">记忆候选</span>
+            {candidates.map((fact) => <MemoryCandidate key={fact} fact={fact} target={memoryTarget} />)}
+          </div>
         )}
       </div>
     </article>
@@ -470,6 +497,9 @@ function S2SwarmBoard({
   focusSeq?: number | null;
 }) {
   const { session, members, posts } = detail;
+  const memoryTarget = useMemo<BrainTarget | null>(
+    () => (session.coordinatorSessionId ? { kind: 'session', id: session.coordinatorSessionId } : null), [session.coordinatorSessionId],
+  );
   const [filter, setFilter] = useState<BoardFilter>(EMPTY_FILTER);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
@@ -578,7 +608,7 @@ function S2SwarmBoard({
               if (!post) return null;
               return (
                 <div key={item.key} className="swarm-board-slot" data-index={item.index} ref={board.virtualizer.measureElement}>
-                  <BoardPost post={post} highlighted={highlight === post.seq} onRef={jumpTo} knownSeqs={knownSeqs} />
+                  <BoardPost post={post} highlighted={highlight === post.seq} onRef={jumpTo} knownSeqs={knownSeqs} memoryTarget={memoryTarget} />
                 </div>
               );
             })}

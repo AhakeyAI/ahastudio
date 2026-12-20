@@ -1897,8 +1897,6 @@ export class AgentSessionManager {
         return;
       }
       info.providerSessionId = openedId;
-      // If optional memory MCP failed to become ready in open(), do not advertise memory tools to the model.
-      if (brainMcp && driver.optionalMcpReady === false) session.launchedBrainMcp = false;
       // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
       if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
       if (this.disposing || session.driver !== driver || session.generation !== generation) {

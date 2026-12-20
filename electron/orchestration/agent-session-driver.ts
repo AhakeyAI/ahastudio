@@ -223,7 +223,7 @@ export interface AgentSessionDriver {
   /** Model and reasoning effort the provider reported for the conversation, once `open` resolved. */
   readonly effectiveModel?: string | null;
   readonly effectiveEffort?: string | null;
-  /** When launched with an optional Aha MCP server (e.g. project memory), whether it became ready during `open`. */
+  /** Whether an optional Aha MCP server (project memory) was listed during `open`; a late one still serves its tools. */
   readonly optionalMcpReady?: boolean;
   readonly latestTurnKey: string | null;
 

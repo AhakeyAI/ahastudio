@@ -643,8 +643,11 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       try {
         if (await this.checkAhaMcpTool(threadId, toolName, Math.min(remaining, 3_000))) return true;
       } catch (error) {
-        console.warn('[codex] optional Aha MCP warmup skipped:', error instanceof Error ? error.message : String(error));
-        return false;
+        // A slow first listing is retried inside the budget; only a lost app-server ends the warm-up.
+        if (this.disconnected) {
+          console.warn('[codex] optional Aha MCP warmup skipped:', error instanceof Error ? error.message : String(error));
+          return false;
+        }
       }
       const left = deadline - Date.now();
       if (left <= 0) break;

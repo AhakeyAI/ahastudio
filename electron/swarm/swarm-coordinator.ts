@@ -1,6 +1,7 @@
 import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
 import { buildMemoryProtocol } from '../agent-runtime/brain-prompt.js';
 import type { SystemWakeQueue, WakeDeliveryResult, WakeEvent, WakeTarget } from '../agent-runtime/wake-queue.js';
+import { memoryCandidates } from './swarm-board.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmPost, SwarmSession } from './swarm-types.js';
 
@@ -96,7 +97,7 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
     const rawText = post.text.length > MAX_WAKE_POST_CHARS
       ? `${post.text.slice(0, MAX_WAKE_POST_CHARS)}…（截断，用 read_board seqs=[${post.seq}] 看全文）`
       : post.text;
-    const candidateHint = post.isDone && /(?:memory\s+candidates|记忆候选)/iu.test(post.text)
+    const candidateHint = post.isDone && memoryCandidates(post.text).length > 0
       ? '\n[提示：成员汇报包含记忆候选，核实后请将长期有效的规则、约束或教训用 MemoryRemember 落盘]'
       : '';
     return {

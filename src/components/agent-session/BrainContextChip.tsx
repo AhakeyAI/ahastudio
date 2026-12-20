@@ -6,14 +6,15 @@ import { ComposerPopover } from './ComposerPopover';
 
 /** Local-only view of the memory files this thread loaded; nothing here reaches the provider. */
 export const BrainContextChip = memo(function BrainContextChip({
-  context, onShow,
+  context, use, onShow,
 }: {
   context: SessionBrainContext | null | undefined;
+  use?: { reads: number; writes: number } | null;
   /** Opens the memory panel (optionally focusing the clicked file's scope). */
   onShow?: (id?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const view = brainContextView(context);
+  const view = brainContextView(context, use);
   if (!view) return null;
   function row(item: BrainContextRow) {
     return (
@@ -53,10 +54,13 @@ export const BrainContextChip = memo(function BrainContextChip({
         </button>
       )}
     >
-      <div className="asv-pop-section">
-        <div className="asv-pop-heading">本会话已加载的记忆</div>
-        {view.included.map(row)}
-      </div>
+      {view.included.length > 0 && (
+        <div className="asv-pop-section">
+          <div className="asv-pop-heading">本会话已加载的记忆</div>
+          {view.included.map(row)}
+        </div>
+      )}
+      {view.use && <div className="asv-pop-row-desc asv-context-hint">{view.use}</div>}
       <div className="asv-pop-row-desc asv-context-hint">仅本地可见。后续回合同步外部修改，并按你的消息带入相关记忆。</div>
       {onShow && (
         <button type="button" className="asv-pop-row" onClick={() => { setOpen(false); onShow(); }}>

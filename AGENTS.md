@@ -204,7 +204,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `MemoryForget` or a tidy-up. MCP: `MemoryRemember` / `MemoryForget` / `MemoryRead` (descriptions < 1KB) on the Swarm, Workstream and
   `brain` planes; Swarm members only read. `memory-session-sync.ts` is the `BrainPromptLoader`: first 200 lines + USER_MEMORY.md at a
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
-  `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
+  `MemoryUpdatedRow` receipt). Each later turn of the person's also gets `recall` (`memory-recall.ts`: zero-model, up to 3 stored
+  lines the message is about, once per thread, ~1 KiB) and a save nudge when the message reads like a correction or decision.
+  Real-CLI acceptance (two short turns of CLI quota):
+  `node --import ./tests/register-electron-stub.mjs scripts/memory-acceptance.mjs --cli codex`. Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
   History row; ops never retire or demote protected, kept or salvage-left lines (`exempt`); 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
   Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream

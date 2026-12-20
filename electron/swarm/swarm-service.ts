@@ -29,6 +29,7 @@ import {
   parsePostText,
   resolveWakeTargets,
   SWARM_NAME_PATTERN,
+  memoryCandidates,
 } from './swarm-board.js';
 import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
@@ -356,6 +357,12 @@ export class SwarmService {
   /** Whether project memory is wired on this host (enables post-Swarm memory distillation hints). */
   get hasBrainPrompt(): boolean {
     return Boolean(this.deps.brainPrompt);
+  }
+
+  /** What members offered for memory in their `[done]` posts, newest last. */
+  memoryCandidates(swarmId: string): { from: string; seq: number; fact: string }[] {
+    return this.store.listPosts(swarmId).filter((post) => post.isDone && post.from !== 'coordinator')
+      .flatMap((post) => memoryCandidates(post.text).map((fact) => ({ from: post.from, seq: post.seq, fact }))).slice(-20);
   }
 
   /** The caller a Swarm MCP token belongs to, or null (tokens live in memory and die with the app). */

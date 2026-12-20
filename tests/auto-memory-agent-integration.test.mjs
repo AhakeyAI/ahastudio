@@ -239,7 +239,7 @@ test('MemoryRemember ref/replaces/topic auto-link, MemoryRead scope=all, and tas
   assert.equal(swWrite.status, 'unavailable')
 })
 
-test('AgentSessionManager injects direct memory protocol, honors optionalMcpReady=false, and reloads memory after auto-compaction', async t => {
+test('AgentSessionManager injects direct memory protocol, keeps memory guidance after a slow MCP warm-up, and reloads memory after auto-compaction', async t => {
   const root = mkdtempSync(join(tmpdir(), 'aha-asm-mem-int-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const launchedOpts = []
@@ -312,12 +312,12 @@ test('AgentSessionManager injects direct memory protocol, honors optionalMcpRead
   assert.equal(recallAccepted, 1)
   assert.deepEqual(manager.list().find(info => info.id === s1.id).brainContext.included.at(-1).lines, ['memory/release.md · x'])
 
-  // When optional MCP warmup failed (optionalMcpReady=false), session does not advertise memory tools.
+  // A warm-up that ran out of time does not take the tools away: the server usually connects moments later.
   optionalReady = false
   const s2 = await manager.create({ cwd: root, provider: 'codex', policy: 'workspace-write' })
   await manager.send(s2.id, { text: 'MCP 失败时的第一条消息' })
   await new Promise(r => setTimeout(r, 25))
-  assert.deepEqual(promptRequests[2], { budget: { kind: 'first' }, hasQuery: false, canWrite: false })
+  assert.deepEqual(promptRequests[2], { budget: { kind: 'first' }, hasQuery: true, canWrite: true })
 })
 
 test('Workstream & Swarm prompts, UpdateTask brainNote, AskUser tidy-up supplements, Swarm candidates/complete, and journal summaries', async t => {
@@ -399,12 +399,21 @@ test('Workstream & Swarm prompts, UpdateTask brainNote, AskUser tidy-up suppleme
       }],
     },
     markCoordinatorSeen: () => {},
+    memoryCandidates: () => [{ from: 'worker', seq: 5, fact: 'Lesson: Windows 必须先 rmdir junction' }],
   }
   const wakeEvents = coordinatorWakeEvents(mockSwarmService, mockSwarmService.store.getSession())
   assert.match(wakeEvents[0].text, /记忆候选.*MemoryRemember/)
   const completed = await dispatchSwarmTool(mockSwarmService, { swarmId: 'sw-1', role: 'coordinator', name: 'coordinator', sessionId: 'c1' }, 'swarm', { action: 'complete' })
   assert.equal(completed.phase, 'completed')
   assert.match(completed.memoryHint ?? '', /MemoryRemember/)
+  assert.deepEqual(completed.memoryCandidates, [{ from: 'worker', seq: 5, fact: 'Lesson: Windows 必须先 rmdir junction' }])
+
+  const { memoryCandidates } = await import('../dist-electron/swarm/swarm-board.js')
+  assert.deepEqual(memoryCandidates('[done] 修好了。\n\n**Memory candidates:**\n- Lesson: 先 rmdir junction\n* Fact: ConPTY 并发 2\n1. 无\n\n下一步：等评审\n- 不是候选'),
+    ['Lesson: 先 rmdir junction', 'Fact: ConPTY 并发 2'])
+  assert.deepEqual(memoryCandidates('[done] ok\n记忆候选：Lesson: 单行也算'), ['Lesson: 单行也算'])
+  assert.deepEqual(memoryCandidates('[done] ok\nMemory candidates: none'), [])
+  assert.deepEqual(memoryCandidates('[done] 没有候选'), [])
 })
 
 test('ClaudeSessionDriver warms optional memory MCP non-fatally and emits onContextCompacted on compact_boundary', async t => {
