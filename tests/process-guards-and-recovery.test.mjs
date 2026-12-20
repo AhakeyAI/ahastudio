@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -319,10 +319,16 @@ test('a signalled terminal daemon logs the signal instead of idle and mirrors co
     '}, 25);',
     '',
   ].join('\n'));
-  const electronDist = resolve('node_modules/electron/dist');
-  const runtime = join(electronDist, readFileSync(resolve('node_modules/electron/path.txt'), 'utf8').trim());
+  const electronPathTxt = resolve('node_modules/electron/path.txt');
+  // CI installs the Electron binary on Windows only; entry.js is a plain Node script and never
+  // loads native PTY bindings until a terminal is spawned, so Node itself runs it on every OS.
+  const runtime = process.platform === 'win32' && existsSync(electronPathTxt)
+    ? join(resolve('node_modules/electron/dist'), readFileSync(electronPathTxt, 'utf8').trim())
+    : process.execPath;
   // No ConPTY warmup host (it could outlive the daemon) and a cwd outside the folder removed afterwards.
-  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', AHA_TERMINAL_DAEMON_LOG_DIR: logs, AHA_DISABLE_CONPTY_WARMUP: '1' };
+  const env = { ...process.env, AHA_TERMINAL_DAEMON_LOG_DIR: logs, AHA_DISABLE_CONPTY_WARMUP: '1' };
+  if (runtime !== process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(runtime, ['--require', preload, resolve('dist-electron/terminal-daemon/entry.js'), dataDir], {
     env, cwd: tmpdir(), windowsHide: true, stdio: 'ignore',
   });
