@@ -18,7 +18,8 @@ import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
 import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
-import { registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
+import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
+import { registerAppUpdateIpc } from './ipc/app-update.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
@@ -31,6 +32,7 @@ import {
 } from './renderer-security.js';
 import {
   getAgentPermissions,
+  getAppUpdateSettings,
   getCliEnv,
   getSettings,
   installSettings,
@@ -60,6 +62,10 @@ import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { registerOnboardingIpc } from './ipc/onboarding.js';
 import { createOnboardingHost } from './onboarding.js';
 import { APP_ID, APP_NAME, discardUnusedDefaultDir, resolveBootstrapUserData } from './app-identity.js';
+import { AppUpdaterService } from './updater/app-updater-service.js';
+import { collectBusyWork, formatBusyWorkBrief } from './updater/busy-work.js';
+import { createElectronUpdaterBackend } from './updater/electron-updater-adapter.js';
+import { describeUpdateContextForStartupRecovery } from './updater/update-attempt-store.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const APP_ROOT = resolve(__dirname, '..');
@@ -132,12 +138,14 @@ let disposeAgentIpc: (() => void) | null = null;
 let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
 let disposeLocalTools: (() => void) | null = null;
+let disposeAppUpdate: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopPlatform: (() => Promise<void>) | undefined;
 let startup: Promise<void> | undefined;
 let initializationFailure: StartupError | undefined;
 let quitting = false;
 let drained = false;
+let installingUpdate = false;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -306,13 +314,23 @@ function openDataFolder() {
 
 /** Lets the person pick a backup generation (this Profile's or any folder) and switches it in. */
 async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Promise<boolean> {
-  const shown = diagnostics.backups.slice(0, 3);
-  const label = (b: (typeof shown)[number]) => `${new Date(b.createdAt).toLocaleString()}${b.complete ? '' : '（不完整）'}`;
+  const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
+  const orderedBackups = [...diagnostics.backups].sort((a, b) => {
+    if (updateCtx?.backupId && a.id === updateCtx.backupId) return -1;
+    if (updateCtx?.backupId && b.id === updateCtx.backupId) return 1;
+    return b.createdAt - a.createdAt;
+  });
+  const shown = orderedBackups.slice(0, 3);
+  const label = (b: (typeof shown)[number]) => {
+    const prefix = updateCtx?.backupId && b.id === updateCtx.backupId ? '更新前自动备份 · ' : '';
+    return `${prefix}${new Date(b.createdAt).toLocaleString()}${b.complete ? '' : '（不完整）'}`;
+  };
   const buttons = [...shown.map(label), '选择备份文件夹…', '取消'];
   // Two generations of the same second share a label: pick by button index, never by text.
   const index = await askIndex({
     type: 'question', message: '从备份恢复',
-    detail: (shown.length ? '选择一个备份，或选择其他位置的备份文件夹（包含 manifest.json）。' : '此工作区下没有找到备份。请选择备份文件夹（包含 manifest.json）。')
+    detail: (updateCtx ? `${updateCtx.note}\n\n` : '')
+      + (shown.length ? '选择一个备份，或选择其他位置的备份文件夹（包含 manifest.json）。' : '此工作区下没有找到备份。请选择备份文件夹（包含 manifest.json）。')
       + BACKUP_SCOPE_NOTE,
     buttons,
   });
@@ -357,7 +375,11 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
   }
   const text = describeStartup(result.kind === 'newer' ? 'newer' : result.problem);
   const error = result.kind === 'failed' ? result.error : undefined;
-  const detail = error ? `${text.detail}\n\n${error.code ? `[${error.code}] ` : ''}${error.message}` : text.detail;
+  const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
+  const updatePrefix = updateCtx ? `${updateCtx.note}\n\n` : '';
+  const detail = error
+    ? `${updatePrefix}${text.detail}\n\n${error.code ? `[${error.code}] ` : ''}${error.message}`
+    : `${updatePrefix}${text.detail}`;
   const actions = result.kind === 'newer' ? [exportLabel, folder, quit]
     : result.problem === 'upgrade-failed' ? ['重试升级', '整组回滚到升级前', restore, exportLabel, folder, quit]
       : ['busy', 'permission', 'disk-full', 'io'].includes(result.problem) ? ['重试', exportLabel, folder, quit]
@@ -469,7 +491,7 @@ async function startApp() {
   }
 
   const ipcCtx: IpcContext = {
-    liveWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    liveWindow: () => (!installingUpdate && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     getCurrentCwd: () => currentCwd,
     daemon: {
       dataDir: paths.terminalDaemon,
@@ -1394,28 +1416,29 @@ async function startApp() {
     });
     disposeSearch = () => { observeSearchSecrets(undefined); unregister(); };
   } catch { console.warn('[search] 搜索不可用，业务存储仍可正常使用。'); }
+  const runWholeProfileBackup = () => createProfileBackup(profile, {
+    profileRoot, backupsRoot,
+    // Pause new agent writes, then drain the runtime batch, history and memory before the worker copies both databases.
+    quiesce: async () => {
+      const release = controlPlane.hold();
+      try {
+        // Writes already executing finish (and commit) before the snapshot; new ones wait.
+        await controlPlane.drainWrites();
+        await workstreamStore.flushDurable();
+        await timelineJournal.flush();
+        await autoMemory.record.historySettled();
+        await memoryJournal.settled();
+        await memorySalvage.settled();
+      } catch (error) {
+        release();
+        throw error;
+      }
+      return release;
+    },
+  });
   const disposeProfileBackup = registerProfileBackupIpc({
     isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
-    create: async () => summary(await createProfileBackup(profile, {
-      profileRoot, backupsRoot,
-      // Pause new agent writes, then drain the runtime batch, history and memory before the worker copies both databases.
-      quiesce: async () => {
-        const release = controlPlane.hold();
-        try {
-          // Writes already executing finish (and commit) before the snapshot; new ones wait.
-          await controlPlane.drainWrites();
-          await workstreamStore.flushDurable();
-          await timelineJournal.flush();
-          await autoMemory.record.historySettled();
-          await memoryJournal.settled();
-          await memorySalvage.settled();
-        } catch (error) {
-          release();
-          throw error;
-        }
-        return release;
-      },
-    })),
+    create: async () => summary(await runWholeProfileBackup()),
     list: async () => (await listBackups(backupsRoot)).map(summary),
     restore: async (id) => {
       const generation = (await listBackups(backupsRoot)).find((g) => g.id === id);
@@ -1481,21 +1504,24 @@ async function startApp() {
       endpoint: controlPlane,
     });
     return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped, ...Array.from(accountCatalogs, catalog => catalog.dispose())]).then(async results => {
-      for (const result of results) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
+      const shutdownErrors: unknown[] = [];
+      for (const result of results) if (result.status === 'rejected') shutdownErrors.push(result.reason);
       // Every timeline producer has stopped: hand over buffered output tails, then drain history.
       workstreamService?.flushTimelineHistory();
       swarmService.flushTimelineHistory();
       try {
         await timelineJournal.close();
       } catch (error) {
-        console.warn('[shutdown] session history not fully saved:', error);
+        shutdownErrors.push(error);
       }
       const writes = await Promise.allSettled([
         workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped,
         memoryJournal.settled(), memorySalvage.settled(),
       ]);
-      for (const result of writes) if (result.status === 'rejected') console.warn('[shutdown]', result.reason);
+      for (const result of writes) if (result.status === 'rejected') shutdownErrors.push(result.reason);
       await autoMemory.record.historySettled();
+      for (const error of shutdownErrors) console.warn('[shutdown]', error);
+      if (installingUpdate && shutdownErrors.length) throw new AggregateError(shutdownErrors, '部分运行任务或数据未能正常关闭');
     });
   };
   disposeOrchestration = () => {
@@ -1517,8 +1543,103 @@ async function startApp() {
   registerWorkspaceFsIpc(ipcCtx);
   registerDialogIpc(ipcCtx);
   registerAsrIpc();
+  const isAppWindowSender = (id: number) =>
+    id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id);
+
+  const inspectUpdaterBusyWork = () => collectBusyWork({
+    agentSessions: () => agentSessions.list(),
+    workstreamAgents: () => workstreamStore.listWorkstreams()
+      .filter((ws) => ws.status !== 'archived')
+      .flatMap((ws) => workstreamStore.listAgents(ws.id)),
+    swarmMembers: () => swarmStore.listSessions()
+      .flatMap((session) => swarmStore.listMembers(session.id).map((member) => ({ ...member, swarmTitle: session.title }))),
+    workstreamTasks: () => workstreamStore.listWorkstreams()
+      .filter((ws) => ws.status !== 'archived')
+      .flatMap((ws) => workstreamService.tasks.listTasks(ws.id)),
+    terminals: () => shellPtyCtrl.tracker.listTerminals(),
+    backgroundJobs: () => memoryTidyUp.activeProjects().map((key) => ({
+      id: `memory-tidy:${key}`,
+      label: `记忆整理 (${key})`,
+    })),
+  });
+
+  const updaterBackend = createElectronUpdaterBackend({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+  });
+  const appUpdater = new AppUpdaterService({
+    currentVersion: app.getVersion(),
+    currentExecutablePath: process.execPath,
+    updateStatePath: paths.updateState,
+    backend: updaterBackend,
+    forceRunAfterInstall: !(updaterBackend.allowedLocalFeedUrl && process.env.AHA_UPDATE_TEST_SKIP_RELAUNCH === '1'),
+    getSettings: () => getAppUpdateSettings(app.getVersion()),
+    saveSettings: async (next) => {
+      await updateSettings({ appUpdate: next });
+      return getAppUpdateSettings(app.getVersion());
+    },
+    inspectBusyWork: inspectUpdaterBusyWork,
+    createPreUpdateBackup: async () => {
+      const generation = await runWholeProfileBackup();
+      return {
+        id: generation.id,
+        createdAt: generation.manifest.createdAt,
+        complete: generation.manifest.complete,
+      };
+    },
+    confirmForceInstall: async (busyWork, targetVersion) => {
+      const preview = busyWork.items.slice(0, 6).map((item) => `• ${item.label}${item.detail ? `（${item.detail}）` : ''}`).join('\n');
+      const extra = busyWork.items.length > 6 ? `\n… 另有 ${busyWork.items.length - 6} 项正在运行` : '';
+      const choice = await ask({
+        type: 'warning',
+        title: '确认停止任务并安装更新',
+        message: `立即重启并安装 AhaStudio v${targetVersion}？`,
+        detail: `${formatBusyWorkBrief(busyWork)}\n\n${preview}${extra}\n\n强行重启会中断这些运行中的 Agent、终端或任务。安装前仍会自动完成 V3 工作区完整备份；如果不想中断，请点击「取消」并选择「等待空闲后自动安装」。`,
+        buttons: ['停止任务并安装', '取消'],
+        confirm: true,
+      });
+      return choice === '停止任务并安装';
+    },
+    prepareForQuitAndInstall: async () => {
+      if (quitting) throw new Error('应用正在退出');
+      installingUpdate = true;
+      quitting = true;
+      platformReady = false;
+      try {
+        await shutdownApp();
+      } finally {
+        await cleanupLowLevelResources();
+        closeSettingsWindow();
+        drained = true;
+      }
+    },
+    onQuitAndInstallFailed: () => {
+      if (!installingUpdate) return;
+      try { app.relaunch(); } finally { app.exit(0); }
+    },
+  });
+
+  const offUpdaterSessions = agentSessions.onSessionsChanged(() => appUpdater.notifyActivityChanged());
+  const offUpdaterWorkstream = workstreamStore.onChanged(() => appUpdater.notifyActivityChanged());
+  const offUpdaterPtyExit = shellPtyCtrl.onPtyExit(() => appUpdater.notifyActivityChanged());
+  const onUpdaterSwarmChange = () => appUpdater.notifyActivityChanged();
+  swarmChangeListeners.add(onUpdaterSwarmChange);
+
+  const unregisterAppUpdateIpc = registerAppUpdateIpc({
+    service: appUpdater,
+    isPersonSender: isAppWindowSender,
+  });
+  disposeAppUpdate = () => {
+    offUpdaterSessions();
+    offUpdaterWorkstream();
+    offUpdaterPtyExit();
+    swarmChangeListeners.delete(onUpdaterSwarmChange);
+    unregisterAppUpdateIpc();
+    appUpdater.dispose();
+  };
+
   registerSettingsIpc({
-    isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
+    isPersonSender: isAppWindowSender,
   });
   registerSettingsWindowIpc();
   registerOnboardingIpc({
@@ -1526,7 +1647,7 @@ async function startApp() {
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
   });
   disposeLocalTools = registerLocalToolsIpc({
-    isPersonSender: (id) => id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id),
+    isPersonSender: isAppWindowSender,
     drivers: () => driverRegistry.list(),
     controlPlaneReady: () => swarmEndpointReady,
     shellPath: () => resolveDefaultShell(),
@@ -1567,6 +1688,7 @@ async function startApp() {
   if (quitting) return;
   platformReady = true;
   createWindow();
+  appUpdater.start();
 
   app.on('activate', () => {
     if (!quitting && BrowserWindow.getAllWindows().length === 0) {
@@ -1591,8 +1713,13 @@ async function shutdownApp() {
   try {
     await startup;
     await accepted;
-    try { disposeOrchestration?.(); } catch (error) { console.warn('[shutdown]', error); }
-    await stopPlatform?.().catch(error => console.warn('[shutdown] platform', error));
+    let disposeError: unknown;
+    try { disposeOrchestration?.(); } catch (error) { disposeError = error; console.warn('[shutdown]', error); }
+    await stopPlatform?.().catch(error => {
+      if (installingUpdate) throw error;
+      console.warn('[shutdown] platform', error);
+    });
+    if (installingUpdate && disposeError) throw disposeError;
   } finally {
     // Also covers quit during openProfile, partial startup and failed initialization.
     await appProfile?.close();
@@ -1612,21 +1739,11 @@ async function shutdownApp() {
   }
 }
 
-app.on('before-quit', (event) => {
-  if (!drained) {
-    event.preventDefault();
-    if (quitting) return;
-    quitting = true;
-    platformReady = false;
-    void shutdownApp().catch(error => {
-      console.warn('[shutdown]', error);
-      if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
-    }).finally(() => {
-      drained = true;
-      app.quit();
-    });
-    return;
-  }
+async function cleanupLowLevelResources() {
+  try {
+    disposeAppUpdate?.();
+    disposeAppUpdate = null;
+  } catch { /* ignore */ }
   try {
     disposeAgentHooks?.();
     disposeAgentHooks = null;
@@ -1642,16 +1759,35 @@ app.on('before-quit', (event) => {
     disposeActivityIpc = null;
   } catch { /* ignore */ }
   try {
-    void agentHookServer?.stop();
+    const server = agentHookServer;
     agentHookServer = null;
+    await server?.stop();
   } catch { /* ignore */ }
   try {
     getPtyHost().killAll();
   } catch { /* ignore */ }
+}
+
+app.on('before-quit', (event) => {
+  if (!drained) {
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    platformReady = false;
+    void shutdownApp().catch(error => {
+      console.warn('[shutdown]', error);
+      if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
+    }).finally(() => {
+      drained = true;
+      app.quit();
+    });
+    return;
+  }
+  void cleanupLowLevelResources();
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && !installingUpdate) {
     app.quit();
   }
 });

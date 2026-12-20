@@ -37,6 +37,7 @@
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "cmdk": "^1.1.1",
+    "electron-updater": "^6.8.11",
     "fft.js": "^4.0.4",
     "lucide-react": "^1.16.0",
     "onnxruntime-web": "1.26.0",

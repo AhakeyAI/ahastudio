@@ -182,6 +182,22 @@ const api = {
 
   appVersion: () => ipcRenderer.invoke('app:version'),
   appInfo: () => ipcRenderer.invoke('app:info'),
+  appUpdate: {
+    getState: () => ipcRenderer.invoke('app-update:get-state'),
+    check: () => ipcRenderer.invoke('app-update:check'),
+    download: () => ipcRenderer.invoke('app-update:download'),
+    cancelDownload: () => ipcRenderer.invoke('app-update:cancel-download'),
+    install: (opts) => ipcRenderer.invoke('app-update:install', opts ? { force: Boolean(opts.force) } : {}),
+    scheduleInstallWhenIdle: () => ipcRenderer.invoke('app-update:schedule-install-when-idle'),
+    cancelDeferredInstall: () => ipcRenderer.invoke('app-update:cancel-deferred-install'),
+    dismissRecovery: () => ipcRenderer.invoke('app-update:dismiss-recovery'),
+    setSettings: (patch) => ipcRenderer.invoke('app-update:set-settings', patch),
+    onChanged: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('app-update:changed', listener);
+      return () => ipcRenderer.removeListener('app-update:changed', listener);
+    },
+  },
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:write-text', text),
   relaunchApp: () => ipcRenderer.invoke('app:relaunch'),

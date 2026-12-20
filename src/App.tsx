@@ -4,6 +4,7 @@ import { ProfileSearchDialog } from './components/ProfileSearchDialog';
 import { LocalTerminalWorkspace, type QuickStartControl } from './components/LocalTerminalWorkspace';
 import type { CliAgentFocus } from './components/CliAgentSettingsPanel';
 import { onboardingClient } from './lib/onboarding-client';
+import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
 import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
 import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
@@ -354,6 +355,7 @@ export function App() {
   return (
     <>
       <OrchestrationPersistenceBanner />
+      <AppUpdateBanner onOpenUpdates={() => setSettingsSection('updates')} />
       {searchOpen && <ProfileSearchDialog onClose={() => setSearchOpen(false)} />}
       <LocalTerminalWorkspace
         sidebarFooter={sidebarFooter}

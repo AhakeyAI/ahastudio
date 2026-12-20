@@ -42,6 +42,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      channel: ${{ steps.version.outputs.channel }}
       is_draft: ${{ steps.version.outputs.is_draft }}
       should_publish: ${{ steps.version.outputs.should_publish }}
     steps:
@@ -185,14 +186,14 @@ jobs:
                 unset "$var"
               fi
             done
-            echo "Signing macOS arm64 DMG with configured MAC_CSC_LINK certificate."
-            npx electron-builder --mac dmg --arm64 --publish never
+            echo "Signing macOS arm64 DMG & ZIP with configured MAC_CSC_LINK certificate."
+            npx electron-builder --mac dmg zip --arm64 --publish never
             node scripts/verify-macos-signing.mjs
           else
             unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER CSC_LINK CSC_KEY_PASSWORD
             export CSC_IDENTITY_AUTO_DISCOVERY=false
-            echo "::warning::macOS arm64 DMG built with an ad-hoc local/test signature (configure MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD secrets to enable Developer ID signing)."
-            npx electron-builder --mac dmg --arm64 --publish never -c.mac.identity=-
+            echo "::warning::macOS arm64 DMG & ZIP built with an ad-hoc local/test signature (configure MAC_CSC_LINK and MAC_CSC_KEY_PASSWORD secrets to enable Developer ID signing)."
+            npx electron-builder --mac dmg zip --arm64 --publish never -c.mac.identity=-
             node scripts/verify-macos-signing.mjs --allow-adhoc
           fi
 
@@ -206,8 +207,10 @@ jobs:
           set -euo pipefail
           npx electron-builder --linux AppImage --x64 --publish never
 
-      - name: Stage distributable installers
-        run: node scripts/stage-release-artifacts.mjs release "${{ runner.temp }}/release-artifacts"
+      - name: Stage distributable installers and update metadata
+        env:
+          RELEASE_IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: node scripts/stage-release-artifacts.mjs release "${{ runner.temp }}/release-artifacts" --require-metadata
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v7
@@ -250,6 +253,27 @@ jobs:
           shopt -s nullglob
 
           rm -f release-assets/SHA256SUMS.txt
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            for expected in beta.yml beta-mac.yml beta-linux.yml; do
+              if [ ! -f "release-assets/$expected" ]; then
+                echo "Missing expected prerelease update metadata: $expected" >&2
+                exit 1
+              fi
+            done
+            for forbidden in latest.yml latest-mac.yml latest-linux.yml; do
+              if [ -f "release-assets/$forbidden" ]; then
+                echo "Forbidden stable metadata found in prerelease assets: $forbidden" >&2
+                exit 1
+              fi
+            done
+          else
+            for expected in latest.yml latest-mac.yml latest-linux.yml beta.yml beta-mac.yml beta-linux.yml; do
+              if [ ! -f "release-assets/$expected" ]; then
+                echo "Missing expected stable update metadata: $expected" >&2
+                exit 1
+              fi
+            done
+          fi
           (
             cd release-assets
             LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt

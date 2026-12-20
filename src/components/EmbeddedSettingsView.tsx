@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { requestHideBrowser } from '../lib/browser-store';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel, type CliAgentFocus } from './CliAgentSettingsPanel';
 import { SettingsAppInfo } from './SettingsAppInfo';
 import { SETTINGS_SECTIONS } from './SettingsWindow';
@@ -79,7 +80,7 @@ export function EmbeddedSettingsView({
             {item.label}
           </button>
         ))}
-        <SettingsAppInfo />
+        <SettingsAppInfo onOpenUpdates={() => onSectionChange('updates')} />
       </nav>
       <main className="settings-content scrollbar-editor">
         {section === 'appearance' && <AppearanceSettingsPanel />}
@@ -92,6 +93,7 @@ export function EmbeddedSettingsView({
             {...(onOpenQuickStart ? { onOpenQuickStart } : {})}
           />
         )}
+        {section === 'updates' && <AppUpdateSettingsPanel />}
       </main>
     </div>
   );

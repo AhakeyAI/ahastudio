@@ -15,7 +15,136 @@ export interface VoiceLockEnrollState {
 }
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
+
+export type AppUpdateChannel = 'stable' | 'beta';
+
+export interface AppUpdateSettings {
+  channel: AppUpdateChannel;
+  autoCheck: boolean;
+  autoDownload: boolean;
+}
+
+export interface AppUpdateSettingsPatch {
+  channel?: AppUpdateChannel;
+  autoCheck?: boolean;
+  autoDownload?: boolean;
+}
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'unsupported'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'verifying'
+  | 'downloaded'
+  | 'waiting-for-idle'
+  | 'installing'
+  | 'error';
+
+export type AppUpdateErrorPhase = 'check' | 'download' | 'verify' | 'backup' | 'install';
+
+export interface AppUpdateReleaseInfo {
+  version: string;
+  channel: AppUpdateChannel;
+  isPrerelease: boolean;
+  releaseName: string | null;
+  releaseDate: string | null;
+  releaseNotes: string | null;
+  sha512: string | null;
+  sizeBytes: number | null;
+  sourceUrl: string | null;
+  verified: boolean;
+  signatureStatus: 'verified' | 'unsigned-local' | 'unverified';
+}
+
+export interface AppUpdateProgress {
+  percent: number;
+  bytesPerSecond: number;
+  transferred: number;
+  total: number;
+}
+
+export interface AppUpdateBusyWorkItem {
+  kind: 'agent-session' | 'workstream-agent' | 'swarm-member' | 'terminal' | 'workstream-task' | 'background-job';
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+export interface AppUpdateBusyWorkSummary {
+  unavailable?: boolean;
+  busy: boolean;
+  agents: number;
+  terminals: number;
+  tasks: number;
+  backgroundJobs: number;
+  items: AppUpdateBusyWorkItem[];
+}
+
+export interface AppUpdateBackupInfo {
+  id: string;
+  createdAt: number;
+  complete: boolean;
+}
+
+export interface AppUpdateErrorInfo {
+  phase: AppUpdateErrorPhase;
+  message: string;
+  retryable: boolean;
+  at: number;
+}
+
+export interface AppUpdateRecoveryNotice {
+  kind: 'install-failed-reverted' | 'upgraded';
+  fromVersion: string;
+  toVersion: string;
+  channel: AppUpdateChannel;
+  backupId: string | null;
+  backupCreatedAt: number | null;
+  at: number;
+  message: string;
+  detail: string;
+}
+
+export interface AppUpdateSnapshot {
+  supported: boolean;
+  unsupportedReason: string | null;
+  currentVersion: string;
+  currentChannel: AppUpdateChannel;
+  settings: AppUpdateSettings;
+  status: AppUpdateStatus;
+  availableUpdate: AppUpdateReleaseInfo | null;
+  progress: AppUpdateProgress | null;
+  busyWork: AppUpdateBusyWorkSummary;
+  deferredInstall: boolean;
+  lastCheckedAt: number | null;
+  lastError: AppUpdateErrorInfo | null;
+  preUpdateBackup: AppUpdateBackupInfo | null;
+  recoveryNotice: AppUpdateRecoveryNotice | null;
+  feedSourceLabel: string;
+}
+
+export type AppUpdateInstallResult =
+  | { ok: true; installing: true; backup: AppUpdateBackupInfo }
+  | { ok: false; blockedByBusy: true; busyWork: AppUpdateBusyWorkSummary; error: string }
+  | { ok: false; canceled: true; error: string }
+  | { ok: false; error: string };
+
+export interface AppUpdateApi {
+  getState: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  check: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  download: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  cancelDownload: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  install: (opts?: { force?: boolean }) => Promise<AppUpdateInstallResult>;
+  scheduleInstallWhenIdle: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  cancelDeferredInstall: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  dismissRecovery: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  setSettings: (patch: AppUpdateSettingsPatch) => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  onChanged: (cb: (snapshot: AppUpdateSnapshot) => void) => () => void;
+}
 
 /** Mirrors electron/onboarding.ts. */
 export type OnboardingStatus = 'pending' | 'skipped' | 'completed';
@@ -775,6 +904,7 @@ export interface VibeMeetApi {
 
   appVersion: () => Promise<string>;
   appInfo?: () => Promise<AppInfo>;
+  appUpdate?: AppUpdateApi;
   readClipboard?: () => Promise<{ text: string; hasImage: boolean }>;
   writeClipboardText?: (text: string) => Promise<void>;
   relaunchApp: () => Promise<void>;

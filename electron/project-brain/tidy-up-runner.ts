@@ -71,6 +71,11 @@ export class TidyUpRunner {
     this.slots = new TidyUpSlots(deps.concurrency)
   }
 
+  /** Project keys currently executing a tidy-up turn. */
+  activeProjects(): string[] {
+    return [...this.started]
+  }
+
   async state(key: string): Promise<TidyUpState> {
     return tidyUpState.parse((await this.deps.memory.database.readTidy(key)).state)
   }

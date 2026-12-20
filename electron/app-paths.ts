@@ -29,6 +29,8 @@ export function appPaths(userData: string) {
     localTools: join(runtime, 'local-tools.json'),
     /** Short-lived scripts that open the clean sign-in / install terminal window. */
     terminalScripts: join(runtime, 'terminal-scripts'),
+    /** Per-machine record of the latest in-flight / completed app update attempt for startup failure recovery. */
+    updateState: join(runtime, 'app-update-state.json'),
   };
 }
 
