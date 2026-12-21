@@ -19,12 +19,14 @@ const target = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('agent'), id, workstreamId: id }),
   z.strictObject({ kind: z.literal('member'), id, swarmId: id }),
 ])
+// Board candidates name a Swarm by its own repository; only reads and quick adds accept it.
+const repoTarget = z.discriminatedUnion('kind', [...target.options, z.strictObject({ kind: z.literal('swarm'), id })])
 const scope = z.enum(['project', 'user']).default('project')
 const fact = z.strictObject({ line: z.int().nonnegative(), date: z.string().nullable(), text: z.string().max(4000) })
 const schemas = {
-  overview: z.strictObject({ target: target.nullable() }),
+  overview: z.strictObject({ target: repoTarget.nullable() }),
   history: z.strictObject({ target: target.nullable(), scope }),
-  quickAdd: z.strictObject({ target: target.nullable(), scope, fact: z.string().min(1).max(2000), dated: z.boolean().default(true) }),
+  quickAdd: z.strictObject({ target: repoTarget.nullable(), scope, fact: z.string().min(1).max(2000), dated: z.boolean().default(true) }),
   edit: z.strictObject({ target: target.nullable(), scope, fact, text: z.string().max(2000) }),
   forget: z.strictObject({ target: target.nullable(), scope, fact }),
   undo: z.strictObject({ target: target.nullable(), scope, rowId: z.string().min(1).max(64) }),
@@ -64,14 +66,14 @@ export interface MemoryIpcDeps extends BrainHostDeps {
 }
 
 export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
-  const { resolve } = brainContext(deps, ctx.workstreamService)
+  const { cwdOf } = brainContext(deps, ctx.workstreamService)
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null)
 
-  async function projectKey(t: z.infer<typeof target> | null) {
+  async function projectKey(t: z.infer<typeof repoTarget> | null) {
     if (!t) return null
-    return deps.projects.bind(resolve(t).cwd)
+    return deps.projects.bind(cwdOf(t))
   }
-  async function keyOf(t: z.infer<typeof target> | null, s: 'project' | 'user') {
+  async function keyOf(t: z.infer<typeof repoTarget> | null, s: 'project' | 'user') {
     if (s === 'user') return USER_MEMORY_KEY
     const key = await projectKey(t)
     if (!key) throw new Error('memory_no_repo')

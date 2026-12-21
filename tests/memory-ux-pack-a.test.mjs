@@ -35,9 +35,9 @@ const ui = await bundle('ui', `
   import { mergeUnifiedBoardEntries } from './src/lib/workstream-panel-model.ts';
   export * from './src/lib/memory-candidate-state.ts';
   export { memoryToolKey, memoryToolUse, classifyWorkItem } from './src/lib/session-work-log-model.ts';
-  export const renderNestedPost = (post, memoryTarget) => {
+  export const renderNestedPost = (post, memoryTarget, readOnly = false) => {
     const [entry] = mergeUnifiedBoardEntries({ events: [], swarmPosts: [post], swarmSessionId: 'sw-1', swarmTaskId: 'TASK-1' });
-    return renderToStaticMarkup(createElement(UnifiedBoardItem, { entry, highlighted: false, onRef: () => {}, knownSeqs: new Set(), memoryTarget }));
+    return renderToStaticMarkup(createElement(UnifiedBoardItem, { entry, highlighted: false, onRef: () => {}, knownSeqs: new Set(), memoryTarget, readOnly }));
   };
 `)
 
@@ -68,37 +68,42 @@ const DONE_POST = {
 
 test('the Workstream board offers "记住" on a nested Swarm [done] post, with state kept across remounts', () => {
   ui.memoryCandidateStore.reset()
-  // A nested Swarm is coordinated by the Orchestrator conversation, whose repository owns the memory.
-  const target = ui.swarmMemoryTarget({ id: 'sw-1', coordinatorSessionId: 'orch-session' })
-  assert.deepEqual(target, { kind: 'session', id: 'orch-session' })
+  // A nested Swarm keeps candidates in its own repository, not its coordinator conversation's.
+  const target = ui.swarmMemoryTarget({ id: 'sw-1' })
+  assert.deepEqual(target, { kind: 'swarm', id: 'sw-1' })
   const html = ui.renderNestedPost(DONE_POST, target)
   assert.match(html, /记忆候选/)
   assert.equal((html.match(/>记住</g) ?? []).length, 2)
+  assert.doesNotMatch(html, /disabled/)
   // Not a [done] post: no candidates.
   assert.doesNotMatch(ui.renderNestedPost({ ...DONE_POST, isDone: false, text: DONE_POST.text.replace('[done] ', '') }, target), /记忆候选/)
 
   // Saved state lives outside the component: a fresh render (tab switch / remount) still shows it.
   ui.memoryCandidateStore.set(target, '打包前先运行 electron install.js', 'saved')
   ui.memoryCandidateStore.set(target, '发布用 v* tag 触发', 'stated')
-  const again = ui.renderNestedPost(DONE_POST, { kind: 'session', id: 'orch-session' })
+  const again = ui.renderNestedPost(DONE_POST, { kind: 'swarm', id: 'sw-1' })
   assert.match(again, /已记住/)
   assert.match(again, /已在记忆中/)
   assert.doesNotMatch(again, />记住</)
 })
 
-test('a nested Swarm without a coordinator conversation offers no memory target', () => {
+test('a read-only Swarm board shows candidates but cannot write them', () => {
   ui.memoryCandidateStore.reset()
-  assert.equal(ui.swarmMemoryTarget({ id: 'sw-1', coordinatorSessionId: null }), null)
+  const html = ui.renderNestedPost(DONE_POST, ui.swarmMemoryTarget({ id: 'sw-1' }), true)
+  assert.match(html, /记忆候选/)
+  assert.equal((html.match(/disabled=""[^>]*>记住</g) ?? []).length, 2)
+  assert.match(html, /只读快照，不能写入记忆/)
   assert.equal(ui.swarmMemoryTarget(null), null)
   assert.doesNotMatch(ui.renderNestedPost(DONE_POST, null), /记忆候选/)
 })
 
 test('candidate store: stated quick adds, facts already in MEMORY.md, and removed lines', async () => {
   const store = new ui.MemoryCandidateStore()
-  const target = { kind: 'session', id: 's' }
+  const target = { kind: 'swarm', id: 's' }
   const calls = []
   const quickAdd = async opts => { calls.push(opts); return opts.fact.includes('已有') ? { ok: true, stated: true } : { ok: true, stated: false } }
   assert.equal(await ui.keepMemoryCandidate(target, '新的事实', quickAdd, store), null)
+  assert.deepEqual(calls[0], { target, scope: 'project', fact: '新的事实' })
   assert.equal(store.get(target, '新的事实'), 'saved')
   assert.equal(await ui.keepMemoryCandidate(target, '已有事实', quickAdd, store), null)
   assert.equal(store.get(target, '已有事实'), 'stated')
@@ -112,13 +117,125 @@ test('candidate store: stated quick adds, facts already in MEMORY.md, and remove
   // MEMORY.md already holds a candidate (dated, kind-prefixed): it reads as kept without a click.
   store.noteFacts(target, [{ text: 'Fact: 打包前先运行 electron install.js' }, { text: 'Fact: 新的事实' }])
   assert.equal(store.get(target, '打包前先运行 electron install.js'), 'stated')
-  assert.equal(store.get({ kind: 'session', id: 'other' }, '打包前先运行 electron install.js'), 'idle')
+  assert.equal(store.get({ kind: 'swarm', id: 'other' }, '打包前先运行 electron install.js'), 'idle')
   // The person removed a kept line in the memory panel: offered again.
   store.noteFacts(target, [])
   assert.equal(store.get(target, '新的事实'), 'idle')
-  assert.equal(ui.normalizeCandidateFact('- 2026-12-21 Lesson: Foo  bar。'), 'foo bar')
 })
 
+test('candidate facts compare the way the backend writes them: dates, source marks and defused separators', () => {
+  const same = (a, b) => assert.equal(ui.normalizeCandidateFact(a), ui.normalizeCandidateFact(b), `${a} ≠ ${b}`)
+  assert.equal(ui.normalizeCandidateFact('- 2026-12-21 Lesson: Foo  bar。'), 'foo bar')
+  for (const dated of ['2026-12-21: 发布用 v* tag 触发', '2026-12-21 - 发布用 v* tag 触发', '2026-12-21 — 发布用 v* tag 触发', '- 2026-12-21 发布用 v* tag 触发']) {
+    same(dated, '发布用 v* tag 触发')
+  }
+  // Quick add defuses a typed "· from:" to " - from:", and the overview fact carries it that way.
+  same('参考 RFC - from: docs/release.md', '参考 RFC · from: docs/release.md')
+  assert.notEqual(ui.normalizeCandidateFact('参考 RFC · from: docs/release.md'), ui.normalizeCandidateFact('参考 RFC'))
+  // A "·" that is not a source mark stays part of the fact.
+  assert.notEqual(ui.normalizeCandidateFact('A · B'), ui.normalizeCandidateFact('A B'))
+})
+
+test('a MEMORY.md read begun before a save never resets it, and only the newest read applies', async () => {
+  const store = new ui.MemoryCandidateStore()
+  const target = { kind: 'swarm', id: 'sw-race' }
+  const answers = []
+  const overview = () => new Promise(resolve => answers.push(facts => resolve({ ok: true, overview: { project: { facts } } })))
+  const sync = ui.createMemoryFactsSync(target, overview, store)
+
+  // An older read is still in flight when the person clicks "记住".
+  const stale = sync.refresh()
+  await ui.keepMemoryCandidate(target, '新的事实', async () => ({ ok: true, stated: false }), store)
+  answers[0]([])
+  await stale
+  assert.equal(store.get(target, '新的事实'), 'saved', 'a read from before the save must not reset it')
+
+  // Two reads overlap: the older answer arrives last and is dropped.
+  const first = sync.refresh()
+  const second = sync.refresh()
+  answers[2]([{ text: '- 2026-12-21 Fact: 新的事实' }, { text: '- 2026-12-21 Fact: 另一条' }])
+  await second
+  answers[1]([])
+  await first
+  assert.equal(store.get(target, '另一条'), 'stated')
+  assert.equal(store.get(target, '新的事实'), 'saved')
+
+  // A read started after the save sees the line removed and offers it again.
+  const fresh = sync.refresh()
+  answers[3]([])
+  await fresh
+  assert.equal(store.get(target, '新的事实'), 'idle')
+  assert.equal(store.get(target, '另一条'), 'idle')
+
+  // A cancelled sync (board unmounted) ignores late answers.
+  const late = sync.refresh()
+  sync.cancel()
+  answers[4]([{ text: '另一条' }])
+  await late
+  assert.equal(store.get(target, '另一条'), 'idle')
+})
+
+test('IPC: a Swarm target writes to the Swarm\'s own repository and refuses read-only or missing Swarms', async t => {
+  const electron = (await import('electron')).default
+  const { registerBrainIpc } = await import('../dist-electron/ipc/project-brain.js')
+  const handlers = new Map()
+  const original = { handle: electron.ipcMain.handle, removeHandler: electron.ipcMain.removeHandler }
+  electron.ipcMain.handle = (channel, fn) => handlers.set(channel, fn)
+  electron.ipcMain.removeHandler = channel => handlers.delete(channel)
+  t.after(() => Object.assign(electron.ipcMain, original))
+  const { memory } = await memoryFixture(t)
+  const sessions = {
+    'sw-repo-b': { id: 'sw-repo-b', repoRootPath: '/repos/b', owner: 'ws-1', readOnly: false },
+    'sw-ro': { id: 'sw-ro', repoRootPath: '/repos/c', owner: 'ws-1', readOnly: true },
+    'sw-ws-ro': { id: 'sw-ws-ro', repoRootPath: '/repos/d', owner: 'ws-ro', readOnly: false },
+  }
+  const binds = []
+  const changed = []
+  const win = { isDestroyed: () => false, webContents: { id: 7, isDestroyed: () => false, send: () => {} } }
+  const dispose = registerBrainIpc({
+    liveWindow: () => win, getCurrentCwd: () => undefined,
+    workstreamService: { store: { isWorkstreamReadOnly: id => id === 'ws-ro' } },
+  }, {
+    root: '/unused', secrets: () => [],
+    // The Orchestrator conversation lives in another repository (or the home directory); it must not be used.
+    sessions: { list: () => [{ id: 'orch', status: 'idle', cwd: '/home/person', sessionRole: 'orchestrator', workstreamId: 'ws-1' }] },
+    swarm: {
+      getSession: id => sessions[id] ?? null,
+      isSessionReadOnly: id => sessions[id]?.readOnly ?? false,
+      ownerOf: id => sessions[id]?.owner ?? null,
+    },
+    memory, projects: { bind: async cwd => { binds.push(cwd); return cwd === '/repos/b' ? PROJECT : null } },
+    tidyUp: { view: async () => null }, enabled: () => true, changed: key => changed.push(key),
+  })
+  const invoke = (channel, payload) => handlers.get(channel)({ sender: { id: 7 } }, payload)
+
+  const added = await invoke('memory:quick-add', { target: { kind: 'swarm', id: 'sw-repo-b' }, scope: 'project', fact: '发布用 v* tag 触发' })
+  assert.deepEqual(added, { ok: true, stated: false })
+  assert.deepEqual(binds, ['/repos/b'])
+  assert.deepEqual(changed, [PROJECT])
+  const { overview } = await invoke('memory:overview', { target: { kind: 'swarm', id: 'sw-repo-b' } })
+  assert.ok(overview.project.facts.some(f => f.text.includes('发布用 v* tag 触发')))
+  // What the board compares against is what the backend wrote, including a defused "· from:" in the fact.
+  const typed = '2026-12-21: 参考 RFC · from: docs/release.md'
+  assert.equal((await invoke('memory:quick-add', { target: { kind: 'swarm', id: 'sw-repo-b' }, scope: 'project', fact: typed })).ok, true)
+  const store = new ui.MemoryCandidateStore()
+  const swarm = { kind: 'swarm', id: 'sw-repo-b' }
+  store.noteFacts(swarm, (await invoke('memory:overview', { target: swarm })).overview.project.facts)
+  assert.equal(store.get(swarm, typed), 'stated')
+  assert.equal(store.get(swarm, '发布用 v* tag 触发'), 'stated')
+
+  for (const id of ['sw-ro', 'sw-ws-ro', 'sw-missing']) {
+    const refused = await invoke('memory:quick-add', { target: { kind: 'swarm', id }, scope: 'project', fact: 'x' })
+    assert.equal(refused.ok, false, id)
+    assert.equal((await invoke('memory:overview', { target: { kind: 'swarm', id } })).overview.project, null, id)
+  }
+  assert.deepEqual(binds, ['/repos/b', '/repos/b', '/repos/b', '/repos/b'])
+  assert.deepEqual(changed, [PROJECT, PROJECT])
+  // Only reads and quick adds take a Swarm target.
+  assert.deepEqual(await invoke('memory:forget', { target: { kind: 'swarm', id: 'sw-repo-b' }, scope: 'project', fact: { line: 0, date: null, text: 'x' } }),
+    { ok: false, error: 'Invalid IPC payload' })
+  dispose()
+})
 // --- 2. ACP memory tool names ------------------------------------------------------------------
 
 test('memory tool names from every Aha MCP prefix count as memory, matching parseAhaMcpToolName', () => {
@@ -145,7 +262,7 @@ test('the opening briefing recalls MEMORY.md lines past the 200-line cap even wi
   writeFileSync(memory.paths(PROJECT).file, [...filler, '- 2026-10-02 Lesson: ConPTY 句柄不够时把 test-concurrency 降到 2'].join('\n') + '\n')
   const delivery = {}
   const text = await sync.prompt({ target: { kind: 'session', id: 's1' }, text: 'ConPTY 又报句柄错误了', budget: { kind: 'first' }, hasQuery: true, canWrite: true, delivery })
-  assert.match(text, /与当前任务相关的主题记忆片段[\s\S]*test-concurrency 降到 2/)
+  assert.match(text, /与当前任务相关的已存记忆片段[\s\S]*test-concurrency 降到 2/)
   assert.ok(delivery.report.included.some(item => item.id === 'recall'))
   assert.ok(!delivery.report.included.some(item => item.id === 'memory/'), 'no topic index without topic files')
   // The briefing's recall counts as carried: the same turn's hint-only call adds no lines.

@@ -3,6 +3,8 @@ import type { SwarmRepository } from './swarm/swarm-store.js'
 import type { WorkstreamService } from './workstream/workstream-service.js'
 import type { BrainTarget } from './agent-runtime/brain-prompt.js'
 export type { BrainTarget }
+/** What the person's memory IPC may name: a caller, or a Swarm by its own repository (board candidates). */
+export type MemoryRepoTarget = BrainTarget | { kind: 'swarm'; id: string }
 
 export interface BrainHostDeps {
   root: string
@@ -53,5 +55,17 @@ export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
     return { sessionId: member.id, agentId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
       workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined, label: `@${member.name}` }
   }
-  return { resolve }
+  /** The repository a target's memory lives in. A Swarm uses the repository it runs in, which in a
+   *  multi-repo Workstream need not be the Orchestrator's, and stays usable after its coordinator closed. */
+  function cwdOf(target: MemoryRepoTarget): string {
+    if (target.kind !== 'swarm') return resolve(target).cwd
+    const session = deps.swarm.getSession(target.id)
+    if (!session || deps.swarm.isSessionReadOnly(target.id)) throw new Error('memory_session_unavailable')
+    if (ws) {
+      const owner = deps.swarm.ownerOf(target.id)
+      if (!owner || ws.store.isWorkstreamReadOnly(owner)) throw new Error('memory_session_unavailable')
+    }
+    return session.repoRootPath
+  }
+  return { resolve, cwdOf }
 }

@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
-import { keepMemoryCandidate, memoryCandidateStore, swarmMemoryTarget } from '../../lib/memory-candidate-state';
+import { createMemoryFactsSync, keepMemoryCandidate, memoryCandidateStore, swarmMemoryTarget } from '../../lib/memory-candidate-state';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import { filterPosts, hostEvent, memoryCandidates, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
@@ -17,7 +17,7 @@ import {
   type UnifiedBoardEntry,
   type UnifiedBoardFilter,
 } from '../../lib/workstream-panel-model';
-import type { BrainTarget, SwarmPost, WorkstreamAgentView, WorkstreamBoardEvent, WorkstreamTask } from '../../types';
+import type { MemoryRepoTarget, SwarmPost, WorkstreamAgentView, WorkstreamBoardEvent, WorkstreamTask } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
 import { SwarmPostText } from './SwarmPostText';
 import { useBoardVirtualizer } from './useBoardVirtualizer';
@@ -83,24 +83,19 @@ function PostAuthor({ from }: { from: string }) {
 }
 
 /** Keeps the candidate store in step with the target's MEMORY.md while a board offers candidates. */
-function useMemoryFactsSync(target: BrainTarget | null, active: boolean) {
+function useMemoryFactsSync(target: MemoryRepoTarget | null, active: boolean) {
   useEffect(() => {
     const api = window.vibeMeet?.memory;
     if (!target || !active || !api) return;
-    let cancelled = false;
-    const refresh = () => {
-      void api.overview({ target }).then((result) => {
-        if (!cancelled && result.ok && result.overview.project) memoryCandidateStore.noteFacts(target, result.overview.project.facts);
-      }).catch(() => undefined);
-    };
-    refresh();
-    const off = api.onChanged(() => refresh());
-    return () => { cancelled = true; off(); };
+    const sync = createMemoryFactsSync(target, (opts) => api.overview(opts));
+    void sync.refresh();
+    const off = api.onChanged(() => { void sync.refresh(); });
+    return () => { sync.cancel(); off(); };
   }, [target, active]);
 }
 
 /** One fact a member offered for memory: the person keeps it with one click (a dated line, undone from History). */
-function MemoryCandidate({ fact, target }: { fact: string; target: BrainTarget }) {
+function MemoryCandidate({ fact, target, readOnly }: { fact: string; target: MemoryRepoTarget; readOnly: boolean }) {
   const read = () => memoryCandidateStore.get(target, fact);
   const state = useSyncExternalStore(memoryCandidateStore.subscribe, read, read);
   const [error, setError] = useState<string | null>(null);
@@ -109,28 +104,29 @@ function MemoryCandidate({ fact, target }: { fact: string; target: BrainTarget }
     setError(await keepMemoryCandidate(target, fact, memory ? (opts) => memory.quickAdd(opts) : undefined));
   };
   const label = state === 'saved' ? '已记住' : state === 'stated' ? '已在记忆中' : state === 'saving' ? '保存中…' : error ? '重试' : '记住';
+  const title = readOnly && state === 'idle' ? '只读快照，不能写入记忆' : error ?? '写入本项目的 MEMORY.md，可在记忆面板的历史里撤回';
   return (
     <div className="swarm-candidate">
       <span>{fact}</span>
-      <button type="button" className="swarm-link" disabled={state !== 'idle'} title={error ?? '写入本项目的 MEMORY.md，可在记忆面板的历史里撤回'} onClick={() => void keep()}>
+      <button type="button" className="swarm-link" disabled={state !== 'idle' || readOnly} title={title} onClick={() => void keep()}>
         {label}
       </button>
     </div>
   );
 }
 
-function MemoryCandidates({ facts, target }: { facts: readonly string[]; target: BrainTarget }) {
+function MemoryCandidates({ facts, target, readOnly }: { facts: readonly string[]; target: MemoryRepoTarget; readOnly: boolean }) {
   return (
     <div className="swarm-candidates">
       <span className="swarm-post-meta">记忆候选</span>
-      {facts.map((fact) => <MemoryCandidate key={fact} fact={fact} target={target} />)}
+      {facts.map((fact) => <MemoryCandidate key={fact} fact={fact} target={target} readOnly={readOnly} />)}
     </div>
   );
 }
 
 const BoardPost = memo(function BoardPost({
-  post, highlighted, onRef, knownSeqs, memoryTarget,
-}: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number>; memoryTarget?: BrainTarget | null }) {
+  post, highlighted, onRef, knownSeqs, memoryTarget, readOnly = false,
+}: { post: SwarmPost; highlighted: boolean; onRef: (seq: number) => void; knownSeqs: ReadonlySet<number>; memoryTarget?: MemoryRepoTarget | null; readOnly?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const candidates = useMemo(() => (post.isDone && memoryTarget ? memoryCandidates(post.text) : []), [post.isDone, post.text, memoryTarget]);
   const event = hostEvent(post);
@@ -155,7 +151,7 @@ const BoardPost = memo(function BoardPost({
         {long && (
           <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? '收起' : '展开全文'}</button>
         )}
-        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} />}
+        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} readOnly={readOnly} />}
       </div>
     </article>
   );
@@ -169,6 +165,7 @@ export const UnifiedBoardItem = memo(function UnifiedBoardItem({
   onOpenTask,
   onOpenDoc,
   memoryTarget,
+  readOnly = false,
 }: {
   entry: UnifiedBoardEntry;
   highlighted: boolean;
@@ -176,7 +173,8 @@ export const UnifiedBoardItem = memo(function UnifiedBoardItem({
   knownSeqs: ReadonlySet<number>;
   onOpenTask?: (taskId: string) => void;
   onOpenDoc?: (path: string) => void;
-  memoryTarget?: BrainTarget | null;
+  memoryTarget?: MemoryRepoTarget | null;
+  readOnly?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const candidates = useMemo(
@@ -225,7 +223,7 @@ export const UnifiedBoardItem = memo(function UnifiedBoardItem({
         {long && (
           <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? 'Show less' : 'Show more'}</button>
         )}
-        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} />}
+        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} readOnly={readOnly} />}
       </div>
     </article>
   );
@@ -266,11 +264,12 @@ function WorkstreamUnifiedBoard({
   );
   const shown = useMemo(() => filterUnifiedBoard(entries, filter), [entries, filter]);
   const knownSeqs = useMemo(() => new Set(entries.map((e) => e.swarmSeq ?? e.seq)), [entries]);
-  const coordinatorSessionId = detail?.session.coordinatorSessionId ?? null;
-  const memoryTarget = useMemo(() => swarmMemoryTarget({ coordinatorSessionId }), [coordinatorSessionId]);
+  const swarmId = detail?.session.id ?? null;
+  const memoryTarget = useMemo(() => swarmMemoryTarget(swarmId ? { id: swarmId } : null), [swarmId]);
+  const memoryReadOnly = ws.readOnly || Boolean(detail?.readOnly);
   const offersCandidates = useMemo(
-    () => Boolean(memoryTarget && detail?.posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
-    [memoryTarget, detail?.posts],
+    () => Boolean(memoryTarget && !memoryReadOnly && detail?.posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
+    [memoryTarget, memoryReadOnly, detail?.posts],
   );
   useMemoryFactsSync(memoryTarget, offersCandidates);
 
@@ -459,6 +458,7 @@ function WorkstreamUnifiedBoard({
                     onOpenTask={ws.onOpenTask}
                     onOpenDoc={ws.onOpenDoc}
                     memoryTarget={memoryTarget}
+                    readOnly={memoryReadOnly}
                   />
                 </div>
               );
@@ -534,7 +534,7 @@ function S2SwarmBoard({
   focusSeq?: number | null;
 }) {
   const { session, members, posts } = detail;
-  const memoryTarget = useMemo(() => swarmMemoryTarget(session), [session.coordinatorSessionId]);
+  const memoryTarget = useMemo(() => swarmMemoryTarget(session), [session.id]);
   const [filter, setFilter] = useState<BoardFilter>(EMPTY_FILTER);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
@@ -547,8 +547,8 @@ function S2SwarmBoard({
   const { scrollToMatch } = board;
   const knownSeqs = useMemo(() => new Set(posts.map((p) => p.seq)), [posts]);
   const offersCandidates = useMemo(
-    () => Boolean(memoryTarget && posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
-    [memoryTarget, posts],
+    () => Boolean(memoryTarget && !detail.readOnly && posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
+    [memoryTarget, detail.readOnly, posts],
   );
   useMemoryFactsSync(memoryTarget, offersCandidates);
   const team = teamMembers(members);
@@ -648,7 +648,7 @@ function S2SwarmBoard({
               if (!post) return null;
               return (
                 <div key={item.key} className="swarm-board-slot" data-index={item.index} ref={board.virtualizer.measureElement}>
-                  <BoardPost post={post} highlighted={highlight === post.seq} onRef={jumpTo} knownSeqs={knownSeqs} memoryTarget={memoryTarget} />
+                  <BoardPost post={post} highlighted={highlight === post.seq} onRef={jumpTo} knownSeqs={knownSeqs} memoryTarget={memoryTarget} readOnly={Boolean(detail.readOnly)} />
                 </div>
               );
             })}

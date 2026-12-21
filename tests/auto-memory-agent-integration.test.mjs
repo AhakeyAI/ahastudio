@@ -101,7 +101,7 @@ test('opening briefing includes memory/ topic index and zero-LLM task-aware topi
   assert.match(taskPrompt, /memory\/sqlite\.md.*SQLite 持久化规范/)
   assert.match(taskPrompt, /memory\/release\.md.*发布流程/)
   assert.match(taskPrompt, /memory\/journal\/2026-12\.md/)
-  assert.match(taskPrompt, /与当前任务相关的主题记忆片段/)
+  assert.match(taskPrompt, /与当前任务相关的已存记忆片段/)
   assert.match(taskPrompt, /所有主线程写操作必须走 worker 队列/)
 
   // Unrelated query still gets topic index, without injecting unrelated SQLite snippet noise.
@@ -111,7 +111,7 @@ test('opening briefing includes memory/ topic index and zero-LLM task-aware topi
     budget: { kind: 'first' }, hasQuery: true, canWrite: true,
   })
   assert.match(unrelated, /memory\/sqlite\.md/)
-  assert.doesNotMatch(unrelated, /与当前任务相关的主题记忆片段/)
+  assert.doesNotMatch(unrelated, /与当前任务相关的已存记忆片段/)
 
   // Resumed thread prepared without opening prompt keeps tool guidance when options pass hasQuery/canWrite.
   await sync.prepare({ kind: 'session', id: 's-resumed' })
