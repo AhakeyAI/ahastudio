@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { winUnpackedExePath } from './packaged-app.mjs';
 
 if (process.platform !== 'win32') {
-  console.log('sqlite-p6-packaged-smoke: Windows only (see docs/sqlite-p6.md for macOS / Linux)');
+  console.log('sqlite-p6-packaged-smoke: Windows only (see docs/sqlite-storage.md for macOS / Linux)');
   process.exit(0);
 }
 

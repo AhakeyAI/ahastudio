@@ -330,7 +330,7 @@ export function workstreamPeerAgentView(agent: WorkstreamAgent): Record<string, 
 }
 
 /**
- * Workstream runtime facade (docs/workstreams-plan-a-architecture.md §5–§6): it composes the W1a
+ * Workstream runtime facade (docs/architecture.md): it composes the SQLite-backed
  * stores with the unified wake queue, the sub-agent runner and the nested-Swarm bridge, owns the
  * in-memory MCP credentials, and enforces the host-side rules prompts cannot: the I4 crash gate
  * (`lastOutcomeUnknown` + one-time `ackToken`), person-turn chat confirmations, and task/agent ownership.

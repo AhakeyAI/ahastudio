@@ -25,7 +25,7 @@ export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string
 
 /**
  * Everything the Workstream UI reads and does, independent of how it travels
- * (docs/workstreams-plan-a-architecture.md §6.3). The desktop build uses the `workstream:*` IPC;
+ * (docs/architecture.md). The desktop build uses the `workstream:*` IPC;
  * a remote client can supply the same contract. Every action runs as the person on the host side.
  */
 export interface WorkstreamTransport {

@@ -1,6 +1,6 @@
 // SQLite P3A: orchestration data in runtime.db (Workstreams, repos, Swarms, agents, tasks, board,
 // AskUser, Shared Space metadata and file intents, receipts and domain revisions) behind typed
-// worker commands. Run under system Node and Electron's built-in Node (see docs/sqlite-p3a.md).
+// worker commands. Run under system Node and Electron's built-in Node (see docs/sqlite-storage.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

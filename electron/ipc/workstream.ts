@@ -63,7 +63,7 @@ export interface WorkstreamIpcHost {
 }
 
 /**
- * `workstream:*` IPC, parallel to `swarm:*` (docs/workstreams-plan-a-architecture.md §6.3). Every
+ * `workstream:*` IPC, parallel to `swarm:*` (docs/architecture.md). Every
  * action is taken as the person (`role: 'user'`): identity comes from the sender check, never from
  * renderer arguments, and every high-risk action names the real (workstreamId, agentId, requestId).
  */

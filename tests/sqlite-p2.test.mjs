@@ -20,7 +20,7 @@ import { registerAgentSessionsIpc } from '../dist-electron/ipc/agent-sessions.js
 const cwd = process.cwd();
 const MiB = 1024 * 1024;
 
-/** Deterministic text (seed 0xA1A0 as in docs/sqlite-p0.md) so failures reproduce. */
+/** Deterministic text (seed 0xA1A0; see docs/sqlite-storage.md) so failures reproduce. */
 function seeded(seed = 0xA1A0) {
   let state = seed >>> 0;
   const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0);

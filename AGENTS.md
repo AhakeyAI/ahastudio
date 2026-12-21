@@ -14,6 +14,7 @@ Swarm 2.0. Plain CSS, no Tailwind. UI text is Chinese; code comments are English
 | `npx vite build` | Renderer production build only |
 | `npm run test:fast` | `build:electron` + all `tests/*.test.mjs` except `LONG_E2E_TESTS` in `scripts/run-tests.mjs` |
 | `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` and `tests/permission-cross-layer-e2e.test.mjs` |
+| `npm run test:e2e:ui` | Real-Electron Playwright golden-path UI specs in `tests/e2e-ui/` (requires `npm run build` first) |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the real-Git E2E) |
 | `npm run eval:workstream -- --agent claude\|codex` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
 
@@ -50,6 +51,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   it and empties the main checkout's `node_modules`.
 - GitHub Actions CI/CD lives in `.github/workflows/` (`ci.yml` for PR/push typecheck, build, and
   3-OS fast tests; `e2e-adversarial-review.yml` for `main`/daily/manual `npm run test:e2e`;
+  `e2e-ui.yml` for PR/push/manual `npm run test:e2e:ui`;
   `release.yml` for `v*` tag packaging across Windows NSIS, macOS arm64 DMG, and Linux AppImage).
   Run typecheck and relevant tests locally before pushing.
 
@@ -102,25 +104,32 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 ## Code map
 
-- `electron/orchestration/` — 17 kept shared kernel files (the v1 orchestration runtime and legacy
+- `electron/orchestration/` — 19 kept shared kernel files (the v1 orchestration runtime and legacy
   viewer are retired):
   - Sessions & drivers: `agent-session-manager.ts`, `agent-session-driver.ts`,
     `codex-app-server-pilot.ts`, `codex-catalog.ts`, `codex-runtime-diagnostics.ts`,
     `codex-runtime-types.ts`, `codex-thread-history.ts`, `windows-codex-job.ts`,
     `headless-workers.ts`, `worker-launch-catalog.ts`, `worker-timeline.ts`,
     `companion-cli-router.ts`, `context-watermark.ts` (runtime-only context-window occupancy).
-  - Security, placement & settings: `permission-policy.ts` (worktree-confined read-only command
-    whitelist, `confinedWriteProblem` for allowlisted file edits, unattended guidance, secret-redacted
-    audit summaries), `mcp-tool-permissions.ts`, `worker-worktree-placement.ts`,
-    `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
-    `autoMemoryEnabled`, `memoryTidyUp`; the retired `brain*` switches are read and dropped),
-    `orchestration-types.ts`.
+  - Security, placement & settings: `agent-permissions.ts` (5-choice permission intent, driver
+    capability clamping, 3-shell custom-arg conflict guard), `permission-policy.ts`
+    (worktree-confined read-only command whitelist, `confinedWriteProblem` for allowlisted file
+    edits, unattended guidance, secret-redacted audit summaries), `mcp-tool-permissions.ts`,
+    `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
+    `autoMemoryEnabled`, `memoryTidyUp`, scheduling caps; the retired `brain*` switches are read and
+    dropped), `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
     capabilities, secret redaction), `electron/persistence/` (durable file publication, Profile backup/startup
-    recovery and the SQLite Profile under `sqlite/`), and `electron/git/`. `electron/app-paths.ts` is the
+    recovery and the SQLite Profile under `sqlite/`), `electron/git/`, `electron/local-tools/` +
+    `electron/onboarding.ts` (unified CLI/runtime discovery, per-CLI env/surface controls, account &
+    update checks, first-run quick start), `electron/diagnostics/` (process crash guards, window/GPU
+    recovery, rolling redacted logs, diagnostics bundle export), and `electron/updater/` (guarded
+    `electron-updater` checks, installer verification, defer-until-idle install, startup failure
+    recovery). `electron/app-paths.ts` is the
     single map of Profile and per-run paths; `electron/app-identity.ts` holds the product name, app ID,
     package version and the `<userData>` root (`AhaStudio`, dev `AhaStudio-dev`, explicit `--user-data-dir` wins).
     Packaging scripts derive app paths from `electron-builder.json` via `scripts/packaged-app.mjs`.
+    System architecture overview: `docs/architecture.md`; UI visual/motion rules: `docs/UI-STYLEGUIDE.md`.
 - `electron/agent-runtime/` — stateless sub-agent execution primitives shared by Swarm and
   Workstreams (`autonomy.ts`: tiers under a ceiling, network, hard worktree boundaries;
   `writer-fence.ts`: single-writer slots freed only on the OS exit; `turn-delivery.ts`: I4 turn and
@@ -137,7 +146,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   paged readers and `DurableTimelines` for sub-agent / Swarm member history; `attachment-gc.ts`:
   claim-based attachment cleanup). Golden Kernel
   allowlist only; never imports `electron/swarm/` or `electron/workstream/` and never reads a store.
-  Unification plan: `docs/workstream-swarm-unification.md`.
+  See `docs/architecture.md`.
 - Git Workflow 2.0 M2 managed delivery (D7.1): `electron/agent-runtime/git-delivery-policy.ts`
   (ceiling intersection, legacy `keep-changes` fallback, push destination guards) and `git-delivery-tools.ts`
   (five tool definitions, stateless engine, integration record, WAL and restart reconciliation). Git primitives live in
@@ -205,7 +214,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Tests: `tests/swarm-kernel.test.mjs`, `tests/swarm-s2-{wiring,chat}.test.mjs`,
     `tests/swarm-view-model.test.mjs`; real-CLI acceptance: `node scripts/swarm-acceptance.mjs`
     (uses CLI quota).
-- `electron/project-brain/` + `electron/project-brain-mcp.ts` — Auto memory, ported 1:1 from Orca's bot memory: no
+- `electron/project-brain/` + `electron/project-brain-mcp.ts` — Auto memory (`docs/auto-memory.md`), ported 1:1 from Orca's bot memory: no
   approval queue. Per repository (bound by Git `commonDir` in the `memory_projects` table of `app-state.db`, shared by every
   worktree) `<profile>/memory/<projectId>/MEMORY.md` (+ topic, archive and `journal/YYYY-MM.md` files in that folder), and the
   person's `<profile>/memory/USER_MEMORY.md`. `auto-memory.ts` is the facade (it requires the Profile's `AppState`); every write goes through `memory-record.ts`
@@ -265,16 +274,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - In the app, conversations and every sub-agent / Swarm member timeline live in the profile's
     `runtime.db` (SQLite P2, `electron/persistence/sqlite/runtime-sessions.ts`, worker-only): no session
     cap, full output kept, paged reads (≤ 50 turns / 1 MiB) via `agent-sessions:timeline-page` /
-    `timeline-text`; see `docs/sqlite-p2.md`. SQLite P3A adds the orchestration tables (Workstreams, repos, Swarms,
+    `timeline-text`; see `docs/sqlite-storage.md`. SQLite P3A/P3B adds the orchestration tables (Workstreams, repos, Swarms,
     agents, tasks, board, AskUser, Shared Space metadata and write intents, receipts, revisions) to `runtime.db`
-    (`runtime-orchestration.ts`, port `profile.orchestration`; Shared Space bodies via `electron/persistence/sqlite-shared-space.ts`),
-    activated by P3B (`docs/sqlite-p3a.md`, `docs/sqlite-p3b.md`). Stage typed edits synchronously,
+    (`runtime-orchestration.ts`, port `profile.orchestration`; Shared Space bodies via `electron/persistence/sqlite-shared-space.ts`).
+    Stage typed edits synchronously,
     await `flushDurable()` before acknowledging mutations or dispatching turns. Drain timelines and
     confirm OS exits before deletion. Board and AskUser history use cursor pages, not snapshot tails. IPC:
     `electron/ipc/workstream.ts` (person identity only, strict zod); renderer:
     `src/lib/workstream-{transport,client,ui-model,panel-model}.ts` and `src/components/workstream/`.
     `node scripts/sqlite-p3b-smoke.cjs` runs two real Electron processes after `npm run build:electron`.
-  - SQLite P4 delivery and recovery (`docs/sqlite-p4.md`): `runtime-delivery.ts` (worker-only) holds
+  - SQLite P4 delivery and recovery (`docs/sqlite-storage.md`): `runtime-delivery.ts` (worker-only) holds
     `mutation_receipts`, `system_wakes`, `outbox` and the Git / Shared Space mirror triggers;
     `workstream/runtime-delivery-ledger.ts` binds the ports in `agent-runtime/delivery-ports.ts` to the store.
     MCP calls carry `x-aha-mutation-id` (generated per `tools/call` by `agent-mcp-server.cjs`, reused on
@@ -297,12 +306,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `delivery:*` in `electron/ipc/profile-backup.ts`); restores switch at the next start by renames and
     keep the old directory. Tests: `tests/sqlite-p4.test.mjs` (crash children in
     `tests/helpers/p4-crash-child.mjs`); smoke: `node scripts/sqlite-p4-smoke.cjs`.
-  - SQLite P5 (`docs/sqlite-p5.md`). Only `profile.startSearch()` launches the disposable FTS5
+  - SQLite P5 (`docs/sqlite-storage.md`). Only `profile.startSearch()` launches the disposable FTS5
     Worker. Keep `search_changes` transactional, source visibility checks mandatory and `search.db`
     out of backups. Person-only `profile-search:*` IPC powers `ProfileSearchDialog`. The shared
     `TimelineJournal` pauses CLI stdout at 8 MiB and resumes at 4 MiB. Run `tests/sqlite-p5.test.mjs`,
     `node scripts/sqlite-p5-bench.mjs` and, after both builds, `node scripts/sqlite-p5-smoke.mjs`.
-  - SQLite P6 (`docs/sqlite-p6.md`). The formal Profile is `<userData>/profiles/default/`; `app-paths.ts`
+  - SQLite P6 (`docs/sqlite-storage.md`). The formal Profile is `<userData>/profiles/default/`; `app-paths.ts`
     keeps runtime discovery, Chromium session data and launch shims under `<userData>/runtime/`. Retired JSON
     stores, importers and fallback switches are gone; `scripts/check-architecture.mjs` rejects their return.
     Production remains Schema v1. `sqlite/upgrade.ts` and `Profile` run future v1→vN steps in order, each in

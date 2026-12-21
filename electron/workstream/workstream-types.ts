@@ -5,7 +5,7 @@ import type { GitDeliveryCeiling, GitDeliveryTargetConfig } from '../agent-runti
 import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
 
 /**
- * Workstreams platform domain model (docs/workstreams-plan-a-architecture.md §4.1). Every persisted
+ * Workstreams platform domain model (docs/architecture.md). Every persisted
  * entity carries `hostId` (`'local'` today) and ISO-8601 timestamps; in-repo paths are POSIX-relative.
  */
 export type HostId = 'local' | (string & {});

@@ -103,14 +103,14 @@ combination is added to `VERIFIED_DRIVER_ISOLATION`, the call takes the ordinary
 
 `electron/agent-runtime/git-delivery-tools.ts` is the shared stateless engine. Workstream and Swarm
 adapters resolve identity from their own records and persist integration records and per-agent
-pending actions through their existing versioned stores before each Git side effect. A persistence
+pending actions through `runtime.db` before each Git side effect. A persistence
 failure refuses the operation.
 
 Startup reconciliation compares pending records with refs, HEAD, `MERGE_HEAD`, the index and, for a
 push, the exact authorized remote ref. Completed operations are settled, conflicts remain
 addressable, and unknown outcomes pause for the person. Recovery never repeats a commit, merge or
 push speculatively, never recreates a same-named worktree, and never reclaims a person-taken-over
-integration. Newer-version snapshots remain read-only with recovery writes disabled.
+integration. Newer-schema Profiles remain read-only with recovery writes disabled.
 
 ### One Git step per integration scope
 

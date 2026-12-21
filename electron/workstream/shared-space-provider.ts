@@ -22,9 +22,9 @@ export type SharedDocDeleteResult =
   | { ok: false; code: 'invalid_path' | 'not_found' | 'read_only' | 'busy'; message: string };
 
 /**
- * Shared File Space contract (docs/workstreams-plan-a-architecture.md §4.3). The local provider
- * stores files under `<userData>/workstreams/<id>/space/` (D3); a remote-synced provider can replace
- * it later without touching callers. Every write is version-checked (I8).
+ * Shared File Space contract (docs/architecture.md, docs/sqlite-storage.md). The local provider
+ * stores bodies under `<profile>/shared-space/<workstreamId>/` with metadata in `runtime.db`; a
+ * remote-synced provider can replace it later without touching callers. Every write is version-checked.
  */
 export interface SharedSpaceProvider {
   readonly kind: 'local' | 'remote-synced';

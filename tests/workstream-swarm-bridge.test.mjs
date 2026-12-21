@@ -1,7 +1,7 @@
-// Workstreams W1b: the zero-intrusion bridge to a real SwarmService (docs/workstreams-plan-a-architecture.md
-// §5.2.1, §5.3.2): StartTaskSwarm hot-binds the Orchestrator's existing token, Swarm posts are projected
-// into the Workstream board once, members are mirrored, `@coordinator` posts join the unified wake queue,
-// and chat confirmations stay behind the person-turn guard. The host never merges or publishes (D7).
+// Workstreams W1b: the zero-intrusion bridge to a real SwarmService (docs/architecture.md):
+// StartTaskSwarm hot-binds the Orchestrator's existing token, Swarm posts are stored in the
+// Workstream board, `@coordinator` posts join the unified wake queue, and chat confirmations stay
+// behind the person-turn guard. Managed Git delivery follows ADR D7.1.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';

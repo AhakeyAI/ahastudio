@@ -46,7 +46,7 @@ const FORBIDDEN_SUB_STORE_RUNTIME_IMPORTS = new Set([
 
 /**
  * Audited Golden Kernel modules inside `electron/orchestration/` that `electron/swarm/` is
- * permitted to import (docs/swarm-v2-architecture.md §3.1). Every other module in
+ * permitted to import (docs/architecture.md §2). Every other module in
  * `electron/orchestration/` is legacy v1 runtime and must stay unreachable from `electron/swarm/`.
  */
 export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([

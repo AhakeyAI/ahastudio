@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// The one AhaStudio agent MCP server over stdio (U2/P4, docs/workstream-swarm-unification.md). It holds
+// The one AhaStudio agent MCP server over stdio (docs/architecture.md). It holds
 // no state and no tool knowledge: `tools/list` shows the definitions the host returns for this caller
 // from `_context`, and every call is forwarded to the host's loopback control-plane endpoint with the
 // caller's own token; the host decides what the caller may do. `AHA_AGENT_URL` / `AHA_AGENT_TOKEN`

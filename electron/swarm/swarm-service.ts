@@ -241,10 +241,9 @@ function tail(text: string, max: number): string {
 }
 
 /**
- * Swarm 2.0 runtime (docs/swarm-v2-architecture.md §5): sessions, persistent named members in four
+ * Swarm 2.0 runtime (docs/architecture.md): sessions, persistent named members in four
  * states, the shared board with `@` doorbells and the ring breaker. A finished turn simply returns a
- * member to `waiting`. D7: the host never syncs, lands, verifies or publishes — members leave their
- * work uncommitted in their own worktrees and the person reviews and merges it by hand.
+ * member to `waiting`. Managed Git delivery follows ADR D7.1 (docs/adr-d7-1-managed-git-delivery.md).
  */
 export class SwarmService {
   readonly store: SwarmRepository;

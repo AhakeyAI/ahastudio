@@ -22,7 +22,7 @@ export interface WorkstreamSummaryCounts {
   readOnly: boolean;
 }
 
-/** What the renderer reads (docs/workstreams-plan-a-architecture.md §6.3). `ackToken`s never leave the host. */
+/** What the renderer reads (docs/architecture.md). `ackToken`s never leave the host. */
 export interface WorkstreamSnapshotView {
   workstreams: Workstream[];
   activeWorkstreamId: string | null;
