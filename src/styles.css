@@ -454,8 +454,8 @@
   inset: 0;
   z-index: 100;
   background: var(--overlay-scrim);
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -538,8 +538,8 @@
 .dirpicker-backdrop {
   position: fixed; inset: 0;
   background: var(--overlay-scrim);
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
   animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
   display: flex; align-items: center; justify-content: center;
   z-index: 110;

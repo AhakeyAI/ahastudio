@@ -172,9 +172,9 @@
 .local-terminal-workspace .stage-tab-list { flex: 0 1 auto; height: 100%; gap: 0; }
 .local-terminal-workspace .stage-tab { height: var(--titlebar-height); min-width: 130px; max-width: 240px; padding: 0 12px; border: 0; border-right: 1px solid var(--workspace-line); border-radius: 0; color: var(--workspace-tab-muted); font-size: 12px; }
 .local-terminal-workspace .stage-tab:hover { background: var(--workspace-hover-subtle); color: var(--workspace-ink); }
-.local-terminal-workspace .stage-tab-active { color: var(--workspace-ink-strong); background: var(--workspace-bg); box-shadow: inset 0 -2px var(--workspace-tab-indicator); }
+.local-terminal-workspace .stage-tab-active { color: var(--workspace-ink-strong); background: var(--workspace-bg); }
 /* While an embedded view covers the tabs, none of them is the visible one. */
-.local-terminal-workspace[data-overlay="true"] .stage-tab-active { color: var(--workspace-ink); background: transparent; box-shadow: none; }
+.local-terminal-workspace[data-overlay="true"] .stage-tab-active { color: var(--workspace-ink); background: transparent; }
 .local-terminal-workspace .stage-tab-close:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
 .local-terminal-workspace .stage-tab-add-btn { color: var(--workspace-muted); }
 .local-terminal-workspace .stage-tab-add-btn:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
@@ -455,3 +455,113 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
 /* Center-stage sub-agent tab: fills the body like a conversation. */
 .stage-agent-view { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; margin: -8px -10px 0; }
 .stage-agent-view > .swarm-member-session, .stage-agent-view > .swarm-panel { flex: 1; min-height: 0; }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only:
+   nothing here changes layout, so terminals and split panes never re-fit.
+   ========================================================================== */
+
+/* Chrome icon buttons: eased hover, a short press. */
+.terminal-workspace-toolbar button, .terminal-workspace-toolbar-extra button, .terminal-directory-heading button,
+.terminal-tab-actions button, .terminal-directory-row .terminal-directory-row-action, .stage-split-header button,
+.split-pane-action, .ws-stage-pin-more, .ws-stage-tab-close, .stage-back-btn, .stage-back-close,
+.terminal-search-toggle, .terminal-search-nav, .terminal-search-close, .terminal-sidebar-util-btn, .terminal-sidebar-icon-btn {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.terminal-workspace-toolbar button:active:not(:disabled), .terminal-workspace-toolbar-extra button:active:not(:disabled),
+.terminal-directory-heading button:active, .terminal-tab-actions button:active:not(:disabled),
+.terminal-directory-row .terminal-directory-row-action:active, .stage-split-header button:active,
+.split-pane-action:active, .ws-stage-pin-more:active, .ws-stage-tab-close:active, .stage-back-close:active,
+.terminal-search-toggle:active, .terminal-search-nav:active:not(:disabled), .terminal-search-close:active,
+.terminal-sidebar-icon-btn:active { transform: scale(0.92); }
+.terminal-sidebar-util-btn:active, .stage-back-btn:active { transform: scale(var(--press-scale)); }
+.terminal-session-more { transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+
+/* Sidebar search: a quiet well that lights up on focus. */
+.terminal-directory-search {
+  box-shadow: inset 0 0 0 1px var(--workspace-line), inset 0 1px 1px color-mix(in srgb, var(--seed-fg) 4%, transparent);
+  transition: box-shadow var(--dur-base) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.terminal-directory-search:hover { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.terminal-directory-search:focus-within {
+  color: var(--workspace-ink);
+  box-shadow: inset 0 0 0 1px var(--focus-ring), 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Rows: eased hover; the current conversation carries a 2px accent mark that grows in. */
+.terminal-directory-row, .terminal-directory-session, .terminal-archived-toggle {
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.terminal-directory-session { position: relative; }
+.terminal-directory-session::before {
+  content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px;
+  background: var(--workspace-accent); opacity: 0; transform: scaleY(0.3);
+  transition: transform var(--dur-base) var(--ease-spring-soft), opacity var(--dur-fast) var(--ease-standard);
+}
+.terminal-directory-session.is-active::before { opacity: 1; transform: none; }
+.terminal-directory-session:active:not(.is-archived) { background: var(--workspace-selected); }
+.terminal-directory-attention { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+
+/* Stage tabs: the indicator draws out from the centre instead of snapping. */
+.local-terminal-workspace .stage-tab { position: relative; animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.local-terminal-workspace .stage-tab::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: var(--workspace-tab-indicator); opacity: 0; transform: scaleX(0.4);
+  transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard);
+  pointer-events: none;
+}
+.local-terminal-workspace .stage-tab-active::after { opacity: 1; transform: none; }
+.local-terminal-workspace[data-overlay="true"] .stage-tab-active::after { opacity: 0; transform: scaleX(0.4); }
+.local-terminal-workspace .stage-tab-status.is-running,
+.ws-stage-dot.is-running { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.local-terminal-workspace .stage-tab-status.is-waiting,
+.ws-stage-dot.is-waiting { animation: aha-ui-breathe 1.6s ease-in-out infinite; }
+.ws-stage-pin:active, .ws-stage-tab:active { background: var(--workspace-hover); }
+
+/* Floating pieces inside the workspace share the popover material and entrance. */
+.local-terminal-workspace .stage-tab-menu {
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+}
+.local-terminal-workspace .stage-tab-menu-item { border-radius: var(--radius-sm); }
+.terminal-search-bar {
+  border-radius: var(--radius-md); border-color: var(--border-subtle);
+  background: var(--bg-floating); -webkit-backdrop-filter: var(--blur-floating); backdrop-filter: var(--blur-floating);
+  transform-origin: 100% 0; --pop-y: calc(var(--pop-offset) * -1);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
+}
+.terminal-search-input { transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.terminal-search-input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.terminal-link-tooltip { border-radius: var(--radius-sm); box-shadow: var(--shadow-tooltip); animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }
+.terminal-pane-close-confirm {
+  border-radius: var(--radius-md);
+  background: var(--bg-floating); -webkit-backdrop-filter: var(--blur-floating); backdrop-filter: var(--blur-floating);
+  animation: terminal-confirm-in var(--dur-base) var(--ease-out-expo);
+}
+@keyframes terminal-confirm-in { from { opacity: 0; transform: translate(-50%, -6px); } }
+.terminal-pane-close-confirm button { border-radius: var(--radius-xs); transition: background-color var(--dur-fast) var(--ease-standard), transform var(--dur-micro) var(--ease-standard); }
+.terminal-pane-close-confirm button:active { transform: scale(var(--press-scale)); }
+.sidebar-drop-zone { animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }
+
+/* Embedded views arrive with a short rise; the workspace underneath stays mounted and still. */
+.workspace-overlay { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo); }
+
+/* Resize edges: hover highlight waits, dragging is instant and never eased. */
+.stage-split-divider::before { transition: background-color var(--dur-fast) var(--ease-standard); }
+.stage-split-divider:hover::before { transition-delay: var(--loading-reveal-delay); }
+.stage-split-divider[data-dragging]::before, .stage-split-divider:focus-visible::before { transition-delay: 0s; }
+.split-pane-divider { transition: background-color var(--dur-fast) var(--ease-standard); }
+.split-pane-divider:hover { transition-delay: var(--loading-reveal-delay); }
+.split-pane-branch.is-dragging > .split-pane-divider { transition: none; }
+.split-pane-leaf.is-multi { transition: border-color var(--dur-fast) var(--ease-standard); }
+.split-pane-focus-dot { transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
+
+@media (prefers-reduced-motion: reduce) {
+  .local-terminal-workspace .stage-tab-status, .ws-stage-dot, .local-terminal-workspace .stage-tab,
+  .workspace-overlay, .terminal-search-bar, .terminal-pane-close-confirm { animation: none; }
+  .terminal-directory-session::before, .local-terminal-workspace .stage-tab::after { transition: none; }
+}

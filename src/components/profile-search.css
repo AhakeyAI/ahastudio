@@ -21,3 +21,8 @@
 .profile-backup li > span { font-size: var(--fs-dense); font-variant-numeric: tabular-nums; }
 .profile-backup li input { flex: 1 1 200px; }
 .profile-search section.profile-backup button + button { margin-left: 0; }
+.profile-search section { border: 1px solid var(--border-subtle); animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo); }
+.profile-search-bar > svg { transition: color var(--dur-fast) var(--ease-standard); }
+.profile-search-bar:focus-within > svg { color: var(--accent-text); }
+.profile-search-list article { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.profile-search-list article:last-child, .profile-backup li:last-child { border-bottom: 0; }

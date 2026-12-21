@@ -67,7 +67,7 @@
   /* ---- Material: a 1px lit top edge and a translucent floating surface (always paired with --blur-floating) ---- */
   --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.72);
   --bg-floating: color-mix(in srgb, var(--bg-surface) 86%, transparent);
-  --overlay-scrim: color-mix(in srgb, var(--seed-fg) 26%, transparent);
+  --overlay-scrim: color-mix(in srgb, var(--seed-fg) 22%, transparent);
 
   /* ---- Elevation: exactly three tiers ---- */
   --shadow-xs: 0 1px 2px rgb(76 79 105 / 0.08), var(--highlight-top);
@@ -136,7 +136,7 @@
 
   --highlight-top: inset 0 1px 0 color-mix(in srgb, var(--seed-fg) 8%, transparent);
   --bg-floating: color-mix(in srgb, var(--bg-surface) 82%, transparent);
-  --overlay-scrim: rgb(0 0 0 / 0.5);
+  --overlay-scrim: rgb(0 0 0 / 0.44);
 
   --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.32), var(--highlight-top);
   --shadow-floating:
