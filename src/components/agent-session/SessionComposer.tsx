@@ -1144,6 +1144,30 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     if (!compactSecondary && overflowOpen) setOverflowOpen(false);
   }, [compactSecondary, overflowOpen]);
 
+  // Left of the bar beside the attach menu (Factory order); right-aligned when there is no toolbar.
+  const policyControl = props.permission ? (
+                <ComposerPermissionPicker
+                  align={toolbar ? 'start' : 'end'}
+                  control={props.permission}
+                  disabled={Boolean(props.controlsBusy)}
+                  hideReadOnlyChip={compactSecondary && foldReadOnly}
+                />
+              ) : props.policy && props.onPolicyChange ? (
+                <ComposerPolicyPicker
+                  align={toolbar ? 'start' : 'end'}
+                  policy={props.policy}
+                  choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
+                  disabled={Boolean(props.running || props.controlsBusy)}
+                  onChange={props.onPolicyChange}
+                />
+              ) : props.policy ? (
+                <Chip icon={<Lock size={12} />} {...(props.policyLockedReason ? { title: props.policyLockedReason } : {})}>
+                  {POLICY_LABELS[props.policy]}
+                </Chip>
+              ) : !props.direct && props.readOnly !== undefined ? (
+                <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>
+              ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>;
+
   return (
     <div className="asv-dock-inner">
       {brain.card}
@@ -1350,47 +1374,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                 {capabilities.plugins && (
                   <ComposerCatalogPanel sessionId={toolbar.sessionId} onNotify={toolbar.onNotify} onUseSkill={useSkill} />
                 )}
-                {capabilities.models && (
-                  <ComposerModelPicker
-                    models={catalog.models}
-                    model={choice.model}
-                    fallbackLabel={toolbar.modelId}
-                    effort={capabilities.efforts ? choice.effort : null}
-                    disabled={props.running}
-                    open={modelPickerOpen}
-                    onOpenChange={(open) => {
-                      if (open) void catalog.reloadModels();
-                      setModelPickerOpen(open);
-                    }}
-                    onModelChange={toolbar.onModelChange}
-                    onEffortChange={toolbar.onEffortChange}
-                  />
-                )}
+                {policyControl}
               </div>
             ) : (
               <span className="asv-composer-hint">Enter 发送 · Shift+Enter 换行</span>
             )}
             <div className="asv-composer-actions">
-              {props.permission ? (
-                <ComposerPermissionPicker
-                  control={props.permission}
-                  disabled={Boolean(props.controlsBusy)}
-                  hideReadOnlyChip={compactSecondary && foldReadOnly}
-                />
-              ) : props.policy && props.onPolicyChange ? (
-                <ComposerPolicyPicker
-                  policy={props.policy}
-                  choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
-                  disabled={Boolean(props.running || props.controlsBusy)}
-                  onChange={props.onPolicyChange}
-                />
-              ) : props.policy ? (
-                <Chip icon={<Lock size={12} />} {...(props.policyLockedReason ? { title: props.policyLockedReason } : {})}>
-                  {POLICY_LABELS[props.policy]}
-                </Chip>
-              ) : !props.direct && props.readOnly !== undefined ? (
-                <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>
-              ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>}
+              {!toolbar && policyControl}
               {!compactSecondary && props.onNetworkChange && (
                 <button
                   type="button"
@@ -1414,6 +1404,23 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                 <span className="asv-chip asv-composer-usage" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>
                   {formatTokenCount(props.usage.total)} tokens
                 </span>
+              )}
+            {toolbar && capabilities.models && (
+                <ComposerModelPicker
+                  align="end"
+                  models={catalog.models}
+                  model={choice.model}
+                  fallbackLabel={toolbar.modelId}
+                  effort={capabilities.efforts ? choice.effort : null}
+                  disabled={props.running}
+                  open={modelPickerOpen}
+                  onOpenChange={(open) => {
+                    if (open) void catalog.reloadModels();
+                    setModelPickerOpen(open);
+                  }}
+                  onModelChange={toolbar.onModelChange}
+                  onEffortChange={toolbar.onEffortChange}
+                />
               )}
               {compactSecondary && (
                 <ComposerPopover

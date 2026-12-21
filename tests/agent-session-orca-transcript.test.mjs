@@ -196,37 +196,37 @@ test('reply reveal tracker skips loaded history, remembers progress across remou
 test('turn status, live activity, reasoning disclosure keys, and turn folding protect pending approvals and unexplained failures', () => {
   assert.equal(
     helpers.describeTurnStatus({ status: 'running', startedAt: 0, completedAt: null }, 65).label,
-    '正在工作 1m 05s',
+    'Working 1m 05s',
   );
   assert.equal(
     helpers.describeTurnStatus({ status: 'running', startedAt: 0, completedAt: null, commandKind: 'compact' }, 4).label,
-    '正在压缩上下文 4s',
+    'Compacting context 4s',
   );
   assert.equal(
     helpers.describeTurnStatus({ status: 'completed', startedAt: 1_000, completedAt: 15_400 }, 0).label,
-    '已工作 14s',
+    'Worked 14s',
   );
   assert.equal(
     helpers.describeTurnStatus({ status: 'interrupted', startedAt: 1_000, completedAt: 6_000 }, 0).label,
-    '已中断 · 用时 5s',
+    'Interrupted · 5s',
   );
   assert.equal(
     helpers.describeTurnStatus({ status: 'failed', startedAt: 1_000, completedAt: 9_000 }, 0).label,
-    '已失败 · 用时 8s',
+    'Failed · 8s',
   );
 
   // Reasoning headlines & turn-scoped disclosure keys.
   assert.equal(
     helpers.describeReasoningHeadline({ status: 'running', startedAt: 1000, completedAt: null }, { turnRunning: true }),
-    '思考中',
+    'Thinking',
   );
   assert.equal(
     helpers.describeReasoningHeadline({ status: 'completed', startedAt: 1000, completedAt: 4200 }, { turnRunning: false }),
-    '思考了 3s',
+    'Thought for 3s',
   );
   assert.equal(
     helpers.describeReasoningHeadline({ status: 'completed', startedAt: null, completedAt: null }, { turnRunning: false }),
-    '已思考',
+    'Thought',
   );
   assert.notEqual(
     helpers.reasoningDisclosureKey('d1#1', 'r1'),
@@ -244,10 +244,10 @@ test('turn status, live activity, reasoning disclosure keys, and turn folding pr
     ],
   };
   const liveActivity = helpers.describeTurnActivity(runningReasoningTurn);
-  assert.equal(liveActivity.label, '思考中');
+  assert.equal(liveActivity.label, 'Thinking');
   assert.equal(liveActivity.reasoning.item.id, 'r1');
   assert.equal(liveActivity.reasoning.markdown, '先检查依赖');
-  assert.equal(helpers.describeTurnActivity(runningReasoningTurn, { stopping: true }).label, '正在停止…');
+  assert.equal(helpers.describeTurnActivity(runningReasoningTurn, { stopping: true }).label, 'Stopping…');
   assert.equal(helpers.describeTurnActivity(runningReasoningTurn, { stopping: true }).reasoning, null);
 
   const pendingApprovalTurn = {
@@ -321,14 +321,14 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
   });
 
   const summary = helpers.summarizeWorkRun(items, { live: false });
-  assert.equal(summary.sentence, '思考了 1 次、读取了 1 个文件、搜索了 1 次、运行了 1 条命令、调用了 1 次集成');
+  assert.equal(summary.sentence, 'thought 1 time, read 1 file, 1 search, ran 1 command, 1 integration call');
   assert.equal(summary.failedCount, 1);
   assert.equal(summary.declinedCount, 1);
   assert.equal(summary.succeeded, false);
   assert.equal(summary.icon, 'wrench');
 
   const liveSummary = helpers.summarizeWorkRun(items.slice(1, 3), { live: true });
-  assert.equal(liveSummary.sentence, '正在读取 1 个文件、正在搜索');
+  assert.equal(liveSummary.sentence, 'reading 1 file, searching');
   assert.equal(liveSummary.latestPreview, 'rg -n token src');
 
   // Lone settled shell command shows its unwrapped command directly.
@@ -342,7 +342,8 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
 
   // Inline diff detection + lazy args formatting.
   assert.ok(helpers.extractInlineDiffFromText('@@ -1,2 +1,2 @@\n-old\n+new'));
-  assert.match(helpers.formatLazyToolArgs('{"a":1,"b":2}'), /\n  "a": 1,/);
+  assert.equal(helpers.formatLazyToolArgs('{"a":1,"b":"x","c":{"d":2}}'), 'a: 1\nb: x\nc:\n  {\n    "d": 2\n  }');
+  assert.equal(helpers.formatLazyToolArgs('[1,2]'), '[\n  1,\n  2\n]');
 
   // WorkGroup renders the iconless Factory `Explored` line, and collapsed WorkLogRow is strictly lazy.
   const groupHtml = ui.renderWorkGroup({
@@ -471,7 +472,7 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
   assert.doesNotMatch(runningHtml, /data-asv-turn-status|asv-turn-bar/, 'no top turn status bar');
   assert.match(runningHtml, /data-asv-turn-activity="true"/);
   assert.doesNotMatch(runningHtml, /asv-turn-time/, 'running turns have no relative timestamp');
-  assert.match(runningHtml, /思考中/);
+  assert.match(runningHtml, /Thinking/);
   assert.doesNotMatch(runningHtml, /排查登录流程/, 'closed reasoning body is lazily omitted');
   assert.doesNotMatch(runningHtml, /asv-assistant-foot/, 'assistant actions stay hidden while streaming/running');
 
@@ -520,7 +521,7 @@ test('SessionEmptyState has no hardcoded Codex copy and TurnView renders live re
   assert.match(settledHtml, /已提交结果/);
   // An older settled turn folds its intermediate steps; edits, the answer and the result stay in view.
   const olderHtml = ui.renderTurn({ turn: settledTurn, latest: false });
-  assert.match(olderHtml, /class="asv-group asv-turn-fold"[\s\S]*?已工作 6m 00s<\/span><span class="asv-group-rest"> · 2 个步骤/);
+  assert.match(olderHtml, /class="asv-group asv-turn-fold"[\s\S]*?Worked 6m 00s<\/span><span class="asv-group-rest"> · 2 steps/);
   assert.doesNotMatch(olderHtml, />Thought</, 'reasoning folds');
   assert.doesNotMatch(olderHtml, />Run tests</, 'command folds');
   assert.match(olderHtml, />Edit 2 lines</, 'file edit stays');
@@ -621,19 +622,19 @@ test('regression checks: file link IPC target stripping, history zero timestamps
   // 2. Reopened history turns with 0 or equal timestamps never show bogus `0s`, `1s`, or `1970-01-01` clock times.
   assert.equal(
     helpers.describeTurnStatus({ status: 'completed', startedAt: 0, completedAt: 0 }, 0).label,
-    '已完成',
+    'Done',
   );
   assert.equal(
     helpers.describeTurnStatus({ status: 'failed', startedAt: 0, completedAt: 0 }, 0).label,
-    '已失败',
+    'Failed',
   );
   assert.equal(
     helpers.describeReasoningHeadline({ status: 'completed', startedAt: 0, completedAt: 0 }, { turnRunning: false }),
-    '已思考',
+    'Thought',
   );
   assert.equal(
     helpers.describeReasoningHeadline({ status: 'completed', startedAt: 5_000, completedAt: 5_000 }, { turnRunning: false }),
-    '已思考',
+    'Thought',
   );
   const historyTurnHtml = ui.renderTurn({
     turn: {

@@ -211,7 +211,6 @@ function SettlementBlock({ item, turnKey }: { item: Item<'settlement'>; turnKey?
       <div className="asv-settle-head">
         <Hourglass size={15} />
         <span className="asv-settle-title">本轮已结束，结果待确认</span>
-        {item.stopReason && <span className="asv-tag">{item.stopReason}</span>}
       </div>
       <div className="asv-settle-note">Worker 尚未提交结论。请核对本轮输出与改动，可回到主对话继续处理。</div>
       {item.diff !== null && (
@@ -453,7 +452,7 @@ function TurnFoldLine({ turn, count, open, onToggle }: { turn: WorkerTimelineTur
     <div className="asv-group asv-turn-fold" data-asv-row data-open={open || undefined}>
       <button type="button" className="asv-group-head" aria-expanded={open} aria-label={`${status.label}，展开或收起本轮过程`} onClick={onToggle}>
         <span className={`asv-group-prefix is-${status.tone}`}>{status.label}</span>
-        <span className="asv-group-rest"> · {count} 个步骤</span>
+        <span className="asv-group-rest"> · {count === 1 ? '1 step' : `${count} steps`}</span>
         <ChevronRight size={12} className="asv-turn-fold-chevron" aria-hidden="true" />
       </button>
     </div>

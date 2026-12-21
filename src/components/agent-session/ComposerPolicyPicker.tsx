@@ -27,7 +27,10 @@ export function ComposerPolicyPicker({
   disabled,
   defaultOpen = false,
   onChange,
+  align = 'end',
 }: {
+  /** Which edge of the trigger the popover lines up with. */
+  align?: 'start' | 'end';
   policy: AgentSessionPolicy;
   choices: readonly AgentSessionPolicy[];
   disabled: boolean;
@@ -75,7 +78,7 @@ export function ComposerPolicyPicker({
     <ComposerPopover
       open={open && !triggerDisabled}
       onClose={close}
-      align="end"
+      align={align}
       className="asv-policy-pop"
       trigger={(
         <button
@@ -163,7 +166,9 @@ function PermissionIcon({ choice, size = 13 }: { choice: AgentPermissionChoice; 
  * The 5-choice permission picker for direct conversations: only the modes this driver enforces, a
  * separate 只读保护 toggle when it has one, and the running state when it differs from the pick.
  */
-export function ComposerPermissionPicker({ control, disabled, defaultOpen = false, hideReadOnlyChip = false }: {
+export function ComposerPermissionPicker({ control, disabled, defaultOpen = false, hideReadOnlyChip = false, align = 'end' }: {
+  /** Which edge of the trigger the popover lines up with. */
+  align?: 'start' | 'end';
   control: ComposerPermissionControl;
   disabled: boolean;
   defaultOpen?: boolean;
@@ -259,7 +264,7 @@ export function ComposerPermissionPicker({ control, disabled, defaultOpen = fals
       <ComposerPopover
         open={open && !triggerDisabled}
         onClose={close}
-        align="end"
+        align={align}
         className="asv-policy-pop asv-permission-pop"
         trigger={(
           <button
