@@ -206,6 +206,23 @@ export async function launchApp(ctx, { label } = {}) {
     }
   });
 
+  // Emulate a standard 1920x1080 desktop display (with the 1280x800 viewport) so headless CI
+  // hosts with small virtual monitors (e.g. GitHub Actions Windows at 1024x768, whose
+  // screen.availHeight is below DirPickerModal's 900px native-dialog threshold) still route
+  // folder picking through window.vibeMeet.pickCwd() / dialog.showOpenDialog. Keep the CDP
+  // session alive for the lifetime of the window so Chromium retains the override.
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 1,
+    mobile: false,
+    screenWidth: 1920,
+    screenHeight: 1080,
+  });
+  launch.cdp = cdp;
+  await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+
   // Hidden windows throttle rendering on some platforms; verify rAF and lift throttling if needed.
   // Resolves true with the first frame; only the deadline resolves false.
   const rafFires = await page.evaluate(() => new Promise((resolvePromise) => {
