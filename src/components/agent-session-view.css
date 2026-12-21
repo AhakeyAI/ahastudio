@@ -1830,7 +1830,7 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 .asv-composer {
   transition: border-color var(--dur-base) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard);
 }
-.asv-composer:focus-within {
+.asv-composer:focus-within:not(.is-dragging, .is-pulsing) {
   border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--asv-line));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 11%, transparent), var(--asv-shadow);
 }
