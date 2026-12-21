@@ -25,7 +25,7 @@
 .mp-gauge { display: inline-flex; align-items: center; gap: 6px; }
 .mp-gauge-bar { width: 40px; height: 4px; border-radius: 999px; overflow: hidden; background: var(--workspace-line); }
 .mp-gauge-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--workspace-muted); transition: width var(--dur-base) var(--ease-standard); }
-.mp-gauge-bar > span.is-over { background: var(--warn); }
+.mp-gauge-bar > span.is-over { background: var(--status-warning); }
 .mp-card { display: flex; flex-direction: column; border: 1px solid var(--workspace-line); border-radius: 8px; background: var(--workspace-surface); overflow: hidden; }
 .mp-row { position: relative; border-top: 1px solid var(--workspace-line); }
 .mp-card > .mp-row:first-child, .mp-card > div:first-child > .mp-row { border-top: 0; }
@@ -40,7 +40,7 @@
 .mp-fact:hover .mp-row-tools, .mp-fact:focus-within .mp-row-tools { opacity: 1; pointer-events: auto; }
 .mp-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent; color: var(--workspace-muted); cursor: pointer; }
 .mp-icon:hover { color: var(--workspace-ink-strong); background: var(--workspace-bg); }
-.mp-icon.is-danger:hover { color: var(--danger); background: var(--danger-soft); }
+.mp-icon.is-danger:hover { color: var(--status-danger); background: var(--status-danger-soft); }
 .mp-editor { padding: 8px; display: flex; flex-direction: column; gap: 6px; background: var(--workspace-bg); }
 .mp-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 44px; padding: 6px 8px; border: 1px solid var(--workspace-line); border-radius: 6px; background: var(--workspace-bg); color: var(--workspace-ink); font: inherit; font-size: 12.5px; line-height: 1.5; outline: none; }
 .mp-editor textarea:focus { border-color: var(--accent-text); }
@@ -63,7 +63,7 @@
 .mp-link { padding: 0; border: 0; background: transparent; color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .mp-link:hover { color: var(--workspace-ink-strong); }
 .mp-hint { margin: 0; color: var(--workspace-muted); font-size: 11px; line-height: 1.55; }
-.mp-error { color: var(--danger); }
+.mp-error { color: var(--status-danger); }
 .mp-salvage-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .mp-salvage-list li { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.5; }
 .mp-salvage-list li > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

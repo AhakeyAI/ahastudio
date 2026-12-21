@@ -929,7 +929,7 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
   pointer-events: none;
 }
 .asv-dock-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto; pointer-events: auto; container-type: inline-size; }
-.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--aha-info) 30%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--aha-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--aha-info); }
+.asv-handoff { display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--status-info) 30%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--status-info) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); font-size: 13px; pointer-events: auto; color: var(--status-info); }
 .asv-handoff > span { flex: 1; min-width: 0; color: inherit; }
 .asv-storage-error { width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--asv-warn) 35%, var(--asv-line)); border-radius: var(--asv-card-radius); background: color-mix(in srgb, var(--asv-warn) 6%, var(--asv-surface)); box-shadow: var(--asv-shadow); color: var(--asv-ink-strong); font-size: 13px; overflow-wrap: anywhere; pointer-events: auto; }
 .asv-banner-lane { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; }

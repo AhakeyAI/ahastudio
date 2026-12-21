@@ -991,7 +991,7 @@
   box-sizing: border-box;
   width: var(--aha-spinner-size, 12px);
   height: var(--aha-spinner-size, 12px);
-  border: 2px solid var(--aha-accent);
+  border: 2px solid var(--accent);
   border-top-color: transparent;
   border-radius: 50%;
 }
@@ -1001,7 +1001,7 @@
   .aha-working-spinner { animation: none; }
   .aha-loading-spinner-motion { display: none; }
   .aha-loading-spinner-still { display: inline-block; }
-  .aha-working-spinner { border-top-color: var(--aha-accent); }
+  .aha-working-spinner { border-top-color: var(--accent); }
 }
 
 /* ------------------------------------------------------------------ Select */
