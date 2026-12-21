@@ -9,14 +9,19 @@ type TerminalWithMouseStateCore = {
   // Why: required public members keep this from being a weak type, so xterm Terminals assign uncast.
   readonly cols: number
   readonly rows: number
-  _core?: { mouseStateService?: { activeEncoding?: unknown } }
+  _core?: {
+    mouseStateService?: { activeEncoding?: unknown }
+    // xterm 6.0 names the service coreMouseService.
+    coreMouseService?: { activeEncoding?: unknown }
+  }
 }
 
 /** Public modes omit encoding and SerializeAddon loses it; read xterm’s parsed value to prevent ConPTY treating legacy reports as text (#23818). */
 export function readTerminalMouseEncoding(
   terminal: TerminalWithMouseStateCore
 ): TerminalMouseEncoding {
-  const encoding = terminal._core?.mouseStateService?.activeEncoding
+  const core = terminal._core
+  const encoding = (core?.mouseStateService ?? core?.coreMouseService)?.activeEncoding
   if (encoding === 'SGR') {
     return 'sgr'
   }
