@@ -492,17 +492,10 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
   box-shadow: inset 0 0 0 1px var(--focus-ring), 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
-/* Rows: eased hover; the current conversation carries a 2px accent mark that grows in. */
+/* Rows: eased hover and a pressed state. */
 .terminal-directory-row, .terminal-directory-session, .terminal-archived-toggle {
   transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
-.terminal-directory-session { position: relative; }
-.terminal-directory-session::before {
-  content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px;
-  background: var(--workspace-accent); opacity: 0; transform: scaleY(0.3);
-  transition: transform var(--dur-base) var(--ease-spring-soft), opacity var(--dur-fast) var(--ease-standard);
-}
-.terminal-directory-session.is-active::before { opacity: 1; transform: none; }
 .terminal-directory-session:active:not(.is-archived) { background: var(--workspace-selected); }
 .terminal-directory-attention { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
 
@@ -563,5 +556,5 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
 @media (prefers-reduced-motion: reduce) {
   .local-terminal-workspace .stage-tab-status, .ws-stage-dot, .local-terminal-workspace .stage-tab,
   .workspace-overlay, .terminal-search-bar, .terminal-pane-close-confirm { animation: none; }
-  .terminal-directory-session::before, .local-terminal-workspace .stage-tab::after { transition: none; }
+  .local-terminal-workspace .stage-tab::after { transition: none; }
 }
