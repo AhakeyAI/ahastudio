@@ -243,3 +243,67 @@ test('collapsed sidebar titlebar: draggable tab bar clears the toggle button wit
   assert.ok(collapsedToolbar, 'expected collapsed toolbar rule');
   assert.match(collapsedToolbar[1], /background:\s*var\(--workspace-chrome\)/);
 });
+
+const nav = await import(emit('nav-history'));
+const jump = await import(emit('quick-jump-model'));
+
+test('nav history: a new visit drops the forward branch; stepping skips closed tabs and the current one', () => {
+  let h = nav.EMPTY_NAV_HISTORY;
+  for (const id of ['a', 'b', 'b', 'c']) h = nav.navVisit(h, id);
+  assert.deepEqual([...h.entries], ['a', 'b', 'c'], 'revisiting the current tab records nothing');
+  const alive = (id) => id !== 'b';
+  const back = nav.navStep(h, -1, alive);
+  assert.equal(back.id, 'a', 'the closed tab b is skipped');
+  assert.equal(nav.navStep(back.history, -1, alive), null);
+  assert.equal(nav.navStep(back.history, 1, alive).id, 'c');
+  const branched = nav.navVisit(back.history, 'd');
+  assert.deepEqual([...branched.entries], ['a', 'd']);
+  assert.equal(nav.navTarget(branched, 1, () => true), -1);
+});
+
+test('nav shortcuts: Mod+[ / Mod+] outside a shell; Ctrl+[ stays Escape inside a terminal', () => {
+  const ctx = (extra = {}) => ({ mac: false, inTerminal: false, inTextField: false, inDialog: false, activeKind: 'session', ...extra });
+  const ev = (key, extra = {}) => ({ key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra });
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { ctrlKey: true }), ctx()), 'nav-back');
+  assert.equal(keys.resolveWorkspaceShortcut(ev(']', { ctrlKey: true }), ctx()), 'nav-forward');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { ctrlKey: true }), ctx({ inTerminal: true, activeKind: 'terminal' })), null);
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { metaKey: true }), ctx({ mac: true, inTerminal: true, activeKind: 'terminal' })), 'nav-back');
+  assert.equal(keys.overlayShortcutAction('nav-back'), 'blocked');
+});
+
+test('sidebar recency groups: buckets by local day, newest first, unknown time counts as current', () => {
+  const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const day = 86_400_000;
+  const items = [
+    { id: 'old', at: now - 40 * day }, { id: 'week', at: now - 3 * day }, { id: 'today-early', at: now - 3 * 3_600_000 },
+    { id: 'month', at: now - 20 * day }, { id: 'today-late', at: now - 60_000 }, { id: 'unknown', at: null },
+  ];
+  const groups = layout.groupByRecency(items, (item) => item.at, now);
+  assert.deepEqual(groups.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['今天', ['unknown', 'today-late', 'today-early']],
+    ['近 7 天', ['week']],
+    ['近 30 天', ['month']],
+    ['更早', ['old']],
+  ]);
+  assert.deepEqual(layout.groupByRecency([], () => 0, now), []);
+  const storage = memoryStorage();
+  assert.equal(layout.readSidebarGrouping(storage), 'time');
+  layout.writeSidebarGrouping(storage, 'project');
+  assert.equal(layout.readSidebarGrouping(storage), 'project');
+});
+
+test('quick jump: Tab cycles categories both ways; the range hides only dated, older entries', () => {
+  assert.equal(jump.nextQuickJumpCategory('all', 1), 'sessions');
+  assert.equal(jump.nextQuickJumpCategory('all', -1), 'actions');
+  assert.equal(jump.nextQuickJumpCategory('actions', 1), 'all');
+  assert.equal(jump.showsQuickJumpCategory('all', 'settings'), true);
+  assert.equal(jump.showsQuickJumpCategory('pages', 'settings'), false);
+  const now = 1_000 * 86_400_000;
+  assert.equal(jump.withinQuickJumpRange(now - 8 * 86_400_000, '7', now), false);
+  assert.equal(jump.withinQuickJumpRange(now - 8 * 86_400_000, '30', now), true);
+  assert.equal(jump.withinQuickJumpRange(null, '7', now), true, 'a live tab with no timestamp is never hidden');
+  assert.equal(jump.withinQuickJumpRange(0, 'all', now), true);
+  assert.equal(jump.readQuickJumpRange(memoryStorage()), '30');
+  assert.equal(jump.readQuickJumpRange(memoryStorage({ [jump.QUICK_JUMP_RANGE_KEY]: '90' })), '90');
+  assert.equal(jump.readQuickJumpRange(memoryStorage({ [jump.QUICK_JUMP_RANGE_KEY]: 'bogus' })), '30');
+});

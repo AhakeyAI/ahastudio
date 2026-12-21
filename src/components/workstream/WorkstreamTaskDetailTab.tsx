@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { SelectBox } from '../ui';
 import {
   AlertTriangle,
   Bot,
@@ -218,7 +219,7 @@ export function WorkstreamTaskDetailTab({
             <div className="ws-td-bar">
               <label className="ws-td-status-picker">
                 <span>状态</span>
-                <select
+                <SelectBox
                   aria-label="切换任务状态"
                   value={task.status}
                   disabled={readOnly || busyStatus}
@@ -227,7 +228,7 @@ export function WorkstreamTaskDetailTab({
                   {ALL_STATUSES.map((st) => (
                     <option key={st} value={st}>{TASK_STATUS_LABELS[st]}</option>
                   ))}
-                </select>
+                </SelectBox>
               </label>
               <span className="swarm-spacer" />
               <button

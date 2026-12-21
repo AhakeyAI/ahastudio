@@ -2,7 +2,7 @@
 .profile-search-bar input { flex: 1; min-width: 0; }
 .profile-search [role=status]:empty { display: none; }
 .profile-search [role=alert] { color: var(--accent-text); }
-.profile-search section { border-radius: var(--radius-md); padding: 12px; background: var(--bg-panel); }
+.profile-search section { border-radius: var(--radius-md); padding: 12px; background: var(--bg-sidebar); }
 .profile-search dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px 24px; }
 .profile-search dl div { display: flex; justify-content: space-between; }
 .profile-search dd { margin: 0; font-variant-numeric: tabular-nums; }

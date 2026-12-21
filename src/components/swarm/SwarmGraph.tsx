@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { SelectBox } from '../ui';
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import {
@@ -236,7 +237,7 @@ function WorkstreamSwarmGraph({
       </div>
       <div className="swarm-graph-tools">
         {ws.tasks.length > 0 && (
-          <select
+          <SelectBox
             value={taskFilter}
             aria-label="Filter graph by task"
             onChange={(e) => {
@@ -249,7 +250,7 @@ function WorkstreamSwarmGraph({
             {ws.tasks.map((t) => (
               <option key={t.id} value={t.id}>{t.id} · {t.title.slice(0, 18)}</option>
             ))}
-          </select>
+          </SelectBox>
         )}
         <label className="swarm-toggle">
           <input type="checkbox" checked={hideArchived} onChange={(e) => setHideArchived(e.target.checked)} />
@@ -266,9 +267,9 @@ function WorkstreamSwarmGraph({
           </label>
         )}
         <span className="swarm-spacer" />
-        <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="Replay speed">
+        <SelectBox value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="Replay speed">
           {[1, 2, 4, 8].map((s) => <option key={s} value={s}>{s}×</option>)}
-        </select>
+        </SelectBox>
       </div>
 
       {layout === 'mentions' ? (
@@ -391,9 +392,9 @@ function S2SwarmGraph({ detail, onOpenMember }: { detail: SwarmDetail; onOpenMem
         <label className="swarm-toggle"><input type="checkbox" checked={hideInactive} onChange={(e) => setHideInactive(e.target.checked)} /><span />隐藏不活跃</label>
         {layout === 'mentions' && <label className="swarm-toggle"><input type="checkbox" checked={expandAll} onChange={(e) => setExpandAll(e.target.checked)} /><span />展开 @all</label>}
         <span className="swarm-spacer" />
-        <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="回放倍速">
+        <SelectBox value={speed} onChange={(e) => setSpeed(Number(e.target.value))} aria-label="回放倍速">
           {[1, 2, 4, 8].map((s) => <option key={s} value={s}>{s}×</option>)}
-        </select>
+        </SelectBox>
       </div>
 
       {layout === 'mentions' ? (

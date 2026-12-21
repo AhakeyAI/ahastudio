@@ -78,7 +78,7 @@ test('[+] launcher lists every tool with OPEN state and disables Git tools outsi
   assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);
-  assert.equal(items.find((i) => i.id === 'board').label, 'Board');
+  assert.equal(items.find((i) => i.id === 'board').label, '公告板');
 });
 
 test('persistence stores only closable tools and survives bad storage', () => {
@@ -108,7 +108,7 @@ test('project mode pins Changes / Files / Memory, hides Workstream-only tools, a
   assert.equal(m.isPinnedTool('agents', 'project'), false);
   assert.equal(m.toolForView('swarm', 'overview', 'project'), 'agents');
   assert.equal(m.toolMetaForMode('agents', 'project').label, 'Swarm');
-  assert.equal(m.toolMetaForMode('agents', 'workstream').label, 'Agents');
+  assert.equal(m.toolMetaForMode('agents', 'workstream').label, '代理');
 
   const noSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: false });
   assert.deepEqual(noSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees']);

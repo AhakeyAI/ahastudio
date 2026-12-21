@@ -31,7 +31,7 @@ export function describeTurnStatus(
 ): SessionTurnStatusView {
   if (turn.status === 'running') {
     const duration = formatTurnDuration(Math.max(0, elapsedSeconds) * 1000);
-    const verb = turn.commandKind === 'compact' ? '正在压缩上下文' : '正在工作';
+    const verb = turn.commandKind === 'compact' ? 'Compacting context' : 'Working';
     return { active: true, tone: 'running', label: `${verb} ${duration}` };
   }
   // Reopened history turns may lack timestamps (`startedAt === 0` or `completedAt === null`); omit bogus `0s`.
@@ -43,20 +43,20 @@ export function describeTurnStatus(
     return {
       active: false,
       tone: 'interrupted',
-      label: duration ? `已中断 · 用时 ${duration}` : '已中断',
+      label: duration ? `Interrupted · ${duration}` : 'Interrupted',
     };
   }
   if (turn.status === 'failed') {
     return {
       active: false,
       tone: 'failed',
-      label: duration ? `已失败 · 用时 ${duration}` : '已失败',
+      label: duration ? `Failed · ${duration}` : 'Failed',
     };
   }
   return {
     active: false,
     tone: 'completed',
-    label: duration ? `已工作 ${duration}` : '已完成',
+    label: duration ? `Worked ${duration}` : 'Done',
   };
 }
 
@@ -82,7 +82,7 @@ export function describeReasoningHeadline(
   options: { turnRunning: boolean },
 ): string {
   if (options.turnRunning && item.status === 'running') {
-    return '思考中';
+    return 'Thinking';
   }
   if (
     item.status === 'completed' &&
@@ -92,9 +92,9 @@ export function describeReasoningHeadline(
     item.completedAt > item.startedAt
   ) {
     const seconds = Math.max(1, Math.round((item.completedAt - item.startedAt) / 1000));
-    return `思考了 ${formatTurnDuration(seconds * 1000)}`;
+    return `Thought for ${formatTurnDuration(seconds * 1000)}`;
   }
-  return '已思考';
+  return 'Thought';
 }
 
 export interface LiveTurnReasoning {
@@ -138,11 +138,11 @@ export function describeTurnActivity(
   );
   if (awaitingApproval) return null;
   if (options.stopping) {
-    return { label: '正在停止…', thinking: false, stopping: true, reasoning: null };
+    return { label: 'Stopping…', thinking: false, stopping: true, reasoning: null };
   }
   const reasoning = selectLiveTurnReasoning(turn);
   if (reasoning) {
-    return { label: '思考中', thinking: true, stopping: false, reasoning };
+    return { label: 'Thinking', thinking: true, stopping: false, reasoning };
   }
   for (let index = turn.items.length - 1; index >= 0; index -= 1) {
     const item = turn.items[index]!;
@@ -156,7 +156,7 @@ export function describeTurnActivity(
     }
   }
   return {
-    label: turn.commandKind === 'compact' ? '正在压缩上下文…' : '工作中…',
+    label: turn.commandKind === 'compact' ? 'Compacting context…' : 'Working…',
     thinking: false,
     stopping: false,
     reasoning: null,

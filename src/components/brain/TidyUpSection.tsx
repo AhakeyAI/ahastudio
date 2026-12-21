@@ -2,7 +2,7 @@
 // See THIRD_PARTY_NOTICES.md. 定期整理: the schedule, the last run with its review, and 立即整理.
 import { useState } from 'react';
 import type { BrainTarget, MemoryTidyUpView } from '../../types';
-import { Button, Switch } from '../ui';
+import { Button, Switch, SelectBox } from '../ui';
 import { TIDY_UP_HALF_HOURS, tidyUpChangeCount, tidyUpRunMeta } from '../../lib/memory-panel-model';
 import { toast } from '../../lib/toast';
 import { TidyUpReviewDialog } from './TidyUpReviewDialog';
@@ -65,14 +65,14 @@ export function TidyUpSection({ target, view, onChanged, reviewOpen, onReviewOpe
           <div className="mp-upkeep-row">
             <span className="mp-upkeep-label">频率</span>
             <div className="mp-upkeep-controls">
-              <select value={setting.every} disabled={saving} aria-label="重复" onChange={(e) => void change({ every: e.target.value === 'week' ? 'week' : 'night' })}>
+              <SelectBox value={setting.every} disabled={saving} aria-label="重复" onChange={(e) => void change({ every: e.target.value === 'week' ? 'week' : 'night' })}>
                 <option value="night">每天</option>
                 <option value="week">每 7 天</option>
-              </select>
+              </SelectBox>
               <span className="mp-muted">之后</span>
-              <select value={setting.at} disabled={saving} aria-label="开始时间" onChange={(e) => void change({ at: e.target.value })}>
+              <SelectBox value={setting.at} disabled={saving} aria-label="开始时间" onChange={(e) => void change({ at: e.target.value })}>
                 {times.map((time) => <option key={time} value={time}>{time}</option>)}
-              </select>
+              </SelectBox>
             </div>
           </div>
           <div className="mp-upkeep-row">

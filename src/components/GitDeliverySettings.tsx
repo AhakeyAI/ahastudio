@@ -12,7 +12,7 @@ import {
 import { gitDeliveryClient, gitScopeKey, type GitScopeId } from '../lib/git-delivery-client';
 import type { GitDeliveryCeiling, GitDeliverySnapshot } from '../types';
 import { IconButton } from './GitChangesPanel';
-import { LoadingSpinner } from './ui';
+import { LoadingSpinner, SelectBox } from './ui';
 
 /** Reads (and keeps fresh) the managed delivery snapshot of a Workstream / Swarm. */
 export function useGitDelivery(scope: GitScopeId | null) {
@@ -162,7 +162,7 @@ export function GitDeliverySettings({
       </fieldset>
       <label className="wrp-field">
         <span>本次任务目标（不高于上限）</span>
-        <select
+        <SelectBox
           disabled={disabled}
           value={draft.goal ?? ''}
           onChange={(event) => edit({ goal: (event.target.value || null) as GitDeliveryCeiling | null })}
@@ -172,7 +172,7 @@ export function GitDeliverySettings({
               {option.label}
             </option>
           ))}
-        </select>
+        </SelectBox>
       </label>
       {LIST_FIELDS.map((field) => (
         <label key={field.key} className="wrp-field">

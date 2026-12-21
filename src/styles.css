@@ -4,8 +4,8 @@
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  background: var(--bg-app);
-  color: var(--text-primary);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
 }
 
 .settings-window-header {
@@ -13,7 +13,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 20px 24px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
   /* Draggable title bar region for macOS */
   -webkit-app-region: drag;
 }
@@ -27,9 +27,9 @@
 /* Force solid opaque backgrounds inside settings window — no glass effect */
 .settings-window-body .drawer-settings {
   padding: 20px 24px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
   margin: 0;
-  background: var(--bg-panel);
+  background: var(--bg-sidebar);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -40,7 +40,7 @@
 
 /* Override any bg-glass references inside the settings window */
 .settings-window [class*="glass"] {
-  background: var(--bg-panel);
+  background: var(--bg-sidebar);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -269,7 +269,7 @@
 .voice-lock-progress-bar {
   height: 100%;
   background: var(--accent);
-  transition: width 200ms ease;
+  transition: width var(--dur-base) var(--ease-standard);
 }
 
 .voice-lock-toast {
@@ -686,7 +686,7 @@
 .dirpicker {
   width: min(560px, 92vw);
   height: min(520px, 86vh);
-  background: var(--bg-tile);
+  background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   display: flex; flex-direction: column;
@@ -697,33 +697,33 @@
 .dirpicker-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 14px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.dirpicker-title { font-weight: 600; font-size: 14px; color: var(--text-primary); }
+.dirpicker-title { font-weight: 600; font-size: 14px; color: var(--ink-primary); }
 
 .dirpicker-close {
   width: 32px; height: 32px;
   display: flex; align-items: center; justify-content: center;
   border: none; border-radius: 8px; background: transparent;
-  color: var(--text-secondary); cursor: pointer;
+  color: var(--ink-primary); cursor: pointer;
 }
-.dirpicker-close:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-close:hover { background: var(--bg-surface); color: var(--ink-primary); }
 
 .dirpicker-nav {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .dirpicker-up {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 10px;
-  border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-secondary);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  background: transparent; color: var(--ink-primary);
   font-size: 12px; cursor: pointer;
   flex-shrink: 0;
 }
-.dirpicker-up:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-up:hover:not(:disabled) { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-up:disabled { opacity: 0.4; cursor: default; }
 
 .dirpicker-crumbs {
@@ -733,25 +733,25 @@
   font-size: 12px;
 }
 .dirpicker-crumb-wrap { display: flex; align-items: center; flex-shrink: 0; }
-.dirpicker-crumb-sep { color: var(--text-muted); margin: 0 2px; }
+.dirpicker-crumb-sep { color: var(--ink-muted); margin: 0 2px; }
 .dirpicker-crumb {
   border: none; background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-primary);
   padding: 4px 6px; border-radius: var(--radius-xs);
   font-size: 12px; cursor: pointer;
   max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.dirpicker-crumb:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
-.dirpicker-crumb-current { color: var(--text-primary); font-weight: 600; }
+.dirpicker-crumb:hover:not(:disabled) { background: var(--bg-surface); color: var(--ink-primary); }
+.dirpicker-crumb-current { color: var(--ink-primary); font-weight: 600; }
 
 .dirpicker-hidden-toggle {
   flex-shrink: 0;
   padding: 6px 10px;
-  border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-secondary);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  background: transparent; color: var(--ink-primary);
   font-size: 12px; cursor: pointer;
 }
-.dirpicker-hidden-toggle:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-hidden-toggle:hover { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-hidden-toggle-on {
   background: var(--accent-soft); border-color: var(--accent);
   color: var(--accent-text);
@@ -765,7 +765,7 @@
 
 .dirpicker-status {
   padding: 24px; text-align: center;
-  color: var(--text-secondary); font-size: 13px;
+  color: var(--ink-primary); font-size: 13px;
 }
 .dirpicker-error { color: var(--status-danger-ink); }
 
@@ -774,10 +774,10 @@
   width: 100%;
   padding: 10px 12px;
   border: none; border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-primary);
+  background: transparent; color: var(--ink-primary);
   font-size: 13px; text-align: left; cursor: pointer;
 }
-.dirpicker-row:hover { background: var(--bg-elevated); }
+.dirpicker-row:hover { background: var(--bg-surface); }
 .dirpicker-row-name {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -785,7 +785,7 @@
 .dirpicker-foot {
   display: flex; justify-content: flex-end; gap: 10px;
   padding: 12px 16px;
-  border-top: 1px solid var(--border-soft);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .dirpicker-btn {
@@ -795,9 +795,9 @@
   border: 1px solid var(--border-strong);
 }
 .dirpicker-btn-cancel {
-  background: var(--bg-stage); color: var(--text-secondary);
+  background: var(--bg-surface); color: var(--ink-primary);
 }
-.dirpicker-btn-cancel:hover { background: var(--bg-tile); color: var(--text-primary); }
+.dirpicker-btn-cancel:hover { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-btn-primary {
   background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
 }

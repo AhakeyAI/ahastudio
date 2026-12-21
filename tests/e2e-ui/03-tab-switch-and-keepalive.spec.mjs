@@ -83,7 +83,7 @@ spec('03-tab-switch-and-keepalive', 'tab switching, settings overlay and termina
   await page.getByRole('button', { name: /Git、文件与工作/ }).first().click();
   const panel = page.locator('.workspace-right-panel');
   await panel.waitFor({ state: 'visible' });
-  await panel.getByRole('tab', { name: 'Files' }).click();
+  await panel.getByRole('tab', { name: '文件' }).click();
   const notesRow = panel.locator('.wrp-tree-row', { hasText: 'notes.md' }).first();
   await notesRow.waitFor({ state: 'visible', timeout: 20_000 });
   await notesRow.click();

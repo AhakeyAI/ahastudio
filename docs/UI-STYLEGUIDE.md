@@ -110,10 +110,10 @@
 - 优先使用 `src/components/ui/` 的原语：`Button`（`default` / `secondary` / `outline` / `ghost` / `ghost-inset` / `destructive`）、`Input`、`Badge`、`Tabs`、`Switch`、`Card`、`Collapse`、`Toast`、`ShortcutChip`，以及基于 Radix 的 `Dialog` / `Popover` / `DropdownMenu` / `ContextMenu` / `Tooltip`。
 - 原语的交互底层来自无样式的 `@radix-ui/react-*`，视觉 100% 由纯 CSS 和本文令牌提供；不引入 Tailwind、CVA 或任何带样式的 UI 框架。
 - 选型：
-  - `Tooltip` 只给图标按钮命名，不放交互内容或关键信息；**不再使用浏览器原生 `title`**。
+  - `Tooltip` 只给图标按钮命名，不放交互内容或关键信息；**不再使用浏览器原生 `title`**。仍写着 `title` 的元素由根部的 `TitleTooltips` 接管，显示为同一种应用内气泡，系统原生气泡不会出现。
   - `DropdownMenu` 点击菜单；`ContextMenu` 右键菜单；`Popover` 点击展开的表单/选择器；`Dialog` 只用于必须先做决定的阻塞场景。
   - 短暂反馈走全局 `toast`（`src/lib/toast.ts`），持续状态用行内文字 + `Badge`。
-  - 逐步用原语替换原生 `<select>`。
+  - 不使用原生 `<select>`：单选下拉用 `Select`（已有 `<option>` 写法的地方用同形的 `SelectBox`），两三项互斥切换用 `Segmented`（选中项为深色块）。
 - **按钮**：`default` 是一个流程里唯一的肯定操作；旁边的次要操作用 `secondary`；工具栏用 `outline`；图标按钮和行内触发用 `ghost`；滚动容器内部用 `ghost-inset`（焦点环收在内部）；`destructive` 永远不用于“取消”。
 - **快捷键提示**一律用 `ShortcutChip`，自动在 macOS 显示 `⌘`、其他平台显示 `Ctrl+`；文案必须与真实绑定一致，不出现在“取消/关闭”上。
 - 所有浮层：挂到 Portal，`-webkit-app-region: no-drag`，输入法组合态下按 Esc 不关闭浮层，打开时让原生浏览器视图让位。
@@ -140,10 +140,11 @@
 | `--ease-spring-soft` | 开关拇指、滑块、对勾、徽标弹出（只用于 `transform`） |
 | `--ease-in-out` | 在两个位置之间移动的面板 |
 | `--ease-exit` | 退场（加速离开） |
-| `--dur-micro`(100ms) | 按压、图标切换 |
-| `--dur-fast`(120ms) | 悬停、焦点、所有退场 |
-| `--dur-base`(200ms) | 浮层入场、开关、展开折叠 |
-| `--dur-panel`(280ms) | 弹窗、侧栏内容、视图切换、空态入场 |
+| `--dur-1`(100ms)，别名 `--dur-micro` / `--dur-fast` | 按压、图标切换、悬停、焦点、所有退场 |
+| `--dur-2`(180ms)，别名 `--dur-base` | 浮层入场、开关、展开折叠 |
+| `--dur-3`(240ms)，别名 `--dur-panel` | 弹窗、侧栏内容、视图切换、空态入场 |
+
+时长只有这三档。组件 CSS 里不写毫秒数，一律引用令牌（错峰入场的 `animation-delay` 除外）。
 | `--press-scale` / `--pop-offset` | 按压缩放量 / 浮层位移量 |
 
 规则：

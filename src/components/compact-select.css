@@ -7,7 +7,7 @@
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 
 .compact-select-trigger:hover:not(:disabled) {
@@ -43,7 +43,7 @@
   flex: none;
   color: var(--workspace-muted);
   opacity: 0.8;
-  transition: transform 130ms ease, opacity 130ms ease;
+  transition: transform var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
 }
 
 .compact-select-trigger.is-open .compact-select-caret {
@@ -65,7 +65,7 @@
   color: var(--workspace-ink);
   box-shadow: var(--shadow-floating);
   box-sizing: border-box;
-  animation: compact-select-in 100ms ease-out;
+  animation: compact-select-in var(--dur-fast) var(--ease-out-expo);
 }
 
 .compact-select-option {

@@ -150,7 +150,7 @@ function Trailing({
   const duration = item.durationMs ?? (item.startedAt && item.completedAt ? item.completedAt - item.startedAt : null);
   return (
     <>
-      {item.status === 'declined' ? <span className="asv-row-note">已拒绝</span> : bad}
+      {item.status === 'declined' ? <span className="asv-row-note">Declined</span> : bad}
       {duration !== null && duration >= 100 && <span className="asv-row-time">{formatDuration(duration)}</span>}
     </>
   );
@@ -421,7 +421,7 @@ function ShellRowDetail({
         disclosureKey={disclosureKey}
       />
       {inlineDiff && <DiffBlock diff={inlineDiff} />}
-      {outputTruncated && !full?.item.fullText?.output && <div className="asv-detail-note">输出较长，已截断</div>}
+      {outputTruncated && !full?.item.fullText?.output && <div className="asv-detail-note">Output truncated</div>}
       {!live && full && <ItemFullTexts turnKey={full.turnKey} item={full.item} />}
     </div>
   );
@@ -544,7 +544,7 @@ function ToolRow({ item, turnKey }: { item: Item<'tool_call'>; turnKey?: string 
           )}
         </>
       }
-      trailing={<Trailing item={item} bad={failed ? <span className="asv-row-note">失败</span> : null} />}
+      trailing={<Trailing item={item} bad={failed ? <span className="asv-row-note">Failed</span> : null} />}
       renderDetail={() => <ToolDetail item={item} live={live} filePath={line.fileTarget?.path} turnKey={turnKey} />}
     />
   );
@@ -642,10 +642,10 @@ function FileEditRow({
           ) : toolItem && (toolItem.args || toolItem.output) ? (
             <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} turnKey={turnKey} />
           ) : (
-            !error && <div className="asv-detail-note">没有可显示的差异</div>
+            !error && <div className="asv-detail-note">No diff to show</div>
           )}
           {edit.truncated && !(fullTextField && fullTextItem?.fullText?.[fullTextField]) && (
-            <div className="asv-detail-note">差异较长，已截断</div>
+            <div className="asv-detail-note">Diff truncated</div>
           )}
           {!live && fullTextItem && (edit.diff.trim() || !toolItem) && (
             <ItemFullTexts turnKey={turnKey} item={fullTextItem} {...(fullTextField ? { fields: [fullTextField] } : {})} />
@@ -700,7 +700,7 @@ function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call
   );
 }
 
-const APPROVAL_STATUS = { pending: '等待授权', approved: '已允许', denied: '已拒绝', expired: '已过期' } as const;
+const APPROVAL_STATUS = { pending: 'Waiting', approved: 'Approved', denied: 'Denied', expired: 'Expired' } as const;
 
 function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: string }) {
   // A pending approval the composer's banner answers is shown there in full; this row only points to it.
@@ -716,7 +716,7 @@ function ApprovalRow({ item, turnKey }: { item: Item<'approval'>; turnKey?: stri
       hasDetail={hasDetail}
       label={
         <>
-          <span className="asv-row-verb">授权请求</span>
+          <span className="asv-row-verb">Approval</span>
           <code className="asv-row-code">{item.tool || item.method}</code>
         </>
       }
@@ -749,7 +749,7 @@ function PlanBlock({ item, turnKey }: { item: Item<'plan'>; turnKey?: string }) 
       icon={<ListTodo {...ICON} />}
       label={
         <>
-          <span className="asv-row-verb">计划</span>
+          <span className="asv-row-verb">Plan</span>
           {item.steps.length > 0 && <span className="asv-row-dim">{done}/{item.steps.length}</span>}
           {current && <span className="asv-row-dim">{current.step}</span>}
         </>

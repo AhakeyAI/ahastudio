@@ -13,7 +13,8 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
-import { ArrowLeft, PanelLeft } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
+import { EMPTY_NAV_HISTORY, navStep, navTarget, navVisit } from '../lib/nav-history';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
@@ -108,7 +109,7 @@ import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
-import type { Workstream } from '../types';
+import type { SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
@@ -208,7 +209,7 @@ export function LocalTerminalWorkspace({
   /** Compact fallback shown in the top-right titlebar when the sidebar is collapsed. */
   toolbarExtra?: ReactNode;
   /** Opens the embedded settings view (gear button, Ctrl/Cmd+,). */
-  onOpenSettings?: () => void;
+  onOpenSettings?: (section?: SettingsSection) => void;
   /** Full-width view laid over the workspace body (embedded settings); the tabs stay mounted. */
   overlay?: ReactNode;
   onCloseOverlay?: () => void;
@@ -290,6 +291,17 @@ export function LocalTerminalWorkspace({
   const activeLeafIds = active && isPtyStageWindow(active) ? stage.getWindowLeafIds(active.id) : [];
   // The tab the main stage shows (the split's primary pane); null shows the landing.
   const stagePrimaryId = active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null;
+  // Visited tabs, for the titlebar ‹ › buttons.
+  const navHistoryRef = useRef(EMPTY_NAV_HISTORY);
+  const [, setNavVersion] = useState(0);
+  const visitedId = active?.id;
+  useEffect(() => {
+    if (!visitedId) return;
+    const next = navVisit(navHistoryRef.current, visitedId);
+    if (next === navHistoryRef.current) return;
+    navHistoryRef.current = next;
+    setNavVersion((version) => version + 1);
+  }, [visitedId]);
   // Main-stage split: stored as the person left it, shown only when it resolves against this stage.
   const [splitState, setSplitState] = useState<StageSplitState>(() => readStageSplit(localStorage));
   useEffect(() => writeStageSplit(localStorage, splitState), [splitState]);
@@ -1319,6 +1331,17 @@ export function LocalTerminalWorkspace({
     }
   };
 
+  const navAlive = (id: string) => windows.some((win) => win.id === id && !win.archived);
+  const navigateHistory = (delta: -1 | 1) => {
+    const step = navStep(navHistoryRef.current, delta, navAlive);
+    if (!step) return;
+    navHistoryRef.current = step.history;
+    setNavVersion((version) => version + 1);
+    selectTab(step.id);
+  };
+  const canNavBack = navTarget(navHistoryRef.current, -1, navAlive) >= 0;
+  const canNavForward = navTarget(navHistoryRef.current, 1, navAlive) >= 0;
+
   const runShortcut = (shortcut: WorkspaceShortcut) => {
     switch (shortcut) {
       case 'open-settings':
@@ -1343,6 +1366,12 @@ export function LocalTerminalWorkspace({
         return;
       case 'toggle-stage-split':
         toggleSplit();
+        return;
+      case 'nav-back':
+        navigateHistory(-1);
+        return;
+      case 'nav-forward':
+        navigateHistory(1);
         return;
       case 'prev-tab':
       case 'next-tab': {
@@ -1663,7 +1692,13 @@ export function LocalTerminalWorkspace({
             <ArrowLeft size={16} />
           </TipButton>
         )}
-        <span className="terminal-workspace-brand">AhaStudio</span>
+        <TipButton className="terminal-nav-btn" label={`后退 (${formatShortcut(['Mod', '['])})`} disabled={!canNavBack || overlayOpen} onClick={() => navigateHistory(-1)}>
+          <ChevronLeft size={16} />
+        </TipButton>
+        <TipButton className="terminal-nav-btn" label={`前进 (${formatShortcut(['Mod', ']'])})`} disabled={!canNavForward || overlayOpen} onClick={() => navigateHistory(1)}>
+          <ChevronRight size={16} />
+        </TipButton>
+        <span className="terminal-workspace-toolbar-spacer" aria-hidden="true" />
         <TipButton
           className="terminal-sidebar-toggle"
           label={sidebarToggleLabel}
@@ -1714,6 +1749,9 @@ export function LocalTerminalWorkspace({
           windowActions={sidebarWindowActions}
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
+          onOpenQuickJump={() => { dismissOverlay(); setQuickJumpOpen(true); }}
+          onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
+          folderOf={windowFolder}
         />
         </RecoverableErrorBoundary>
       )}
@@ -1934,6 +1972,12 @@ export function LocalTerminalWorkspace({
         onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
         onAddFolder={() => void addFolder()}
         onToggleRightPanel={() => toggleRightPanel()}
+        sessions={agentSessions}
+        {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
+        onToggleSidebar={toggleSidebar}
+        onToggleActivity={toggleActivity}
+        {...(onOpenSettings ? { onOpenSettings } : {})}
+        onNotify={handleNotify}
         {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
       />
       {pickerModal}

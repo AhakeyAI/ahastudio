@@ -991,7 +991,7 @@
   box-sizing: border-box;
   width: var(--aha-spinner-size, 12px);
   height: var(--aha-spinner-size, 12px);
-  border: 2px solid var(--aha-accent);
+  border: 2px solid var(--accent);
   border-top-color: transparent;
   border-radius: 50%;
 }
@@ -1001,5 +1001,72 @@
   .aha-working-spinner { animation: none; }
   .aha-loading-spinner-motion { display: none; }
   .aha-loading-spinner-still { display: inline-block; }
-  .aha-working-spinner { border-top-color: var(--aha-accent); }
+  .aha-working-spinner { border-top-color: var(--accent); }
 }
+
+/* ------------------------------------------------------------------ Select */
+
+.aha-ui-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--ink-primary);
+  font-size: var(--fs-dense);
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+.aha-ui-select[data-size="sm"] { height: 26px; padding: 0 6px 0 8px; border-radius: var(--radius-sm); font-size: var(--fs-meta); }
+.aha-ui-select:hover:not(:disabled) { border-color: color-mix(in srgb, var(--ink-primary) 34%, transparent); }
+.aha-ui-select[data-state="open"] { border-color: var(--focus-ring); }
+.aha-ui-select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.aha-ui-select:disabled { opacity: 0.5; cursor: not-allowed; }
+.aha-ui-select > svg { flex: none; color: var(--ink-faint); transition: transform var(--dur-base) var(--ease-standard); }
+.aha-ui-select[data-state="open"] > svg { transform: rotate(180deg); }
+.aha-ui-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aha-ui-select-value[data-placeholder] { color: var(--ink-faint); }
+.aha-ui-select-menu { min-width: max(140px, var(--radix-dropdown-menu-trigger-width)); max-height: min(320px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; }
+
+/* --------------------------------------------------------------- Segmented */
+
+.aha-ui-segmented {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  height: 28px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  overflow: hidden;
+}
+.aha-ui-segmented[data-size="sm"] { height: 22px; }
+.aha-ui-segmented > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 10px;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.aha-ui-segmented[data-size="sm"] > button { padding: 0 7px; font-size: var(--fs-label); }
+.aha-ui-segmented > button + button { border-left: 1px solid var(--border-subtle); }
+.aha-ui-segmented > button:hover:not(:disabled):not([aria-checked="true"]) { background: var(--bg-hover); color: var(--ink-strong); }
+.aha-ui-segmented > button[aria-checked="true"] { background: var(--ink-primary); color: var(--bg-canvas); }
+.aha-ui-segmented > button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
+/* -------------------------------------------- Tooltip for native `title` */
+
+.aha-ui-title-tip { max-width: min(420px, calc(100vw - 16px)); white-space: pre-line; overflow-wrap: anywhere; animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }

@@ -30,7 +30,7 @@ import { gitDraftKey, gitLabels, gitPrimaryAction, gitRepairPrompt } from '../li
 import type { AgentPromptTarget, AgentPromptDelivery } from './PanelPreview';
 import type { GitBranchInfo, GitStatusResult, GitSyncAction, GitTargets } from '../types';
 import { previewKey, type PanelPreviewTarget } from './PanelPreview';
-import { LoadingSpinner } from './ui';
+import { LoadingSpinner, SelectBox } from './ui';
 
 type ConfirmRequest = {
   message: string;
@@ -441,10 +441,10 @@ export function GitChangesPanel({
       )}
       {menu && (
         <div className="wrp-git-remotes">
-          <select aria-label="远程仓库" disabled={!!busy} value={remote} onChange={e => setRemote(e.target.value)}>
+          <SelectBox aria-label="远程仓库" disabled={!!busy} value={remote} onChange={e => setRemote(e.target.value)}>
             <option value="">自动选择远程</option>
             {targets?.remotes.map(name => <option key={name}>{name}</option>)}
-          </select>
+          </SelectBox>
           {targets?.remotes.length === 0 && <small>尚未配置远程仓库</small>}
           {targets?.fetchIssue && <small>{targets.fetchIssue}</small>}
           {targets && <>
@@ -463,9 +463,9 @@ export function GitChangesPanel({
 
       <div className="wrp-commit">
         <div className="wrp-commit-row wrp-git-tools">
-          <select aria-label="提交说明模型" value={cli} disabled={!!busy} onChange={e => setCli(e.target.value as typeof cli)}>
+          <SelectBox aria-label="提交说明模型" value={cli} disabled={!!busy} onChange={e => setCli(e.target.value as typeof cli)}>
             <option value="codex">Codex</option><option value="claude">Claude Code</option>
-          </select>
+          </SelectBox>
           <button className="wrp-btn" type="button" title="使用所选 CLI 的模型额度，仅发送脱敏暂存差异和最近提交标题"
             disabled={!!busy || !status.stagedHash || !stagedCount} onClick={() => void generate()}><Sparkles size={13} /> AI 生成</button>
           {busy && request.current && <button type="button" className="wrp-btn" onClick={() => {
@@ -501,10 +501,10 @@ export function GitChangesPanel({
       </div>
 
       <div className="wrp-git-agent">
-        <select aria-label="处理 Git 问题的会话" value={agent?.key ?? ''} onChange={e => setRecipient(e.target.value)}>
+        <SelectBox aria-label="处理 Git 问题的会话" value={agent?.key ?? ''} onChange={e => setRecipient(e.target.value)}>
           {!agent && <option value="">请先打开对话</option>}
           {sessions.map(item => <option key={item.key} value={item.key}>{item.role === 'orchestrator' ? '编排 · ' : ''}{item.label}</option>)}
-        </select>
+        </SelectBox>
         <button className="wrp-btn" type="button" title="把当前 Git 状态交给所选会话处理" disabled={!agent || !!busy || sending} onClick={() => void repair()}>
           <Bot size={13} /> 交给 Agent 处理
         </button>

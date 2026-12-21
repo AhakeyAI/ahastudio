@@ -92,3 +92,41 @@ export function projectBindAction(
   if (repo) return { kind: 'unbind', workstreamId: active.id, repoId: repo.repoId, title: active.title };
   return { kind: 'bind', workstreamId: active.id, title: active.title };
 }
+
+// Session list grouping: by recency (default) or under each project folder.
+
+export type SidebarGrouping = 'time' | 'project';
+export const SIDEBAR_GROUPING_KEY = 'aha.sidebar.grouping';
+
+export function readSidebarGrouping(storage: KeyValueStorage): SidebarGrouping {
+  return storage.getItem(SIDEBAR_GROUPING_KEY) === 'project' ? 'project' : 'time';
+}
+
+export function writeSidebarGrouping(storage: KeyValueStorage, grouping: SidebarGrouping): void {
+  storage.setItem(SIDEBAR_GROUPING_KEY, grouping);
+}
+
+export type RecencyBucketKey = 'today' | 'week' | 'month' | 'older';
+export interface RecencyBucket<T> {
+  key: RecencyBucketKey;
+  label: string;
+  items: T[];
+}
+
+const RECENCY_LABELS: Record<RecencyBucketKey, string> = { today: '今天', week: '近 7 天', month: '近 30 天', older: '更早' };
+const DAY_MS = 86_400_000;
+
+/** Buckets by age, newest first; an item with no known time counts as current. Empty buckets are dropped. */
+export function groupByRecency<T>(items: readonly T[], timeOf: (item: T) => number | null | undefined, now: number): RecencyBucket<T>[] {
+  const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+  const buckets: Record<RecencyBucketKey, { item: T; at: number }[]> = { today: [], week: [], month: [], older: [] };
+  for (const item of items) {
+    const raw = timeOf(item);
+    const at = typeof raw === 'number' && Number.isFinite(raw) ? raw : Number.POSITIVE_INFINITY;
+    const key: RecencyBucketKey = at >= startOfToday ? 'today' : at >= startOfToday - 6 * DAY_MS ? 'week' : at >= startOfToday - 29 * DAY_MS ? 'month' : 'older';
+    buckets[key].push({ item, at });
+  }
+  return (Object.keys(buckets) as RecencyBucketKey[])
+    .filter((key) => buckets[key].length > 0)
+    .map((key) => ({ key, label: RECENCY_LABELS[key], items: buckets[key].sort((a, b) => b.at - a.at).map((entry) => entry.item) }));
+}

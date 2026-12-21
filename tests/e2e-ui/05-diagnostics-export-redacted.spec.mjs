@@ -67,7 +67,7 @@ spec('05-diagnostics-export-redacted', 'diagnostics export is redacted and datab
     };
   }, `${probe} leaked key ${SECRET}`);
   // Same self-destroying click as path 4: the boundary unmounts the clicked tab's aside.
-  await panel.getByRole('tab', { name: 'Files' }).click({ timeout: 10_000 }).catch(() => {});
+  await panel.getByRole('tab', { name: '文件' }).click({ timeout: 10_000 }).catch(() => {});
   await page.locator('[role="alert"][data-boundary="workspace-right-panel"]').waitFor({ state: 'visible' });
   await page.evaluate(() => {
     globalThis.__ahaE2eArm.armed = false;

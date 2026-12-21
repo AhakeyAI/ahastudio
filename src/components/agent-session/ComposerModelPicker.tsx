@@ -57,8 +57,9 @@ function EffortSlider({ model, effort, onEffortChange }: {
 
 /** Model list with the chosen model's reasoning levels below it; changes apply from the next message. */
 export function ComposerModelPicker({
-  models, model, fallbackLabel, effort, disabled, open: controlledOpen, onOpenChange, onModelChange, onEffortChange,
+  models, model, fallbackLabel, effort, disabled, open: controlledOpen, onOpenChange, onModelChange, onEffortChange, align = 'start',
 }: {
+  align?: 'start' | 'end';
   models: readonly CodexModelOption[];
   model: CodexModelOption | null;
   /** Shown when the session uses a model the catalog does not list. */
@@ -84,6 +85,7 @@ export function ComposerModelPicker({
     <ComposerPopover
       open={open}
       onClose={close}
+      align={align}
       className="asv-model-pop"
       trigger={(
         <button

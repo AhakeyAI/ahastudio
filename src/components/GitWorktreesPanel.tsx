@@ -39,7 +39,7 @@ import { GitDeliveryChip, GitDeliverySettings, useGitDelivery } from './GitDeliv
 import { GitApprovalBar, GitIntegrationBar, GitPendingBar } from './GitDeliveryBars';
 import { IconButton } from './GitChangesPanel';
 import { previewKey } from './PanelPreview';
-import { LoadingSpinner } from './ui';
+import { LoadingSpinner, SelectBox } from './ui';
 
 export interface WorktreeHostActions {
   openTerminal: (path: string) => void;
@@ -763,14 +763,14 @@ function AddWorktreeForm({
       ) : (
         <label className="wrp-field">
           <span>分支</span>
-          <select value={existing} onChange={(e) => setExisting(e.target.value)}>
+          <SelectBox value={existing} onChange={(e) => setExisting(e.target.value)}>
             <option value="">{available.length ? '选择分支…' : '没有可用分支（均已被检出）'}</option>
             {available.map((b) => (
               <option key={b.refName} value={b.name}>
                 {b.name}
               </option>
             ))}
-          </select>
+          </SelectBox>
         </label>
       )}
       <label className="wrp-field">

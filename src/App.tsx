@@ -174,7 +174,7 @@ export function App() {
     }
   }, [micEnabled]);
 
-  const openSettings = useCallback(() => setSettingsSection((current) => current ?? 'appearance'), []);
+  const openSettings = useCallback((section?: SettingsSection) => setSettingsSection((current) => section ?? current ?? 'appearance'), []);
   const closeSettings = useCallback(() => {
     setSettingsSection(null);
     setCliFocus(null);
@@ -233,7 +233,7 @@ export function App() {
   const settingsShortcut = formatShortcut(['Mod', ',']);
 
   const searchButton = window.vibeMeet?.profileSearch && (
-    <VoiceIconButton className="terminal-sidebar-icon-btn" label="全局搜索与存储" onClick={() => setSearchOpen(true)}>
+    <VoiceIconButton className="terminal-sidebar-icon-btn" label="全局搜索与存储" tooltipSide="top" onClick={() => setSearchOpen(true)}>
       <Search size={15} />
     </VoiceIconButton>
   );
@@ -244,11 +244,10 @@ export function App() {
         label={`设置 (${settingsShortcut})`}
         tooltipSide="top"
         aria-pressed={Boolean(settingsSection)}
-        className={`terminal-sidebar-util-btn${settingsSection ? ' is-active' : ''}`}
+        className={`terminal-sidebar-icon-btn${settingsSection ? ' is-active' : ''}`}
         onClick={() => (settingsSection ? closeSettings() : openSettings())}
       >
         <Settings size={15} />
-        <span>设置</span>
       </VoiceIconButton>
 
       <div className="terminal-sidebar-voice">
@@ -294,11 +293,10 @@ export function App() {
           className={
             micEnabled
               ? `terminal-sidebar-icon-btn ${micMuted ? 'terminal-toolbar-mic-off' : 'terminal-toolbar-mic-active'}`
-              : 'terminal-sidebar-util-btn terminal-toolbar-mic-off'
+              : 'terminal-sidebar-icon-btn terminal-toolbar-mic-off'
           }
         >
           {micEnabled ? <Mic size={15} /> : <MicOff size={15} />}
-          {!micEnabled && <span>语音</span>}
         </VoiceIconButton>
       </div>
     </>
