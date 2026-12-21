@@ -188,3 +188,35 @@ button.ws-msgpill:focus-visible { outline: 2px solid var(--focus-ring); outline-
 .ws-lifecycle-warning ul { margin: 0; padding-left: 18px; max-height: 140px; overflow: auto; font-family: var(--font-mono); font-size: 11px; }
 .ws-lifecycle-warning li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-lifecycle-error { margin: 0; color: var(--status-danger); font-size: var(--fs-meta, 12px); }
+
+/* ---- Craft & motion (docs/UI-STYLEGUIDE.md §3, §9) ---- */
+.ws-list-add, .ws-row, .ws-btn, .ws-option, .ws-ask-detail-toggle, .ws-attention-item, .ws-attention-task, .ws-linkbtn,
+.ws-inline-chip, button.ws-msgpill, .ws-msgcard-task, .ws-msgcard-toggle, .ws-row-more, .ws-archived-toggle {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.ws-btn:active:not(:disabled), .ws-option:active:not(:disabled), button.ws-msgpill:active, .ws-inline-chip:active { transform: scale(var(--press-scale)); }
+.ws-list-add:active:not(:disabled), .ws-row-more:active { transform: scale(0.9); }
+.ws-row:active:not(:disabled), .ws-attention-item:active { background: var(--workspace-selected, var(--bg-selected)); }
+.ws-btn { box-shadow: var(--shadow-xs); }
+.ws-btn.is-ghost { box-shadow: none; }
+.ws-btn.is-primary { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.08), 0 1px 2px color-mix(in srgb, var(--accent) 28%, transparent); }
+.ws-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.ws-create input, .ws-create textarea { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.ws-create :is(input, textarea):focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.ws-row-glyph.is-live::after, .ws-live-dot { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.ws-badge { transition: background-color var(--dur-base) var(--ease-standard), color var(--dur-base) var(--ease-standard); }
+.ws-badge.is-attention { animation: ws-badge-in var(--dur-panel) var(--ease-spring-soft); }
+@keyframes ws-badge-in { from { opacity: 0; transform: scale(0.6); } }
+.ws-ask { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo); }
+.ws-peek { animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo); }
+.ws-history-page, .ws-create { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.ws-archived-toggle svg { transition: transform var(--dur-base) var(--ease-out-expo); }
+@media (prefers-reduced-motion: reduce) {
+  .ws-row-glyph.is-live::after, .ws-live-dot, .ws-badge.is-attention, .ws-ask, .ws-peek, .ws-history-page, .ws-create { animation: none; }
+}

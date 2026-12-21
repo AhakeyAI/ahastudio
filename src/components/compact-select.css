@@ -68,11 +68,6 @@
   animation: compact-select-in 100ms ease-out;
 }
 
-@keyframes compact-select-in {
-  from { opacity: 0; transform: translateY(-2px); }
-  to { opacity: 1; transform: none; }
-}
-
 .compact-select-option {
   display: flex;
   flex: none;
@@ -119,3 +114,21 @@
   flex: none;
   color: var(--workspace-accent);
 }
+
+/* Craft & motion: the menu shares the floating material and grows out of its trigger. */
+.compact-select-trigger { transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.compact-select-trigger.is-open { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.compact-select-caret { transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard); }
+.compact-select-menu {
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  transform-origin: 50% 0;
+  animation: compact-select-in var(--dur-base) var(--ease-out-expo);
+}
+@keyframes compact-select-in { from { opacity: 0; transform: translateY(calc(var(--pop-offset) * -1)) scale(0.97); } }
+.compact-select-option { transition: background-color var(--dur-micro) var(--ease-standard), color var(--dur-micro) var(--ease-standard); }
+.compact-select-option:active { background: var(--bg-selected); }
+.compact-select-check { animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }
+@media (prefers-reduced-motion: reduce) { .compact-select-menu, .compact-select-check { animation: none; } }

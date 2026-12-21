@@ -36,6 +36,7 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
+  Collapse,
 } from '../ui';
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
@@ -341,7 +342,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                   <ProjectContextItems model={menu} />
                 </ContextMenuContent>
               </ContextMenu>
-              {!collapsed && (query && !path.toLowerCase().includes(query.toLowerCase())
+              <Collapse open={!collapsed}>
+              {(query && !path.toLowerCase().includes(query.toLowerCase())
                 ? matchingLineage
                 : lineageItems
               ).map(({ win, depth }) => {
@@ -422,6 +424,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                   </ContextMenu>
                 );
               })}
+              </Collapse>
             </div>
           );
         })}
@@ -434,7 +437,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
               <ChevronRight size={12} aria-hidden="true" />
               <span>已归档 ({shownArchived.length})</span>
             </button>
-            {archivedOpen && shownArchived.map((win) => {
+            <Collapse open={archivedOpen}>
+            {shownArchived.map((win) => {
               const menu = menuFor(win, true);
               return (
                 <ContextMenu key={win.id}>
@@ -463,6 +467,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                 </ContextMenu>
               );
             })}
+            </Collapse>
           </div>
         )}
       </div>

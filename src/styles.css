@@ -83,7 +83,7 @@
   cursor: pointer;
   white-space: nowrap;
   max-width: 160px;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 .stage-tab:hover {
   background: var(--bg-hover);
@@ -118,8 +118,14 @@
   color: var(--ink-muted);
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity var(--dur-fast), background var(--dur-fast), color var(--dur-fast);
+  transition:
+    opacity var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
+.stage-tab-close:active,
+.stage-tab-popout:active { transform: scale(0.88); }
 .stage-tab:hover .stage-tab-close,
 .stage-tab-active .stage-tab-close,
 .stage-tab:hover .stage-tab-popout,
@@ -144,26 +150,35 @@
   height: 26px;
   border-radius: var(--radius-sm);
   color: var(--ink-muted);
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
 .stage-tab-add-btn:hover {
   background: var(--bg-hover);
   color: var(--ink-strong);
 }
+.stage-tab-add-btn:active { transform: scale(0.92); }
 
 .stage-tab-menu {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  background: var(--bg-popover);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-menu);
   padding: 4px;
   min-width: 240px;
   max-height: min(520px, 70vh);
   overflow-y: auto;
   z-index: 100;
   box-shadow: var(--shadow-floating);
+  transform-origin: 100% 0;
+  --pop-y: calc(var(--pop-offset) * -1);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
 }
 
 .stage-tab-menu-item {
@@ -175,9 +190,10 @@
   color: var(--ink-primary);
   border-radius: var(--radius-sm);
   font-size: var(--fs-meta);
-  transition: background var(--dur-fast);
+  transition: background-color var(--dur-micro) var(--ease-standard);
 }
 .stage-tab-menu-item:hover { background: var(--bg-hover); }
+.stage-tab-menu-item:active { background: var(--bg-selected); }
 
 .stage-tab-menu-section {
   border-top: 1px solid var(--border-subtle);
@@ -282,7 +298,7 @@
   border-radius: 50%;
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
-  transition: transform var(--dur-fast), background var(--dur-fast);
+  transition: transform var(--dur-base) var(--ease-spring-soft), background-color var(--dur-fast) var(--ease-standard);
 }
 .drawer-toggle-on {
   background: var(--accent);
@@ -316,8 +332,11 @@
   max-width: 100%;
   padding: 7px 10px;
   border: 1px solid color-mix(in srgb, var(--status-warning) 50%, transparent);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--status-warning-soft) 94%, transparent);
+  border-radius: var(--radius-md);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo);
+  background: color-mix(in srgb, var(--status-warning-soft) 90%, transparent);
   color: var(--ink-strong);
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-meta);
@@ -500,13 +519,14 @@
   gap: 8px;
   padding: 8px 12px;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-surface);
   color: var(--ink-strong);
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-meta);
   line-height: 1.4;
   pointer-events: auto;
+  animation: aha-ui-toast-in var(--dur-panel) var(--ease-out-expo);
 }
 
 .app-update-banner--ready {
@@ -522,13 +542,16 @@
 .app-update-banner-action {
   padding: 3px 9px;
   border: 1px solid var(--border-strong);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: var(--bg-canvas);
   color: var(--ink-primary);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard), transform var(--dur-micro) var(--ease-standard);
 }
+
+.app-update-banner-action:active { transform: scale(var(--press-scale)); }
 
 .app-update-banner-action:hover {
   background: var(--bg-hover);
@@ -566,12 +589,16 @@
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: color-mix(in srgb, var(--seed-bg) 40%, rgb(0 0 0 / 0.45));
-  backdrop-filter: blur(6px);
+  background: var(--overlay-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
+  animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
 }
+
+.modal-backdrop > [role="dialog"] { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo); }
 
 /* Dialog panel itself is focusable (fallback when nothing inside is) —
    suppress the default outline; keyboard focus is visible on inner controls. */
@@ -591,42 +618,6 @@
   align-items: flex-end;
   gap: 8px;
   max-width: min(380px, 80vw);
-}
-
-.toast {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: var(--radius-lg);
-  font-size: var(--fs-meta);
-  line-height: 1.45;
-  color: var(--ink-primary);
-  background: var(--bg-popover);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-floating);
-  animation: toast-in 160ms ease-out;
-}
-
-.toast-error { border-color: color-mix(in srgb, var(--status-danger) 45%, transparent); }
-.toast-success { border-color: color-mix(in srgb, var(--status-success) 45%, transparent); }
-.toast-info { border-color: color-mix(in srgb, var(--status-info) 40%, transparent); }
-
-.toast-text { flex: 1; word-break: break-word; }
-
-.toast-close {
-  appearance: none;
-  opacity: 0.6;
-  padding: 2px;
-  display: flex;
-  align-items: center;
-}
-
-.toast-close:hover { opacity: 1; }
-
-@keyframes toast-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
 }
 
 /* BackendAvatar SVG in participant panel */
@@ -682,8 +673,10 @@
 
 .dirpicker-backdrop {
   position: fixed; inset: 0;
-  background: color-mix(in srgb, var(--seed-bg) 40%, rgb(0 0 0 / 0.45));
-  backdrop-filter: blur(6px);
+  background: var(--overlay-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
   display: flex; align-items: center; justify-content: center;
   z-index: 110;
   /* Overlays may render over a drag region; without no-drag every mouse event is consumed by window dragging. */

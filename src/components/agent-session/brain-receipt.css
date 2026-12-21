@@ -18,3 +18,7 @@
 .brain-receipt header button:first-of-type { margin-left: auto; }
 .brain-receipt button { cursor: pointer; color: inherit; background: var(--workspace-bg); border: 1px solid var(--workspace-line); border-radius: 6px; padding: 3px 8px; }
 .brain-receipt button:hover { color: var(--workspace-ink-strong); border-color: currentColor; }
+.brain-receipt { border-radius: var(--radius-menu); box-shadow: var(--shadow-xs); animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo); }
+.brain-receipt button { border-radius: var(--radius-sm); transition: color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), transform var(--dur-micro) var(--ease-standard); }
+.brain-receipt button:active { transform: scale(var(--press-scale)); }
+@media (prefers-reduced-motion: reduce) { .brain-receipt { animation: none; } }

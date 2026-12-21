@@ -19,3 +19,7 @@
 .memory-tidy-line-close { display: inline-flex; padding: 2px; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; opacity: 0.7; }
 .memory-tidy-line-close:hover { opacity: 1; }
 @media (prefers-reduced-motion: reduce) { .memory-receipt-chevron { transition: none; } }
+.memory-receipt-head, .memory-receipt-actions button, .memory-tidy-line-main, .memory-tidy-line-close { transition: color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
+.memory-receipt-chevron { transition: transform var(--dur-base) var(--ease-out-expo); }
+.memory-receipt-body, .memory-tidy-line { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+@media (prefers-reduced-motion: reduce) { .memory-receipt-body, .memory-tidy-line { animation: none; } }

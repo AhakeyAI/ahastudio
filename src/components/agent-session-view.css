@@ -24,8 +24,8 @@
   --asv-file-link-bg-hover: color-mix(in srgb, var(--asv-link) 14%, transparent);
   --asv-file-pill-border: color-mix(in srgb, var(--asv-ink) 10%, transparent);
   --asv-file-pill-bg: var(--asv-tint);
-  /* Dock cards (composer, banners) sit flat on the canvas; only popovers float. A zero shadow keeps comma lists valid. */
-  --asv-shadow: 0 0 0 0 transparent;
+  /* Dock cards (composer, banners) rest on the canvas with the lightest tier; only popovers float. */
+  --asv-shadow: var(--shadow-xs);
   --asv-card-radius: var(--radius-md);
   --asv-mono: var(--font-mono);
   /* Factory-style timeline surfaces: flat chips, seed-tinted prompt bar, calm muted tool-line ink. */
@@ -1187,7 +1187,6 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
   .asv-pop-anchor { position: static; }
   .agent-session-view .asv-pop { left: 6px; right: 6px; width: auto; max-width: none; }
 }
-@keyframes asv-pop-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .asv-pop-section { display: flex; flex: none; flex-direction: column; gap: 2px; min-height: 0; }
 .asv-pop-section:has(.asv-pop-list) { flex: 0 1 auto; }
 .asv-pop-section + .asv-pop-section { padding-top: 6px; border-top: 1px solid var(--asv-line); }
@@ -1708,3 +1707,208 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 .agent-session-view .asv-brain-wave { flex: none; border: 0; background: transparent; color: var(--workspace-muted); font-size: 11px; padding: 3px 6px; border-radius: 5px; cursor: pointer; }
 .agent-session-view .asv-brain-wave:hover:not(:disabled) { color: var(--workspace-ink-strong); background: var(--asv-hover); }
 .agent-session-view .asv-brain-wave:disabled { cursor: default; opacity: 0.6; }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9).
+   Timeline rows only ever fade: nothing here moves or resizes a row, so scroll
+   anchoring and the turn pin measure the same boxes as before.
+   ========================================================================== */
+
+/* ---- Controls: eased hover, a short press ---- */
+.asv-btn,
+.asv-act,
+.asv-code-btn,
+.asv-text-btn,
+.asv-link-btn,
+.asv-chip-toggle,
+.asv-history-tab,
+.asv-brain-wave,
+.asv-skill-name,
+.agent-session-view .asv-tool-btn,
+.agent-session-view .asv-pop-row,
+.agent-session-view .asv-suggest-row,
+.agent-session-view :is(.asv-row-act, .asv-row-open),
+.asv-attach-file > button,
+.asv-queue-row,
+.asv-catalog-item,
+.asv-history-row {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.asv-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
+.asv-act:active,
+.asv-code-btn:active,
+.agent-session-view .asv-tool-btn.is-icon:active:not(:disabled),
+.agent-session-view :is(.asv-row-act, .asv-row-open):active { transform: scale(0.9); }
+.agent-session-view .asv-tool-btn:active:not(:disabled):not(.is-icon) { transform: scale(var(--press-scale)); }
+.agent-session-view .asv-pop-row:active:not(:disabled),
+.agent-session-view .asv-suggest-row:active { background: color-mix(in srgb, var(--asv-ink) 10%, transparent); }
+.asv-btn { box-shadow: var(--shadow-xs); }
+.asv-btn:is(.is-ghost, .is-quiet-danger) { box-shadow: none; }
+.asv-btn.is-primary { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16), 0 1px 2px color-mix(in srgb, var(--asv-ink-strong) 24%, transparent); }
+
+/* Send / stop: the filled button arrives with a small overshoot when a message becomes sendable. */
+.agent-session-view .asv-round-btn {
+  transition:
+    background-color var(--dur-base) var(--ease-standard),
+    border-color var(--dur-base) var(--ease-standard),
+    color var(--dur-base) var(--ease-standard),
+    box-shadow var(--dur-base) var(--ease-standard),
+    opacity var(--dur-base) var(--ease-standard),
+    transform var(--dur-base) var(--ease-spring-soft);
+}
+.agent-session-view .asv-round-btn.is-primary:not(:disabled) {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.18), 0 1px 3px color-mix(in srgb, var(--asv-ink-strong) 28%, transparent);
+}
+.agent-session-view .asv-round-btn.is-primary:disabled { transform: scale(0.94); }
+.agent-session-view .asv-round-btn:active:not(:disabled) { transform: scale(0.9); transition-duration: var(--dur-micro); }
+.agent-session-view .asv-round-btn > svg { animation: asv-icon-swap var(--dur-base) var(--ease-out-expo); }
+@keyframes asv-icon-swap { from { opacity: 0; transform: scale(0.6); } }
+
+/* Copy -> check: the confirmation pops instead of swapping silently. */
+.asv-act[data-copied] > svg,
+.asv-copy[data-copied] > svg { animation: asv-check-pop 320ms var(--ease-spring-soft); }
+@keyframes asv-check-pop { from { opacity: 0; transform: scale(0.5); } }
+
+/* Disclosure chevrons share one curve. */
+.asv-text-btn-chevron,
+.asv-turn-fold-chevron,
+.asv-row-chevron,
+.asv-activity-chevron,
+.asv-plan-dock-chevron,
+.agent-session-view .asv-policy-caret { transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard); }
+
+/* ---- Timeline ---- */
+.asv-row-line { transition: color var(--dur-fast) var(--ease-standard); }
+.asv-row-icon { transition: color var(--dur-fast) var(--ease-standard); }
+.asv-row-line.is-expandable:hover .asv-row-icon { color: var(--asv-row-ink); }
+.asv-bubble { box-shadow: var(--highlight-top); }
+.asv-code { box-shadow: var(--highlight-top); }
+.asv-edit-pill,
+.agent-session-view .asv-file-pill { transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+.asv-md-link { transition: color var(--dur-fast) var(--ease-standard), text-decoration-color var(--dur-fast) var(--ease-standard); }
+.asv-tag { font-variant-numeric: tabular-nums; }
+
+/* Opened details and freshly arrived rows fade in; their boxes are final from the first frame. */
+.asv-row-detail,
+.asv-group-body,
+.asv-reasoning-body,
+.asv-full-text,
+.asv-plan-dock-steps,
+.asv-findings,
+.asv-settle > .asv-diff { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+@media (prefers-reduced-motion: no-preference) {
+  .asv-turn-body > [data-asv-row] { transition: opacity var(--dur-base) var(--ease-standard); }
+  @starting-style {
+    .asv-turn-body > [data-asv-row] { opacity: 0; }
+  }
+}
+
+/* ---- Empty state ---- */
+.asv-start > * { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo) backwards; }
+.asv-start > :nth-child(2) { animation-delay: 40ms; }
+.asv-start > :nth-child(3) { animation-delay: 80ms; }
+.asv-start > :nth-child(n + 4) { animation-delay: 120ms; }
+.asv-start-title { letter-spacing: -0.01em; text-wrap: balance; }
+.asv-start-example {
+  background: var(--asv-surface);
+  box-shadow: var(--shadow-xs);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.asv-start-example:hover { background: color-mix(in srgb, var(--asv-ink) 4%, var(--asv-surface)); }
+.asv-start-example:active { transform: scale(0.99); }
+.asv-start-example > svg { transform: translateX(-4px); transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-base) var(--ease-out-expo); }
+.asv-start-example:hover > svg, .asv-start-example:focus-visible > svg { transform: none; }
+
+/* ---- Dock: composer, banners, queue ---- */
+.asv-composer {
+  transition: border-color var(--dur-base) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard);
+}
+.asv-composer:focus-within:not(.is-dragging, .is-pulsing) {
+  border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--asv-line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 11%, transparent), var(--asv-shadow);
+}
+.asv-composer.is-dragging { transition-duration: var(--dur-fast); }
+.asv-banner,
+.asv-slash-banner,
+.asv-handoff,
+.asv-storage-error { animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo); }
+/* A request that waits on the person draws the eye once, then sits still. */
+.asv-banner:not(.is-question) { animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo), asv-attention 1400ms var(--ease-standard) 200ms; }
+@keyframes asv-attention {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-warning) 34%, transparent), var(--asv-shadow); }
+  100% { box-shadow: 0 0 0 8px transparent, var(--asv-shadow); }
+}
+.asv-banner-input { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.asv-banner-input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 14%, transparent); }
+.asv-queue { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.asv-queue-row { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.asv-attach-thumb,
+.asv-attach-file { animation: asv-attach-in var(--dur-base) var(--ease-spring-soft); }
+@keyframes asv-attach-in { from { opacity: 0; transform: scale(0.9); } }
+.asv-attach-thumb > button { transition: opacity var(--dur-fast) var(--ease-standard); }
+.asv-usage-bar > i { transition: width var(--dur-panel) var(--ease-out-expo), background-color var(--dur-base) var(--ease-standard); }
+
+/* ---- Popovers anchored to the composer ---- */
+.asv-pop,
+.asv-suggest {
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  transform-origin: 50% 100%;
+  animation: asv-pop-in var(--dur-base) var(--ease-out-expo);
+}
+.asv-pop.is-start { transform-origin: 0 100%; }
+.asv-pop.is-end { transform-origin: 100% 100%; }
+@keyframes asv-pop-in { from { opacity: 0; transform: translateY(var(--pop-offset)) scale(0.97); } }
+.asv-catalog-search { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.asv-catalog-search:focus-within { box-shadow: 0 0 0 3px color-mix(in srgb, var(--workspace-accent) 14%, transparent); }
+.asv-switch { transition: background-color var(--dur-base) var(--ease-standard); }
+.asv-switch > i { transition: transform var(--dur-base) var(--ease-spring-soft); }
+
+/* ---- Jump to latest, history ---- */
+.asv-to-bottom {
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  box-shadow: var(--shadow-tooltip), var(--highlight-top);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+  animation: asv-to-bottom-in var(--dur-base) var(--ease-out-expo);
+}
+.asv-history { animation: asv-history-in var(--dur-panel) var(--ease-out-expo); }
+.asv-history-search { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.asv-history-row:active { background: var(--asv-hover); }
+.asv-history-group { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+
+@media (prefers-reduced-motion: reduce) {
+  .asv-start > *,
+  .asv-banner,
+  .asv-slash-banner,
+  .asv-handoff,
+  .asv-storage-error,
+  .asv-queue,
+  .asv-queue-row,
+  .asv-attach-thumb,
+  .asv-attach-file,
+  .asv-pop,
+  .asv-suggest,
+  .asv-history,
+  .asv-row-detail,
+  .asv-group-body,
+  .asv-reasoning-body,
+  .asv-full-text,
+  .asv-plan-dock-steps,
+  .asv-findings,
+  .agent-session-view .asv-round-btn > svg,
+  .asv-act[data-copied] > svg,
+  .asv-copy[data-copied] > svg { animation: none; }
+  .agent-session-view .asv-round-btn.is-primary:disabled,
+  .asv-start-example > svg { transform: none; }
+}

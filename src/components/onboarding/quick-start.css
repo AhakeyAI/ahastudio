@@ -321,3 +321,24 @@
   .qs-agent-surface { display: none; }
   .qs-detail { padding-left: 12px; }
 }
+
+/* ---- Craft & motion (docs/UI-STYLEGUIDE.md §3, §9) ---- */
+.qs-inner > * { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo) backwards; }
+.qs-inner > :nth-child(2) { animation-delay: 40ms; }
+.qs-inner > :nth-child(3) { animation-delay: 80ms; }
+.qs-inner > :nth-child(4) { animation-delay: 120ms; }
+.qs-inner > :nth-child(n + 5) { animation-delay: 160ms; }
+.qs-mark { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), var(--highlight-top); }
+.qs-title { letter-spacing: -0.01em; }
+.qs-status, .qs-agents, .qs-project, .qs-secondary { box-shadow: var(--shadow-xs); }
+.qs-status[data-tone="ok"] .qs-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-success) 18%, transparent); }
+.qs-status[data-tone="warn"] .qs-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-warning) 20%, transparent); }
+.qs-agent, .qs-missing-toggle, .qs-link, .qs-project {
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-out-expo);
+}
+.qs-agent:active { background: var(--bg-hover); }
+.qs-missing-toggle > svg:first-child { transition: transform var(--dur-base) var(--ease-out-expo); }
+.qs-detail, .qs-missing-names, .qs-guide, .qs-warn, .qs-error { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+@media (prefers-reduced-motion: reduce) {
+  .qs-inner > *, .qs-detail, .qs-missing-names, .qs-guide, .qs-warn, .qs-error { animation: none; }
+}

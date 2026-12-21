@@ -1950,3 +1950,66 @@
 .app-update-spin {
   animation: app-update-spin-keyframes 900ms linear infinite;
 }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only.
+   ========================================================================== */
+.settings-icon-button, .settings-nav button, .settings-segmented button, .settings-link-button, .settings-button,
+.settings-preset, .cli-mgr-surface button, .cli-mgr-group-toggle, .settings-nav .settings-app-info-copy,
+.settings-nav .settings-app-info-update-badge {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-base) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.settings-button:active:not(:disabled), .settings-segmented button:active:not(:disabled),
+.cli-mgr-surface button:active:not(:disabled) { transform: scale(var(--press-scale)); }
+.settings-icon-button:active { transform: scale(0.9); }
+.settings-nav button:active { background: var(--bg-selected); }
+.settings-preset:active { transform: scale(0.985); }
+
+/* Cards rest on the lightest tier so the page reads as stacked surfaces, not flat fills. */
+.settings-card { border-radius: var(--radius-lg); box-shadow: var(--shadow-xs); }
+.settings-button { border-radius: var(--radius-sm); background: var(--bg-surface); box-shadow: var(--shadow-xs); }
+.settings-button:hover:not(:disabled) { border-color: var(--ink-faint); }
+.settings-button.is-primary {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.08), 0 1px 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.settings-button.is-primary:hover:not(:disabled) { border-color: var(--accent-hover); background: var(--accent-hover); }
+.settings-segmented { border-radius: var(--radius-md); box-shadow: inset 0 1px 1px color-mix(in srgb, var(--seed-fg) 4%, transparent); }
+.settings-segmented button { border-radius: var(--radius-sm); }
+.settings-segmented button.is-active { transition-duration: var(--dur-base); transition-timing-function: var(--ease-out-expo); }
+.settings-preset.is-active { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.settings-preset-swatches > i { transition: background-color var(--dur-base) var(--ease-standard); }
+
+/* Fields. */
+.settings-select, .settings-input, .settings-seed-picker {
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard);
+}
+.settings-select:focus-visible, .settings-input:focus-visible {
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Page content settles in when a section is opened; disclosure markers rotate on one curve. */
+.settings-content > * { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo) backwards; }
+.settings-content > :nth-child(2) { animation-delay: 30ms; }
+.settings-content > :nth-child(3) { animation-delay: 60ms; }
+.settings-content > :nth-child(n + 4) { animation-delay: 90ms; }
+.settings-runtime-summary::before { transition: transform var(--dur-base) var(--ease-out-expo); }
+.cli-mgr-group-toggle > svg:first-child { transition: transform var(--dur-base) var(--ease-out-expo); }
+details[open] > .settings-runtime-summary ~ *,
+.settings-runtime-diag[open] > :not(summary),
+.cli-mgr-diag[open] > :not(summary) { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.app-update-progress-fill { transition: width var(--dur-panel) var(--ease-out-expo); }
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-content > *,
+  details[open] > .settings-runtime-summary ~ *,
+  .settings-runtime-diag[open] > :not(summary),
+  .cli-mgr-diag[open] > :not(summary) { animation: none; }
+}
