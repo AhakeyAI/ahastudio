@@ -1702,9 +1702,18 @@ export class SwarmService {
       }
       // A thrown start may already be with the provider: it counts as unknown, never re-sent (I4).
       const correction = loadFreshMemory ? undefined : this.deps.brainPrompt?.correction?.(member.id, { hasQuery: true, canWrite: false });
+      // A follow-up @mention recalls what the waking posts are about; members only read memory, so no save nudge.
+      let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>> | undefined;
+      if (!loadFreshMemory) {
+        const wanted = new Set(seqs);
+        const asked = this.store.listPosts(session.id).filter((p) => wanted.has(p.seq) && p.from !== member.name).map((p) => p.text).join('\n').slice(0, 2048);
+        if (asked) {
+          try { recall = this.deps.brainPrompt?.recall?.(member.id, asked, { canWrite: false }); } catch { /* Never block a turn on memory. */ }
+        }
+      }
       const settle = exposure.begin?.();
       sent = true;
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
       const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
       settleOutbox(delivery.status === 'accepted'
@@ -1712,6 +1721,7 @@ export class SwarmService {
         : { state: delivery.status === 'unknown_acceptance' ? 'unknown' : 'failed', reason: delivery.reason });
       if (delivery.status === 'accepted') {
         correction?.accepted();
+        recall?.accepted();
         rt.needsMemoryRefresh = false;
         // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
         return;

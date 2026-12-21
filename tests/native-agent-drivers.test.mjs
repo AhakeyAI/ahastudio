@@ -928,3 +928,33 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
   assert.equal(second.list()[0].model, 'gemini-4-carbon');
   assert.equal(second.list()[0].effort, 'medium');
 });
+
+test('Pi re-injects memory only after a compaction that actually happened', async (t) => {
+  const child = fakeChild(), rec = recorder();
+  let compacted = 0;
+  rec.events.onContextCompacted = () => { compacted += 1; };
+  const driver = new PiSessionDriver(child, rec.events, { policy: 'read-only' });
+  t.after(() => driver.close(true));
+  const io = wire(child, (m) => {
+    const data = m.type === 'get_state' ? { sessionFile: 'compact.jsonl', isStreaming: false } : {};
+    io.send({ id: m.id, type: 'response', command: m.type, success: true, data });
+  });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+  await driver.startTurn({ turnKey: 'k', prompt: 'long task' });
+  await until(() => io.seen.some((m) => m.type === 'prompt'));
+  io.send({ type: 'auto_compaction_start', reason: 'threshold' });
+  io.send({ type: 'auto_compaction_end', result: { summary: 's' }, aborted: false, willRetry: false });
+  await until(() => compacted === 1);
+  io.send({ type: 'compaction_start' });
+  io.send({ type: 'compaction_end', result: { summary: 's2' } });
+  await until(() => compacted === 2);
+  // An aborted or failed compaction left the context untouched: nothing to re-inject.
+  io.send({ type: 'auto_compaction_end', aborted: true, willRetry: false });
+  io.send({ type: 'auto_compaction_end', errorMessage: 'context too large', aborted: false, willRetry: false });
+  io.send({ type: 'agent_settled' });
+  await rec.finished;
+  assert.equal(compacted, 2);
+  const notices = rec.timeline.map((e) => (e.type === 'notice' ? e : e.item?.kind === 'notice' ? e.item : null)).filter(Boolean).map((n) => n.text);
+  assert.ok(notices.includes('上下文已压缩'));
+  assert.ok(notices.some((text) => /压缩上下文失败：context too large/.test(text)));
+});

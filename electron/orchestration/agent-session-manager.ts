@@ -930,8 +930,13 @@ export class AgentSessionManager {
     if (correction) memory = correction.text + memory;
     const personTurn = !origin && !display?.commandKind;
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
-    if (personTurn && !loadedBrain) {
-      try { recall = this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: hasMemoryTools }); } catch { /* Never block a turn on memory. */ }
+    if (personTurn) {
+      // A first or post-compaction turn's briefing already recalled for this message: only the save nudge is left.
+      try {
+        recall = loadedBrain
+          ? (hasMemoryTools ? this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: true, hintOnly: true }) : undefined)
+          : this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: hasMemoryTools });
+      } catch { /* Never block a turn on memory. */ }
     }
     if (recall) memory += recall.text;
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.

@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
+import { keepMemoryCandidate, memoryCandidateStore, swarmMemoryTarget } from '../../lib/memory-candidate-state';
 import { getSwarmTransport } from '../../lib/swarm-transport';
 import { filterPosts, hostEvent, memoryCandidates, teamMembers, type BoardFilter } from '../../lib/swarm-view-model';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
@@ -81,22 +82,48 @@ function PostAuthor({ from }: { from: string }) {
   return <SwarmAvatar name={from} size={28} />;
 }
 
+/** Keeps the candidate store in step with the target's MEMORY.md while a board offers candidates. */
+function useMemoryFactsSync(target: BrainTarget | null, active: boolean) {
+  useEffect(() => {
+    const api = window.vibeMeet?.memory;
+    if (!target || !active || !api) return;
+    let cancelled = false;
+    const refresh = () => {
+      void api.overview({ target }).then((result) => {
+        if (!cancelled && result.ok && result.overview.project) memoryCandidateStore.noteFacts(target, result.overview.project.facts);
+      }).catch(() => undefined);
+    };
+    refresh();
+    const off = api.onChanged(() => refresh());
+    return () => { cancelled = true; off(); };
+  }, [target, active]);
+}
+
 /** One fact a member offered for memory: the person keeps it with one click (a dated line, undone from History). */
 function MemoryCandidate({ fact, target }: { fact: string; target: BrainTarget }) {
-  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const read = () => memoryCandidateStore.get(target, fact);
+  const state = useSyncExternalStore(memoryCandidateStore.subscribe, read, read);
   const [error, setError] = useState<string | null>(null);
   const keep = async () => {
-    setState('saving');
-    const result = await window.vibeMeet?.memory?.quickAdd({ target, scope: 'project', fact });
-    setError(result && !result.ok ? result.error : null);
-    setState(result?.ok ? 'saved' : 'idle');
+    const memory = window.vibeMeet?.memory;
+    setError(await keepMemoryCandidate(target, fact, memory ? (opts) => memory.quickAdd(opts) : undefined));
   };
+  const label = state === 'saved' ? '已记住' : state === 'stated' ? '已在记忆中' : state === 'saving' ? '保存中…' : error ? '重试' : '记住';
   return (
     <div className="swarm-candidate">
       <span>{fact}</span>
       <button type="button" className="swarm-link" disabled={state !== 'idle'} title={error ?? '写入本项目的 MEMORY.md，可在记忆面板的历史里撤回'} onClick={() => void keep()}>
-        {state === 'saved' ? '已记住' : error ? '重试' : '记住'}
+        {label}
       </button>
+    </div>
+  );
+}
+
+function MemoryCandidates({ facts, target }: { facts: readonly string[]; target: BrainTarget }) {
+  return (
+    <div className="swarm-candidates">
+      <span className="swarm-post-meta">记忆候选</span>
+      {facts.map((fact) => <MemoryCandidate key={fact} fact={fact} target={target} />)}
     </div>
   );
 }
@@ -128,24 +155,20 @@ const BoardPost = memo(function BoardPost({
         {long && (
           <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? '收起' : '展开全文'}</button>
         )}
-        {candidates.length > 0 && memoryTarget && (
-          <div className="swarm-candidates">
-            <span className="swarm-post-meta">记忆候选</span>
-            {candidates.map((fact) => <MemoryCandidate key={fact} fact={fact} target={memoryTarget} />)}
-          </div>
-        )}
+        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} />}
       </div>
     </article>
   );
 });
 
-const UnifiedBoardItem = memo(function UnifiedBoardItem({
+export const UnifiedBoardItem = memo(function UnifiedBoardItem({
   entry,
   highlighted,
   onRef,
   knownSeqs,
   onOpenTask,
   onOpenDoc,
+  memoryTarget,
 }: {
   entry: UnifiedBoardEntry;
   highlighted: boolean;
@@ -153,8 +176,13 @@ const UnifiedBoardItem = memo(function UnifiedBoardItem({
   knownSeqs: ReadonlySet<number>;
   onOpenTask?: (taskId: string) => void;
   onOpenDoc?: (path: string) => void;
+  memoryTarget?: BrainTarget | null;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const candidates = useMemo(
+    () => (entry.rawSwarmPost?.isDone && memoryTarget ? memoryCandidates(entry.rawSwarmPost.text) : []),
+    [entry.rawSwarmPost, memoryTarget],
+  );
   const swarmHostEvent = entry.rawSwarmPost ? hostEvent(entry.rawSwarmPost) : null;
   const kindBadge = swarmHostEvent ?? (entry.source === 'workstream' ? EVENT_KIND_META[entry.kind] : null);
   const long = entry.text.length > LONG_POST_CHARS || entry.text.split('\n').length > 9;
@@ -197,6 +225,7 @@ const UnifiedBoardItem = memo(function UnifiedBoardItem({
         {long && (
           <button type="button" className="swarm-link" onClick={() => setExpanded((v) => !v)}>{expanded ? 'Show less' : 'Show more'}</button>
         )}
+        {candidates.length > 0 && memoryTarget && <MemoryCandidates facts={candidates} target={memoryTarget} />}
       </div>
     </article>
   );
@@ -237,6 +266,13 @@ function WorkstreamUnifiedBoard({
   );
   const shown = useMemo(() => filterUnifiedBoard(entries, filter), [entries, filter]);
   const knownSeqs = useMemo(() => new Set(entries.map((e) => e.swarmSeq ?? e.seq)), [entries]);
+  const coordinatorSessionId = detail?.session.coordinatorSessionId ?? null;
+  const memoryTarget = useMemo(() => swarmMemoryTarget({ coordinatorSessionId }), [coordinatorSessionId]);
+  const offersCandidates = useMemo(
+    () => Boolean(memoryTarget && detail?.posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
+    [memoryTarget, detail?.posts],
+  );
+  useMemoryFactsSync(memoryTarget, offersCandidates);
 
   const channels = useMemo(() => {
     const set = new Set<string>(['workstream']);
@@ -422,6 +458,7 @@ function WorkstreamUnifiedBoard({
                     knownSeqs={knownSeqs}
                     onOpenTask={ws.onOpenTask}
                     onOpenDoc={ws.onOpenDoc}
+                    memoryTarget={memoryTarget}
                   />
                 </div>
               );
@@ -497,9 +534,7 @@ function S2SwarmBoard({
   focusSeq?: number | null;
 }) {
   const { session, members, posts } = detail;
-  const memoryTarget = useMemo<BrainTarget | null>(
-    () => (session.coordinatorSessionId ? { kind: 'session', id: session.coordinatorSessionId } : null), [session.coordinatorSessionId],
-  );
+  const memoryTarget = useMemo(() => swarmMemoryTarget(session), [session.coordinatorSessionId]);
   const [filter, setFilter] = useState<BoardFilter>(EMPTY_FILTER);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
@@ -511,6 +546,11 @@ function S2SwarmBoard({
   const board = useBoardVirtualizer({ listRef, items: shown, itemKey: postKey });
   const { scrollToMatch } = board;
   const knownSeqs = useMemo(() => new Set(posts.map((p) => p.seq)), [posts]);
+  const offersCandidates = useMemo(
+    () => Boolean(memoryTarget && posts.some((p) => p.isDone && memoryCandidates(p.text).length > 0)),
+    [memoryTarget, posts],
+  );
+  useMemoryFactsSync(memoryTarget, offersCandidates);
   const team = teamMembers(members);
   const channels = useMemo(() => session.channels.filter((c) => !c.archived).map((c) => c.name), [session.channels]);
   const effectiveChannel = resolveComposerChannel(channel, channels);
