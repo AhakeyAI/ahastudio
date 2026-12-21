@@ -61,7 +61,7 @@
 }
 .activity-tab:hover { color: var(--workspace-ink-strong); }
 .activity-tab.is-active { color: var(--accent-text); }
-.activity-tab.is-active::after { content: ''; position: absolute; left: 6px; right: 6px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--accent); }
+
 .activity-tab-count {
   min-width: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--workspace-hover);
   color: var(--workspace-muted); font-size: 11px; line-height: 17px; text-align: center; font-variant-numeric: tabular-nums;
@@ -329,3 +329,39 @@
   background: var(--bg-code); color: var(--workspace-ink); line-height: 1.6;
 }
 .gda-facts.is-activity .gda-hint { margin: 0; color: var(--workspace-muted); font-size: var(--fs-meta); line-height: 1.5; }
+
+/* ---- Craft & motion (docs/UI-STYLEGUIDE.md §3, §9) ---- */
+.activity-project-trigger, .activity-icon-btn, .activity-search-clear, .activity-tab, .activity-section-toggle,
+.activity-section-clear, .activity-option, .activity-btn, .activity-link, .activity-entry {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.activity-btn:active:not(:disabled), .activity-option:active:not(:disabled), .activity-project-trigger:active { transform: scale(var(--press-scale)); }
+.activity-icon-btn:active, .activity-search-clear:active { transform: scale(0.9); }
+.activity-entry:active { background: var(--bg-selected); }
+.activity-btn { box-shadow: var(--shadow-xs); }
+.activity-btn.is-primary { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.08), 0 1px 2px color-mix(in srgb, var(--accent) 28%, transparent); }
+.activity-btn.is-primary.is-danger { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.08), 0 1px 2px color-mix(in srgb, var(--status-danger) 28%, transparent); }
+.activity-search { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+.activity-search:focus-within { border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.activity-tab::after {
+  content: ''; position: absolute; left: 6px; right: 6px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--accent);
+  opacity: 0; transform: scaleX(0.4); transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard);
+}
+.activity-tab.is-active::after { opacity: 1; transform: none; }
+.activity-tab-count, .activity-entry-badge { transition: background-color var(--dur-base) var(--ease-standard), color var(--dur-base) var(--ease-standard); }
+.activity-entry-badge.is-needs { animation: activity-badge-in var(--dur-panel) var(--ease-spring-soft); }
+@keyframes activity-badge-in { from { opacity: 0; transform: scale(0.6); } }
+.activity-section-toggle > svg:first-child { transition: transform var(--dur-base) var(--ease-out-expo); }
+.activity-detail-body { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.activity-empty > *, .activity-detail-empty > * { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo) backwards; }
+.activity-return { animation: activity-return-in var(--dur-base) var(--ease-out-expo); }
+@media (prefers-reduced-motion: reduce) {
+  .activity-entry-badge.is-needs, .activity-detail-body, .activity-empty > *, .activity-detail-empty > *, .activity-return { animation: none; }
+  .activity-tab::after { transition: none; }
+}

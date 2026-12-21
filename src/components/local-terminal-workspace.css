@@ -558,3 +558,16 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
   .workspace-overlay, .terminal-search-bar, .terminal-pane-close-confirm { animation: none; }
   .local-terminal-workspace .stage-tab::after { transition: none; }
 }
+
+/* Side panels: the columns snap (terminals re-fit once), the content eases in behind them. */
+.local-terminal-workspace:not([data-sidebar="false"]) .terminal-workspace-sidebar > :not(.sidebar-resize-handle) {
+  animation: workspace-sidebar-in var(--dur-panel) var(--ease-out-expo);
+}
+.local-terminal-workspace[data-right-panel="true"] .workspace-right-panel > :not(.wrp-resize-handle) {
+  animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard);
+}
+@keyframes workspace-sidebar-in { from { opacity: 0; transform: translateX(-6px); } }
+.local-terminal-workspace[data-resizing] :is(.terminal-workspace-sidebar, .workspace-right-panel) > * { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .local-terminal-workspace .terminal-workspace-sidebar > *, .local-terminal-workspace .workspace-right-panel > * { animation: none; }
+}

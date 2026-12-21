@@ -4,6 +4,7 @@
 export * from './Badge';
 export * from './Button';
 export * from './Card';
+export * from './Collapse';
 export * from './ContextMenu';
 export * from './Dialog';
 export * from './DropdownMenu';

@@ -58,7 +58,7 @@
 .swarm-tabs button:hover { color: var(--sw-ink); }
 .swarm-tabs button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; border-radius: var(--radius-xs); }
 .swarm-tabs button.is-active { color: var(--sw-ink-strong); font-weight: 600; }
-.swarm-tabs button.is-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--accent); }
+
 .swarm-tab-count { min-width: 14px; padding: 0 4px; border-radius: var(--radius-pill); background: var(--sw-chip); font-size: var(--fs-label); line-height: 15px; color: var(--sw-muted); font-weight: 500; text-align: center; font-variant-numeric: tabular-nums; }
 .swarm-subbar-side { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; }
 .swarm-mode-chip.is-nested { display: inline-flex; align-items: center; gap: 3px; font-family: var(--font-sans); }
@@ -1393,3 +1393,72 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 .ws-fused-panel .swarm-board-composer textarea:focus { border-color: var(--sw-line-strong); }
 .ws-fused-panel .swarm-btn.is-primary { background: var(--ws-seg-active); border-color: var(--ws-seg-active); color: var(--ws-seg-active-ink); }
 .ws-fused-panel .ws-docs-tree { background: var(--wrp-surface-subtle, var(--sw-surface)); }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only.
+   ========================================================================== */
+.swarm-switcher, .swarm-card-head, .swarm-btn, .swarm-mini-btn, .swarm-icon-btn, .swarm-link, .swarm-search button,
+.swarm-segmented button, .swarm-task-body, .swarm-badge, .swarm-ref, .swarm-mention-chips button, .swarm-member-open,
+.swarm-member-name, .swarm-retired-head, .swarm-live-btn, .swarm-gate-toggle, .ws-board-ref-btn, .ws-docs-task-pill,
+.ws-docs-item, .ws-filter-btn, .ws-search button, .ws-seg button, .ws-text-btn, .ws-group-head, .ws-task-row,
+.ws-more-row button, .ws-link-chip, .ws-board-card, .ws-group-toggle, .ws-range-btn, .ws-agent-line, .ws-act-btn {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.swarm-btn:active:not(:disabled), .swarm-mini-btn:active:not(:disabled), .swarm-badge:active, .swarm-live-btn:active,
+.ws-filter-btn:active, .ws-act-btn:active:not(:disabled), .ws-range-btn:active, .ws-link-chip:active,
+.swarm-mention-chips button:active { transform: scale(var(--press-scale)); }
+.swarm-icon-btn:active:not(:disabled) { transform: scale(0.9); }
+.ws-task-row:active, .ws-docs-item:active, .ws-agent-line:active { background: var(--bg-selected); }
+
+/* Buttons and cards pick up the lit edge of the lightest tier. */
+.swarm-btn, .swarm-mini-btn { box-shadow: var(--shadow-xs); }
+.swarm-btn.is-primary, .swarm-btn.is-armed { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.16), 0 1px 2px color-mix(in srgb, var(--ink-strong) 22%, transparent); }
+.swarm-card, .ws-board-card { box-shadow: var(--shadow-xs); }
+.ws-board-card:hover { border-color: var(--border-strong); }
+.swarm-card-head > svg:first-child, .swarm-retired-head > svg:first-child, .ws-group-head > svg:first-child,
+.ws-group-toggle > svg:first-child { transition: transform var(--dur-base) var(--ease-out-expo); }
+
+/* Tabs and segmented controls: the mark draws in, the thumb eases. */
+.swarm-tabs button::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--accent);
+  opacity: 0; transform: scaleX(0.4); transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard);
+}
+.swarm-tabs button.is-active::after { opacity: 1; transform: none; }
+.swarm-segmented button.is-active, .ws-seg button.is-active, .ws-seg button[aria-pressed="true"] { transition-duration: var(--dur-base); transition-timing-function: var(--ease-out-expo); }
+.swarm-toggle span { box-shadow: inset 0 1px 2px color-mix(in srgb, var(--seed-fg) 10%, transparent); transition: background-color var(--dur-base) var(--ease-standard); }
+.swarm-toggle span::after { box-shadow: var(--shadow-xs); transition: transform var(--dur-base) var(--ease-spring-soft); }
+.swarm-toggle input:focus-visible + span { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* Fields. */
+.swarm-search, .ws-search { transition: box-shadow var(--dur-base) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
+.swarm-search:focus-within, .ws-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-ring), 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.swarm-board-composer textarea, .swarm-ms-composer textarea, .ws-mem-inline-form input, .ws-ms-rename input,
+.ws-docs-comment-form :is(input, textarea), .swarm-panel select, .swarm-dock select {
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard);
+}
+.swarm-board-composer textarea:focus-visible, .swarm-ms-composer textarea:focus-visible, .ws-mem-inline-form input:focus-visible,
+.ws-ms-rename input:focus-visible, .ws-docs-comment-form :is(input, textarea):focus-visible {
+  outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Team: avatars lift on a soft spring; graph nodes and hive cells answer the pointer. */
+.swarm-team-chip .swarm-avatar { transition: transform var(--dur-base) var(--ease-spring-soft), box-shadow var(--dur-base) var(--ease-standard); }
+.swarm-team-chip:not(.is-all):active .swarm-avatar { transform: scale(0.95); }
+.swarm-node { transition: opacity var(--dur-fast) var(--ease-standard), filter var(--dur-fast) var(--ease-standard); }
+.swarm-node:hover { filter: brightness(1.06); }
+
+/* Posts and state dots. */
+.swarm-post { transition: background-color var(--dur-panel) var(--ease-standard); }
+.ws-pulse-dot, .ws-agent-dot.is-working, .ws-link-chip.is-live::after { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.swarm-empty, .ws-empty { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-pulse-dot, .ws-agent-dot.is-working, .ws-link-chip.is-live::after, .swarm-empty, .ws-empty { animation: none; }
+  .swarm-tabs button::after, .swarm-team-chip .swarm-avatar { transition: none; }
+}

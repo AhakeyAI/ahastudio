@@ -472,3 +472,82 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
 .wrp-wt-file-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: var(--wrp-mono); font-size: 10.5px; }
 
 .ws-delivery-bar .gds-chip { max-width: calc(100% - 40px); }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only.
+   ========================================================================== */
+.wrp-btn, .wrp-header-btn, .wrp-icon-btn, .wrp-preview-header button, .wrp-add-tab, .wrp-tabs .wrp-tab-close,
+.wrp-branch-trigger, .wrp-branch-item, .wrp-git-target-back, .wrp-link, .wrp-wt-expand, .wrp-wt-file, .gds-chip,
+.wrp-segmented button, .wrp-group-toggle, .wrp-inline-error button {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.wrp-btn:active:not(:disabled), .gds-chip:active, .wrp-git-target-back:active { transform: scale(var(--press-scale)); }
+.wrp-header-btn:active, .wrp-icon-btn:active:not(:disabled), .wrp-preview-header button:active, .wrp-add-tab:active,
+.wrp-tabs .wrp-tab-close:active, .wrp-wt-expand:active { transform: scale(0.9); }
+.wrp-btn { border-radius: var(--radius-sm); box-shadow: var(--shadow-xs); }
+.wrp-btn.is-primary, .wrp-btn.is-danger {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 -1px 0 rgb(0 0 0 / 0.08), 0 1px 2px color-mix(in srgb, var(--ink-strong) 18%, transparent);
+}
+.wrp-tab:active { background: var(--wrp-tab-active-bg); }
+.wrp-tab.is-active { box-shadow: var(--highlight-top); }
+.wrp-tab-count.is-live i { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+
+/* Rows. */
+.wrp-file-row, .wrp-tree-row, .wrp-file-main { transition: background-color var(--dur-micro) var(--ease-standard), color var(--dur-micro) var(--ease-standard); }
+.wrp-file-row:active, .wrp-tree-row:active { background: var(--wrp-selected); }
+.wrp-group-toggle > svg:first-child, .wrp-wt-expand > svg { transition: transform var(--dur-base) var(--ease-out-expo); }
+.wrp-count, .wrp-chip, .gdb-state { transition: background-color var(--dur-base) var(--ease-standard), color var(--dur-base) var(--ease-standard); }
+.wrp-segmented { border-radius: var(--radius-sm); }
+.wrp-segmented button.is-on { transition-duration: var(--dur-base); transition-timing-function: var(--ease-out-expo); }
+
+/* Fields: hairline at rest, accent hairline plus a soft halo on focus. */
+.wrp-commit textarea, .wrp-composer textarea, .wrp-field input, .wrp-field select, .wrp-search,
+.wrp-git-tools select, .wrp-git-agent select, .wrp-git-remotes select {
+  border-radius: var(--radius-sm);
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+:is(.workspace-right-panel, .wrp-stage-preview) textarea:focus-visible,
+.wrp-field :is(input, select):focus-visible,
+.wrp-search:focus-within {
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* In-panel menus and notices. */
+.wrp-branch-menu {
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  transform-origin: 0 0;
+  --pop-y: calc(var(--pop-offset) * -1);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
+}
+.wrp-branch-item { border-radius: var(--radius-sm); }
+.wrp-inline-error, .wrp-confirm, .gds-form, .gdb-integration, .gdb-pending, .gdb-approval-card, .gdb-trust-pill, .wrp-git-target {
+  animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo);
+}
+.wrp-confirm, .wrp-inline-error { border-radius: var(--radius-sm); }
+.wrp-wt-item { box-shadow: var(--shadow-xs); transition: border-color var(--dur-fast) var(--ease-standard); }
+.gdb-bar span { transition: width var(--dur-panel) var(--ease-out-expo); }
+.wrp-empty > * { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo) backwards; }
+.wrp-empty > :nth-child(2) { animation-delay: 40ms; }
+.wrp-empty > :nth-child(n + 3) { animation-delay: 80ms; }
+.wrp-busy { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard) var(--loading-reveal-delay) backwards; }
+
+/* Resize edges: the highlight waits on hover and is immediate while dragging. */
+.wrp-resize-handle { transition: opacity var(--dur-fast) var(--ease-standard); }
+.wrp-split-handle:hover::after { transition-delay: var(--loading-reveal-delay); }
+.wrp-split-handle[data-dragging]::after, .wrp-split-handle:focus-visible::after { transition-delay: 0s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wrp-branch-menu, .wrp-inline-error, .wrp-confirm, .gds-form, .gdb-integration, .gdb-pending, .gdb-approval-card,
+  .gdb-trust-pill, .wrp-git-target, .wrp-empty > *, .wrp-tab-count.is-live i { animation: none; }
+}
