@@ -174,7 +174,7 @@ export function App() {
     }
   }, [micEnabled]);
 
-  const openSettings = useCallback(() => setSettingsSection((current) => current ?? 'appearance'), []);
+  const openSettings = useCallback((section?: SettingsSection) => setSettingsSection((current) => section ?? current ?? 'appearance'), []);
   const closeSettings = useCallback(() => {
     setSettingsSection(null);
     setCliFocus(null);

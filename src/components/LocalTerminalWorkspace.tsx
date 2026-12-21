@@ -109,7 +109,7 @@ import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
-import type { Workstream } from '../types';
+import type { SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
@@ -209,7 +209,7 @@ export function LocalTerminalWorkspace({
   /** Compact fallback shown in the top-right titlebar when the sidebar is collapsed. */
   toolbarExtra?: ReactNode;
   /** Opens the embedded settings view (gear button, Ctrl/Cmd+,). */
-  onOpenSettings?: () => void;
+  onOpenSettings?: (section?: SettingsSection) => void;
   /** Full-width view laid over the workspace body (embedded settings); the tabs stay mounted. */
   overlay?: ReactNode;
   onCloseOverlay?: () => void;
@@ -1972,6 +1972,12 @@ export function LocalTerminalWorkspace({
         onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
         onAddFolder={() => void addFolder()}
         onToggleRightPanel={() => toggleRightPanel()}
+        sessions={agentSessions}
+        {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
+        onToggleSidebar={toggleSidebar}
+        onToggleActivity={toggleActivity}
+        {...(onOpenSettings ? { onOpenSettings } : {})}
+        onNotify={handleNotify}
         {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
       />
       {pickerModal}

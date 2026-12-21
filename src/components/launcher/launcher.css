@@ -64,10 +64,7 @@
 
 .alp-row[data-active] { background: var(--bg-hover); }
 
-.alp-row[aria-selected="true"] {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
-}
+.alp-row[aria-selected="true"] { background: var(--bg-selected); }
 
 .alp-row-main {
   display: flex;
@@ -402,9 +399,10 @@
   justify-content: center;
   width: 36px;
   height: 36px;
-  border-radius: var(--radius-lg);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-hover-subtle);
+  color: var(--ink-muted);
 }
 
 .wl-title {
@@ -509,7 +507,7 @@
 .qjp.aha-ui-dialog {
   top: 14vh;
   gap: 0;
-  max-width: 580px;
+  max-width: 640px;
   padding: 0;
   overflow: hidden;
   transform: translateX(-50%);
@@ -531,7 +529,6 @@
   align-items: center;
   gap: 10px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--border-subtle);
   color: var(--ink-faint);
 }
 
@@ -548,8 +545,49 @@
 
 .qjp-input input::placeholder { color: var(--ink-faint); }
 
+.qjp-esc, .qjp-legend kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+/* Category tabs: plain text, the active one carries a 2px accent underline. */
+.qjp-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.qjp-tab {
+  position: relative;
+  height: 30px;
+  padding: 0 8px;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+
+.qjp-tab::after {
+  content: '';
+  position: absolute;
+  right: 8px;
+  bottom: -1px;
+  left: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  transform: scaleX(0);
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.qjp-tab:hover { color: var(--ink-strong); }
+.qjp-tab[aria-selected="true"] { color: var(--ink-strong); }
+.qjp-tab[aria-selected="true"]::after { transform: scaleX(1); }
+
 .qjp-list {
-  max-height: min(420px, 60vh);
+  height: min(380px, 52vh);
   padding: 6px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -593,13 +631,30 @@
 
 .qjp-item-meta.is-path { font-family: var(--font-mono); font-size: var(--fs-label); }
 
-.qjp-item-hint { margin-left: auto; color: var(--ink-faint); font-size: var(--fs-label); opacity: 0; }
+.qjp-item-age { flex: none; color: var(--ink-faint); font-size: var(--fs-label); }
 
-.qjp-item[data-selected="true"] .qjp-item-hint { opacity: 1; }
+.qjp-item .aha-ui-shortcut { flex: none; margin-left: auto; background: transparent; box-shadow: none; }
+.qjp-item .qjp-item-age + .aha-ui-shortcut { margin-left: 0; }
 
-.qjp-item .aha-ui-shortcut { margin-left: auto; }
+/* The ↵ chip takes no room until its row is selected, so labels never shift. */
+.qjp-item .qjp-item-enter { display: none; }
+.qjp-item[data-selected="true"] .qjp-item-enter { display: inline-flex; }
+.qjp-item[data-selected="true"] .qjp-item-age:has(+ .qjp-item-enter) { display: none; }
 
-.qjp-empty { padding: 20px 10px; color: var(--ink-muted); font-size: var(--fs-dense); text-align: center; }
+.qjp-empty { padding: 28px 10px; color: var(--ink-muted); font-size: var(--fs-dense); text-align: center; }
+
+.qjp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.qjp-legend { display: flex; align-items: center; gap: 12px; min-width: 0; overflow: hidden; color: var(--ink-faint); font-size: var(--fs-label); white-space: nowrap; }
+.qjp-legend > span { display: inline-flex; align-items: center; gap: 5px; }
+.qjp-legend kbd { display: inline-flex; align-items: center; height: 16px; padding: 0 4px; border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); color: var(--ink-muted); }
 
 /* ------------------------------------------------------------ Tab bar + menu */
 
@@ -726,7 +781,6 @@
 .qjp-item:active,
 .stm-row:active,
 .ncm-repo:active { background: var(--bg-selected); }
-.qjp-item-hint { transition: opacity var(--dur-fast) var(--ease-standard); }
 .alp-row-star { transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), transform var(--dur-base) var(--ease-spring-soft); }
 .alp-row-action:active:not(:disabled),
 .stm-row-action:active { transform: scale(0.88); }
@@ -766,9 +820,6 @@
 .wl-inner > :nth-child(2) { animation-delay: 40ms; }
 .wl-inner > :nth-child(3) { animation-delay: 80ms; }
 .wl-inner > :nth-child(n + 4) { animation-delay: 120ms; }
-.wl-brand-mark {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), var(--highlight-top);
-}
 .wl-title { letter-spacing: -0.01em; }
 .wl-action { transition: background-color var(--dur-fast) var(--ease-standard); }
 .wl-action:active { background: var(--bg-hover); }
@@ -776,7 +827,7 @@
   box-shadow: var(--highlight-top);
   transition: background-color var(--dur-base) var(--ease-standard), color var(--dur-base) var(--ease-standard), transform var(--dur-base) var(--ease-spring-soft);
 }
-.wl-action:hover .wl-action-icon { background: var(--accent-soft); color: var(--accent-text); transform: scale(1.05); }
+.wl-action:hover .wl-action-icon { color: var(--ink-strong); }
 .wl-action-title { transition: color var(--dur-fast) var(--ease-standard); }
 
 @media (prefers-reduced-motion: reduce) {
