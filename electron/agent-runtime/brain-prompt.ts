@@ -31,8 +31,9 @@ export type BrainPromptLoader = ((request: {
 }) => Promise<string>) & {
   reset?: (sessionId: string) => void
   correction?: (sessionId: string, options?: BrainCorrectionOptions) => { text: string; accepted(): void } | undefined
-  /** A later turn of the person's: stored lines its message is about, and a nudge to save a correction or decision. */
-  recall?: (sessionId: string, text: string, options?: { canWrite?: boolean }) => { text: string; item?: BrainTurnItem; accepted(): void } | undefined
+  /** A later turn's message: stored lines it is about, and (with `canWrite`) a nudge to save a correction or
+   *  decision. `hintOnly` gives just the nudge, for a turn whose opening briefing already recalled. */
+  recall?: (sessionId: string, text: string, options?: { canWrite?: boolean; hintOnly?: boolean }) => { text: string; item?: BrainTurnItem; accepted(): void } | undefined
   /** Readies `correction` for a thread rejoined without an opening briefing (e.g. after a restart). */
   prepare?: (target: BrainTarget) => Promise<void>
 }

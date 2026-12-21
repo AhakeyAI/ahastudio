@@ -1084,6 +1084,7 @@ export class WorkstreamAgentRunner {
       let handoffBrief: string | undefined;
       let prompt: string;
       let correction: ReturnType<NonNullable<NonNullable<WorkstreamAgentRunnerDeps['brainPrompt']>['correction']>> | undefined;
+      let recall: ReturnType<NonNullable<NonNullable<WorkstreamAgentRunnerDeps['brainPrompt']>['recall']>> | undefined;
       let settle: ((delivered: boolean) => void) | undefined;
       try {
         messages = queue.messages.splice(0, claimed);
@@ -1100,6 +1101,11 @@ export class WorkstreamAgentRunner {
         this.bumpTimeline(agentId, 'turn delivered');
         this.timelineFor(agent).beginTurn({ dispatchId: turnKey, prompt: body });
         correction = loadFreshMemory ? undefined : this.deps.brainPrompt?.correction?.(agentId, { hasQuery: true, canWrite: canWriteMemory });
+        // A follow-up (SendMessage) recalls what its new instructions are about; messages from the
+        // Orchestrator or the host are not the person's words, so they never carry the save nudge.
+        if (!loadFreshMemory) {
+          try { recall = this.deps.brainPrompt?.recall?.(agentId, joined.slice(0, 2048), { canWrite: false }); } catch { /* Never block a turn on memory. */ }
+        }
         settle = exposure.begin?.();
       } catch (error) {
         // Nothing reached the provider: the intent is canceled (never "unknown") and the messages stay queued.
@@ -1120,7 +1126,7 @@ export class WorkstreamAgentRunner {
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
       // A startTurn that does not answer in time is unknown too: never re-sent.
       const turnTimeout: { error: HostTimeoutError | null } = { error: null };
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + prompt, permission: rt.permission }, {
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + prompt, permission: rt.permission }, {
         timeoutMs: this.deps.startTurnTimeoutMs ?? DEFAULT_AGENT_START_TURN_TIMEOUT_MS, label: latestAgent.cliId,
         onTimeout: (error) => { turnTimeout.error = error; },
       });
@@ -1137,6 +1143,7 @@ export class WorkstreamAgentRunner {
       if (delivery.status === 'accepted') {
         this.clearRetry(agentId);
         correction?.accepted();
+        recall?.accepted();
         rt.needsPreamble = false;
         rt.needsMemoryRefresh = false;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;

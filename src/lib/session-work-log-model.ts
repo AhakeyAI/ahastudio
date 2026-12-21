@@ -54,7 +54,10 @@ const MEMORY_TOOL_VERBS = new Map<string, [done: string, live: string]>([
   ['memoryremember', ['记入记忆', '正在记入记忆']],
   ['memoryforget', ['移出记忆', '正在移出记忆']],
 ]);
-const memoryToolKey = (tool: string) => tool.trim().toLowerCase().replace(/^mcp__aha__/, '');
+// Mirrors parseAhaMcpToolName in electron/orchestration/headless-workers.ts: ACP agents (Antigravity, Grok)
+// name the Aha server as `aha_orchestration` and join it with `__`, `/`, `.` or `:`.
+const AHA_TOOL_PREFIX_RE = /^(?:mcp__(?:aha_orchestration|aha)__|mcp_(?:aha_orchestration|aha)_|(?:aha_orchestration|aha)(?:__|\/|\.|\s*:\s*))/;
+export const memoryToolKey = (tool: string) => tool.trim().toLowerCase().replace(AHA_TOOL_PREFIX_RE, '');
 
 /** How often the model itself read and wrote memory in these items. */
 export function memoryToolUse(items: readonly WorkerTimelineItem[]): { reads: number; writes: number } {

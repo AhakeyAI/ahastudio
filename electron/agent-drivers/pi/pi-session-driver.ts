@@ -477,9 +477,17 @@ export class PiSessionDriver implements AgentSessionDriver {
         this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '正在压缩上下文…' });
         return;
       case 'compaction_end':
-      case 'auto_compaction_end':
+      case 'auto_compaction_end': {
+        // An aborted or failed compaction left the context as it was: nothing to re-inject.
+        const failure = text(record.errorMessage);
+        if (record.aborted === true || failure) {
+          this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'warning', text: failure ? `压缩上下文失败：${failure}` : '压缩上下文已取消' });
+          return;
+        }
         this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+        try { this.events.onContextCompacted?.(); } catch { /* ignore listener errors */ }
         return;
+      }
       case 'auto_retry_start':
         this.timeline(turn, { type: 'notice', level: 'warning', text: 'Pi 请求失败，正在自动重试…' });
         return;

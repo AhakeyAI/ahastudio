@@ -717,6 +717,8 @@ export interface WindowControlsApi {
 
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
+/** A memory read or quick add may also name a Swarm, resolved to the repository it runs in. */
+export type MemoryRepoTarget = BrainTarget | { kind: 'swarm'; id: string };
 export type MemoryScope = 'project' | 'user';
 export type MemoryKind = 'rule' | 'preference' | 'decision' | 'lesson' | 'fact';
 /** One MEMORY.md line as the panel shows it. `protected`: undated or the person's rule/preference/decision. */
@@ -793,9 +795,9 @@ export interface MemoryHistoryRow {
 }
 type MemoryResult<T = object> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 export interface MemoryApi {
-  overview: (opts: { target: BrainTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
+  overview: (opts: { target: MemoryRepoTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
   history: (opts: { target: BrainTarget | null; scope: MemoryScope }) => MemoryResult<{ rows: MemoryHistoryRow[] }>;
-  quickAdd: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
+  quickAdd: (opts: { target: MemoryRepoTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
   edit: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'>; text: string }) => MemoryResult;
   forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
   undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
