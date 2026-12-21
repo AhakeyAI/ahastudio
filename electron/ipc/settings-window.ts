@@ -3,10 +3,12 @@
 // ?view=settings query param, which makes main.tsx render SettingsWindow
 // instead of the full App. Background is opaque (solid color, no glass).
 
-import { ipcMain, BrowserWindow, app, shell, nativeTheme } from 'electron';
+import { BrowserWindow, app, shell, nativeTheme } from 'electron';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { themeBackgroundColor } from '../renderer-security.js';
+import { runtimeLog } from '../diagnostics/runtime-logger.js';
+import { createIpcGuard, type SenderPolicy } from './validators.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -122,8 +124,12 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
     return { action: 'deny' };
   });
 
-  win.webContents.on('did-fail-load', (_e, code, desc) => {
-    console.error('[settings-window] load failed:', code, desc);
+  win.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    if (code === -3) return; // ERR_ABORTED: a newer navigation replaced this one.
+    runtimeLog.warn('settings-window', 'load failed', { code, description: desc, url, isMainFrame });
+  });
+  win.webContents.on('render-process-gone', (_e, details) => {
+    runtimeLog.error('settings-window', 'renderer process gone', { reason: details.reason, exitCode: details.exitCode });
   });
 
   if (dev) {
@@ -145,8 +151,14 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
   return win;
 }
 
-export function registerSettingsWindowIpc(): void {
-  ipcMain.handle('settings:open-window', (_e, payload?: { focus?: unknown }) => {
+export interface SettingsWindowIpcOptions {
+  /** Which senders may open or close the settings window; without it every sender is refused. */
+  authorize?: SenderPolicy;
+}
+
+export function registerSettingsWindowIpc(options: SettingsWindowIpcOptions = {}): void {
+  const ipc = createIpcGuard(options.authorize);
+  ipc.handle('settings:open-window', (_e, payload?: { focus?: unknown }) => {
     const focus = normalizeSettingsSection(payload?.focus);
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.focus();
@@ -159,7 +171,7 @@ export function registerSettingsWindowIpc(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('settings:close-window', () => {
+  ipc.handle('settings:close-window', () => {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.close();
     }

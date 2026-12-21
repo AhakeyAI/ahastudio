@@ -35,6 +35,9 @@ export function hasAlternateDataStreamColon(candidate: string): boolean {
   return withoutDrive.includes(':');
 }
 
+/** `worktree add` prefix: parallel checkout (a worker per core) checks out large repositories several times faster. */
+export const WORKTREE_ADD = ['-c', 'checkout.workers=0', 'worktree', 'add'] as const;
+
 export const FULL_GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export interface GitCommandOptions {

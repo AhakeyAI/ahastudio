@@ -16,6 +16,7 @@ export type WorkCategory =
   | 'fileChange'
   | 'webSearch'
   | 'mcpToolCall'
+  | 'memory'
   | 'subAgentActivity'
   | 'todoList'
   | 'other';
@@ -42,10 +43,31 @@ export const WORK_ICON_BY_CATEGORY: Record<WorkCategory, WorkIconName> = {
   fileChange: 'pencil',
   webSearch: 'globe',
   mcpToolCall: 'plug',
+  memory: 'brain',
   subAgentActivity: 'bot',
   todoList: 'list-checks',
   other: 'wrench',
 };
+
+const MEMORY_TOOL_VERBS = new Map<string, [done: string, live: string]>([
+  ['memoryread', ['查阅记忆', '正在查阅记忆']],
+  ['memoryremember', ['记入记忆', '正在记入记忆']],
+  ['memoryforget', ['移出记忆', '正在移出记忆']],
+]);
+const memoryToolKey = (tool: string) => tool.trim().toLowerCase().replace(/^mcp__aha__/, '');
+
+/** How often the model itself read and wrote memory in these items. */
+export function memoryToolUse(items: readonly WorkerTimelineItem[]): { reads: number; writes: number } {
+  let reads = 0;
+  let writes = 0;
+  for (const item of items) {
+    if (item.kind !== 'tool_call') continue;
+    const key = memoryToolKey(item.tool);
+    if (key === 'memoryread') reads += 1;
+    else if (MEMORY_TOOL_VERBS.has(key)) writes += 1;
+  }
+  return { reads, writes };
+}
 
 const READ_TOOLS = new Set(['read', 'read_file', 'view_file', 'cat', 'open_file']);
 const SEARCH_TOOLS = new Set([
@@ -228,6 +250,7 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
       return 'todoList';
     case 'tool_call': {
       const normalized = item.tool.trim().toLowerCase();
+      if (MEMORY_TOOL_VERBS.has(memoryToolKey(item.tool))) return 'memory';
       if (item.toolType === 'search' || WEB_TOOLS.has(normalized)) return 'webSearch';
       if (item.toolType === 'mcp' || Boolean(item.server) || normalized.startsWith('mcp__')) {
         return 'mcpToolCall';
@@ -309,6 +332,7 @@ const SETTLED_CLAUSES: Record<WorkCategory, (count: number) => string> = {
   fileChange: (n) => `编辑了 ${n} 个文件`,
   webSearch: (n) => `检索了 ${n} 次网页`,
   mcpToolCall: (n) => `调用了 ${n} 次集成`,
+  memory: (n) => `用了 ${n} 次记忆`,
   subAgentActivity: (n) => `运行了 ${n} 个子代理`,
   todoList: (n) => (n === 1 ? '更新了计划' : `更新了 ${n} 次计划`),
   other: (n) => `调用了 ${n} 次工具`,
@@ -323,6 +347,7 @@ const LIVE_CLAUSES: Record<WorkCategory, (count: number) => string> = {
   fileChange: (n) => `正在编辑 ${n} 个文件`,
   webSearch: (n) => (n === 1 ? '正在检索网页' : `正在检索网页（${n} 次）`),
   mcpToolCall: (n) => `正在调用 ${n} 次集成`,
+  memory: () => '正在使用记忆',
   subAgentActivity: (n) => `正在运行 ${n} 个子代理`,
   todoList: () => '正在更新计划',
   other: (n) => `正在调用 ${n} 次工具`,
@@ -577,6 +602,12 @@ export function describeWorkItemLine(
       codeStyle: false,
       fileTarget: null,
     };
+  }
+  if (category === 'memory') {
+    const [done, running] = MEMORY_TOOL_VERBS.get(memoryToolKey(item.tool))!;
+    const args = parseToolArgsObject(item.args);
+    const about = [args?.fact, args?.topic, args?.query].find((value): value is string => typeof value === 'string' && value.trim() !== '') ?? '';
+    return { icon, verb: live ? running : done, target: about, targetTitle: about, codeStyle: false, fileTarget: null };
   }
   if (category === 'mcpToolCall') {
     const label = item.server ? `${item.server} · ${item.tool}` : item.tool;

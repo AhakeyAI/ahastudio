@@ -111,6 +111,10 @@
 .swarm-icon-btn.is-play { background: var(--sw-chip); }
 .swarm-icon-btn:disabled { opacity: 0.35; cursor: default; }
 .swarm-link { display: inline-flex; align-items: center; gap: 3px; border: 0; background: none; padding: 0; color: var(--sw-accent); font-size: var(--fs-meta); cursor: pointer; }
+.swarm-candidates { display: grid; gap: 4px; margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--sw-line, currentColor); }
+.swarm-candidate { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: var(--fs-meta); }
+.swarm-candidate > span { min-width: 0; overflow-wrap: anywhere; }
+.swarm-candidate > .swarm-link { flex: none; }
 .swarm-link.is-quiet { color: var(--sw-muted); }
 .swarm-link:disabled { opacity: 0.5; }
 .swarm-search { display: flex; align-items: center; gap: 7px; flex: 1; height: 32px; padding: 0 10px; border-radius: var(--radius-md); background: var(--wrp-search-bg, var(--sw-surface)); color: var(--sw-muted); }

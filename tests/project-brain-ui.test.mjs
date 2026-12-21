@@ -29,8 +29,8 @@ test('renderer: the memory chip lists loaded memory files without UUID truncatio
   })
   assert.equal(view.label, '记忆')
   assert.deepEqual(view.included, [
-    { id: 'MEMORY.md', title: 'MEMORY.md', note: '前 200 行（共 240 行）' },
-    { id: 'USER_MEMORY.md', title: 'USER_MEMORY.md', note: '4 行' },
+    { id: 'MEMORY.md', title: 'MEMORY.md', note: '前 200 行（共 240 行）', lines: [] },
+    { id: 'USER_MEMORY.md', title: 'USER_MEMORY.md', note: '4 行', lines: [] },
   ])
   assert.match(view.tooltip, /MEMORY\.md（前 200 行（共 240 行））/)
   assert.match(view.tooltip, /USER_MEMORY\.md（4 行）/)

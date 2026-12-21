@@ -1072,8 +1072,8 @@ export function buildWorkstreamGraphProjection(opts: {
 // 6. Persistence Health Banner (Orchestration + Workstream) --------------------------------------
 
 export interface PersistenceBannerEntry {
-  source: 'orchestration' | 'workstream';
-  status: OrchestrationPersistenceHealth['status'];
+  source: 'orchestration' | 'workstream' | 'storage';
+  status: OrchestrationPersistenceHealth['status'] | 'storage_failed';
   message: string;
   detail: string | null;
   dismissible: boolean;
@@ -1108,11 +1108,27 @@ export function formatPersistenceHealthMessage(
   return '';
 }
 
+/** The Profile's storage worker died: every later write fails until restart. */
+export interface StorageFatalHealth {
+  code: string;
+  message: string;
+}
+
 export function resolvePersistenceBanners(input: {
   orchestration?: OrchestrationPersistenceHealth | null;
   workstream?: OrchestrationPersistenceHealth | null;
+  storage?: StorageFatalHealth | null;
 }): PersistenceBannerEntry[] {
   const out: PersistenceBannerEntry[] = [];
+  if (input.storage) {
+    out.push({
+      source: 'storage',
+      status: 'storage_failed',
+      message: `工作区存储已停止（${input.storage.code}），之后的改动无法保存。请导出诊断包后重启 AhaStudio。`,
+      detail: input.storage.message || null,
+      dismissible: false,
+    });
+  }
   for (const [source, health] of [
     ['workstream', input.workstream] as const,
     ['orchestration', input.orchestration] as const,

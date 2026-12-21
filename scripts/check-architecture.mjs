@@ -317,6 +317,58 @@ function checkSqliteBoundary(root, path, relativePath, violations) {
   visit(sf);
 }
 
+const SYNC_PROCESS_CALLS = new Set(['spawnSync', 'execSync', 'execFileSync']);
+
+function hasTimeoutOption(arg) {
+  if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+  return arg.properties.some((prop) => {
+    if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) return false;
+    const name = prop.name;
+    return (ts.isIdentifier(name) || ts.isStringLiteral(name)) && name.text === 'timeout';
+  });
+}
+
+// A synchronous child process blocks the main thread until it exits; one that hangs freezes the
+// whole app. Every spawnSync / execSync / execFileSync under electron/ must pass an inline options
+// object literal with a `timeout` key so the bound is visible at the call site.
+export function checkSyncProcessTimeouts(path, relativePath, sourceText, violations) {
+  if (!/\b(spawnSync|execSync|execFileSync)\b/.test(sourceText)) return;
+  const sf = ts.createSourceFile(path, sourceText, ts.ScriptTarget.Latest, true);
+  const localNames = new Map();
+  const namespaces = new Set();
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    if (!/^(node:)?child_process$/.test(stmt.moduleSpecifier.text)) continue;
+    const bindings = stmt.importClause?.namedBindings;
+    if (stmt.importClause?.name) namespaces.add(stmt.importClause.name.text);
+    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        const imported = (el.propertyName ?? el.name).text;
+        if (SYNC_PROCESS_CALLS.has(imported)) localNames.set(el.name.text, imported);
+      }
+    }
+  }
+  function calledName(expr) {
+    if (ts.isIdentifier(expr)) return localNames.get(expr.text) ?? null;
+    if (ts.isPropertyAccessExpression(expr) && SYNC_PROCESS_CALLS.has(expr.name.text)) {
+      // `cp.spawnSync(...)` from a child_process namespace, or any `<x>.execSync(...)` lookalike.
+      return expr.name.text;
+    }
+    return null;
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = calledName(node.expression);
+      if (name && !node.arguments.some(hasTimeoutOption)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        violations.push(`${relativePath}:${line}: ${name} must pass an inline options object with a \`timeout\` (a hung child blocks the main process).`);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
   const root = repoRoot ?? join(dirname(fileURLToPath(import.meta.url)), '..');
   const violations = [];
@@ -411,12 +463,14 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     }
   }
 
-  // 1b. Shared headless kernel directories (`electron/agent-drivers/`, `electron/persistence/`, `electron/git/`).
+  // 1b. Shared headless kernel directories (`electron/agent-drivers/`, `electron/persistence/`, `electron/git/`,
+  // `electron/diagnostics/`: logs, crash breadcrumbs and bundles stay pure Node; Electron APIs live in main/IPC).
   for (const [subDir, label] of [
     ['agent-drivers', 'Agent driver module'],
     ['persistence', 'Persistence kernel module'],
     ['git', 'Git kernel module'],
     ['project-brain', 'Project Brain module'],
+    ['diagnostics', 'Diagnostics module'],
   ]) {
     const dir = join(root, 'electron', subDir);
     if (!existsSync(dir)) continue;
@@ -498,6 +552,10 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
       }
       retiredMentions(path, rel(path), violations);
     }
+  }
+
+  for (const path of walkSourceFiles(join(root, 'electron'))) {
+    checkSyncProcessTimeouts(path, rel(path), readFileSync(path, 'utf8'), violations);
   }
 
   const manifest = join(root, 'package.json');

@@ -93,7 +93,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
   },
   SpawnAgent: {
-    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree.',
+    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you.',
     inputSchema: {
       type: 'object',
       properties: {

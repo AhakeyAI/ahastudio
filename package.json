@@ -16,9 +16,11 @@
     "build": "node scripts/fetch-speaker-model.mjs --optional && vite build && npm run build:electron",
     "test": "npm run build:electron && node scripts/run-tests.mjs",
     "test:fast": "npm run build:electron && node scripts/run-tests.mjs --fast",
+    "eval:workstream": "npm run build:electron && node --import ./tests/register-electron-stub.mjs scripts/workstream-eval.mjs",
     "test:e2e": "npm run build:electron && node scripts/run-tests.mjs --e2e",
     "dist": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/dist-current-platform.mjs",
-    "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs"
+    "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs",
+    "test:e2e:ui": "node scripts/run-e2e-ui.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
@@ -58,6 +60,7 @@
     "electron": "^45.1.0",
     "electron-builder": "^26.8.1",
     "esbuild": "^0.25.12",
+    "playwright-core": "^1.66.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.3"
   }

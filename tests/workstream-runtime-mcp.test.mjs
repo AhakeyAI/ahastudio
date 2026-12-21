@@ -31,6 +31,12 @@ const question = (header = '方案') => ({
   options: [{ label: 'A', description: '推荐' }, { label: 'B', description: '备选' }],
 });
 
+/** The spawned agent's worktree, once its background preparation has settled. */
+async function preparedWorktree(service, store, wsId, spawned) {
+  await service.runner.workspacePreparation(spawned.agentId);
+  return store.getAgent(wsId, spawned.agentId).worktreePath;
+}
+
 function agentByHandle(store, wsId, handle) {
   return store.listAgents(wsId, { includeArchived: true }).find((a) => a.handle === handle);
 }
@@ -340,8 +346,10 @@ test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard bound
   const spawned = await orch.call('SpawnAgent', { handle: 'builder', cli: 'codex', taskId: 'TASK-1', brief: 'build' });
   assert.equal(spawned.policy, 'workspace-write');
   assert.equal(spawned.workspaceMode, 'worktree');
-  assert.ok(spawned.worktreePath && existsSync(spawned.worktreePath));
-  assert.ok(spawned.worktreePath.includes('.aha-worktrees'), 'the writable agent works in its own worktree (I1)');
+  assert.equal(spawned.workspace, 'preparing', 'SpawnAgent returns before the worktree exists');
+  const worktreePath = await preparedWorktree(service, store, ws.id, spawned);
+  assert.ok(worktreePath && existsSync(worktreePath));
+  assert.ok(worktreePath.includes('.aha-worktrees'), 'the writable agent works in its own worktree (I1)');
 
   const builder = () => agentByHandle(store, ws.id, 'builder');
   await waitFor(() => builder()?.waitingOn === 'permission', { label: 'builder waiting on permission' });
@@ -618,7 +626,7 @@ test('I4 crash recovery: lastOutcomeUnknown blocks SendMessage (incl. archive re
   await orch1.tools();
   await orch1.call('CreateTask', { title: 'Fix app' });
   const spawned = await orch1.call('SpawnAgent', { handle: 'fixer', cli: 'codex', taskId: 'TASK-1', brief: 'fix app.js' });
-  const worktree = spawned.worktreePath;
+  const worktree = await preparedWorktree(first.service, first.store, wsId, spawned);
   await waitFor(() => existsSync(join(worktree, 'app.js')) && readFileSync(join(worktree, 'app.js'), 'utf8').includes('2'), { label: 'fixer edited' });
   await waitFor(() => agentByHandle(first.store, wsId, 'fixer').status === 'running', { label: 'fixer running' });
   first.store.updateAgent(wsId, first.ws.orchestratorAgentId, { status: 'running' });
@@ -706,13 +714,14 @@ test('review: archiving in a fenced runtime is refused before any process stops 
   const repo = makeRepo(root);
   const first = await makeRuntime(t, { root, repo, behaviors: { dev: async () => 'done' } });
   const spawned = await first.service.spawnAgent(userCaller(first.service, first.ws.id), { handle: 'dev', cli: 'codex', brief: 'work' });
+  const worktree = await preparedWorktree(first.service, first.store, first.ws.id, spawned);
   await waitFor(() => agentByHandle(first.store, first.ws.id, 'dev').turnCount === 1, { label: 'dev turn' });
   await first.close();
   const second = await makeRuntime(t, { root, workstreamId: first.ws.id });
   second.store.close();
   assert.equal(second.store.isWorkstreamReadOnly(first.ws.id), true);
   await assert.rejects(second.service.archiveAgent(userCaller(second.service, first.ws.id), { sessionId: 'dev', keepWorkspace: false }), (error) => error.code === 'state_read_only');
-  assert.ok(existsSync(spawned.worktreePath), 'the worktree is untouched');
+  assert.ok(existsSync(worktree), 'the worktree is untouched');
   await assert.rejects(second.service.sendMessage(userCaller(second.service, first.ws.id), { sessionId: 'dev', message: 'x' }), (error) => error.code === 'state_read_only');
 });
 
@@ -846,21 +855,87 @@ test('review: SendMessage reports acknowledged only when a check actually cleare
   assert.equal(sent.acknowledged, false);
 });
 
-test('review: a rejected spawn leaves no worktree or branch behind', async (t) => {
+const placeWorktree = async (input) => {
+  const placed = await prepareWorkerWorktreePlacement({ baseCwd: input.repoRootPath, taskId: input.handle, name: input.handle, worktree: true });
+  return { cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+};
+const listedWorktrees = (repo) => git(repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).filter((l) => l.startsWith('worktree ')).length;
+
+test('background worktree: SpawnAgent returns first and no process starts in the repo root until the worktree is recorded', async (t) => {
+  const root = tmpDir(t);
+  const repo = makeRepo(root);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const rt = await makeRuntime(t, {
+    root, repo, behaviors: { dev: async () => 'done', late: async () => 'done' },
+    extra: { createWorktree: async (input) => { if (input.handle === 'dev') await gate; return placeWorktree(input); } },
+  });
+  const { service, store, ws, drivers } = rt;
+  const user = userCaller(service, ws.id);
+  const spawned = await service.spawnAgent(user, { handle: 'dev', cli: 'codex', brief: 'work' });
+  assert.equal(spawned.workspace, 'preparing');
+  const pending = store.getAgent(ws.id, spawned.agentId);
+  assert.deepEqual([pending.workspaceMode, pending.worktreePath, pending.status], ['worktree', null, 'pending']);
+  assert.equal(service.listAgents(user).agents.find((a) => a.handle === 'dev').workspace, 'preparing');
+  service.runner.pump(spawned.agentId);
+  await delay(100);
+  assert.equal(drivers.length, 0, 'nothing runs while the worktree is created');
+  await assert.rejects(service.handoffAgent(user, { sessionId: 'dev', targetCli: 'claude' }), /还在创建/);
+  release();
+  const worktree = await preparedWorktree(service, store, ws.id, spawned);
+  await waitFor(() => store.getAgent(ws.id, spawned.agentId).turnCount === 1, { label: 'dev turn' });
+  assert.ok(worktree.includes('.aha-worktrees'));
+  assert.equal(drivers[0].spec.cwd, worktree, 'the brief runs inside the new worktree');
+  assert.ok(store.getAgent(ws.id, spawned.agentId).gitBaseline, 'the baseline is captured with the worktree');
+
+  // A pending record survives a restart and stays locked until the worktree is created again.
+  const late = store.insertAgent(ws.id, { role: 'task-agent', title: 'late', handle: 'late', cliId: 'codex', cwd: repo, repoId: ws.primaryRepoId, workspaceMode: 'worktree', worktreePath: null });
+  service.runner.enqueueMessage(ws.id, late.id, 'resume me');
+  await delay(100);
+  assert.equal(drivers.length, 1, 'a durable pending workspace never starts in the repo root');
+  assert.equal(service.resumeWorkspacePreparation(), 1);
+  const lateWorktree = await preparedWorktree(service, store, ws.id, { agentId: late.id });
+  await waitFor(() => store.getAgent(ws.id, late.id).turnCount === 1, { label: 'late turn' });
+  assert.equal(drivers[1].spec.cwd, lateWorktree);
+});
+
+test('background worktree: a failed creation undoes the spawn and wakes the Orchestrator; archive and a vanished record leave no worktree behind', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
   let rt;
-  // While the worktree is being prepared another agent takes the same handle, so the insert is refused.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
   const createWorktree = async (input) => {
-    const placed = await prepareWorkerWorktreePlacement({ baseCwd: input.repoRootPath, taskId: input.handle, name: input.handle, worktree: true });
-    rt.store.insertAgent(rt.ws.id, { role: 'task-agent', title: 'racer', handle: input.handle, cliId: 'codex', cwd: repo, readOnly: true });
-    return { cwd: placed.cwd, worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
+    if (input.handle === 'broken') throw new Error('disk full');
+    if (input.handle === 'held') await gate;
+    const placed = await placeWorktree(input);
+    if (input.handle === 'gone') rt.store.archiveAgent(rt.ws.id, agentByHandle(rt.store, rt.ws.id, 'gone').id, { keepWorkspace: false, force: true });
+    return placed;
   };
   rt = await makeRuntime(t, { root, repo, extra: { createWorktree } });
-  await assert.rejects(rt.service.spawnAgent(userCaller(rt.service, rt.ws.id), { handle: 'twin', cli: 'codex', brief: 'a' }), (error) => error.code === 'duplicate');
-  const worktrees = git(repo, 'worktree', 'list', '--porcelain').split(/\r?\n/).filter((l) => l.startsWith('worktree '));
-  assert.equal(worktrees.length, 1, 'only the main checkout is left');
-  assert.equal(git(repo, 'branch', '--list', 'aha/worker/*'), '', 'the agent branch is deleted');
+  const { service, store, ws } = rt;
+  const user = userCaller(service, ws.id);
+
+  const broken = await service.spawnAgent(user, { handle: 'broken', cli: 'codex', brief: 'x' });
+  await service.runner.workspacePreparation(broken.agentId);
+  const failed = store.getAgent(ws.id, broken.agentId);
+  assert.equal(failed.archived, 'computer-deleted');
+  assert.match(failed.lastError, /disk full/);
+  assert.ok(store.listBoardEvents(ws.id).some((e) => /\[spawn-failed\] @broken/.test(e.summary)));
+  await waitFor(() => rt.wakes.some((w) => /spawn-failed/.test(w)) || service.wakeQueue.pending(ws.id).some((e) => /spawn-failed/.test(e.text)), { label: 'orchestrator told' });
+  assert.equal((await service.spawnAgent(user, { handle: 'broken', cli: 'codex', readOnly: true, brief: 'x' })).handle, 'broken', 'the handle is reusable');
+
+  const gone = await service.spawnAgent(user, { handle: 'gone', cli: 'codex', brief: 'x' });
+  await service.runner.workspacePreparation(gone.agentId);
+  assert.equal(listedWorktrees(repo), 1, 'a worktree whose agent vanished is removed');
+
+  const held = await service.spawnAgent(user, { handle: 'held', cli: 'codex', brief: 'x' });
+  const archiving = service.archiveAgent(user, { sessionId: 'held', keepWorkspace: false, force: true });
+  release();
+  assert.equal((await archiving).archived, 'computer-deleted');
+  assert.equal(store.getAgent(ws.id, held.agentId).worktreePath !== null, true, 'the archive waited for the worktree to be recorded');
+  assert.equal(listedWorktrees(repo), 1, 'and then removed it');
+  assert.equal(git(repo, 'branch', '--list', 'aha/worker/*'), '', 'no agent branch is left');
 });
 
 test('review: a wake batch hands over only what its prompt shows; the rest is delivered next', async (t) => {
@@ -1200,6 +1275,7 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.equal((await orch.call('InterruptAgent', { sessionId: 'soft' })).interrupted, false, 'idempotent when idle');
 
   const spawned = await orch.call('SpawnAgent', { handle: 'hard', cli: 'codex', brief: 'stuck job' });
+  const hardWorktree = await preparedWorktree(service, store, ws.id, spawned);
   await waitFor(() => agentByHandle(store, ws.id, 'hard')?.status === 'running'
     && drivers.find((d) => d.spec.handle === 'hard')?.hung, { label: 'hard turn started' });
   const hard = drivers.find((d) => d.spec.handle === 'hard');
@@ -1209,7 +1285,7 @@ test('W2a: InterruptAgent ends the running turn through the fence, keeps convers
   assert.equal(hardResult.lastOutcomeUnknown, true, 'a force-killed turn has an unknown outcome (I4)');
   const hardAgent = agentByHandle(store, ws.id, 'hard');
   assert.deepEqual([hardAgent.status, hardAgent.lastOutcomeUnknown, hardAgent.archived], ['idle', true, undefined]);
-  assert.ok(existsSync(spawned.worktreePath), 'the worktree is kept');
+  assert.ok(existsSync(hardWorktree), 'the worktree is kept');
   await rejects(orch.call('SendMessage', { sessionId: 'hard', message: 'redirect: do this instead' }), 'outcome_unknown_requires_ack');
   const inspected = await orch.call('InspectAgentOutcome', { sessionId: 'hard' });
   await orch.call('SendMessage', { sessionId: 'hard', message: 'redirect: do this instead', acknowledgeUnknownOutcome: inspected.ackToken });

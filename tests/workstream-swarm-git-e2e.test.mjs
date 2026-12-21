@@ -172,6 +172,11 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
     },
   });
   const { service, store, ws } = rt;
+  // SpawnAgent returns before the worktree exists; it is recorded once created.
+  const worktreeOf = async (spawned) => {
+    await service.runner.workspacePreparation(spawned.agentId);
+    return store.getAgent(ws.id, spawned.agentId).worktreePath;
+  };
 
   const swarmStore = new RuntimeSwarms({ store, ownerFor: () => ws.id,
     taskForSwarm: (id, swarmId) => service.tasks.listTasks(id).find(task => task.swarmSessionId === swarmId) });
@@ -217,7 +222,7 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   await orch.call('CreateTask', { title: 'Bump version', repoId: ws.primaryRepoId });
   const spawnedWriter = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', brief: 'edit files' });
   assert.equal(spawnedWriter.workspaceMode, 'worktree');
-  const writerWorktree = spawnedWriter.worktreePath;
+  const writerWorktree = await worktreeOf(spawnedWriter);
   assert.ok(writerWorktree && existsSync(writerWorktree));
   assert.ok(writerWorktree.includes('.aha-worktrees'), 'agent works in an isolated worktree');
 
@@ -309,7 +314,7 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   // 3. I4 unknown-outcome refusal AND valid `ackToken` recovery.
   await orch.call('CreateTask', { title: 'Fix with recovery', repoId: ws.primaryRepoId });
   const spawnedFixer = await orch.call('SpawnAgent', { handle: 'fixer', cli: 'codex', taskId: 'TASK-3', brief: 'fix' });
-  const fixerWorktree = spawnedFixer.worktreePath;
+  const fixerWorktree = await worktreeOf(spawnedFixer);
   // Interrupt mid-turn (after its first write), not in the dispatch window behind the durable `running`.
   await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.status === 'running'
     && existsSync(join(fixerWorktree, 'fix.js')), { label: 'fixer running' });
@@ -350,7 +355,7 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   //    Clean worktree (`keepWorkspace: false`) is deleted on disk; dirty worktree is preserved with warning.
   await orch.call('CreateTask', { title: 'Clean inspection', repoId: ws.primaryRepoId });
   const spawnedCleaner = await orch.call('SpawnAgent', { handle: 'cleaner', cli: 'claude', taskId: 'TASK-4', brief: 'inspect only' });
-  const cleanerWorktree = spawnedCleaner.worktreePath;
+  const cleanerWorktree = await worktreeOf(spawnedCleaner);
   assert.ok(cleanerWorktree && existsSync(cleanerWorktree));
   await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'cleaner')?.status === 'idle', { label: 'cleaner idle' });
 

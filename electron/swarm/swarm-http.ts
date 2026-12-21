@@ -63,7 +63,15 @@ export async function dispatchSwarmTool(
         if (!service.tryComplete(caller.swarmId)) {
           throw new OrchestrationError('operation_rejected', '团队还有进行中的工作、待投消息或待核查的结果，暂时不能结束。');
         }
-        return { phase: 'completed' };
+        if (!service.hasBrainPrompt) return { phase: 'completed' };
+        const candidates = service.memoryCandidates(caller.swarmId);
+        return {
+          phase: 'completed',
+          ...(candidates.length > 0 ? { memoryCandidates: candidates } : {}),
+          memoryHint: candidates.length > 0
+            ? '团队已结束。成员提交了上面的记忆候选：逐条核实，仍然成立且值得跨会话复用的用 MemoryRemember 记下，其余略过。'
+            : '团队已结束。如果本次协作产出了值得跨会话复用的决策、约束或教训，请核实后用 MemoryRemember 记下；没有则略过。',
+        };
       }
       if (action === 'add') {
         if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {

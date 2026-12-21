@@ -287,7 +287,17 @@ async function evaluateInside(input: WorktreeCleanupInput, repo: { rootPath: str
     if (!ops) wtReasons.push('无法检查进行中的 Git 操作');
     else if (ops.length) wtReasons.push('有进行中的 Git 操作：' + ops.join(', '));
 
-    const links = await findLinks(entry!.path);
+    const status = await statusWithIgnored(entry!.path);
+    const disposable = (input.disposableIgnored ?? []).map((p) => p.replace(/\\/g, '/'));
+    const isDisposable = (p: string) => disposable.some((d) => (d.endsWith('/') ? p === d || p.startsWith(d) : p === d));
+    // The link walk reads every directory: skip it when the worktree is kept anyway (a plain change, not a link).
+    let keptAnyway = wtReasons.length > 0 || !status;
+    for (const s of status ?? []) {
+      if (keptAnyway) break;
+      if (s.path === 'node_modules' || s.path === 'node_modules/' || (s.xy === '!!' && isDisposable(s.path))) continue;
+      keptAnyway = await lstat(resolve(entry!.path, s.path)).then((st) => !st.isSymbolicLink(), () => false);
+    }
+    const links = keptAnyway ? [] : await findLinks(entry!.path);
     let verifiedJunction: string | null = null;
     if (!links) wtReasons.push('无法完整检查目录链接');
     else {
@@ -305,15 +315,12 @@ async function evaluateInside(input: WorktreeCleanupInput, repo: { rootPath: str
         wtReasons.push(`未知的目录链接：${rel}`);
       }
     }
-    const status = await statusWithIgnored(entry!.path);
     if (!status) wtReasons.push('无法读取工作树状态');
     else {
-      const disposable = (input.disposableIgnored ?? []).map((p) => p.replace(/\\/g, '/'));
       const isJunction = (p: string) => verifiedJunction !== null && (p === 'node_modules' || p === 'node_modules/');
       const changed = status.filter((s) => s.xy !== '!!' && !(s.xy === '??' && isJunction(s.path)));
       if (changed.length) wtReasons.push(`有未提交或未跟踪的文件（${changed.length}）`);
-      const ignored = status.filter((s) => s.xy === '!!' && !isJunction(s.path)
-        && !disposable.some((d) => (d.endsWith('/') ? s.path === d || s.path.startsWith(d) : s.path === d)));
+      const ignored = status.filter((s) => s.xy === '!!' && !isJunction(s.path) && !isDisposable(s.path));
       if (ignored.length) wtReasons.push('有被忽略的本地文件：' + ignored.slice(0, 5).map((s) => s.path).join(', '));
     }
     // Removing the directory drops its HEAD and reflog: a detached HEAD, or one that is not the

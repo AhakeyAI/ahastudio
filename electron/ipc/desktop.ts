@@ -1,8 +1,8 @@
-import { app, clipboard, ipcMain, nativeTheme, webContents } from 'electron';
+import { app, clipboard, nativeTheme, webContents } from 'electron';
 import { release } from 'node:os';
 import { APP_NAME } from '../app-identity.js';
 import { requestMicrophoneAccess } from '../microphone-access.js';
-import { handleStateWrite } from './validators.js';
+import { createIpcGuard, type SenderPolicy } from './validators.js';
 import { getSettings, updateSettings, type Settings } from '../store.js';
 
 export interface UiPreferencesPatch {
@@ -25,9 +25,15 @@ export function buildUiPreferencesUpdate(
   return { ok: true, next: { handheldMode: patch.handheldMode } };
 }
 
-export function registerDesktopIpc(): void {
-  ipcMain.handle('app:version', () => app.getVersion());
-  ipcMain.handle('app:info', () => ({
+export interface DesktopIpcOptions {
+  /** Which senders may use these channels; without it every sender is refused. */
+  authorize?: SenderPolicy;
+}
+
+export function registerDesktopIpc(options: DesktopIpcOptions = {}): void {
+  const ipc = createIpcGuard(options.authorize);
+  ipc.handle('app:version', () => app.getVersion());
+  ipc.handle('app:info', () => ({
     name: APP_NAME,
     version: app.getVersion(),
     electron: process.versions.electron,
@@ -36,7 +42,7 @@ export function registerDesktopIpc(): void {
     os: `${process.platform} ${release()} ${process.arch}`,
   }));
 
-  ipcMain.handle('clipboard:read', async () => {
+  ipc.handle('clipboard:read', async () => {
     const [text, hasPng, hasJpeg] = await Promise.all([
       clipboard.readText().catch(() => ''),
       clipboard.has('image/png').catch(() => false),
@@ -45,31 +51,33 @@ export function registerDesktopIpc(): void {
     return { text, hasImage: hasPng || hasJpeg };
   });
 
-  ipcMain.handle('clipboard:write-text', async (_event, text: unknown) => {
-    if (typeof text === 'string') await clipboard.writeText(text);
+  ipc.handle('clipboard:write-text', async (_event, text: string) => {
+    await clipboard.writeText(text);
   });
 
-  ipcMain.handle('app:relaunch', () => {
+  ipc.handle('app:relaunch', () => {
     app.relaunch();
     app.quit();
   });
 
-  ipcMain.handle('mic:request-permission', async () => {
+  ipc.handle('mic:request-permission', async () => {
     return await requestMicrophoneAccess(true);
   });
 
-  ipcMain.handle('theme:set-source', (_event, source: unknown) => {
-    if (source === 'system' || source === 'light' || source === 'dark') {
+  ipc.handle(
+    'theme:set-source',
+    (_event, source: 'system' | 'light' | 'dark') => {
       nativeTheme.themeSource = source;
-    }
-    return { shouldUseDarkColors: nativeTheme.shouldUseDarkColors };
-  });
+      return { shouldUseDarkColors: nativeTheme.shouldUseDarkColors };
+    },
+    () => ({ shouldUseDarkColors: nativeTheme.shouldUseDarkColors }),
+  );
 
-  ipcMain.handle('settings:get-ui-preferences', () => ({
+  ipc.handle('settings:get-ui-preferences', () => ({
     handheldMode: getSettings().handheldMode ?? 'auto',
   }));
 
-  handleStateWrite('settings:set-ui-preferences', async (_event, patch: UiPreferencesPatch) => {
+  ipc.handle('settings:set-ui-preferences', async (_event, patch: UiPreferencesPatch) => {
     const result = buildUiPreferencesUpdate(patch);
     if (!result.ok) return { ok: false, error: result.error };
     try {

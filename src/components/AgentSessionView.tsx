@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memoryToolUse } from '../lib/session-work-log-model';
 import { ChevronDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
 import { useOffscreenAnimationRef } from '../hooks/useOffscreenAnimationRef';
 import { useTimelineHistory } from '../hooks/useTimelineHistory';
@@ -309,6 +310,7 @@ export function AgentSessionView({
 
   // The terminal pane writes the conversation from here on; this view sends nothing until it is taken back.
   const hasThreadTurns = currentThreadHasTurns(timeline?.turns ?? []);
+  const memoryUse = useMemo(() => memoryToolUse((timeline?.turns ?? []).flatMap((turn) => turn.items)), [timeline?.turns]);
   const canHandoff = Boolean(
     direct && info && caps.terminalResume && !handoff && info.providerSessionId && hasThreadTurns &&
       !running && approvals.length === 0 && !info.pendingQuestions.length && (info.status === 'idle' || resumable),
@@ -849,6 +851,7 @@ export function AgentSessionView({
             usage={usage}
             contextUsage={info?.contextUsage ?? null}
             brainContext={info?.brainContext ?? null}
+            memoryUse={memoryUse}
             {...(contextMaintenance ? { contextMaintenance } : {})}
             usageLimits={showsUsageLimits ? usageLimits : null}
             draftKey={draftKey}

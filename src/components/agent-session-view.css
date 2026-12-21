@@ -1104,6 +1104,7 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-brain-chip.is-held { color: var(--asv-warn); }
 .agent-session-view .asv-pop.asv-brain-pop { width: 320px; max-height: 50vh; overflow: auto; }
 .agent-session-view .asv-brain-pop .asv-pop-row:disabled { cursor: default; }
+.agent-session-view .asv-brain-pop .asv-brain-line { margin-top: 2px; padding-left: 8px; border-left: 1px solid var(--asv-line, currentColor); }
 .agent-session-view .asv-brain-pop .asv-pop-row:disabled:hover { background: none; }
 .asv-usage-pop {
   position: absolute;

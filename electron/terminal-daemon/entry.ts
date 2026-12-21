@@ -3,12 +3,15 @@ import { createConnection, createServer, type Server, type Socket } from 'node:n
 import { warmWindowsConptyOnce } from './windows-conpty-warmup.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, chmod, unlink } from 'node:fs/promises';
-import { join, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PtyHost } from '../pty-host.js';
 import { TerminalSessions } from '../terminal-sessions.js';
 import { PROTOCOL_VERSION, CAPABILITIES, receive, requestSchema, send, type Descriptor, type DaemonEvent, type Request } from './protocol.js';
 import { endpointFor, atomicJson, restrictPipeAccess } from './storage.js';
+import { CrashBreadcrumbs } from '../diagnostics/crash-breadcrumbs.js';
+import { installProcessGuards } from '../diagnostics/process-guards.js';
+import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger, type LoggerLike } from '../diagnostics/runtime-logger.js';
 
 // Skip stale Unix socket nodes without unlinking a concurrent launcher's listener.
 async function bindEndpoint(server: Server, base: string): Promise<{ endpoint: string; stalePaths: string[] }> {
@@ -40,7 +43,17 @@ async function bindEndpoint(server: Server, base: string): Promise<{ endpoint: s
   }
 }
 
-export async function startTerminalDaemon(dataDir: string, secureEndpoint = restrictPipeAccess) {
+/**
+ * Where the daemon writes its rolling log: `<runtime>/logs` next to `<runtime>/terminal-daemon`
+ * (ADR-01 keeps every per-run file under runtime/); `AHA_TERMINAL_DAEMON_LOG_DIR` overrides it.
+ */
+export function daemonLogDir(dataDir: string, env: Record<string, string | undefined> = process.env): string {
+  if (env.AHA_TERMINAL_DAEMON_LOG_DIR) return resolve(env.AHA_TERMINAL_DAEMON_LOG_DIR);
+  const dir = resolve(dataDir);
+  return basename(dir) === 'terminal-daemon' ? join(dirname(dir), 'logs') : join(dir, 'logs');
+}
+
+export async function startTerminalDaemon(dataDir: string, secureEndpoint = restrictPipeAccess, log?: LoggerLike) {
   dataDir = resolve(dataDir);
   const token = await readFile(join(dataDir, 'credential'), 'utf8');
   if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('Invalid local credential');
@@ -210,26 +223,83 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
   }
   idle();
   const stopWarmup = warmWindowsConptyOnce();
-  server.on('close', () => {
+  let finalizing: Promise<void> | undefined;
+  const finalize = (reason: string) => {
+    if (finalizing) return finalizing;
     stopWarmup();
     // node-pty's Windows conout workers can outlive a naturally closed socket.
     // No live terminals or clients remain; flush metadata and release the host
     // process (and its native handles/threads) rather than leave an empty daemon.
-    void Promise.allSettled([
+    finalizing = Promise.allSettled([
       metadata,
       ...(process.platform !== 'win32'
         ? [descriptor.endpoint, ...bound.stalePaths].map(path => unlink(path).catch(() => {}))
         : []),
       unlink(join(dataDir, 'daemon.json')).catch(() => {}),
-    ]).then(([metaResult]) => process.exit(metaResult.status === 'fulfilled' ? 0 : 1));
-  });
-  return { descriptor, server };
+    ]).then(async ([metaResult]) => {
+      const code = metaResult.status === 'fulfilled' ? 0 : 1;
+      log?.info('terminal-daemon', `exiting (${reason}), code ${code}`);
+      if (log instanceof RuntimeLogger) {
+        await Promise.race([
+          log.flush(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref()),
+        ]);
+        log.flushSync();
+      }
+      process.exit(code);
+    });
+    return finalizing;
+  };
+  // The idle timer closes the server too; a signal shutdown records its own reason first.
+  let closeReason = 'idle';
+  server.on('close', () => { void finalize(closeReason); });
+  /** Signal shutdown: refuse new peers, persist the session list, drop clients, then clean discovery and exit. */
+  const shutdown = (reason: string) => {
+    if (!ready && finalizing) return finalizing;
+    log?.warn('terminal-daemon', `shutting down on ${reason}`, { sessions: sessions.list().length, peers: peers.size });
+    ready = false;
+    clearTimeout(idleTimer);
+    void persist();
+    for (const peer of peers) peer.socket.destroy();
+    closeReason = reason;
+    server.close();
+    // 'close' waits for every connection; never let a stuck socket keep a signalled daemon alive.
+    setTimeout(() => { void finalize(`${reason} (forced)`); }, 3_000).unref();
+    return finalizing ?? Promise.resolve();
+  };
+  return { descriptor, server, shutdown };
 }
 
 // This file is a standalone Electron Node-mode entry, never imported by main.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2]) {
-  startTerminalDaemon(process.argv[2]).catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') console.error('Terminal daemon startup failed:', error.message);
+  const dataDir = process.argv[2];
+  const logDir = daemonLogDir(dataDir);
+  const log = new RuntimeLogger({ dir: logDir, fileName: LOG_FILES.terminalDaemon });
+  setRuntimeLogger(log);
+  // PtyHost / TerminalSessions report through console.warn / console.error.
+  mirrorConsole(log);
+  // Its own trail file: two processes rotating one file would race.
+  const breadcrumbs = new CrashBreadcrumbs({ file: join(logDir, 'crash-breadcrumbs.terminal-daemon.jsonl'), process: 'terminal-daemon' });
+  // A PTY read on a closed pseudo-terminal (EIO) or a write to a gone client (EPIPE) is routine here.
+  installProcessGuards({
+    processName: 'terminal-daemon', logger: log, breadcrumbs,
+    exit: (code) => { log.flushSync(); process.exit(code); },
+  });
+  let shutdown: ((reason: string) => Promise<void>) | undefined;
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(signal, () => {
+      if (shutdown) void shutdown(signal);
+      else { log.warn('terminal-daemon', `${signal} before startup finished`); log.flushSync(); process.exit(0); }
+    });
+  }
+  startTerminalDaemon(dataDir, restrictPipeAccess, log).then(daemon => {
+    shutdown = daemon.shutdown;
+    log.info('terminal-daemon', 'started', { pid: process.pid, protocol: PROTOCOL_VERSION });
+  }).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') {
+      console.error('Terminal daemon startup failed:', error.message);
+      log.fatalSync('terminal-daemon', 'startup failed', error);
+    }
     process.exit(1);
   });
 }

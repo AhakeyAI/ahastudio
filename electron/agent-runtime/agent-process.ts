@@ -25,6 +25,8 @@ export interface AgentEventHooks<R extends ProcessRuntime> {
   onTurnCompleted: (rt: R, turnKey: string, result: AgentTurnResult) => void;
   /** An approval or question from a live runtime (a stopped one is declined without asking). */
   onRequest: (rt: R, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
+  /** The provider compacted the agent's context window (so memory can be re-injected on the next turn). */
+  onContextCompacted?: (rt: R) => void;
   /** The transport ended without a host stop: the fence already holds the slot until the OS exit. */
   onLost: (rt: R, reason: string) => void;
 }
@@ -57,6 +59,10 @@ export function wireAgentEvents<R extends ProcessRuntime>(
       const rt = live();
       return rt ? hooks.onRequest(rt, request) : Promise.resolve({ decision: 'decline' as const, reason: 'agent stopped' });
     },
+    onContextCompacted: () => {
+      const rt = live();
+      if (rt) hooks.onContextCompacted?.(rt);
+    },
     onExit: (reason) => {
       const rt = current();
       // The process stays registered as a possible writer until the OS confirms the exit (I1/I4).
@@ -68,6 +74,11 @@ export function wireAgentEvents<R extends ProcessRuntime>(
 export interface AgentStartPlan<R extends ProcessRuntime> {
   /** The stored provider conversation to rejoin, if any. */
   resumeId: string | null;
+  /**
+   * Slow, asynchronous launch preparation (bounded Git probes) run before the synchronous launch.
+   * Its failure is reported by the preparer; the launch then decides on its own.
+   */
+  prepare?: () => Promise<void>;
   /** Launches and registers one process (`resumeId` reaches CLIs that resume at launch, e.g. Claude). */
   launch: (resumeId: string | null) => R;
   /** Opens the conversation on that process and returns the provider session id. */
@@ -96,6 +107,7 @@ export interface AgentStartResult<R> {
  */
 export async function startAgentProcess<R extends ProcessRuntime>(plan: AgentStartPlan<R>): Promise<AgentStartResult<R>> {
   let resumeError: string | null = null;
+  if (plan.prepare) await plan.prepare().catch(() => undefined);
   if (plan.resumeId) {
     const resuming = plan.launch(plan.resumeId);
     try {

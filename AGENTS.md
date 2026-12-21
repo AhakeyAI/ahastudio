@@ -15,6 +15,7 @@ Swarm 2.0. Plain CSS, no Tailwind. UI text is Chinese; code comments are English
 | `npm run test:fast` | `build:electron` + all `tests/*.test.mjs` except `LONG_E2E_TESTS` in `scripts/run-tests.mjs` |
 | `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` and `tests/permission-cross-layer-e2e.test.mjs` |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the real-Git E2E) |
+| `npm run eval:workstream -- --agent claude\|codex` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
 
 Run a subset after `npm run build:electron`:
 
@@ -26,6 +27,14 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `tests/workstream-swarm-git-e2e.test.mjs` is the real-Git E2E for Workstream + nested Swarm
   isolation, retired D7 tool/action absence, D7.1 managed delivery, I4 outcome recovery, and clean/dirty
   worktree lifecycle. Run it after touching worktree, permission, or runner code.
+- `npm run eval:workstream` (ported from Orca's `eval:bot-orchestration`) runs the real Orchestrator rules,
+  tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex CLI against a stand-in host
+  (`scripts/workstream-eval/stand-in.mjs`) that records every Workstream tool call; sub-agents get real worktrees with
+  scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`); the
+  report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model`,
+  `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
+  `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
+  checks the graders and the stand-in without quota.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 
@@ -148,7 +157,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   An agent waiting on the person (held approval / `onMemberRequest`) is parked: it keeps its process and
   WriterFence but its `running()` turns false, and after the answer `AgentAdmission.readmit` (priority -1) gives
   the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
-  readmit. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
+  readmit. `SpawnAgent` records a writable agent with `worktreePath: null` (`workspacePending`) and returns before
+  its worktree exists; the runner never starts it until the worktree is recorded, a failure retires it as
+  `computer-deleted` with a `[spawn-failed]` wake, and startup resumes unfinished ones. Host-side timeouts: runner `driver.open` 120s (process stopped behind the exit fence, messages stay
   queued) and `startTurn` 60s (unknown outcome, never re-sent); a timed-out process with an unconfirmed exit keeps
   its slot (`fencedHold`) until the OS exit. A sub-agent delivery the provider never took (launch / open failure,
   `not_accepted`) is retried after 5s, 30s, 2min (a hung `open` only on the next message); queued messages are
@@ -204,7 +215,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `MemoryForget` or a tidy-up. MCP: `MemoryRemember` / `MemoryForget` / `MemoryRead` (descriptions < 1KB) on the Swarm, Workstream and
   `brain` planes; Swarm members only read. `memory-session-sync.ts` is the `BrainPromptLoader`: first 200 lines + USER_MEMORY.md at a
   thread's start, then only outside changes via `correction`; a turn's own writes become one `notice` item with `memory` (the
-  `MemoryUpdatedRow` receipt). Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
+  `MemoryUpdatedRow` receipt). Each later turn of the person's also gets `recall` (`memory-recall.ts`: zero-model, up to 3 stored
+  lines the message is about, once per thread, ~1 KiB) and a save nudge when the message reads like a correction or decision.
+  Real-CLI acceptance (two short turns of CLI quota):
+  `node --import ./tests/register-electron-stub.mjs scripts/memory-acceptance.mjs --cli codex`. Tidy-up (`tidy-up*.ts`, runner ticked from `main.ts`, `memory-tidy-up-cli.ts` tool-less Codex / Claude run):
   draft format up to 120 lines, else model-free status move + `L<n>#<hash>` ops; memory/ files first, then MEMORY.md, one `tidy-up`
   History row; ops never retire or demote protected, kept or salvage-left lines (`exempt`); 10 failures in a row turn the schedule off; at most two run at once across projects, 立即整理 first (`tidy-up-slots.ts`); Codex, Claude Code or Pi (`shared/toolless-cli.ts`; Grok / OpenCode /
   Antigravity cannot drop every tool). `memory-journal.ts` (+ `electron/memory-journal-host.ts`) appends one line per closed Workstream

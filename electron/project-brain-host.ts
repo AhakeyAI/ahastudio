@@ -18,6 +18,9 @@ export interface MemorySession {
   role: 'direct' | 'orchestrator' | 'member'
   workstreamId?: string
   task?: string
+  /** Human-readable attribution label for sub-agents (e.g. `@worker (TASK-3)` or `@reviewer`). */
+  label?: string
+  agentId?: string
 }
 
 // IPC and MCP share session identity, never write authority.
@@ -34,8 +37,9 @@ export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
     if (target.kind === 'agent') {
       const agent = ws?.store.getAgent(target.workstreamId, target.id)
       if (!agent || agent.archived || ws?.store.isWorkstreamReadOnly(target.workstreamId)) return unavailable()
-      return { sessionId: agent.id, role: 'member', cwd: agent.worktreePath ?? agent.cwd,
-        workstreamId: target.workstreamId, task: agent.taskId ?? undefined }
+      const label = `@${agent.handle}${agent.taskId ? ` (${agent.taskId})` : ''}`
+      return { sessionId: agent.id, agentId: agent.id, role: 'member', cwd: agent.worktreePath ?? agent.cwd,
+        workstreamId: target.workstreamId, task: agent.taskId ?? undefined, label }
     }
     const member = deps.swarm.getMember(target.id)
     if (!member || member.swarmId !== target.swarmId || member.state === 'killed' ||
@@ -46,8 +50,8 @@ export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
         agent.role !== 'swarm-member' || agent.swarmSessionId !== member.swarmId || agent.swarmMemberId !== member.id)) {
       return unavailable()
     }
-    return { sessionId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
-      workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined }
+    return { sessionId: member.id, agentId: member.id, role: 'member', cwd: member.worktreePath ?? member.cwd,
+      workstreamId: workstreamId ?? undefined, task: agent?.taskId ?? undefined, label: `@${member.name}` }
   }
   return { resolve }
 }

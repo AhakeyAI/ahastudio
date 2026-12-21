@@ -136,6 +136,7 @@ import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageSt
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import { ActivityCenter } from './activity/ActivityCenter';
+import { RecoverableErrorBoundary } from './RecoverableErrorBoundary';
 import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
 import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
@@ -1675,6 +1676,7 @@ export function LocalTerminalWorkspace({
       </header>
 
       {sidebar && (
+        <RecoverableErrorBoundary boundaryId="workspace-sidebar" title="侧边栏出现了问题" className="is-workspace-sidebar">
         <WorkspaceSidebar
           windowLineage={windowLineage}
           visibleFolders={visibleFolders}
@@ -1713,6 +1715,7 @@ export function LocalTerminalWorkspace({
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
         />
+        </RecoverableErrorBoundary>
       )}
 
       <WorkspaceTabHeader
@@ -1768,6 +1771,7 @@ export function LocalTerminalWorkspace({
         onDoubleClick={onTitlebarDoubleClick}
         {...(customStrip ? { customStrip } : {})}
       />
+      <RecoverableErrorBoundary boundaryId="workspace-right-panel" resetKey={rightTab} title="右侧面板出现了问题" className="is-workspace-right-panel">
       <WorkspaceRightPanelHost
         open={rightPanel}
         mode={rightPanelMode}
@@ -1794,6 +1798,7 @@ export function LocalTerminalWorkspace({
         onOpenPreviewInSplit={openPreviewInSplit}
         onOpenAgentInStage={openAgentInStage}
       />
+      </RecoverableErrorBoundary>
 
       {quickStart?.open && (
         <div className="workspace-overlay is-quick-start">
@@ -1820,6 +1825,7 @@ export function LocalTerminalWorkspace({
 
       {activityOpen && (
         <div className="workspace-activity">
+          <RecoverableErrorBoundary boundaryId="activity-center" title="活动中心出现了问题" className="is-fill">
           <ActivityCenter
             feed={activityFeed}
             onClose={() => setActivityOpen(false)}
@@ -1827,10 +1833,12 @@ export function LocalTerminalWorkspace({
             onNotify={handleNotify}
             focusRequest={activityFocus}
           />
+          </RecoverableErrorBoundary>
         </div>
       )}
 
 
+      <RecoverableErrorBoundary boundaryId="workspace-main-stage" resetKey={active?.id ?? null} title="主工作区出现了问题" className="is-workspace-stage">
       <WorkspaceStage
         windows={stageWindows}
         activeId={stagePrimaryId}
@@ -1892,6 +1900,7 @@ export function LocalTerminalWorkspace({
           </div>
         )}
       </WorkspaceStage>
+      </RecoverableErrorBoundary>
       <NewConversationModal
         request={newConversation}
         onClose={() => setNewConversation(null)}

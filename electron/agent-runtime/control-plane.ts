@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { listenSafeLoopback } from '../shared/loopback-port.js';
 import type { MutationReceiptPort } from './delivery-ports.js';
 import {
   IDEMPOTENCY_HEADER, IDEMPOTENCY_VERSION, MUTATION_ID_HEADER, MutationGuard, MutationRefusal, validMutationId, type GuardContext,
@@ -138,12 +138,9 @@ export class AgentControlPlaneServer {
   async listen(port = 0): Promise<void> {
     if (this.server) return;
     const server = createServer((req, res) => { void this.handle(req, res); });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, '127.0.0.1', () => resolve());
-    });
+    const boundPort = await listenSafeLoopback(server, { port });
     this.server = server;
-    this.port = (server.address() as AddressInfo).port;
+    this.port = boundPort;
   }
 
   async close(): Promise<void> {

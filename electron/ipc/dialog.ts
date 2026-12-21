@@ -1,9 +1,10 @@
-import { ipcMain, dialog } from 'electron';
+import { dialog } from 'electron';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { listSubdirs } from '../dir-list.js';
 import type { IpcContext } from './context.js';
+import { createIpcGuard, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
 const MAX_PATH_LENGTH = 4096;
 
@@ -32,8 +33,17 @@ async function confirmCwdGrant(ctx: IpcContext, picked: string): Promise<string 
   return picked;
 }
 
-export function registerDialogIpc(ctx: IpcContext): void {
-  ipcMain.handle('dialog:pick-cwd', async () => {
+export interface DialogIpcOptions {
+  /** Defaults to the main window's top frame. */
+  authorize?: SenderPolicy;
+}
+
+export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {}): void {
+  const ipc = createIpcGuard(options.authorize ?? mainWindowSenderPolicy(() => {
+    const win = ctx.liveWindow();
+    return win && !win.isDestroyed() ? win.webContents.id : null;
+  }));
+  ipc.handle('dialog:pick-cwd', async () => {
     const win = ctx.liveWindow();
     if (!win) return null;
     const res = await dialog.showOpenDialog(win, {
@@ -45,7 +55,7 @@ export function registerDialogIpc(ctx: IpcContext): void {
   });
 
   // Picks a folder path to reference in chat context without changing workspace cwd or grants.
-  ipcMain.handle('dialog:pick-folder', async (_event, payload) => {
+  ipc.handle('dialog:pick-folder', async (_event, payload) => {
     const win = ctx.liveWindow();
     if (!win) return null;
     const rawPath =
@@ -68,7 +78,7 @@ export function registerDialogIpc(ctx: IpcContext): void {
   // Grant confirmation only — used by the in-app directory picker (handheld
   // mode), which browses via dialog:list-dir and then confirms here so both
   // flows end at the identical warning messagebox.
-  ipcMain.handle('dialog:confirm-cwd', async (_event, payload) => {
+  ipc.handle('dialog:confirm-cwd', async (_event, payload) => {
     const picked =
       typeof payload === 'object' && payload !== null
         ? (payload as { path?: unknown }).path
@@ -81,7 +91,7 @@ export function registerDialogIpc(ctx: IpcContext): void {
 
   // A folder dragged in from the OS file manager: it must be an existing absolute directory, and
   // adding it goes through the same grant confirmation as the picker.
-  ipcMain.handle('dialog:add-dropped-folder', async (_event, payload) => {
+  ipc.handle('dialog:add-dropped-folder', async (_event, payload) => {
     const raw =
       typeof payload === 'object' && payload !== null
         ? (payload as { path?: unknown }).path
@@ -102,7 +112,7 @@ export function registerDialogIpc(ctx: IpcContext): void {
   // Directory listing for the in-app picker: subdirectories only, sorted by
   // name; dot-prefixed entries hidden unless showHidden. A null/omitted path
   // starts at the home directory.
-  ipcMain.handle('dialog:list-dir', async (_event, payload) => {
+  ipc.handle('dialog:list-dir', async (_event, payload) => {
     const raw =
       typeof payload === 'object' && payload !== null
         ? (payload as { path?: unknown; showHidden?: unknown })

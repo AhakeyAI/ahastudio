@@ -427,6 +427,23 @@ test('shared space: comments add, list, resolve and persist', async (t) => {
   store.close();
 });
 
+test('shared space: same-millisecond comments keep insertion order regardless of id sort order', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = await openStore(t, root);
+  const ws = makeWorkstream(store, root);
+  const space = openSpace(root, store);
+  await space.writeDoc({ workstreamId: ws.id, path: 'review.md', content: Buffer.from('# Review'), mime: 'text/markdown', actor: 'u' });
+  const sameTick = 1_700_000_000_000;
+  // First comment deliberately has a lexicographically larger id than the second.
+  await store.db.addSharedComment({ workstreamId: ws.id, id: 'cmt_ffffffffffff', docPath: 'review.md', author: 'first', body: 'one', at: sameTick });
+  await store.db.addSharedComment({ workstreamId: ws.id, id: 'cmt_000000000000', docPath: 'review.md', author: 'second', body: 'two', at: sameTick });
+  assert.deepEqual((await space.listComments(ws.id, 'review.md')).map((c) => c.author), ['first', 'second']);
+  assert.deepEqual((await space.listComments(ws.id)).map((c) => c.author), ['first', 'second']);
+  space.close();
+  await store.flushDurable();
+  store.close();
+});
+
 // 4. AskUser queue -------------------------------------------------------------------------------
 
 test('AskUser queue: validation, multiple pending groups, supersede, answer/dismiss and persistence (I7)', async (t) => {

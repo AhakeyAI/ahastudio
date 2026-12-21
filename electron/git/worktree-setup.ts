@@ -2,9 +2,9 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { AppState } from '../persistence/sqlite/client.js';
 import { realpath } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { augmentedPath } from '../bin-resolve.js';
+import { findAvailableSafeLoopbackPort } from '../shared/loopback-port.js';
 import { PendingTasks } from '../shared/pending-tasks.js';
 import { z } from 'zod';
 import { killProcessTree, markProcessGroupLeader, SPAWN_AGENT_PROCESS_GROUP } from '../agent-drivers/process-tree.js';
@@ -15,16 +15,7 @@ const config = z.object({ command: setupCommand.min(1), trustedHead: z.string().
 type Prompt = (title: string, detail: string, action: string) => Promise<boolean>;
 
 async function availablePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      server.close();
-      if (!address || typeof address === 'string') reject(new Error('无法分配本地端口'));
-      else resolve(address.port);
-    });
-  });
+  return findAvailableSafeLoopbackPort();
 }
 
 // Only the native retry dialog sees command output. Never forward it to agents or logs.

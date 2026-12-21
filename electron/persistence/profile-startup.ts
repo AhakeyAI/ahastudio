@@ -6,6 +6,7 @@ import {
 } from './profile-backup.js';
 import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 import { isProfileContent, kinds, upgradeDirName, type Kind } from './sqlite/layout.js';
+import { copyRedactedLogs } from '../diagnostics/runtime-diagnostics.js';
 
 // Startup recovery (P6, plan §2.1 / §7). Everything here runs in the main process without SQLite:
 // diagnostics only read the Profile's own files (never anything else under <userData>), and nothing
@@ -255,6 +256,8 @@ export async function rollbackUpgradeAtStartup<R>(profileRoot: string, rollback:
  */
 export async function exportDiagnostics(input: {
   diagnostics: ProfileDiagnostics; error?: StartupError; destination: string; versions?: Record<string, string | undefined>;
+  /** Also copies the redacted runtime logs and crash breadcrumbs into `logs/`. */
+  runtimeLogs?: { logsDir: string; secrets?: readonly string[] };
 }): Promise<string> {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const dir = join(input.destination, `aha-profile-diagnostics-${stamp}`);
@@ -267,8 +270,17 @@ export async function exportDiagnostics(input: {
     await copyFile(source, join(dir, name), constants.COPYFILE_EXCL);
     copied.push(name);
   }
+  let runtimeLogs: Awaited<ReturnType<typeof copyRedactedLogs>> | { error: string } | null = null;
+  if (input.runtimeLogs) {
+    try {
+      runtimeLogs = await copyRedactedLogs(input.runtimeLogs.logsDir, join(dir, 'logs'), input.runtimeLogs.secrets ?? []);
+    } catch (error) {
+      runtimeLogs = { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
   await writeFile(join(dir, 'diagnostics.json'), JSON.stringify({
     diagnostics: input.diagnostics, error: input.error ?? null, versions: input.versions ?? {}, copied, note: BACKUP_SCOPE_NOTE,
+    ...(runtimeLogs ? { runtimeLogs } : {}),
   }, null, 2), { mode: 0o600, flag: 'wx' });
   return dir;
 }

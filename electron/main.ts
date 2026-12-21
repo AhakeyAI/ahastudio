@@ -1,15 +1,28 @@
-import { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
+import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { release } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AgentHookInstaller } from './agent/agent-hook-installer.js';
 import { AgentHookServer } from './agent/agent-hook-server.js';
 import { AgentStatusStore } from './agent/agent-status-store.js';
 import { registerActivityIpc } from './ipc/activity.js';
-import { stopStateIpc } from './ipc/validators.js';
+import { appWindowSenderPolicy, createIpcGuard, mainWindowSenderPolicy, stopStateIpc } from './ipc/validators.js';
+import { PERSISTENCE_FATAL_CHANNEL, registerDiagnosticsIpc, type PersistenceFatalState } from './ipc/diagnostics.js';
+import { CrashBreadcrumbs, recordCrashBreadcrumb, setCrashBreadcrumbs } from './diagnostics/crash-breadcrumbs.js';
+import { LOG_FILES, RuntimeLogger, mirrorConsole, setRuntimeLogger } from './diagnostics/runtime-logger.js';
+import { registerSecretProvider } from './diagnostics/redaction.js';
+import {
+  PhaseTracker, chooseSoftwareRendering, installProcessGuards, readGpuHealth, recordGpuCrash, requireWithinDeadline,
+  resolveQuitTimeoutMs, softwareRenderingActive, withDeadline,
+} from './diagnostics/process-guards.js';
+import { collectSection, exportRuntimeDiagnostics } from './diagnostics/runtime-diagnostics.js';
+import { createWindowRecovery } from './diagnostics/window-recovery.js';
+import { prepareWorkerGitEnvironment } from './git/worker-git.js';
+import { readUpdateAttempt } from './updater/update-attempt-store.js';
 import { registerAgentIpc } from './ipc/agent.js';
 import { registerAgentHooksIpc } from './ipc/agent-hooks.js';
 import { registerAsrIpc } from './ipc/asr.js';
@@ -104,6 +117,52 @@ mkdirSync(paths.runtime, { recursive: true, mode: 0o700 });
 localTools.configure({ configFile: paths.localTools });
 setLocalCliEnvProvider(getCliEnv);
 app.setPath('sessionData', paths.sessionData);
+
+// Logs, crash breadcrumbs and minidumps live under runtime/ (ADR-01), never in <userData> itself.
+mkdirSync(paths.logs, { recursive: true, mode: 0o700 });
+const mainLog = new RuntimeLogger({ dir: paths.logs, fileName: LOG_FILES.main });
+const rendererLog = new RuntimeLogger({ dir: paths.logs, fileName: LOG_FILES.renderer });
+const breadcrumbs = new CrashBreadcrumbs({ file: paths.breadcrumbs, process: 'main' });
+setRuntimeLogger(mainLog);
+setCrashBreadcrumbs(breadcrumbs);
+mirrorConsole(mainLog);
+registerSecretProvider(() => searchSecrets());
+const LOG_FLUSH_TIMEOUT_MS = 2_000;
+const flushLogsSync = () => {
+  mainLog.flushSync();
+  rendererLog.flushSync();
+};
+const flushLogsAsync = async () => {
+  await withDeadline(
+    Promise.allSettled([mainLog.flush(), rendererLog.flush(), breadcrumbs.flush()]),
+    LOG_FLUSH_TIMEOUT_MS,
+    () => { /* bounded best-effort flush; flushLogsSync runs right after */ },
+  );
+  flushLogsSync();
+};
+installProcessGuards({
+  processName: 'main',
+  logger: mainLog,
+  breadcrumbs,
+  exit: (code) => app.exit(code),
+  // PTYs are the only children that would outlive an abrupt exit; everything else dies with us.
+  beforeFatalExit: () => {
+    try { getPtyHost().killAll(); } catch { /* best effort */ }
+    flushLogsSync();
+  },
+});
+try {
+  mkdirSync(paths.crashDumps, { recursive: true, mode: 0o700 });
+  app.setPath('crashDumps', paths.crashDumps);
+  // Local minidumps only: nothing is uploaded anywhere.
+  crashReporter.start({ submitURL: '', uploadToServer: false, compress: true });
+} catch (error) {
+  mainLog.warn('crash-reporter', 'could not start the local crash reporter', error);
+}
+mainLog.info('app', 'starting', {
+  version: app.getVersion(), electron: process.versions.electron, platform: process.platform, release: release(), arch: process.arch,
+  packaged: app.isPackaged,
+});
 const profileRoot = paths.profile;
 let appProfile: Awaited<ReturnType<typeof openProfile>> | undefined;
 const onboarding = createOnboardingHost({
@@ -129,6 +188,51 @@ try {
   });
 } catch { /* non-fatal */ }
 
+/**
+ * A deliberate quit is not a GPU crash: drop the startup marker so the next cold start keeps
+ * hardware acceleration. Only a process that dies before the marker's timer leaves it behind.
+ */
+function clearGpuMarker(): void {
+  try { unlinkSync(paths.gpuMarker); } catch { /* ignore */ }
+}
+
+// The person chose software rendering after repeated GPU crashes; it expires so hardware
+// acceleration is retried after driver updates.
+if (softwareRenderingActive(readGpuHealth(paths.gpuHealth))) {
+  app.disableHardwareAcceleration();
+  mainLog.warn('gpu', 'hardware acceleration disabled by an earlier software-rendering choice');
+}
+
+let gpuPromptShown = false;
+app.on('child-process-gone', (_event, details) => {
+  const expected = details.reason === 'clean-exit' || quitting;
+  const detail = { type: details.type, reason: details.reason, exitCode: details.exitCode, name: details.name, serviceName: details.serviceName, quitting };
+  if (expected) mainLog.info('child-process', `${details.type} exited`, detail);
+  else mainLog.error('child-process', `${details.type} process gone: ${details.reason}`, detail);
+  recordCrashBreadcrumb({ kind: 'child-process-gone', severity: expected ? 'info' : 'error', message: `${details.type}: ${details.reason}`, detail });
+  if (details.type !== 'GPU' || expected) return;
+  const { repeated } = recordGpuCrash(paths.gpuHealth);
+  if (repeated && !gpuPromptShown) {
+    gpuPromptShown = true;
+    void offerSoftwareRendering().catch(error => mainLog.warn('gpu', 'software-rendering prompt failed', error));
+  }
+});
+
+async function offerSoftwareRendering(): Promise<void> {
+  const options: MessageBoxOptions = {
+    type: 'warning', title: 'AhaStudio', message: '图形进程多次异常退出',
+    detail: '显卡驱动或硬件加速可能不稳定。以软件渲染重启通常可以恢复正常显示，7 天后会自动重新尝试硬件加速。',
+    buttons: ['以软件渲染重启', '暂不'], defaultId: 0, cancelId: 1, noLink: true,
+  };
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const { response } = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+  mainLog.info('gpu', 'software-rendering prompt answered', { accepted: response === 0 });
+  if (response !== 0 || quitting) return;
+  chooseSoftwareRendering(paths.gpuHealth);
+  app.relaunch();
+  app.quit();
+}
+
 let mainWindow: BrowserWindow | null = null;
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
@@ -146,6 +250,10 @@ let initializationFailure: StartupError | undefined;
 let quitting = false;
 let drained = false;
 let installingUpdate = false;
+let persistenceFatal: PersistenceFatalState | null = null;
+/** Late-bound summary probes for the runtime diagnostics bundle (filled once services exist). */
+const runtimeProbes: { updater?: () => unknown } = {};
+const shutdownPhases = new PhaseTracker();
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -232,6 +340,8 @@ function createWindow(): void {
     title: 'AhaStudio',
     backgroundColor: canvasColor(nativeTheme.shouldUseDarkColors),
     ...mainWindowChromeOptions(process.platform),
+    // E2E only, never in a packaged app: UI tests keep the window hidden so they do not take desktop focus.
+    ...(!app.isPackaged && process.env.AHA_E2E_HIDE_WINDOW === '1' ? { show: false } : {}),
     webPreferences: {
       preload: PRELOAD_PATH,
       contextIsolation: true,
@@ -241,6 +351,7 @@ function createWindow(): void {
   });
 
   installSecurityGuards(win);
+  installWindowRecovery(win);
   mainWindow = win;
   windowControls?.attach(win);
 
@@ -261,6 +372,114 @@ function createWindow(): void {
   } else {
     void win.loadURL('app://bundle/index.html');
   }
+}
+
+const MAIN_WINDOW_URL = DEV_SERVER_URL ?? 'app://bundle/index.html';
+
+/** Reload / prompt policy for a gone renderer, a hang or a failed main-frame load of the main window. */
+function installWindowRecovery(win: BrowserWindow): void {
+  const contents = win.webContents;
+  const recovery = createWindowRecovery({
+    name: 'main-window',
+    logger: mainLog,
+    breadcrumb: (input, options) => recordCrashBreadcrumb(input, options),
+    reload: () => {
+      if (win.isDestroyed()) return;
+      win.loadURL(MAIN_WINDOW_URL).catch(error => mainLog.warn('main-window', 'reload failed', error));
+    },
+    ask: async (reason) => {
+      const options: MessageBoxOptions = {
+        type: 'error', title: 'AhaStudio', message: '界面多次出现异常',
+        detail: `主窗口在短时间内多次异常（${reason}）。正在运行的 Agent 与终端不受影响。\n你可以重新加载界面，先导出诊断包，或退出应用。`,
+        buttons: ['重新加载', '导出诊断包', '退出'], defaultId: 0, cancelId: 0, noLink: true,
+      };
+      const { response } = win.isDestroyed() ? await dialog.showMessageBox(options) : await dialog.showMessageBox(win, options);
+      return response === 1 ? 'export' : response === 2 ? 'quit' : 'reload';
+    },
+    exportDiagnostics: async () => { await exportRuntimeBundleInteractive(win.isDestroyed() ? null : win); },
+    quit: () => app.quit(),
+    isQuitting: () => quitting || win.isDestroyed(),
+  });
+  const onGone = (_event: Electron.Event, details: Electron.RenderProcessGoneDetails) => recovery.renderProcessGone(details);
+  const onFailLoad = (_event: Electron.Event, code: number, description: string, url: string, isMainFrame: boolean) =>
+    recovery.didFailLoad(code, description, url, isMainFrame);
+  const onUnresponsive = () => recovery.unresponsive();
+  const onResponsive = () => recovery.responsive();
+  contents.on('render-process-gone', onGone);
+  contents.on('did-fail-load', onFailLoad);
+  win.on('unresponsive', onUnresponsive);
+  win.on('responsive', onResponsive);
+  win.once('closed', () => {
+    recovery.dispose();
+    try {
+      contents.removeListener('render-process-gone', onGone);
+      contents.removeListener('did-fail-load', onFailLoad);
+    } catch { /* contents already gone */ }
+  });
+}
+
+async function terminalDaemonStatus() {
+  try {
+    const raw = JSON.parse(await readFile(join(paths.terminalDaemon, 'daemon.json'), 'utf8')) as {
+      pid?: unknown; startedAt?: unknown; protocolVersion?: unknown; instanceId?: unknown;
+    };
+    const pid = typeof raw.pid === 'number' ? raw.pid : null;
+    let running = false;
+    if (pid !== null) {
+      try { process.kill(pid, 0); running = true; } catch (error) { running = (error as NodeJS.ErrnoException).code === 'EPERM'; }
+    }
+    return { running, pid, startedAt: raw.startedAt ?? null, protocolVersion: raw.protocolVersion ?? null, instanceId: raw.instanceId ?? null };
+  } catch (error) {
+    return { running: false, descriptor: (error as NodeJS.ErrnoException).code ?? 'unreadable' };
+  }
+}
+
+/** Facts for `summary.json`; every probe is bounded so a hung service cannot block the export. */
+async function buildRuntimeSummary(): Promise<Record<string, unknown>> {
+  const profile = appProfile;
+  const [profileDiagnostics, sqlite, terminalDaemon, localCliTools, updater] = await Promise.all([
+    collectSection(() => diagnoseProfile(profileRoot, paths.backups)),
+    collectSection(async () => (profile
+      ? { open: true, readOnly: profile.readOnly, probe: await profile.probe(), fatal: persistenceFatal }
+      : { open: false, fatal: persistenceFatal })),
+    collectSection(terminalDaemonStatus),
+    collectSection(() => localTools.list()),
+    collectSection(() => ({ state: runtimeProbes.updater?.() ?? null, lastAttempt: readUpdateAttempt(paths.updateState) })),
+  ]);
+  return {
+    app: { name: APP_NAME, version: app.getVersion(), packaged: app.isPackaged, uptimeSec: Math.round(process.uptime()) },
+    versions: { electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, v8: process.versions.v8 },
+    os: { platform: process.platform, release: release(), arch: process.arch, locale: app.getLocale() },
+    gpu: { health: readGpuHealth(paths.gpuHealth), featureStatus: await collectSection(() => app.getGPUFeatureStatus()) },
+    diagnoseProfile: profileDiagnostics,
+    sqlite,
+    terminalDaemon,
+    localCliTools,
+    updater,
+    shutdown: quitting ? shutdownPhases.snapshot() : null,
+  };
+}
+
+async function exportRuntimeBundle(destination: string) {
+  await Promise.allSettled([mainLog.flush(), rendererLog.flush(), breadcrumbs.flush()]);
+  const result = await exportRuntimeDiagnostics({
+    destination,
+    logsDir: paths.logs,
+    crashDumpsDir: paths.crashDumps,
+    summary: await buildRuntimeSummary(),
+  });
+  mainLog.info('diagnostics', 'runtime bundle exported', { logs: result.logs.length, skipped: result.skipped.length, crashDumps: result.crashDumps });
+  return result;
+}
+
+/** Asks for a folder, writes the redacted bundle and reveals it; null when cancelled. */
+async function exportRuntimeBundleInteractive(parent: BrowserWindow | null): Promise<{ dir: string } | null> {
+  const options: Electron.OpenDialogOptions = { title: '选择诊断包导出位置', properties: ['openDirectory', 'createDirectory'] };
+  const picked = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options);
+  if (picked.canceled || !picked.filePaths[0]) return null;
+  const result = await exportRuntimeBundle(picked.filePaths[0]);
+  shell.showItemInFolder(result.summaryFile);
+  return { dir: result.dir };
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -299,8 +518,10 @@ async function exportStartupDiagnostics(diagnostics: ProfileDiagnostics, error?:
   const picked = await dialog.showOpenDialog({ title: '选择导出位置', properties: ['openDirectory', 'createDirectory'] });
   if (picked.canceled || !picked.filePaths[0]) return;
   try {
+    await Promise.allSettled([mainLog.flush(), rendererLog.flush(), breadcrumbs.flush()]);
     const dir = await exportDiagnostics({ diagnostics, error, destination: picked.filePaths[0],
-      versions: { app: app.getVersion(), electron: process.versions.electron, node: process.versions.node } });
+      versions: { app: app.getVersion(), electron: process.versions.electron, node: process.versions.node },
+      runtimeLogs: { logsDir: paths.logs } });
     shell.showItemInFolder(join(dir, 'diagnostics.json'));
   } catch (err) {
     dialog.showErrorBox('导出失败', err instanceof Error ? err.message : String(err));
@@ -430,6 +651,15 @@ async function startApp() {
   }
   const { profile } = started;
   appProfile = profile;
+  profile.onFatalFailure((error) => {
+    const code = String((error as { code?: unknown }).code ?? 'UNKNOWN');
+    persistenceFatal = { at: Date.now(), code, message: error.message };
+    recordCrashBreadcrumb({ kind: 'persistence-fatal', severity: 'fatal', message: `${code}: ${error.message}`, detail: error }, { sync: true });
+    mainLog.fatalSync('persistence', 'Profile storage worker failed; later writes will fail until restart', error);
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send(PERSISTENCE_FATAL_CHANNEL, persistenceFatal);
+    }
+  });
   if (quitting) return;
   const db = profile.appState;
   const memoryRoot = paths.memory;
@@ -567,6 +797,14 @@ async function startApp() {
   // U2: one loopback control-plane endpoint, one token table and one MCP server for every agent.
   const controlPlane = new AgentControlPlaneServer();
   const agentTokens = new AgentTokenTable();
+  registerSecretProvider(() => agentTokens.redactionSecrets());
+  // Probes Git off the main thread before a sub-agent launch, so the synchronous fallback in
+  // workerGitEnvironment only ever sees a warm cache.
+  const prepareAgentLaunch = ({ cwd }: { cliId: string; cwd: string }) => prepareWorkerGitEnvironment(cwd, paths.runtime)
+    .then(() => undefined, (error: unknown) => {
+      mainLog.warn('worker-git', 'Git environment probe failed before an agent launch', error);
+      throw error;
+    });
   const { MEMORY_READ, MEMORY_WRITE_TOOLS, createBrainMcp, withBrainApproval } = await import('./project-brain-mcp.js');
   const { createSwarmDriverLauncher } = await import('./swarm/swarm-drivers.js');
   const { SWARM_TOOL_NAMES } = await import('./swarm/swarm-permissions.js');
@@ -646,9 +884,9 @@ async function startApp() {
   const brainPrompt: import('./agent-runtime/brain-prompt.js').BrainPromptLoader = request => brain.prompt(request);
   // Auto memory (Orca-style MEMORY.md): written at once by agents and the person, undone from History.
   const memoryEnabled = () => swarmSettings().autoMemoryEnabled !== false;
-  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }] = await Promise.all([
+  const [{ AutoMemory, USER_MEMORY_KEY }, { MemoryProjects }, { MemorySessionSync }, { MemoryTurnEnd }, { buildMemoryProtocol }] = await Promise.all([
     import('./project-brain/auto-memory.js'), import('./project-brain/memory-projects.js'), import('./project-brain/memory-session-sync.js'),
-    import('./project-brain/memory-turn-end.js'),
+    import('./project-brain/memory-turn-end.js'), import('./agent-runtime/brain-prompt.js'),
   ]);
   let memoryTurnSince: (key: string) => number | null = () => null;
   const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets(), turnSince: (key) => memoryTurnSince(key) });
@@ -731,6 +969,7 @@ async function startApp() {
       ? workstreamSessions.prepare(sessionId, signal)
       : { ready: false, reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode }), { propose: true }),
+    prepareLaunch: prepareAgentLaunch,
     availableClis: swarmAvailableClis,
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
@@ -812,6 +1051,7 @@ async function startApp() {
     outbox: deliveryLedger.outbox(),
     store: swarmStore,
     launchDriver: withBrainApproval(createSwarmDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode })),
+    prepareLaunch: prepareAgentLaunch,
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
@@ -841,9 +1081,11 @@ async function startApp() {
       return turn?.origin === 'person' ? turn.prompt : undefined;
     },
     noted: (sessionId, note) => agentSessions.noteMemoryUpdate(sessionId, note),
+    subAgentNoted: (session, note) => { if (session.agentId) workstreamService?.noteAgentMemoryUpdate(session.agentId, note); },
     changed: (key) => notifyMemoryChanged(key),
   }, workstreamService ?? undefined);
   brainPrompt.correction = brain.prompt.correction;
+  brainPrompt.recall = brain.prompt.recall;
   brainPrompt.reset = brain.prompt.reset;
   brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
@@ -894,8 +1136,8 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      // Memory is optional: a missing tool never blocks a plain conversation.
-      requiredTool: null, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      // Memory is optional: a missing tool never blocks a plain conversation, but warm it briefly before Turn 1.
+      requiredTool: null, warmTool: MEMORY_READ, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -916,8 +1158,8 @@ async function startApp() {
           return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (brainMcp) {
-          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
-          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets, optional: true } });
+          const { serverPath, env: mcpEnv, requiredTool, warmTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, warmTool, approvedTools, secrets, optional: true } });
         }
         return launchCodexPilot({ cwd, events, ...userEnv });
       },
@@ -933,8 +1175,8 @@ async function startApp() {
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         if (options?.brainMcp) {
-          const { command, args, env, requiredTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
-          return { command, args, env, requiredTool, approvedTools, secrets };
+          const { command, args, env, requiredTool, warmTool, approvedTools, secrets } = brainOnlyMcp(sessionId);
+          return { command, args, env, requiredTool, warmTool, approvedTools, secrets };
         }
         throw new Error('协调 MCP 只能挂载到 Swarm 或 Workstream 会话');
       },
@@ -979,6 +1221,7 @@ async function startApp() {
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
+          memoryEnabled: memoryEnabled(),
         });
       },
     } : {}),
@@ -988,6 +1231,7 @@ async function startApp() {
     swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
     brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
+    brainInstructions: () => buildMemoryProtocol('direct'),
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1225,7 +1469,11 @@ async function startApp() {
   workstreamSessionSync.onSessionsChanged(agentSessions.list());
   await workstreamStore.flushDurable();
   await deliveryReady;
-  if (swarmEndpointReady) workstreamService.runner.resumePendingMessages();
+  if (swarmEndpointReady) {
+    const preparing = workstreamService.resumeWorkspacePreparation();
+    if (preparing) console.info(`[workstream] resuming ${preparing} sub-agent worktree(s) left unfinished`);
+    workstreamService.runner.resumePendingMessages();
+  }
   const { CodexCatalog } = await import('./orchestration/codex-catalog.js');
   const noSessionEvents = {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onExit: () => {},
@@ -1263,7 +1511,7 @@ async function startApp() {
   agentSessionsIpcRef = agentSessionsIpc;
   const [
     { registerBrainIpc }, { TidyUpRunner }, { tidyUpChats }, { runToollessTurn, tidyUpCli }, { DEFAULT_MEMORY_TIDY_UP },
-    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose }, { MemorySalvage }, { hostOwnerNames },
+    { MemoryWatcher }, { MemoryJournal }, { workstreamTaskClose, swarmSessionClose, askUserTidySupplements }, { MemorySalvage }, { hostOwnerNames },
   ] = await Promise.all([
     import('./ipc/project-brain.js'),
     import('./project-brain/tidy-up-runner.js'),
@@ -1374,6 +1622,21 @@ async function startApp() {
     setting: tidyUpSetting,
     chats: (key, since) => tidyUpChats({
       sessions: () => agentSessions.list(), timeline: (id) => agentSessions.timeline(id), bind: (cwd) => memoryProjects.bind(cwd, false),
+      supplements: async (projectKey, fromMs) => {
+        if (!workstreamStore) return [];
+        const extras: import('./project-brain/tidy-up-chats.js').TidyUpSupplement[] = [];
+        for (const ws of workstreamStore.listWorkstreams()) {
+          if (ws.status === 'archived') continue;
+          let matches = false;
+          for (const repo of ws.repos) {
+            if (await memoryProjects.bind(repo.rootPath, false).catch(() => null) === projectKey) { matches = true; break; }
+          }
+          if (!matches) continue;
+          const page = await workstreamStore.askPage(ws.id, { status: 'answered', limit: 50 }).catch(() => null);
+          if (page?.items.length) extras.push(...askUserTidySupplements(ws, page.items, fromMs));
+        }
+        return extras;
+      },
     }, key, since),
     run: async (prompt, signal) => {
       const cli = tidyUpCli(swarmSettings().memoryTidyUp?.cli);
@@ -1508,22 +1771,26 @@ async function startApp() {
       workstream: { service: workstreamService, store: workstreamStore },
       endpoint: controlPlane,
     });
+    shutdownPhases.enter('stop-agents-and-sessions');
     return Promise.allSettled([sessions, platform, codexCatalog.dispose(), tidyStopped, ...Array.from(accountCatalogs, catalog => catalog.dispose())]).then(async results => {
       const shutdownErrors: unknown[] = [];
       for (const result of results) if (result.status === 'rejected') shutdownErrors.push(result.reason);
       // Every timeline producer has stopped: hand over buffered output tails, then drain history.
       workstreamService?.flushTimelineHistory();
       swarmService.flushTimelineHistory();
+      shutdownPhases.enter('close-timeline-journal');
       try {
         await timelineJournal.close();
       } catch (error) {
         shutdownErrors.push(error);
       }
+      shutdownPhases.enter('settle-pending-writes');
       const writes = await Promise.allSettled([
         workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped,
         memoryJournal.settled(), memorySalvage.settled(),
       ]);
       for (const result of writes) if (result.status === 'rejected') shutdownErrors.push(result.reason);
+      shutdownPhases.enter('settle-memory-history');
       await autoMemory.record.historySettled();
       for (const error of shutdownErrors) console.warn('[shutdown]', error);
       if (installingUpdate && shutdownErrors.length) throw new AggregateError(shutdownErrors, '部分运行任务或数据未能正常关闭');
@@ -1546,10 +1813,22 @@ async function startApp() {
     if (win === ipcCtx.liveWindow()) notifyGitRefresh(ipcCtx);
   });
   registerWorkspaceFsIpc(ipcCtx);
-  registerDialogIpc(ipcCtx);
-  registerAsrIpc();
+  const mainWindowId = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null);
+  registerDialogIpc(ipcCtx, { authorize: mainWindowSenderPolicy(mainWindowId) });
+  registerAsrIpc(createIpcGuard(mainWindowSenderPolicy(mainWindowId)));
   const isAppWindowSender = (id: number) =>
     id === settingsWindowSenderId() || (!!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id);
+  const appWindowPolicy = appWindowSenderPolicy(isAppWindowSender);
+  registerDiagnosticsIpc({
+    authorize: appWindowPolicy,
+    rendererLog,
+    logsDir: paths.logs,
+    persistenceState: () => persistenceFatal,
+    exportBundle: async (event) => {
+      const parent = BrowserWindow.fromWebContents(event.sender);
+      return exportRuntimeBundleInteractive(parent && !parent.isDestroyed() ? parent : null);
+    },
+  });
 
   const inspectUpdaterBusyWork = () => collectBusyWork({
     agentSessions: () => agentSessions.list(),
@@ -1610,20 +1889,45 @@ async function startApp() {
       installingUpdate = true;
       quitting = true;
       platformReady = false;
+      const timeoutMs = resolveQuitTimeoutMs();
+      mainLog.info('shutdown', 'closing the runtime for an update install', { timeoutMs });
       try {
-        await shutdownApp();
+        // A hung child process or SQLite close aborts the handoff: the installer must never run
+        // while the Profile is not confirmed closed. The updater then restarts the original version.
+        await requireWithinDeadline(drainApp(), timeoutMs, {
+          phase: () => shutdownPhases.snapshot().current,
+          onTimeout: () => {
+            const phases = shutdownPhases.snapshot();
+            recordCrashBreadcrumb({
+              kind: 'quit-timeout', severity: 'error',
+              message: `update shutdown exceeded ${timeoutMs}ms in phase ${phases.current}`,
+              detail: { ...phases, installingUpdate: true },
+            }, { sync: true });
+            mainLog.fatalSync('shutdown', 'update shutdown deadline exceeded; aborting the install handoff', {
+              timeoutMs, installingUpdate: true, ...phases,
+            });
+          },
+        });
+        await offerInitializationRecovery();
+        mainLog.info('shutdown', 'drained', { ...shutdownPhases.snapshot(), installingUpdate: true });
       } finally {
-        await cleanupLowLevelResources();
+        await withDeadline(cleanupLowLevelResources(), FORCED_CLEANUP_MS, () => {
+          mainLog.fatalSync('shutdown', 'low-level cleanup timed out', { installingUpdate: true });
+        });
         closeSettingsWindow();
         drained = true;
+        clearGpuMarker();
+        await flushLogsAsync();
       }
     },
     onQuitAndInstallFailed: () => {
       if (!installingUpdate) return;
+      flushLogsSync();
       try { app.relaunch(); } finally { app.exit(0); }
     },
   });
 
+  runtimeProbes.updater = () => appUpdater.getSnapshot();
   const offUpdaterSessions = agentSessions.onSessionsChanged(() => appUpdater.notifyActivityChanged());
   const offUpdaterWorkstream = workstreamStore.onChanged(() => appUpdater.notifyActivityChanged());
   const offUpdaterPtyExit = shellPtyCtrl.onPtyExit(() => appUpdater.notifyActivityChanged());
@@ -1646,7 +1950,7 @@ async function startApp() {
   registerSettingsIpc({
     isPersonSender: isAppWindowSender,
   });
-  registerSettingsWindowIpc();
+  registerSettingsWindowIpc({ authorize: appWindowPolicy });
   registerOnboardingIpc({
     host: onboarding,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
@@ -1670,10 +1974,11 @@ async function startApp() {
       };
     },
   }).dispose;
-  registerDesktopIpc();
+  registerDesktopIpc({ authorize: appWindowPolicy });
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     bootstrapDir: () => paths.bootstrap,
+    authorize: appWindowPolicy,
   });
   // The renderer draws the Windows/Linux titlebar; the native File/Edit/View bar must not reappear
   // (Alt) or steal terminal keys. macOS keeps its standard app menu for Cmd+C/V/X/A/Z/Q.
@@ -1712,14 +2017,20 @@ void app.whenReady().then(() => {
   });
 });
 
-async function shutdownApp() {
+/** Stops services and closes the Profile. Each step names its phase so a timed-out quit can say where it hung. */
+async function drainApp() {
   // Fence admission synchronously, before waiting for startup or any producer to stop.
+  shutdownPhases.enter('fence-state-ipc');
   const accepted = stopStateIpc();
   try {
+    shutdownPhases.enter('await-startup');
     await startup;
+    shutdownPhases.enter('drain-state-ipc');
     await accepted;
+    shutdownPhases.enter('dispose-orchestration-ipc');
     let disposeError: unknown;
     try { disposeOrchestration?.(); } catch (error) { disposeError = error; console.warn('[shutdown]', error); }
+    shutdownPhases.enter('stop-platform');
     await stopPlatform?.().catch(error => {
       if (installingUpdate) throw error;
       console.warn('[shutdown] platform', error);
@@ -1727,8 +2038,13 @@ async function shutdownApp() {
     if (installingUpdate && disposeError) throw disposeError;
   } finally {
     // Also covers quit during openProfile, partial startup and failed initialization.
+    shutdownPhases.enter('close-profile');
     await appProfile?.close();
   }
+  shutdownPhases.enter('drained');
+}
+
+async function offerInitializationRecovery() {
   // Never run startApp twice in one process: protocol, IPC and service registration
   // may already have happened. Only offer a directory switch after confirmed close.
   if (initializationFailure) {
@@ -1773,22 +2089,65 @@ async function cleanupLowLevelResources() {
   } catch { /* ignore */ }
 }
 
+/** Best-effort cleanup after a timed-out drain; bounded so it cannot hold the exit either. */
+const FORCED_CLEANUP_MS = 3_000;
+
+async function quitAfterDrain(): Promise<void> {
+  const timeoutMs = resolveQuitTimeoutMs();
+  mainLog.info('shutdown', 'quit requested', { timeoutMs });
+  const outcome = await withDeadline(drainApp(), timeoutMs, () => {
+    const phases = shutdownPhases.snapshot();
+    recordCrashBreadcrumb({
+      kind: 'quit-timeout', severity: 'error',
+      message: `shutdown exceeded ${timeoutMs}ms in phase ${phases.current}`, detail: phases,
+    }, { sync: true });
+    mainLog.fatalSync('shutdown', 'quit deadline exceeded; forcing exit', { timeoutMs, ...phases });
+  });
+  if (outcome.timedOut) {
+    await withDeadline(cleanupLowLevelResources(), FORCED_CLEANUP_MS, () => {
+      mainLog.fatalSync('shutdown', 'low-level cleanup also timed out');
+    });
+    clearGpuMarker();
+    flushLogsSync();
+    drained = true;
+    app.exit(0);
+    return;
+  }
+  try {
+    if ('error' in outcome) throw outcome.error;
+    await offerInitializationRecovery();
+  } catch (error) {
+    console.warn('[shutdown]', error);
+    if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
+  }
+  mainLog.info('shutdown', 'drained', shutdownPhases.snapshot());
+  await flushLogsAsync();
+  drained = true;
+  app.quit();
+}
+
 app.on('before-quit', (event) => {
   if (!drained) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
     platformReady = false;
-    void shutdownApp().catch(error => {
-      console.warn('[shutdown]', error);
-      if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
-    }).finally(() => {
+    void quitAfterDrain().catch((error) => {
+      // Never strand the process half-stopped.
+      mainLog.fatalSync('shutdown', 'quit sequence failed', error);
+      clearGpuMarker();
+      flushLogsSync();
       drained = true;
-      app.quit();
+      app.exit(0);
     });
     return;
   }
   void cleanupLowLevelResources();
+});
+
+app.on('will-quit', () => {
+  clearGpuMarker();
+  flushLogsSync();
 });
 
 app.on('window-all-closed', () => {

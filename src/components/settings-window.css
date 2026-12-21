@@ -742,11 +742,43 @@
 }
 
 /* ---------- App name and version (bottom of the settings nav) ---------- */
+.settings-app-info-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: auto;
+}
+
+.settings-app-info-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-nav .settings-app-info-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  color: var(--text-muted);
+  font-size: var(--fs-meta, 12px);
+}
+
+.settings-nav .settings-app-info-action:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.settings-nav .settings-app-info-action:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .settings-app-info {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: auto;
   padding: 12px 12px 0;
   color: var(--text-muted);
   font-size: var(--fs-meta, 12px);
@@ -801,8 +833,23 @@
 }
 
 @media (max-width: 640px) {
-  .settings-app-info {
+  .settings-app-info-block {
+    flex-direction: row;
+    align-items: center;
     margin: 0 0 0 auto;
+  }
+
+  .settings-app-info-actions {
+    flex-direction: row;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .settings-nav .settings-app-info-action span {
+    display: none;
+  }
+
+  .settings-app-info {
     padding: 0 0 0 8px;
     white-space: nowrap;
   }
