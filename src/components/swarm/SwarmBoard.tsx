@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
+import { SelectBox } from '../ui';
 import { FileText, ListFilter, ListTodo, Search, Send, ServerCog, User, X } from 'lucide-react';
 import type { SwarmDetail } from '../../lib/swarm-client';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
@@ -419,20 +420,20 @@ function WorkstreamUnifiedBoard({
       </div>
       {filtersOpen && (
         <div className="swarm-board-filters">
-          <select value={filter.taskId ?? ''} onChange={(e) => setFilter((f) => ({ ...f, taskId: e.target.value || null }))} aria-label="Filter by task">
+          <SelectBox value={filter.taskId ?? ''} onChange={(e) => setFilter((f) => ({ ...f, taskId: e.target.value || null }))} aria-label="Filter by task">
             <option value="">All tasks</option>
             {ws.tasks.map((t) => <option key={t.id} value={t.id}>{t.id} · {t.title.slice(0, 20)}</option>)}
-          </select>
-          <select value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="Channel">
+          </SelectBox>
+          <SelectBox value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="Channel">
             <option value="">All channels</option>
             {channels.map((c) => <option key={c} value={c}>#{c}</option>)}
-          </select>
-          <select value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="Member">
+          </SelectBox>
+          <SelectBox value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="Member">
             <option value="">All members</option>
             {memberHandles.map((name) => (
               <option key={name} value={name}>{name === 'host' ? 'Host' : name === 'user' ? 'You' : `@${name}`}</option>
             ))}
-          </select>
+          </SelectBox>
           {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_UNIFIED_BOARD_FILTER)}>Clear</button>}
         </div>
       )}
@@ -483,9 +484,9 @@ function WorkstreamUnifiedBoard({
         />
         <div className="swarm-board-composer-row">
           {activeSwarm && swarmChannels.length > 0 && (
-            <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="Post channel">
+            <SelectBox value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="Post channel">
               {swarmChannels.map((c) => <option key={c} value={c}>#{c}</option>)}
-            </select>
+            </SelectBox>
           )}
           <div className="swarm-mention-chips">
             {activeSwarm
@@ -620,17 +621,17 @@ function S2SwarmBoard({
       </div>
       {filtersOpen && (
         <div className="swarm-board-filters">
-          <select value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="频道">
+          <SelectBox value={filter.channel ?? ''} onChange={(e) => setFilter((f) => ({ ...f, channel: e.target.value || null }))} aria-label="频道">
             <option value="">全部频道</option>
             {channels.map((c) => <option key={c} value={c}>#{c}</option>)}
-          </select>
-          <select value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="成员">
+          </SelectBox>
+          <SelectBox value={filter.member ?? ''} onChange={(e) => setFilter((f) => ({ ...f, member: e.target.value || null }))} aria-label="成员">
             <option value="">全部成员</option>
             <option value="coordinator">@coordinator</option>
             <option value="host">宿主</option>
             <option value="user">你</option>
             {team.map((m) => <option key={m.id} value={m.name}>@{m.name}</option>)}
-          </select>
+          </SelectBox>
           {filtered && <button type="button" className="swarm-link" onClick={() => setFilter(EMPTY_FILTER)}>清除</button>}
         </div>
       )}
@@ -665,9 +666,9 @@ function S2SwarmBoard({
           onKeyDown={onKeyDown}
         />
         <div className="swarm-board-composer-row">
-          <select value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
+          <SelectBox value={effectiveChannel} onChange={(e) => setChannel(e.target.value)} aria-label="发帖频道">
             {channels.map((c) => <option key={c} value={c}>#{c}</option>)}
-          </select>
+          </SelectBox>
           <div className="swarm-mention-chips">
             {[{ name: 'coordinator' }, ...team.filter((m) => m.state !== 'killed')].slice(0, 8).map((m) => (
               <button key={m.name} type="button" onClick={() => setDraft((d) => `${d}${d && !d.endsWith(' ') ? ' ' : ''}@${m.name} `)}>@{m.name}</button>

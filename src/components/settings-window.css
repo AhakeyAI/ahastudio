@@ -1840,7 +1840,7 @@
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 140ms ease;
+  transition: width var(--dur-base) var(--ease-standard);
 }
 
 .app-update-error-box {

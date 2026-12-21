@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SelectBox } from '../ui';
 import {
   Check,
   Code2,
@@ -450,7 +451,7 @@ export function WorkstreamDocsTab({
                   <div className="ws-docs-diff-wrap">
                     <div className="ws-docs-diff-bar">
                       <span>Compare with version:</span>
-                      <select
+                      <SelectBox
                         aria-label="Choose a previous version"
                         value={diffLines.baseVersion}
                         onChange={(e) => setDiffBaseVersion(Number(e.target.value))}
@@ -458,7 +459,7 @@ export function WorkstreamDocsTab({
                         {loaded.versions!.map((v) => (
                           <option key={v.version} value={v.version}>v{v.version} → current v{loaded.doc.version}</option>
                         ))}
-                      </select>
+                      </SelectBox>
                     </div>
                     <pre className="swarm-diff-body ws-docs-diff-pre">
                       {diffLines.lines.map((line, i) => (

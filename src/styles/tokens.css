@@ -209,11 +209,14 @@
   --ease-spring-soft: cubic-bezier(0.34, 1.36, 0.64, 1); /* thumbs, sliders, check marks (transform only) */
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);       /* panels and indicators travelling between two places */
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);             /* leaving: accelerate away */
-  /* ---- Motion: durations ---- */
-  --dur-micro: 100ms;   /* press, icon swap */
-  --dur-fast: 120ms;    /* hover, focus, exits */
-  --dur-base: 200ms;    /* popovers, switches, disclosure */
-  --dur-panel: 280ms;   /* dialogs, side panels, view changes */
+  /* ---- Motion: durations. Exactly three steps; the role names below alias them. ---- */
+  --dur-1: 100ms;   /* press, hover, focus, icon swap, exits */
+  --dur-2: 180ms;   /* popovers, menus, switches, disclosure */
+  --dur-3: 240ms;   /* dialogs, side panels, view changes */
+  --dur-micro: var(--dur-1);
+  --dur-fast: var(--dur-1);
+  --dur-base: var(--dur-2);
+  --dur-panel: var(--dur-3);
   --loading-reveal-delay: 200ms;
   /* ---- Motion: amounts ---- */
   --press-scale: 0.97;
@@ -242,7 +245,7 @@
   --shadow-card: var(--shadow-xs);
   --shadow-soft: var(--shadow-xs);
   --shadow-lg: var(--shadow-floating);
-  --transition: 180ms var(--ease-standard);
+  --transition: var(--dur-2) var(--ease-standard);
   --bg-app: var(--bg-canvas);
   --bg-stage: var(--bg-surface);
   --bg-tile: var(--bg-surface);

@@ -4,7 +4,7 @@
 .memory-receipt-head { display: inline-flex; align-items: flex-start; gap: 4px; max-width: 100%; padding: 2px 2px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .memory-receipt-head:hover { color: var(--asv-ink, var(--workspace-ink-strong)); }
 .memory-receipt-head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.memory-receipt-chevron { flex-shrink: 0; margin-top: 3px; transition: transform 150ms; }
+.memory-receipt-chevron { flex-shrink: 0; margin-top: 3px; transition: transform var(--dur-base) var(--ease-standard); }
 .memory-receipt-chevron.is-open { transform: rotate(90deg); }
 .memory-receipt-body { margin-top: 4px; padding: 2px 0 2px 12px; border-left: 2px solid var(--asv-line, var(--workspace-line)); display: flex; flex-direction: column; gap: 6px; color: var(--asv-ink, var(--workspace-ink)); overflow-wrap: anywhere; }
 .memory-receipt-body p { margin: 0; line-height: 1.5; }

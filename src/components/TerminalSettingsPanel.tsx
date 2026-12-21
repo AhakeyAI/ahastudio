@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { SelectBox } from './ui';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 
 export function TerminalSettingsPanel() {
@@ -19,7 +20,7 @@ export function TerminalSettingsPanel() {
             <h3>终端字号</h3>
             <p>立即应用到已打开的终端，底部快捷控制与此设置保持同步。</p>
           </div>
-          <select
+          <SelectBox
             id="terminal-font-size"
             className="settings-select"
             value={fontSize}
@@ -28,7 +29,7 @@ export function TerminalSettingsPanel() {
             {Array.from({ length: 15 }, (_, index) => index + 10).map((size) => (
               <option key={size} value={size}>{size}px</option>
             ))}
-          </select>
+          </SelectBox>
         </label>
         <div className={`settings-terminal-preview is-${appearance}`} style={{ fontSize }}>
           <div><span className="is-green">➜</span> workspace <span className="is-blue">git:(master)</span></div>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { SelectBox } from './ui';
 import type { CodexRuntimeReport, RuntimeState } from '../../electron/orchestration/codex-runtime-types';
 import type { AgentSessionInfo } from '../types';
 
@@ -110,7 +111,7 @@ export function CodexRuntimePanel({
         {!sessionId && codexSessions.length > 0 && (
           <label className="settings-field settings-runtime-target">
             <span>检查与重载目标</span>
-            <select
+            <SelectBox
               className="settings-select"
               value={selectedSessionId}
               disabled={busy}
@@ -134,7 +135,7 @@ export function CodexRuntimePanel({
                 );
               })}
               <option value="">当前项目默认目录</option>
-            </select>
+            </SelectBox>
           </label>
         )}
 

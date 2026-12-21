@@ -210,7 +210,7 @@
 .swarm-board-tools { display: flex; align-items: center; gap: 6px; }
 .swarm-board-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .swarm-board-list { flex: 1; min-height: 0; overflow: auto; margin: 8px -14px 0; padding: 0 14px 10px; }
-.swarm-post { display: flex; gap: 10px; padding: 10px 6px; margin: 0 -6px; border-radius: var(--radius-md); transition: background var(--aha-dur-slow, 300ms); }
+.swarm-post { display: flex; gap: 10px; padding: 10px 6px; margin: 0 -6px; border-radius: var(--radius-md); transition: background var(--aha-dur-slow, var(--dur-panel)); }
 .swarm-post + .swarm-post,
 .swarm-board-slot + .swarm-board-slot > .swarm-post { border-top: 1px solid var(--sw-line); }
 /* flow-root keeps a post's margins inside its measured slot. */

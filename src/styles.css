@@ -269,7 +269,7 @@
 .voice-lock-progress-bar {
   height: 100%;
   background: var(--accent);
-  transition: width 200ms ease;
+  transition: width var(--dur-base) var(--ease-standard);
 }
 
 .voice-lock-toast {

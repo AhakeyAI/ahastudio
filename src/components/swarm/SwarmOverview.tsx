@@ -53,7 +53,7 @@ import type {
 } from '../../types';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmAllAvatar, SwarmAvatar } from './SwarmAvatar';
-import { LoadingSpinner, Popover, PopoverContent, PopoverTrigger } from '../ui';
+import { LoadingSpinner, Popover, PopoverContent, PopoverTrigger, SelectBox } from '../ui';
 
 export interface WorkstreamOverviewContext {
   workstream: Workstream;
@@ -336,7 +336,7 @@ function WorkstreamTasksOverview({
             </div>
             <div className="ws-filter-section">
               <span className="ws-filter-heading">Agent</span>
-              <select
+              <SelectBox
                 aria-label="Filter by agent"
                 value={effectivePrefs.agentFilter}
                 onChange={(e) => setPrefs((p) => ({ ...p, agentFilter: e.target.value }))}
@@ -346,7 +346,7 @@ function WorkstreamTasksOverview({
                 {selectableAgents.map((a) => (
                   <option key={a.id} value={a.id}>@{a.handle}</option>
                 ))}
-              </select>
+              </SelectBox>
             </div>
             <div className="ws-filter-section">
               <span className="ws-filter-heading">Sort by</span>

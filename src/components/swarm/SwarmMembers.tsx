@@ -37,7 +37,7 @@ import {
 } from '../../lib/workstream-panel-model';
 import type { SwarmMemberView, WorkstreamAgentView } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, SelectBox } from '../ui';
 
 export interface WorkstreamMembersContext {
   workstreamId: string;
@@ -419,14 +419,14 @@ function WorkstreamUnifiedMembers({
         {isHandingOff && handoff && (
           <div className="ws-agent-form is-handoff">
             <span className="ws-handoff-from" title="当前 CLI">{agent.cliId} →</span>
-            <select
+            <SelectBox
               autoFocus
               value={handoffCli}
               aria-label={`@${agent.handle} 的目标 CLI`}
               onChange={(e) => setHandoffCli(e.target.value)}
             >
               {handoff.targets.map((cli) => <option key={cli} value={cli}>{cli}</option>)}
-            </select>
+            </SelectBox>
             <input
               value={handoffReason}
               maxLength={4000}

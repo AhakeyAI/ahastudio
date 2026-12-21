@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { memoryToolUse } from '../lib/session-work-log-model';
-import { ChevronDown, Cpu, Folder, History, Square, SquareTerminal } from 'lucide-react';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui';
+import { ChevronDown, Folder, History, MoreHorizontal, Square, SquareTerminal } from 'lucide-react';
 import { useOffscreenAnimationRef } from '../hooks/useOffscreenAnimationRef';
 import { useTimelineHistory } from '../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../hooks/useTimelineScroll';
@@ -683,6 +684,8 @@ export function AgentSessionView({
     : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
+  const showHandoff = Boolean(direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff);
+  const showStop = alive && !(direct && resumable);
   return (
     <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
     <AgentSessionContext.Provider value={session}>
@@ -691,50 +694,63 @@ export function AgentSessionView({
         <TimelineHistoryContext.Provider value={history.controls}>
       <div className="agent-session-view" data-running={running || undefined}>
         <header className="asv-header">
-          <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={16} />
+          {cwd && (
+            <>
+              <span className="asv-head-chip" title={cwd}><Folder size={13} /><span>{folderName(cwd)}</span></span>
+              <span className="asv-head-sep" aria-hidden="true">/</span>
+            </>
+          )}
+          <TerminalProfileIcon id={info?.provider ?? timeline?.cliId ?? win.localCliId ?? 'codex'} size={14} />
           <SessionTitle title={title} {...(direct && info && info.status !== 'closed' ? { onRename: rename } : {})} />
-          {(cwd || modelText) && (
-            <span className="asv-head-meta">
-              {cwd && <span className="asv-head-chip" title={cwd}><Folder size={12} /><span>{folderName(cwd)}</span></span>}
-              {modelText && <span className="asv-head-chip is-model" title="模型 · 推理强度"><Cpu size={12} /><span>{modelText}</span></span>}
-            </span>
+          {(showHandoff || canHistory || showStop) && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" className="asv-head-more" aria-label="会话操作">
+                  <MoreHorizontal size={15} />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="asv-head-menu">
+                {showHandoff && info && (
+                  <DropdownMenuItem disabled={!canHandoff || busy === 'handoff'} onSelect={continueInTerminal}>
+                    <SquareTerminal size={14} />
+                    <span className="asv-head-menu-text">
+                      <span>{busy === 'handoff' ? '打开终端…' : '在终端中继续'}</span>
+                      <small>
+                        {canHandoff
+                          ? `暂停这里，改用 ${DRIVER_LABELS[info.provider]} 自己的界面继续`
+                          : !info.providerSessionId || !hasThreadTurns ? '发送第一条消息后可用' : '本轮结束后可用'}
+                      </small>
+                    </span>
+                  </DropdownMenuItem>
+                )}
+                {canHistory && (
+                  <DropdownMenuItem onSelect={() => setHistoryOpen((value) => !value)}>
+                    <History size={14} />
+                    <span className="asv-head-menu-text">
+                      <span>{historyOpen ? '关闭历史会话' : '历史会话'}</span>
+                      <small>这个文件夹里以前的会话</small>
+                    </span>
+                  </DropdownMenuItem>
+                )}
+                {showStop && (
+                  <>
+                    {(showHandoff || canHistory) && <DropdownMenuSeparator />}
+                    <DropdownMenuItem disabled={busy === 'stop'} onSelect={stop}>
+                      <Square size={12} fill="currentColor" />
+                      {direct ? '结束这个会话' : '停止这个 Worker'}
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
           <span className="asv-spacer" />
+          {modelText && <span className="asv-head-chip is-model" title="模型 · 推理强度"><span>{modelText}</span></span>}
           {stageLabel && (
             <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
               <i ref={stageDotRef} className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>
-          )}
-          {direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff && (
-            <button
-              type="button"
-              className="asv-btn is-ghost"
-              disabled={!canHandoff || busy === 'handoff'}
-              title={canHandoff
-                ? `暂停这里，在终端里用 ${DRIVER_LABELS[info.provider]} 自己的界面继续同一个会话`
-                : !info.providerSessionId || !hasThreadTurns ? '发送第一条消息后才能在终端中继续' : '本轮结束后才能在终端中继续'}
-              onClick={continueInTerminal}
-            >
-              <SquareTerminal size={13} /> {busy === 'handoff' ? '打开终端…' : '在终端中继续'}
-            </button>
-          )}
-          {canHistory && (
-            <button
-              type="button"
-              className={`asv-btn is-ghost${historyOpen ? ' is-pressed' : ''}`}
-              aria-pressed={historyOpen}
-              title="这个文件夹里以前的历史会话"
-              onClick={() => setHistoryOpen((value) => !value)}
-            >
-              <History size={13} /> 历史
-            </button>
-          )}
-          {alive && !(direct && resumable) && (
-            <button type="button" className="asv-btn is-ghost is-quiet-danger" disabled={busy === 'stop'} onClick={stop}
-              title={direct ? '结束这个会话' : '停止这个 Worker'}>
-              <Square size={11} fill="currentColor" /> 停止
-            </button>
           )}
         </header>
 
