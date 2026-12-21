@@ -331,6 +331,8 @@ function createWindow(): void {
     title: 'AhaStudio',
     backgroundColor: canvasColor(nativeTheme.shouldUseDarkColors),
     ...mainWindowChromeOptions(process.platform),
+    // E2E only, never in a packaged app: UI tests keep the window hidden so they do not take desktop focus.
+    ...(!app.isPackaged && process.env.AHA_E2E_HIDE_WINDOW === '1' ? { show: false } : {}),
     webPreferences: {
       preload: PRELOAD_PATH,
       contextIsolation: true,
