@@ -456,6 +456,12 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
 .stage-agent-view { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; margin: -8px -10px 0; }
 .stage-agent-view > .swarm-member-session, .stage-agent-view > .swarm-panel { flex: 1; min-height: 0; }
 
+/* Region error-boundary fallbacks take the grid cell of the region they replace. */
+.local-terminal-workspace > .recoverable-error.is-workspace-sidebar { grid-column: 1; grid-row: 2; }
+.local-terminal-workspace > .recoverable-error.is-workspace-stage { grid-column: 2; grid-row: 2; }
+.local-terminal-workspace > .recoverable-error.is-workspace-right-panel { grid-column: 3; grid-row: 2; }
+
+/* ==========================================================================
    Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only:
    nothing here changes layout, so terminals and split panes never re-fit.
    ========================================================================== */
@@ -570,10 +576,3 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
 @media (prefers-reduced-motion: reduce) {
   .local-terminal-workspace .terminal-workspace-sidebar > *, .local-terminal-workspace .workspace-right-panel > * { animation: none; }
 }
-=======
-/* Region error-boundary fallbacks take the grid cell of the region they replace. */
-.local-terminal-workspace > .recoverable-error.is-workspace-sidebar { grid-column: 1; grid-row: 2; }
-.local-terminal-workspace > .recoverable-error.is-workspace-stage { grid-column: 2; grid-row: 2; }
-.local-terminal-workspace > .recoverable-error.is-workspace-right-panel { grid-column: 3; grid-row: 2; }
-
-/* ===================================================================
