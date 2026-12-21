@@ -28,21 +28,21 @@ export const TASK_GROUP_ORDER: readonly TaskGroupKey[] = [
 ];
 
 export const TASK_GROUP_LABELS: Record<TaskGroupKey, string> = {
-  waiting_on_you: 'Waiting on you',
-  in_review: 'In review',
-  in_progress: 'In progress',
-  todo: 'To do',
-  done: 'Done',
-  canceled: 'Canceled',
+  waiting_on_you: '等你处理',
+  in_review: '待审核',
+  in_progress: '进行中',
+  todo: '待办',
+  done: '已完成',
+  canceled: '已取消',
 };
 
 /** English status labels for the Factory-style task list, board columns, and filter menu. */
 export const TASK_STATUS_EN_LABELS: Record<WorkstreamTaskStatus, string> = {
-  todo: 'To do',
-  in_progress: 'In progress',
-  in_review: 'In review',
-  done: 'Done',
-  canceled: 'Canceled',
+  todo: '待办',
+  in_progress: '进行中',
+  in_review: '待审核',
+  done: '已完成',
+  canceled: '已取消',
 };
 
 export const TASK_GROUP_DEFAULT_VISIBLE = 5;
@@ -587,10 +587,10 @@ export const MEMBER_TIER_ORDER: readonly MemberTier[] = [
 ];
 
 export const MEMBER_TIER_LABELS: Record<MemberTier, string> = {
-  waiting_on_you: 'Waiting',
-  working: 'Running',
-  idle: 'Idle',
-  archived: 'Archived',
+  waiting_on_you: '等你处理',
+  working: '运行中',
+  idle: '空闲',
+  archived: '已归档',
 };
 
 export interface UnifiedMemberEntry {

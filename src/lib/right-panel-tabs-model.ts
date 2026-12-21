@@ -25,15 +25,15 @@ export const PROJECT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
 ];
 
 export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; description: string }> = {
-  agents: { label: 'Agents', description: 'Agents the orchestrator delegated' },
-  tasks: { label: 'Tasks', description: 'What the workstream is working on' },
-  graph: { label: 'Graph', description: 'Live Star & Sub-Hive collaboration topology' },
-  board: { label: 'Board', description: 'Unified multi-agent activity and message feed' },
-  docs: { label: 'Docs', description: 'Workstream shared files and outputs' },
-  memory: { label: 'Memory', description: '项目记忆：审批、搜索与编辑' },
-  changes: { label: 'Changes', description: 'Git diffs and worktree review' },
-  files: { label: 'Files', description: 'Repository files and previews' },
-  worktrees: { label: 'Worktrees', description: 'Isolated agent worktrees and branches' },
+  agents: { label: '代理', description: 'Orchestrator 派出的子代理' },
+  tasks: { label: '任务', description: '这个 Workstream 正在推进的事项' },
+  graph: { label: '关系图', description: '代理之间的实时协作关系' },
+  board: { label: '公告板', description: '所有代理的动态与消息' },
+  docs: { label: '文档', description: 'Workstream 的共享文件与产出' },
+  memory: { label: '记忆', description: '项目记忆：搜索与编辑' },
+  changes: { label: '变更', description: 'Git 差异与工作树审阅' },
+  files: { label: '文件', description: '仓库文件与预览' },
+  worktrees: { label: '工作树', description: '各代理独立的工作树与分支' },
 };
 
 export const OPEN_TOOLS_STORAGE_KEY = 'aha.rightPanel.openTools.v1';
@@ -77,7 +77,7 @@ export function toolMetaForMode(
   mode: RightPanelMode = 'workstream',
 ): { label: string; description: string } {
   if (mode === 'project' && id === 'agents') {
-    return { label: 'Swarm', description: 'Live Swarm team coordinated by this conversation' };
+    return { label: 'Swarm', description: '这个对话协调的 Swarm 团队' };
   }
   return RIGHT_PANEL_TOOL_META[id];
 }

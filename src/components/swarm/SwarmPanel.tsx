@@ -455,7 +455,7 @@ function WorkstreamFusedPanel({
   if (!activeSpace) {
     return (
       <div className="swarm-panel">
-        <div className="swarm-empty">{error ?? 'Loading workstream…'}</div>
+        <div className="swarm-empty">{error ?? '正在加载 Workstream…'}</div>
       </div>
     );
   }
@@ -465,7 +465,7 @@ function WorkstreamFusedPanel({
       <div className="swarm-panel">
         <div className="swarm-intro">
           <Layers size={24} />
-          <h3>No active workstream</h3>
+          <h3>没有活动的 Workstream</h3>
           <p>Create or pick a workstream in the sidebar to manage it here:</p>
           <ul>
             <li>Cross-repo tasks (<code>TASK-N</code>) and live agent status</li>
@@ -508,10 +508,10 @@ function WorkstreamFusedPanel({
         <div className="ws-context-bar">
           <span className="ws-context-label">Swarm</span>
           <SwarmSwitcher
-            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: 'Completed' } : {}) }))}
+            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
             currentId={currentNestedSwarm?.id ?? null}
             onChoose={setChosenSwarmId}
-            label="Switch nested Swarm"
+            label="切换嵌套 Swarm"
           />
         </div>
       )}
@@ -690,7 +690,7 @@ function ConversationSwarmPanel({
           />
         )}
         <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
-        <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
+        <StatusPill live={live} label={live ? '实时' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
       </PanelSubbar>
       <div className="ws-context-bar ws-delivery-bar">
         <span className="ws-context-label">Git</span>

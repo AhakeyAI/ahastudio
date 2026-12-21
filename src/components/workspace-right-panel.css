@@ -55,17 +55,13 @@
   --wrp-menu-shadow: var(--shadow-floating);
   --wrp-mono: var(--font-mono);
 }
-/* Factory desktop palette for the right panel. */
-:root[data-appearance="light"] :is(.workspace-right-panel, .wrp-stage-preview) {
-  --wrp-bg: #ffffff;
-  --wrp-surface: #ffffff;
-  --wrp-tab-active-bg: #e4e5e9;
-  --wrp-section-bg: #eceef1;
-  --wrp-surface-subtle: #f8f8f9;
-}
-:root[data-appearance="dark"] :is(.workspace-right-panel, .wrp-stage-preview) {
-  --wrp-tab-active-bg: #2a2d36;
-  --wrp-section-bg: #22252d;
+/* Right panel surfaces come from the seeds, so the panel never reads as a hard white / black slab. */
+:is(.workspace-right-panel, .wrp-stage-preview) {
+  --wrp-bg: var(--bg-canvas);
+  --wrp-surface: var(--bg-surface);
+  --wrp-tab-active-bg: var(--bg-selected);
+  --wrp-section-bg: color-mix(in srgb, var(--ink-primary) 6%, var(--bg-canvas));
+  --wrp-surface-subtle: var(--bg-hover-subtle);
 }
 .workspace-right-panel {
   position: relative; grid-column: 3; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0;
@@ -551,3 +547,6 @@ html.handheld .workspace-right-panel .wrp-target-trigger { height: auto; min-hei
   .wrp-branch-menu, .wrp-inline-error, .wrp-confirm, .gds-form, .gdb-integration, .gdb-pending, .gdb-approval-card,
   .gdb-trust-pill, .wrp-git-target, .wrp-empty > *, .wrp-tab-count.is-live i { animation: none; }
 }
+
+/* Dropdowns inside the dense panel use the compact size. */
+.workspace-right-panel .aha-ui-select { height: 28px; border-radius: var(--radius-sm); font-size: var(--fs-meta); }

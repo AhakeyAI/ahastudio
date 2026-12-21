@@ -644,9 +644,9 @@ test('P1-06 & D7: SwarmPanel scopes board events strictly by activeWorkstreamId 
   assert.doesNotMatch(fusedSrc, /<SwarmLandingGate/, 'D7: the Workstream fused view has no bottom landing gate');
 });
 
-test('Factory list atoms: English group labels, Done 5-cap, short dates, compact ages, Idle range, task link chips', () => {
-  assert.deepEqual(Object.values(m.TASK_GROUP_LABELS), ['Waiting on you', 'In review', 'In progress', 'To do', 'Done', 'Canceled']);
-  assert.deepEqual(Object.values(m.MEMBER_TIER_LABELS), ['Waiting', 'Running', 'Idle', 'Archived']);
+test('Factory list atoms: group labels, Done 5-cap, short dates, compact ages, Idle range, task link chips', () => {
+  assert.deepEqual(Object.values(m.TASK_GROUP_LABELS), ['等你处理', '待审核', '进行中', '待办', '已完成', '已取消']);
+  assert.deepEqual(Object.values(m.MEMBER_TIER_LABELS), ['等你处理', '运行中', '空闲', '已归档']);
 
   // Done is expanded by default but caps at 5 rows; the rest sit behind "Show N more".
   const doneTasks = Array.from({ length: 8 }, (_, i) => makeTask(`TASK-${i + 1}`, { status: 'done' }));

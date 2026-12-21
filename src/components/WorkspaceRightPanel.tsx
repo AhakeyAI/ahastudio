@@ -682,7 +682,7 @@ export function WorkspaceRightPanel({
       agents: wsAgentCounts.waiting > 0 ? `Agents · ${wsAgentCounts.waiting} waiting on you` : `Agents · ${wsAgentCounts.running} running`,
       tasks: activeWorkstream
         ? `Tasks · ${activeWorkstream.title}${activeWorkstream.goal ? `\n${activeWorkstream.goal}` : ''}${wsAttention > 0 ? `\n${wsAttention} need your attention` : ''}`
-        : 'Tasks',
+        : '任务',
     } : {}),
     memory: brainState.overview?.project ? `记忆 · ${brainState.overview.project.facts.length} 条` : '记忆',
   };
@@ -977,7 +977,7 @@ export function WorkspaceRightPanel({
         onDoubleClick={() => onWidthChange(360, true)}
       />
       <header className="wrp-header">
-        <div className="wrp-tabs" role="tablist" aria-label="Right panel tabs">
+        <div className="wrp-tabs" role="tablist" aria-label="右侧面板标签">
           {openTools.map((id) => {
                 const meta = toolMetaForMode(id, mode);
                 const selected = activeTool === id;
@@ -991,7 +991,7 @@ export function WorkspaceRightPanel({
                       role="tab"
                       aria-selected={selected}
                       disabled={disabled}
-                      title={disabled ? 'Not a Git repository' : toolTitles[id] ?? meta.label}
+                      title={disabled ? '不是 Git 仓库' : toolTitles[id] ?? meta.label}
                       onClick={() => selectTool(id)}
                     >
                       {TOOL_ICONS[id]}
@@ -1037,7 +1037,7 @@ export function WorkspaceRightPanel({
           })}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="wrp-add-tab" aria-label="Open a panel tab" title="Open a panel tab">
+                <button type="button" className="wrp-add-tab" aria-label="打开面板" title="打开面板">
                   <Plus size={15} />
                 </button>
               </DropdownMenuTrigger>
@@ -1052,9 +1052,9 @@ export function WorkspaceRightPanel({
                     <span className="wrp-launcher-icon" aria-hidden="true">{LAUNCHER_ICONS[item.id]}</span>
                     <span className="wrp-launcher-text">
                       <strong>{item.label}</strong>
-                      <small>{item.disabled ? 'Open a Git repository to use this' : item.description}</small>
+                      <small>{item.disabled ? '打开一个 Git 仓库后可用' : item.description}</small>
                     </span>
-                    {item.open && <span className="wrp-launcher-open">OPEN</span>}
+                    {item.open && <span className="wrp-launcher-open">已打开</span>}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>
@@ -1064,8 +1064,8 @@ export function WorkspaceRightPanel({
           <button
             type="button"
             className="wrp-header-btn"
-            title="Refresh"
-            aria-label="Refresh"
+            title="刷新"
+            aria-label="刷新"
             onClick={() => {
               if (tab === 'swarm') {
                 void swarmClient.refreshList();
@@ -1083,14 +1083,14 @@ export function WorkspaceRightPanel({
         <button
           type="button"
           className="wrp-header-btn"
-          title={wide ? 'Restore panel width' : 'Maximize panel'}
-          aria-label={wide ? 'Restore panel width' : 'Maximize panel'}
+          title={wide ? '恢复面板宽度' : '最大化面板'}
+          aria-label={wide ? '恢复面板宽度' : '最大化面板'}
           aria-pressed={wide}
           onClick={toggleWide}
         >
           {wide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
         </button>
-        <button type="button" className="wrp-header-btn" title="Close panel (Ctrl+Shift+G)" aria-label="Close panel" onClick={onClose}>
+        <button type="button" className="wrp-header-btn" title="关闭面板 (Ctrl+Shift+G)" aria-label="关闭面板" onClick={onClose}>
           <PanelRightClose size={15} />
         </button>
       </header>

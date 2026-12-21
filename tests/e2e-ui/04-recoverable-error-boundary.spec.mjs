@@ -81,7 +81,7 @@ spec('04-recoverable-error-boundary', 'right-panel boundary contains a render fa
   // Switching to the Files tool mounts the panel, which throws during render. The boundary then
   // unmounts the whole aside — including the clicked tab — so playwright's click retry loop may
   // never settle; the fallback wait below is the real synchronization.
-  await panel.getByRole('tab', { name: 'Files' }).click({ timeout: 10_000 }).catch(() => {});
+  await panel.getByRole('tab', { name: '文件' }).click({ timeout: 10_000 }).catch(() => {});
   // The boundary wraps the whole right-panel aside, so the fallback replaces it rather than
   // rendering inside it.
   const fallback = page.locator('[role="alert"][data-boundary="workspace-right-panel"]');
