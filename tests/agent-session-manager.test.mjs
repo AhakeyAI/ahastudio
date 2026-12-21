@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { AGENT_SESSION_ID, AgentSessionManager, MAX_QUEUED_MESSAGES } from '../dist-electron/orchestration/agent-session-manager.js';
-import { CodexAppServerPilot, coordinatorApprovedMcpTools } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
 import { sessionHistory } from './helpers/session-history.mjs';
 
@@ -233,24 +233,13 @@ test('a plain session changes policy per turn without relaunching', async (t) =>
   assert.equal(info(session.id).policy, 'full-auto');
 });
 
-test('argument-sensitive tools reach the host gate at every Codex tier', () => {
-  const base = coordinatorApprovedMcpTools('workspace-write');
-  assert.ok(base.includes('delegate_task'));
-  assert.ok(base.includes('manage_worker'));
-  assert.deepEqual(coordinatorApprovedMcpTools('read-only'), base);
-  const full = coordinatorApprovedMcpTools('full-auto');
-  assert.deepEqual(full, base);
-  assert.ok(full.includes('integrate_worker'));
-  assert.ok(full.includes('finalize_run_integration'));
-});
-
 test('a session opens without Aha MCP and runs turns one at a time with the chosen settings', async (t) => {
   const { manager, sent, turns, status } = setup(t);
   const session = await manager.create({ cwd, policy: 'workspace-write', model: 'gpt-a' });
   assert.match(session.id, AGENT_SESSION_ID);
   assert.equal(session.status, 'idle');
   assert.equal(session.providerSessionId, 'mock-thread-id');
-  assert.equal(sent('mcpServerStatus/list').length, 0, 'a plain session does not require report_done');
+  assert.equal(sent('mcpServerStatus/list').length, 0, 'a plain session skips MCP readiness checks');
 
   assert.equal((await manager.send(session.id, { text: 'Add a README\nwith a title' })).status, 'accepted');
   await until(() => status(session.id) === 'idle');

@@ -1,6 +1,8 @@
 import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';
 import { workerGitEnvironment } from '../git/worker-git.js';
-import type { AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import {
+  validateAhaMcpTools, type AgentSessionDriver, type AgentSessionEvents, type AgentSessionPolicy,
+} from '../orchestration/agent-session-driver.js';
 import type { AgentPermissionState } from '../orchestration/agent-permissions.js';
 import { launchCodexPilot } from '../orchestration/codex-app-server-pilot.js';
 
@@ -41,6 +43,7 @@ export function launchAgentDriver(
   opts: AgentDriverLauncherOptions,
   spec: AgentDriverLaunch,
 ): AgentSessionDriver | null {
+  validateAhaMcpTools(spec);
   const common = {
     env: agentMcpEnv(spec.credentials), requiredTool: spec.requiredTool, approvedTools: [...spec.approvedTools], secrets: [spec.credentials.token],
   };

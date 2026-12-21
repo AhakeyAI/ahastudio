@@ -16,6 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
+import { nativeDriverEntries } from '../dist-electron/agent-drivers/driver-registry.js';
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
 import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 import { AgentProcessHandle } from '../dist-electron/agent-drivers/agent-process.js';
@@ -30,9 +31,8 @@ import {
   redactSecrets,
   redactTimelineEvent,
 } from '../dist-electron/agent-drivers/secret-redaction.js';
-import { CodexAppServerPilot, workerApprovedMcpTools } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import {
-  HEADLESS_SUB_WORKER_ACTIONS,
   HEADLESS_WORKER_DRIVERS,
   ahaToolDecision,
   headlessWorkerControlsError,
@@ -322,6 +322,27 @@ test('AcpSessionDriver supports custom approvedTools', async () => {
   await driver.close();
 });
 
+test('direct driver construction rejects incomplete or malformed tool lists immediately', () => {
+  const claude = ahaMcp => new ClaudeSessionDriver(makeFakeChild().child, {}, { ahaMcp });
+  const acp = ahaMcp => new AcpSessionDriver(makeFakeChild().child, ACP_LAUNCH_SPECS.grok, {}, { ahaMcp });
+  assert.throws(() => claude({ role: 'worker', approvedTools: [] }), /requiredTool/);
+  for (const approvedTools of [undefined, 'SendMessage', [42], [' send'], ['send '], ['send.message'], Array(1)]) {
+    const config = { role: 'worker', requiredTool: null, approvedTools };
+    assert.throws(() => claude(config), /approvedTools/);
+    assert.throws(() => acp(config), /approvedTools/);
+  }
+});
+
+test('Claude and ACP require explicit MCP configuration before spawning', () => {
+  for (const [config, expected] of [[{ requiredTool: null }, /approvedTools/], [{ approvedTools: [] }, /requiredTool/]]) {
+    const entries = nativeDriverEntries({ coordinatorMcp: () => config });
+    for (const id of ['claude', 'antigravity', 'grok']) {
+      const entry = entries.find(driver => driver.id === id);
+      assert.throws(() => entry.launch('test', cwd, {}, { policy: 'workspace-write', workstreamId: 'ws' }), expected);
+    }
+  }
+});
+
 test('CodexAppServerPilot supports requiredMcpTool=null without checking legacy report_done', async () => {
   const fake = makeFakeChild((msg, io) => {
     if (msg.method === 'initialize') {
@@ -492,14 +513,6 @@ test('headless worker control tables and renderer capability mirror stay in step
   assert.match(headlessWorkerControlsError('antigravity', { policy: 'read-only' }), /Antigravity/);
   assert.match(headlessWorkerControlsError('claude', { network: true }), /cannot enable network access/);
   assert.equal(headlessWorkerControlsError('codex', { policy: 'full-auto', network: true }), null);
-
-  assert.ok(!workerApprovedMcpTools({ policy: 'workspace-write' }).includes('delegate_task'));
-  assert.deepEqual(workerApprovedMcpTools({ policy: 'workspace-write' }), workerApprovedMcpTools({ policy: 'full-auto' }));
-  assert.equal(ahaToolDecision('worker', 'delegate_task', 'workspace-write'), 'ask');
-  assert.equal(ahaToolDecision('worker', 'delegate_task', 'full-auto'), 'deny');
-  assert.equal(ahaToolDecision('worker', 'delegate_task', 'workspace-write', { allowSubWorkers: true }), 'allow');
-  assert.equal(ahaToolDecision('worker', 'integrate_worker', 'workspace-write', { allowSubWorkers: true }), 'ask');
-  assert.deepEqual([...HEADLESS_SUB_WORKER_ACTIONS].sort(), ['agents', 'delegate-task', 'role-message']);
 
   const dir = mkdtempSync(join(tmpdir(), 'aha-sess-caps-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

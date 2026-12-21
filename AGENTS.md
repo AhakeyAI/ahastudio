@@ -105,7 +105,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 ## Code map
 
-- `electron/orchestration/` — 19 kept shared kernel files (the v1 orchestration runtime and legacy
+- `electron/orchestration/` — 18 kept shared kernel files (the v1 orchestration runtime and legacy
   viewer are retired):
   - Sessions & drivers: `agent-session-manager.ts`, `agent-session-driver.ts`,
     `codex-app-server-pilot.ts`, `codex-catalog.ts`, `codex-runtime-diagnostics.ts`,
@@ -115,7 +115,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - Security, placement & settings: `agent-permissions.ts` (5-choice permission intent, driver
     capability clamping, 3-shell custom-arg conflict guard), `permission-policy.ts`
     (worktree-confined read-only command whitelist, `confinedWriteProblem` for allowlisted file
-    edits, unattended guidance, secret-redacted audit summaries), `mcp-tool-permissions.ts`,
+    edits, unattended guidance, secret-redacted audit summaries),
     `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
     `autoMemoryEnabled`, `memoryTidyUp`, scheduling caps; the retired `brain*` switches are read and
     dropped), `orchestration-types.ts`.

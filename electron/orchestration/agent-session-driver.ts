@@ -297,3 +297,28 @@ export async function waitForProcessExit(driver: Pick<AgentSessionDriver, 'proce
   clearTimeout(timer);
   return confirmed || Boolean(driver.processExited);
 }
+
+/** Null skips readiness, an empty list grants no worker auto-approvals. */
+export interface AhaMcpToolConfig {
+  requiredTool: string | null;
+  approvedTools: readonly string[];
+}
+
+// Codex embeds these names as bare TOML keys. All drivers use the same exact spelling.
+function validMcpToolName(name: unknown): boolean {
+  return typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name);
+}
+
+export function validateApprovedTools(tools: readonly string[]): void {
+  if (!Array.isArray(tools)) throw new Error('Aha MCP 必须明确设置 approvedTools 为工具名数组');
+  for (const tool of tools) {
+    if (!validMcpToolName(tool)) throw new Error('Aha MCP approvedTools 中的工具名只能包含英文字母、数字、下划线和短横线');
+  }
+}
+
+export function validateAhaMcpTools(config: AhaMcpToolConfig): void {
+  if (config?.requiredTool !== null && !validMcpToolName(config?.requiredTool)) {
+    throw new Error('Aha MCP 必须明确设置 requiredTool 为合法工具名或 null');
+  }
+  validateApprovedTools(config.approvedTools);
+}

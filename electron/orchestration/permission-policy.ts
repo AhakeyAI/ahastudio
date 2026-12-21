@@ -117,7 +117,7 @@ export interface PermissionPolicyContext {
   readableRoots?: readonly string[];
   /** Commands the person configured for this repository's host verification. */
   verificationCommands: readonly string[];
-  /** Optional guidance line telling an unattended worker how to escalate a blocker (defaults to legacy `report_done`). */
+  /** Optional plane-specific escalation guidance for unattended workers. */
   blockedInstruction?: string;
   fs?: PermissionPolicyFs;
 }
@@ -548,7 +548,7 @@ function whitelistVerdict(
 }
 
 const DEFAULT_BLOCKED_INSTRUCTION =
-  'If the task cannot continue without this permission, finish with report_done(outcome="blocked") and name the exact command or access you need.';
+  'If the task cannot continue, explain the blocker and the exact command or access you need in your reply.';
 
 export function autoDenyGuidance(reason: string, blockedInstruction?: string): string {
   return [

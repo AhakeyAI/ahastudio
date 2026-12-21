@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { sessionHistory } from './helpers/session-history.mjs';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
-import { CodexAppServerPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot, launchCodexPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 
 const cwd = process.cwd();
 const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
@@ -341,12 +341,42 @@ test('Windows auto + read-only sends an explicit read-only sandbox without relau
   }
 });
 
+test('Codex checks the configured MCP tool and rejects a missing one', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-codex-required-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const tool of ['SendMessage', 'MissingTool']) {
+    const pilot = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], tool);
+    try {
+      const opened = pilot.open({ cwd, model: null, policy: 'workspace-write' });
+      if (tool === 'SendMessage') assert.ok(await opened);
+      else await assert.rejects(opened, /did not expose MissingTool/);
+    } finally {
+      await pilot.close();
+    }
+  }
+});
+
+test('Codex rejects incomplete MCP configuration before resolving or spawning a CLI', () => {
+  const launch = mcp => launchCodexPilot({ cwd: process.cwd(), events: noEvents(), mcp });
+  assert.throws(() => launch({ approvedTools: [] }), /requiredTool/);
+  assert.throws(() => launch({ requiredTool: null }), /approvedTools/);
+  for (const name of [' ', ' SendMessage', 'SendMessage ', 'foo.bar', 'a=b', 'a"b']) {
+    assert.throws(() => launch({ requiredTool: name, approvedTools: [] }), /requiredTool/);
+    assert.throws(() => codexMcpConfigArgs('node', { env: {}, approvedTools: [name] }), /approvedTools/);
+  }
+  const args = codexMcpConfigArgs('node', { serverPath: 'server', env: {}, approvedTools: ['read_board-2'] });
+  assert.ok(args.includes('mcp_servers.aha.tools.read_board-2.approval_mode="approve"'));
+  assert.throws(() => launch({ requiredTool: null, approvedTools: [''] }), /approvedTools/);
+});
+
 test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is attached', () => {
   const plain = codexAppServerArgs(null);
   assert.deepEqual(plain, ['app-server', '--stdio']);
   assert.equal(plain.some((arg) => arg.includes('agents.enabled')), false);
   assert.equal(plain.some((arg) => arg.includes('include_collaboration_mode_instructions')), false);
   assert.equal(plain.some((arg) => arg.includes('features.multi_agent')), false);
+  const empty = codexAppServerArgs('/usr/bin/node', { serverPath: 'server', env: {}, approvedTools: [] });
+  assert.ok(!empty.some(arg => arg.includes('approval_mode')));
 
   const mcp = {
     serverPath: '/abs/agent-mcp-server.cjs',

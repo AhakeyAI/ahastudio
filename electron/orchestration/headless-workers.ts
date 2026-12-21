@@ -3,8 +3,6 @@ import {
   driverCapabilities, type AgentDriverCapabilities, type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
-import { workerApprovedMcpTools } from './codex-app-server-pilot.js';
-import { GATED_COORDINATOR_ACTIONS, SUB_WORKER_HTTP_ACTIONS } from './mcp-tool-permissions.js';
 
 /**
  * Drivers that run session-coordinated Workers headless, over their native protocol, with the Aha
@@ -122,32 +120,19 @@ export const HEADLESS_DRIVER_LABELS: Readonly<Record<HeadlessWorkerDriver, strin
   codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok',
 };
 
-/**
- * How a non-Codex session answers its own Aha tool call. A Worker runs its dispatch contract without
- * a prompt; any other Aha tool asks the person, except under `full-auto`, which refuses it. A
- * Coordinator runs every Aha tool without a driver prompt, because agents differ in whether they
- * ask at all; the orchestration service gates the ones that change Workers or Git history instead
- * (`sessionGateDecision`), so every driver gets the same rules.
- */
+// The host gates coordinator calls. Workers auto-approve only their explicit tool list.
 export const AHA_TOOL_DENIED = 'Full-auto cannot ask the person, and this AhaStudio tool needs their approval. Ask them to run it, or to switch the session to another permission tier.';
 
 export function ahaToolDecision(
   role: 'coordinator' | 'worker', tool: string, policy: AgentSessionPolicy,
-  options: { allowSubWorkers?: boolean; approvedTools?: readonly string[] } = {},
+  options: { approvedTools: readonly string[] },
 ): 'allow' | 'ask' | 'deny' {
   if (role === 'coordinator') return 'allow';
   const normalizedTool = tool.trim().toLowerCase();
-  const approved = options.approvedTools ?? workerApprovedMcpTools({ policy, allowSubWorkers: options.allowSubWorkers });
+  const approved = options.approvedTools;
   if (approved.some((entry) => entry.trim().toLowerCase() === normalizedTool)) return 'allow';
   return policy === 'full-auto' ? 'deny' : 'ask';
 }
-
-/**
- * Coordinator actions a headless Worker may call over HTTP once the person allowed it to start
- * sub-Workers (`allowSubWorkers`); every other Worker keeps the narrow Worker action set. Stopping,
- * releasing, and approving (`role-manage`) stay with the Coordinator, where the person gates them.
- */
-export const HEADLESS_SUB_WORKER_ACTIONS: ReadonlySet<string> = SUB_WORKER_HTTP_ACTIONS;
 
 /**
  * Why `driver` cannot run a headless Worker with these controls, or null when it can. Policies
@@ -164,18 +149,6 @@ export function headlessWorkerControlsError(
     return `${HEADLESS_DRIVER_LABELS[driver]} headless Workers cannot enable network access.`;
   }
   return null;
-}
-
-/** Coordinator actions that change Workers or Git history, by the Aha tool that calls them. */
-export const SESSION_GATED_COORDINATOR_ACTIONS: Readonly<Record<string, string>> = GATED_COORDINATOR_ACTIONS;
-
-/**
- * Baseline action gate outside process autonomy. Target-bound publication consent is separate.
- */
-export function sessionGateDecision(action: string, policy: AgentSessionPolicy): 'allow' | 'ask' | 'deny' {
-  const tool = SESSION_GATED_COORDINATOR_ACTIONS[action];
-  if (!tool || ((tool === 'manage_worker' || tool === 'reconcile_worker') && policy === 'full-auto')) return 'allow';
-  return policy === 'full-auto' ? 'deny' : 'ask';
 }
 
 /**

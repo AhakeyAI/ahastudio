@@ -71,7 +71,7 @@ flowchart LR
 
 | 目录 | 定位 | 关键约束 |
 | --- | --- | --- |
-| `electron/orchestration/` | 19 个保留共享内核文件（v1 编排运行时与旧查看器已完全退役） | 含多 CLI 会话管理、Codex App Server、权限策略、Worktree 放置与协作设置；其中 12 个 Golden Kernel 模块与 3 个内部纯辅助模块对外暴露给 `agent-runtime/`、`swarm/` 与 `workstream/` |
+| `electron/orchestration/` | 18 个保留共享内核文件（v1 编排运行时与旧查看器已完全退役） | 含多 CLI 会话管理、Codex App Server、权限策略、Worktree 放置与协作设置；其中 12 个 Golden Kernel 模块与 2 个内部纯辅助模块对外暴露给 `agent-runtime/`、`swarm/` 与 `workstream/` |
 | `electron/agent-runtime/` | Workstream 与 Swarm 共用的**无状态子 Agent 执行原语** | 仅允许依赖 Golden Kernel 白名单；**禁止**反向导入 `electron/swarm/` 或 `electron/workstream/`，也**不直接读写任何存储** |
 | `electron/swarm/` | Swarm 2.0 协议与网状协作内核 | 仅允许依赖 Golden Kernel 与 `agent-runtime/`，**禁止**导入 `electron/workstream/` |
 | `electron/workstream/` | Workstreams 顶层编排平台与运行时数据适配器 | 组合 `agent-runtime/` 与 `swarm/` 协议能力，通过 `WorkstreamStore` / `RuntimeSwarms` 对接 `runtime.db` |

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
+import {
+  validateAhaMcpTools, type AhaMcpToolConfig, type AgentSessionDriver, type AgentSessionEvents, type AgentSessionPolicy,
+} from '../orchestration/agent-session-driver.js';
 import {
   permissionStateFrom, type AgentPermissionState, type PermissionExecutionScope,
 } from '../orchestration/agent-permissions.js';
@@ -40,16 +42,12 @@ export interface DriverLaunchOptions {
 }
 
 /** How to start the Aha MCP server over stdio, with the caller's own credentials in `env`. */
-export interface AhaMcpServerSpec {
+export interface AhaMcpServerSpec extends AhaMcpToolConfig {
   command: string;
   args: string[];
   env: Record<string, string>;
-  /** Tool that must appear in the MCP server before opening (Claude); `null` disables the check. */
-  requiredTool?: string | null;
   /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
   warmTool?: string | null;
-  /** Explicit Aha MCP tools auto-approved for a worker; callers pass plane tools explicitly (omitted hits the legacy fallback allowlist). */
-  approvedTools?: readonly string[];
   /** Additional secret values to redact from driver output, timeline, and errors (merged with `ahaMcpSecrets(env)`). */
   secrets?: readonly string[];
 }
@@ -90,22 +88,15 @@ export function claudeDisallowedToolsForSession(options: {
 
 function launchClaude(cwd: string, events: AgentSessionEvents, options: {
   policy: AgentSessionPolicy; resumeSessionId?: string; mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; instructions?: string;
-  allowSubWorkers?: boolean; requiredTool?: string | null; approvedTools?: readonly string[];
   permission?: AgentPermissionState; executionScope: PermissionExecutionScope; workerEnv?: Record<string, string>;
   userEnv?: Record<string, string>;
   disallowedTools?: readonly string[];
 }): ClaudeSessionDriver {
   const {
-    policy, resumeSessionId, mcp, role, instructions, allowSubWorkers, requiredTool, approvedTools,
+    policy, resumeSessionId, mcp, role, instructions,
     permission, executionScope, disallowedTools,
   } = options;
   const sessionId = resumeSessionId ?? randomUUID();
-  const effectiveRequiredTool = requiredTool !== undefined
-    ? requiredTool
-    : mcp?.requiredTool !== undefined
-      ? mcp.requiredTool
-      : (role === 'coordinator' ? 'delegate_task' : 'report_done');
-  const effectiveApprovedTools = approvedTools ?? mcp?.approvedTools;
   return new ClaudeSessionDriver(
     spawnAgentProcess({
       command: 'claude', cwd,
@@ -124,10 +115,8 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
       ...(mcp && role ? {
         ahaMcp: {
           role,
-          ...(effectiveRequiredTool ? { requiredTool: effectiveRequiredTool } : {}),
-          ...(!effectiveRequiredTool && mcp.warmTool ? { warmTool: mcp.warmTool } : {}),
-          ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
-          ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
+          requiredTool: mcp.requiredTool, approvedTools: mcp.approvedTools,
+          ...(mcp.requiredTool === null && mcp.warmTool ? { warmTool: mcp.warmTool } : {}),
         },
       } : {}),
       ...(mcp ? { secrets: ahaMcpSecrets(mcp.env, mcp.secrets) } : {}),
@@ -136,12 +125,11 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
 }
 
 function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents, options: {
-  mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker'; allowSubWorkers?: boolean; approvedTools?: readonly string[];
+  mcp?: AhaMcpServerSpec; role?: 'coordinator' | 'worker';
   permission: AgentPermissionState; executionScope: PermissionExecutionScope; workerEnv?: Record<string, string>;
   userEnv?: Record<string, string>;
 }): AcpSessionDriver {
-  const { mcp, role, allowSubWorkers, approvedTools, permission, executionScope } = options;
-  const effectiveApprovedTools = approvedTools ?? mcp?.approvedTools;
+  const { mcp, role, permission, executionScope } = options;
   const serverName = AHA_ACP_SERVER_NAME[spec.driver];
   return new AcpSessionDriver(
     spawnAgentProcess({ command: spec.command, args: acpLaunchArgs(spec, permission, executionScope), cwd, env: { ...options.userEnv, ...spec.env, ...options.workerEnv } }), spec, events,
@@ -152,8 +140,7 @@ function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents,
         ahaMcp: {
           role,
           serverName,
-          ...(allowSubWorkers ? { allowSubWorkers: true } : {}),
-          ...(effectiveApprovedTools !== undefined ? { approvedTools: effectiveApprovedTools } : {}),
+          approvedTools: mcp.approvedTools,
         },
       } : {}),
     },
@@ -170,14 +157,9 @@ export interface HeadlessWorkerDriverLaunchOptions {
   policy: AgentSessionPolicy;
   permission?: AgentPermissionState;
   mcp: AhaMcpServerSpec;
-  allowSubWorkers?: boolean;
   resumeSessionId?: string;
   /** Developer/system instructions passed at process launch where supported (Claude `--append-system-prompt`). */
   developerInstructions?: string;
-  /** Aha MCP tool that must be listed before the session opens; `null` disables the check. */
-  requiredTool?: string | null;
-  /** Explicit Aha MCP tools auto-approved without a driver prompt; callers pass plane tools explicitly (omitted hits the legacy fallback allowlist). */
-  approvedTools?: readonly string[];
 }
 
 /**
@@ -188,24 +170,22 @@ export function launchHeadlessWorkerDriver(
   cliId: 'claude' | 'antigravity' | 'grok', cwd: string, events: AgentSessionEvents,
   options: HeadlessWorkerDriverLaunchOptions,
 ): AgentSessionDriver {
+  validateAhaMcpTools(options.mcp);
   const workerEnv = workerGitEnvironment(cwd, options.userDataDir);
-  const { allowSubWorkers, resumeSessionId, developerInstructions, requiredTool, approvedTools } = options;
+  const { resumeSessionId, developerInstructions } = options;
   if (cliId === 'claude') {
     const disallowedTools = claudeDisallowedToolsForSession({ role: 'worker' });
     return launchClaude(cwd, events, {
-      policy: options.policy, workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers, executionScope: 'sandboxed-worker',
+      policy: options.policy, workerEnv, mcp: options.mcp, role: 'worker', executionScope: 'sandboxed-worker',
       ...(options.permission ? { permission: options.permission } : {}),
       ...(disallowedTools ? { disallowedTools } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
-      ...(requiredTool !== undefined ? { requiredTool } : {}),
-      ...(approvedTools !== undefined ? { approvedTools } : {}),
     });
   }
   return launchAcp(ACP_LAUNCH_SPECS[cliId], cwd, events, {
-    workerEnv, mcp: options.mcp, role: 'worker', allowSubWorkers,
+    workerEnv, mcp: options.mcp, role: 'worker',
     permission: permissionStateFrom({ permission: options.permission, policy: options.policy }), executionScope: 'sandboxed-worker',
-    ...(approvedTools !== undefined ? { approvedTools } : {}),
   });
 }
 
@@ -266,10 +246,12 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   ): AhaMcpServerSpec | undefined => {
     if (!swarmId && !swarmLobby && !workstreamId && !brainMcp) return undefined;
     if (!native.coordinatorMcp) throw new Error('Aha MCP Server is unavailable');
-    return native.coordinatorMcp(sessionId, {
+    const mcp = native.coordinatorMcp(sessionId, {
       ...(swarmId ? { swarmId } : {}), ...(swarmLobby ? { swarmLobby } : {}), ...(workstreamId ? { workstreamId } : {}),
       ...(brainMcp ? { brainMcp } : {}),
     });
+    validateAhaMcpTools(mcp);
+    return mcp;
   };
   const claude: AgentDriverEntry = {
     id: 'claude', label: 'Claude Code', command: 'claude', capabilities: driverCapabilities('claude'),

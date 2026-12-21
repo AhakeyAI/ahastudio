@@ -137,13 +137,13 @@ test('Windows child environment contains one PATH including a mixed-case overrid
 test('Claude applies the last permission picked while the required MCP tool is connecting', async t => {
   const child = fakeChild();
   const driver = new ClaudeSessionDriver(child, recorder().events, {
-    policy: 'workspace-write', ahaMcp: { role: 'worker', requiredTool: 'board' },
+    policy: 'workspace-write', ahaMcp: { role: 'worker', requiredTool: 'SendMessage', approvedTools: ['SendMessage'] },
   });
   t.after(() => driver.close());
   standardClaudeAgent(child, { onControl(msg, io) {
     if (msg.request.subtype !== 'mcp_status') return false;
     driver.permissionPickedWhileStarting({ permissionMode: 'ask', readOnly: true });
-    io.send(controlSuccess(msg.request_id, { mcpServers: [{ name: 'aha', status: 'connected', tools: ['board'] }] }));
+    io.send(controlSuccess(msg.request_id, { mcpServers: [{ name: 'aha', status: 'connected', tools: ['SendMessage'] }] }));
     return true;
   } });
   await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
@@ -400,14 +400,13 @@ test('Claude steering is root-only, one-shot, never changes permission and expir
   };
   assert.deepEqual(await hook('PostToolUse', { agent_id: 'child' }), {});
   assert.deepEqual(await hook('Stop', { session_id: 'other' }), {});
-  assert.deepEqual(await hook('PostToolUse', { tool_name: 'mcp__aha__report_done' }), {});
-  const injected = (await hook('PostToolUse', { tool_name: 'Read' })).hookSpecificOutput;
+  const injected = (await hook('PostToolUse', { tool_name: 'mcp__aha__SendMessage' })).hookSpecificOutput;
   assert.match(injected.additionalContext, /use the other file/);
   assert.equal(injected.permissionDecision, undefined);
   assert.deepEqual(await pending, { turnId: target });
   assert.deepEqual(await hook('Stop'), {});
-  const cancelled = assert.rejects(driver.steer(target, 'cancelled on report_done'), /已通过 report_done 结算/);
-  driver.cancelSteer('Worker 已通过 report_done 结算，引导未发送');
+  const cancelled = assert.rejects(driver.steer(target, 'cancel before delivery'), /引导未发送/);
+  driver.cancelSteer('引导未发送');
   await cancelled;
   assert.deepEqual(await hook('PostToolUse', { tool_name: 'Read' }), {});
   assert.deepEqual(await hook('Stop'), {});
@@ -885,7 +884,7 @@ test('raw person-only and sandbox-bypass fields reach the host before worker aut
   const child = fakeChild();
   const rec = recorder(async () => ({ decision: 'decline' }));
   const driver = new ClaudeSessionDriver(child, rec.events, {
-    sessionId: 'sid-person', policy: 'full-auto', executionScope: 'direct', ahaMcp: { role: 'coordinator' },
+    sessionId: 'sid-person', policy: 'full-auto', executionScope: 'direct', ahaMcp: { role: 'coordinator', requiredTool: null, approvedTools: [] },
   });
   const io = standardClaudeAgent(child, {
     onUser: async () => {

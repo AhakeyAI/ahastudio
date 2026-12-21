@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 
+import { launchHeadlessWorkerDriver } from '../dist-electron/agent-drivers/driver-registry.js';
 import { createSwarmDriverLauncher } from '../dist-electron/swarm/swarm-drivers.js';
 import { createWorkstreamDriverLauncher } from '../dist-electron/workstream/workstream-agent-runner.js';
+
+test('invalid MCP configuration fails before installing worker Git hooks', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-invalid-mcp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const mcp = { requiredTool: 'SendMessage', approvedTools: ['bad.name'] };
+  const launch = createWorkstreamDriverLauncher({ userDataDir: dir, nodePath: 'node', mcpServerPath: 'stub' });
+  assert.throws(() => launch({ cliId: 'codex', cwd: dir, credentials, ...mcp }), /approvedTools/);
+  for (const id of ['claude', 'antigravity', 'grok']) {
+    assert.throws(() => launchHeadlessWorkerDriver(id, dir, events, { mcp, userDataDir: dir }), /approvedTools/);
+  }
+  assert.deepEqual(readdirSync(dir), []);
+});
 
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
@@ -64,7 +77,7 @@ test('a Swarm Codex worker launches with the Git guard environment', async t => 
   const swarmLauncher = createSwarmDriverLauncher({ mcpServerPath: 'mcp.cjs', nodePath: process.execPath });
   const driver = swarmLauncher({
     cliId: 'codex', cwd: dir, policy: 'full-auto', credentials,
-    requiredTool: 'report_done', approvedTools: [], events,
+    requiredTool: 'post_message', approvedTools: [], events,
   });
   t.after(() => driver.close().catch(() => {}));
   const env = await traceEnv(trace);
@@ -84,7 +97,7 @@ test('a Workstream Codex worker launches with the Git guard environment', async 
     workstreamId: 'ws', agentId: 'a', handle: 'h', role: 'task-agent',
     cliId: 'codex', cwd: dir, policy: 'full-auto', network: false,
     executionScope: 'sandboxed-worker', credentials,
-    approvedTools: [], requiredTool: 'report_done', developerInstructions: '',
+    approvedTools: [], requiredTool: 'SendMessage', developerInstructions: '',
     resumeSessionId: null, events,
   });
   t.after(() => driver.close().catch(() => {}));

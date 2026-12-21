@@ -118,7 +118,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import sqlite from 'node:sqlite';`,
         `import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';`,
         `import { dispatchCompanionHttpAction } from '../orchestration/companion-cli-router.js';`,
-        `import { MCP_TOOL_PERMISSIONS } from '../orchestration/mcp-tool-permissions.js';`,
+        `import { contextOccupancy } from '../orchestration/context-watermark.js';`,
         `import { registerSwarmIpc } from '../ipc/swarm.js';`,
         `import { mainBoot } from '../main.js';`,
         `import { loadSettings } from '../store.js';`,
@@ -127,7 +127,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `type Sneaky = import('../orchestration/orchestration-service.js').OrchestrationService;`,
         `import legacyEq = require('../orchestration/board-service.js');`,
         `export type Svc = AgentSessionManager | Sneaky;`,
-        `export const bad = [app, sqlite, dispatchCompanionHttpAction, MCP_TOOL_PERMISSIONS, registerSwarmIpc, mainBoot, loadSettings, App, compiled, legacyEq];`,
+        `export const bad = [app, sqlite, dispatchCompanionHttpAction, contextOccupancy, registerSwarmIpc, mainBoot, loadSettings, App, compiled, legacyEq];`,
       ].join('\n'),
     );
 
@@ -196,7 +196,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
       'node:sqlite',
       'agent-session-manager.js',
       'companion-cli-router.js',
-      'mcp-tool-permissions.js',
+      'context-watermark.js',
       '../ipc/swarm.js',
       '../main.js',
       '../store.js',
@@ -297,7 +297,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import sqlite from 'node:sqlite';`,
         `import { OrchestrationService } from '../orchestration/orchestration-service.js';`,
         `import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';`,
-        `import { MCP_TOOL_PERMISSIONS } from '../orchestration/mcp-tool-permissions.js';`,
+        `import { contextOccupancy } from '../orchestration/context-watermark.js';`,
         `import { registerSwarmIpc } from '../ipc/swarm.js';`,
         `import { mainBoot } from '../main.js';`,
         `import { loadSettings } from '../store.js';`,
@@ -305,7 +305,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import { compiled } from '../../dist-electron/main.js';`,
         `type Sneaky = import('../orchestration/companion-cli-router.js').CompanionRouter;`,
         `export type X = AgentSessionManager | Sneaky;`,
-        `export const bad = [app, sqlite, OrchestrationService, MCP_TOOL_PERMISSIONS, registerSwarmIpc, mainBoot, loadSettings, App, compiled];`,
+        `export const bad = [app, sqlite, OrchestrationService, contextOccupancy, registerSwarmIpc, mainBoot, loadSettings, App, compiled];`,
       ].join('\n'),
     );
     writeFileSync(
@@ -355,7 +355,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
       'node:sqlite',
       'orchestration-service.js',
       'agent-session-manager.js',
-      'mcp-tool-permissions.js',
+      'context-watermark.js',
       '../ipc/swarm.js',
       '../main.js',
       '../store.js',

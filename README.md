@@ -249,7 +249,7 @@ npm run dev:electron
 │   ├── git/                      # Git 命令封装、Porcelain 解析、受控提交/合并、Worktree 管理与初始化
 │   ├── ipc/                      # 按域拆分的严格 Zod IPC 处理器
 │   ├── local-tools/              # 本机 CLI 与运行时发现、环境配置、账号与更新检测
-│   ├── orchestration/            # 19 个保留共享内核（会话管理、Codex App Server、权限策略、Worktree 放置）
+│   ├── orchestration/            # 18 个保留共享内核（会话管理、Codex App Server、权限策略、Worktree 放置）
 │   ├── persistence/              # SQLite Profile Worker（sqlite/）、整组备份恢复、启动诊断与文件原子发布
 │   ├── project-brain/            # Auto Memory 自动记忆、历史、召回、后台 Tidy-Up、日志与抢救
 │   ├── shared/                   # 主进程共享基础模块（无工具 CLI、环回端口、终端协议等）

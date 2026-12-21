@@ -161,7 +161,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
     onTurnStarted() {}, onTurnCompleted() {}, onExit() {}, onRequest: async () => ({ decision: 'decline' }),
   }, {
     sessionId: 'cl-auto-w', policy: 'full-auto', permission: { permissionMode: 'auto', readOnly: false }, executionScope: 'sandboxed-worker',
-    ahaMcp: { role: 'worker', approvedTools: ['SendMessage'] },
+    ahaMcp: { role: 'worker', requiredTool: null, approvedTools: ['SendMessage'] },
   });
   t.after(() => workerDriver.close());
   await workerDriver.open({ cwd: wtA, model: null, policy: 'full-auto', permission: { permissionMode: 'auto', readOnly: false }, executionScope: 'sandboxed-worker' });

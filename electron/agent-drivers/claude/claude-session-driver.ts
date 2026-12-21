@@ -17,7 +17,7 @@ import type {
   PermissionApplyResult,
   TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
-import { DriverSteerError } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError, validateAhaMcpTools } from '../../orchestration/agent-session-driver.js';
 import {
   DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, claudePermissionPlan, classifyClaudeModeRefusal, effectivePermissionState,
   permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
@@ -136,19 +136,13 @@ export interface ClaudeDriverOptions {
   gracefulCloseMs?: number;
   requestTimeoutMs?: number;
   setupTimeoutMs?: number;
-  /**
-   * The process was launched with the Aha MCP server (`--mcp-config`). Callers on the Workstream /
-   * Swarm planes pass explicit `requiredTool` / `approvedTools`; omitting them only hits legacy
-   * fallback defaults. `requiredTool` must be listed before the session is usable.
-   */
+  /** Mounted Aha server with explicit readiness and worker permissions. */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
-    requiredTool?: string | null;
+    requiredTool: string | null;
     /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
     warmTool?: string | null;
-    allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
-    approvedTools?: readonly string[];
+    approvedTools: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
@@ -240,6 +234,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     private readonly events: AgentSessionEvents,
     options: ClaudeDriverOptions = {},
   ) {
+    if (options.ahaMcp) validateAhaMcpTools(options.ahaMcp);
     this.claudeSessionId = options.sessionId ?? null;
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.requestedPermission = permissionStateFrom({ permission: options.permission, policy: options.policy ?? 'workspace-write' });
@@ -459,8 +454,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private ahaDecision(toolName: string): 'allow' | 'ask' | 'deny' | null {
     const tool = this.ahaMcp ? parseAhaMcpToolName(toolName) : null;
     return tool ? ahaToolDecision(this.ahaMcp!.role, tool, this.policy, {
-      allowSubWorkers: this.ahaMcp!.allowSubWorkers,
-      ...(this.ahaMcp!.approvedTools !== undefined ? { approvedTools: this.ahaMcp!.approvedTools } : {}),
+      approvedTools: this.ahaMcp!.approvedTools,
     }) : null;
   }
 
@@ -1453,9 +1447,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     const event = input.hook_event_name;
     const turn = this.active;
     const pending = turn?.steer;
-    const toolName = asNonEmptyText(input.tool_name) ?? '';
-    const settledByReportDone = event === 'PostToolUse' && /(?:^|__)report_done$/i.test(toolName);
-    const deliver = pending && !signal.aborted && this.alive && !turn.cancelRequested && !settledByReportDone &&
+    const deliver = pending && !signal.aborted && this.alive && !turn.cancelRequested &&
       !input.agent_id && (!input.session_id || input.session_id === this.claudeSessionId) &&
       (event === 'Stop' || event === 'PostToolUse');
     let response: Obj = {};
@@ -1591,7 +1583,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
     this.sawEvidence(turn);
 
-    // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
+    // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     // A request only the person may answer skips every allowlist below and goes to the person.
     const personOnly = claudeRequestRequiresPerson(toolName, req);

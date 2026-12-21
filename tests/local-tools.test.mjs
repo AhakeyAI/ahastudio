@@ -177,13 +177,14 @@ test('MCP launch requires the selected Node on every launch, until explicitly re
   await localTools.choose('node', chosen);
   const args = () => resolveMcpLaunchArgs('codex', { mcpServerPath: join(root, 'proxy.cjs') });
   assert.ok(args().includes('mcp_servers.aha.command=' + JSON.stringify(chosen)));
+  assert.ok(!args().some(arg => arg.includes('AHA_ORCHESTRATION_URL')));
   await rm(chosen);
   assert.throws(args, (error) => error.message.includes(chosen));
   // Never launch the machine's real CLI, even if the runtime guard regresses.
   const stub = await program(root, programName('claude'));
   await localTools.choose('claude', stub);
   await rm(stub);
-  const spec = { cliId: 'claude', cwd: root, credentials: { url: 'http://127.0.0.1:1', token: 'test' }, approvedTools: [] };
+  const spec = { cliId: 'claude', cwd: root, credentials: { url: 'http://127.0.0.1:1', token: 'test' }, requiredTool: null, approvedTools: [] };
   for (const launch of launchers) assert.throws(() => launch(spec), error => error.message.includes(chosen));
   await localTools.reset('node');
   assert.ok(args().includes('mcp_servers.aha.command=' + JSON.stringify(automatic)));

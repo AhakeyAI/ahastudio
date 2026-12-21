@@ -1,8 +1,6 @@
 // Pure helpers for the Agent session timeline: patch merging, step grouping, and formatting.
 import type {
   AgentSessionInfo,
-  OrchestrationDispatchRecord,
-  OrchestrationDispatchStage,
   WorkerTimelineFileChange,
   WorkerTimelineItem,
   WorkerTimelinePatch,

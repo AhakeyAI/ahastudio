@@ -247,7 +247,7 @@ macOS builds without a Developer ID certificate automatically fall back to ad-ho
 │   ├── git/                      # Git wrappers, porcelain parsing, controlled commit/merge, worktree lifecycle & setup
 │   ├── ipc/                      # Domain-scoped strict-Zod IPC handlers
 │   ├── local-tools/              # Local CLI & runtime discovery, env config, account status & update checks
-│   ├── orchestration/            # 19 kept shared kernel files (session manager, Codex App Server, permissions, placement)
+│   ├── orchestration/            # 18 kept shared kernel files (session manager, Codex App Server, permissions, placement)
 │   ├── persistence/              # SQLite Profile Workers (sqlite/), whole-Profile backup/restore, startup recovery & atomic file publish
 │   ├── project-brain/            # Auto Memory, history, recall, background tool-less Tidy-Up, journal & salvage
 │   ├── shared/                   # Shared main-process utilities (tool-less CLI, loopback port, terminal protocol)

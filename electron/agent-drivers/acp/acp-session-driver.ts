@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import { appClientInfo } from '../../app-identity.js';
+import { validateApprovedTools } from '../../orchestration/agent-session-driver.js';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -75,16 +76,11 @@ export interface AcpDriverOptions {
   env?: NodeJS.ProcessEnv;
   /** ACP `mcpServers` for every session/new|load|resume (the Aha server when orchestrating); none by default. */
   mcpServers?: readonly AcpMcpServer[];
-  /**
-   * The Aha server's role in `mcpServers`. Callers pass `approvedTools` for the Workstream / Swarm
-   * plane; omitting it only falls back to the legacy worker allowlist.
-   */
+  /** ACP uses the mounted server role and explicit worker permissions. */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
     serverName?: string;
-    allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
-    approvedTools?: readonly string[];
+    approvedTools: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
@@ -231,6 +227,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     private readonly events: AgentSessionEvents,
     options: AcpDriverOptions = {},
   ) {
+    if (options.ahaMcp) validateApprovedTools(options.ahaMcp.approvedTools);
     this.provider = spec.driver;
     this.capabilities = { resume: true, steer: driverCapabilities(spec.driver).supportsSteer, policies: driverCapabilities(spec.driver).policies };
     this.acceptanceWindowMs = options.acceptanceWindowMs ?? 1_500;
@@ -551,8 +548,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     ];
     const tool = names.map(parseAhaMcpToolName).find(Boolean);
     return tool ? ahaToolDecision(this.ahaMcp.role, tool, this.policy, {
-      allowSubWorkers: this.ahaMcp.allowSubWorkers,
-      ...(this.ahaMcp.approvedTools !== undefined ? { approvedTools: this.ahaMcp.approvedTools } : {}),
+      approvedTools: this.ahaMcp.approvedTools,
     }) : null;
   }
 
@@ -965,7 +961,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     // A sandboxed worker's answers never persist: no "always" option in either direction.
     const reject = pick(this.scope === 'direct' ? ['reject_once', 'reject_always'] : ['reject_once']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
-    // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
+    // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
     const sandboxBypass = object(request.toolCall).dangerouslyDisableSandbox === true ||

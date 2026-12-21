@@ -9,14 +9,13 @@ import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from './agent-session-driver.js';
-import { DriverSteerError } from './agent-session-driver.js';
+import { DriverSteerError, validateAhaMcpTools, validateApprovedTools, type AhaMcpToolConfig } from './agent-session-driver.js';
 import {
   CODEX_SANDBOX_TYPE, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, codexPermissionPolicy, effectivePermissionState,
   isMethodNotFoundError, permissionStateFrom, projectCodexAutoSandbox, readCodexAutoReviewDenial, samePermissionState,
   type AgentPermissionState, type CodexPermissionPolicy, type CodexWorkspaceSandbox, type EffectivePermissionState,
   type PermissionExecutionScope,
 } from './agent-permissions.js';
-import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
 import {
@@ -296,47 +295,6 @@ export function codexTimelineEvents(method: string, params: Obj): WorkerTimeline
       return [];
   }
 }
-export function enabledCodexPilot(platform: NodeJS.Platform, setting: boolean, override?: string): boolean {
-  return platform === 'win32' && (override === '1' || (override !== '0' && setting));
-}
-
-// These calls are part of the Worker dispatch contract and still use Worker-scoped auth.
-export const WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('writable-worker');
-
-/** Coordinator tools a Worker allowed to start sub-Workers runs to manage them; none is destructive. */
-export const SUB_WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpSubWorkerTools('writable-worker');
-
-/**
- * Aha tools a headless Worker runs without a driver prompt: the dispatch contract (the same for
- * every tier, so a Worker switched to full-auto between turns keeps them), plus the sub-Worker
- * tools when the person let this Worker start sub-Workers. Sub-Worker starts stay gated by the
- * orchestration service (depth limit and dispatch confirmation), not by the driver.
- */
-export function workerApprovedMcpTools(options?: {
-  policy?: AgentSessionPolicy;
-  allowSubWorkers?: boolean;
-  role?: Exclude<McpToolRole, 'coordinator'>;
-}): readonly string[] {
-  return mcpToolsForRole(options?.role ?? 'writable-worker', { canDelegate: options?.allowSubWorkers === true });
-}
-
-/**
- * Coordinator tools a session runs without a Codex prompt: reads, plus calls the orchestration
- * service already gates (delegate_task waits for the person's confirmation in chat or in the UI).
- * Argument-sensitive tools go through the authenticated service gate.
- */
-export const COORDINATOR_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('coordinator')
-  .filter((name) => MCP_TOOL_PERMISSIONS[name].permission !== 'gated');
-
-/**
- * The launch list is independent of the current tier. The host authorizes management and
- * integration requests at call time, including the resolved Git publication target.
- */
-export function coordinatorApprovedMcpTools(_policy: AgentSessionPolicy): readonly string[] {
-  // Argument-sensitive authorization runs in the authenticated orchestration service.
-  return mcpToolsForRole('coordinator');
-}
-
 /**
  * `turn/start` input for a message. Images go as image items; every saved file, images included,
  * is also named with its path in the text so the agent can open it with its own tools.
@@ -358,8 +316,9 @@ export function codexTurnInput(prompt: string, attachments: readonly AgentTurnAt
 }
 
 export function codexMcpConfigArgs(
-  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
+  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools: readonly string[]; optional?: boolean },
 ): string[] {
+  validateApprovedTools(mcp.approvedTools);
   const mcpEnv = Object.entries(mcp.env).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ');
   return [
     '-c', `mcp_servers.aha.command=${JSON.stringify(node)}`,
@@ -369,7 +328,7 @@ export function codexMcpConfigArgs(
     // An optional server (project memory in a plain conversation) must never fail the conversation
     // or change how Codex itself works.
     ...(mcp.optional ? [] : codexCoordinationArgs),
-    ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)
+    ...mcp.approvedTools
       .flatMap((tool) => ['-c', `mcp_servers.aha.tools.${tool}.approval_mode="approve"`]),
   ];
 }
@@ -387,7 +346,7 @@ const codexCoordinationArgs = [
 ];
 
 export function codexAppServerArgs(
-  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
+  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools: readonly string[]; optional?: boolean },
 ): string[] {
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
@@ -400,22 +359,21 @@ export function launchCodexPilot(options: {
   /**
    * Aha MCP wiring for a Workstream/Swarm sub-agent or coordinating session; a plain session runs
    * without it. Callers on the Workstream and Swarm planes pass explicit `requiredTool` and
-   * `approvedTools` (omitting them falls back to legacy v1 defaults in `mcp-tool-permissions.ts`).
+   * `approvedTools` for each mounted server.
    * `secrets` adds explicit secret strings to redact alongside standard `AHA_*` tokens in `env`.
    */
-  mcp?: {
+  mcp?: AhaMcpToolConfig & {
     serverPath: string;
     env: Record<string, string>;
-    requiredTool?: string | null;
     /** Non-fatal MCP tool to warm up before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
     warmTool?: string | null;
-    approvedTools?: readonly string[];
     secrets?: readonly string[];
     /** Not required at startup and no change to Codex's own multi-agent defaults. */
     optional?: boolean;
   };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
+  if (options.mcp) validateAhaMcpTools(options.mcp);
   const codex = localTools.get('codex', { fresh: true });
   if (codex.problem === 'not-found') throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
   if (codex.problem === 'node-missing') throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
@@ -440,7 +398,7 @@ export function launchCodexPilot(options: {
     options.events,
     30_000,
     ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
-    options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
+    options.mcp?.requiredTool ?? null,
     options.diagnostics === true,
     options.mcp?.warmTool ?? null,
   );
@@ -499,7 +457,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly requestTimeoutMs = 30_000,
     private readonly secrets: readonly string[] = [],
     /** Aha MCP tool the thread must expose before it is usable; null for sessions without Aha MCP. */
-    private readonly requiredMcpTool: string | null = 'report_done',
+    private readonly requiredMcpTool: string | null = null,
     private readonly diagnostics = false,
     /** Non-fatal Aha MCP tool warmed up in `open()` so Codex never caches an empty catalog before Turn 1. */
     private readonly warmMcpTool: string | null = null,

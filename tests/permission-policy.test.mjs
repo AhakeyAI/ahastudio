@@ -6,18 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import {
-  COORDINATOR_HTTP_ACTIONS,
-  GATED_COORDINATOR_ACTIONS,
-  MCP_TOOL_NAMES,
-  MCP_TOOL_PERMISSIONS,
-  SUB_WORKER_HTTP_ACTIONS,
-  WORKER_HTTP_ACTIONS,
-  httpActionsForRole,
-  mcpSubWorkerTools,
-  mcpToolRoleFor,
-  mcpToolsForRole,
-} from '../dist-electron/orchestration/mcp-tool-permissions.js';
+import { workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
+import { swarmApprovedTools } from '../dist-electron/swarm/swarm-permissions.js';
 import {
   AUTO_DENY_ALERT_THRESHOLD_MAX,
   AUTO_DENY_ALERT_THRESHOLD_MIN,
@@ -178,7 +168,8 @@ test('unattended mode denies everything off the whitelist with default or custom
   assert.equal(on.decision, 'deny');
   assert.equal(on.rule, 'unattended');
   assert.match(on.guidance, /auto-denied/);
-  assert.match(on.guidance, /report_done\(outcome="blocked"\)/);
+  assert.match(on.guidance, /explain the blocker/);
+  assert.doesNotMatch(on.guidance, /report_done/);
 
   const custom = evaluatePermissionRequest(facts, {
     settings: policy({ whitelistReadOnly: true, unattended: true }),
@@ -260,47 +251,17 @@ test('audit summaries redact secrets and facts extractors normalize hook and run
   );
 });
 
-test('the MCP tool table drives role filtering, sub-Worker expansion, and HTTP action sets', () => {
-  for (const name of MCP_TOOL_NAMES) {
-    assert.doesNotMatch(name, /setting|policy|permission/);
-    const entry = MCP_TOOL_PERMISSIONS[name];
-    assert.ok(entry.group && entry.scope && entry.permission && entry.actions.length, name);
+test('current MCP roles isolate delegation and integration from worker tools', () => {
+  const coordinator = workstreamToolsForRole('orchestrator');
+  for (const tool of ['SpawnAgent', 'GitMergePreview', 'GitMerge', 'GitCleanup']) {
+    assert.ok(coordinator.includes(tool), tool);
+    for (const tools of [workstreamToolsForRole('task-agent'), workstreamToolsForRole('listener'), swarmApprovedTools('member')]) {
+      assert.ok(!tools.includes(tool), tool);
+    }
   }
-  const coordinator = mcpToolsForRole('coordinator');
-  for (const name of ['delegate_task', 'manage_worker', 'integrate_worker', 'finalize_run_integration', 'verify_worker']) {
-    assert.ok(coordinator.includes(name), name);
+  assert.ok(workstreamToolsForRole('task-agent').includes('SendMessage'));
+  assert.ok(swarmApprovedTools('member').includes('post_message'));
+  for (const role of ['orchestrator', 'task-agent', 'swarm-member', 'listener', 'user']) {
+    assert.ok(!workstreamToolsForRole(role).some(name => ['report_done', 'delegate_task', 'integrate_worker'].includes(name)));
   }
-  assert.ok(!coordinator.includes('report_done'));
-  const destructive = ['manage_worker', 'reconcile_worker', 'integrate_worker', 'finalize_run_integration'];
-  assert.deepEqual(Object.values(GATED_COORDINATOR_ACTIONS).sort(), [...destructive].sort());
-
-  for (const role of ['writable-worker', 'readonly-worker', 'reviewer']) {
-    const plain = mcpToolsForRole(role);
-    assert.ok(plain.includes('report_done') && plain.includes('ask_coordinator'), role);
-    for (const name of ['delegate_task', 'message_worker', ...destructive]) assert.ok(!plain.includes(name), `${role} ${name}`);
-    const lead = mcpToolsForRole(role, { canDelegate: true });
-    for (const name of destructive) assert.ok(!lead.includes(name), `${role} lead ${name}`);
-  }
-  assert.ok(mcpToolsForRole('writable-worker', { canDelegate: true }).includes('delegate_task'));
-  assert.ok(mcpToolsForRole('readonly-worker', { canDelegate: true }).includes('delegate_task'));
-  assert.ok(!mcpToolsForRole('reviewer', { canDelegate: true }).includes('delegate_task'), 'reviewers never delegate');
-  assert.deepEqual(mcpSubWorkerTools('reviewer'), []);
-
-  assert.equal(mcpToolRoleFor(null, false), 'coordinator');
-  assert.equal(mcpToolRoleFor(null, true), 'readonly-worker');
-  assert.equal(mcpToolRoleFor({ reviewOfDispatchId: 'd1', readOnly: true }, true), 'reviewer');
-  assert.equal(mcpToolRoleFor({ readOnly: true }, true), 'readonly-worker');
-  assert.equal(mcpToolRoleFor({ workerPolicy: 'workspace-write' }, true), 'writable-worker');
-
-  assert.deepEqual([...WORKER_HTTP_ACTIONS].sort(), [
-    'ask-self', 'board-post', 'board-read', 'board-wait', 'check', 'dispatch-show', 'inbox', 'mcp-context', 'run-current', 'run-show',
-    'send', 'task-list', 'task-show', 'worker-diff', 'worker-done-self', 'worker-list', 'worker-read', 'worker-show',
-  ]);
-  assert.deepEqual([...SUB_WORKER_HTTP_ACTIONS].sort(), ['agents', 'delegate-task', 'role-message']);
-  assert.deepEqual([...COORDINATOR_HTTP_ACTIONS].sort(), [
-    'agents', 'board-post', 'board-read', 'board-wait', 'check', 'coordinator-status', 'delegate-task', 'dispatch-show', 'facts', 'inbox',
-    'mcp-context', 'role-manage', 'role-message', 'run-current', 'run-diff', 'run-finalize', 'run-show', 'task-list', 'task-show',
-    'verification-start', 'worker-diff', 'worker-integrate', 'worker-list', 'worker-read', 'worker-reconcile', 'worker-show',
-  ]);
-  assert.ok(!httpActionsForRole('reviewer', { canDelegate: true }).has('delegate-task'));
 });

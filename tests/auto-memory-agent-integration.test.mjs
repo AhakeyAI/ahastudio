@@ -463,7 +463,7 @@ test('ClaudeSessionDriver warms optional memory MCP non-fatally and emits onCont
       onExit: () => {},
     }, {
       sessionId: 'claude-mem-1', policy: 'workspace-write', executionScope: 'direct',
-      ahaMcp: { role: 'coordinator', warmTool: 'MemoryRead', approvedTools: ['MemoryRead', 'MemoryRemember'] },
+      ahaMcp: { role: 'coordinator', requiredTool: null, warmTool: 'MemoryRead', approvedTools: ['MemoryRead', 'MemoryRemember'] },
     })
     return { driver, getCompacted: () => compacted, getMcpChecks: () => mcpChecks }
   }

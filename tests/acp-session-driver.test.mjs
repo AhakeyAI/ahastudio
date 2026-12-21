@@ -222,7 +222,7 @@ test('direct coordinator Aha allowlist never answers with allow_always on its ow
   const { acp, io, rec } = await openDriver('grok', {
     sessionNew: { sessionId: 's1' }, permissionOptions: alwaysOnly,
     toolCall: { toolCallId: 'tc1', kind: 'tool', title: 'mcp__aha__swarm', rawInput: { action: 'status' } },
-    options: { executionScope: 'direct', permission: S('full-access'), ahaMcp: { role: 'coordinator' } },
+    options: { executionScope: 'direct', permission: S('full-access'), ahaMcp: { role: 'coordinator', approvedTools: [] } },
     open: { permission: S('full-access'), executionScope: 'direct' },
     onRequest: async () => ({ decision: 'accept' }),
   });

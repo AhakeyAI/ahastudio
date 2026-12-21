@@ -569,12 +569,6 @@ function extractBearerOrHookToken(req: IncomingMessage): string | null {
   return null;
 }
 
-export type OrchestrationHttpHandler = (
-  action: string,
-  payload: unknown,
-  context: { signal: AbortSignal; callerPaneId: string | null }
-) => Promise<{ status: number; body: Record<string, unknown> }>;
-
 export type CompanionHttpHandler = (
   namespace: 'terminal' | 'worktree' | 'skills',
   action: string,
@@ -697,11 +691,7 @@ export function formatAdditionalContextHookStdout(
   })}\n`;
 }
 
-export interface AgentHookBinShim {
-  applyToEnv: (env: Record<string, string>) => Record<string, string>;
-}
-
-const MAX_ORCHESTRATION_BODY_BYTES = 256 * 1024;
+const MAX_COMPANION_BODY_BYTES = 256 * 1024;
 
 function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -746,16 +736,12 @@ function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<un
 export class AgentHookServer {
   private readonly token = randomBytes(32).toString('hex');
   private paneKey = randomBytes(32);
-  private readonly workerKey = randomBytes(32);
-  private readonly sessionKey = randomBytes(32);
   private server: Server | null = null;
   private boundPort: number | null = null;
-  private orchestrationHandler: OrchestrationHttpHandler | null = null;
   private companionHandler: CompanionHttpHandler | null = null;
   private permissionHookInterceptor: PermissionHookInterceptor | null = null;
   private userPromptInterceptor: UserPromptInterceptor | null = null;
   private postToolInterceptor: PostToolInterceptor | null = null;
-  private orchestrationBinShim: AgentHookBinShim | null = null;
   private endpointFile: string | null = null;
 
   constructor(private readonly store: AgentStatusStore) {}
@@ -775,62 +761,13 @@ export class AgentHookServer {
     return createHmac('sha256', this.paneKey).update(ptyId).digest('hex');
   }
 
-  private workerToken(workerId: string, purpose: 'identity' | 'transport'): string {
-    return createHmac('sha256', this.workerKey).update(`${purpose}:${workerId}`).digest('hex');
-  }
-
-  private sessionToken(sessionId: string, purpose: 'identity' | 'transport'): string {
-    return createHmac('sha256', this.sessionKey).update(`${purpose}:${sessionId}`).digest('hex');
-  }
-
-  /** Credentials for an Agent session acting as a Coordinator; they cannot pass as a Worker or a pane. */
-  envForSession(sessionId: string): Record<string, string> {
-    if (this.boundPort === null || !AGENT_SESSION_ID.test(sessionId)) {
-      throw new Error('Cannot configure authentication for the Agent session');
-    }
-    return {
-      AHA_SESSION_ID: sessionId,
-      AHA_SESSION_TOKEN: this.sessionToken(sessionId, 'identity'),
-      AHA_ORCHESTRATION_URL: `http://127.0.0.1:${this.boundPort}/orchestration`,
-      AHA_AGENT_HOOK_TOKEN: this.sessionToken(sessionId, 'transport'),
-    };
-  }
-
-  envForWorker(workerId: string): Record<string, string> {
-    if (this.boundPort === null || !HEADLESS_WORKER_ID.test(workerId)) {
-      throw new Error('Cannot configure authentication for the headless Worker');
-    }
-    return {
-      AHA_WORKER_ID: workerId,
-      AHA_WORKER_TOKEN: this.workerToken(workerId, 'identity'),
-      AHA_ORCHESTRATION_URL: `http://127.0.0.1:${this.boundPort}/orchestration`,
-      AHA_AGENT_HOOK_TOKEN: this.workerToken(workerId, 'transport'),
-    };
-  }
-
-  private authenticatedCaller(req: IncomingMessage, url: string): string | null | undefined {
+  private authenticatedCaller(req: IncomingMessage): string | null | undefined {
     const candidate = extractBearerOrHookToken(req);
     if (!candidate) return undefined;
 
-    const workerId = req.headers['x-aha-worker-id'];
-    const workerToken = req.headers['x-aha-worker-token'];
-    const sessionId = req.headers['x-aha-session-id'];
-    const sessionToken = req.headers['x-aha-session-token'];
-    const claimsWorker = workerId !== undefined || workerToken !== undefined;
-    if (sessionId !== undefined || sessionToken !== undefined) {
-      return !claimsWorker && url.startsWith('/orchestration/') && typeof sessionId === 'string' &&
-        AGENT_SESSION_ID.test(sessionId) && typeof sessionToken === 'string' &&
-        tokensEqual(this.sessionToken(sessionId, 'identity'), sessionToken) &&
-        tokensEqual(this.sessionToken(sessionId, 'transport'), candidate)
-        ? sessionId : undefined;
-    }
-    if (claimsWorker) {
-      // A Worker must not be able to use its transport token with the identity headers removed.
-      return url.startsWith('/orchestration/') && typeof workerId === 'string' && HEADLESS_WORKER_ID.test(workerId) &&
-        typeof workerToken === 'string' && tokensEqual(this.workerToken(workerId, 'identity'), workerToken) &&
-        tokensEqual(this.workerToken(workerId, 'transport'), candidate)
-        ? workerId : undefined;
-    }
+    // Retired session/worker credentials must never be treated as pane requests.
+    if (['x-aha-worker-id', 'x-aha-worker-token', 'x-aha-session-id', 'x-aha-session-token']
+      .some(header => req.headers[header] !== undefined)) return undefined;
     if (!tokensEqual(this.token, candidate)) return undefined;
 
     const ptyId = req.headers['x-aha-pty-id'];
@@ -867,10 +804,6 @@ export class AgentHookServer {
     }
   }
 
-  setOrchestrationHandler(handler: OrchestrationHttpHandler | null): void {
-    this.orchestrationHandler = handler;
-  }
-
   setCompanionHandler(handler: CompanionHttpHandler | null): void {
     this.companionHandler = handler;
   }
@@ -887,10 +820,6 @@ export class AgentHookServer {
     this.postToolInterceptor = interceptor;
   }
 
-  setOrchestrationBinShim(shim: AgentHookBinShim | null): void {
-    this.orchestrationBinShim = shim;
-  }
-
   get port(): number | null {
     return this.boundPort;
   }
@@ -901,25 +830,22 @@ export class AgentHookServer {
 
   envForPane(ptyId: string): Record<string, string> {
     if (this.boundPort === null) {
-      const base: Record<string, string> = {
+      return {
         AHA_TERMINAL_ID: ptyId,
         AHA_ORCHESTRATION_PANE_TOKEN: this.paneToken(ptyId),
         PI_PROGRAM_STATUS: '1',
         ...(this.endpointFile ? { AHA_AGENT_HOOK_ENDPOINT_FILE: this.endpointFile } : {}),
       };
-      return this.orchestrationBinShim ? this.orchestrationBinShim.applyToEnv(base) : base;
     }
-    const base: Record<string, string> = {
+    return {
       AHA_TERMINAL_ID: ptyId,
       AHA_ORCHESTRATION_PANE_TOKEN: this.paneToken(ptyId),
       PI_PROGRAM_STATUS: '1',
       AHA_AGENT_HOOK_PORT: String(this.boundPort),
       AHA_AGENT_HOOK_TOKEN: this.token,
       AHA_AGENT_HOOK_URL: `http://127.0.0.1:${this.boundPort}/hook`,
-      AHA_ORCHESTRATION_URL: `http://127.0.0.1:${this.boundPort}/orchestration`,
       ...(this.endpointFile ? { AHA_AGENT_HOOK_ENDPOINT_FILE: this.endpointFile } : {}),
     };
-    return this.orchestrationBinShim ? this.orchestrationBinShim.applyToEnv(base) : base;
   }
 
   async start(): Promise<{ port: number; token: string }> {
@@ -968,7 +894,7 @@ export class AgentHookServer {
 
     // Authenticate before reading any request body.
     const rawUrl = (req.url ?? '/').split('?')[0] ?? '/';
-    const callerPaneId = this.authenticatedCaller(req, rawUrl);
+    const callerPaneId = this.authenticatedCaller(req);
     if (callerPaneId === undefined) {
       sendJson(res, 403, { ok: false, error: 'Unauthorized' }, true);
       req.resume();
@@ -987,7 +913,7 @@ export class AgentHookServer {
       res.setTimeout(0);
       let payload: unknown;
       try {
-        payload = await readBoundedJsonBody(req, MAX_ORCHESTRATION_BODY_BYTES);
+        payload = await readBoundedJsonBody(req, MAX_COMPANION_BODY_BYTES);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Invalid request body';
         sendJson(res, msg.includes('large') ? 413 : 400, { ok: false, error: msg }, true);
@@ -1001,64 +927,6 @@ export class AgentHookServer {
       res.once('close', onSocketClose);
       try {
         const result = await this.companionHandler(namespace, action, payload, {
-          signal: abortController.signal,
-          callerPaneId,
-        });
-        if (!res.writableEnded) {
-          sendJson(res, result.status, result.body, true);
-        }
-      } catch (err) {
-        if (!res.writableEnded) {
-          sendJson(
-            res,
-            500,
-            { ok: false, error: err instanceof Error ? err.message : 'Internal error' },
-            true
-          );
-        }
-      } finally {
-        req.removeListener('aborted', onSocketClose);
-        res.removeListener('close', onSocketClose);
-      }
-      return;
-    }
-
-    if (rawUrl.startsWith('/orchestration/')) {
-      const action = rawUrl.slice('/orchestration/'.length);
-      if (!action || action.includes('/') || !this.orchestrationHandler) {
-        sendJson(
-          res,
-          404,
-          { ok: false, error: this.orchestrationHandler ? 'Not Found' : 'Orchestration unavailable' },
-          true
-        );
-        req.resume();
-        return;
-      }
-
-      req.setTimeout(0);
-      res.setTimeout(0);
-
-      let payload: unknown;
-      try {
-        payload = await readBoundedJsonBody(req, MAX_ORCHESTRATION_BODY_BYTES);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Invalid request body';
-        sendJson(res, msg.includes('large') ? 413 : 400, { ok: false, error: msg }, true);
-        return;
-      }
-
-      const abortController = new AbortController();
-      const onSocketClose = () => {
-        if (!res.writableFinished) {
-          abortController.abort();
-        }
-      };
-      req.once('aborted', onSocketClose);
-      res.once('close', onSocketClose);
-
-      try {
-        const result = await this.orchestrationHandler(action, payload, {
           signal: abortController.signal,
           callerPaneId,
         });

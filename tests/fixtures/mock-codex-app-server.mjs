@@ -90,7 +90,7 @@ for await (const line of history) {
     assert.equal(params.serverName, 'aha');
     if (scenario === 'catalog-wait') await delay(250);
     send({ id, result: { data: [{ name: 'aha', tools: {
-      report_done: { name: 'report_done' }, delegate_task: { name: 'delegate_task' },
+      SendMessage: { name: 'SendMessage' }, CreateTask: { name: 'CreateTask' },
     } }] } });
   } else if (method === 'model/list') {
     send({ id, result: { nextCursor: params.cursor ? null : 'page-2', data: params.cursor
