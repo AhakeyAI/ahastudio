@@ -66,7 +66,7 @@ export interface WakeResolution {
 }
 
 /**
- * Who a post wakes (§5.2): `@name`, `@group` (`audit` -> `audit-1..k`), `@#channel` subscribers,
+ * Who a post wakes: `@name`, `@group` (`audit` -> `audit-1..k`), `@#channel` subscribers,
  * and `@all` only from the coordinator or person.
  */
 export function resolveWakeTargets(input: {
@@ -128,7 +128,7 @@ function pairKey(a: string, b: string): string {
 }
 
 /**
- * Ring breaker (§5.2 guard 2). Member-to-member wakes count per unordered pair; the coordinator
+ * Ring breaker. Member-to-member wakes count per unordered pair; the coordinator
  * or person speaking resets every count. A pair over `limit` is not woken and is reported instead.
  * Mutates `session.peerWakeCounts`.
  */

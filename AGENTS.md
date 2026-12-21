@@ -67,8 +67,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 
 ## Reference code and attribution
 
-- `t3code/` is a local shallow clone of pingdotgg/t3code (MIT), excluded via `.git/info/exclude`.
-  Its `AGENTS.md` describes T3 Code's own toolchain and does not apply to this repo.
+- `t3code/` (excluded via `.git/info/exclude`) and `dsh-superagent-prototype/` (excluded via
+  `.gitignore`) are local reference repositories. Their docs and `AGENTS.md` describe those external
+  projects and do not apply to this repo.
 - Code ported from Orca or T3 Code keeps an attribution header and is listed in
   `THIRD_PARTY_NOTICES.md`. Port logic and visuals; do not adopt Effect-TS, Tailwind, React 19,
   Base UI, or TipTap.
@@ -185,8 +186,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `maxRunningAgentsPerCli` (2), `agentStallWarningMinutes` (10); 0 turns each off. Services built without an
   admission table (tests) have no cap. Tests: `tests/agent-scheduling.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
-  `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-http.ts`,
-  `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-types.ts`,
+  `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-git-delivery.ts`, `swarm-http.ts`,
+  `swarm-permissions.ts`, `swarm-prompts.ts`, `swarm-tool-defs.ts`, `swarm-types.ts`,
   `swarm-view.ts`). All Swarms belong to Workstreams. `RuntimeSwarms` holds plain protocol records;
   the authoritative rows in `runtime.db` are a team in `swarms`, one `swarm-member` agent per member
   (protocol fields in `mesh`), and one `swarm-post` Board event per post. Only nested teams route
@@ -260,10 +261,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `src/lib/composer-slash-commands.ts`, `src/lib/timeline-scroll-anchoring.ts`, and
   `src/lib/timeline-history-model.ts` (durable-history paging, with `src/hooks/useTimelineHistory.ts`).
 - `electron/workstream/` — Workstreams platform, headless (`workstream-store.ts`, `workstream-tasks.ts`,
-  `local-shared-space.ts`, `shared-space-provider.ts`, `workstream-agent-runner.ts`,
-  `workstream-service.ts`, `workstream-wake-queue.ts`, `runtime-swarms.ts`, `ask-user-queue.ts`,
-  `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`, `workstream-session-sync.ts`,
-  `workstream-view.ts`, `workstream-http.ts`,
+  `workstream-task-deps.ts`, `local-shared-space.ts`, `shared-space-provider.ts`,
+  `workstream-agent-runner.ts`, `workstream-service.ts`, `workstream-wake-queue.ts`,
+  `runtime-swarms.ts`, `runtime-delivery-ledger.ts`, `ask-user-queue.ts`,
+  `workstream-git-delivery.ts`, `workstream-handoff.ts`, `workstream-headings.ts`,
+  `workstream-rollover.ts`, `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`,
+  `workstream-session-sync.ts`, `workstream-tool-defs.ts`, `workstream-transcript.ts`,
+  `workstream-types.ts`, `workstream-view.ts`, `workstream-http.ts`,
   `workstream-permissions.ts`).
   - `main.ts` wraps `SwarmService` hooks with `workstreamService.swarmHooks(...)`; nested Swarms
     never reach `SwarmCoordinatorWakes` (they wake the Orchestrator under the Workstream's key). Sessions carry `workstreamId` (owner, D1) and `sessionRole`;

@@ -27,7 +27,7 @@ export interface DriverLaunchOptions {
   resumeSessionId?: string;
   /** Coordinator rules for an orchestrating session; Claude Code takes them at launch. */
   developerInstructions?: string;
-  /** The Swarm 2.0 session this coordinator drives; it gets the Swarm MCP server instead of Aha v1. */
+  /** The Swarm 2.0 session this coordinator drives; it mounts `agent-mcp-server.cjs` on the Swarm plane. */
   swarmId?: string;
   /** A plain conversation that may start a Swarm itself: it gets the Swarm MCP in lobby mode. */
   swarmLobby?: boolean;
@@ -48,7 +48,7 @@ export interface AhaMcpServerSpec {
   requiredTool?: string | null;
   /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
   warmTool?: string | null;
-  /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
+  /** Explicit Aha MCP tools auto-approved for a worker; callers pass plane tools explicitly (omitted hits the legacy fallback allowlist). */
   approvedTools?: readonly string[];
   /** Additional secret values to redact from driver output, timeline, and errors (merged with `ahaMcpSecrets(env)`). */
   secrets?: readonly string[];
@@ -176,7 +176,7 @@ export interface HeadlessWorkerDriverLaunchOptions {
   developerInstructions?: string;
   /** Aha MCP tool that must be listed before the session opens; `null` disables the check. */
   requiredTool?: string | null;
-  /** Explicit Aha MCP tools auto-approved without a driver prompt; omitted uses the legacy worker allowlist. */
+  /** Explicit Aha MCP tools auto-approved without a driver prompt; callers pass plane tools explicitly (omitted hits the legacy fallback allowlist). */
   approvedTools?: readonly string[];
 }
 

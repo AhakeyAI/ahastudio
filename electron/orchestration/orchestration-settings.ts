@@ -1,7 +1,8 @@
 /**
- * Orchestration-related app settings. After W4b (ADR D7) only the collaboration-platform
- * switches remain: the v1 runtime's review, publication, dispatch and verification settings
- * are gone because the host never verifies, merges, or publishes.
+ * Orchestration-related app settings. Only collaboration-platform, Auto Memory, and sub-agent
+ * scheduling switches remain: the v1 runtime's review, publication, dispatch and verification
+ * settings are gone (the host never runs verification, blind review, or the v1 publish pipeline;
+ * managed Git delivery follows ADR D7.1).
  */
 export interface MemoryTidyUpSettings {
   on: boolean;

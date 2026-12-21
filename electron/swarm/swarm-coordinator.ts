@@ -5,7 +5,7 @@ import { memoryCandidates } from './swarm-board.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmPost, SwarmSession } from './swarm-types.js';
 
-/** Posts gathered into one coordinator wake: the 2-second aggregation window (§5.2 guard 3). */
+/** Posts gathered into one coordinator wake: the 2-second aggregation window. */
 export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
 
 /**

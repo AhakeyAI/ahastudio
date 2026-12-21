@@ -222,7 +222,7 @@ test('restoring an older snapshot upgrades it behind its own pre-upgrade backup;
 });
 
 // ------------------------------------------------------------------------------------------------
-// §8.1 isolation: legacy files under <userData> are never read, written or deleted, in any thread.
+// Legacy isolation: retired files under <userData> are never read, written or deleted, in any thread.
 
 const sentinel = fileURLToPath(new URL('./helpers/legacy-access-sentinel.cjs', import.meta.url));
 const startupChild = fileURLToPath(new URL('./helpers/p6-startup-child.mjs', import.meta.url));

@@ -3,7 +3,7 @@ import { isPathInside } from './git-panel-model';
 import { integrationControls, shortRef, type IntegrationControls } from './git-delivery-ui-model';
 
 /**
- * The Worktrees panel as an outcome view (git-workflow-2 §2.5): one row per worktree or surviving
+ * The Worktrees panel as an outcome view (ADR D7.1): one row per worktree or surviving
  * branch with its unique commits, working-tree state, integration status and the agents using it,
  * plus the integration's verified-merged progress. Pure; the panel feeds Git reads in.
  */

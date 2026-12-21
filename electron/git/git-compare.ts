@@ -5,7 +5,7 @@ import { FULL_GIT_OID, runGitCommand, validateGitRefName, validateRepoRelativePa
 import { inspectGitRepo } from './git-service.js';
 import { parsePorcelainV1Status, type GitStatusFileEntry } from './porcelain-parser.js';
 
-/** Branch comparison for managed delivery (git-workflow-2 §2.3). Read-only. */
+/** Branch comparison for managed delivery (ADR D7.1). Read-only. */
 
 export type GitCompareError = { ok: false; code: string; error: string };
 

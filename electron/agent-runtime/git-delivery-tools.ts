@@ -38,7 +38,7 @@ import type { AgentToolDef } from './tool-defs.js';
 import { cleanupAgentWorktree } from './worktree.js';
 
 /**
- * D7.1 managed Git delivery tools shared by the Workstream and Swarm planes (git-workflow-2 §2.2-§2.6):
+ * D7.1 managed Git delivery tools shared by the Workstream and Swarm planes (docs/adr-d7-1-managed-git-delivery.md):
  * `GitCommit`, `GitPush`, `GitMergePreview`, `GitMerge`, `GitCleanup`. Stateless: the host resolves
  * who is calling from its own records (never from tool arguments), persists every write-ahead record
  * through the ports before the Git side effect, and recomputes `evaluateGitDeliveryAccess` on every
@@ -873,7 +873,7 @@ export interface GitPersonPorts {
 }
 
 /**
- * The person takes the integration over (git-workflow-2 §2.5): `stopping` is durable first, so no
+ * The person takes the integration over (ADR D7.1): `stopping` is durable first, so no
  * queued step starts afterwards; then the in-flight step of the scope settles and every integration
  * writer is stopped behind its OS exit. Only then is the record `taken_over`. A stop that cannot be
  * confirmed leaves it `stopping` (never reported as taken over).
@@ -1428,7 +1428,7 @@ export class GitDeliveryEngine {
     const ref = arg(args, 'source');
     const source = ref ? this.ports.resolveSource(ref) : null;
     if (!source) refuse('not_found', `找不到要合入的 Agent：${ref ?? '(未指定)'}`);
-    // Bound to the previewed commit (§2.3): a branch that moved after GitMergePreview is never merged blind.
+    // Bound to the previewed commit: a branch that moved after GitMergePreview is never merged blind.
     const expectedSourceOid = oid(args.expectedSourceOid);
     if (!expectedSourceOid) {
       refuse('invalid_argument', 'GitMerge(action="merge") 需要 expectedSourceOid：先 GitMergePreview，再传入预览结果里的 sourceOid。', { reason: 'expected_source_oid_required' });
@@ -1612,7 +1612,7 @@ export class GitDeliveryEngine {
 }
 
 /**
- * Isolation verified per driver / platform / launch mode (git-workflow-2 §2.1). An entry is added
+ * Isolation verified per driver / platform / launch mode (ADR D7.1). An entry is added
  * only after `scripts/verify-git-driver-isolation.mjs` passes every check for that combination
  * without a person answering prompts; unverified writers keep `keep-changes` and their existing task
  * abilities. Empty because no measured combination passed (see docs/adr-d7-1-managed-git-delivery.md).

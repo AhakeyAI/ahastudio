@@ -46,8 +46,9 @@ const FORBIDDEN_SUB_STORE_RUNTIME_IMPORTS = new Set([
 
 /**
  * Audited Golden Kernel modules inside `electron/orchestration/` that `electron/swarm/` is
- * permitted to import (docs/architecture.md §2). Every other module in
- * `electron/orchestration/` is legacy v1 runtime and must stay unreachable from `electron/swarm/`.
+ * permitted to import (docs/architecture.md §2). The v1 orchestration runtime is retired; the
+ * remaining files in `electron/orchestration/` are shared session/permission kernels, and Swarm
+ * may only import the allowlisted subset below.
  */
 export const SWARM_ALLOWED_ORCHESTRATION_KERNELS = new Set([
   // Kernel 1: Multi-CLI session & process drivers

@@ -8,9 +8,9 @@ import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
  * Swarm 2.0 domain model (docs/architecture.md). One Swarm is a shared board plus
  * long-lived named members; there are no tasks, dispatches or follow-up chains.
  *
- * D7: the host never merges, verifies or publishes. Members edit inside their own isolated Git
- * worktrees and leave the changes uncommitted; the person reviews the diff in the right panel's
- * Changes / Worktrees tabs and commits or merges by hand.
+ * ADR D7.1: there is no host verification, blind review, or retired v1 publish pipeline. Members
+ * edit inside their own isolated Git worktrees; commits, pushes, and integration follow the
+ * person-scoped managed Git tools and ceilings (see docs/adr-d7-1-managed-git-delivery.md).
  */
 export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';
@@ -39,7 +39,7 @@ export interface SwarmPlanThread {
 }
 
 /**
- * Lightweight plan metadata (§5.5). For `/teamwork` it is the blueprint the person approves before
+ * Lightweight plan metadata. For `/teamwork` it is the blueprint the person approves before
  * any member may be added; for `/swarm` it only groups members into Threads on the overview.
  */
 export interface SwarmPlan {

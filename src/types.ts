@@ -1429,6 +1429,7 @@ export interface WorkerApprovalPayload {
   reason?: string | null;
 }
 
+// Legacy v1 orchestration record types (retired runtime; kept temporarily pending dead-type cleanup).
 export type OrchestrationReviewSeverity = 'P0' | 'P1' | 'P2';
 export type OrchestrationReviewStatus = 'none' | 'pending' | 'passed' | 'rejected' | 'escalated';
 export type OrchestrationIntegrationStatus = 'none' | 'checked' | 'merged' | 'conflict' | 'skipped';
@@ -1456,9 +1457,9 @@ export interface OrchestrationDispatchRecord {
    * and whether a Worker without a process can be woken in place from its provider conversation.
    */
   headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
-  /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
+  /** Legacy v1 field: integrated Worker kept alive across waves. */
   residentAfterIntegration?: { targetBranch: string; integratedBranchOid?: string | null; integratedSnapshotOid?: string | null } | null;
-  /** Latest `manage_worker action="sync_base"` outcome (PR 7C). */
+  /** Legacy v1 field: latest `sync_base` outcome. */
   baseSync?: {
     status: 'synced' | 'conflict';
     at: string;

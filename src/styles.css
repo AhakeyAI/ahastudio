@@ -645,7 +645,7 @@
   animation: avatar-pulse 1.2s ease-in-out infinite;
 }
 /* ==========================================================================
-   Phase 5 — Handheld UI mode (§3.3). APPEND-ONLY block.
+   Handheld UI mode. APPEND-ONLY block.
    All overrides hang off the root .handheld class driven by useHandheldMode
    (settings three-way override + auto heuristic); raw width breakpoints are
    NOT used to pick the mode, only for in-mode fine-tuning below.
@@ -662,7 +662,7 @@
   min-height: 44px;
 }
 
-/* Stage popout entry is disabled in handheld mode (§3.3). */
+/* Stage popout entry is disabled in handheld mode. */
 .handheld .stage-tab-popout { display: none; }
 
 /* ----- In-app directory picker (handheld mode) -----

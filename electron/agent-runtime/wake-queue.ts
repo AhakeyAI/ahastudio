@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
  */
 
 /**
- * Wake priorities (§5.2.1): P0 flushes at once (the person answered an AskUser card or dispatched a
+ * Wake priorities: P0 flushes at once (the person answered an AskUser card or dispatched a
  * document comment); P1 (sub-agent / listener messages, tasks entering review, Swarm `@coordinator`
  * posts) and P2 (low-priority automation digests) gather for the 2-second window.
  */
@@ -18,9 +18,9 @@ export type WakePriority = 'P0' | 'P1' | 'P2';
 export const COORDINATOR_WAKE_WINDOW_MS = 2_000;
 const PRIORITY_ORDER: Record<WakePriority, number> = { P0: 0, P1: 1, P2: 2 };
 const MAX_WAKE_EVENTS = 40;
-/** Default hard byte budget for a single coalesced wake batch delivered to a coordinator (§5.2.2). */
+/** Default hard byte budget for a single coalesced wake batch delivered to a coordinator (16 KiB). */
 export const DEFAULT_WAKE_BATCH_MAX_BYTES = 16 * 1024;
-/** Default per-event hard byte cap in a wake batch (§5.2.2: 4 KiB). */
+/** Default per-event hard byte cap in a wake batch (4 KiB). */
 export const DEFAULT_WAKE_EVENT_MAX_BYTES = 4 * 1024;
 
 export interface WakeEvent {
@@ -142,7 +142,7 @@ export function sliceUtf8Tail(text: string, maxBytes: number): string {
 
 /**
  * Compresses an over-budget payload to head + tail excerpts plus an optional `document://` link
- * while guaranteeing the final UTF-8 byte length stays within `maxBytes` (§5.2.2).
+ * while guaranteeing the final UTF-8 byte length stays within `maxBytes`.
  */
 export function formatBudgetedExcerpt(
   text: string,
@@ -210,7 +210,7 @@ function buildRawWake(
   ].join('\n');
 }
 
-/** The system-turn prompt for one batch, highest priority first, bounded by the 16 KiB hard budget (§5.2.2). */
+/** The system-turn prompt for one batch, highest priority first, bounded by the 16 KiB hard budget. */
 export const MAX_WAKE_BATCH = MAX_WAKE_EVENTS;
 
 export function formatSystemWake(
@@ -346,7 +346,7 @@ export interface SystemWakeQueueOptions {
 }
 
 /**
- * The single system-turn wake queue (§5.2.1, U3). Keys name a wake target (a Workstream's
+ * The single system-turn wake queue (docs/architecture.md). Keys name a wake target (a Workstream's
  * Orchestrator, a conversation coordinating a Swarm); producers on either platform enqueue under
  * the target's key and the registered resolvers describe how to deliver to it. At most one wake per
  * target is in flight; a busy target keeps events queued until it is idle; nothing is delivered while

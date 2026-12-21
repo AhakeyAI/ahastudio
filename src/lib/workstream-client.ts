@@ -306,7 +306,7 @@ function patchEntry(snap: WorkstreamSnapshot, workstream: NonNullable<Workstream
 
 export const workstreamClient = new WorkstreamClient();
 
-/** Opens the right panel on a task (handled by LocalTerminalWorkspace; the task detail tab arrives in W2b). */
+/** Opens the right panel on a task (handled by LocalTerminalWorkspace). */
 export const OPEN_WORKSTREAM_TASK_EVENT = 'aha:open-workstream-task';
 /** Opens a Shared File Space document at an optional heading (handled by the right panel). */
 export const OPEN_WORKSTREAM_DOC_EVENT = 'aha:open-workstream-doc';
@@ -319,7 +319,7 @@ export function openWorkstreamDoc(path: string, heading: string | null | undefin
   window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_DOC_EVENT, { detail: { path, heading: heading ?? null, workstreamId } }));
 }
 
-/** Opens a Workstream agent (session link) in the right panel; the member tab arrives in W2b. */
+/** Opens a Workstream agent (session link) in the right panel. */
 export const OPEN_WORKSTREAM_AGENT_EVENT = 'aha:open-workstream-agent';
 
 export function openWorkstreamAgent(agentId: string, workstreamId: string | null): void {

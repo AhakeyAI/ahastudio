@@ -106,11 +106,11 @@ export interface WorkstreamServiceDeps {
   timelineHistory?: DurableTimelines;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
   measureOutcome?: (agent: WorkstreamAgent) => Promise<AgentOutcomeMeasurement>;
-  /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB). */
   orchestratorMessageMaxBytes?: number;
-  /** Hard UTF-8 byte budget for one coalesced wake batch (default 16 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for one coalesced wake batch (default 16 KiB). */
   wakeBatchMaxBytes?: number;
-  /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB). */
   spaceDocReadMaxBytes?: number;
   wakeWindowMs?: number;
   /**
@@ -148,7 +148,7 @@ export interface WorkstreamServiceDeps {
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
   rollover?: WorkstreamRolloverOptions;
-  /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
+  /** Verified driver isolation for managed Git writes (default: nothing verified; ADR D7.1). */
   gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
   terminalsAt?: (path: string) => boolean;
@@ -166,9 +166,9 @@ export interface CredentialRecord {
 
 const MAX_INLINE_BINARY = 1024 * 1024;
 const MAX_UI_IMAGE_BINARY = 10 * 1024 * 1024;
-/** Default hard byte cap for a single `SendMessage` sent to the Orchestrator (§5.2.2: 4 KiB). */
+/** Default hard byte cap for a single `SendMessage` sent to the Orchestrator (4 KiB). */
 export const DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES = 4 * 1024;
-/** Read-only Shared File Space prefix where host-managed overflow payloads are stored (§5.2.2). */
+/** Read-only Shared File Space prefix where host-managed overflow payloads are stored. */
 export const SYSTEM_OVERFLOW_PREFIX = 'system/overflow/';
 
 /** File name of a wake overflow document: one per stable wake key, so retries never add documents. */
@@ -1008,7 +1008,7 @@ export class WorkstreamService {
   }
 
   /**
-   * A temporary integration agent (D7.1 §2.4): a writable task agent whose directory is the
+   * A temporary integration agent (ADR D7.1): a writable task agent whose directory is the
    * Orchestrator's integration worktree. It resolves a conflicted merge under the usual worktree
    * boundary (host-owned Git subcommands stay blocked), never commits or pushes, and must be archived
    * (OS exit confirmed) before GitMerge continue / abort / finalize. One at a time per integration.
@@ -1191,7 +1191,7 @@ export class WorkstreamService {
   }
 
   /**
-   * Step 1 of the Orchestrator's two-step check (§5.1): the host measures the agent's worktree and
+   * Step 1 of the Orchestrator's two-step outcome check (I4): the host measures the agent's worktree and
    * timeline and issues a one-time `ackToken` bound to that snapshot. Never for the Orchestrator itself.
    */
   async inspectAgentOutcome(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -2201,7 +2201,7 @@ export class WorkstreamService {
   // Shared File Space (I8) ------------------------------------------------------------------------
 
   /**
-   * Saves an over-budget payload under `system/overflow/` (§5.2.2): `<timestamp>-<agentId>.md`, or with a
+   * Saves an over-budget payload under `system/overflow/`: `<timestamp>-<agentId>.md`, or with a
    * stable wake `key` `wake-<agentId>-<sha256(key)[:24]>.md`, written idempotently.
    */
   private async saveOverflowDocument(workstreamId: string, agentId: string, content: string, key?: string): Promise<string | null> {

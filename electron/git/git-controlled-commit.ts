@@ -8,7 +8,7 @@ import { inProgressGitOperations } from './git-merge.js';
 import { parsePorcelainV1Status, type GitStatusFileEntry } from './porcelain-parser.js';
 
 /**
- * Controlled commit for managed sub-agents (git-workflow-2 §2.2): an explicit path list, verified
+ * Controlled commit for managed sub-agents (ADR D7.1): an explicit path list, verified
  * against a baseline taken at assignment, committed with hooks enabled. A refusal never touches the
  * index or the working tree; a hook failure leaves both exactly as the hook left them.
  */

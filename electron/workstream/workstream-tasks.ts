@@ -18,11 +18,11 @@ const TERMINAL_STATUSES: ReadonlySet<WorkstreamTaskStatus> = new Set(['done', 'c
 const MAX_LINKS = 200;
 const MAX_FIELDS = 64;
 const MAX_NOTES = 200_000;
-/** Default page size and compact summary limits for MCP `ListTasks` (§5.2.2). */
+/** Default page size and compact summary limits for MCP `ListTasks`. */
 export const DEFAULT_LIST_TASKS_LIMIT = 50;
 export const MAX_LIST_TASKS_LIMIT = 200;
 export const TASK_NOTES_PREVIEW_CHARS = 240;
-/** Max closed (`done`/`canceled`) tasks returned on page 1 when `statuses` is omitted (§5.2.2). */
+/** Max closed (`done`/`canceled`) tasks returned on page 1 when `statuses` is omitted. */
 export const DEFAULT_CLOSED_TASKS_LIMIT = 10;
 
 type CachedTask = { task: WorkstreamTask; version: number };
@@ -192,7 +192,7 @@ export interface ListTasksPageResult {
   note?: string;
 }
 
-/** Compact notes preview capped at `maxChars` Unicode code points (§5.2.2). */
+/** Compact notes preview capped at `maxChars` Unicode code points. */
 export function summarizeTaskNotes(notes: string, maxChars = TASK_NOTES_PREVIEW_CHARS): { notesPreview: string; notesTruncated: boolean } {
   const trimmed = notes.trim();
   const chars = [...trimmed];
@@ -436,7 +436,7 @@ export class WorkstreamTaskStore {
   }
 
   /**
-   * Context-budgeted task listing for MCP callers (§5.2.2): paginates with `limit` (default 50) +
+   * Context-budgeted task listing for MCP callers: paginates with `limit` (default 50) +
    * `cursor`, returns ≤ 240-char `notesPreview` unless `includeNotes: true`, and folds excess
    * `done`/`canceled` tasks on page 1 when `statuses` is not explicitly specified.
    */

@@ -89,7 +89,7 @@ export function AgentSessionView({
 }) {
   const [reloadKey, setReloadKey] = useState(0);
   const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
-  // A direct session belongs to the person at the keyboard; it has no dispatch, task, or report_done.
+  // A direct session belongs to the person at the keyboard, not a sub-agent or Swarm member.
   const direct = isStandaloneSession(win.workerId);
   const info = useSyncExternalStore(
     agentSessionClient.subscribe,
@@ -574,7 +574,7 @@ export function AgentSessionView({
     setBusy('swarm');
     try {
       // A Workstream Orchestrator mounts nested Swarms through its Workstream (zero-restart hot bind);
-      // with Workstreams off the same conversation falls back to the plain S2 Swarm IPC.
+      // plain (non-Orchestrator) conversations start a standalone Swarm via SwarmTransport.
       const workstreamId = orchestratorOf;
       const res = workstreamId
         ? await getWorkstreamTransport().startSwarm({ workstreamId, mode, objective })

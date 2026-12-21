@@ -2,7 +2,7 @@ import { resolveBranchRefOid } from '../git/git-exec.js';
 import { removeOwnedWorkerWorktree } from '../orchestration/worker-worktree-placement.js';
 
 /**
- * Removes an agent's own worktree (shared by Swarm members and Workstream sub-agents, D7). Without
+ * Removes an agent's own worktree (used for person-authorized forced cleanup). Without
  * `force` a dirty worktree is refused, and the owned branch is deleted with `git branch -d` against
  * its current tip, so a branch whose commits nobody merged survives for the person to review.
  * `force` discards both.
@@ -31,10 +31,11 @@ export async function removeAgentWorktree(opts: {
 }
 
 /**
- * Unified cleanup primitives (git-workflow-2 §2.2) shared by every automatic cleanup entrypoint:
+ * Unified cleanup primitives (ADR D7.1; see docs/adr-d7-1-managed-git-delivery.md) shared by every
+ * automatic cleanup entrypoint (`GitCleanup`, Swarm cleanup, Workstream archive, runner reclaim):
  * containment by the explicit delivery target or no unique commits since assignment, ownership,
  * activity, ignored files and link checks, with directory and branch decided separately.
- * `removeAgentWorktree` above keeps its legacy behavior until its callers move onto these.
+ * `removeAgentWorktree` above remains only for person-authorized forced removal.
  */
 export {
   evaluateWorktreeCleanup as evaluateAgentWorktreeCleanup,

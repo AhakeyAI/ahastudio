@@ -3,7 +3,7 @@ import { GIT_DELIVERY_TOOL_NAMES, GIT_WRITER_TOOLS } from '../agent-runtime/git-
 import type { SwarmCaller, SwarmCallerRole } from './swarm-types.js';
 
 /**
- * The Swarm 2.0 MCP surface (§6.1). D7.1: no host `verify` / `publish_to_main` / sync / land; managed
+ * The Swarm 2.0 MCP surface (docs/architecture.md). D7.1: no host `verify` / `publish_to_main` / sync / land; managed
  * delivery only through the five Git tools, each re-checked against the person's ceiling per call.
  */
 const BOARD_TOOL_NAMES = ['swarm', 'post_message', 'read_board', 'board_wait'] as const;
@@ -17,7 +17,7 @@ export type SwarmAction = (typeof SWARM_ACTIONS)[number];
 /** Every member session must list this tool before it is usable (the board is its only voice). */
 export const SWARM_REQUIRED_TOOL: SwarmToolName = 'post_message';
 
-/** Declarative role matrix (§6.2): which tools each caller sees and may call. */
+/** Declarative role matrix: which tools each caller sees and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<SwarmCallerRole, readonly SwarmToolName[]>> = {
   coordinator: SWARM_TOOL_NAMES,
   // The person changes Git settings and integrations through IPC, never through agent tools.
@@ -28,7 +28,7 @@ const TOOLS_BY_ROLE: Readonly<Record<SwarmCallerRole, readonly SwarmToolName[]>>
   lobby: [],
 };
 
-/** Swarm actions a member may run on its own; the rest are coordinator-only in S1. */
+/** Swarm actions a member may run on its own; all other actions are coordinator-only. */
 const MEMBER_SWARM_ACTIONS: ReadonlySet<string> = new Set(['status']);
 
 export function swarmToolsForRole(role: SwarmCallerRole): readonly SwarmToolName[] {

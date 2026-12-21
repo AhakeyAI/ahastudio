@@ -47,7 +47,7 @@ export interface WorkstreamSwarmBridgeHost {
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
 
-/** Swarm kernel steps that move member work onto an integration branch; D7 leaves them to the person. */
+/** Retired v1 Swarm actions that moved work onto an integration branch (replaced by D7.1 `GitMerge`). */
 const HOST_OWNED_SWARM_ACTIONS: ReadonlySet<string> = new Set(['sync', 'land']);
 const CLOSED_TASK: ReadonlySet<WorkstreamTask['status']> = new Set(['done', 'canceled']);
 /** Done, canceled or deleted: nothing more will be delivered for this task. */
@@ -63,7 +63,7 @@ function clip(text: string, max = MAX_SUMMARY): string {
 }
 
 /**
- * Zero-intrusion bridge from Workstreams to the Swarm sub-engine (§5.3.2): `electron/swarm/` never
+ * Zero-intrusion bridge from Workstreams to the Swarm sub-engine: `electron/swarm/` never
  * learns about Workstream tasks. The bridge subscribes to the existing `onChanged` / `onMemberTimeline`
  * hooks (handed to `SwarmService` at construction through `swarmHooks`) and:
  * - leaves member and post persistence to RuntimeSwarms;

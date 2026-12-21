@@ -5,7 +5,8 @@
 //   node scripts/swarm-acceptance.mjs --backend codex --verifier claude --clis codex,claude,grok [--keep]
 //
 // Creates a throwaway repo with a broken `add`, lets a writable backend and a read-only verifier fix
-// and review it on the board without coordinator relays, then verifies per ADR D7 that:
+// and review it on the board without coordinator relays, then verifies under default uncommitted
+// isolation (ADR D7.1, no target delivery goal) that:
 //   - `node check.js` passes inside the backend's isolated worktree (with uncommitted edits intact),
 //   - the throwaway repo's main checkout HEAD and `calc.js` stay completely untouched so the person
 //     can inspect the diff and commit/merge by hand.

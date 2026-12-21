@@ -398,9 +398,9 @@ export function launchCodexPilot(options: {
   /** Extra process environment for the worker (the Git guard); direct sessions pass nothing. */
   env?: Record<string, string>;
   /**
-   * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
-   * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
-   * `approvedTools` run without a Codex approval prompt (default report_done, read_board, ask_coordinator, and post_message).
+   * Aha MCP wiring for a Workstream/Swarm sub-agent or coordinating session; a plain session runs
+   * without it. Callers on the Workstream and Swarm planes pass explicit `requiredTool` and
+   * `approvedTools` (omitting them falls back to legacy v1 defaults in `mcp-tool-permissions.ts`).
    * `secrets` adds explicit secret strings to redact alongside standard `AHA_*` tokens in `env`.
    */
   mcp?: {

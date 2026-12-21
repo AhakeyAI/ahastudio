@@ -259,7 +259,7 @@ export interface AgentSessionDriver {
   interrupt(): Promise<boolean>;
   /** Adds text to exactly this provider turn, without starting another one on failure. */
   steer?(expectedTurnId: string, text: string): Promise<{ turnId: string }>;
-  /** Cancels a pending, not-yet-delivered steer (for example when a Worker settles via report_done). */
+  /** Cancels a pending, not-yet-delivered steer (for example when a turn ends or is interrupted). */
   cancelSteer?(reason: string): void;
   /** Names the provider's conversation, so its own history shows the same title. False if it could not. */
   setName?(name: string): Promise<boolean>;

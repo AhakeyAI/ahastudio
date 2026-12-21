@@ -8,7 +8,7 @@ import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 import { isProfileContent, kinds, upgradeDirName, type Kind } from './sqlite/layout.js';
 import { copyRedactedLogs } from '../diagnostics/runtime-diagnostics.js';
 
-// Startup recovery (P6, plan §2.1 / §7). Everything here runs in the main process without SQLite:
+// Startup recovery (docs/sqlite-storage.md). Everything here runs in the main process without SQLite:
 // diagnostics only read the Profile's own files (never anything else under <userData>), and nothing
 // is created, repaired or deleted unless the person picked that action.
 

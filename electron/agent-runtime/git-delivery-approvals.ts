@@ -3,7 +3,7 @@ import { gitDeliveryRank, type GitDeliveryCeiling, type GitDeliveryRole } from '
 
 /**
  * Person-only ASK approvals for managed `GitCommit` / `GitPush` whose only missing limit is verified
- * driver isolation (ADR D7.1 §ASK). Everything here is in memory and per integration scope (a
+ * driver isolation (ADR D7.1; see docs/adr-d7-1-managed-git-delivery.md). Everything here is in memory and per integration scope (a
  * Workstream incl. its nested Swarms, or a standalone Swarm): pending requests and session trust never
  * survive a restart and are never persisted as a standing grant. Only the person's IPC calls
  * `respond` / `revokeTrust`; agents, wakes and tool arguments have no path here.

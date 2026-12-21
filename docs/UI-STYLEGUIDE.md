@@ -107,7 +107,7 @@
 
 ## 7. 组件与原语
 
-- 优先使用 `src/components/ui/` 的原语：`Button`（`default` / `secondary` / `outline` / `ghost` / `ghost-inset` / `destructive`）、`Input`、`Badge`、`Tabs`、`Switch`、`Card`、`Collapse`、`Toast`、`ShortcutChip`，以及基于 Radix 的 `Dialog` / `Popover` / `DropdownMenu` / `ContextMenu` / `Tooltip`。
+- 优先使用 `src/components/ui/` 的原语：`Button`（`default` / `secondary` / `outline` / `ghost` / `ghost-inset` / `destructive`）、`Input`、`Select`（含 `SelectBox`）、`Segmented`、`Badge`、`Tabs`、`Switch`、`Card`、`Collapse`、`LoadingSpinner`、`Toast`、`ShortcutChip`、`TitleTooltips`，以及基于 Radix 的 `Dialog` / `Popover` / `DropdownMenu` / `ContextMenu` / `Tooltip`。
 - 原语的交互底层来自无样式的 `@radix-ui/react-*`，视觉 100% 由纯 CSS 和本文令牌提供；不引入 Tailwind、CVA 或任何带样式的 UI 框架。
 - 选型：
   - `Tooltip` 只给图标按钮命名，不放交互内容或关键信息；**不再使用浏览器原生 `title`**。仍写着 `title` 的元素由根部的 `TitleTooltips` 接管，显示为同一种应用内气泡，系统原生气泡不会出现。
@@ -143,9 +143,9 @@
 | `--dur-1`(100ms)，别名 `--dur-micro` / `--dur-fast` | 按压、图标切换、悬停、焦点、所有退场 |
 | `--dur-2`(180ms)，别名 `--dur-base` | 浮层入场、开关、展开折叠 |
 | `--dur-3`(240ms)，别名 `--dur-panel` | 弹窗、侧栏内容、视图切换、空态入场 |
+| `--press-scale` / `--pop-offset` | 按压缩放量 / 浮层位移量 |
 
 时长只有这三档。组件 CSS 里不写毫秒数，一律引用令牌（错峰入场的 `animation-delay` 除外）。
-| `--press-scale` / `--pop-offset` | 按压缩放量 / 浮层位移量 |
 
 规则：
 

@@ -98,7 +98,7 @@ export type WorkstreamArchiveState = 'computer-kept' | 'computer-deleted';
 
 export type AgentWorkspaceMode = 'worktree' | 'inherit' | 'none';
 
-/** Host-measured snapshot that a crash-recovery `ackToken` is bound to (§5.1, I4). */
+/** Host-measured snapshot that a crash-recovery `ackToken` is bound to (I4). */
 export interface WorkstreamOutcomeSnapshot {
   worktreeHead: string | null;
   dirtyHash: string | null;
@@ -208,7 +208,7 @@ export interface WorkstreamTask {
   deletedAt?: string | null;
 }
 
-/** A `tasks/TASK-N/task.json` that could not be read; listed so it can be repaired, never blocking the rest (W2a). */
+/** A task record that could not be decoded; listed so it can be repaired without blocking the rest. */
 export interface UnreadableWorkstreamTask {
   taskId: string;
   path: string;
@@ -365,7 +365,7 @@ export interface WorkstreamBoardEvent {
   to?: string[];
   summary: string;
   refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
-  /** `swarm-post` events written since P2 carry the whole post; older projections only the summary. */
+  /** Full Swarm post payload for `swarm-post` board events (present on all SQLite-stored posts). */
   post?: WorkstreamBoardPost;
   createdAt: string;
 }

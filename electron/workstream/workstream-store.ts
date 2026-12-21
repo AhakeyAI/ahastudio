@@ -1099,7 +1099,7 @@ export class WorkstreamStore {
 
   /**
    * Pure gate for any wake (SendMessage, @mention, system retry, archive revival). While
-   * `lastOutcomeUnknown` is set every intent is refused, the Orchestrator's included (§5.1).
+   * `lastOutcomeUnknown` is set every intent is refused, the Orchestrator's included (I4).
    */
   checkAgentWake(workstreamId: string, agentId: string, intent: AgentWakeIntent): AgentWakeGate {
     const live = this.requireEntry(workstreamId).state.agents.get(agentId);

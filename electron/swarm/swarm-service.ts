@@ -130,7 +130,7 @@ export interface SwarmServiceDeps {
   tokens?: TokenScope<SwarmTokenEntry>;
   /** Delivery settings of a nested Swarm's owner (its Workstream); null for a plain Swarm. */
   gitOwnerSettings?: (swarmId: string) => SwarmGitOwnerSettings | null;
-  /** Verified driver isolation for managed Git writes (default: nothing verified, D7.1 §2.1). */
+  /** Verified driver isolation for managed Git writes (default: nothing verified; ADR D7.1). */
   gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
   terminalsAt?: (path: string) => boolean;
@@ -573,7 +573,7 @@ export class SwarmService {
     const session: SwarmSession = {
       id: swarmId('sw'),
       mode: input.mode ?? 'swarm',
-      // `/teamwork` scopes first: no member starts until the person approves the blueprint (§5.5).
+      // `/teamwork` scopes first: no member starts until the person approves the blueprint.
       phase: input.mode === 'teamwork' ? 'scoping' : 'executing',
       title: input.title.trim().slice(0, 120) || 'Swarm',
       objective: input.objective.trim().slice(0, 4_000),
@@ -893,7 +893,7 @@ export class SwarmService {
   }
 
   /**
-   * `swarm(action="add", workspace="integration")` (D7.1 §2.4): a temporary writer whose directory is
+   * `swarm(action="add", workspace="integration")` (ADR D7.1): a temporary writer whose directory is
    * the coordinator's integration worktree. It resolves one conflicted merge under the usual worktree
    * boundary (host-owned Git subcommands stay blocked), never commits or pushes, and must be killed
    * (OS exit confirmed) before GitMerge continue / abort / finalize. One at a time per integration.
@@ -1264,7 +1264,7 @@ export class SwarmService {
 
   // Board ----------------------------------------------------------------------------------------
 
-  /** `post_message`: records a post and rings every doorbell it names, behind the four guards (§5.2). */
+  /** `post_message`: records a post and rings every doorbell it names, behind the board guards. */
   postMessage(caller: SwarmCaller, input: { text: string; channel?: string; replyTo?: number }): {
     seq: number; woke: string[]; wokeCoordinator: boolean; skipped: Array<{ target: string; reason: string }>; pingPongLimited: string[];
   } {

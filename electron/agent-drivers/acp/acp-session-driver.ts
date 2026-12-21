@@ -76,15 +76,14 @@ export interface AcpDriverOptions {
   /** ACP `mcpServers` for every session/new|load|resume (the Aha server when orchestrating); none by default. */
   mcpServers?: readonly AcpMcpServer[];
   /**
-   * The Aha server's role in `mcpServers`. A Coordinator's Aha tools are approved without a prompt
-   * (the orchestration service gates the ones that change Workers or Git history); a Worker's only
-   * for its dispatch contract.
+   * The Aha server's role in `mcpServers`. Callers pass `approvedTools` for the Workstream / Swarm
+   * plane; omitting it only falls back to the legacy worker allowlist.
    */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
     serverName?: string;
     allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy dispatch contract. */
+    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
     approvedTools?: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */

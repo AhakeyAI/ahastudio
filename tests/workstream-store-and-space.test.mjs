@@ -504,7 +504,7 @@ test('AskUser queue: validation, multiple pending groups, supersede, answer/dism
   store.close();
 });
 
-// 6. Crash gate: sticky lastOutcomeUnknown + two-step ackToken (v6 §5.1) ----------------------------
+// 6. Crash gate: sticky lastOutcomeUnknown + two-step ackToken (I4) -------------------------------
 
 async function crashFixture(t) {
   const root = tmpRoot(t);

@@ -13,7 +13,7 @@ import {
 } from './git-compare.js';
 
 /**
- * Merge preview and the `aha/integration/<id>` worktree engine (git-workflow-2 §2.3-§2.4). Every
+ * Merge preview and the `aha/integration/<id>` worktree engine (ADR D7.1). Every
  * write runs under `withGitLocks(commonDir, [worktree])` and re-verifies full OIDs inside the lock.
  * Nothing here stashes, resets hard, or overwrites user files; unsafe states return an explicit
  * status and leave the working tree as it is.

@@ -44,7 +44,7 @@ export interface SwarmIpcHost {
 const person = (id: string): SwarmCaller => ({ swarmId: id, role: 'user', name: 'user', memberId: null });
 
 /**
- * `swarm:*` IPC, parallel to `orchestration:*` and independent of the v1 OrchestrationService:
+ * `swarm:*` IPC, parallel to `workstream:*`:
  * the Swarm panel reads snapshots and member timelines straight from `electron/swarm/`.
  */
 export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose: () => void } {

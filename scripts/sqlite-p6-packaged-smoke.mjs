@@ -1,4 +1,4 @@
-// Windows packaged smoke (P6, plan §8.2). Runs the real electron-builder output (resources/app.asar),
+// Windows packaged smoke (docs/sqlite-storage.md). Runs the real electron-builder output (resources/app.asar),
 // never the development tree, against a temporary --user-data-dir:
 //   1. empty Profile first start (native dialog answered through UI Automation), SQLite worker up;
 //   2. search worker + node:sqlite FTS5 query, whole-group backup from the renderer, restore with

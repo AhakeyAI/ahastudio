@@ -459,7 +459,7 @@ export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
   return { items: items.filter((item) => item.group !== 'done' || item.at >= doneCutoff), unloadedNeeds };
 }
 
-// ---- Managed Git delivery (D7.1, git-workflow-2 §2.5) ----
+// ---- Managed Git delivery (ADR D7.1) ----
 
 export type GitDeliveryScopeRef =
   | { kind: 'workstream'; workstreamId: string; title: string }

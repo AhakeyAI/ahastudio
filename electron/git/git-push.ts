@@ -2,7 +2,7 @@ import { FULL_GIT_OID, runGitCommand, validateGitRefName } from './git-exec.js';
 import { safeGitError } from './git-lock.js';
 
 /**
- * Managed push (git-workflow-2 §2.2 / §2.4): pushes one pinned commit to one explicit branch ref of
+ * Managed push (ADR D7.1): pushes one pinned commit to one explicit branch ref of
  * one named remote. Never forces, never deletes, never uses a refspec from config. An outcome the
  * transport could not report is settled with `ls-remote`, never by retrying.
  */

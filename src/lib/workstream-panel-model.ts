@@ -93,7 +93,7 @@ export interface TaskWorktreeRef {
 
 /**
  * Isolated worktrees (and their branches) of the agents working on a task, for the Changes / Worktrees
- * shortcuts. Worktrees deleted from disk are skipped; the host never merges or pushes them.
+ * shortcuts. Worktrees deleted from disk are skipped; managed commits/merges follow ADR D7.1 ceilings.
  */
 export function taskWorktreeRefs(
   task: WorkstreamTask,
@@ -142,7 +142,7 @@ export function overviewAttentionBadgeCount(
 }
 
 /**
- * Dual-state icon for `in_progress` tasks (§7.4):
+ * Dual-state icon for `in_progress` tasks:
  * - `'running'` (pulsing dot): at least one associated non-archived agent is currently running;
  * - `'idle'` (half-filled ring): all associated agents are idle (or none assigned).
  */
@@ -265,7 +265,7 @@ export interface OverviewTaskGroup {
 }
 
 /**
- * Groups tasks in the priority order specified in §7.4:
+ * Groups tasks in priority order:
  * `Waiting on you` (pinned cross-status) → `in_review` → `in_progress` → `todo` → `done` → `canceled`.
  * Empty groups are omitted; every group starts expanded and shows 5 rows before a `Show N more` row.
  */
@@ -641,7 +641,7 @@ export interface MemberTierGroup {
 
 /**
  * Fuses `@orchestrator`, standalone `task-agent`, nested `swarm-member`, and
- * `listener` into the exact 4-tier layout (§7.4):
+ * `listener` into the 4-tier layout:
  * `Waiting` → `Running` → `Idle` → `Archived` (all collapsible, newest activity first).
  */
 export function groupUnifiedMembers(

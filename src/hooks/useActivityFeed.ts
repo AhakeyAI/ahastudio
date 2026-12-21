@@ -235,7 +235,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     return list;
   }, [wsState]);
 
-  // Managed Git delivery of every live Workstream (or, with Workstreams off, every live Swarm).
+  // Managed Git delivery of every live Workstream (falling back to live Swarms when no Workstream transport is mounted).
   const deliveryScopes = useMemo(() => {
     const list: Array<{ scope: GitScopeId; ref: GitDeliveryScopeRef; repoRootPath: string | null }> = [];
     if (wsState.available) {

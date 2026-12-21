@@ -10,7 +10,7 @@ import type {
 } from '../types';
 
 /**
- * Person-facing model of D7.1 managed Git delivery (git-workflow-2 §2.1 / §2.5): the settings form,
+ * Person-facing model of D7.1 managed Git delivery (docs/adr-d7-1-managed-git-delivery.md): the settings form,
  * the integration's pause / takeover state, and stuck write-ahead steps. Pure; no IPC.
  */
 
@@ -228,7 +228,7 @@ export interface IntegrationControls {
 
 /**
  * 已人工接管 needs a confirmed `taken_over` with no live writer: a durable `stopping`, or a takeover
- * with a writer still live, shows 正在停止 with 重试停止 (§2.5). Other pauses (e.g. `unknown_outcome`)
+ * with a writer still live, shows 正在停止 with 重试停止. Other pauses (e.g. `unknown_outcome`)
  * keep their state; a live writer behind them only blocks 恢复整合 through `resumeBlocked`.
  */
 export function integrationControls(

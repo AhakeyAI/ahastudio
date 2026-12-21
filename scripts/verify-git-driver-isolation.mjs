@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Empirical driver-isolation probe for managed Git delivery (Git Workflow 2.0 §2.1, D7.1).
+// Empirical driver-isolation probe for managed Git delivery (ADR D7.1; see docs/adr-d7-1-managed-git-delivery.md).
 // Uses REAL CLI quota. Not part of npm test or CI.
 //
 //   npm run build:electron   (dist-electron/ must be current)

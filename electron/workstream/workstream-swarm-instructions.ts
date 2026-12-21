@@ -4,10 +4,10 @@ import type { SwarmSession } from '../swarm/swarm-types.js';
 import type { WorkstreamTask } from './workstream-types.js';
 
 /**
- * Coordinator instructions for a Swarm nested in a Workstream task (D7). The Swarm kernel's own
- * prompt walks the coordinator through land / verify / publish_to_main; none of that exists here,
- * so the Workstream composes its own text: members edit their isolated worktrees and the person
- * reviews, commits and merges in the right panel.
+ * Coordinator instructions for a Swarm nested in a Workstream task (ADR D7.1). Combines the Swarm
+ * board protocol with Workstream tools and the owning Workstream's managed Git delivery ceiling
+ * (`GitCommit`, `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup`; no `sync`, `land`,
+ * `verify`, or `publish_to_main`).
  */
 export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: WorkstreamTask, availableClis: readonly string[], findings = ''): string {
   const teamwork = session.mode === 'teamwork';

@@ -19,8 +19,7 @@ function usePersistenceFatal(): PersistenceFatalState | null {
 }
 
 /**
- * Persistence health banner. The v1 orchestration snapshot is read-only history now (W4b);
- * Workstream session persistence and the Profile's storage worker still report health.
+ * Persistence health banner for Workstream persistence and the Profile's SQLite storage worker.
  */
 export function OrchestrationPersistenceBanner() {
   const workstreamState = useSyncExternalStore(

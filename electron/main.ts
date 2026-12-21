@@ -1595,7 +1595,8 @@ async function startApp() {
         if (agent.status === 'running') cwds.add(agent.worktreePath ?? agent.cwd);
       }
     }
-    // With Workstreams off, Swarm members live only in the Swarm store (with them on, these are the agents above).
+    // Also check working Swarm members in the Swarm working set (nested/standalone Swarms share
+    // workstream_agents in production, while standalone in-memory stores may track members only here).
     for (const session of swarmStore.listSessions()) {
       for (const member of swarmStore.listMembers(session.id)) {
         if (member.state === 'working') cwds.add(member.worktreePath ?? member.cwd);

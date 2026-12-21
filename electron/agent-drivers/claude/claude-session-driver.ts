@@ -137,10 +137,9 @@ export interface ClaudeDriverOptions {
   requestTimeoutMs?: number;
   setupTimeoutMs?: number;
   /**
-   * The process was launched with the Aha MCP server (`--mcp-config`). A Coordinator's Aha tools all
-   * run unprompted (the orchestration service gates the ones that change Workers or Git history);
-   * a Worker's run unprompted only for its dispatch contract. `requiredTool` must be listed before
-   * the session is usable.
+   * The process was launched with the Aha MCP server (`--mcp-config`). Callers on the Workstream /
+   * Swarm planes pass explicit `requiredTool` / `approvedTools`; omitting them only hits legacy
+   * fallback defaults. `requiredTool` must be listed before the session is usable.
    */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
@@ -148,7 +147,7 @@ export interface ClaudeDriverOptions {
     /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
     warmTool?: string | null;
     allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy dispatch contract. */
+    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy allowlist. */
     approvedTools?: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */

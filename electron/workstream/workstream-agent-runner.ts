@@ -1632,7 +1632,7 @@ export class WorkstreamAgentRunner {
   /**
    * Measures what the agent's workspace looks like right now: HEAD, a hash over the dirty state
    * (porcelain status, tracked diff and untracked file contents) and the timeline seq. The
-   * Orchestrator's `ackToken` is bound to exactly this snapshot (§5.1, I4).
+   * Orchestrator's `ackToken` is bound to exactly this snapshot (I4).
    *
    * Fail-closed: for an agent that owns a workspace or repository, a missing directory, a failed
    * `git status` / `git diff` or a truncated diff throws `outcome_unmeasurable` instead of producing a
@@ -2247,7 +2247,7 @@ export class WorkstreamAgentRunner {
 // Prompts ----------------------------------------------------------------------------------------
 
 /**
- * The Orchestrator's system rules (§5.3.1): three execution tiers and the four delegation rules.
+ * The Orchestrator's system rules: three execution tiers and the delegation rules.
  * Hard rules (permissions, worktrees, gates, crash acks) are enforced by the host, not by this text.
  */
 export function buildWorkstreamOrchestratorInstructions(

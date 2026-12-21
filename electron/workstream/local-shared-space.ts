@@ -27,7 +27,7 @@ import {
 
 const MAX_VERSION_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_STORED_VERSIONS = 10;
-/** Default single-read text budget for MCP `SpaceDoc(read)` (§5.2.2: 24 KiB). */
+/** Default single-read text budget for MCP `SpaceDoc(read)` (24 KiB). */
 export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
 
 export interface SpaceDocTextReadOptions {
@@ -144,7 +144,7 @@ function sliceUtf8LineFromOffset(
 }
 
 /**
- * Formats a Shared File Space text document read under the §5.2.2 context budget:
+ * Formats a Shared File Space text document read under the single-read context budget:
  * - small documents (≤ 24 KiB) without line range return full `content`;
  * - documents > 24 KiB without line range return a head/tail preview, `totalLines`, and
  *   `offsetLine` / `limitLines` segmented-reading guidance instead of flooding the context;

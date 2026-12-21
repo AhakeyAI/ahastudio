@@ -129,7 +129,7 @@
 .ws-inline-chip:hover { border-color: var(--ws-line-strong); }
 .ws-inline-chip.is-doc { color: var(--accent-text); }
 
-/* Read-only peek drawer (task / doc / agent) until the W2b tabs. */
+/* Read-only peek drawer (task / doc / agent). */
 .ws-peek { position: fixed; z-index: 40; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--ws-line-strong); border-radius: var(--radius-lg); background: var(--ws-raised); box-shadow: var(--shadow-floating); font-size: var(--fs-dense); }
 .ws-peek-close { position: absolute; top: 6px; right: 6px; }
 

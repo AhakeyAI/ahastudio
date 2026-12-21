@@ -52,7 +52,7 @@ export interface WorkstreamWakeTargetDeps {
   /** Resumes a stopped Orchestrator before the wake is claimed, outside the delivery timeout (see `WakeTarget.prepare`). */
   prepareWake?: (workstreamId: string, signal: AbortSignal) => Promise<WakePrepareResult>;
   /**
-   * Persists an over-budget wake batch or event under `system/overflow/` and returns its space path (§5.2.2).
+   * Persists an over-budget wake batch or event under `system/overflow/` and returns its space path.
    * With `key` (stable for the same wake events) the path is derived from it, so retries reuse one document.
    */
   persistOverflow?: (input: { workstreamId: string; agentId: string; content: string; key?: string }) => Promise<string | null>;

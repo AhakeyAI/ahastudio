@@ -228,7 +228,7 @@ export interface AgentSessionManagerDependencies {
       executionScope?: 'direct';
       /** Coordinator rules, for drivers that take them at launch (Claude Code) rather than in `open`. */
       developerInstructions?: string;
-      /** The Swarm this coordinator session drives; its MCP server is the Swarm one, not Aha v1. */
+      /** The Swarm this coordinator session drives; it mounts `agent-mcp-server.cjs` on the Swarm plane. */
       swarmId?: string;
       /** No Swarm yet, but the Swarm MCP is mounted so the conversation can start one itself. */
       swarmLobby?: boolean;

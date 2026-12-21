@@ -9,7 +9,7 @@ export function swarmId(prefix: string): string {
 
 export interface SwarmRepository {
   load(): string | null;
-  /** The whole store refuses writes (newer-version snapshot). */
+  /** The whole store refuses writes (closed or fenced after a write failure). */
   isReadOnly(): boolean;
   /** This Swarm refuses writes (its owner opened read-only). */
   isSessionReadOnly(swarmId: string): boolean;
@@ -29,7 +29,7 @@ export interface SwarmRepository {
   listPosts(swarmId: string): readonly SwarmPost[];
   getPost(swarmId: string, seq: number): SwarmPost | undefined;
   appendPost(session: SwarmSession, post: Omit<SwarmPost, 'seq' | 'swarmId' | 'createdAt'>): SwarmPost;
-  /** The Workstream that owns a Swarm (null without Workstreams). */
+  /** The Workstream that owns a Swarm, or null if unowned or unknown (always null in the base SwarmStore). */
   ownerOf(swarmId: string): string | null;
   sessionsOwnedBy(workstreamId: string): SwarmSession[];
   /** The Workstream is about to be removed: drop its Swarms from memory and stop writing them. */

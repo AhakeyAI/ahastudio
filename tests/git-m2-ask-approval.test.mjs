@@ -1,4 +1,4 @@
-// Git Workflow 2.0 M2 ASK approvals (ADR D7.1 §ASK): a sub-agent's managed GitCommit / GitPush that
+// Git Workflow 2.0 M2 ASK approvals (ADR D7.1): a sub-agent's managed GitCommit / GitPush that
 // only unverified driver isolation blocks waits for the person instead of failing. Real Git throughout:
 // the engine with an in-memory approval queue, the plain Swarm plane, a Workstream with a nested
 // Swarm sharing its queue, and the person-only strict IPC channels.

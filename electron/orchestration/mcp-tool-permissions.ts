@@ -1,8 +1,10 @@
 /**
- * Declarative permission metadata for every built-in orchestration MCP tool. Which tools a caller
- * sees (`mcp-context.tools`, read by `aha-mcp-server.cjs`), which ones a headless driver runs
- * without its own prompt, and which HTTP actions the router opens to each caller role all derive
- * from this table, so a new tool is declared once.
+ * Legacy v1 orchestration MCP permission metadata (retired `aha-mcp-server.cjs` surface).
+ * Still referenced by `codex-app-server-pilot.ts` (default allowlist/role helpers),
+ * `headless-workers.ts` (`SUB_WORKER_HTTP_ACTIONS`, `GATED_COORDINATOR_ACTIONS`, `sessionGateDecision`),
+ * and tests. Authoritative active MCP tool definitions and role matrices live in
+ * `electron/workstream/workstream-{tool-defs,permissions}.ts` and
+ * `electron/swarm/swarm-{tool-defs,permissions}.ts`.
  */
 
 /** Who calls the tool: the Run's Coordinator, or a Worker by what its dispatch may do. */

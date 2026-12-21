@@ -3,7 +3,7 @@ import { posix, win32 } from 'node:path';
 import { workerAutonomyTier, type PermissionCeiling } from '../orchestration/agent-permissions.js';
 
 /**
- * D7.1 managed Git delivery policy (git-workflow-2 §2.1). Pure functions over plain inputs; never
+ * D7.1 managed Git delivery policy (docs/adr-d7-1-managed-git-delivery.md). Pure functions over plain inputs; never
  * reads a store, never consults agent messages, Git output, or tool arguments for authority. Callers
  * recompute the result on every managed Git step (demotion, handoff, resume, dequeue, retry), so a
  * previous result is never a grant.

@@ -70,7 +70,7 @@ const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
  */
 export const WORKSTREAM_GIT_TOOLS: ReadonlySet<string> = new Set<string>(['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']);
 
-/** Declarative role matrix (§6.1): what each caller sees in `tools/list` and may call. */
+/** Declarative role matrix: what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
   // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
   // advertises them once a Swarm is mounted, and the host refuses them until then.

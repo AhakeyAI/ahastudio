@@ -14,7 +14,7 @@ export function formatPostsForPrompt(posts: readonly SwarmPost[]): string {
 }
 
 /**
- * The only rules a member gets in prose (§5); everything enforceable is enforced by the host
+ * The only rules a member gets in prose; everything enforceable is enforced by the host
  * (permissions, single-writer worktrees), so this stays short.
  */
 export function buildMemberPreamble(session: SwarmSession, member: SwarmMember, roster: readonly SwarmMember[], autonomous = false, findings = ''): string {

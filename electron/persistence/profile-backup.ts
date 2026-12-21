@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { writeFileDurableSync } from './durable-file-write.js';
 import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 
-// Whole-group Profile backup (P4, plan §7): one generation holds both standalone SQLite snapshots
+// Whole-group Profile backup (docs/sqlite-storage.md): one generation holds both standalone SQLite snapshots
 // (made by the worker with `backup()`, integrity-checked and stamped with the restore marker), the
 // Profile assets the databases reference (Memory files, Shared Space bodies, attachments) and a
 // manifest with every hash. A generation is published only after the copied assets match what the

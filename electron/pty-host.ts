@@ -5,9 +5,8 @@
 // (a workerId for terminal workers, a generated id for shell terminals). Output
 // is mirrored into a ~200KB ring buffer so the renderer can re-attach at any
 // time and replay the recent screen history before streaming live data. The
-// renderer never talks to the pty directly - ipc/worker-pty.ts (adapter-owned
-// lifecycle) and ipc/shell-pty.ts (renderer-owned lifecycle) are the only
-// bridges; the adapter is the only writer besides the user's keyboard.
+// renderer never talks to the pty directly - ipc/shell-pty.ts (renderer-owned
+// lifecycle) is the IPC bridge; the terminal owner is the only writer besides the user's keyboard.
 //
 // @lydell/node-pty ships prebuilt binaries (ConPTY on Windows), so no
 // electron-rebuild step is needed. It is loaded lazily so unit tests can
