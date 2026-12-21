@@ -11,6 +11,8 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type HTMLAttributes,
@@ -97,8 +99,42 @@ export interface TabsListProps extends HTMLAttributes<HTMLDivElement> {
   variant?: 'underline' | 'pill';
 }
 
-export function TabsList({ className, variant = 'underline', onKeyDown, ...props }: TabsListProps) {
-  const { orientation, activationMode, select } = useTabsContext('TabsList');
+export function TabsList({ className, variant = 'underline', onKeyDown, children, ...props }: TabsListProps) {
+  const { orientation, activationMode, select, value, triggers } = useTabsContext('TabsList');
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // The sliding indicator follows the active tab's box. It is written straight to the DOM so a
+  // resize never re-renders the tabs, and the first placement is not animated.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    let frame = 0;
+    const measure = () => {
+      const active = list.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
+      if (!active || active.offsetWidth === 0) {
+        list.removeAttribute('data-indicator');
+        return;
+      }
+      list.style.setProperty('--tab-x', `${active.offsetLeft}px`);
+      list.style.setProperty('--tab-y', `${active.offsetTop}px`);
+      list.style.setProperty('--tab-w', `${active.offsetWidth}px`);
+      list.style.setProperty('--tab-h', `${active.offsetHeight}px`);
+      if (list.hasAttribute('data-indicator')) return;
+      list.setAttribute('data-indicator', 'placed');
+      frame = requestAnimationFrame(() => {
+        if (list.hasAttribute('data-indicator')) list.setAttribute('data-indicator', 'ready');
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return () => cancelAnimationFrame(frame);
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    for (const tab of list.querySelectorAll('[role="tab"]')) observer.observe(tab);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [value, triggers]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     onKeyDown?.(event);
@@ -125,13 +161,17 @@ export function TabsList({ className, variant = 'underline', onKeyDown, ...props
 
   return (
     <div
+      ref={listRef}
       role="tablist"
       aria-orientation={orientation}
       data-variant={variant}
       className={cx('aha-ui-tabs-list', className)}
       onKeyDown={handleKeyDown}
       {...props}
-    />
+    >
+      {children}
+      <span className="aha-ui-tabs-indicator" aria-hidden="true" />
+    </div>
   );
 }
 
