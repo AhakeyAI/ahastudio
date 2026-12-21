@@ -1,4 +1,5 @@
 import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
+import { buildMemoryProtocol } from '../agent-runtime/brain-prompt.js';
 import type { SwarmSession } from '../swarm/swarm-types.js';
 import type { WorkstreamTask } from './workstream-types.js';
 
@@ -16,7 +17,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     `Repository: ${session.repoRootPath}. Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
     memberCeilingGuidance(session),
     '',
-    'Tools: `swarm` (status | plan | add | kill | approve_plan | grant | complete), `post_message`, `read_board`, `board_wait`, plus the Workstream tools (including GitMergePreview / GitMerge / GitPush / GitCleanup). There is no `sync`, `land`, `verify` or `publish_to_main`, and the host never verifies or reviews for you.',
+    'Tools: `swarm` (status | plan | add | kill | approve_plan | grant | complete), `post_message`, `read_board`, `board_wait`, plus the Workstream tools (including GitMergePreview / GitMerge / GitPush / GitCleanup) and project memory (`MemoryRead`, `MemoryRemember`, `MemoryForget`). There is no `sync`, `land`, `verify` or `publish_to_main`, and the host never verifies or reviews for you.',
     '',
     'How this Swarm runs:',
     '- You plan and steer; members do the work. Do not edit repository files yourself. This nested Swarm is the person\'s standing authorization to spawn members via Swarm MCP (`swarm(action="add", ...)`); it overrides any default CLI/model rule to work solo unless explicitly asked to spawn sub-agents.',
@@ -31,6 +32,8 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',
     '- The host caps how many member turns run at once and pauses a CLI that reported a usage limit (`[limit]`); waiting members start on their own, so do not re-post because a member has not started. `[stalled]` means a member\'s running turn produced nothing for a while (look before you kill it); `[overlap]` means two writers changed the same files: settle who owns them before integrating.',
     '- Keep the person informed with short progress notes; ask them only for scope or priority decisions.',
+    '',
+    buildMemoryProtocol('swarm-coordinator'),
     ...(teamwork ? [
       '',
       '/teamwork protocol (two phases):',

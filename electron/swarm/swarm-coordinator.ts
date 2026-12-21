@@ -1,5 +1,7 @@
 import { memberCeilingGuidance } from '../agent-runtime/autonomy.js';
+import { buildMemoryProtocol } from '../agent-runtime/brain-prompt.js';
 import type { SystemWakeQueue, WakeDeliveryResult, WakeEvent, WakeTarget } from '../agent-runtime/wake-queue.js';
+import { memoryCandidates } from './swarm-board.js';
 import type { SwarmService } from './swarm-service.js';
 import type { SwarmPost, SwarmSession } from './swarm-types.js';
 
@@ -20,7 +22,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     `Repository: ${session.repoRootPath} (target branch ${session.targetBranch}). Installed member CLIs: ${availableClis.join(', ') || '(none)'}.`,
     memberCeilingGuidance(session),
     '',
-    'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant | complete), `post_message`, `read_board`, `board_wait`, and the managed Git tools `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup` (members: `GitCommit`, `GitPush`).',
+    'Tools (Swarm MCP): `swarm` (status | plan | add | kill | approve_plan | grant | complete), `post_message`, `read_board`, `board_wait`, managed Git tools `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup` (members: `GitCommit`, `GitPush`), and project memory `MemoryRead`, `MemoryRemember`, `MemoryForget` (members: `MemoryRead` only).',
     '',
     'How a Swarm runs:',
     '- You plan and steer; members do the work. Do not edit repository files yourself. This Swarm session is the person\'s standing authorization to spawn members via Swarm MCP (`swarm(action="add", ...)`); it overrides any default CLI/model rule to work solo unless explicitly asked to spawn sub-agents.',
@@ -37,6 +39,8 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- Chat confirmations (`approve_plan`, `grant`): only call them when the person\'s reply clearly agrees; never call them on a question, hesitation, or change request.',
     '- The host caps how many member turns run at once and pauses a CLI that reported a usage limit (`[limit]`); waiting members start on their own, so do not re-post because a member has not started. `[stalled]` means a member\'s running turn produced nothing for a while (look before you kill it); `[overlap]` means two writers changed the same files: settle who owns them before integrating.',
     '- Keep the person informed in this conversation with short progress notes; ask them only for scope or priority decisions.',
+    '',
+    buildMemoryProtocol('swarm-coordinator'),
     ...(teamwork ? [
       '',
       '/teamwork protocol (two phases):',
@@ -63,6 +67,8 @@ export function buildSwarmLobbyInstructions(availableClis: readonly string[]): s
     '- Large, risky or unclear goals: `start_swarm(mode="teamwork")` to agree a blueprint with the person first.',
     `Installed member CLIs: ${availableClis.join(', ') || '(none)'}. Give \`reason\` in one line. After start_swarm you are the coordinator: follow the instructions it returns.`,
     'The other Swarm tools only work once a Swarm exists. If the message from the person starts with /swarm or /teamwork, a Swarm was already created for it: call start_swarm with that mode and objective to receive your coordinator instructions (it returns that Swarm).',
+    '',
+    buildMemoryProtocol('swarm-lobby'),
   ].join('\n');
 }
 
@@ -88,13 +94,16 @@ export function coordinatorWakeEvents(service: SwarmService, session: SwarmSessi
   // conversation turns every queued event stale, so the old conversation is never woken.
   const coordinatorSessionId = session.coordinatorSessionId ?? null;
   return pendingCoordinatorPosts(service, session.id).map((post) => {
-    const text = post.text.length > MAX_WAKE_POST_CHARS
+    const rawText = post.text.length > MAX_WAKE_POST_CHARS
       ? `${post.text.slice(0, MAX_WAKE_POST_CHARS)}…（截断，用 read_board seqs=[${post.seq}] 看全文）`
       : post.text;
+    const candidateHint = post.isDone && memoryCandidates(post.text).length > 0
+      ? '\n[提示：成员汇报包含记忆候选，核实后请将长期有效的规则、约束或教训用 MemoryRemember 落盘]'
+      : '';
     return {
       priority: 'P1' as const,
       kind: 'swarm-post' as const,
-      text: `${opts.prefixTitle ? `[Swarm ${session.title} · ${session.id}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${text}`,
+      text: `${opts.prefixTitle ? `[Swarm ${session.title} · ${session.id}] ` : ''}#${post.seq} [${post.channel}] @${post.from}${post.replyToSeq ? ` (re #${post.replyToSeq})` : ''}: ${rawText}${candidateHint}`,
       dedupeKey: `swarm:${session.id}:${post.seq}`,
       consume: () => service.markCoordinatorSeen(session.id, post.seq),
       stale: () => {

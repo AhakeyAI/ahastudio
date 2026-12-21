@@ -20,6 +20,8 @@ export type JournalClose = {
   prs?: readonly string[]
   /** Where it ran (the Workstream's title), when that says more than the ref. */
   where?: string
+  /** Optional concise closing summary (e.g. from task notes), so journal search finds decisions/lessons too. */
+  summary?: string
   /** A checkout of the repository whose memory it goes into. */
   cwd: string
   /** Journaled once per month file however often its close time moves (a Swarm's last update). */
@@ -48,7 +50,9 @@ export function journalLines(close: JournalClose): string[] {
   // Each PR once by its full ref, so two repos' #7 stay two PRs.
   const prs = [...new Set((close.prs ?? []).flatMap(url => prRef(url) ?? []))]
   const head = `- ${date} | ${field(close.ref, 80)}`
-  const tail = close.where ? ` | ${field(close.where, 80)}` : ''
+  const whereTail = close.where ? ` | ${field(close.where, 80)}` : ''
+  const summaryTail = close.summary?.trim() ? ` | ${field(close.summary, 160)}` : ''
+  const tail = `${whereTail}${summaryTail}`
   const status = field(close.status, 20)
   if (prs.length === 0) return [`${head} | ${status} | ${title}${tail}`]
   const numberOf = (ref: string) => /#(\d+)$/.exec(ref)?.[1]

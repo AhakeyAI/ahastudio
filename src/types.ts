@@ -511,7 +511,7 @@ export interface AgentSessionInfo {
   storageError?: { code: string; message: string; at: number } | null;
   createdAt: number;
 }
-export interface SessionBrainItem { id: string; title: string; note?: string }
+export interface SessionBrainItem { id: string; title: string; note?: string; lines?: string[] }
 export interface SessionBrainContext {
   at: number;
   included: SessionBrainItem[];

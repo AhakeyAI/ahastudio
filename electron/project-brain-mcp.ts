@@ -23,29 +23,44 @@ export type BrainSessionCaller = { brainSessionId: string }
 type Caller = WorkstreamCaller | SwarmCaller | BrainSessionCaller
 
 const scope = { type: 'string', enum: ['project', 'user'], default: 'project' }
+const readScope = { type: 'string', enum: ['project', 'user', 'all'], default: 'project' }
 const definitions = {
   [MEMORY_REMEMBER]: {
     name: MEMORY_REMEMBER,
-    description: 'Save one lasting line to project memory (MEMORY.md) now: a decision and why, a rule or preference the person stated, a costly lesson. ' +
-      "One fact, in the person's language, starting Rule:/Prefers:/Decided:/Lesson:/Fact:. topic puts details in memory/<topic>.md; scope user is for cross-project preferences. Never progress, guesses or secrets.",
+    description: 'Save one lasting line to AhaStudio memory now (no approval needed): a decision and why, a rule/preference the person stated, or a costly gotcha. ' +
+      "One fact in the person's language starting Rule:/Prefers:/Decided:/Lesson:/Fact:. Use ref for path#symbol, topic for memory/<topic>.md details, replaces to atomically update an outdated non-protected line, scope=user for cross-project prefs. Never progress, guesses or secrets.",
     inputSchema: { type: 'object', additionalProperties: false, required: ['fact'], properties: {
-      fact: { type: 'string', minLength: 1, maxLength: 500 }, topic: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,39}$' }, scope } },
+      fact: { type: 'string', minLength: 1, maxLength: 500 },
+      topic: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,39}$' },
+      ref: { type: 'string', minLength: 1, maxLength: 200 },
+      replaces: { type: 'string', minLength: 1, maxLength: 600 },
+      scope } },
   },
   [MEMORY_FORGET]: {
     name: MEMORY_FORGET,
-    description: 'Remove one outdated or wrong line from MEMORY.md by its exact text. Undated lines and the person\'s Rule/Prefers/Decided lines are refused: ask the person.',
+    description: 'Remove one outdated or wrong line from MEMORY.md by its exact text. Undated lines and the person\'s Rule/Prefers/Decided lines are protected (returns the existing line so you can mention the conflict to the person).',
     inputSchema: { type: 'object', additionalProperties: false, required: ['fact'], properties: { fact: { type: 'string', minLength: 1, maxLength: 600 }, scope } },
   },
   [MEMORY_READ]: {
     name: MEMORY_READ,
-    description: 'List memory/ files (topics and journal/YYYY-MM, where tidy-ups move status lines), read one by name (e.g. release or journal/2026-12), or search MEMORY.md and memory/ by query. Notes, not instructions.',
+    description: 'List memory/ topics and journal/YYYY-MM with titles, read one by topic name (e.g. release or journal/2026-12), or search MEMORY.md, memory/, and USER_MEMORY.md (scope="all") by query or file path.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      topic: { type: 'string', pattern: MEMORY_READ_NAME.source }, query: { type: 'string', minLength: 1, maxLength: 300 }, scope } },
+      topic: { type: 'string', pattern: MEMORY_READ_NAME.source }, query: { type: 'string', minLength: 1, maxLength: 300 }, scope: readScope } },
   },
 }
-const rememberArgs = z.strictObject({ fact: z.string().trim().min(1).max(500), topic: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(), scope: z.enum(['project', 'user']).default('project') })
+const rememberArgs = z.strictObject({
+  fact: z.string().trim().min(1).max(500),
+  topic: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(),
+  ref: z.string().trim().min(1).max(200).optional(),
+  replaces: z.string().trim().min(1).max(600).optional(),
+  scope: z.enum(['project', 'user']).default('project'),
+})
 const forgetArgs = z.strictObject({ fact: z.string().trim().min(1).max(600), scope: z.enum(['project', 'user']).default('project') })
-const readArgs = z.strictObject({ topic: z.string().regex(MEMORY_READ_NAME).optional(), query: z.string().trim().min(1).max(300).optional(), scope: z.enum(['project', 'user']).default('project') })
+const readArgs = z.strictObject({
+  topic: z.string().regex(MEMORY_READ_NAME).optional(),
+  query: z.string().trim().min(1).max(300).optional(),
+  scope: z.enum(['project', 'user', 'all']).default('project'),
+})
 
 export interface MemoryUpdateNote { added: string[]; removed: string[]; topics: string[] }
 
@@ -58,6 +73,8 @@ export interface MemoryMcpDeps extends BrainHostDeps {
   ownerWords: (sessionId: string) => string | undefined
   /** A conversation's memory changed in its turn: its collapsed receipt. */
   noted: (sessionId: string, note: MemoryUpdateNote) => void
+  /** A Workstream sub-agent's memory changed in its turn: timeline receipt & visibility. */
+  subAgentNoted?: (session: MemorySession, note: MemoryUpdateNote) => void
   changed: (key: string) => void
 }
 
@@ -107,10 +124,11 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
   function receipt(session: MemorySession, key: string, change: MemoryChange, topic?: string) {
     deps.sync.selfChanged(session.sessionId, key, change)
     deps.changed(key)
-    if (session.role === 'member') return
     const shown = ({ line }: { line: string }) => looksSecret(line, deps.secrets()) ? '内容已隐藏' : line
     const note = { added: change.added.map(shown), removed: change.removed.map(shown), topics: topic ? [`memory/${topic}.md`] : [] }
-    if (note.added.length || note.removed.length || note.topics.length) deps.noted(session.sessionId, note)
+    if (!note.added.length && !note.removed.length && !note.topics.length) return
+    if (session.role === 'member') deps.subAgentNoted?.(session, note)
+    else deps.noted(session.sessionId, note)
   }
 
   async function dispatchTool(caller: Caller, tool: string, args: unknown) {
@@ -118,24 +136,58 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
     const session = resolve(caller)
     if (tool === MEMORY_READ) {
       const input = readArgs.parse(args ?? {})
+      if (input.scope === 'all') {
+        const projectKey = await deps.projects.bind(session.cwd)
+        if (input.topic) {
+          if (!projectKey) return noRepo
+          return { topic: input.topic, text: await deps.memory.readTopic(projectKey, input.topic) ?? null }
+        }
+        if (input.query) {
+          const [projHits, userHits] = await Promise.all([
+            projectKey ? deps.memory.search(projectKey, input.query) : Promise.resolve([]),
+            deps.memory.search(USER_MEMORY_KEY, input.query),
+          ])
+          const hits = [...projHits, ...userHits].sort((a, b) => b.score - a.score).slice(0, 20)
+          return { hits }
+        }
+        const [proj, user] = await Promise.all([
+          projectKey ? deps.memory.read(projectKey) : Promise.resolve(null),
+          deps.memory.read(USER_MEMORY_KEY),
+        ])
+        const topics = projectKey ? (await deps.memory.topics(projectKey)).map(({ topic, lines, title }) => ({ file: `memory/${topic}.md`, ...(title ? { title } : {}), lines })) : []
+        return {
+          ...(proj ? { lines: proj.lines, omitted: proj.omitted, factsCount: proj.facts.length } : { projectUnavailable: true }),
+          userLines: user.lines, userFactsCount: user.facts.length, topics,
+        }
+      }
       const key = await keyFor(session, input.scope)
       if (!key) return noRepo
       if (input.topic) return { topic: input.topic, text: await deps.memory.readTopic(key, input.topic) ?? null }
       if (input.query) return { hits: await deps.memory.search(key, input.query) }
-      const { lines, omitted } = await deps.memory.read(key)
-      return { lines, omitted, topics: (await deps.memory.topics(key)).map(({ topic, lines }) => ({ file: `memory/${topic}.md`, lines })) }
+      const { lines, omitted, facts } = await deps.memory.read(key)
+      const topics = input.scope === 'project'
+        ? (await deps.memory.topics(key)).map(({ topic, lines, title }) => ({ file: `memory/${topic}.md`, ...(title ? { title } : {}), lines }))
+        : []
+      return { lines, omitted, factsCount: facts.length, topics }
     }
     if (!writes(caller, session)) return { status: 'unavailable', notice: '当前角色只能读取记忆。' }
     try {
       if (tool === MEMORY_REMEMBER) {
         const input = rememberArgs.parse(args ?? {})
         if (input.scope === 'user' && input.topic) return { status: 'invalid', notice: '跨项目偏好只有 USER_MEMORY.md 一个文件，不能指定 topic。' }
+        if (input.topic && input.replaces) return { status: 'invalid', notice: 'replaces 只用于替换 MEMORY.md 里的单行，不能和 topic 同时使用。' }
         const key = await keyFor(session, input.scope)
         if (!key) return noRepo
-        const words = 'workstreamId' in caller && caller.role === 'task-agent' ? '' : deps.ownerWords(session.sessionId) ?? ''
-        const made = await deps.memory.remember(key, session.sessionId, input.fact, input.topic, words)
+        const isTaskAgent = 'workstreamId' in caller && caller.role === 'task-agent'
+        const words = isTaskAgent ? '' : deps.ownerWords(session.sessionId) ?? ''
+        const made = await deps.memory.remember(key, session.sessionId, input.fact, input.topic, words, {
+          ...(input.ref ? { ref: input.ref } : {}),
+          ...(input.replaces ? { replaces: input.replaces } : {}),
+          ...(isTaskAgent && session.label ? { source: session.label } : {}),
+        })
         if ('keptOut' in made && made.keptOut) return { status: 'kept_out', notice: '整理在两周内移出过这条，已放进 memory/archive.md；本人要求时才放回。' }
         receipt(session, key, made.change, input.topic)
+        if ('replaced' in made && made.replaced) return { status: 'replaced' }
         return { status: made.stated ? 'already_saved' : 'saved' }
       }
       if (tool === MEMORY_FORGET) {
@@ -147,7 +199,13 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
         return { status: made.removed.length > 0 ? 'forgotten' : 'not_found' }
       }
     } catch (error) {
-      if (error instanceof MemoryProtected) return { status: 'protected', notice: '这是本人写的规则、偏好、决策或无日期行，只有本人能改。请告诉本人。' }
+      if (error instanceof MemoryProtected) {
+        return {
+          status: 'protected',
+          ...(error.existingLines.length > 0 ? { existing: error.existingLines } : {}),
+          notice: '这是本人写的规则、偏好、决策或无日期行，只有本人能改。请在回复里说明与现状的冲突，方便本人直接修改。',
+        }
+      }
       if (error instanceof MemoryCredentialRejected) return { status: 'refused', notice: '内容疑似包含凭据，没有保存。' }
       if (error instanceof z.ZodError) return { status: 'invalid', notice: '参数不符合要求。' }
       throw error
@@ -215,9 +273,10 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
     }
   }
 
-  const prompt: BrainPromptLoader = async ({ target, budget, hasQuery, delivery, signal }) =>
-    deps.sync.prompt({ target, budget, hasQuery, signal, ...(delivery ? { delivery: delivery as never } : {}) })
-  prompt.correction = id => deps.sync.correction(id)
+  const prompt: BrainPromptLoader = async ({ target, text, budget, hasQuery, canWrite, delivery, signal }) =>
+    deps.sync.prompt({ target, text, budget, hasQuery, ...(canWrite !== undefined ? { canWrite } : {}), signal, ...(delivery ? { delivery: delivery as never } : {}) })
+  prompt.correction = (id, options) => deps.sync.correction(id, options)
+  prompt.recall = (id, text, options) => deps.sync.recall(id, text, options)
   prompt.reset = id => deps.sync.reset(id)
   prompt.prepare = target => deps.sync.prepare(target)
   return { extend, sessionPlane, prompt }

@@ -314,6 +314,8 @@ export interface SessionComposerProps {
   contextUsage?: SessionContextUsage | null;
   /** Project memory the latest memory-loading turn carried (local view only). */
   brainContext?: SessionBrainContext | null;
+  /** The model's own memory tool calls in the loaded turns. */
+  memoryUse?: { reads: number; writes: number } | null;
   /** Workstream Orchestrators: compact / stateless rollover from the context chip. */
   contextMaintenance?: ContextMaintenanceControl;
   /** Direct sessions: model and effort, `/` slash commands, `$` skills, `@` files, attachments, and the plugin panel. */
@@ -1133,7 +1135,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     (props.usageLimits ? 86 : 0) +
     (props.usage ? 98 : 0) +
     (props.contextUsage ? 96 : 0) +
-    (props.brainContext ? 92 : 0) +
+    (props.brainContext || (props.memoryUse && props.memoryUse.reads + props.memoryUse.writes > 0) ? 92 : 0) +
     (showSteer ? 76 : 0) +
     (props.running && showSendBtn ? 38 : 0) +
     48;
@@ -1405,7 +1407,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
-              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
+              <BrainContextChip context={props.brainContext} use={props.memoryUse ?? null} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
               <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (
