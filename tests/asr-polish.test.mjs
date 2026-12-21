@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { polishAsrText } from '../dist-electron/asr-polish.js';
+import { listenSafeLoopback } from '../dist-electron/shared/loopback-port.js';
 import { installSettings, updateSettings } from '../dist-electron/store.js';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 
@@ -27,7 +28,7 @@ test('voice polish uses its dedicated settings and returns the polished response
       res.end(JSON.stringify({ content: [{ type: 'text', text: '整理后的文本' }] }));
     });
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenSafeLoopback(server);
   t.after(() => new Promise(resolve => server.close(resolve)));
   const address = server.address();
   await updateSettings({
@@ -55,7 +56,7 @@ test('a polish deadline aborts the local HTTP request and returns the transcript
     res.once('close', disconnected);
     deadline.abort(new Error('fixture deadline'));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenSafeLoopback(server);
   t.after(() => { server.closeAllConnections(); server.close(); });
   await updateSettings({ voicePolishEnabled: true, voicePolishApiKey: 'local-test-key',
     voicePolishBaseUrl: 'http://127.0.0.1:' + server.address().port });

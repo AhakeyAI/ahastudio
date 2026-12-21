@@ -156,6 +156,20 @@ test('runtime logger writes redacted, bounded lines; fatalSync lands before it r
   assert.ok(broken.writeFailures >= 1);
 });
 
+test('runtime logger flush waits for an in-flight async drain write after the buffer is emptied', async (t) => {
+  const dir = tempDir(t);
+  const logger = new RuntimeLogger({ dir, fileName: 'main.log' });
+  logger.info('shutdown', 'drained', { current: 'drained', currentMs: 0, completed: [] });
+  // Advance past drain()'s initial microtask yield so takeBuffer() has already popped the line
+  // into the async RotatingFile.append() call: a synchronous flushSync() alone would see an empty
+  // buffer while the async write is still in-flight, whereas awaiting flush() guarantees disk landing.
+  await Promise.resolve();
+  logger.flushSync();
+  await logger.flush();
+  const text = readFileSync(logger.file, 'utf8');
+  assert.equal((text.match(/\[shutdown\] drained/g) ?? []).length, 1);
+});
+
 test('mirrorConsole copies warnings and errors into the log once and restores the console', async (t) => {
   const dir = tempDir(t);
   const logger = new RuntimeLogger({ dir, fileName: 'main.log' });

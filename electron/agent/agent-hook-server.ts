@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { listenSafeLoopback } from '../shared/loopback-port.js';
 import {
   AgentStatusStore,
   type AgentLifecycleState,
@@ -933,30 +933,12 @@ export class AgentHookServer {
     server.requestTimeout = REQUEST_TIMEOUT_MS;
     server.headersTimeout = REQUEST_TIMEOUT_MS;
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.removeListener('listening', onListen);
-        reject(err);
-      };
-      const onListen = () => {
-        server.removeListener('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListen);
-      server.listen(0, '127.0.0.1');
-    });
-
-    const address = server.address() as AddressInfo | null;
-    if (!address || typeof address.port !== 'number') {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      throw new Error('AgentHookServer failed to acquire loopback port');
-    }
+    const port = await listenSafeLoopback(server);
 
     this.server = server;
-    this.boundPort = address.port;
+    this.boundPort = port;
     this.writeEndpointFile();
-    return { port: address.port, token: this.token };
+    return { port, token: this.token };
   }
 
   async stop(): Promise<void> {

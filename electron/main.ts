@@ -127,9 +127,18 @@ setRuntimeLogger(mainLog);
 setCrashBreadcrumbs(breadcrumbs);
 mirrorConsole(mainLog);
 registerSecretProvider(() => searchSecrets());
+const LOG_FLUSH_TIMEOUT_MS = 2_000;
 const flushLogsSync = () => {
   mainLog.flushSync();
   rendererLog.flushSync();
+};
+const flushLogsAsync = async () => {
+  await withDeadline(
+    Promise.allSettled([mainLog.flush(), rendererLog.flush(), breadcrumbs.flush()]),
+    LOG_FLUSH_TIMEOUT_MS,
+    () => { /* bounded best-effort flush; flushLogsSync runs right after */ },
+  );
+  flushLogsSync();
 };
 installProcessGuards({
   processName: 'main',
@@ -1900,6 +1909,7 @@ async function startApp() {
           },
         });
         await offerInitializationRecovery();
+        mainLog.info('shutdown', 'drained', { ...shutdownPhases.snapshot(), installingUpdate: true });
       } finally {
         await withDeadline(cleanupLowLevelResources(), FORCED_CLEANUP_MS, () => {
           mainLog.fatalSync('shutdown', 'low-level cleanup timed out', { installingUpdate: true });
@@ -1907,6 +1917,7 @@ async function startApp() {
         closeSettingsWindow();
         drained = true;
         clearGpuMarker();
+        await flushLogsAsync();
       }
     },
     onQuitAndInstallFailed: () => {
@@ -2110,6 +2121,7 @@ async function quitAfterDrain(): Promise<void> {
     if (initializationFailure) dialog.showErrorBox('无法完成启动恢复', startupError(error).message);
   }
   mainLog.info('shutdown', 'drained', shutdownPhases.snapshot());
+  await flushLogsAsync();
   drained = true;
   app.quit();
 }
