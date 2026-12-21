@@ -236,10 +236,16 @@ export async function startTerminalDaemon(dataDir: string, secureEndpoint = rest
         ? [descriptor.endpoint, ...bound.stalePaths].map(path => unlink(path).catch(() => {}))
         : []),
       unlink(join(dataDir, 'daemon.json')).catch(() => {}),
-    ]).then(([metaResult]) => {
+    ]).then(async ([metaResult]) => {
       const code = metaResult.status === 'fulfilled' ? 0 : 1;
       log?.info('terminal-daemon', `exiting (${reason}), code ${code}`);
-      if (log instanceof RuntimeLogger) log.flushSync();
+      if (log instanceof RuntimeLogger) {
+        await Promise.race([
+          log.flush(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref()),
+        ]);
+        log.flushSync();
+      }
       process.exit(code);
     });
     return finalizing;

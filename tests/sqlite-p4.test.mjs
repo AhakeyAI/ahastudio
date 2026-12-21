@@ -28,6 +28,7 @@ import { SwarmHttpServer, swarmControlMount } from '../dist-electron/swarm/swarm
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { WorkstreamHttpServer, workstreamControlMount } from '../dist-electron/workstream/workstream-http.js';
 import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
+import { listenSafeLoopback } from '../dist-electron/shared/loopback-port.js';
 import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 
 const require = createRequire(import.meta.url);
@@ -247,7 +248,7 @@ test('P4 fault 2: a response lost after commit is retried by the MCP proxy with 
     client.on('error', () => upstream.destroy());
     upstream.on('end', () => client.end());
   });
-  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  await listenSafeLoopback(proxy);
   t.after(() => new Promise((resolve) => proxy.close(resolve)));
   const input = new PassThrough();
   const output = new PassThrough();

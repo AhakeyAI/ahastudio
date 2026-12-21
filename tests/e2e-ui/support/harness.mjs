@@ -291,15 +291,23 @@ export async function assertNoVisibleWindow(launch) {
   });
 }
 
-/** FATAL `shutdown` records in main.log; the product writes them synchronously, so none is ever lost. */
-function fatalShutdownRecords(userData) {
+/** Matching `shutdown` records in main.log. */
+function shutdownLogRecords(userData, pattern) {
   let text = '';
   try {
     text = readFileSync(join(userData, 'runtime', 'logs', 'main.log'), 'utf8');
   } catch {
     return [];
   }
-  return text.split('\n').filter((line) => / FATAL \[\d+\] \[shutdown\] /.test(line));
+  return text.split('\n').filter((line) => pattern.test(line));
+}
+
+function fatalShutdownRecords(userData) {
+  return shutdownLogRecords(userData, / FATAL \[\d+\] \[shutdown\] /);
+}
+
+function drainedShutdownRecords(userData) {
+  return shutdownLogRecords(userData, / INFO  \[\d+\] \[shutdown\] drained\b/);
 }
 
 /**
@@ -307,8 +315,8 @@ function fatalShutdownRecords(userData) {
  * native dialog calls), keeps the trace, then quits through app.quit() and waits for the process
  * to exit by itself. Proof that the exit was the app's own drain: `will-quit` is only reachable
  * once main's before-quit gate saw the drain finish — the forced paths leave through app.exit(),
- * which skips `will-quit`, after a synchronous FATAL shutdown record. The `shutdown/drained` info
- * record is not used: it is written asynchronously and can be lost at exit.
+ * which skips `will-quit`, after a synchronous FATAL shutdown record — and `main.log` records the
+ * flushed `[shutdown] drained` info entry.
  */
 export async function quitApp(launch) {
   const { electronApp, child, ctx, index } = launch;
@@ -335,6 +343,7 @@ export async function quitApp(launch) {
   }, willQuitMarker);
 
   const fatalBefore = fatalShutdownRecords(ctx.userData).length;
+  const drainedBefore = drainedShutdownRecords(ctx.userData).length;
   const exited = once(child, 'exit');
   void electronApp.evaluate(({ app }) => app.quit()).catch(() => { /* target closed mid-evaluate */ });
   let deadline;
@@ -349,6 +358,8 @@ export async function quitApp(launch) {
   assert.ok(existsSync(willQuitMarker), 'will-quit must have fired: the app left through its own drained quit');
   const fatal = fatalShutdownRecords(ctx.userData).slice(fatalBefore);
   assert.deepEqual(fatal, [], `no FATAL shutdown record for this launch: ${fatal.join(' | ')}`);
+  const drained = drainedShutdownRecords(ctx.userData).slice(drainedBefore);
+  assert.equal(drained.length, 1, `expected one flushed [shutdown] drained record for this launch, got: ${drained.join(' | ')}`);
 }
 
 /** After the final quit: no leftover process, no daemon metadata. */
