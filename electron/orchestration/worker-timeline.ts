@@ -1134,7 +1134,10 @@ export class LiveCommandOutputs {
   read(token: string, action: 'read' | 'open' | 'close'): string | null {
     const entry = this.entries.get(token);
     const item = entry?.item.deref();
-    if (!entry || !item) return null;
+    if (!entry || !item) {
+      if (entry) this.entries.delete(token);
+      return null;
+    }
     if (action === 'close') {
       entry.viewers = Math.max(0, entry.viewers - 1);
       return null;
@@ -1160,7 +1163,8 @@ export class LiveCommandOutputs {
     if (!token || !this.entries.has(token)) {
       if (this.entries.size >= 256) {
         for (const [key, entry] of this.entries) {
-          if (!entry.item.deref()) this.entries.delete(key);
+          const current = entry.item.deref();
+          if (!current || current.status !== 'running') this.entries.delete(key);
         }
         // Fall back to normal full patches rather than evicting an active viewer.
         if (this.entries.size >= 256) return item;

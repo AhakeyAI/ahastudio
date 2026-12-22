@@ -230,6 +230,7 @@ async function readCommand(token: string, action: 'read' | 'open') {
 function useCommandOutput(output: string, liveOutput?: LiveCommand) {
   const token = liveOutput?.token;
   const [initial, setInitial] = useState<{ token: string; text: string | null }>();
+  const lastFull = useRef<string | null>(null);
   useEffect(() => {
     if (!token) {
       setInitial(undefined);
@@ -245,9 +246,20 @@ function useCommandOutput(output: string, liveOutput?: LiveCommand) {
       void window.vibeMeet?.agentSessions?.liveOutput?.({ token, action: 'close' }).catch(() => {});
     };
   }, [token]);
-  if (!liveOutput?.preview) return { text: output };
-  if (initial?.token !== liveOutput.token) return { text: output, note: '正在加载实时输出…' };
-  return initial.text === null ? { text: output, note: '暂时只能显示末尾预览，请重新展开' } : { text: initial.text };
+  const resolved: { text: string; note?: string; full: boolean } = !liveOutput?.preview
+    ? { text: output, full: true }
+    : initial?.token !== liveOutput.token
+      ? lastFull.current !== null
+        // Hold already-displayed full output while `open` is in flight so scrollTop does not jump.
+        ? { text: lastFull.current, full: true }
+        : { text: output, note: '正在加载实时输出…', full: false }
+      : initial.text === null
+        ? { text: output, note: '暂时只能显示末尾预览，请重新展开', full: false }
+        : { text: initial.text, full: true };
+  useLayoutEffect(() => {
+    lastFull.current = resolved.full ? resolved.text : null;
+  }, [resolved.full, resolved.text]);
+  return resolved.note ? { text: resolved.text, note: resolved.note } : { text: resolved.text };
 }
 
 /** Output that keeps its newest line in view while it streams, unless the reader scrolled up. */
@@ -506,20 +518,49 @@ function ShellRow({
   const disclosureKey = turnKey ? `item:${turnKey}:${id}` : undefined;
   const footer = error ? error : failed && exitCode !== null && !output.trim() ? `exit ${exitCode}` : null;
   const history = useContext(TimelineHistoryContext);
+  const latestRef = useRef({ output, liveOutput, live, fullText });
+  latestRef.current = { output, liveOutput, live, fullText };
   const copyText = async () => {
-    let text = output;
-    if (liveOutput?.preview) text = await readCommand(liveOutput.token, 'read');
+    let current = latestRef.current;
+    let text = current.output;
+    if (current.liveOutput?.preview) {
+      const token = current.liveOutput.token;
+      const result = await window.vibeMeet?.agentSessions?.liveOutput?.({ token, action: 'read' });
+      if (!result?.ok) throw new Error('无法读取实时输出');
+      if (result.output !== null) {
+        text = result.output;
+      } else {
+        // The command may have just settled on main before its final patch committed in React.
+        for (const waitMs of [0, 20]) {
+          if (latestRef.current.liveOutput?.token !== token || !latestRef.current.liveOutput.preview) break;
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+        current = latestRef.current;
+        if (current.liveOutput?.preview) {
+          if (current.liveOutput.token === token) throw new Error('无法读取实时输出');
+          text = await readCommand(current.liveOutput.token, 'read');
+        } else {
+          text = current.output;
+        }
+      }
+    }
     // Only an explicit copy of a settled, oversized command loads its durable slices.
-    if (!live && fullText?.output && history && turnKey) {
+    if (!current.live && current.fullText?.output && history && turnKey) {
       const parts: string[] = [];
       let offset = 0;
-      while (offset < fullText.output) {
+      let total: number | null = null;
+      while (total === null || offset < total) {
         const slice = await history.readText({ turnKey, itemId: id, field: 'output', offset });
-        if (slice.offset !== offset || slice.total !== fullText.output || !slice.text) throw new Error('输出记录不完整');
+        if (total === null) {
+          if (slice.total === 0) break;
+          total = slice.total;
+        }
+        if (slice.offset !== offset || slice.total !== total || !slice.text) throw new Error('输出记录不完整');
         parts.push(slice.text);
         offset += slice.text.length;
+        if (slice.done && offset < total) throw new Error('输出记录不完整');
       }
-      text = parts.join('');
+      if (parts.length) text = parts.join('');
     }
     return text ? `${display}\n${text}` : display;
   };

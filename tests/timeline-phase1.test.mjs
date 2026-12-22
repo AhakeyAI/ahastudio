@@ -275,3 +275,51 @@ test('a mixed batch with a multi-batch field keeps FIFO chunks and withholds ter
   assert.equal(batches.flatMap(b => b.items).length, 3);
   assert.equal(journal.stats().pendingBytes, 0);
 });
+
+test('mixed batches with large single-blob replacements keep reserved items in the same batch', async t => {
+  const batches = [];
+  const journal = new TimelineJournal({ port: { async writeHistory(batch) { batches.push(batch); } } });
+  t.after(() => journal.close());
+  // Each replaceFull emits one ~1.6 MiB text write plus a ~128 KiB item row (4 sessions > 6 MiB).
+  for (let i = 0; i < 4; i++) {
+    const id = 'big' + i;
+    const tl = new WorkerTimeline({ ...defaults, workerHandle: id, history: journal.sink(id) });
+    tl.beginTurn({ dispatchId: 'd', prompt: 'bulk' });
+    tl.apply({ type: 'item', item: { id: 'cmd', kind: 'command', command: 'dump', status: 'completed',
+      output: String(i).repeat(800 * 1024) } });
+    tl.completeTurn({ status: 'completed' });
+  }
+  await journal.flush();
+  assert.equal(batches.length, 3);
+  assert.equal(batches.flatMap(b => b.turns).length, 4, 'no extra running turn headers from crowded-out items');
+  assert.equal(batches.flatMap(b => b.items).length, 4);
+  for (const batch of batches) {
+    assert.equal(batch.items.length, batch.turns.length);
+    assert.ok(batch.turns.every(row => row.turn.status === 'completed'));
+  }
+  assert.equal(journal.stats().pendingBytes, 0);
+});
+
+test('LiveCommandOutputs sweeps finished commands that missed projection before hitting the 256 cap', () => {
+  const outputs = new LiveCommandOutputs();
+  const retained = [];
+  for (let i = 0; i < 256; i++) {
+    const item = {
+      id: 'cmd' + i, kind: 'command', status: 'running', command: 'run', cwd: null,
+      output: 'x'.repeat(3000), outputTruncated: false, exitCode: null, durationMs: null, startedAt: 1, completedAt: null,
+    };
+    retained.push(item);
+    const projected = outputs.project(item);
+    assert.ok(projected.liveOutput?.preview);
+    // Simulate completion while no live window was attached (so project/forget was never called).
+    item.status = 'completed';
+  }
+  const active = {
+    id: 'cmd-live', kind: 'command', status: 'running', command: 'run', cwd: null,
+    output: 'y'.repeat(3000), outputTruncated: false, exitCode: null, durationMs: null, startedAt: 1, completedAt: null,
+  };
+  const projected = outputs.project(active);
+  assert.ok(projected.liveOutput?.preview, 'finished commands do not exhaust the 256 tracking cap');
+  assert.equal(outputs.read(projected.liveOutput.token, 'read'), active.output);
+  assert.equal(retained.length, 256);
+});

@@ -31,6 +31,38 @@ function patchMatches(sessionId: string, current: WorkerTimelineSnapshot | null,
   return patch.workerHandle === sessionId || (Boolean(current?.workerHandle) && patch.workerHandle === current!.workerHandle);
 }
 
+/** Preserves open-viewer `liveOutput` tokens on equal-seq refetches so expanded rows keep their viewers. */
+function carryLiveCommandTokens(cached: WorkerTimelineSnapshot, current: WorkerTimelineSnapshot): WorkerTimelineSnapshot {
+  const openTokens = new Map<string, Map<string, { token: string; preview: false }>>();
+  for (const turn of cached.turns) {
+    if (turn.status !== 'running') continue;
+    for (const item of turn.items) {
+      if (item.kind !== 'command' || item.status !== 'running' || !item.liveOutput || item.liveOutput.preview) continue;
+      let byId = openTokens.get(turn.key);
+      if (!byId) openTokens.set(turn.key, (byId = new Map()));
+      byId.set(item.id, { token: item.liveOutput.token, preview: false });
+    }
+  }
+  if (!openTokens.size) return current;
+  let changed = false;
+  const turns = current.turns.map((turn) => {
+    const byId = openTokens.get(turn.key);
+    if (!byId || turn.status !== 'running') return turn;
+    let turnChanged = false;
+    const items = turn.items.map((item) => {
+      if (item.kind !== 'command' || item.status !== 'running' || item.liveOutput) return item;
+      const liveOutput = byId.get(item.id);
+      if (!liveOutput) return item;
+      turnChanged = true;
+      return { ...item, liveOutput };
+    });
+    if (!turnChanged) return turn;
+    changed = true;
+    return { ...turn, items };
+  });
+  return changed ? { ...current, turns } : current;
+}
+
 export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefined, limit = TIMELINE_CACHE_LIMIT) {
   const mounted = new Map<string, number>();
   const states = new Map<string, WorkerTimelineState>();
@@ -114,7 +146,12 @@ export function createTimelineSnapshotStore(getApi: () => TimelineApi | undefine
       }
       // A snapshot the cache already advanced past (live patches) is not replaced by an older read.
       const cached = cache.peek(sessionId);
-      if (cached && cached.workerHandle === current.workerHandle && cached.seq > current.seq) current = cached;
+      if (cached && cached.workerHandle === current.workerHandle && cached.seq > current.seq) {
+        current = cached;
+      } else if (!catchUp && cached && cached.workerHandle === current.workerHandle && cached.seq === current.seq) {
+        // Keep active open-viewer tokens on equal-seq refetches so expanded rows do not drop viewers.
+        current = carryLiveCommandTokens(cached, current);
+      }
       const handle = current.workerHandle;
       const newAlias = handle && handle !== sessionId && handles.get(sessionId) !== handle;
       if (handles.get(sessionId) !== handle) {

@@ -167,6 +167,27 @@ test('timeline store: first open loads, a reopened session paints from cache (lo
   // An older read does not roll back a snapshot the patches already advanced.
   await fake.resolveAll((id) => ({ ok: true, timeline: snapshot(id, 1, [turn('t1', 'hi')]) }));
   assert.equal(store.getState('s1').timeline.seq, 2);
+
+  // Equal-seq background refetches keep active open-viewer liveOutput tokens intact.
+  const openCmd = (liveOutput) => ({
+    key: 't2', dispatchId: 'd2', generation: 2, startedAt: 2, completedAt: null, status: 'running', prompt: '',
+    items: [{
+      id: 'cmd1', kind: 'command', status: 'running', command: 'build', cwd: null, output: 'full output',
+      outputTruncated: false, exitCode: null, durationMs: null, startedAt: 2, completedAt: null,
+      ...(liveOutput ? { liveOutput } : {}),
+    }],
+  });
+  fake.emitPatch({
+    workerHandle: 's1', seq: 3, header: { ...snapshot('s1', 3) },
+    turns: [openCmd({ token: '00000000-0000-4000-8000-000000000001', preview: false })],
+  });
+  const release3 = store.open('s1');
+  await fake.resolveAll((id) => ({ ok: true, timeline: snapshot(id, 3, [turn('t1', 'hi there'), openCmd()]) }));
+  assert.deepEqual(
+    store.getState('s1').timeline.turns[1].items[0].liveOutput,
+    { token: '00000000-0000-4000-8000-000000000001', preview: false },
+  );
+  release3();
   release2();
   assert.ok(notified >= 2);
   off();

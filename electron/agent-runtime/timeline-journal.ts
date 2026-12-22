@@ -433,7 +433,14 @@ export class TimelineJournal {
     const reserved = mixed ? new Set<string>() : null;
     let itemBytes = 0;
     while (this.texts.length && (texts.length === 0 || (budget > 0 && bytes + itemBytes < limit))) {
-      if (texts.length && bytes + textBytes(this.texts[0]) > this.maxBytes) break;
+      if (texts.length) {
+        const next = this.texts[0]!;
+        const nextBytes = textBytes(next);
+        if (bytes + nextBytes > limit) break;
+        // Do not admit a new item's blob if it would leave no budget under `limit` for reserved items.
+        if (reserved && !reserved.has(`${next.sessionId}\u0000${next.turnKey}\u0000${next.itemId}`)
+            && bytes + itemBytes + nextBytes >= limit) break;
+      }
       const write = this.texts.shift()!;
       bytes += textBytes(write);
       this.textBytes -= textBytes(write);
