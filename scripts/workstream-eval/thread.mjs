@@ -2,21 +2,24 @@
 // each turn resuming the last as the app's long-lived conversation does. A turn is a person message or a
 // system wake built from the world; between turns the world may change (a sub-agent finished).
 // Thread shape adapted from Orca's bot-orchestration-eval-conversation.ts (stablyai/orca `9632b2a32d1`, MIT).
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { runTurn } from './agent.mjs';
+import { promisify } from 'node:util';
+import { cliLaunch, runTurn } from './agent.mjs';
 import { buildWorkstreamOrchestratorInstructions, formatWorkstreamWake } from './dist.mjs';
 import { FIXTURE_FILES } from './scenarios.mjs';
 import { makeWorld, StandInHost } from './stand-in.mjs';
 
+const execFileAsync = promisify(execFile);
+
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
 
-export async function createFixtureRepo(dir) {
+export async function createFixtureRepo(dir, extraFiles = {}) {
   await mkdir(dir, { recursive: true });
-  for (const [name, content] of Object.entries(FIXTURE_FILES)) await writeFile(join(dir, name), content);
+  for (const [name, content] of Object.entries({ ...FIXTURE_FILES, ...extraFiles })) await writeFile(join(dir, name), content);
   git(dir, 'init', '-q', '-b', 'main');
   git(dir, '-c', 'user.email=eval@aha.local', '-c', 'user.name=AhaStudio Eval', 'add', '-A');
   git(dir, '-c', 'user.email=eval@aha.local', '-c', 'user.name=AhaStudio Eval', 'commit', '-q', '-m', 'init');
@@ -65,18 +68,25 @@ export function workspaces(repo) {
   };
 }
 
-function evalWorkstream(repo) {
+function evalWorkstream(repo, scenario) {
   return {
     id: 'ws-eval', title: 'calc 维护', goal: '维护 calc 仓库：修 bug、补测试、写文档。', status: 'active', isDefault: false,
     orchestratorCwd: repo, repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }], primaryRepoId: 'calc',
-    autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks: false },
+    autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks: scenario.autoTeam ?? false },
   };
 }
 
-/** Removes only the CLI session files this thread created (Claude's project folder for its cwd, Codex rollouts by id). */
+/** Removes only the CLI sessions this thread created (Claude's project folder for its cwd, Codex rollouts and agy conversations by id). */
 async function forgetSessions(agent, cwd, sessionIds) {
   if (agent === 'claude') {
     await rm(join(homedir(), '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-')), { recursive: true, force: true });
+    return;
+  }
+  if (agent === 'agy') {
+    const plan = cliLaunch('agy');
+    for (const id of sessionIds) {
+      await execFileAsync(plan.file, [...plan.args, 'conversations', 'clean', '--yes', id], { windowsHide: true, timeout: 30_000 }).catch(() => {});
+    }
     return;
   }
   const root = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'sessions');
@@ -99,8 +109,8 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
   const sessionIds = new Set();
   let host = null;
   try {
-    await createFixtureRepo(repo);
-    const workstream = evalWorkstream(repo);
+    await createFixtureRepo(repo, scenario.files);
+    const workstream = evalWorkstream(repo, scenario);
     const world = makeWorld({ workstream, ...(scenario.world?.({ repo }) ?? {}) });
     const spaces = workspaces(repo);
     spaces.sync(world);
@@ -121,12 +131,16 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
       spaces.sync(world);
       const message = step.message ?? formatWorkstreamWake(workstream.title, events);
       host.takeCalls();
-      const result = await runTurn({ agent, cwd: repo, instructions, message, mcp, sessionId, model, timeoutMs });
+      const startedAt = Date.now();
+      host.expectTools();
+      const ran = await runTurn({ agent, cwd: repo, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed: host.toolsListed.promise });
+      // Without the host's tools the turn says nothing about the rules, whatever it replied.
+      const result = host.listed || ran.error ? ran : { ...ran, reply: '', error: 'the CLI never loaded the Aha tools' };
       if (result.sessionId) sessionIds.add(result.sessionId);
       sessionId = result.sessionId ?? sessionId;
       const calls = host.takeCalls();
       turns.push({ ...result, calls });
-      transcript.push(`>>> ${message}`, ...result.steps, ...calls.map(formatCall), `<<< ${result.reply}`, ...(result.error ? [`!!! ${result.error}`] : []), '');
+      transcript.push(`>>> ${message}`, ...result.steps, ...calls.map(formatCall), `<<< (${Math.round((Date.now() - startedAt) / 1000)}s) ${result.reply}`, ...(result.error ? [`!!! ${result.error}`] : []), '');
       if (result.error && !result.reply.trim()) break;
     }
     const after = checkoutSnapshot(repo);

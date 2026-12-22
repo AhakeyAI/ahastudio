@@ -294,7 +294,7 @@ function NewConversationBody({
     <DialogContent size="lg" className="ncm" busy={busy !== null} onKeyDown={onKeyDown}>
       <DialogHeader>
         <DialogTitle>新建对话</DialogTitle>
-        <DialogDescription>编排对话管理一个 Workstream 的多个仓库和子 Agent；单 Agent 对话直接在一个目录里工作。</DialogDescription>
+        <DialogDescription>Workstream 编排管一摊长期的事，把多个任务派给不同的子 Agent；单 Agent 对话只做眼前这件事，需要几个 Agent 一起讨论着做时，在里面输入 /swarm。</DialogDescription>
       </DialogHeader>
       <Tabs value={tab} onValueChange={(value) => setTab(value as NewConversationTab)} className="ncm-tabs">
         <TabsList aria-label="对话类型">

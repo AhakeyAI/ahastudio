@@ -466,11 +466,11 @@ function WorkstreamFusedPanel({
         <div className="swarm-intro">
           <Layers size={24} />
           <h3>没有活动的 Workstream</h3>
-          <p>Create or pick a workstream in the sidebar to manage it here:</p>
+          <p>Workstream 管一摊长期的事：把任务分别派给子 Agent。在侧栏新建或选中一个，就能在这里看到：</p>
           <ul>
-            <li>Cross-repo tasks (<code>TASK-N</code>) and live agent status</li>
-            <li>Shared File Space documents (<code>document://</code>) and comments</li>
-            <li>Star-mode agents and nested Swarms on the board and graph</li>
+            <li>跨仓库的任务（<code>TASK-N</code>）和子 Agent 的实时状态；</li>
+            <li>共享文件空间里的文档（<code>document://</code>）和评论；</li>
+            <li>看板和关系图里的子 Agent，以及为单个任务组的 Swarm。</li>
           </ul>
         </div>
       </div>
@@ -527,10 +527,10 @@ function WorkstreamFusedPanel({
       )}
 
       {readOnly && (
-        <div className="swarm-banner">This workstream snapshot comes from a newer version or could not be read, so it is read-only and changes are disabled.</div>
+        <div className="swarm-banner">这个 Workstream 的快照来自更新的版本或无法读取，现在只能查看，不能修改。</div>
       )}
       {!readOnly && activeWorkstream.status === 'archived' && (
-        <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
+        <div className="swarm-banner is-quiet">这个 Workstream 已归档，历史记录仍可查看。</div>
       )}
       {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
       {tab === 'overview' && (
@@ -654,12 +654,12 @@ function ConversationSwarmPanel({
         <div className="swarm-intro">
           <Network size={24} />
           <h3>还没有 Swarm</h3>
-          <p>在中间的主对话里输入：</p>
+          <p>一件事需要几个 Agent 边做边互相讨论时，为它组一支 Swarm，做完就解散。在中间的主对话里输入：</p>
           <ul>
-            <li><code>/swarm 目标</code> 直接拉起一支团队并行开工；</li>
+            <li><code>/swarm 目标</code> 直接组队开工；</li>
             <li><code>/teamwork 目标</code> 先和协调者讨论并确认蓝图，再启动团队。</li>
           </ul>
-          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里，由你在右侧 Changes / Worktrees 手动审阅并合并。</small>
+          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里。互不相关的多件事更适合用 Workstream 分别派给子 Agent。</small>
         </div>
       </div>
     );

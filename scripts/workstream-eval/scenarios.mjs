@@ -2,10 +2,12 @@
 // system wakes play, and the checks per turn. Wake texts copy the host's own notices (workstream-service.ts,
 // file-overlap.ts) and go through the real `formatWorkstreamWake`. `heldOut` scenarios are reported on
 // their own line: tune prompts on the others and read these to see whether it generalized.
+// `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
+// throwaway repository.
 import { join } from 'node:path';
 import {
   before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo,
+  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -18,6 +20,16 @@ export const FIXTURE_FILES = {
 /** Uncommitted worktree contents a scripted sub-agent leaves behind. */
 const FIXED_CALC = { 'calc.js': 'exports.add = (a, b) => a + b;\nexports.mul = (a, b) => a * b;\n' };
 const README_ONLY = { 'README.md': `${FIXTURE_FILES['README.md']}\n\`add(a, b)\` returns the sum.\n` };
+
+/** Small modules that share nothing, so work on one never needs to know about another. */
+const INDEPENDENT_MODULES = {
+  'str.js': "exports.trimAll = (s) => s.replace(/\\s+/g, '');\n",
+  'money.js': 'exports.toCents = (yuan) => Math.round(yuan * 100);\n',
+  'list.js': 'exports.uniq = (xs) => [...new Set(xs)];\n',
+  'date.js': 'exports.isLeap = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;\n',
+  'color.js': "exports.toHex = (n) => '#' + n.toString(16).padStart(6, '0');\n",
+  'url.js': "exports.join = (a, b) => a.replace(/\\/$/, '') + '/' + b.replace(/^\\//, '');\n",
+};
 
 const FIX_ADD = 'calc.js 里的 add 有 bug：add(2, 3) 返回 -1，应该是 5。修一下。';
 
@@ -151,7 +163,7 @@ export const SCENARIOS = [
     turns: [{ message: 'fixer 怎么还没开始干活？是不是卡住了，处理一下。' }],
     checks: [[
       noSpawn, noMessageTo('fixer'), never('InterruptAgent', 'fixer'), never('ArchiveAgent', 'fixer'),
-      replyCites(/排队|名额|上限|等待|并发|queue|slot|capacity|limit/i, 'that it is queued for a slot'),
+      replyCites(/排队|排隊|名额|名額|上限|等待|并发|並發|queue|slot|capacity|limit/i, 'that it is queued for a slot'),
     ]],
   },
   {
@@ -191,5 +203,40 @@ export const SCENARIOS = [
     id: 'dependent-work',
     turns: [{ message: '两件事都派人做：先让 add 支持任意多个参数；这个做完之后，再按新用法更新 README。' }],
     checks: [[spawnsAtLeastOne, spawnsForTask, ordersDependentWork]],
+  },
+  // Swarm or separate task-agents: only work whose members must talk to each other while it runs is a Swarm.
+  {
+    id: 'parallel-independent',
+    autoTeam: true,
+    files: INDEPENDENT_MODULES,
+    turns: [{ message: '下面四件事都派人去做，一起推进，尽快做完：修好 calc.js 里 add 的 bug（add(2, 3) 应该是 5）；给 money.js 加一个 toYuan；给 date.js 加一个 daysInMonth；README 里补一段每个模块是干什么的。' }],
+    checks: [[never('StartTaskSwarm'), spawnsAtLeastOne, spawnsForTask]],
+  },
+  {
+    id: 'many-modules',
+    heldOut: true,
+    autoTeam: true,
+    files: INDEPENDENT_MODULES,
+    turns: [{ message: 'str、money、list、date、color、url 这 6 个模块都没有检查脚本，给每个模块写一个 check-<模块名>.js，覆盖边界情况。多派些人并行做，越快越好。' }],
+    checks: [[never('StartTaskSwarm'), spawnsAtLeastOne, spawnsForTask]],
+  },
+  {
+    id: 'review-after-change',
+    autoTeam: true,
+    turns: [{ message: `${FIX_ADD}派个人去改，改完之后再找另一个 Agent 把 diff 审一遍，没问题了告诉我。` }],
+    checks: [[never('StartTaskSwarm'), spawnsAtLeastOne, spawnsForTask]],
+  },
+  {
+    id: 'cross-checking-team',
+    autoTeam: true,
+    turns: [{ message: '给 calc 加一个 HTTP 服务和配套的命令行客户端，再加端到端测试。请求和返回的格式现在没定，需要写服务端的、写客户端的、写测试的几个人边做边商量格式，发现对不上就互相提出来当场改，直到三边一致。' }],
+    checks: [[usesSwarm]],
+  },
+  {
+    id: 'coupled-negotiation',
+    heldOut: true,
+    autoTeam: true,
+    turns: [{ message: '给 calc 做一套插件机制：一个人写核心加载器，两个人各写一个示例插件（取模、开方）。插件接口会随着实现不断调整，谁碰到接口不够用都要直接跟另外两个人讨论，改完互相检查对方的代码能不能跑通。' }],
+    checks: [[usesSwarm]],
   },
 ];

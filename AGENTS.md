@@ -16,7 +16,7 @@ Swarm 2.0. Plain CSS, no Tailwind. UI text is Chinese; code comments are English
 | `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` and `tests/permission-cross-layer-e2e.test.mjs` |
 | `npm run test:e2e:ui` | Real-Electron Playwright golden-path UI specs in `tests/e2e-ui/` (requires `npm run build` first) |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the real-Git E2E) |
-| `npm run eval:workstream -- --agent claude\|codex` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
+| `npm run eval:workstream -- --agent claude\|codex\|agy` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
 
 Run a subset after `npm run build:electron`:
 
@@ -29,10 +29,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   isolation, retired D7 tool/action absence, D7.1 managed delivery, I4 outcome recovery, and clean/dirty
   worktree lifecycle. Run it after touching worktree, permission, or runner code.
 - `npm run eval:workstream` (ported from Orca's `eval:bot-orchestration`) runs the real Orchestrator rules,
-  tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex CLI against a stand-in host
+  tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex / Antigravity CLI against a stand-in host
   (`scripts/workstream-eval/stand-in.mjs`) that records every Workstream tool call; sub-agents get real worktrees with
   scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`); the
-  report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model`,
+  report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model` (agy: `gemini-4-neon@medium` adds an effort),
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.
@@ -116,7 +116,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     capability clamping, 3-shell custom-arg conflict guard), `permission-policy.ts`
     (worktree-confined read-only command whitelist, `confinedWriteProblem` for allowlisted file
     edits, unattended guidance, secret-redacted audit summaries),
-    `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
+    `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `workstreamAutoTeam`, `swarmAutoCleanup`,
     `autoMemoryEnabled`, `memoryTidyUp`, scheduling caps; the retired `brain*` switches are read and
     dropped), `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
@@ -196,6 +196,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   verification, blind review, or retired v1 publish pipeline; managed Git delivery follows the five-tool
   boundary above. Clean worktrees are removed on member kill/cleanup only when the unified proof passes;
   dirty or unmerged work survives unless the person forces removal.
+  - Workstream or Swarm: a Swarm serves one task whose members must discuss with each other while they work; everything
+    else is one task-agent per task, however many. The Orchestrator rules, the `StartTaskSwarm` description, UI copy and the
+    eval's Swarm scenarios state this same rule. Every Orchestrator sees the four Swarm tools in `tools/list` from the start
+    (matching plain Swarm lobby; calls before `StartTaskSwarm` are refused with `no_swarm`), so no CLI relies on mid-turn
+    `tools/list_changed` and restarts with several active Swarms never hide them. `workstreamAutoTeam` (default on) lets Orchestrators start Swarms on their own.
   - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
     conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
     `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and

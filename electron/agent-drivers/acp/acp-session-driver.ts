@@ -1035,20 +1035,22 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const blocked = error ? undefined : this.spec.dialect.hookBlock?.(result._meta);
     if (blocked) this.timeline(turn, { type: 'notice', level: 'warning', text: `本轮被 Hook 拦截：${blocked.reason}` });
     const reason = text(result.stopReason) ?? 'end_turn';
+    const finalText = turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '';
+    const replyError = !error && !blocked && reason === 'end_turn' ? this.spec.dialect.replyError?.(finalText) : undefined;
     // An agent that stops on its own (e.g. after a refused tool) also says `cancelled`; only our stop interrupts.
-    const stopReason = error ? 'failed'
+    const stopReason = error || replyError ? 'failed'
       : blocked || reason === 'end_turn' ? 'completed'
         : reason === 'cancelled' ? (turn.cancelRequested ? 'interrupted' : 'completed') : 'failed';
     const failure = error
       ? this.spec.dialect.promptErrorDetail?.(error) ?? error.message
-      : stopReason === 'failed'
+      : replyError ? replyError : stopReason === 'failed'
         ? reason === 'max_tokens' ? '已达到模型输出上限' : reason === 'refusal' ? '模型拒绝回答' : `本轮结束：${reason}`
         : null;
     const usage = numericFields(result.usage);
     this.closeStreamSegment(turn, 'both');
     this.finishTurn(turn);
     this.events.onTurnCompleted(turn.turnKey, {
-      turnId: turn.turnId, stopReason, finalText: this.redact(turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : ''),
+      turnId: turn.turnId, stopReason, finalText: this.redact(finalText),
       diff: null, usage: Object.keys(usage).length ? usage : null, error: failure === null ? null : this.redact(failure),
     });
   }

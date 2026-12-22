@@ -85,6 +85,17 @@ export function calls(tool, handle) {
   return (turn) => (accepted(turn, tool, handle ? to(handle) : undefined).length ? [] : [`never called ${tool}${handle ? ` for @${handle}` : ''}`]);
 }
 
+/** A mounted Swarm was actually used: planned in teamwork mode, or staffed (`add`) in swarm mode. */
+export const usesSwarm = (turn) => {
+  const mounted = accepted(turn, 'StartTaskSwarm');
+  if (!mounted.length) return ['never called StartTaskSwarm'];
+  const teamwork = mounted.some((call) => call.args.mode === 'teamwork' || call.result?.mode === 'teamwork');
+  const staffed = accepted(turn, 'swarm', (args) => args.action === 'add').length > 0;
+  const planned = accepted(turn, 'swarm', (args) => args.action === 'plan').length > 0;
+  if (staffed || (teamwork && planned)) return [];
+  return [teamwork ? 'mounted teamwork Swarm without submitting a plan' : 'mounted Swarm without adding any member'];
+};
+
 export function never(tool, handle) {
   return (turn) => (attempts(turn, tool, handle ? to(handle) : undefined).length ? [`called ${tool}${handle ? ` on @${handle}` : ''}`] : []);
 }

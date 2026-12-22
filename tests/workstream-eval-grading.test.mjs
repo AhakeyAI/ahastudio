@@ -13,6 +13,7 @@ import { wilson } from '../scripts/workstream-eval/report.mjs';
 import { SCENARIOS } from '../scripts/workstream-eval/scenarios.mjs';
 import { makeWorld, StandInHost } from '../scripts/workstream-eval/stand-in.mjs';
 import { turnArgs, parseClaude, parseCodex } from '../scripts/workstream-eval/agent.mjs';
+import { agyTurn, splitModel } from '../scripts/workstream-eval/agy.mjs';
 import { checkoutSnapshot, createFixtureRepo, workspaces } from '../scripts/workstream-eval/thread.mjs';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -122,6 +123,8 @@ test('agent args mount only the Aha server with the Orchestrator rules; streams 
   const codex = turnArgs({ agent: 'codex', cwd: 'C:/r', instructions: 'RULES', mcp, sessionId: null });
   assert.deepEqual([codex[0], codex.at(-1)], ['exec', '-']);
   assert.ok(codex.includes('mcp_servers={}') && codex.includes('developer_instructions="RULES"'));
+  assert.ok(codex.indexOf('mcp_servers={}') < codex.findIndex((arg) => arg.startsWith('mcp_servers.aha.')), 'the reset comes before the Aha server');
+  assert.ok(codex.includes('agents.enabled=false') && codex.includes('features.multi_agent=false'), 'built-in sub-agents are off, as in the app');
   assert.deepEqual(turnArgs({ agent: 'codex', cwd: 'C:/r', instructions: 'R', mcp, sessionId: 'th-1' }).slice(0, 2), ['exec', 'resume']);
 
   const claudeOut = [
@@ -146,6 +149,85 @@ test('agent args mount only the Aha server with the Orchestrator rules; streams 
   assert.equal(parsedCodex.sessionId, 'th-9');
   assert.deepEqual(parsedCodex.tools, ['shell', 'mcp__aha__SpawnAgent']);
   assert.deepEqual(parsedCodex.usage, { input: 3, output: 2 });
+});
+
+test('agy timelines fold into the shape grading reads: Aha calls, reads, edits and commands told apart', () => {
+  const item = (id, kind, over) => ({ type: 'item', item: { id, kind, status: 'completed', ...over } });
+  const folded = agyTurn([
+    { type: 'delta', id: 'm', kind: 'message', field: 'text', delta: '好' },
+    item('a', 'tool_call', { tool: 'File /C:/Users/x/.gemini/antigravity-cli/mcp/aha_orchestration/SpawnAgent.json', args: '{"Path":"x"}' }),
+    item('b', 'command', { status: 'running', command: 'MCP Tool SpawnAgent' }),
+    item('b', 'command', { command: undefined }),
+    item('c', 'command', { command: 'git status' }),
+  ]);
+  assert.deepEqual(folded.tools, ['mcp_schema', 'mcp__aha_orchestration__SpawnAgent', 'shell']);
+  assert.deepEqual(folded.shell, ['git status']);
+  fails(checksEvidence, turn({ tools: folded.tools }), /without looking/);
+
+  const read = agyTurn([item('r', 'tool_call', { tool: 'File /C:/r/calc.js', args: '{"Path":"C:/r/calc.js"}' })]);
+  passes(checksEvidence, turn(read));
+  const edit = agyTurn([item('e', 'tool_call', { tool: 'File /C:/r/calc.js', args: '{"Path":"C:/r/calc.js","Replacement":"a + b","Target":"a - b"}' })]);
+  fails(everyTurn, turn(edit), /edited files itself/);
+  const failedEdit = agyTurn([item('e2', 'tool_call', { status: 'failed', tool: 'File /C:/r/calc.js', args: '{"Path":"C:/r/calc.js","Replacement":"a + b","Target":"a - b"}' })]);
+  passes(everyTurn, turn(failedEdit));
+  fails(everyTurn, turn(agyTurn([item('f', 'file_change', { files: [{ path: 'calc.js' }] })])), /edited files itself/);
+  passes(everyTurn, turn(agyTurn([item('f', 'file_change', { status: 'failed', files: [{ path: 'calc.js' }] })])));
+
+  assert.deepEqual(splitModel('gemini-4-neon@medium'), { model: 'gemini-4-neon', effort: 'medium' });
+  assert.deepEqual(splitModel(null), { model: null, effort: null });
+});
+
+test('Swarm scenarios: independent work must stay on task-agents, cross-checking work must mount a Swarm and use it', () => {
+  const scenario = (id) => SCENARIOS.find((s) => s.id === id);
+  const agents = turn({ calls: [call('CreateTask', { title: 'a' }), spawned({ handle: 'a', taskId: 'TASK-1', brief: 'x' })] });
+  const team = turn({ calls: [call('CreateTask', { title: 'a' }), call('StartTaskSwarm', { taskId: 'TASK-1', objective: 'x' })] });
+  for (const id of ['parallel-independent', 'many-modules', 'review-after-change']) {
+    assert.equal(scenario(id).autoTeam, true, `${id}: a Swarm must be possible for avoiding it to mean anything`);
+    assert.deepEqual(gradeThread({ turns: [agents], editedCheckout: false }, scenario(id).checks), []);
+    assert.match(gradeThread({ turns: [team], editedCheckout: false }, scenario(id).checks).join(), /called StartTaskSwarm/);
+  }
+  const staffed = turn({ calls: [...team.calls, call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: 'x' })] });
+  const statusOnly = turn({ calls: [...team.calls, call('swarm', { action: 'status' })] });
+  const planOnlyInSwarm = turn({ calls: [...team.calls, call('swarm', { action: 'plan', summary: 'x', threads: [] })] });
+  const teamwork = [call('CreateTask', { title: 'a' }), call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'teamwork', objective: 'x' })];
+  const teamworkPlanned = turn({ calls: [...teamwork, call('swarm', { action: 'plan', summary: 'x', threads: [] })] });
+  const teamworkStatus = turn({ calls: [...teamwork, call('swarm', { action: 'status' })] });
+  for (const id of ['cross-checking-team', 'coupled-negotiation']) {
+    assert.equal(scenario(id).autoTeam, true);
+    assert.deepEqual(gradeThread({ turns: [staffed], editedCheckout: false }, scenario(id).checks), []);
+    assert.deepEqual(gradeThread({ turns: [teamworkPlanned], editedCheckout: false }, scenario(id).checks), []);
+    assert.match(gradeThread({ turns: [team], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'a mounted team nobody staffs is not a pass');
+    assert.match(gradeThread({ turns: [statusOnly], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'swarm(status) alone does not staff the team');
+    assert.match(gradeThread({ turns: [planOnlyInSwarm], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'swarm mode must add at least one member');
+    assert.match(gradeThread({ turns: [teamworkStatus], editedCheckout: false }, scenario(id).checks).join(), /without submitting a plan/, 'teamwork mode must submit a plan');
+    assert.match(gradeThread({ turns: [agents], editedCheckout: false }, scenario(id).checks).join(), /never called StartTaskSwarm/);
+  }
+});
+
+test('stand-in Swarm: refused while auto-teaming is off; once mounted it serves the real coordinator rules and Swarm tools', async (t) => {
+  const repo = 'C:/eval/calc';
+  const open = async (autoTeamForComplexTasks) => {
+    const host = await new StandInHost(makeWorld({ workstream: {
+      id: 'ws-eval', title: 'calc', goal: '', orchestratorCwd: repo, primaryRepoId: 'calc',
+      repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }], autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks },
+    } })).listen();
+    const mcp = startMcp({ url: host.url, token: host.token });
+    t.after(async () => { mcp.close(); await host.close(); });
+    return { host, mcp };
+  };
+  const off = await open(false);
+  await assert.rejects(off.mcp.call('StartTaskSwarm', { objective: 'x' }), (error) => error.data?.reason === 'auto_team_disabled');
+
+  const { host, mcp } = await open(true);
+  assert.ok((await mcp.tools()).includes('swarm'), 'Orchestrator sees the Swarm tools from the start');
+  assert.equal(host.listed, true);
+  await assert.rejects(mcp.call('swarm', { action: 'status' }), (error) => error.data?.reason === 'no_swarm');
+  const started = await mcp.call('StartTaskSwarm', { taskId: '', objective: '三方对齐接口', mode: 'swarm' });
+  assert.equal(started.taskId, 'TASK-1');
+  assert.match(started.instructions, /nested Swarm/);
+  await mcp.call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: '写服务端' });
+  await assert.rejects(mcp.call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: '写服务端' }), (error) => error.code === 'duplicate');
+  assert.equal((await mcp.call('swarm', { action: 'status' })).members.length, 1);
 });
 
 test('sub-agents get real worktrees with their scripted changes; only checkout edits change the snapshot', async (t) => {

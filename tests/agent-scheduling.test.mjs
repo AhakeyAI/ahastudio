@@ -100,6 +100,11 @@ test('turn failures are classified from the driver error only, with the wait the
   assert.equal(usageLimitCooldownMs(classifyTurnFailure({ stopReason: 'failed', error: 'rate_limit_error: retry after 5s' })), 30_000, 'never shorter than 30 s');
   assert.equal(usageLimitCooldownMs(classifyTurnFailure({ stopReason: 'failed', error: 'quota exceeded, resets in 3 days' })), 6 * 60 * 60_000, 'never longer than 6 h');
   assert.equal(classifyTurnFailure({ stopReason: 'failed', error: '已达到用量限额' }).kind, 'usage-limit');
+  assert.deepEqual(
+    classifyTurnFailure({ stopReason: 'failed', error: 'Individual quota reached. Resets in 2h30m0s.' }),
+    { kind: 'usage-limit', retryAfterMs: 150 * 60_000 },
+  );
+  assert.equal(classifyTurnFailure({ stopReason: 'failed', error: 'You have exhausted your capacity on this model.' }).kind, 'usage-limit');
 });
 
 test('overlap tracking reports each shared file once per pair of writers of the same repository', () => {

@@ -61,26 +61,41 @@ test('orchestration settings validation preserves valid preferences', () => {
   assert.equal(typeof settingsIpc.buildOrchestrationSettingsUpdate, 'function');
   const updated = settingsIpc.buildOrchestrationSettingsUpdate({
     swarmAutoTeam: false,
+    workstreamAutoTeam: false,
     swarmAutoCleanup: false,
   });
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: false }).ok, false);
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, {
-    swarmAutoTeam: false,
+    workstreamAutoTeam: false,
     swarmAutoCleanup: false,
   });
   const reenabled = settingsIpc.buildOrchestrationSettingsUpdate(
-    { swarmAutoTeam: true, swarmAutoCleanup: true },
+    { swarmAutoTeam: true, workstreamAutoTeam: true, swarmAutoCleanup: true },
     updated.settings,
   );
   assert.equal(reenabled.ok, true);
-  // swarmAutoTeam now defaults off for plain conversations, so an explicit true is stored.
+  // Only departures from the defaults are stored: plain conversations default off, Workstreams on.
   assert.deepEqual(reenabled.settings, { swarmAutoTeam: true });
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamAutoTeam: 'no' }).ok, false);
 
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ swarmAutoTeam: 'no' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
+});
+
+test('the plain-conversation and Workstream auto-team switches never move each other', () => {
+  const build = settingsIpc.buildOrchestrationSettingsUpdate;
+  // On and off again used to leave `swarmAutoTeam: false` behind, which switched Workstreams off too.
+  const on = build({ swarmAutoTeam: true }, {});
+  assert.deepEqual(on.settings, { swarmAutoTeam: true });
+  assert.deepEqual(build({ swarmAutoTeam: false }, on.settings).settings, {});
+  assert.deepEqual(build({ workstreamAutoTeam: false }, on.settings).settings, { swarmAutoTeam: true, workstreamAutoTeam: false });
+  // A `false` saved before the split keeps Workstreams off until the person turns their own switch on.
+  const legacy = { swarmAutoTeam: false };
+  assert.deepEqual(build({ swarmAutoTeam: true }, legacy).settings, { swarmAutoTeam: true, workstreamAutoTeam: false });
+  assert.deepEqual(build({ workstreamAutoTeam: true }, legacy).settings, {});
 });
 
 test('agent scheduling settings accept bounded integers and store only non-default values', () => {

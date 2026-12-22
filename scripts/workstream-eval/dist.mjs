@@ -8,7 +8,10 @@ const dist = (path) => pathToFileURL(join(repoRoot, 'dist-electron', path)).href
 
 export const { buildWorkstreamOrchestratorInstructions } = await import(dist('workstream/workstream-agent-runner.js'));
 export const { WORKSTREAM_TOOL_DEFS } = await import(dist('workstream/workstream-tool-defs.js'));
-export const { WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller } = await import(dist('workstream/workstream-permissions.js'));
+export const { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller } = await import(dist('workstream/workstream-permissions.js'));
+export const { buildWorkstreamSwarmInstructions } = await import(dist('workstream/workstream-swarm-instructions.js'));
+export const { codexMcpConfigArgs } = await import(dist('orchestration/codex-app-server-pilot.js'));
+export const { nativeDriverEntries } = await import(dist('agent-drivers/driver-registry.js'));
 export const { toolDefsFor } = await import(dist('agent-runtime/tool-defs.js'));
 export const { formatWorkstreamWake } = await import(dist('workstream/workstream-wake-queue.js'));
 export const { launchPlanFor } = await import(dist('local-tools/launch-plan.js'));

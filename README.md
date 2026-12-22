@@ -27,21 +27,30 @@ AhaStudio 不接管你的模型密钥，直接以原生协议驱动本机已登�
 - **5 档权限模型 + 独立只读开关**：支持 `own`（沿用 CLI 自身配置）、`ask`、`accept-edits`、`auto`、`full-access` 五档权限与独立 `readOnly` 模式，按各驱动真实能力自动收敛，避免提供无效选项。
 - **终端热接管（Terminal Handoff）**：支持在原生会话与交互式终端之间切换并恢复同一上下文，由单写者锁保证不会同时写入同一工作区。
 
-### 2. Swarm 2.0 多 Agent 协同
+### 2. Workstream 还是 Swarm
+| | Workstream | Swarm |
+| --- | --- | --- |
+| 管什么 | 一摊长期的事：多个任务、多个仓库 | 一个任务 |
+| 怎么干 | Orchestrator 把任务分别派给子 Agent，子 Agent 只向它汇报 | 成员在消息板上边做边互相讨论、互相检查 |
+| 何时结束 | 一直在，直到你归档 | 任务做完就解散 |
+
+判断只看一条：**干活的人之间需不需要互相讨论？** 需要就为那个任务组 Swarm；不需要，任务再多、再大也是分别派给子 Agent。做完之后再找人审一遍也不算需要讨论。
+
+### 3. Swarm 2.0 多 Agent 协同
 通过本地无状态 stdio MCP 代理 `agent-mcp-server.cjs` 的 Swarm 平面，在支持编排的对话中拉起协作小队：
-- **即时组队与蓝图模式**：支持 `/swarm` 直接协作，或 `/teamwork` 先制定工作范围与分工蓝图，经由你在本人对话回合确认（`approve_plan`）后再创建成员；开启 `swarmAutoTeam` 后，普通对话也可在回合中途调用 `start_swarm` 零重启组队。
+- **即时组队与蓝图模式**：支持 `/swarm` 直接协作，或 `/teamwork` 先制定工作范围与分工蓝图，经由你在本人对话回合确认（`approve_plan`）后再创建成员；开启「普通对话自动组 Swarm」（`swarmAutoTeam`，默认关）后，普通对话也可在回合中途调用 `start_swarm` 零重启组队。
 - **共享消息板与按需唤醒**：成员通过 `post_message`、`read_board`、`board_wait` 在共享频道协作，支持 `@成员`、`@coordinator`、`@#channel` 定向唤醒、`#seq` 引用与防环形互 `@` 熔断。
 - **运行中实时转向（Live Steer）**：协调者可在不打断子 Agent 当前回合的前提下将补充指令直接注入正在运行的会话（不支持的 CLI 自动退回排队唤醒）。
 - **权限上限继承与一次性授权**：所有成员自动继承主对话权限上限且只降不升；越界请求经人工本人回合一次性授权（`grant`）。完成且通过统一合并证明的干净成员工作树支持自动清理（`swarmAutoCleanup`）。
 
-### 3. Workstreams 任务流与编排平台
+### 4. Workstreams 任务流与编排平台
 面向跨仓库、长周期工程协作的顶层编排工作空间（基于同一 `agent-mcp-server.cjs` 的 Workstream 平面）：
 - **常驻 Orchestrator 与任务系统**：内置任务生命周期管理（`CreateTask` / `ListTasks` / `ReadTask` / `UpdateTask` / `DeleteTask`，支持 `blockedBy` 依赖阻断与 `priority` 优先级）与版本化共享文件空间（`SpaceDoc`，支持文本分段读取、编辑、评论及图片/PDF/ZIP 等二进制发布）。
 - **子 Agent 全生命周期与后台建树**：支持派生独立任务 Agent 或只读监听器（`SpawnAgent` 异步创建 Worktree 立即返回），并提供消息通信与实时转向（`SendMessage`）、软中断（`InterruptAgent`）、翻阅历史回合（`ReadAgentTranscript`）、崩溃后状态核查（`InspectAgentOutcome`）及归档复活（`ArchiveAgent`）。
-- **嵌套 Swarm 与跨 CLI 热接力**：复杂任务可在不重启 Orchestrator 的前提下原地挂载嵌套 Swarm（`StartTaskSwarm`）；当子 Agent 撞限额、卡死或需更换工具能力时，`HandoffAgent` 可在等待旧进程 OS 级退出后保留当前 Worktree、分支与未提交改动，无缝移交给另一款本机 CLI 继续执行。
+- **嵌套 Swarm 与跨 CLI 热接力**：某个任务需要成员边做边互相讨论时，Orchestrator 可在不重启的前提下为它挂载嵌套 Swarm（`StartTaskSwarm`；由「Workstream 自动组 Swarm」`workstreamAutoTeam` 控制，默认开）；当子 Agent 撞限额、卡死或需更换工具能力时，`HandoffAgent` 可在等待旧进程 OS 级退出后保留当前 Worktree、分支与未提交改动，无缝移交给另一款本机 CLI 继续执行。
 - **上下文水位换脑、非阻塞决策与全局调度**：支持 Orchestrator 空闲自动压缩与无状态换脑交接；`AskUser` 支持 1–4 个结构化人工决策卡且不阻塞其他并行分支；全局准入调度（默认并发上限 4、单 CLI 上限 2）提供优先级老化、限额冷却、静默停滞告警与文件重叠提示。
 
-### 4. Auto Memory 自动记忆
+### 5. Auto Memory 自动记忆
 基于可读 Markdown 文件的零审批流自动记忆（详见 [docs/auto-memory.md](./docs/auto-memory.md)）：
 - **项目共享与个人偏好**：按 Git `commonDir` 绑定项目，同一仓库所有 Worktree 共享 `MEMORY.md`（前 200 行自动注入）、`memory/<topic>.md` 与 `memory/journal/YYYY-MM.md`，另有跨项目 `USER_MEMORY.md`。
 - **即时落盘 + 一键撤回 + 保护行**：Agent 通过 `MemoryRemember` / `MemoryForget` / `MemoryRead`（Swarm 成员只读）直接写入并在对话中显示轻量折叠回执；所有改动记入 `app-state.db` 的 `memory_history` 随时一键撤回；人类无日期行与 `Rule:` / `Prefers:` / `Decided:` 规则受保护，模型与整理均不可删改。

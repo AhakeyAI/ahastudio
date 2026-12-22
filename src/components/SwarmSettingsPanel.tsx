@@ -11,7 +11,7 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
     <section className="settings-card">
       <div className="settings-card-title">
         <h3>Workstream 与 Swarm 自治</h3>
-        <p>主对话即协调者。成员继承主对话的权限档位：设为「自动」时，成员在自己的 worktree 里自动执行，无需审批。Workstream 的 Orchestrator 同样把自己的档位作为子 Agent 的权限天花板。</p>
+        <p>Workstream 管一摊长期的事，把任务分别派给子 Agent；Swarm 只为一个任务组队，成员边做边互相讨论，做完就解散。主对话即协调者。成员继承主对话的权限档位：设为「自动」时，成员在自己的 worktree 里自动执行，无需审批。Workstream 的 Orchestrator 同样把自己的档位作为子 Agent 的权限天花板。</p>
       </div>
       <div className="settings-orchestration-list">
         <label className="settings-checkbox-row">
@@ -21,7 +21,16 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
             checked={settings.swarmAutoTeam === true}
             onChange={(e) => void onSave({ swarmAutoTeam: e.target.checked })}
           />
-          <span>普通单聊自动判断是否组队（默认关闭）：开启后小任务自己做，大任务自动拉起 Swarm；关闭时随时可以输入 /swarm 或 /teamwork 手动组队。Workstream 的「复杂任务自动组队」默认保持开启，只有在这里开启后又关闭时才一起关闭（之后 Orchestrator 只在你输入 /swarm 或 /teamwork 时拉起嵌套 Swarm）</span>
+          <span>普通对话自动组 Swarm（默认关闭）：开启后小任务自己做，大任务自动组队。关闭时仍可输入 /swarm 或 /teamwork 手动组队。只影响普通对话</span>
+        </label>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            disabled={saving}
+            checked={settings.workstreamAutoTeam !== false}
+            onChange={(e) => void onSave({ workstreamAutoTeam: e.target.checked })}
+          />
+          <span>Workstream 自动组 Swarm（默认开启）：某个任务需要几个 Agent 边做边互相讨论时，Orchestrator 会为它组一支 Swarm；互不相关的任务仍分别派给子 Agent。关闭后只在你输入 /swarm 或 /teamwork 时才组队。只影响 Workstream</span>
         </label>
         <label className="settings-checkbox-row">
           <input
@@ -90,7 +99,7 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           </SelectBox>
         </label>
         <p className="settings-orchestration-hint">
-          蓝图批准和成员的一次性权限放行，都可以直接在主对话里回复确认；只有你亲自发出的那条消息才算数，协调者自己发起的回合不能代替你确认。宿主永不合并或发布：成员改动保持未提交，由你在「变更 / 工作树」查看 diff 后自行提交合并。
+          蓝图批准和成员的一次性权限放行，都可以直接在主对话里回复确认；只有你亲自发出的那条消息才算数，协调者自己发起的回合不能代替你确认。Agent 能否提交、合并或推送，取决于你在右侧总览的「Git」里设定的交付上限；没有你的授权，宿主不会合并到主检出，也不会推送。上限为「仅保留修改」时，改动保持未提交，由你在「变更 / 工作树」查看后自行处理。
         </p>
       </div>
     </section>

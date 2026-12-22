@@ -279,7 +279,7 @@ export class WorkstreamSwarmBridge {
     if (!explicit && !workstream.autonomy.autoTeamForComplexTasks) {
       throw new WorkstreamError(
         'operation_rejected',
-        '这个 Workstream 关闭了「复杂任务自动组队」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。',
+        '这个 Workstream 关闭了「Workstream 自动组 Swarm」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。',
         { reason: 'auto_team_disabled' },
       );
     }

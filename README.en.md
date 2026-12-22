@@ -27,21 +27,30 @@ AhaStudio never takes over your API keys or billing—it launches the CLIs alrea
 - **5-Choice Permission Model + Independent Read-Only**: Choose between `own` (use the CLI's own config), `ask`, `accept-edits`, `auto`, and `full-access`, paired with an independent `readOnly` toggle. Capabilities are clamped honestly per driver so no unsupported control is offered.
 - **Terminal Handoff**: Hand a native conversation off to an interactive terminal pane and reclaim it back under a single-writer lock.
 
-### 2. Swarm 2.0 Multi-Agent Collaboration
+### 2. Workstream or Swarm
+| | Workstream | Swarm |
+| --- | --- | --- |
+| Covers | An ongoing area of work: many tasks, many repositories | One task |
+| How work runs | The Orchestrator hands each task to its own sub-agent, which reports only to it | Members discuss and check each other's work on a shared board as they go |
+| Ends | When you archive it | When the task is done |
+
+One question decides: **do the agents doing the work need to discuss with each other?** If so, start a Swarm for that task. If not, give each piece to its own sub-agent, however many or large they are. A review after the work is finished does not count as discussion.
+
+### 3. Swarm 2.0 Multi-Agent Collaboration
 Powered by the Swarm plane of the stateless local stdio MCP proxy (`agent-mcp-server.cjs`), any orchestration-capable conversation can coordinate a team of agents:
-- **Direct Swarm & Blueprint Teamwork**: Start immediately with `/swarm`, or use `/teamwork` to scope a blueprint that requires explicit human confirmation in chat (`approve_plan`) before spawning members. When `swarmAutoTeam` is enabled, plain conversations can also spin up a team mid-turn via `start_swarm` without restarting.
+- **Direct Swarm & Blueprint Teamwork**: Start immediately with `/swarm`, or use `/teamwork` to scope a blueprint that requires explicit human confirmation in chat (`approve_plan`) before spawning members. When `swarmAutoTeam` is enabled (off by default), plain conversations can also spin up a team mid-turn via `start_swarm` without restarting.
 - **Shared Board & Targeted Wakeups**: Teammates collaborate via `post_message`, `read_board`, and `board_wait`, with `@member`, `@coordinator`, and `@#channel` wakeups, `#seq` post citations, and ring-breaker limits.
 - **Live Steer**: Coordinators can inject guidance directly into a running teammate's active turn (`steer: true`) without interrupting it (falling back to a queued wake when the CLI is idle or non-steerable).
 - **Autonomy Ceiling & One-Time Grants**: Members inherit the coordinator conversation's permission ceiling and can only be lowered. Blocked requests can be approved once by the user (`grant`), and finished members whose worktrees pass the unified merge proof can be cleaned up automatically (`swarmAutoCleanup`).
 
-### 3. Workstreams Orchestration Platform
+### 4. Workstreams Orchestration Platform
 A higher-level workspace for multi-repo, long-lived engineering flows backed by the Workstream plane of `agent-mcp-server.cjs`:
 - **Resident Orchestrator & Task Tracking**: Manage tasks (`CreateTask`, `ListTasks`, `ReadTask`, `UpdateTask`, `DeleteTask` with `blockedBy` dependencies and `priority` ordering) alongside a versioned Shared File Space (`SpaceDoc`) supporting paginated reads, edits, comments, and binary publishing (images, PDFs, ZIPs).
 - **Sub-Agent Lifecycle & Background Worktrees**: Spawn standalone task agents or read-only listeners (`SpawnAgent` returns immediately while creating the worktree in the background), send messages or live steers (`SendMessage`), soft-interrupt turns (`InterruptAgent`), inspect transcripts (`ReadAgentTranscript`), recover after crashes (`InspectAgentOutcome`), and archive/revive agents (`ArchiveAgent`).
-- **Nested Swarms & Cross-CLI Hot Handoff**: Mount a nested Swarm directly on a complex task (`StartTaskSwarm`) without restarting the Orchestrator. When a sub-agent hits usage limits or needs another CLI's strengths, `HandoffAgent` waits for OS-level exit and hands off the exact same worktree, branch, and uncommitted edits to another installed CLI.
+- **Nested Swarms & Cross-CLI Hot Handoff**: When a task's workers must discuss as they go, the Orchestrator mounts a nested Swarm on it (`StartTaskSwarm`, no restart; `workstreamAutoTeam`, on by default). When a sub-agent hits usage limits or needs another CLI's strengths, `HandoffAgent` waits for OS-level exit and hands off the exact same worktree, branch, and uncommitted edits to another installed CLI.
 - **Context Rollover, Non-Blocking Decisions & Scheduling**: Tracks Orchestrator context occupancy for idle auto-compaction / stateless rollover; queues 1–4 structured `AskUser` decision cards without blocking parallel work; enforces global & per-CLI running-turn admission caps (defaults 4 / 2), usage-limit cool-downs, stall warnings, and file-overlap notices.
 
-### 4. Auto Memory
+### 5. Auto Memory
 Zero-approval-queue Markdown memory aligned with Orca's auto-memory design (see [docs/auto-memory.md](./docs/auto-memory.md)):
 - **Shared Per-Repo & Cross-Project Notes**: Repositories bind by Git `commonDir` so every worktree shares `MEMORY.md` (first 200 lines auto-loaded), `memory/<topic>.md`, and `memory/journal/YYYY-MM.md`, alongside personal cross-project `USER_MEMORY.md`.
 - **Immediate Save + One-Click Undo + Protected Lines**: Agents write directly via `MemoryRemember` / `MemoryForget` / `MemoryRead` (Swarm members are read-only) with a collapsed in-chat receipt; every write lands in `app-state.db` (`memory_history`) for one-click Undo. Undated lines and `Rule:` / `Prefers:` / `Decided:` directives are protected from model edits and tidy-ups.
