@@ -11,8 +11,9 @@ import electron from 'electron';
 import ts from 'typescript';
 
 import {
-  effectiveAgentModel, effortLevels, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
+  applyModelFallback, effectiveAgentModel, effortLevels, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
 } from '../dist-electron/agent-runtime/model-settings.js';
+import { AgentAdmission } from '../dist-electron/agent-runtime/admission.js';
 import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
 import { registerWorkstreamIpc } from '../dist-electron/ipc/workstream.js';
 import { buildOrchestrationSettingsUpdate } from '../dist-electron/ipc/settings.js';
@@ -25,6 +26,8 @@ import { sessionHistory } from './helpers/session-history.mjs';
 import { makeRepo, makeRuntime, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const set = (cliId, model = null, effort = null, mode = 'fixed') => ({ cliId, model, effort, mode });
+const backup = (cliId, model = null, effort = null) => ({ cliId, model, effort });
+const withBackup = (setting, ...fallback) => ({ ...setting, fallback: backup(...fallback) });
 const FOLLOW = { cliId: null, model: null, effort: null, mode: 'default', follow: 'task' };
 const AUTO = { cliId: null, model: null, effort: null, mode: 'default' };
 const option = (model, efforts, extra = {}) => ({
@@ -41,9 +44,11 @@ function memoryStorage() {
     saveAgentModels: async ({ workstreamId, settings }) => { if (settings) rows.set(workstreamId, structuredClone(settings)); else rows.delete(workstreamId); },
   };
 }
-const makeModels = (global = {}, storage = memoryStorage()) => {
+const makeModels = (global = {}, storage = memoryStorage(), admission = null) => {
   const state = { global };
-  const models = new WorkstreamAgentModels({ storage, global: () => state.global, models: (cli) => (cli === 'codex' ? CODEX : []) });
+  const models = new WorkstreamAgentModels({
+    storage, global: () => state.global, models: (cli) => (cli === 'codex' ? CODEX : []), cooldown: (cli) => admission?.cooldown(cli) ?? null,
+  });
   return { models, storage, state };
 };
 
@@ -112,6 +117,67 @@ test('global settings patch: per role, null removes, invalid roles and values ar
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { coordinator: AUTO } }, {}).ok, false);
 });
 
+// Fallback on a usage limit ----------------------------------------------------------------------
+
+test('fallback parser: another CLI only, never for the coordinator or without a CLI; settings without one are unchanged', () => {
+  const good = withBackup(set('codex', 'gpt-5.5', 'high'), 'claude', 'opus', 'high');
+  assert.deepEqual(parseAgentModelSetting('task', good).setting, good);
+  assert.deepEqual(parseAgentModelSetting('swarm', withBackup(set('codex', null, null, 'default'), 'claude')).setting.fallback, backup('claude'));
+  assert.equal('fallback' in parseAgentModelSetting('task', set('codex')).setting, false);
+  assert.deepEqual(normalizeAgentModelSettings({ task: good }), { task: good });
+  const bad = (role, value) => assert.equal(parseAgentModelSetting(role, value).ok, false, JSON.stringify(value));
+  bad('task', withBackup(set('codex'), 'codex', 'gpt-5.5-mini'));
+  bad('coordinator', withBackup(set('codex'), 'claude'));
+  bad('task', withBackup(AUTO, 'claude'));
+  bad('task', withBackup(set('codex'), null));
+  bad('task', withBackup(set('codex'), 'nope'));
+  bad('task', withBackup(set('codex'), 'claude', '--x'));
+  bad('task', { ...set('codex'), fallback: { ...backup('claude'), mode: 'fixed' } });
+  bad('task', { ...set('codex'), fallback: null });
+});
+
+test('fallback: used only while the resolved CLI is limited, and only when it can run the agent', () => {
+  const now = 1_000_000;
+  const run = (setting, request = {}, { limits = { codex: now + 600_000 }, ...rest } = {}) => applyModelFallback({
+    setting, request, now, limitedUntil: (cli) => limits[cli] ?? null,
+    chosen: resolveAgentModel({ setting, request, fallbackCli: 'codex' }), ...rest,
+  });
+  const pick = (value) => [value.cliId, value.model, value.effort];
+  const fixed = withBackup(set('codex', 'gpt-5.5', 'high'), 'claude', 'opus', 'high');
+  const switched = run(fixed);
+  assert.deepEqual(pick(switched), ['claude', 'opus', 'high']);
+  assert.equal(switched.limitedCli, 'codex');
+  assert.match(switched.notes[0], /codex .*约 10 分钟后恢复，因额度切换到备用：claude · opus · 思考等级 high/);
+  assert.deepEqual(run(fixed, {}, { limits: {} }), { cliId: 'codex', model: 'gpt-5.5', effort: 'high', notes: [] });
+  assert.equal(run(fixed, {}, { limits: { claude: now + 1 } }).cliId, 'codex', 'a limit of the fallback alone changes nothing');
+  assert.deepEqual(run(set('codex')), { cliId: 'codex', model: null, effort: null, notes: [] }, 'no fallback: as before');
+
+  // Codex values never reach Claude; the coordinator's own Claude values fill what the person left open.
+  const open = withBackup(set('codex', null, null, 'fixed'), 'claude');
+  assert.deepEqual(pick(run(open, { model: 'gpt-5.5', effort: 'low' })), ['claude', null, null]);
+  assert.deepEqual(pick(run(open, { cliId: 'codex', model: 'gpt-5.5' })), ['claude', null, null]);
+  const asked = run(open, { cliId: 'claude', model: 'sonnet' });
+  assert.deepEqual(pick(asked), ['claude', 'sonnet', null]);
+  assert.doesNotMatch(asked.notes.join(), /已忽略/);
+
+  // In default mode the coordinator's other CLI is its own choice.
+  const byDefault = withBackup(set('codex', null, null, 'default'), 'claude', 'opus');
+  assert.equal(run(byDefault).cliId, 'claude');
+  assert.equal(run(byDefault, { cliId: 'codex' }).cliId, 'claude');
+  assert.deepEqual(run(byDefault, { cliId: 'grok' }), { cliId: 'grok', model: null, effort: null, notes: [] });
+
+  for (const [extra, reason] of [
+    [{ limits: { codex: now + 1, claude: now + 60_000 } }, /备用 claude 现在用不了（额度用完或被限流，约 1 分钟后恢复）/],
+    [{ refuse: () => '不能强制只读。' }, /现在用不了（不能强制只读），仍使用 codex/],
+    [{ check: (cli) => (cli === 'claude' ? '不支持思考等级 high。' : null) }, /不支持思考等级 high/],
+  ]) {
+    const stay = run(fixed, {}, extra);
+    assert.deepEqual(pick(stay), ['codex', 'gpt-5.5', 'high']);
+    assert.equal(stay.limitedCli, undefined);
+    assert.match(stay.notes[0], reason);
+  }
+});
+
 // Storage ----------------------------------------------------------------------------------------
 
 test('overrides are per Workstream and survive a restart in app-state.db', async (t) => {
@@ -153,12 +219,15 @@ test('a failed write leaves the setting as it was', async () => {
 
 async function runtime(t, { global = {}, extra = {}, ...rest } = {}) {
   const root = tmpDir(t);
-  const { models, state, storage } = makeModels(global);
+  const { models, state, storage } = makeModels(global, memoryStorage(), extra.admission);
   const rt = await makeRuntime(t, { root, repo: makeRepo(root), ...rest, extra: { agentModels: models, ...extra } });
   const orch = rt.service.authenticate(rt.service.orchestratorCredentials(rt.ws.id).token);
   const byHandle = (handle) => rt.store.listAgents(rt.ws.id, { includeArchived: true }).find((agent) => agent.handle === handle);
   return { ...rt, models, state, storage, orch, byHandle, root };
 }
+
+/** Every agent finished its first turn, so teardown does not close a CLI that is still starting. */
+const settled = (rt, handles) => waitFor(() => handles.every((handle) => rt.byHandle(handle).status === 'idle' && rt.byHandle(handle).turnCount === 1), { label: 'agents idle' });
 
 test('SpawnAgent: a fixed setting wins and says so; the driver really launches with it; another Workstream is untouched', async (t) => {
   const rt = await runtime(t);
@@ -187,6 +256,56 @@ test('SpawnAgent: nothing configured keeps the old behaviour; a fixed effort the
   assert.equal(rt.byHandle('bad'), undefined, 'nothing was recorded');
 });
 
+test('SpawnAgent during a usage limit: new agents start on the fallback and say so, then return to the primary', async (t) => {
+  const admission = new AgentAdmission();
+  t.after(() => admission.close());
+  const rt = await runtime(t, { extra: { admission } });
+  await rt.service.setAgentModel(rt.ws.id, 'task', withBackup(set('codex', 'gpt-5.5', 'high'), 'claude', 'opus', 'high'));
+  const spawn = (handle, args = {}) => rt.service.spawnAgent(rt.orch, { handle, brief: 'go', readOnly: true, ...args });
+  assert.equal((await spawn('before')).cliId, 'codex');
+  await waitFor(() => rt.drivers.length === 1 && rt.byHandle('before').status === 'idle', { label: 'primary ran' });
+
+  admission.noteLimit('codex', Date.now() + 600_000, 'usage limit');
+  const during = await spawn('during');
+  assert.deepEqual([during.cliId, during.model, during.effort], ['claude', 'opus', 'high']);
+  assert.match(during.modelNotes[0], /因额度切换到备用/);
+  await waitFor(() => rt.drivers[1]?.openInput, { label: 'fallback runs at once' });
+  assert.equal(rt.drivers[1].spec.cliId, 'claude');
+  assert.equal(rt.drivers[1].openInput.model, 'opus');
+  assert.match(JSON.stringify(rt.store.listBoardEvents(rt.ws.id)), /@during（claude，codex 因额度切换到备用/);
+  assert.equal(rt.byHandle('before').cliId, 'codex', 'an existing agent is not moved');
+
+  // A handoff goes to the CLI it names or not at all, never to the fallback.
+  assert.equal(rt.models.resolveHandoff(rt.ws.id, { cliId: 'codex' }).cliId, 'codex');
+
+  admission.noteLimit('claude', Date.now() + 600_000, 'usage limit');
+  const both = await spawn('both');
+  assert.equal(both.cliId, 'codex');
+  assert.match(both.modelNotes[0], /备用 claude 现在用不了/);
+  assert.equal(rt.drivers.length, 2, 'it waits for the limit as before');
+
+  admission.clearCooldown('claude');
+  admission.clearCooldown('codex');
+  const after = await spawn('after');
+  assert.equal(after.cliId, 'codex');
+  assert.equal(after.modelNotes, undefined);
+  await settled(rt, ['before', 'during', 'both', 'after']);
+});
+
+test('SpawnAgent during a usage limit: a fallback that cannot enforce read-only is not used for a read-only agent', async (t) => {
+  const admission = new AgentAdmission();
+  t.after(() => admission.close());
+  const rt = await runtime(t, { global: { task: withBackup(set('codex'), 'antigravity') }, extra: { admission, availableClis: () => ['codex', 'claude', 'antigravity'] } });
+  admission.noteLimit('codex', Date.now() + 600_000, 'usage limit');
+  const reader = await rt.service.spawnAgent(rt.orch, { handle: 'reader', brief: 'go', readOnly: true });
+  assert.equal(reader.cliId, 'codex');
+  assert.match(reader.modelNotes[0], /antigravity 现在用不了（antigravity 不能强制只读/);
+  const writer = await rt.service.spawnAgent(rt.orch, { handle: 'writer', brief: 'go' });
+  assert.equal(writer.cliId, 'antigravity');
+  admission.clearCooldown('codex');
+  await settled(rt, ['reader', 'writer']);
+});
+
 test('HandoffAgent: the coordinator cannot leave a fixed CLI, the person still can', async (t) => {
   const rt = await runtime(t);
   await rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5'));
@@ -202,6 +321,8 @@ test('setAgentModel: refuses missing CLIs, unsupported efforts, archived Workstr
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', set('opencode')), /未安装或未启用/);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'coordinator', set('opencode')), /不能作为协调者/);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5-mini', 'high')), /不支持思考等级/);
+  await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', withBackup(set('claude'), 'codex', 'gpt-5.5-mini', 'high')), /不支持思考等级/);
+  await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', withBackup(set('codex'), 'opencode')), /未安装或未启用 opencode/);
   await rt.service.setAgentModel(rt.ws.id, 'task', set('codex'));
   assert.equal(rt.storage.rows.has(rt.ws.id), true);
   await rt.service.archiveWorkstream(rt.ws.id);
@@ -255,6 +376,9 @@ test('guidance: silent when unset, names fixed and default roles otherwise', asy
   await models.set('ws', 'swarm', set('claude', null, null, 'default'));
   assert.match(models.guidance('ws'), /Task agents: fixed to codex · gpt-5\.5 · effort high/);
   assert.match(models.guidance('ws'), /Swarm members: default claude/);
+  assert.doesNotMatch(models.guidance('ws'), /usage limit/);
+  await models.set('ws', 'task', withBackup(set('codex', 'gpt-5.5'), 'claude', 'opus'));
+  assert.match(models.guidance('ws'), /while codex is out of quota .* claude · opus/);
 });
 
 test('IPC: strict payloads, main window only, reads and writes one Workstream', async (t) => {
@@ -280,6 +404,9 @@ test('IPC: strict payloads, main window only, reads and writes one Workstream', 
   assert.deepEqual(saved.agentModels.override, { task: setting });
   assert.equal(saved.agentModels.effective.swarm.followsTask, true);
   assert.deepEqual(saved.agentModels.orchestrator, { cliId: 'codex', sessionId: 'agent-session-orch' });
+  const spare = withBackup(setting, 'claude', 'opus');
+  assert.deepEqual((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting: spare })).agentModels.override, { task: spare });
+  assert.equal((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting: { ...spare, fallback: { ...spare.fallback, x: 1 } } })).ok, false);
   const reset = await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting: null });
   assert.deepEqual(reset.agentModels.override, {});
   assert.deepEqual((await invoke('agent-models', { workstreamId: rt.ws.id })).agentModels, reset.agentModels);
@@ -288,7 +415,9 @@ test('IPC: strict payloads, main window only, reads and writes one Workstream', 
 // Swarm members ----------------------------------------------------------------------------------
 
 test('swarm add: fixed and default member settings reach the member record and its launch', async (t) => {
-  const { models, state } = makeModels();
+  const admission = new AgentAdmission();
+  t.after(() => admission.close());
+  const { models, state } = makeModels({}, memoryStorage(), admission);
   const root = tmpDir(t);
   const store = new SwarmStore();
   store.load();
@@ -296,7 +425,7 @@ test('swarm add: fixed and default member settings reach the member record and i
   const service = new SwarmService({
     store, endpointUrl: () => 'http://127.0.0.1:1/swarm', availableClis: () => ['codex', 'claude'],
     launchDriver: (spec) => { launched.push(spec.cliId); throw new Error('no CLI in this test'); },
-    memberModel: (_swarmId, request) => models.resolve('ws', 'swarm', request, ''),
+    memberModel: (_swarmId, request, refuse) => models.resolve('ws', 'swarm', request, '', refuse),
   });
   t.after(async () => { await service.dispose(); store.close(); });
   const swarm = await service.createSwarm({ title: 's', objective: 'x', repoPath: makeRepo(root) });
@@ -315,6 +444,17 @@ test('swarm add: fixed and default member settings reach the member record and i
   const own = await add('own', { cli: 'claude', model: 'sonnet' });
   assert.deepEqual(pick(own), ['claude', 'sonnet', null]);
   assert.equal(own.modelNotes, undefined);
+
+  admission.noteLimit('codex', Date.now() + 600_000, 'usage limit');
+  state.global = { swarm: withBackup(set('codex', 'gpt-5.5', 'high'), 'claude', 'opus') };
+  const spare = await add('spare', {});
+  assert.deepEqual(pick(spare), ['claude', 'opus', null]);
+  assert.match(spare.modelNotes[0], /因额度切换到备用/);
+  assert.match(JSON.stringify(service.readBoard(coordinator, {})), /\[备用配置\] @spare：codex/);
+  state.global = { swarm: withBackup(set('codex'), 'grok') };
+  const stays = await add('stays', {});
+  assert.equal(stays.cli, 'codex');
+  assert.match(stays.modelNotes[0], /备用 grok 现在用不了/);
 });
 
 // Coordinator conversation -----------------------------------------------------------------------
@@ -467,6 +607,18 @@ test('renderer: drafts, summaries and rows', async (t) => {
     assert.deepEqual(m.settingFromDraft(role, m.draftFromSetting(role, scope, setting)), setting, `${scope} ${role} round-trips`);
     assert.equal(m.draftChanged(role, m.draftFromSetting(role, scope, setting), setting), false);
   }
+  const spare = withBackup(set('codex', 'gpt-5.5'), 'claude', 'opus', 'high');
+  const spareDraft = m.draftFromSetting('task', 'workstream', spare);
+  assert.deepEqual(m.settingFromDraft('task', spareDraft), spare);
+  assert.equal(m.draftChanged('task', spareDraft, spare), false);
+  assert.equal(m.draftChanged('task', spareDraft, set('codex', 'gpt-5.5')), true);
+  assert.equal(m.draftChanged('task', { ...spareDraft, fallback: { ...spareDraft.fallback, effort: null } }, spare), true);
+  assert.equal('fallback' in m.settingFromDraft('task', { ...spareDraft, fallback: m.withCli(spareDraft.fallback, null) }), false);
+  const both = ['codex', 'claude'].map((id) => ({ id, coordinatorProblem: null, agentProblem: null, efforts: true }));
+  assert.equal(m.draftProblem('task', spareDraft, both), null);
+  assert.match(m.draftProblem('task', m.withCli(spareDraft, 'claude'), both), /备用 CLI 不能也是 Claude Code/);
+  assert.match(m.draftProblem('task', { ...spareDraft, fallback: { ...spareDraft.fallback, model: 'a b' } }, both), /^备用配置：模型 ID/);
+  assert.equal(m.globalModelRows({ task: spare }, null)[1].note, '额度用完时备用：Claude Code · opus · 思考 高');
   const draft = m.draftFromSetting('task', 'workstream', set('codex', 'gpt-5.5', 'high'));
   assert.deepEqual(m.withCli(draft, 'claude'), { ...draft, cliId: 'claude', model: '', effort: null });
   const harness = { id: 'opencode', coordinatorProblem: '不支持', agentProblem: '不支持', efforts: false };

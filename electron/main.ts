@@ -938,6 +938,7 @@ async function startApp() {
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
     storage: db, global: () => swarmSettings().agentModels,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
+    cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });
   await agentModels.load();
   const workstreamService = new WorkstreamService({
@@ -1066,9 +1067,9 @@ async function startApp() {
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
-    memberModel: (swarmId, request) => {
+    memberModel: (swarmId, request, refuse) => {
       try {
-        return agentModels.resolve(workstreamService.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId), 'swarm', request, '');
+        return agentModels.resolve(workstreamService.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId), 'swarm', request, '', refuse);
       } catch (error) {
         throw new OrchestrationError('operation_rejected', error instanceof Error ? error.message : String(error));
       }

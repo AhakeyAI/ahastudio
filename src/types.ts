@@ -1367,6 +1367,8 @@ export interface ActivityApi {
 // Mirrors electron/agent-runtime/model-settings.ts.
 export type AgentModelRole = 'coordinator' | 'task' | 'swarm';
 
+export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
+
 export interface AgentModelSetting {
   /** Null leaves the choice to the coordinator. */
   cliId: AgentDriverId | null;
@@ -1375,6 +1377,8 @@ export interface AgentModelSetting {
   mode: 'fixed' | 'default';
   /** Swarm members only: use the task agents' setting. */
   follow?: 'task';
+  /** Task agents and Swarm members: another CLI for new agents while this one is out of quota. */
+  fallback?: AgentModelFallback;
 }
 
 export type AgentModelSettings = Partial<Record<AgentModelRole, AgentModelSetting>>;

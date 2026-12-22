@@ -1,5 +1,5 @@
 import {
-  AgentModelConflict, agentModelGuidance, effectiveAgentModel, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
+  AgentModelConflict, agentModelGuidance, applyModelFallback, effectiveAgentModel, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
   type AgentModelRequest, type AgentModelRole, type AgentModelSettings, type EffectiveAgentModel, type ResolvedAgentModel,
 } from '../agent-runtime/model-settings.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
@@ -17,6 +17,9 @@ export interface WorkstreamAgentModelsDeps {
   global: () => AgentModelSettings | undefined;
   /** The CLI's own model list as last reported, empty when it never was. */
   models: (cliId: string) => readonly CodexModelOption[];
+  /** The CLI's running usage-limit cool-down; without it fallbacks are never used. */
+  cooldown?: (cliId: string) => { until: number } | null;
+  now?: () => number;
 }
 
 /**
@@ -53,8 +56,9 @@ export class WorkstreamAgentModels {
   parse(role: AgentModelRole, value: unknown) {
     const parsed = parseAgentModelSetting(role, value);
     if (!parsed.ok) throw new WorkstreamError('invalid_argument', parsed.error);
-    const { cliId, model, effort } = parsed.setting;
-    const problem = cliId ? this.effortProblem(cliId, model, effort) : null;
+    const { cliId, model, effort, fallback } = parsed.setting;
+    const problem = (cliId ? this.effortProblem(cliId, model, effort) : null)
+      ?? (fallback ? this.effortProblem(fallback.cliId, fallback.model, fallback.effort) : null);
     if (problem) throw new WorkstreamError('invalid_argument', problem);
     return parsed.setting;
   }
@@ -85,7 +89,24 @@ export class WorkstreamAgentModels {
     return run;
   }
 
-  resolve(workstreamId: string | null, role: 'task' | 'swarm', request: AgentModelRequest, fallbackCli: string): ResolvedAgentModel {
+  /**
+   * What a new agent runs on, including the person's fallback while its CLI is out of quota.
+   * `refuse` tells why this agent could not run on the fallback's CLI.
+   */
+  resolve(
+    workstreamId: string | null, role: 'task' | 'swarm', request: AgentModelRequest, fallbackCli: string,
+    refuse?: (cliId: string) => string | null,
+  ): ResolvedAgentModel {
+    return applyModelFallback({
+      setting: this.effective(workstreamId, role).setting, request, refuse,
+      chosen: this.resolveChoice(workstreamId, role, request, fallbackCli),
+      now: this.deps.now?.() ?? Date.now(),
+      limitedUntil: (cliId) => this.deps.cooldown?.(cliId)?.until ?? null,
+      check: (cliId, model, effort) => this.effortProblem(cliId, model, effort),
+    });
+  }
+
+  private resolveChoice(workstreamId: string | null, role: 'task' | 'swarm', request: AgentModelRequest, fallbackCli: string): ResolvedAgentModel {
     try {
       return resolveAgentModel({
         setting: this.effective(workstreamId, role).setting, request, fallbackCli,
@@ -99,7 +120,8 @@ export class WorkstreamAgentModels {
 
   /**
    * HandoffAgent asked for by the Orchestrator: a fixed CLI cannot be left, and fixed model / effort
-   * values win over the ones it passed. The person's own handoffs never come through here.
+   * values win over the ones it passed. The person's own handoffs never come through here, and a
+   * usage limit never sends a handoff to another CLI than the one it named.
    */
   resolveHandoff(workstreamId: string, request: AgentModelRequest & { cliId: string }): ResolvedAgentModel {
     const { setting } = this.effective(workstreamId, 'task');
@@ -108,7 +130,7 @@ export class WorkstreamAgentModels {
         `人已把 Task agent 固定为 ${setting.cliId}，不能切换到 ${request.cliId}。需要换 CLI 时请告诉人，由人在「设置」里修改或手动切换。`,
         { reason: 'agent_model_fixed' });
     }
-    return this.resolve(workstreamId, 'task', request, request.cliId);
+    return this.resolveChoice(workstreamId, 'task', request, request.cliId);
   }
 
   /** The Orchestrator's own model and effort, only when the setting is for the CLI it runs on. */

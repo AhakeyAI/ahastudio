@@ -1,5 +1,5 @@
 import type {
-  AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, EffectiveAgentModel, ProviderModels,
+  AgentDriverId, AgentHarness, AgentModelFallback, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, EffectiveAgentModel, ProviderModels,
   WorkstreamAgentModelsView,
 } from '../types';
 import { effortLabel } from './composer-tokens';
@@ -19,13 +19,22 @@ export type ModelScope = 'workstream' | 'global';
 /** Where a role's choice comes from: `inherit` stores nothing, `auto` leaves it to the coordinator. */
 export type DraftSource = 'inherit' | 'auto' | 'follow' | 'custom';
 
-export interface AgentModelDraft {
-  source: DraftSource;
+/** A CLI, model and effort being edited. */
+export interface ModelChoice {
   cliId: AgentDriverId | null;
   model: string;
   effort: string | null;
-  mode: AgentModelSetting['mode'];
 }
+
+export interface AgentModelDraft extends ModelChoice {
+  source: DraftSource;
+  mode: AgentModelSetting['mode'];
+  /** Without a CLI: no fallback. */
+  fallback: ModelChoice;
+}
+
+const choiceFrom = (value: Pick<AgentModelSetting, 'cliId' | 'model' | 'effort'> | null | undefined): ModelChoice =>
+  ({ cliId: value?.cliId ?? null, model: value?.model ?? '', effort: value?.effort ?? null });
 
 export const cliLabel = (id: string): string => DRIVER_LABELS[id as AgentDriverId] ?? id;
 
@@ -48,10 +57,9 @@ export function draftFromSetting(role: AgentModelRole, scope: ModelScope, settin
   const stored: DraftSource = !setting ? 'inherit' : setting.follow ? 'follow' : setting.cliId ? 'custom' : 'auto';
   return {
     source: sourceOptions(role, scope).some((option) => option.value === stored) ? stored : 'inherit',
-    cliId: setting?.cliId ?? null,
-    model: setting?.model ?? '',
-    effort: setting?.effort ?? null,
+    ...choiceFrom(setting),
     mode: setting?.cliId ? setting.mode : 'fixed',
+    fallback: choiceFrom(setting?.fallback),
   };
 }
 
@@ -61,11 +69,21 @@ export function settingFromDraft(role: AgentModelRole, draft: AgentModelDraft): 
   const empty = { cliId: null, model: null, effort: null, mode: 'default' as const };
   if (draft.source === 'follow') return { ...empty, follow: 'task' };
   if (draft.source === 'auto') return empty;
-  return { cliId: draft.cliId, model: draft.model.trim() || null, effort: draft.effort, mode: role === 'coordinator' ? 'fixed' : draft.mode };
+  const stored = (choice: ModelChoice) => ({ model: choice.model.trim() || null, effort: choice.effort });
+  if (role === 'coordinator') return { cliId: draft.cliId, ...stored(draft), mode: 'fixed' };
+  const { fallback } = draft;
+  return {
+    cliId: draft.cliId, ...stored(draft), mode: draft.mode,
+    ...(fallback.cliId ? { fallback: { cliId: fallback.cliId, ...stored(fallback) } } : {}),
+  };
 }
 
+const sameFallback = (a: AgentModelFallback | undefined, b: AgentModelFallback | undefined) =>
+  a?.cliId === b?.cliId && a?.model === b?.model && a?.effort === b?.effort;
+
 const sameSetting = (a: AgentModelSetting | null, b: AgentModelSetting | null) => a === b || Boolean(a && b
-  && a.cliId === b.cliId && a.model === b.model && a.effort === b.effort && a.mode === b.mode && (a.follow ?? null) === (b.follow ?? null));
+  && a.cliId === b.cliId && a.model === b.model && a.effort === b.effort && a.mode === b.mode && (a.follow ?? null) === (b.follow ?? null)
+  && sameFallback(a.fallback, b.fallback));
 
 export function draftChanged(role: AgentModelRole, draft: AgentModelDraft | undefined, stored: AgentModelSetting | null): boolean {
   return Boolean(draft) && !sameSetting(settingFromDraft(role, draft!), stored);
@@ -89,18 +107,26 @@ export function draftEfforts(harness: AgentHarness | null, provider: ProviderMod
 /** The first reason a draft cannot be saved, or null. */
 export function draftProblem(role: AgentModelRole, draft: AgentModelDraft, harnesses: readonly AgentHarness[]): string | null {
   if (draft.source !== 'custom') return null;
-  const harness = harnesses.find((entry) => entry.id === draft.cliId);
-  if (!harness) return '请选择一个 CLI。';
+  const own = choiceProblem(role, draft, harnesses);
+  if (own || role === 'coordinator' || !draft.fallback.cliId) return own;
+  if (draft.fallback.cliId === draft.cliId) return `备用 CLI 不能也是 ${cliLabel(draft.cliId)}，请换一个或选「不设置」。`;
+  const problem = choiceProblem(role, draft.fallback, harnesses);
+  return problem && `备用配置：${problem}`;
+}
+
+function choiceProblem(role: AgentModelRole, choice: ModelChoice, harnesses: readonly AgentHarness[]): string | null {
+  const harness = harnesses.find((entry) => entry.id === choice.cliId);
+  if (!harness) return choice.cliId ? `${cliLabel(choice.cliId)} 不在可用的 CLI 列表里。` : '请选择一个 CLI。';
   const problem = harnessProblem(harness, role);
   if (problem) return `${cliLabel(harness.id)}：${problem}`;
-  const model = draft.model.trim();
+  const model = choice.model.trim();
   if (model && (model.startsWith('-') || model.length > 128 || /\s/.test(model))) return '模型 ID 不能包含空格，也不能以 - 开头。';
   return null;
 }
 
 /** Picking another CLI drops the model and effort of the previous one. */
-export function withCli(draft: AgentModelDraft, cliId: AgentDriverId): AgentModelDraft {
-  return cliId === draft.cliId ? draft : { ...draft, cliId, model: '', effort: null };
+export function withCli<T extends ModelChoice>(choice: T, cliId: AgentDriverId | null): T {
+  return cliId === choice.cliId ? choice : { ...choice, cliId, model: '', effort: null };
 }
 
 /** `Codex · gpt-5.5 · 思考 高` */
@@ -123,6 +149,7 @@ export interface AgentModelRow {
 }
 
 const ORIGIN_LABELS: Record<EffectiveAgentModel['source'], string> = { workstream: '本 Workstream', global: '继承全局', none: '未设置' };
+const fallbackNote = (setting: AgentModelSetting | null) => (setting?.fallback ? `额度用完时备用：${modelSummary(setting.fallback)}` : null);
 const modeLabel = (setting: AgentModelSetting | null) => (setting?.cliId ? (setting.mode === 'fixed' ? '固定' : '默认') : null);
 
 /** The rows of a Workstream's settings tab, from what really applies there. */
@@ -148,7 +175,7 @@ export function workstreamModelRows(view: WorkstreamAgentModelsView): AgentModel
     }
     const value = setting ? modelSummary(setting) : '由协调者决定';
     if (followsTask && !overridden && source === 'workstream') base.origin = '跟随';
-    return { ...base, cliId: setting?.cliId ?? null, value: followsTask ? `跟随 Task agent（${value}）` : value, mode: modeLabel(setting), note: null };
+    return { ...base, cliId: setting?.cliId ?? null, value: followsTask ? `跟随 Task agent（${value}）` : value, mode: modeLabel(setting), note: followsTask ? null : fallbackNote(setting) };
   });
 }
 
@@ -176,7 +203,7 @@ export function globalModelRows(settings: AgentModelSettings, defaultCoordinator
       cliId: setting?.cliId ?? null,
       value: follows ? '跟随 Task agent' : setting?.cliId ? modelSummary(setting) : unset,
       mode: role === 'coordinator' ? null : modeLabel(setting),
-      note: hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : null,
+      note: hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : fallbackNote(setting),
     };
   });
 }

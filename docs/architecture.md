@@ -163,6 +163,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 - 取值顺序（逐项）：固定值 > 协调者传入的值 > 默认值 > CLI 自己的默认。先看当前 Workstream 的设置，没有才用全局默认（`OrchestrationSettings.agentModels`）；Swarm 成员默认跟随 Task agent。
 - `SpawnAgent`、整合 Agent、协调者的 `HandoffAgent` 和 `swarm(action="add")` 都经过同一个解析。被忽略的参数写在返回的 `modelNotes` 里；固定配置用不了时明确报错，不会悄悄换成别的。改动只影响之后新建的 Agent。
+- Task agent 和 Swarm 成员可以再设一个备用配置（`fallback`，必须是另一个 CLI，因为额度按 CLI 计算）。主配置的 CLI 处于 `AgentAdmission` 的用量冷却时，新建的 Agent 改用备用，并在 `modelNotes` 和看板里标明「因额度切换到备用」；冷却结束后新建的又用回主配置。备用也在冷却、未安装或不满足权限档位时仍用主配置排队，并说明原因。已有的 Agent 和 `HandoffAgent` 不受影响。冷却只来自子 Agent 遇到的限额，保存在内存里，重启后清空。
 - 协调者的模型和思考等级从下一轮生效。中途换 CLI 走 `AgentSessionManager.switchProvider`：只在空闲时允许，旧进程确认退出后才启动新 CLI，对话 ID 和聊天记录不变，新 CLI 从空白上下文加交接简报开始；启动失败时旧对话仍可继续。
 - 只有人能改这些设置（`workstream:set-agent-model` 与应用设置 IPC）；已归档或只读的 Workstream 不可修改。
 

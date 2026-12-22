@@ -11,6 +11,9 @@ export type AgentModelRole = (typeof AGENT_MODEL_ROLES)[number];
 /** `fixed`: the coordinator cannot change it. `default`: used for whatever the coordinator left out. */
 export type AgentModelMode = 'fixed' | 'default';
 
+/** Used by new agents while the setting's own CLI is out of quota; always another CLI (limits are per CLI). */
+export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
+
 export interface AgentModelSetting {
   /** Null: no choice at this level, the coordinator decides (it overrides an inherited choice). */
   cliId: AgentDriverId | null;
@@ -19,6 +22,8 @@ export interface AgentModelSetting {
   mode: AgentModelMode;
   /** Swarm members only: use whatever applies to task agents. */
   follow?: 'task';
+  /** Task agents and Swarm members with a CLI only. */
+  fallback?: AgentModelFallback;
 }
 export type AgentModelSettings = Partial<Record<AgentModelRole, AgentModelSetting>>;
 export type AgentModelSource = 'workstream' | 'global' | 'none';
@@ -31,7 +36,14 @@ export interface EffectiveAgentModel {
 }
 
 export interface AgentModelRequest { cliId?: string | null; model?: string | null; effort?: string | null }
-export interface ResolvedAgentModel { cliId: string; model: string | null; effort: string | null; notes: string[] }
+export interface ResolvedAgentModel {
+  cliId: string;
+  model: string | null;
+  effort: string | null;
+  notes: string[];
+  /** The CLI whose usage limit moved this agent to the person's fallback. */
+  limitedCli?: string;
+}
 export type EffortCheck = (cliId: string, model: string | null, effort: string | null) => string | null;
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -46,37 +58,61 @@ export function modelIdProblem(model: string): string | null {
   return model.startsWith('-') || model.length > 128 || /\s|[\u0000-\u001f]/.test(model) ? `模型 ID 无效：${model.slice(0, 60)}` : null;
 }
 
+type ParsedChoice = { ok: true; cliId: AgentDriverId | null; model: string | null; effort: string | null } | { ok: false; error: string };
+
+function parseChoice(value: Record<string, unknown>): ParsedChoice {
+  for (const key of ['cliId', 'model', 'effort'] as const) {
+    if (value[key] !== undefined && value[key] !== null && typeof value[key] !== 'string') return { ok: false, error: `${key} 必须是字符串` };
+  }
+  const cliId = text(value.cliId);
+  const model = text(value.model);
+  const effort = text(value.effort)?.toLowerCase() ?? null;
+  if (!cliId) return model || effort ? { ok: false, error: '请先选择 CLI，再选择模型或思考等级' } : { ok: true, cliId: null, model, effort };
+  if (!(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return { ok: false, error: `未知的 CLI：${cliId}` };
+  const badModel = model ? modelIdProblem(model) : null;
+  if (badModel) return { ok: false, error: badModel };
+  if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) return { ok: false, error: `思考等级无效：${effort.slice(0, 40)}` };
+  return { ok: true, cliId: cliId as AgentDriverId, model, effort };
+}
+
+function parseFallback(
+  role: AgentModelRole, primary: AgentDriverId, value: unknown,
+): { ok: true; fallback: AgentModelFallback } | { ok: false; error: string } {
+  if (role === 'coordinator') return { ok: false, error: '协调者不支持备用配置' };
+  if (!isObject(value)) return { ok: false, error: '备用配置格式无效' };
+  const unknown = Object.keys(value).find((key) => !['cliId', 'model', 'effort'].includes(key));
+  if (unknown) return { ok: false, error: `未知的备用配置字段：${unknown}` };
+  const parsed = parseChoice(value);
+  if (!parsed.ok) return { ok: false, error: `备用配置：${parsed.error}` };
+  if (!parsed.cliId) return { ok: false, error: '备用配置需要指定 CLI' };
+  if (parsed.cliId === primary) return { ok: false, error: '备用 CLI 不能和主配置相同，额度是按 CLI 计算的' };
+  return { ok: true, fallback: { cliId: parsed.cliId, model: parsed.model, effort: parsed.effort } };
+}
+
 /** Strict parse of one role's setting. */
 export function parseAgentModelSetting(
   role: AgentModelRole, value: unknown,
 ): { ok: true; setting: AgentModelSetting } | { ok: false; error: string } {
   if (!isObject(value)) return { ok: false, error: '模型设置格式无效' };
-  const unknown = Object.keys(value).find((key) => !['cliId', 'model', 'effort', 'mode', 'follow'].includes(key));
+  const unknown = Object.keys(value).find((key) => !['cliId', 'model', 'effort', 'mode', 'follow', 'fallback'].includes(key));
   if (unknown) return { ok: false, error: `未知的模型设置字段：${unknown}` };
   if (value.follow !== undefined) {
     if (role !== 'swarm' || value.follow !== 'task') return { ok: false, error: '只有 Swarm 成员可以跟随 Task agent' };
     return { ok: true, setting: { cliId: null, model: null, effort: null, mode: 'default', follow: 'task' } };
   }
-  for (const key of ['cliId', 'model', 'effort'] as const) {
-    if (value[key] !== undefined && value[key] !== null && typeof value[key] !== 'string') return { ok: false, error: `${key} 必须是字符串` };
-  }
   if (value.mode !== undefined && value.mode !== 'fixed' && value.mode !== 'default') return { ok: false, error: '分配方式无效' };
-  const cliId = text(value.cliId);
-  const model = text(value.model);
-  const effort = text(value.effort)?.toLowerCase() ?? null;
+  const parsed = parseChoice(value);
+  if (!parsed.ok) return parsed;
+  const { cliId, model, effort } = parsed;
   if (!cliId) {
     if (role === 'coordinator') return { ok: false, error: '协调者需要指定 CLI' };
-    if (model || effort) return { ok: false, error: '请先选择 CLI，再选择模型或思考等级' };
+    if (value.fallback !== undefined) return { ok: false, error: '请先选择 CLI，再设置备用配置' };
     return { ok: true, setting: { cliId: null, model: null, effort: null, mode: 'default' } };
   }
-  if (!(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return { ok: false, error: `未知的 CLI：${cliId}` };
-  const badModel = model ? modelIdProblem(model) : null;
-  if (badModel) return { ok: false, error: badModel };
-  if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) return { ok: false, error: `思考等级无效：${effort.slice(0, 40)}` };
-  return {
-    ok: true,
-    setting: { cliId: cliId as AgentDriverId, model, effort, mode: role === 'coordinator' ? 'fixed' : value.mode === 'default' ? 'default' : 'fixed' },
-  };
+  const setting: AgentModelSetting = { cliId, model, effort, mode: role === 'coordinator' ? 'fixed' : value.mode === 'default' ? 'default' : 'fixed' };
+  if (value.fallback === undefined) return { ok: true, setting };
+  const parsedFallback = parseFallback(role, cliId, value.fallback);
+  return parsedFallback.ok ? { ok: true, setting: { ...setting, fallback: parsedFallback.fallback } } : parsedFallback;
 }
 
 /** Stored settings, keeping only valid roles; undefined when nothing is set. */
@@ -174,6 +210,42 @@ export function resolveAgentModel(input: {
   return { cliId, model, effort, notes };
 }
 
+/**
+ * Moves a new agent to the person's fallback while the CLI it resolved to is out of quota. It stays
+ * where it was (and waits for the limit) when the fallback cannot run it either; a note says which.
+ */
+export function applyModelFallback(input: {
+  setting: AgentModelSetting | null; request: AgentModelRequest; chosen: ResolvedAgentModel; now: number;
+  /** When the CLI's usage limit ends, or null when it has none. */
+  limitedUntil: (cliId: string) => number | null;
+  /** Why this agent cannot run on a CLI (not installed, permission tier), or null. */
+  refuse?: (cliId: string) => string | null;
+  check?: EffortCheck;
+}): ResolvedAgentModel {
+  const { setting, chosen } = input;
+  const fallback = setting?.fallback;
+  if (!setting?.cliId || !fallback || chosen.cliId !== setting.cliId) return chosen;
+  const until = input.limitedUntil(setting.cliId);
+  if (!until) return chosen;
+  const minutes = (end: number) => `约 ${Math.max(1, Math.ceil((end - input.now) / 60_000))} 分钟后恢复`;
+  const limited = `${setting.cliId} 额度用完或被限流，${minutes(until)}`;
+  // Values the coordinator meant for the limited CLI do not carry over.
+  const asked = text(input.request.cliId);
+  const request = asked && asked !== setting.cliId ? input.request : {};
+  const stay = (reason: string): ResolvedAgentModel => ({
+    ...chosen, notes: [...chosen.notes, `${limited}。备用 ${fallback.cliId} 现在用不了（${reason.replace(/。$/, '')}），仍使用 ${setting.cliId} 并等待恢复。`],
+  });
+  const alsoLimited = input.limitedUntil(fallback.cliId);
+  if (alsoLimited) return stay(`额度用完或被限流，${minutes(alsoLimited)}`);
+  const refused = input.refuse?.(fallback.cliId);
+  if (refused) return stay(refused);
+  const next = resolveAgentModel({ setting: { ...fallback, mode: setting.mode }, request, fallbackCli: fallback.cliId });
+  const problem = input.check?.(next.cliId, next.model, next.effort);
+  if (problem) return stay(problem);
+  const used = [next.cliId, next.model ?? '默认模型', ...(next.effort ? [`思考等级 ${next.effort}`] : [])].join(' · ');
+  return { ...next, notes: [`${limited}，因额度切换到备用：${used}。`, ...next.notes], limitedCli: setting.cliId };
+}
+
 /** The person's fixed choice cannot be applied; nothing falls back silently. */
 export class AgentModelConflict extends Error {
   readonly code = 'agent_model_conflict';
@@ -188,7 +260,10 @@ export function describeAgentModel(setting: Pick<AgentModelSetting, 'cliId' | 'm
 export function agentModelGuidance(label: string, effective: EffectiveAgentModel, tool: string): string[] {
   const { setting } = effective;
   if (!setting) return [];
+  const fallback = setting.fallback
+    ? [`- ${label}, usage limit: while ${setting.cliId} is out of quota the host itself starts new ones on ${describeAgentModel(setting.fallback)} (the result's modelNotes say so) and returns to ${setting.cliId} afterwards. Existing agents stay on their CLI and wait.`]
+    : [];
   return [setting.mode === 'fixed'
     ? `- ${label}: fixed to ${describeAgentModel(setting)}. Leave those fields out of ${tool}; other values for them are ignored. Fields shown as "not set" are yours to choose.`
-    : `- ${label}: default ${describeAgentModel(setting)}, used for whatever you leave out of ${tool}. Pass another cli / model / effort only when the work needs it.`];
+    : `- ${label}: default ${describeAgentModel(setting)}, used for whatever you leave out of ${tool}. Pass another cli / model / effort only when the work needs it.`, ...fallback];
 }

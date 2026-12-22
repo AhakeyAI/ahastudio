@@ -101,7 +101,7 @@ export interface SwarmServiceDeps {
   /** Installed headless CLIs, in preference order. */
   availableClis: () => readonly string[];
   /** Applies the person's CLI / model / effort choices for members; without it the coordinator's values are used as given. */
-  memberModel?: (swarmId: string, request: AgentModelRequest) => ResolvedAgentModel;
+  memberModel?: (swarmId: string, request: AgentModelRequest, refuse: (cliId: string) => string | null) => ResolvedAgentModel;
   /** What the coordinator should know about those choices (empty: nothing set). */
   memberModelGuidance?: (swarmId: string) => string;
   /** Approval prompts and questions from members the unattended permission policy does not
@@ -141,6 +141,8 @@ export interface SwarmServiceDeps {
   terminalsAt?: (path: string) => boolean;
   now?: () => number;
 }
+
+interface AddedMember { member: SwarmMember; modelNotes: string[] }
 
 export interface AddMemberInput {
   name: string;
@@ -804,6 +806,11 @@ export class SwarmService {
 
   /** `swarm(action="add")`: a persistent named member that lives until `kill`, briefed on the board. */
   async addMember(caller: SwarmCaller, input: AddMemberInput): Promise<SwarmMember> {
+    return (await this.addMemberWithNotes(caller, input)).member;
+  }
+
+  /** `addMember` plus what the coordinator should know about the model it really got. */
+  async addMemberWithNotes(caller: SwarmCaller, input: AddMemberInput): Promise<AddedMember> {
     const session = this.requireActiveSession(caller.swarmId);
     this.adding.set(session.id, (this.adding.get(session.id) ?? 0) + 1);
     try {
@@ -823,14 +830,24 @@ export class SwarmService {
   }
 
   /** The CLI, model and effort of a new member: the person's choices, then the coordinator's. */
-  chooseModel(swarmIdValue: string, input: Pick<AddMemberInput, 'cli' | 'model' | 'effort'>): ResolvedAgentModel {
+  private chooseModel(swarmIdValue: string, input: Pick<AddMemberInput, 'cli' | 'model' | 'effort'>, policy: AgentSessionPolicy): ResolvedAgentModel {
     const request = { cliId: input.cli?.trim() || null, model: input.model?.trim() || null, effort: input.effort?.trim() || null };
-    const chosen = this.deps.memberModel?.(swarmIdValue, request) ?? { ...request, cliId: request.cliId ?? '', notes: [] };
+    const chosen = this.deps.memberModel?.(swarmIdValue, request, (cliId) => this.cliProblem(cliId, policy)) ?? { ...request, cliId: request.cliId ?? '', notes: [] };
     if (!chosen.cliId) throw new OrchestrationError('invalid_argument', 'add 需要 cli。');
+    const problem = this.cliProblem(chosen.cliId, policy);
+    if (problem) throw new OrchestrationError('invalid_argument', problem);
     return chosen;
   }
 
-  private async addMemberHeld(caller: SwarmCaller, input: AddMemberInput, session: SwarmSession): Promise<SwarmMember> {
+  private cliProblem(cliId: string, policy: AgentSessionPolicy): string | null {
+    return headlessWorkerSupportError(cliId, policy)?.message ?? (this.availableClis().includes(cliId) ? null : `本机未安装或未启用 ${cliId}。`);
+  }
+
+  private announceFallback(session: SwarmSession, name: string, chosen: ResolvedAgentModel): void {
+    if (chosen.limitedCli) this.hostPost(session, `[备用配置] @${name}：${chosen.notes[0]}`);
+  }
+
+  private async addMemberHeld(caller: SwarmCaller, input: AddMemberInput, session: SwarmSession): Promise<AddedMember> {
     if (!this.store.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
     if (session.phase === 'scoping') {
       throw new OrchestrationError('operation_rejected', '/teamwork 仍在蓝图阶段：先用 swarm(action="plan") 提交蓝图，等人确认后再 add 成员。', { reason: 'blueprint_pending' });
@@ -857,12 +874,8 @@ export class SwarmService {
     if (!readOnly && workspaceMode !== 'worktree') {
       throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
     }
-    const chosen = this.chooseModel(session.id, input);
+    const chosen = this.chooseModel(session.id, input, readOnly ? 'read-only' : 'workspace-write');
     const { cliId } = chosen;
-    const policy: AgentSessionPolicy = readOnly ? 'read-only' : 'workspace-write';
-    const refusal = headlessWorkerSupportError(cliId, policy);
-    if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
-    if (!this.availableClis().includes(cliId)) throw new OrchestrationError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
 
     const memberId = swarmId('swm');
     let cwd = session.repoRootPath;
@@ -904,11 +917,12 @@ export class SwarmService {
       this.store.insertMember(member);
     });
     this.postMessage(caller, { text: `@${name} ${brief}`, channel: member.channels[0] ?? SWARM_MAIN_CHANNEL });
+    this.announceFallback(session, name, chosen);
     if (cliId === 'antigravity' && !readOnly) {
       this.hostPost(session, `[风险提示] @${name} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`);
     }
     this.changed(session.id, 'member:added');
-    return member;
+    return { member, modelNotes: chosen.notes };
   }
 
   /**
@@ -919,7 +933,7 @@ export class SwarmService {
    */
   private async addIntegrationMember(
     caller: SwarmCaller, session: SwarmSession, opts: { name: string; brief: string; readOnly: boolean; input: AddMemberInput },
-  ): Promise<SwarmMember> {
+  ): Promise<AddedMember> {
     if (caller.role !== 'coordinator') throw new OrchestrationError('operation_rejected', '只有协调者能添加临时整合成员。', { reason: 'permission_denied' });
     if (opts.readOnly) throw new OrchestrationError('invalid_argument', '临时整合成员必须可写。');
     const record = this.git.integration(session);
@@ -929,10 +943,8 @@ export class SwarmService {
       throw new OrchestrationError('operation_rejected', '这个整合已有一个临时整合成员；先 kill 它再添加新的。', { reason: 'integration_writer_exists' });
     }
     if (memberTier(session, { readOnly: false }) === 'read-only') throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能添加可写的整合成员。');
-    const { cliId, model, effort } = this.chooseModel(session.id, opts.input);
-    const refusal = headlessWorkerSupportError(cliId, 'workspace-write');
-    if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
-    if (!this.availableClis().includes(cliId)) throw new OrchestrationError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
+    const chosen = this.chooseModel(session.id, opts.input, 'workspace-write');
+    const { cliId, model, effort } = chosen;
     if (opts.input.policy !== undefined && !['workspace-write', 'full-auto'].includes(opts.input.policy)) {
       throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(opts.input.policy)}`);
     }
@@ -954,8 +966,9 @@ export class SwarmService {
       text: `@${opts.name} [integration] 你在整合工作树 ${record.integrationBranch} 里解决冲突：只编辑冲突文件，不要提交或推送；完成后在板上回报，协调者会 kill 你再继续合并。\n${opts.brief}`,
       channel: member.channels[0] ?? SWARM_MAIN_CHANNEL,
     });
+    this.announceFallback(session, opts.name, chosen);
     this.changed(session.id, 'member:added');
-    return member;
+    return { member, modelNotes: chosen.notes };
   }
 
   /**

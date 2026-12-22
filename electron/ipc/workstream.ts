@@ -341,6 +341,9 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     setting: z.object({
       cliId: z.string().max(32).nullable(), model: z.string().max(200).nullable(), effort: z.string().max(64).nullable(),
       mode: z.enum(['fixed', 'default']), follow: z.literal('task').optional(),
+      fallback: z.object({
+        cliId: z.string().max(32), model: z.string().max(200).nullable(), effort: z.string().max(64).nullable(),
+      }).strict().optional(),
     }).strict().nullable(),
   }).strict(), async (input) => {
     writable(input.workstreamId);

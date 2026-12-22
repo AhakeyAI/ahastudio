@@ -192,6 +192,8 @@ function agentModelResult(agent: WorkstreamAgent, chosen: ResolvedAgentModel): R
   return { cliId: agent.cliId, model: agent.model, effort: agent.effort, ...(chosen.notes.length ? { modelNotes: chosen.notes } : {}) };
 }
 
+const fallbackMark = (chosen: ResolvedAgentModel): string => (chosen.limitedCli ? `，${chosen.limitedCli} 因额度切换到备用` : '');
+
 function excerpt(text: string, max = 120): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
@@ -835,7 +837,8 @@ export class WorkstreamService {
       if (cliId) {
         if (role === 'coordinator' && !canServeAsOrchestrator(cliId)) throw new WorkstreamError('invalid_argument', `${cliId} 不能作为协调者。`);
         const available = this.deps.availableClis?.();
-        if (available && !available.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}，或它不能在 Workstream 中使用。`);
+        const missing = available && [cliId, setting.fallback?.cliId].find((id) => id && !available.includes(id));
+        if (missing) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${missing}，或它不能在 Workstream 中使用。`);
       }
       if (role === 'coordinator' && cliId) await this.moveOrchestrator(ws, { cliId, model: setting.model, effort: setting.effort });
     }
@@ -914,10 +917,19 @@ export class WorkstreamService {
   }
 
   /** The CLI, model and effort of a new task agent: the person's choices, then the coordinator's. */
-  private chooseTaskModel(workstreamId: string, args: Record<string, unknown>): ResolvedAgentModel {
+  private chooseTaskModel(ws: Workstream, args: Record<string, unknown>): ResolvedAgentModel {
     const request = { cliId: str(args.cli), model: str(args.model), effort: str(args.effort) };
     const fallback = this.deps.availableClis?.()[0] ?? 'codex';
-    return this.deps.agentModels?.resolve(workstreamId, 'task', request, fallback)
+    const readOnly = args.readOnly === true || args.role === 'listener' || args.policyCap === 'read-only';
+    const refuse = (cliId: string): string | null => {
+      try {
+        this.runner.assertSubAgentCli(ws, { readOnly, ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}) }, cliId);
+        return null;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    };
+    return this.deps.agentModels?.resolve(ws.id, 'task', request, fallback, refuse)
       ?? { cliId: request.cliId ?? fallback, model: request.model ?? null, effort: request.effort ?? null, notes: [] };
   }
 
@@ -936,7 +948,7 @@ export class WorkstreamService {
     // Pre-check the task before any worktree exists: present, open, writable.
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
-    const chosen = this.chooseTaskModel(ws.id, args);
+    const chosen = this.chooseTaskModel(ws, args);
     const { cliId } = chosen;
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
@@ -973,7 +985,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -1102,7 +1114,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
+      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}${fallbackMark(input.chosen)}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
     });
     const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
     return {

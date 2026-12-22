@@ -331,7 +331,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     choice before the global `OrchestrationSettings.agentModels`; Swarm members follow task agents), overrides and the one
     resolver in `workstream/workstream-agent-models.ts` (`app-state.db` `state_documents`, domain
     `agent-models:<workstreamId>`). Every path that creates or hands off an agent for a coordinator must go through it;
-    only the person writes it. The Orchestrator's model applies from its next turn; another CLI goes through
+    only the person writes it. A task / Swarm setting may carry a `fallback` on another CLI: while `AgentAdmission` has a
+    cool-down for the setting's CLI, `applyModelFallback` starts new agents on it (note in `modelNotes`, board event,
+    `ResolvedAgentModel.limitedCli`), or stays and waits when the fallback cannot run them; handoffs and existing agents
+    never move. The Orchestrator's model applies from its next turn; another CLI goes through
     `AgentSessionManager.switchProvider` (idle only, after the OS exit, same conversation id, fresh context with a
     briefing). Renderer: `src/lib/agent-model-settings.ts`, `src/components/AgentModel{Editor,DefaultsPanel}.tsx`,
     `src/components/workstream/WorkstreamSettingsTab.tsx` (pinned right-panel tool `settings`). Tests:
