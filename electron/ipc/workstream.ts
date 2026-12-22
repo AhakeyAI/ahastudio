@@ -468,7 +468,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('workstream:agent-timeline-patch', patch), WORKSTREAM_TIMELINE_PATCH_MS);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('workstream:agent-timeline-patch', patch), WORKSTREAM_TIMELINE_PATCH_MS, ctx.liveCommandOutputs);
   const offTimeline = host.onAgentTimeline?.((change) => {
     if (ctx.liveWindow()) patches.push(change);
   }) ?? (() => {});

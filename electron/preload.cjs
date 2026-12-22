@@ -483,6 +483,7 @@ const api = {
     close: (opts) => ipcRenderer.invoke('agent-sessions:close', opts),
     timeline: (opts) => ipcRenderer.invoke('agent-sessions:timeline', opts),
     timelinePage: (opts) => ipcRenderer.invoke('agent-sessions:timeline-page', opts),
+    liveOutput: (opts) => ipcRenderer.invoke('agent-sessions:live-output', opts),
     timelineText: (opts) => ipcRenderer.invoke('agent-sessions:timeline-text', opts),
     rename: (opts) => ipcRenderer.invoke('agent-sessions:rename', opts),
     goal: (opts) => ipcRenderer.invoke('agent-sessions:goal', opts),

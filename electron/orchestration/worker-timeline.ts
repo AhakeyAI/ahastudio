@@ -2,6 +2,7 @@
 // Providers translate their wire events into WorkerTimelineEvent; this module owns
 // state, redaction, size caps, patches, and archival trimming.
 
+import { randomUUID } from 'node:crypto';
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 
 /**
@@ -53,6 +54,8 @@ export interface WorkerTimelineCommandItem extends ItemBase {
   cwd: string | null;
   output: string;
   outputTruncated: boolean;
+  /** IPC only. The token identifies this command incarnation, even across repeated provider ids. */
+  liveOutput?: { token: string; preview: boolean };
   exitCode: number | null;
   durationMs: number | null;
 }
@@ -350,10 +353,10 @@ function shrinkItem(item: WorkerTimelineItem): WorkerTimelineItem {
  * (`itemsBefore`), and both stay readable page by page.
  */
 export function trimTimelineSnapshot(snapshot: WorkerTimelineSnapshot, maxBytes: number, options: { durable?: boolean } = {}): WorkerTimelineSnapshot {
+  if (options.durable) return durableWindow(snapshot, maxBytes);
   const copy: WorkerTimelineSnapshot = structuredClone(snapshot);
   let size = Buffer.byteLength(JSON.stringify(copy));
   if (size <= maxBytes) return copy;
-  if (options.durable) return trimDurableSnapshot(copy, size, maxBytes);
   for (const turn of copy.turns) {
     turn.prompt = capHead(turn.prompt, BULKY_LIMIT);
   }
@@ -391,24 +394,38 @@ export function trimTimelineSnapshot(snapshot: WorkerTimelineSnapshot, maxBytes:
   return copy;
 }
 
-function trimDurableSnapshot(copy: WorkerTimelineSnapshot, size: number, maxBytes: number): WorkerTimelineSnapshot {
-  while (copy.turns.length > 1 && size > maxBytes) {
-    size -= Buffer.byteLength(JSON.stringify(copy.turns.shift())) + 1;
-    copy.olderHistory = true;
+// Count from the tail before cloning. Match the old trim order and soft budget exactly:
+// pagination flags are added after selection, and the last item and settlement always survive.
+function durableWindow(snapshot: WorkerTimelineSnapshot, maxBytes: number): WorkerTimelineSnapshot {
+  const { turns } = snapshot;
+  let remaining = maxBytes - Buffer.byteLength(JSON.stringify({ ...snapshot, turns: [] }));
+  let start = turns.length;
+  let newest: WorkerTimelineTurn | undefined;
+  while (start > 0) {
+    const turn = turns[start - 1]!;
+    const last = start === turns.length;
+    remaining -= Buffer.byteLength(JSON.stringify({ ...turn, items: [] })) + (last ? 0 : 1);
+    let first = turn.items.length;
+    while (first > 0 && remaining >= 0) {
+      remaining -= itemBytes(turn.items[first - 1]!) + (first === turn.items.length ? 0 : 1);
+      if (remaining < 0) break;
+      first--;
+    }
+    if (remaining < 0) {
+      if (last) {
+        start--;
+        const settlement = turn.items.findIndex(item => item.kind === 'settlement');
+        const drop = Math.min(first, settlement < 0 ? turn.items.length - 1 : settlement);
+        if (drop > 0) {
+          newest = { ...turn, items: turn.items.slice(drop), itemsBefore: (turn.itemsBefore ?? 0) + drop, itemsTrimmed: true };
+        }
+      }
+      break;
+    }
+    start--;
   }
-  const turn = copy.turns[0];
-  if (!turn) return copy;
-  // Only a prefix may go: history pages a turn's items by ordinal, and the kept ones follow on.
-  let dropped = 0;
-  while (size > maxBytes && turn.items.length > 1 && turn.items[0]!.kind !== 'settlement') {
-    size -= itemBytes(turn.items.shift()!) + 1;
-    dropped += 1;
-  }
-  if (dropped) {
-    turn.itemsBefore = (turn.itemsBefore ?? 0) + dropped;
-    turn.itemsTrimmed = true;
-  }
-  return copy;
+  return structuredClone({ ...snapshot, ...(start ? { olderHistory: true } : {}),
+    turns: newest ? [newest] : turns.slice(start) });
 }
 
 /** Applies a string transform to every string in a timeline snapshot (used for re-redaction). */
@@ -472,6 +489,9 @@ export interface WorkerTimelineTurnMeta {
   identity?: { cliId: string; threadId: string } | null;
 }
 
+/** Only supplied when redaction preserved the exact concatenation, before the live tail cap. */
+export interface CommandAppend { previous: string; delta: string }
+
 /**
  * Durable history of a timeline. It receives every change before live caps and eviction apply to
  * what it keeps: turn and item states (live references; the sink copies them when it writes) and
@@ -479,7 +499,8 @@ export interface WorkerTimelineTurnMeta {
  */
 export interface WorkerTimelineHistorySink {
   turn(turn: WorkerTimelineTurn, meta?: WorkerTimelineTurnMeta): void;
-  item(turn: WorkerTimelineTurn, item: WorkerTimelineItem, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta): void;
+  item(turn: WorkerTimelineTurn, item: WorkerTimelineItem, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta,
+    append?: CommandAppend): void;
   text(write: WorkerTimelineTextWrite): void;
   meta?(header: WorkerTimelineHeader): void;
   /** A turn ended: what it buffered should reach storage without waiting for the batch timer. */
@@ -536,7 +557,7 @@ export interface WorkerTimelineOptions {
 /** One mutation's effect; item and turn are live references, cloned when a patch is flushed. */
 export interface WorkerTimelineChange {
   timeline: WorkerTimeline;
-  removedItemId?: string;
+  removedItem?: WorkerTimelineItem;
   turn: WorkerTimelineTurn | null;
   item: WorkerTimelineItem | null;
 }
@@ -901,11 +922,11 @@ export class WorkerTimeline {
 
   // Provider item ids are only trusted to be unique within one turn, so lookups stay turn-scoped.
   private upsertItem(turn: WorkerTimelineTurn, update: WorkerTimelineItemUpdate): void {
-    let removedItemId: string | undefined;
+    let removedItem: WorkerTimelineItem | undefined;
     let found = this.findInTurn(turn, update.id);
     if (!found) {
       if (turn.items.length >= TIMELINE_LIMITS.maxItemsPerTurn) {
-        removedItemId = turn.items.shift()?.id;
+        removedItem = turn.items.shift();
         turn.itemsTrimmed = true;
         // History keeps every item in arrival order, so the evicted count is the first live ordinal.
         if (this.history) turn.itemsBefore = (turn.itemsBefore ?? 0) + 1;
@@ -940,7 +961,7 @@ export class WorkerTimeline {
       (item as unknown as Record<string, unknown>)[key] = value;
     }
     this.normalize(item);
-    this.changed(found.turn, item, removedItemId);
+    this.changed(found.turn, item, removedItem);
     if ('status' in item && item.status !== 'running' && item.kind !== 'approval') this.finishStreams(found.turn.key, item);
   }
 
@@ -955,7 +976,8 @@ export class WorkerTimeline {
     const record = found.item as unknown as Record<string, unknown>;
     const current = typeof record[event.field] === 'string' ? record[event.field] as string : '';
     // Redact the joined text: a secret can straddle two streamed fragments.
-    const joined = this.redact(current + event.delta);
+    const raw = current + event.delta;
+    const joined = this.redact(raw);
     record[event.field] = joined;
     const limit = this.history ? FULL_FIELDS[found.item.kind]?.[event.field] : undefined;
     if (limit !== undefined) {
@@ -973,7 +995,9 @@ export class WorkerTimeline {
       }
     }
     this.normalize(found.item);
-    this.changed(found.turn, found.item);
+    const append = found.item.kind === 'command' && event.field === 'output' && joined === raw
+      ? { previous: current, delta: event.delta } : undefined;
+    this.changed(found.turn, found.item, undefined, append);
   }
 
   /**
@@ -1082,22 +1106,77 @@ export class WorkerTimeline {
     }
   }
 
-  private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null, removedItemId?: string): void {
+  private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null, removedItem?: WorkerTimelineItem, append?: CommandAppend): void {
     this.header.seq += 1;
     if (this.history) {
       if (turn) {
         const meta = this.turnMeta(turn.key);
         this.history.turn(turn, meta);
-        if (item) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
+        if (item) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta, append);
       } else {
         this.history.meta?.({ ...this.header });
       }
     }
-    this.onPatch?.({ timeline: this, turn, item, removedItemId });
+    this.onPatch?.({ timeline: this, turn, item, removedItem });
   }
 }
 
 const streamKey = (turnKey: string, itemId: string, field: string) => `${turnKey}\u0000${itemId}\u0000${field}`;
+
+const COMMAND_PREVIEW_CHARS = 2048;
+
+// One per desktop IPC context. Keep neither the timeline nor a copy of its output alive.
+// Only the main window can redeem the token. Reads never flush the shared journal.
+export class LiveCommandOutputs {
+  private readonly tokens = new WeakMap<WorkerTimelineCommandItem, string>();
+  private readonly entries = new Map<string, { item: WeakRef<WorkerTimelineCommandItem>; viewers: number }>();
+
+  read(token: string, action: 'read' | 'open' | 'close'): string | null {
+    const entry = this.entries.get(token);
+    const item = entry?.item.deref();
+    if (!entry || !item) return null;
+    if (action === 'close') {
+      entry.viewers = Math.max(0, entry.viewers - 1);
+      return null;
+    }
+    if (action === 'open') entry.viewers++;
+    return item.output;
+  }
+
+  forget(item: WorkerTimelineItem): void {
+    if (item.kind !== 'command') return;
+    const token = this.tokens.get(item);
+    if (token) this.entries.delete(token);
+    this.tokens.delete(item);
+  }
+
+  project(item: WorkerTimelineItem): WorkerTimelineItem {
+    if (item.kind !== 'command') return item;
+    if (item.status !== 'running' || item.output.length <= COMMAND_PREVIEW_CHARS) {
+      this.forget(item);
+      return item;
+    }
+    let token = this.tokens.get(item);
+    if (!token || !this.entries.has(token)) {
+      if (this.entries.size >= 256) {
+        for (const [key, entry] of this.entries) {
+          if (!entry.item.deref()) this.entries.delete(key);
+        }
+        // Fall back to normal full patches rather than evicting an active viewer.
+        if (this.entries.size >= 256) return item;
+      }
+      token = randomUUID();
+      this.tokens.set(item, token);
+      this.entries.set(token, { item: new WeakRef(item), viewers: 0 });
+    }
+    const preview = this.entries.get(token)!.viewers === 0;
+    let start = preview ? item.output.length - COMMAND_PREVIEW_CHARS : 0;
+    if (start && /[\uDC00-\uDFFF]/.test(item.output[start]!)) start++;
+    return { ...item, output: item.output.slice(start), liveOutput: { token, preview } };
+  }
+
+  clear(): void { this.entries.clear(); }
+}
 
 /**
  * Merges per-mutation changes per worker and flushes one patch per worker at most every
@@ -1114,6 +1193,7 @@ export class WorkerTimelinePatchCoalescer {
   constructor(
     private readonly send: (patch: WorkerTimelinePatch) => void,
     private readonly intervalMs = 40,
+    private readonly outputs?: LiveCommandOutputs,
   ) {}
 
   push(change: WorkerTimelineChange): void {
@@ -1129,10 +1209,11 @@ export class WorkerTimelinePatchCoalescer {
         turnEntry = { turn: change.turn, items: new Map() };
         entry.turns.set(change.turn.key, turnEntry);
       }
-      if (change.removedItemId !== undefined) {
+      if (change.removedItem) {
+        this.outputs?.forget(change.removedItem);
         // A pending update must not resurrect an item evicted before this flush.
-        turnEntry.items.delete(change.removedItemId);
-        (turnEntry.removed ??= new Set()).add(change.removedItemId);
+        turnEntry.items.delete(change.removedItem.id);
+        (turnEntry.removed ??= new Set()).add(change.removedItem.id);
       }
       if (change.item) turnEntry.items.set(change.item.id, change.item);
     }
@@ -1160,7 +1241,7 @@ export class WorkerTimelinePatchCoalescer {
         header,
         turns: retained.map(({ turn, items }) => {
           const { items: _all, ...turnHeader } = turn;
-          return { ...structuredClone(turnHeader), items: [...items.values()].map((item) => structuredClone(item)) };
+          return { ...structuredClone(turnHeader), items: [...items.values()].map((item) => structuredClone(this.outputs?.project(item) ?? item)) };
         }),
       };
       try {

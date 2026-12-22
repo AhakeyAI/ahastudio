@@ -143,7 +143,7 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('swarm:member-timeline-patch', patch), 40);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('swarm:member-timeline-patch', patch), 40, ctx.liveCommandOutputs);
   const offTimeline = host.onMemberTimeline((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });

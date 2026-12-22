@@ -456,6 +456,9 @@ export function registerAgentSessionsIpc(
     return {};
   });
   secure('timeline', targetSchema, async (input) => ({ timeline: await manager.timeline(input.id) }));
+  secure('live-output', z.object({
+    token: z.string().uuid(), action: z.enum(['read', 'open', 'close']),
+  }).strict(), ({ token, action }) => ({ output: ctx.liveCommandOutputs?.read(token, action) ?? null }));
   secure('timeline-page', pageSchema, async ({ id: handle, ...input }) => ({
     page: options.history ? await options.history.page(handle, input) : await manager.timelinePage(handle, input),
   }));
@@ -468,7 +471,7 @@ export function registerAgentSessionsIpc(
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
   // Session timeline patches share the Worker timeline shape so one renderer model serves both.
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40, ctx.liveCommandOutputs);
   const offTimeline = manager.onTimelineChange((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });
@@ -483,6 +486,7 @@ export function registerAgentSessionsIpc(
     dispose: () => {
       offTimeline();
       offSessions();
+      ctx.liveCommandOutputs?.clear();
       patches.dispose();
     },
   };

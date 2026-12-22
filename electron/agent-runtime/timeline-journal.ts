@@ -1,7 +1,14 @@
 import type {
-  WorkerTimelineHeader, WorkerTimelineHistorySink, WorkerTimelineItem, WorkerTimelineTextWrite, WorkerTimelineTurn,
+  CommandAppend, WorkerTimelineHeader, WorkerTimelineHistorySink, WorkerTimelineItem, WorkerTimelineTextWrite, WorkerTimelineTurn,
   WorkerTimelineTurnMeta,
 } from '../orchestration/worker-timeline.js';
+import { TIMELINE_LIMITS } from '../orchestration/worker-timeline.js';
+
+const jsonChars = (text: string) => JSON.stringify(text).length - 2;
+function splitsPair(text: string, end: number, right: number): boolean {
+  const left = text.charCodeAt(end - 1);
+  return left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff;
+}
 
 // Batches durable timeline writes for every conversation and sub-agent timeline. Stateless with
 // respect to stores: the host injects the storage port. Writes are idempotent upserts, so a batch
@@ -156,10 +163,36 @@ export class TimelineJournal {
   private readonly drained = new Set<() => void>();
   private scheduled = false;
 
-  private measure(key: string, value: unknown) {
-    const bytes = JSON.stringify(value).length * 2;
+  // The queue counts UTF-16 units of JSON, including escapes. Keep only a number per live item.
+  private readonly outputLengths = new WeakMap<WorkerTimelineItem, number>();
+
+  private measure(key: string, value: unknown, extraChars = 0) {
+    const bytes = (JSON.stringify(value).length + extraChars) * 2;
     this.rowBytes += bytes - (this.sizes.get(key) ?? 0);
     this.sizes.set(key, bytes);
+  }
+
+  private measureItem(key: string, item: WorkerTimelineItem, append?: CommandAppend) {
+    if (item.kind !== 'command' || typeof item.output !== 'string') return this.measure(key, item);
+    const { output } = item;
+    const prior = this.outputLengths.get(item);
+    let chars: number | undefined;
+    if (append && prior !== undefined) {
+      const { previous, delta } = append;
+      // A split surrogate pair may gain or lose JSON escapes at either seam.
+      const removed = previous.length + delta.length > TIMELINE_LIMITS.output
+        ? previous.length + delta.length - TIMELINE_LIMITS.output : 0;
+      if (removed <= previous.length && !splitsPair(previous, previous.length, delta.charCodeAt(0))
+          && !splitsPair(previous, removed, previous.charCodeAt(removed))) {
+        chars = prior + jsonChars(delta);
+        if (removed) chars += jsonChars(output.slice(0, output.length - TIMELINE_LIMITS.output))
+          - jsonChars(previous.slice(0, removed));
+      }
+    }
+    // Replacements, redaction rewrites and large jumps reset the exact baseline.
+    chars ??= jsonChars(output);
+    this.outputLengths.set(item, chars);
+    this.measure(key, { ...item, output: '' }, chars);
   }
 
   private pendingBytes() { return this.textBytes + this.rowBytes + this.inflightBytes; }
@@ -236,7 +269,7 @@ export class TimelineJournal {
         });
         this.schedule();
       },
-      item: (turn, item, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta) => {
+      item: (turn, item, ordinal?: number, turnMeta?: WorkerTimelineTurnMeta, append?: CommandAppend) => {
         if (this.closed) return;
         const tKey = `${sessionId}\u0000${turn.key}`;
         const prevTurn = this.turns.get(tKey);
@@ -244,7 +277,7 @@ export class TimelineJournal {
         const turnIdentity = turnMeta && 'identity' in turnMeta ? turnMeta.identity : prevTurn?.identity;
         this.turns.set(tKey, { sessionId, turn, ordinal: turnOrdinal, identity: turnIdentity });
         const iKey = `${sessionId}\u0000${turn.key}\u0000${item.id}`;
-        this.measure('i' + iKey, item);
+        this.measureItem('i' + iKey, item, append);
         if (!prevTurn) this.measure('t' + tKey, { ...turn, items: undefined });
         const prevItem = this.items.get(iKey);
         this.items.set(iKey, {
@@ -388,8 +421,18 @@ export class TimelineJournal {
     this.claims = [];
     let budget = this.maxEntries;
     let bytes = 0;
-    // Texts keep their order; turns and items are latest-state and may go in any batch after their session.
-    while (this.texts.length && (texts.length === 0 || (budget > 0 && bytes < this.maxBytes))) {
+    // Under concurrent output, leave the SQLite worker opportunities to serve interactive
+    // reads. Keep the normal flush trigger, watermarks and single-producer batches unchanged.
+    const mixedLimit = 3 * 1024 * 1024;
+    const mixed = this.maxBytes > mixedLimit && this.textBytes + this.rowBytes > this.maxBytes
+      && this.texts.some(write => write.sessionId !== this.texts[0]!.sessionId);
+    const limit = mixed ? Math.min(mixedLimit, this.maxBytes) : this.maxBytes;
+    // A burst of blobs used to crowd their own item rows out of the batch. Reserve
+    // each item's size once, even if it owns multiple chunks. Always admit the first
+    // text so an oversized field cannot block progress.
+    const reserved = mixed ? new Set<string>() : null;
+    let itemBytes = 0;
+    while (this.texts.length && (texts.length === 0 || (budget > 0 && bytes + itemBytes < limit))) {
       if (texts.length && bytes + textBytes(this.texts[0]) > this.maxBytes) break;
       const write = this.texts.shift()!;
       bytes += textBytes(write);
@@ -397,24 +440,38 @@ export class TimelineJournal {
       texts.push(write);
       budget--;
       const key = `${write.sessionId}\u0000${write.turnKey}`;
+      if (reserved) {
+        const itemKey = key + '\0' + write.itemId;
+        if (!reserved.has(itemKey)) {
+          reserved.add(itemKey);
+          itemBytes += this.sizes.get('i' + itemKey) ?? 0;
+        }
+      }
       const turn = this.turns.get(key);
       if (turn) {
         turns.set(key, turn);
         this.turns.delete(key);
       }
     }
+    const unfinished = new Set<string>();
+    for (const row of this.texts) unfinished.add(row.sessionId + '\0' + row.turnKey);
     for (const [key, entry] of this.turns) {
-      if (budget-- <= 0 || (bytes >= this.maxBytes && turns.size)) break;
+      // Do not write an unrelated running header now just to rewrite it alongside its blobs.
+      if (mixed && unfinished.has(key)) continue;
+      if (budget-- <= 0 || (bytes >= limit && turns.size)) break;
       bytes += this.sizes.get('t' + key) ?? 0;
       turns.set(key, entry);
       this.turns.delete(key);
     }
     for (const [key, entry] of this.items) {
-      if ((budget-- <= 0 || bytes >= this.maxBytes) && (items.size || texts.length)) break;
+      const turnKey = `${entry.sessionId}\u0000${entry.turnKey}`;
+      // A turn contributing text in this batch can also make item progress, even
+      // when the same command keeps streaming across many consecutive batches.
+      if (mixed && unfinished.has(turnKey) && !turns.has(turnKey)) continue;
+      if ((budget-- <= 0 || bytes >= limit) && (items.size || texts.length)) break;
       bytes += this.sizes.get('i' + key) ?? 0;
       items.set(key, entry);
       this.items.delete(key);
-      const turnKey = `${entry.sessionId}\u0000${entry.turnKey}`;
       if (!turns.has(turnKey)) {
         turns.set(turnKey, this.turns.get(turnKey) ?? {
           sessionId: entry.sessionId, turn: entry.turn, ordinal: entry.turnOrdinal, identity: entry.turnIdentity,
@@ -423,9 +480,17 @@ export class TimelineJournal {
       this.turns.delete(turnKey);
     }
     // A final status must not reach disk ahead of its still-queued text or items.
-    const unfinished = new Set<string>();
-    for (const row of [...this.texts, ...this.items.values()]) unfinished.add(row.sessionId + '\0' + row.turnKey);
-    this.recount();
+    for (const row of this.items.values()) unfinished.add(row.sessionId + '\0' + row.turnKey);
+    // Pending items already have exact sizes. Re-encoding every remaining log here
+    // penalizes busy writers most when the journal is applying backpressure.
+    const release = (key: string) => {
+      this.rowBytes -= this.sizes.get(key) ?? 0;
+      this.sizes.delete(key);
+    };
+    for (const id of sessions.keys()) release('s' + id);
+    for (const key of turns.keys()) release('t' + key);
+    for (const key of items.keys()) release('i' + key);
+    for (let i = 1; i <= claims.length; i++) release('c' + i);
     // Keep turns and items in monotonic order even when `texts` pulled a later turn ahead.
     const orderedTurns = [...turns.values()].sort((a, b) =>
       a.sessionId === b.sessionId ? (a.ordinal ?? a.turn.generation) - (b.ordinal ?? b.turn.generation) : 0);
@@ -634,7 +699,7 @@ export class DurableTimelines extends TimelineHistoryReader {
         ...sink,
         text: write => { if (this.owners.has(owner.id)) sink.text?.(write); },
         turn: (turn, turnMeta) => { if (!this.owners.has(owner.id)) return; this.saw(owner.id, turn.generation); sink.turn(turn, turnMeta); },
-        item: (turn, item, ordinal, turnMeta) => { if (!this.owners.has(owner.id)) return; this.saw(owner.id, turn.generation); sink.item(turn, item, ordinal, turnMeta); },
+        item: (turn, item, ordinal, turnMeta, append) => { if (!this.owners.has(owner.id)) return; this.saw(owner.id, turn.generation); sink.item(turn, item, ordinal, turnMeta, append); },
       },
       ...(generation === undefined ? {} : { generationBase: generation, olderHistory: true }),
     };

@@ -1,7 +1,7 @@
 // SQLite P2 bench: one durable session at 10 MB and 100 MB of streamed output (seed 0xA1A0).
 // Records write time, the journal's peak queued bytes, main-thread event-loop delay while writing,
 // and first-page / older-page / full-text read cost, so the two sizes can be compared.
-// Run after build:electron:  node --import ./tests/register-electron-stub.mjs scripts/sqlite-p2-bench.mjs [sizesMB...]
+// Run after build:electron:  node --import ./tests/register-electron-stub.mjs scripts/sqlite-p2-bench.mjs [--backpressure] [sizesMB...]
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,8 @@ import { TimelineJournal } from '../dist-electron/agent-runtime/timeline-journal
 import { WorkerTimeline } from '../dist-electron/orchestration/worker-timeline.js';
 
 const MiB = 1024 * 1024;
+// Keep the original unbounded producer as a stress case. Opt in to simulate a pausable CLI.
+const backpressure = process.argv.includes('--backpressure');
 const sizes = process.argv.slice(2).map(Number).filter((n) => n > 0);
 
 function seeded(seed = 0xA1A0) {
@@ -50,6 +52,7 @@ async function run(totalMiB) {
     timeline.beginTurn({ dispatchId: `d${turnNo}`, prompt: `turn ${turnNo}` });
     const items = huge ? 80 : 2;
     for (let i = 0; i < items; i += 1) {
+      if (backpressure) await journal.writable();
       const itemId = `cmd-${i}`;
       timeline.apply({ type: 'item', item: { id: itemId, kind: 'command', command: `step ${i}`, status: 'running' } });
       const output = text(huge ? 60 * 1024 : perItem);
@@ -94,6 +97,7 @@ async function run(totalMiB) {
   const dbBytes = statSync(join(root, 'profile', 'runtime.db')).size;
   rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   return {
+    ...(backpressure ? { pauses: stats.pauses } : {}),
     sizeMiB: totalMiB, turns: turnNo, writeMs: Math.round(writeMs), mbPerSec: +(written / MiB / (writeMs / 1000)).toFixed(1),
     peakPendingBytes: stats.peakPendingBytes, batches: stats.batches,
     eventLoopP99Ms: +(delay.percentile(99) / 1e6).toFixed(1), eventLoopMaxMs: +(delay.max / 1e6).toFixed(1),

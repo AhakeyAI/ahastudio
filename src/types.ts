@@ -688,6 +688,7 @@ export interface AgentSessionsApi {
   timelinePage?: (opts: { id: string; beforeTurn?: string | null; beforeItem?: number | null }) =>
     AgentSessionResult<{ page: { turns: WorkerTimelineTurn[]; more: boolean; bytes: number } }>;
   /** A slice (≤ 256K characters) of a field's full text kept in durable history; `itemId` is '' for the prompt. */
+  liveOutput?: (opts: { token: string; action: 'read' | 'open' | 'close' }) => AgentSessionResult<{ output: string | null }>;
   timelineText?: (opts: { id: string; turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) =>
     AgentSessionResult<{ text: { text: string; offset: number; total: number; done: boolean } }>;
   setOrchestration: (opts: { id: string; enabled: boolean }) => AgentSessionResult;
@@ -1582,6 +1583,7 @@ export type WorkerTimelineItem =
       cwd: string | null;
       output: string;
       outputTruncated: boolean;
+      liveOutput?: { token: string; preview: boolean };
       exitCode: number | null;
       durationMs: number | null;
     })

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { randomUUID } from 'node:crypto';
+import { LiveCommandOutputs } from './orchestration/worker-timeline.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { release } from 'node:os';
@@ -246,6 +247,7 @@ async function offerSoftwareRendering(): Promise<void> {
 }
 
 let mainWindow: BrowserWindow | null = null;
+const liveCommandOutputs = new LiveCommandOutputs();
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
@@ -372,6 +374,8 @@ function createWindow(): void {
   win.webContents.on('render-process-gone', () => mainPageGone());
   win.once('closed', () => mainPageGone());
   installWindowRecovery(win);
+  // Reloads and renderer crashes can skip React's close callbacks.
+  win.webContents.on('did-navigate', () => liveCommandOutputs.clear());
   mainWindow = win;
   windowControls?.attach(win);
 
@@ -741,6 +745,7 @@ async function startApp() {
   }
 
   const ipcCtx: IpcContext = {
+    liveCommandOutputs,
     liveWindow: () => (!installingUpdate && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     getCurrentCwd: () => currentCwd,
     daemon: {
