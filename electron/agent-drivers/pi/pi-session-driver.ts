@@ -2,28 +2,46 @@
 // Adapted from Orca (MIT, Copyright (c) 2026 Lovecast Inc.):
 // - src/main/pi/rpc/rpc-protocol.ts, rpc-messages.ts, rpc-turns.ts, rpc-extension-dialogs.ts
 // - src/main/pi/rpc/launch/rpc-launch.ts, src/main/pi/rpc/rpc-compaction.ts
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type {
   AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
-import { DriverSteerError } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError, validateAhaMcpTools } from '../../orchestration/agent-session-driver.js';
 import {
-  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, effectivePermissionState, permissionStateFrom,
-  type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
+  DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, effectivePermissionState, permissionStateFrom, toLegacySessionPolicy,
+  type AgentPermissionState, type ClampedPermission, type EffectivePermissionState, type PermissionExecutionScope,
 } from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
+import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
+import {
+  confinedWriteProblem, evaluatePermissionRequest, isFileWritePermissionTool, isShellPermissionTool,
+  type PermissionPolicySettings, type PermissionRequestFacts,
+} from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { driverCapabilities } from '../driver-capabilities.js';
+import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import {
   JsonlRpc, JsonlRpcClosedError, JsonlRpcError, JsonlRpcWriteError, TYPED_COMMAND_ENVELOPE, type JsonlRecord,
 } from '../jsonl-rpc.js';
+import type { PiBridgeGateRequest, PiBridgeGateResponse, PiBridgeReadyPayload } from './pi-aha-bridge.js';
 
 export const PI_READ_TOOLS = ['read', 'grep', 'find', 'ls'] as const;
+const PI_READ_TOOL_SET = new Set<string>(PI_READ_TOOLS);
 export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+const DIRECT_READ_ONLY_POLICY: PermissionPolicySettings = {
+  whitelistReadOnly: true,
+  whitelistVerification: false,
+  unattended: false,
+  autoDenyAlertThreshold: 3,
+};
+
+const BRIDGE_HANDSHAKE_WAIT_MS = 1_500;
+const PATH_INPUT_KEYS = ['path', 'file_path', 'filePath', 'notebook_path', 'directory', 'dir_path', 'absolute_path'] as const;
 
 /** The levels a model accepts: its `thinkingLevelMap` entries Pi maps to something, plus off. */
 export function piModelEfforts(model: Record<string, unknown>): string[] {
@@ -40,19 +58,96 @@ type Obj = Record<string, unknown>;
 const object = (value: unknown): Obj => (value && typeof value === 'object' && !Array.isArray(value) ? value as Obj : {});
 const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+const nonEmpty = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value : undefined);
 
-/** Pi never asks before a tool, so every requested state clamps to full access, narrowed by read-only. */
-export function piPermission(input: { policy?: unknown; permission?: AgentPermissionState | null }): ClampedPermission {
-  return clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, permissionStateFrom(input));
+/** Clamps a requested permission state to what Pi enforces in `scope` (`own` is never allowed for workers). */
+export function piPermission(
+  input: { policy?: unknown; permission?: AgentPermissionState | null },
+  scope: PermissionExecutionScope = 'direct',
+): ClampedPermission {
+  return clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, permissionStateFrom(input), scope);
 }
 
-/** `pi --mode rpc` arguments; a read-only session gets Pi's read tools only, with MCP off. */
-export function piRpcArgs(options: { policy: AgentSessionPolicy; permission?: AgentPermissionState; sessionFile?: string }): string[] {
+export interface PiRpcArgsOptions {
+  policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
+  executionScope?: PermissionExecutionScope;
+  sessionFile?: string;
+  bridgeExtensionPath?: string;
+  hasAhaTools?: boolean;
+  appendSystemPromptFile?: string;
+}
+
+/**
+ * `pi --mode rpc` arguments:
+ * - Sandboxed workers isolate from user/project extensions and external MCP servers (`--no-extensions --no-approve --no-mcp`),
+ *   loading only AhaStudio's bridge extension via `-e`.
+ * - Read-only sessions restrict Pi to its built-in read tools (plus `mcp__aha__*` when Aha tools are mounted) with `--no-mcp`.
+ */
+export function piRpcArgs(options: PiRpcArgsOptions): string[] {
+  const scope = options.executionScope ?? 'direct';
+  const readOnly = piPermission(options, scope).state.readOnly;
+  const worker = scope === 'sandboxed-worker';
+  const readTools = options.hasAhaTools ? [...PI_READ_TOOLS, 'mcp__aha__*'].join(',') : PI_READ_TOOLS.join(',');
   return [
     '--mode', 'rpc',
-    ...(piPermission(options).state.readOnly ? ['--tools', PI_READ_TOOLS.join(','), '--no-mcp'] : []),
+    ...(worker ? ['--no-extensions', '--no-approve', '--no-mcp'] : []),
+    ...(readOnly ? ['--tools', readTools, ...(worker ? [] : ['--no-mcp'])] : []),
+    ...(options.bridgeExtensionPath ? ['--extension', options.bridgeExtensionPath] : []),
+    ...(options.appendSystemPromptFile ? ['--append-system-prompt', options.appendSystemPromptFile] : []),
     ...(options.sessionFile ? ['--session', options.sessionFile] : []),
   ];
+}
+
+function parseMcpToolName(name: string): { server: string; tool: string } | null {
+  if (!name.startsWith('mcp__')) return null;
+  const rest = name.slice('mcp__'.length);
+  const sep = rest.indexOf('__');
+  if (sep <= 0) return null;
+  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) || rest };
+}
+
+function piPolicyFacts(
+  toolName: string, input: Record<string, unknown>, fallbackCwd: string | null,
+): { facts: PermissionRequestFacts; displayInput: string } {
+  const lower = toolName.trim().toLowerCase();
+  const cwd = nonEmpty(input.cwd) ?? nonEmpty(input.Cwd) ?? fallbackCwd ?? undefined;
+  const command = (isShellPermissionTool(toolName) || lower === 'bash' || lower === 'powershell')
+    ? nonEmpty(input.command) ?? nonEmpty(input.CommandLine) ?? nonEmpty(input.cmd)
+    : undefined;
+  const paths = PATH_INPUT_KEYS.map((key) => nonEmpty(input[key])).filter((v): v is string => Boolean(v));
+  if ((lower === 'find' || lower === 'glob') && nonEmpty(input.pattern)) paths.push(input.pattern as string);
+  const uniquePaths = [...new Set(paths)];
+  const facts: PermissionRequestFacts = {
+    toolName,
+    ...(command ? { command } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(uniquePaths.length ? { paths: uniquePaths } : {}),
+  };
+  const displayInput = command
+    ?? (uniquePaths.length ? uniquePaths.join(', ') : null)
+    ?? (Object.keys(input).length ? JSON.stringify(input).slice(0, 400) : toolName);
+  return { facts, displayInput };
+}
+
+export interface PiDriverOptions {
+  policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
+  executionScope?: PermissionExecutionScope;
+  requestTimeoutMs?: number;
+  /** Per-process sentinel authenticating bridge `setStatus` and `tool_call` gate RPC messages. */
+  bridgeSentinel?: string;
+  /** Mounted Aha tool surface with readiness check and per-role approval rules. */
+  ahaMcp?: {
+    role: 'coordinator' | 'worker';
+    requiredTool: string | null;
+    warmTool?: string | null;
+    approvedTools: readonly string[];
+  };
+  /** Secret tokens redacted from output buffers, timelines, questions, and errors. */
+  secrets?: readonly string[];
+  /** Ephemeral files (e.g. appended system prompt) unlinked once the driver closes. */
+  cleanupFiles?: readonly string[];
 }
 
 interface PiTurn {
@@ -67,6 +162,7 @@ interface PiTurn {
   stopped: boolean;
   command: 'compact' | null;
   steer?: { text: string; observed: (accepted: boolean) => void };
+  abort: AbortController;
   idle: Promise<void>;
   finish: () => void;
 }
@@ -82,6 +178,16 @@ export class PiSessionDriver implements AgentSessionDriver {
     return this.proc.pid;
   }
   private readonly disconnect = new AbortController();
+  private readonly scope: PermissionExecutionScope;
+  private readonly bridgeSentinel: string | null;
+  private readonly ahaMcp: PiDriverOptions['ahaMcp'] | null;
+  private readonly secrets: readonly string[];
+  private readonly cleanupFiles: readonly string[];
+  private cleanedUpFiles = false;
+  private bridgeReady: PiBridgeReadyPayload | null = null;
+  private readonly bridgeWaiters: Array<() => void> = [];
+  private _optionalMcpReady: boolean | undefined = undefined;
+  private openCwd: string | null = null;
   private sessionFile: string | null = null;
   private model: { provider: string; id: string } | null = null;
   /** Context windows Pi reported per `provider/model` (state and model list). */
@@ -92,25 +198,36 @@ export class PiSessionDriver implements AgentSessionDriver {
   private thinking: string | null = null;
   private available: CodexModelOption[] = [];
   private active: PiTurn | null = null;
-  private output = '';
-  private offset = 0;
+  private readonly outputBuffer: RedactedOutputBuffer;
   private outputTurnKey: string | null = null;
   private disconnected = false;
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private settleCheck = 0;
-  /** Read-only tools are fixed at launch; a different pick waits for a relaunch. */
+  /** Read-only tools are fixed at launch; toggling readOnly waits for a relaunch, while modes apply live. */
   private readonly launchedReadOnly: boolean;
   private requestedPermission: AgentPermissionState;
+  private effectivePermission: AgentPermissionState;
+  private fallbackReason: string | null;
 
   constructor(
     child: AgentChild,
     private readonly events: AgentSessionEvents,
-    private readonly options: { policy: AgentSessionPolicy; permission?: AgentPermissionState; requestTimeoutMs?: number },
+    options: PiDriverOptions,
   ) {
+    if (options.ahaMcp) validateAhaMcpTools(options.ahaMcp);
+    this.scope = options.executionScope ?? 'direct';
+    this.bridgeSentinel = options.bridgeSentinel ?? null;
+    this.ahaMcp = options.ahaMcp ?? null;
+    this.secrets = options.secrets ?? [];
+    this.cleanupFiles = options.cleanupFiles ?? [];
     this.requestedPermission = permissionStateFrom(options);
-    this.launchedReadOnly = piPermission(options).state.readOnly;
-    this.proc = new AgentProcessHandle(child);
+    const clamped = piPermission({ permission: this.requestedPermission }, this.scope);
+    this.launchedReadOnly = clamped.state.readOnly;
+    this.effectivePermission = { ...clamped.state };
+    this.fallbackReason = clamped.fallbackReason;
+    this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
+    this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, TYPED_COMMAND_ENVELOPE, {
       onRecord: (record) => this.receive(record),
       onClose: () => {
@@ -132,6 +249,7 @@ export class PiSessionDriver implements AgentSessionDriver {
   get latestTurnKey(): string | null { return this.outputTurnKey; }
   get effectiveModel(): string | null { return this.model ? `${this.model.provider}/${this.model.id}` : null; }
   get effectiveEffort(): string | null { return this.thinking; }
+  get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
   models(): CodexModelOption[] {
     return this.available;
@@ -139,7 +257,15 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   async applyPermissionMode(state: AgentPermissionState): Promise<PermissionApplyResult> {
     this.requestedPermission = { ...state };
-    const status = this.requiresRelaunchForPermission(state) ? 'needs-relaunch' : 'applied';
+    const clamped = piPermission({ permission: state }, this.scope);
+    const needsRelaunch = clamped.state.readOnly !== this.launchedReadOnly;
+    if (!needsRelaunch) {
+      this.effectivePermission = { ...clamped.state };
+      this.fallbackReason = clamped.fallbackReason;
+    } else {
+      this.fallbackReason = clamped.fallbackReason;
+    }
+    const status = needsRelaunch ? 'needs-relaunch' : 'applied';
     const snapshot = this.permissionSnapshot();
     this.events.onPermissionStateChanged?.(snapshot);
     return { status, state: snapshot };
@@ -147,6 +273,11 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   permissionPickedWhileStarting(state: AgentPermissionState): void {
     this.requestedPermission = { ...state };
+    const clamped = piPermission({ permission: state }, this.scope);
+    this.fallbackReason = clamped.fallbackReason;
+    if (clamped.state.readOnly === this.launchedReadOnly) {
+      this.effectivePermission = { ...clamped.state };
+    }
   }
 
   runningPermissionMode(): EffectivePermissionState {
@@ -154,34 +285,80 @@ export class PiSessionDriver implements AgentSessionDriver {
   }
 
   requiresRelaunchForPermission(state: AgentPermissionState): boolean {
-    return piPermission({ permission: state }).state.readOnly !== this.launchedReadOnly;
+    return piPermission({ permission: state }, this.scope).state.readOnly !== this.launchedReadOnly;
   }
 
   async settlePermissionTransition(): Promise<boolean> {
     return true;
   }
 
+  private effectiveLegacyPolicy(): AgentSessionPolicy {
+    return toLegacySessionPolicy(this.effectivePermission.permissionMode, this.launchedReadOnly);
+  }
+
   private permissionSnapshot(): EffectivePermissionState {
-    const clamped = piPermission({ permission: this.requestedPermission });
+    const clamped = piPermission({ permission: this.requestedPermission }, this.scope);
+    const pendingNextTurn = clamped.state.readOnly !== this.launchedReadOnly;
+    const activeEffective: AgentPermissionState = pendingNextTurn
+      ? { permissionMode: this.effectivePermission.permissionMode, readOnly: this.launchedReadOnly }
+      : { ...this.effectivePermission, readOnly: this.launchedReadOnly };
     return effectivePermissionState({
       requested: this.requestedPermission,
-      effective: { ...clamped.state, readOnly: this.launchedReadOnly },
-      reported: this.launchedReadOnly ? 'read-tools' : 'all-tools',
-      pendingNextTurn: clamped.state.readOnly !== this.launchedReadOnly,
-      fallbackReason: clamped.fallbackReason,
-      activeMode: 'full-access',
+      effective: activeEffective,
+      reported: this.launchedReadOnly ? 'read-tools' : activeEffective.permissionMode,
+      pendingNextTurn,
+      fallbackReason: this.fallbackReason,
+      activeMode: activeEffective.permissionMode,
     });
   }
 
-  async open({ model, effort, policy, permission }: {
+  private waitForBridgeReady(): Promise<PiBridgeReadyPayload | null> {
+    if (this.bridgeReady || this.disconnected || this.stopping) return Promise.resolve(this.bridgeReady);
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.disconnect.signal.removeEventListener('abort', done);
+        const index = this.bridgeWaiters.indexOf(done);
+        if (index >= 0) this.bridgeWaiters.splice(index, 1);
+        resolve(this.bridgeReady);
+      };
+      const timer = setTimeout(done, BRIDGE_HANDSHAKE_WAIT_MS);
+      this.bridgeWaiters.push(done);
+      this.disconnect.signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  async open({ cwd, model, effort, policy, permission }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
-    if (piPermission({ policy, permission }).state.readOnly !== this.launchedReadOnly) throw new Error('Pi 的权限档位在启动时确定');
-    if (permission) this.requestedPermission = { ...permission };
+    const clamped = piPermission({ policy, permission }, this.scope);
+    if (clamped.state.readOnly !== this.launchedReadOnly) throw new Error('Pi 的只读档位在启动时确定');
+    this.openCwd = cwd;
+    this.requestedPermission = permissionStateFrom({ policy, permission });
+    this.effectivePermission = { ...clamped.state };
+    this.fallbackReason = clamped.fallbackReason;
     try {
       this.readState(await this.rpc.request('get_state', {}, { timeoutMs: 60_000 }));
       if (!this.sessionFile) throw new Error('Pi 没有返回会话文件');
+      if (this.bridgeSentinel) {
+        const ready = await this.waitForBridgeReady();
+        if (!ready) {
+          throw new Error('Pi 桥接扩展未加载，无法启用工具或权限保护；请确认 Pi CLI 版本 >= 1.0.4。');
+        }
+        if (this.ahaMcp) {
+          if (this.ahaMcp.requiredTool !== null) {
+            if (ready.error) throw new Error(`Aha 工具未就绪：${ready.error}`);
+            if (!ready.tools.includes(this.ahaMcp.requiredTool)) {
+              throw new Error(`Aha 工具未就绪：缺少必需工具 ${this.ahaMcp.requiredTool}`);
+            }
+          } else {
+            this._optionalMcpReady = !ready.error && (
+              this.ahaMcp.warmTool ? ready.tools.includes(this.ahaMcp.warmTool) : ready.tools.length > 0
+            );
+          }
+        }
+      }
       this.available = await this.listModels().catch(() => []);
       if (model && model !== this.effectiveModel) await this.setModel(model);
       if (effort && effort !== this.thinking) {
@@ -190,7 +367,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       }
       return this.sessionFile;
     } catch (error) {
-      throw new Error(this.proc.withStderr(describe(error)));
+      throw new Error(this.proc.withStderr(this.redact(describe(error)), (value) => this.redact(value)));
     }
   }
 
@@ -199,8 +376,14 @@ export class PiSessionDriver implements AgentSessionDriver {
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
     if (!this.alive || !this.sessionFile || this.active) return { status: 'not_accepted', reason: 'Pi 会话已关闭或正忙' };
-    if ((policy || permission) && piPermission({ policy, permission }).state.readOnly !== this.launchedReadOnly) {
-      return { status: 'not_accepted', reason: 'Pi 需要重启才能切换权限档位' };
+    if (policy || permission) {
+      const clamped = piPermission({ policy, permission }, this.scope);
+      if (clamped.state.readOnly !== this.launchedReadOnly) {
+        return { status: 'not_accepted', reason: 'Pi 需要重启才能切换只读模式' };
+      }
+      this.requestedPermission = permissionStateFrom({ policy, permission });
+      this.effectivePermission = { ...clamped.state };
+      this.fallbackReason = clamped.fallbackReason;
     }
     let images: Obj[];
     try {
@@ -208,7 +391,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       if (effort && effort !== this.thinking) await this.setThinking(effort);
       images = this.images(attachments);
     } catch (error) {
-      return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: describe(error) };
+      return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(describe(error)) };
     }
     const turn = this.beginTurn(turnKey, null);
     const notes = attachments.filter((item) => item.type !== 'skill')
@@ -225,7 +408,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       this.dropTurn(turn);
       // A refusal (e.g. no API key) or a write that never left can be sent again; a lost reply cannot.
       const safe = error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive);
-      return { status: safe ? 'not_accepted' : 'unknown_acceptance', reason: describe(error) };
+      return { status: safe ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(describe(error)) };
     }
   }
 
@@ -269,7 +452,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     } catch (error) {
       if (error instanceof JsonlRpcError || error instanceof JsonlRpcWriteError) {
         if (turn.steer === pending) delete turn.steer;
-        throw new DriverSteerError(`Pi 未接受引导：${describe(error)}`, 'not_sent');
+        throw new DriverSteerError(`Pi 未接受引导：${this.redact(describe(error))}`, 'not_sent');
       }
       throw new DriverSteerError('无法确认 Pi 是否收到引导，未自动重发', 'unknown');
     }
@@ -292,6 +475,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     const turn = this.active;
     if (!this.alive || !turn) return false;
     turn.stopped = true;
+    turn.abort.abort();
     try {
       await this.rpc.request('abort', {}, { timeoutMs: 5_000 });
       return true;
@@ -324,32 +508,44 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   read(turnKey: string, cursor = 0, limit = 8_000, screen = false): AgentOutputSlice | null {
     if (this.outputTurnKey !== turnKey) return null;
-    const start = screen ? this.offset : Math.min(Math.max(Math.floor(cursor), this.offset), this.offset + this.output.length);
-    const size = Math.max(1, Math.min(256_000, Math.floor(limit)));
-    const slice = this.output.slice(start - this.offset, screen ? undefined : start - this.offset + size);
-    return {
-      screen, text: slice, cursor: start, nextCursor: start + slice.length, truncated: cursor < this.offset,
-      hasMore: start + slice.length < this.offset + this.output.length, alive: this.alive, exitCode: this.proc.exitCode,
-    };
+    const slice = this.outputBuffer.slice(cursor, limit, screen);
+    return { screen, ...slice, alive: this.alive, exitCode: this.proc.exitCode };
   }
 
   redactText(value: string): string {
-    return value;
+    return this.redact(value);
+  }
+
+  private redact(value: string): string {
+    return redactSecrets(value, this.secrets);
+  }
+
+  private cleanupFilesOnce(): void {
+    if (this.cleanedUpFiles) return;
+    this.cleanedUpFiles = true;
+    for (const file of this.cleanupFiles) {
+      try { rmSync(file, { force: true }); } catch { /* best-effort cleanup */ }
+    }
   }
 
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
     this.active?.steer?.observed(false);
+    this.active?.abort.abort();
     this.stopPromise = (async () => {
-      if (interrupt && this.active && !this.disconnected) {
-        this.active.stopped = true;
-        await this.rpc.request('abort', {}, { timeoutMs: 2_000 }).catch(() => {});
-        await this.waitForIdle(2_000);
+      try {
+        if (interrupt && this.active && !this.disconnected) {
+          this.active.stopped = true;
+          await this.rpc.request('abort', {}, { timeoutMs: 2_000 }).catch(() => {});
+          await this.waitForIdle(2_000);
+        }
+        this.disconnect.abort();
+        this.rpc.close();
+        await this.proc.kill();
+      } finally {
+        this.cleanupFilesOnce();
       }
-      this.disconnect.abort();
-      this.rpc.close();
-      await this.proc.kill();
     })();
     return this.stopPromise;
   }
@@ -385,7 +581,7 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private async setModel(value: string): Promise<void> {
     const slash = value.indexOf('/');
-    if (slash <= 0) throw new Error(`Pi 模型需写作 provider/model：${value}`);
+    if (slash <= 0 || slash === value.length - 1) throw new Error(`Pi 模型需写作 provider/model：${value}`);
     const provider = value.slice(0, slash);
     const modelId = value.slice(slash + 1);
     await this.rpc.request('set_model', { provider, modelId });
@@ -414,13 +610,12 @@ export class PiSessionDriver implements AgentSessionDriver {
     const idle = new Promise<void>((resolve) => { finish = resolve; });
     const turn: PiTurn = {
       turnKey, turnId: randomUUID(), ordinal: 0, streamed: new Set(), messages: new Map(), lastMessage: null,
-      usage: {}, failure: null, stopped: false, command, idle, finish,
+      usage: {}, failure: null, stopped: false, command, abort: new AbortController(), idle, finish,
     };
     this.active = turn;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
-      this.output = '';
-      this.offset = 0;
+      this.outputBuffer.reset();
     }
     return turn;
   }
@@ -432,7 +627,9 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private dropTurn(turn: PiTurn): void {
     turn.steer?.observed(false);
+    turn.abort.abort();
     if (this.active === turn) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
     turn.finish();
   }
 
@@ -571,17 +768,22 @@ export class PiSessionDriver implements AgentSessionDriver {
     const status = event.type === 'tool_execution_end' ? (event.isError === true ? 'failed' : 'completed') : 'running';
     const done = status === 'running' ? {} : { completedAt: Date.now() };
     const id = `tool:${callId}`;
-    if (name === 'bash' && typeof args.command === 'string') {
+    if ((name === 'bash' || name === 'powershell') && typeof args.command === 'string') {
       this.timeline(turn, {
         type: 'item',
         item: { id, kind: 'command', command: args.command, status, ...done, ...(output !== undefined ? { output } : {}) },
       });
       return;
     }
+    const mcp = parseMcpToolName(name);
     this.timeline(turn, {
       type: 'item',
       item: {
-        id, kind: 'tool_call', toolType: 'tool', server: null, tool: name, status, ...done,
+        id, kind: 'tool_call',
+        toolType: mcp ? 'mcp' : 'tool',
+        server: mcp ? mcp.server : null,
+        tool: mcp ? mcp.tool : name,
+        status, ...done,
         ...(event.args !== undefined ? { args: JSON.stringify(event.args) } : {}),
         ...(output !== undefined ? { output } : {}),
         ...(status === 'failed' ? { error: output || '工具调用失败' } : {}),
@@ -607,13 +809,16 @@ export class PiSessionDriver implements AgentSessionDriver {
     // before another prompt can consume its in-memory queue; its session file is resumable.
     const unconfirmed = turn.steer;
     if (!unconfirmed) this.active = null;
+    if (this.outputTurnKey === turn.turnKey) this.outputBuffer.settle();
+    turn.abort.abort();
     turn.finish();
     const stopReason = turn.stopped ? 'interrupted' : turn.failure ? 'failed' : 'completed';
+    const finalText = turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '';
     this.events.onTurnCompleted(turn.turnKey, {
       turnId: turn.turnId, stopReason,
-      finalText: turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '',
+      finalText: this.redact(finalText),
       diff: null, usage: Object.keys(turn.usage).length ? { ...turn.usage } : null,
-      error: stopReason === 'failed' ? turn.failure : null,
+      error: stopReason === 'failed' ? (turn.failure === null ? null : this.redact(turn.failure)) : null,
     });
     if (unconfirmed) {
       unconfirmed.observed(false);
@@ -621,10 +826,29 @@ export class PiSessionDriver implements AgentSessionDriver {
     }
   }
 
-  /** Extension dialogs are the person's to answer in every policy; notices only inform. */
+  /** Bridge readiness and `tool_call` permission gates arrive on the extension UI sub-protocol under `bridgeSentinel`. */
   private async dialog(record: JsonlRecord): Promise<void> {
     const id = record.id;
     const method = text(record.method);
+    if (method === 'setStatus') {
+      if (this.bridgeSentinel && record.statusKey === this.bridgeSentinel && typeof record.statusText === 'string') {
+        try {
+          const parsed = JSON.parse(record.statusText) as Partial<PiBridgeReadyPayload>;
+          if (parsed && parsed.ready === true) {
+            this.bridgeReady = {
+              ready: true,
+              gate: Boolean(parsed.gate),
+              tools: Array.isArray(parsed.tools) ? parsed.tools.filter((entry): entry is string => typeof entry === 'string') : [],
+              ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
+            };
+            for (const waiter of this.bridgeWaiters.splice(0)) waiter();
+          }
+        } catch {
+          // Malformed handshake is treated as missing (fail-closed in open()).
+        }
+      }
+      return;
+    }
     const turn = this.active;
     const title = text(record.title) ?? '';
     const message = text(record.message);
@@ -633,14 +857,21 @@ export class PiSessionDriver implements AgentSessionDriver {
       return;
     }
     if ((typeof id !== 'string' && typeof id !== 'number') || !['confirm', 'select', 'input', 'editor'].includes(method ?? '')) return;
+    if (method === 'input' && this.bridgeSentinel && title === this.bridgeSentinel) {
+      await this.handleBridgeGate(id, text(record.placeholder) ?? '');
+      return;
+    }
     const respond = (reply: Obj) => this.rpc.write({ type: 'extension_ui_response', id, ...reply }).catch(() => {});
     if (!turn || this.stopping) return void respond({ cancelled: true });
     const options = method === 'select' ? array(record.options).filter((option): option is string => typeof option === 'string') : [];
+    const signal = AbortSignal.any([this.disconnect.signal, turn.abort.signal]);
     let response: AgentRuntimeResponse;
     try {
       if (method === 'confirm') {
         response = await this.events.onRequest(turn.turnKey, {
-          kind: 'approval', method: 'pi/confirm', toolInput: title, ...(message ? { message } : {}), signal: this.disconnect.signal,
+          kind: 'approval', method: 'pi/confirm', toolInput: this.redact(title),
+          ...(message ? { message: this.redact(message) } : {}),
+          signal,
         });
         if (this.disconnected) return;
         return void respond('decision' in response ? { confirmed: response.decision === 'accept' } : { cancelled: true });
@@ -653,7 +884,9 @@ export class PiSessionDriver implements AgentSessionDriver {
         options: options.map((label) => ({ label: label || '（空）', description: '' })),
       };
       response = await this.events.onRequest(turn.turnKey, {
-        kind: 'question', method: `pi/${method}`, toolInput: '', questions: [question], signal: this.disconnect.signal,
+        kind: 'question', method: `pi/${method}`, toolInput: '',
+        questions: redactAgentQuestions([question], this.secrets),
+        signal,
       });
     } catch {
       return void respond({ cancelled: true });
@@ -669,14 +902,117 @@ export class PiSessionDriver implements AgentSessionDriver {
     return void respond({ value });
   }
 
+  private async handleBridgeGate(id: string | number, rawPayload: string): Promise<void> {
+    let result: PiBridgeGateResponse = { allow: false, reason: '权限检查未完成，已阻止执行。' };
+    try {
+      result = await this.evaluateBridgeGate(rawPayload);
+    } catch (error) {
+      result = { allow: false, reason: `权限检查失败：${this.redact(describe(error))}` };
+    }
+    if (this.disconnected) return;
+    await this.rpc.write({ type: 'extension_ui_response', id, value: JSON.stringify(result) }).catch(() => {});
+  }
+
+  private async evaluateBridgeGate(rawPayload: string): Promise<PiBridgeGateResponse> {
+    const turn = this.active;
+    if (!turn || this.stopping || this.disconnected || turn.stopped) {
+      return { allow: false, reason: '会话已停止。' };
+    }
+    let req: PiBridgeGateRequest;
+    try {
+      const parsed = object(JSON.parse(rawPayload));
+      req = {
+        toolName: nonEmpty(parsed.toolName) ?? 'tool',
+        input: object(parsed.input),
+        cwd: nonEmpty(parsed.cwd) ?? this.openCwd ?? '',
+        ...(nonEmpty(parsed.parentToolCallId) ? { parentToolCallId: nonEmpty(parsed.parentToolCallId) } : {}),
+      };
+    } catch {
+      return { allow: false, reason: '无法解析工具调用参数，已阻止执行。' };
+    }
+
+    const ahaTool = this.ahaMcp ? parseAhaMcpToolName(req.toolName) : null;
+    if (this.ahaMcp && ahaTool !== null) {
+      const decision = ahaToolDecision(this.ahaMcp.role, ahaTool, this.effectiveLegacyPolicy(), { approvedTools: this.ahaMcp.approvedTools });
+      if (decision === 'allow') return { allow: true };
+      if (decision === 'deny') {
+        this.timeline(turn, { type: 'notice', level: 'warning', text: '完全自动模式：已拒绝一次需要人工确认的 Aha 编排操作' });
+        return { allow: false, reason: AHA_TOOL_DENIED };
+      }
+      // decision === 'ask': falls through to host onRequest below.
+    }
+
+    const { facts, displayInput } = piPolicyFacts(req.toolName, req.input, req.cwd || this.openCwd);
+    const lower = req.toolName.trim().toLowerCase();
+
+    if (this.events.hardBoundaryChecker && ahaTool === null) {
+      const boundary = this.events.hardBoundaryChecker(facts);
+      if (boundary) {
+        return {
+          allow: false,
+          reason: `Not allowed for Workstream sub-agents: ${boundary}. This boundary cannot be granted; do it another way inside your own workspace or tell the Orchestrator with SendMessage.`,
+        };
+      }
+    }
+
+    if (this.launchedReadOnly && ahaTool === null) {
+      if (!PI_READ_TOOL_SET.has(lower)) {
+        this.timeline(turn, { type: 'notice', level: 'warning', text: `只读模式：已拒绝调用 ${req.toolName}` });
+        return { allow: false, reason: '当前为只读模式，不允许写入文件或执行命令。' };
+      }
+      if (this.scope === 'direct') return { allow: true };
+    }
+
+    if (this.scope === 'direct' && ahaTool === null) {
+      const mode = this.effectivePermission.permissionMode;
+      if (mode === 'own' || mode === 'full-access') return { allow: true };
+      if (PI_READ_TOOL_SET.has(lower)) {
+        if (!this.openCwd) return { allow: true };
+        const verdict = evaluatePermissionRequest(facts, {
+          settings: DIRECT_READ_ONLY_POLICY, worktreePath: this.openCwd, verificationCommands: [],
+        });
+        if (verdict.decision === 'allow') return { allow: true };
+      }
+      if (mode === 'accept-edits' && isFileWritePermissionTool(req.toolName) && this.openCwd && !confinedWriteProblem(facts, this.openCwd)) {
+        return { allow: true };
+      }
+    }
+
+    const signal = AbortSignal.any([this.disconnect.signal, turn.abort.signal]);
+    let response: AgentRuntimeResponse;
+    try {
+      response = await this.events.onRequest(turn.turnKey, {
+        kind: 'approval',
+        method: `pi/${req.toolName}`,
+        toolInput: this.redact(displayInput),
+        ...(facts.command ? { command: facts.command } : {}),
+        ...(facts.cwd ? { cwd: facts.cwd } : {}),
+        ...(facts.paths?.length ? { paths: [...facts.paths] } : {}),
+        signal,
+      });
+    } catch {
+      return { allow: false, reason: '权限审批请求被中断。' };
+    }
+    if (this.disconnected || this.active !== turn || turn.stopped || signal.aborted) {
+      return { allow: false, reason: '本轮已结束或中断。' };
+    }
+    if ('decision' in response && response.decision === 'accept') return { allow: true };
+    const reason = 'reason' in response && typeof response.reason === 'string' && response.reason.trim()
+      ? response.reason.trim()
+      : '操作已被拒绝。';
+    return { allow: false, reason };
+  }
+
   private transportLost(reason: string, exitCode: number | null = null): void {
     if (this.disconnected) return;
     this.disconnected = true;
     this.disconnect.abort();
-    this.rpc.close(new JsonlRpcClosedError(reason));
+    for (const waiter of this.bridgeWaiters.splice(0)) waiter();
+    this.rpc.close(new JsonlRpcClosedError(this.redact(reason)));
     if (this.active) this.dropTurn(this.active);
+    this.cleanupFilesOnce();
     try {
-      this.events.onExit(this.proc.withStderr(reason), exitCode);
+      this.events.onExit(this.proc.withStderr(this.redact(reason), (value) => this.redact(value)), exitCode);
     } finally {
       void this.close();
     }
@@ -684,19 +1020,14 @@ export class PiSessionDriver implements AgentSessionDriver {
 
   private timeline(turn: PiTurn, event: WorkerTimelineEvent): void {
     try {
-      this.events.onTimeline?.(turn.turnKey, event);
+      this.events.onTimeline?.(turn.turnKey, redactTimelineEvent(event, this.secrets));
     } catch (error) {
       console.warn('[agent-drivers] Pi timeline listener failed:', error);
     }
   }
 
   private append(chunk: string): void {
-    this.output += chunk;
-    const overflow = this.output.length - OUTPUT_LIMIT;
-    if (overflow > 0) {
-      this.offset += overflow;
-      this.output = this.output.slice(overflow);
-    }
+    this.outputBuffer.append(chunk);
   }
 }
 

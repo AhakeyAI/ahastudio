@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectGitRepo } from '../git/git-service.js';
+import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import type {
   AgentRuntimeRequest,
   AgentRuntimeResponse,
@@ -110,6 +111,8 @@ export interface SwarmServiceDeps {
   onChanged?: (swarmId: string, reason: string) => void;
   /** Live process events of every member's turns, for the renderer's member session view. */
   onMemberTimeline?: (change: WorkerTimelineChange) => void;
+  /** Models reported by a newly opened member driver, for populating provider model caches. */
+  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
   /** Durable member history (runtime.db); without it member timelines live in memory only. */
   history?: DurableTimelines;
   /** The Workstream that owns a Swarm, recorded with its members' history (null: the default one). */
@@ -1920,6 +1923,8 @@ export class SwarmService {
       throw error;
     }
     settleLaunch({ state: 'acked', externalRef: started.sessionId });
+    const offeredModels = started.rt.driver.models?.() ?? [];
+    if (offeredModels.length > 0) this.deps.onDriverModels?.(member.cliId, offeredModels);
     if (this.disposed || this.gitHeld.has(member.id) || this.store.getMember(member.id)?.state === 'killed') {
       if (this.runtime.isCurrent(member.id, started.rt)) await this.stopRuntime(member.id).catch(() => undefined);
       return null;

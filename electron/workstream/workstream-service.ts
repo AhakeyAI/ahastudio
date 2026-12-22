@@ -47,6 +47,7 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
+import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
 import type { WorkstreamAgentModels } from './workstream-agent-models.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
@@ -107,6 +108,8 @@ export interface WorkstreamServiceDeps {
   agentModels?: WorkstreamAgentModels;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
+  /** Models reported by a newly opened sub-agent driver, for populating provider model caches. */
+  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
   /** Durable sub-agent history (runtime.db); without it each timeline is saved to its own JSON file. */
   timelineHistory?: DurableTimelines;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
@@ -449,6 +452,7 @@ export class WorkstreamService {
         buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id)),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
+      ...(deps.onDriverModels ? { onDriverModels: deps.onDriverModels } : {}),
       ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
       onTurnEnded: (agent, result, reported, hostInterrupted) => {
         const interrupted = result.stopReason === 'interrupted' && !result.error;

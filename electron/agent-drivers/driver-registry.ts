@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { appPaths } from '../app-paths.js';
 import {
   validateAhaMcpTools, type AhaMcpToolConfig, type AgentSessionDriver, type AgentSessionEvents, type AgentSessionPolicy,
 } from '../orchestration/agent-session-driver.js';
@@ -16,6 +17,7 @@ import { ClaudeSessionDriver } from './claude/claude-session-driver.js';
 import {
   AGENT_DRIVER_IDS, driverCapabilities, normalizeDriverId, type AgentDriverCapabilities, type AgentDriverId,
 } from './driver-capabilities.js';
+import { createPiBridgeEnv, stagePiAhaBridge, stagePiInstructionsFile, type PiBridgeMcpConfig } from './pi/pi-aha-bridge.js';
 import { PiSessionDriver, piRpcArgs } from './pi/pi-session-driver.js';
 import { ahaMcpSecrets } from './secret-redaction.js';
 
@@ -53,6 +55,8 @@ export interface AhaMcpServerSpec extends AhaMcpToolConfig {
 }
 
 export interface NativeDriverOptions {
+  /** Directory under `<userData>/runtime` for staging per-run driver shims (e.g. Pi's bridge extension). */
+  runtimeDir?: string;
   /**
    * The Aha MCP server for an orchestrating session's process; throws when it cannot start. Without
    * it, a driver's orchestration capability is unused (the manager refuses to switch it on).
@@ -149,9 +153,77 @@ function launchAcp(spec: AcpLaunchSpec, cwd: string, events: AgentSessionEvents,
   );
 }
 
+function piBridgeMcp(mcp: AhaMcpServerSpec): PiBridgeMcpConfig {
+  const url = mcp.env.AHA_AGENT_URL || mcp.env.AHA_WS_URL || mcp.env.AHA_SWARM_URL;
+  const token = mcp.env.AHA_AGENT_TOKEN || mcp.env.AHA_WS_TOKEN || mcp.env.AHA_SWARM_TOKEN;
+  if (!url || !token) throw new Error('Aha 控制面连接信息缺失，无法初始化 Pi 桥接工具。');
+  return {
+    url, token, requiredTool: mcp.requiredTool,
+    ...(mcp.requiredTool === null ? { optional: true } : {}),
+  };
+}
+
+function launchPi(cwd: string, events: AgentSessionEvents, options: {
+  policy: AgentSessionPolicy;
+  permission?: AgentPermissionState;
+  executionScope: PermissionExecutionScope;
+  resumeSessionId?: string;
+  mcp?: AhaMcpServerSpec;
+  role?: 'coordinator' | 'worker';
+  instructions?: string;
+  workerEnv?: Record<string, string>;
+  userEnv?: Record<string, string>;
+  runtimeDir?: string;
+}): PiSessionDriver {
+  const { policy, permission, executionScope, resumeSessionId, mcp, role, instructions, runtimeDir } = options;
+  const bridgeExtensionPath = stagePiAhaBridge(runtimeDir);
+  const cleanupFiles: string[] = [];
+  const appendSystemPromptFile = instructions?.trim() ? stagePiInstructionsFile(runtimeDir, instructions) : undefined;
+  if (appendSystemPromptFile) cleanupFiles.push(appendSystemPromptFile);
+  const bridge = createPiBridgeEnv({
+    gate: true,
+    ...(mcp ? { mcp: piBridgeMcp(mcp) } : {}),
+  });
+  const secrets = [...bridge.secrets, ...(mcp ? ahaMcpSecrets(mcp.env, mcp.secrets) : [])];
+  const args = piRpcArgs({
+    policy,
+    ...(permission ? { permission } : {}),
+    executionScope,
+    ...(resumeSessionId ? { sessionFile: resumeSessionId } : {}),
+    bridgeExtensionPath,
+    hasAhaTools: Boolean(mcp),
+    ...(appendSystemPromptFile ? { appendSystemPromptFile } : {}),
+  });
+  return new PiSessionDriver(
+    spawnAgentProcess({
+      command: 'pi', cwd, args,
+      env: { ...options.userEnv, ...options.workerEnv, ...bridge.env },
+    }),
+    events,
+    {
+      policy,
+      ...(permission ? { permission } : {}),
+      executionScope,
+      bridgeSentinel: bridge.sentinel,
+      ...(mcp && role ? {
+        ahaMcp: {
+          role,
+          requiredTool: mcp.requiredTool,
+          approvedTools: mcp.approvedTools,
+          ...(mcp.requiredTool === null && mcp.warmTool ? { warmTool: mcp.warmTool } : {}),
+        },
+      } : {}),
+      secrets,
+      ...(cleanupFiles.length ? { cleanupFiles } : {}),
+    },
+  );
+}
+
 /** CLI executable name for a non-Codex headless Worker driver (`antigravity` runs `agy`). */
-export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok'): string {
-  return cliId === 'claude' ? 'claude' : ACP_LAUNCH_SPECS[cliId].command;
+export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok' | 'pi'): string {
+  if (cliId === 'claude') return 'claude';
+  if (cliId === 'pi') return 'pi';
+  return ACP_LAUNCH_SPECS[cliId].command;
 }
 
 export interface HeadlessWorkerDriverLaunchOptions {
@@ -160,16 +232,16 @@ export interface HeadlessWorkerDriverLaunchOptions {
   permission?: AgentPermissionState;
   mcp: AhaMcpServerSpec;
   resumeSessionId?: string;
-  /** Developer/system instructions passed at process launch where supported (Claude `--append-system-prompt`). */
+  /** Developer/system instructions passed at process launch where supported (Claude / Pi `--append-system-prompt`). */
   developerInstructions?: string;
 }
 
 /**
- * A headless orchestration Worker on Claude Code, Antigravity, or Grok, with the Worker's own Aha
- * MCP credentials in `mcp.env`. Codex Workers use the Codex app-server pilot instead.
+ * A headless orchestration Worker on Claude Code, Antigravity, Grok, or Pi, with the Worker's own
+ * Aha credentials. Codex Workers use the Codex app-server pilot instead.
  */
 export function launchHeadlessWorkerDriver(
-  cliId: 'claude' | 'antigravity' | 'grok', cwd: string, events: AgentSessionEvents,
+  cliId: 'claude' | 'antigravity' | 'grok' | 'pi', cwd: string, events: AgentSessionEvents,
   options: HeadlessWorkerDriverLaunchOptions,
 ): AgentSessionDriver {
   validateAhaMcpTools(options.mcp);
@@ -183,6 +255,15 @@ export function launchHeadlessWorkerDriver(
       ...(disallowedTools ? { disallowedTools } : {}),
       ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(developerInstructions ? { instructions: developerInstructions } : {}),
+    });
+  }
+  if (cliId === 'pi') {
+    return launchPi(cwd, events, {
+      policy: options.policy, workerEnv, mcp: options.mcp, role: 'worker', executionScope: 'sandboxed-worker',
+      ...(options.permission ? { permission: options.permission } : {}),
+      ...(resumeSessionId ? { resumeSessionId } : {}),
+      ...(developerInstructions ? { instructions: developerInstructions } : {}),
+      ...(options.userDataDir ? { runtimeDir: appPaths(options.userDataDir).agentRuntime } : {}),
     });
   }
   return launchAcp(ACP_LAUNCH_SPECS[cliId], cwd, events, {
@@ -287,14 +368,20 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   }));
   const pi: AgentDriverEntry = {
     id: 'pi', label: 'Pi', command: 'pi', capabilities: driverCapabilities('pi'),
-    launch: (_sessionId, cwd, events, { policy, permission, resumeSessionId, env }) => new PiSessionDriver(
-      spawnAgentProcess({
-        command: 'pi', cwd,
-        ...(env ? { env } : {}),
-        args: piRpcArgs({ policy, ...(permission ? { permission } : {}), ...(resumeSessionId ? { sessionFile: resumeSessionId } : {}) }),
-      }),
-      events, { policy, ...(permission ? { permission } : {}) },
-    ),
+    launch: (sessionId, cwd, events, {
+      policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId, brainMcp, env,
+    }) => {
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
+      return launchPi(cwd, events, {
+        policy, executionScope: executionScope ?? 'sandboxed-worker',
+        ...(permission ? { permission } : {}),
+        ...(env ? { userEnv: env } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
+        ...(mcp ? { mcp, role: 'coordinator' as const } : {}),
+        ...(developerInstructions ? { instructions: developerInstructions } : {}),
+        ...(native.runtimeDir ? { runtimeDir: native.runtimeDir } : {}),
+      });
+    },
   };
   return [claude, ...acp, pi];
 }

@@ -97,7 +97,7 @@ export function filterSkills(skills: readonly CodexSkillOption[], query: string,
 }
 
 export const EFFORT_LABELS: Record<string, string> = {
-  minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '极高', ultra: '极限',
+  off: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '极高', ultra: '极限',
 };
 export const effortLabel = (value: string | null | undefined) => (value ? EFFORT_LABELS[value] ?? value : '默认');
 

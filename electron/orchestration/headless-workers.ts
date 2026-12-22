@@ -5,15 +5,15 @@ import {
 import type { AgentSessionPolicy } from './agent-session-driver.js';
 
 /**
- * Drivers that run session-coordinated Workers headless, over their native protocol, with the Aha
- * MCP server injected per process. OpenCode and Pi are not verified, so their Workers keep the
+ * Drivers that run session-coordinated Workers headless, over their native protocol, with Aha
+ * orchestration tools injected per process. OpenCode is not verified yet, so its Workers keep the
  * terminal path.
  */
-export const HEADLESS_WORKER_DRIVERS = ['codex', 'claude', 'antigravity', 'grok'] as const satisfies readonly AgentDriverId[];
+export const HEADLESS_WORKER_DRIVERS = ['codex', 'claude', 'antigravity', 'grok', 'pi'] as const satisfies readonly AgentDriverId[];
 export type HeadlessWorkerDriver = (typeof HEADLESS_WORKER_DRIVERS)[number];
 
 /** A headless Worker's identity: `<driver>-worker-<uuid>`. Codex Workers keep their original prefix. */
-export const HEADLESS_WORKER_ID = /^(?:codex|claude|antigravity|grok)-worker-[a-f0-9-]{36}$/;
+export const HEADLESS_WORKER_ID = /^(?:codex|claude|antigravity|grok|pi)-worker-[a-f0-9-]{36}$/;
 
 export function isHeadlessWorkerDriver(cliId: string | null | undefined): cliId is HeadlessWorkerDriver {
   return typeof cliId === 'string' && (HEADLESS_WORKER_DRIVERS as readonly string[]).includes(cliId);
@@ -117,7 +117,7 @@ export function headlessWorkerDriver(workerId: string): HeadlessWorkerDriver | n
 }
 
 export const HEADLESS_DRIVER_LABELS: Readonly<Record<HeadlessWorkerDriver, string>> = {
-  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok',
+  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok', pi: 'Pi',
 };
 
 // The host gates coordinator calls. Workers auto-approve only their explicit tool list.

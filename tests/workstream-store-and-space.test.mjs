@@ -793,10 +793,11 @@ test('repo identity survives rebind', async (t) => {
 test('orchestrator changes preserve capability and cwd constraints, malformed acknowledgements fail closed', async (t) => {
   const { root, store, ws, parser } = await crashFixture(t);
   const orch = ws.orchestratorAgentId;
-  for (const cliId of ['opencode', 'pi', 'unknown-driver', undefined]) {
+  for (const cliId of ['opencode', 'unknown-driver', undefined]) {
     assertCode(() => store.updateAgent(ws.id, orch, { cliId }), 'invalid_argument');
   }
   assertCode(() => store.updateAgent(ws.id, orch, { cwd: join(root, 'another') }), 'invalid_argument');
+  assert.equal(store.updateAgent(ws.id, orch, { cliId: 'pi', cwd: ws.orchestratorCwd }).cliId, 'pi');
   assert.equal(store.updateAgent(ws.id, orch, { cliId: 'claude', cwd: ws.orchestratorCwd }).cliId, 'claude');
   for (const ack of [undefined, null, {}, { via: 'other' }]) {
     assertCode(() => store.acknowledgeUnknownOutcome(ws.id, parser.id, ack), 'invalid_argument');

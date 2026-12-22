@@ -380,7 +380,7 @@ test('IPC: handoff-agent switches the CLI as the person; payloads are strict and
   assert.equal(after.model, null);
   assert.ok(store.listBoardEvents(ws.id).some((e) => e.from === 'user' && e.summary.includes('热接力：codex → claude')));
   await waitFor(() => wakes.some((w) => w.includes('[human-takeover]') && w.includes('@dev')), { label: 'orchestrator told' });
-  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'pi' });
+  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'opencode' });
   assert.equal(refused.ok, false);
 });
 

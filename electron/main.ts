@@ -66,7 +66,8 @@ import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
-import { AGENT_DRIVER_IDS, normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { AGENT_DRIVER_IDS, normalizeDriverId, type AgentDriverId } from './agent-drivers/driver-capabilities.js';
+import { probePiModels } from './agent-drivers/pi/pi-models.js';
 import { effortLevels } from './agent-runtime/model-settings.js';
 import { WORKER_LAUNCH_OPTION_CATALOG } from './orchestration/worker-launch-catalog.js';
 import { OrchestrationError } from './orchestration/orchestration-types.js';
@@ -842,7 +843,7 @@ async function startApp() {
     }
   })();
   const mcpServerReady = () => existsSync(agentMcpServerPath);
-  const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
+  const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok', 'pi'] as const;
   // Same answer as settings and the launch menus: the CLI can start as a desktop process.
   const swarmAvailableClis = (): string[] => SWARM_CLIS.filter((cli) => localTools.get(cli).launch !== null);
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
@@ -935,6 +936,7 @@ async function startApp() {
   });
   const agentOverlaps = new FileOverlapTracker();
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
+  let rememberDriverModels: ((cliId: string, models: CodexModelOption[]) => void) | null = null;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
     storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
@@ -986,6 +988,7 @@ async function startApp() {
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
+    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
   });
@@ -1083,6 +1086,7 @@ async function startApp() {
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
     admission: agentAdmission,
     overlaps: agentOverlaps,
+    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
     history: subAgentTimelines,
     historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
@@ -1190,6 +1194,7 @@ async function startApp() {
       },
     },
     ...nativeDriverEntries({
+      runtimeDir: paths.agentRuntime,
       coordinatorMcp: (sessionId, options) => {
         if (options?.workstreamId) {
           const { command, args, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, options.workstreamId);
@@ -1279,6 +1284,11 @@ async function startApp() {
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
+  rememberDriverModels = (cliId, models) => {
+    if ((AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) {
+      agentSessions.rememberModels(cliId as AgentDriverId, models);
+    }
+  };
   stopPartialSessions = () => agentSessions.dispose();
   // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
   memoryTurnSince = (key) => {
@@ -1525,6 +1535,7 @@ async function startApp() {
   const codexCatalog = createCodexCatalog();
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
+  let piModelsProbe: Promise<CodexModelOption[]> | null = null;
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
@@ -1550,8 +1561,21 @@ async function startApp() {
         };
       }),
       models: async (provider) => {
-        // Codex lists its models without a conversation; the other CLIs' lists are the ones their last conversation reported.
-        if (provider === 'codex') await codexCatalog.listModels().then((models) => agentSessions.rememberModels('codex', models)).catch(() => {});
+        // Codex lists its models without a conversation; Pi probes offline before any session has reported its list.
+        if (provider === 'codex') {
+          await codexCatalog.listModels().then((models) => agentSessions.rememberModels('codex', models)).catch(() => {});
+        } else if (provider === 'pi' && agentSessions.providerModelList('pi').length === 0 && localTools.get('pi').launch !== null) {
+          piModelsProbe ??= probePiModels({
+            cwd: app.getPath('home'),
+            env: safeCliEnvOverlay(getCliEnv('pi')),
+          }).then((probed) => {
+            if (probed.length > 0 && agentSessions.providerModelList('pi').length === 0) {
+              agentSessions.rememberModels('pi', probed);
+            }
+            return probed;
+          }).catch(() => []).finally(() => { piModelsProbe = null; });
+          await piModelsProbe;
+        }
         const models = agentSessions.providerModelList(provider);
         const catalog = (WORKER_LAUNCH_OPTION_CATALOG as Partial<Record<string, { seedModels: readonly string[] }>>)[provider];
         return { models, suggestions: models.length ? [] : [...(catalog?.seedModels ?? [])], efforts: effortLevels(provider, null, []) };
