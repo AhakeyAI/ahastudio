@@ -74,7 +74,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked\./,
     /1\. Delegate to a standalone task-agent \(the default\):.*multi-file codebase audits.*producing a new shared report document \(SpaceDoc\).*belong in Tier 1, not Tier 3 \("reading a few files"\)/,
     /Link shared docs in chat as \[path\]\(document:\/\/path\)/,
-    /2\. Nested team \(Swarm\):/,
+    /2\. Nested team \(Swarm\):.*do the people doing this need to discuss with each other\?/,
     /3\. Do it yourself \(narrow exception only\):/,
     /Fire and return/,
     /Silent execution/,
@@ -88,6 +88,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   ]) {
     assert.match(prompt, needle);
   }
+  assert.doesNotMatch(prompt, /4\+ parallel slices/, 'the number of pieces never decides for a Swarm');
 
   // Tier ordering regression: Delegate First must lead; direct handling is the narrow #3 exception.
   const idxDelegate = prompt.indexOf('1. Delegate to a standalone task-agent (the default):');

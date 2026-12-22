@@ -116,7 +116,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     capability clamping, 3-shell custom-arg conflict guard), `permission-policy.ts`
     (worktree-confined read-only command whitelist, `confinedWriteProblem` for allowlisted file
     edits, unattended guidance, secret-redacted audit summaries),
-    `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `swarmAutoCleanup`,
+    `worker-worktree-placement.ts`, `orchestration-settings.ts` (`swarmAutoTeam`, `workstreamAutoTeam`, `swarmAutoCleanup`,
     `autoMemoryEnabled`, `memoryTidyUp`, scheduling caps; the retired `brain*` switches are read and
     dropped), `orchestration-types.ts`.
   - Companion headless kernels also live in `electron/agent-drivers/` (Claude, ACP, Pi drivers,
@@ -196,6 +196,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   verification, blind review, or retired v1 publish pipeline; managed Git delivery follows the five-tool
   boundary above. Clean worktrees are removed on member kill/cleanup only when the unified proof passes;
   dirty or unmerged work survives unless the person forces removal.
+  - Workstream or Swarm: a Swarm serves one task whose members must discuss with each other while they work; everything
+    else is one task-agent per task, however many. The Orchestrator rules, the `StartTaskSwarm` description, UI copy and the
+    eval's Swarm scenarios state this same rule. `workstreamAutoTeam` (default on) lets Orchestrators start Swarms on their own.
   - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
     conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
     `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and

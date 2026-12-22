@@ -17,7 +17,7 @@ import {
 import { headCap, paginateTranscript, tailCap, TRANSCRIPT_MAX_BYTES } from '../dist-electron/workstream/workstream-transcript.js';
 import { isInsideRoot } from '../dist-electron/workstream/workstream-service.js';
 import { SETUP_NOTES_MAX_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
-import { normalizeOrchestrationSettings, plainConversationAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
+import { normalizeOrchestrationSettings, plainConversationAutoTeam, workstreamAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
 import { makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor, WS_MCP_SERVER } from './helpers/workstream-harness.mjs';
 
 const question = (header = '方案') => ({
@@ -481,7 +481,11 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: false }), false);
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: true }), true);
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
-  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
+  // Saved before the split, `false` had also switched Workstream auto-teaming off; it still does.
+  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { workstreamAutoTeam: false });
+  assert.equal(workstreamAutoTeam(undefined), true);
+  assert.equal(workstreamAutoTeam({}), true);
+  assert.equal(workstreamAutoTeam({ workstreamAutoTeam: false }), false);
   assert.deepEqual(normalizeOrchestrationSettings({}), {});
   // Project Brain's retired switches are read without error and dropped.
   assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), {});
