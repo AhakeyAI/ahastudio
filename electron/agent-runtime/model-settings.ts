@@ -6,8 +6,15 @@ import { resolveWorkerLaunchConfig, WORKER_LAUNCH_OPTION_CATALOG } from '../orch
  * The person's choice of CLI (harness), model and reasoning effort per role. Pure rules shared by
  * the settings validators, the Orchestrator, SpawnAgent / HandoffAgent and Swarm `add`.
  */
-export const AGENT_MODEL_ROLES = ['coordinator', 'task', 'swarm'] as const;
+export const TASK_KINDS = ['research', 'review', 'test', 'integration'] as const;
+/** What a task agent mainly does; anything else is a plain task agent. */
+export type TaskKind = (typeof TASK_KINDS)[number];
+export const TASK_KIND_LABELS: Record<TaskKind, string> = { research: '调研与规划', review: '审查', test: '测试', integration: '整合冲突' };
+/** `task:<kind>` narrows the task agents' setting to one kind of work. */
+export const AGENT_MODEL_ROLES = ['coordinator', 'task', 'task:research', 'task:review', 'task:test', 'task:integration', 'swarm'] as const;
 export type AgentModelRole = (typeof AGENT_MODEL_ROLES)[number];
+export type TaskModelRole = 'task' | `task:${TaskKind}`;
+export const taskModelRole = (kind: TaskKind | null): TaskModelRole => (kind ? `task:${kind}` : 'task');
 /** `fixed`: the coordinator cannot change it. `default`: used for whatever the coordinator left out. */
 export type AgentModelMode = 'fixed' | 'default';
 
@@ -31,7 +38,7 @@ export type AgentModelSource = 'workstream' | 'global' | 'none';
 export interface EffectiveAgentModel {
   setting: AgentModelSetting | null;
   source: AgentModelSource;
-  /** Swarm members without their own choice use the task agents' one. */
+  /** Swarm members and kinds of task agents without their own choice use the task agents' one. */
   followsTask: boolean;
 }
 
@@ -126,10 +133,20 @@ export function normalizeAgentModelSettings(raw: unknown): AgentModelSettings | 
   return Object.keys(out).length ? out : undefined;
 }
 
-/** The Workstream's own choice first, then the global one. */
+/**
+ * The Workstream's own choice first, then the global one. For a kind of task agent the closer scope
+ * wins as a whole: a Workstream's task agent setting beats a global setting for that kind.
+ */
 export function effectiveAgentModel(
   role: AgentModelRole, override: AgentModelSettings | null | undefined, global: AgentModelSettings | null | undefined,
 ): EffectiveAgentModel {
+  if (role.startsWith('task:')) {
+    for (const [settings, source] of [[override, 'workstream'], [global, 'global']] as const) {
+      const setting = settings?.[role] ?? settings?.task;
+      if (setting) return { setting: setting.cliId ? setting : null, source, followsTask: !settings?.[role] };
+    }
+    return { setting: null, source: 'none', followsTask: true };
+  }
   const own = override?.[role];
   const setting = own ?? global?.[role] ?? null;
   if (role === 'swarm' && (!setting || setting.follow)) {

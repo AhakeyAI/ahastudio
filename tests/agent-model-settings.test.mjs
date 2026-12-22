@@ -91,6 +91,21 @@ test('effective: Workstream override, then global; Swarm members follow task age
   assert.equal(effectiveAgentModel('swarm', { swarm: AUTO }, global).setting, null);
 });
 
+test('effective: a kind of task agent uses its own setting, and the closer scope wins as a whole', () => {
+  const global = { task: set('codex'), 'task:review': set('claude', 'opus') };
+  const pick = (override, role = 'task:review') => {
+    const { setting, source, followsTask } = effectiveAgentModel(role, override, global);
+    return [setting?.cliId ?? null, source, followsTask];
+  };
+  assert.deepEqual(pick({}), ['claude', 'global', false]);
+  assert.deepEqual(pick({}, 'task:test'), ['codex', 'global', true]);
+  assert.deepEqual(pick({ task: set('grok') }), ['grok', 'workstream', true], 'the Workstream\'s task setting beats a global kind');
+  assert.deepEqual(pick({ task: set('grok'), 'task:review': AUTO }), [null, 'workstream', false]);
+  assert.deepEqual(effectiveAgentModel('task:test', {}, {}), { setting: null, source: 'none', followsTask: true });
+  assert.equal(effectiveAgentModel('task', { 'task:review': set('grok') }, global).setting.cliId, 'codex', 'a kind never changes the others');
+  assert.equal(effectiveAgentModel('swarm', { 'task:review': set('grok') }, global).setting.cliId, 'codex');
+});
+
 test('parser: strict on roles, CLIs, model ids and unknown fields; stored junk is dropped role by role', () => {
   const bad = (role, value) => assert.equal(parseAgentModelSetting(role, value).ok, false, JSON.stringify(value));
   bad('coordinator', AUTO);
@@ -114,6 +129,8 @@ test('global settings patch: per role, null removes, invalid roles and values ar
   assert.deepEqual(buildOrchestrationSettingsUpdate({ agentModels: { task: null } }, second.settings).settings.agentModels, { swarm: FOLLOW });
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { task: null } }, first.settings).settings.agentModels, undefined);
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { boss: set('codex') } }, {}).ok, false);
+  assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { 'task:boss': set('codex') } }, {}).ok, false);
+  assert.deepEqual(buildOrchestrationSettingsUpdate({ agentModels: { 'task:review': set('claude') } }, second.settings).settings.agentModels['task:review'], set('claude'));
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { coordinator: AUTO } }, {}).ok, false);
 });
 
@@ -204,6 +221,23 @@ test('overrides are per Workstream and survive a restart in app-state.db', async
   await after.set('ws_a', 'task', null);
   await after.set('ws_a', 'coordinator', null);
   assert.deepEqual(await profile.appState.readAgentModels(), []);
+});
+
+test('the kind of an agent survives a restart next to the settings and goes with the Workstream', async () => {
+  const storage = memoryStorage();
+  const { models } = makeModels({}, storage);
+  await models.noteKind('ws', 'wsa_1', 'review');
+  await models.set('ws', 'task:review', set('claude'));
+  await models.set('ws', 'task:review', null);
+  assert.deepEqual(storage.rows.get('ws'), { agentKinds: { wsa_1: 'review' } }, 'removing the last setting keeps the kinds');
+  await models.set('ws', 'task:review', set('claude'));
+  const { models: again } = makeModels({}, storage);
+  await again.load();
+  assert.equal(again.kindOf('ws', 'wsa_1'), 'review');
+  assert.equal(again.kindOf('ws', 'wsa_2'), null);
+  assert.deepEqual(again.override('ws'), { 'task:review': set('claude') });
+  await again.forget('ws');
+  assert.equal(storage.rows.has('ws'), false);
 });
 
 test('a failed write leaves the setting as it was', async () => {
@@ -306,6 +340,32 @@ test('SpawnAgent during a usage limit: a fallback that cannot enforce read-only 
   await settled(rt, ['reader', 'writer']);
 });
 
+test('SpawnAgent kind: picks that kind\'s setting, shows it on the board and keeps to it on a handoff', async (t) => {
+  const rt = await runtime(t);
+  await rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5'));
+  await rt.service.setAgentModel(rt.ws.id, 'task:review', set('claude', 'opus', 'high'));
+  await rt.service.setAgentModel(rt.ws.id, 'task:research', AUTO);
+  const spawn = (handle, args = {}) => rt.service.spawnAgent(rt.orch, { handle, brief: 'go', readOnly: true, ...args });
+  const review = await spawn('rev', { kind: 'review', cli: 'codex' });
+  assert.deepEqual([review.kind, review.cliId, review.model, review.effort], ['review', 'claude', 'opus', 'high']);
+  assert.match(review.modelNotes[0], /已忽略 cli=codex/);
+  for (const [handle, args] of [['plain', {}], ['other', { kind: 'other' }], ['tester', { kind: 'test' }]]) {
+    assert.equal((await spawn(handle, args)).cliId, 'codex', `${handle} uses the task agents' setting`);
+  }
+  assert.equal((await spawn('look', { kind: 'research', cli: 'claude' })).cliId, 'claude', 'left to the coordinator');
+  await assert.rejects(spawn('bad', { kind: 'paint' }), /未知的任务类型/);
+  assert.equal(rt.byHandle('bad'), undefined);
+  const board = JSON.stringify(rt.store.listBoardEvents(rt.ws.id));
+  assert.match(board, /派发 @rev（审查，claude，/);
+  assert.match(board, /派发 @plain（codex，/);
+
+  await settled(rt, ['rev', 'plain', 'other', 'tester', 'look']);
+  const handoff = (sessionId, targetCli) => rt.service.handoffAgent(rt.orch, { sessionId, targetCli, autoStart: false });
+  await assert.rejects(handoff('rev', 'codex'), (error) => error.data?.reason === 'agent_model_fixed');
+  await assert.rejects(handoff('plain', 'claude'), (error) => error.data?.reason === 'agent_model_fixed');
+  assert.equal((await handoff('look', 'codex')).toCli, 'codex', 'research is not fixed');
+});
+
 test('HandoffAgent: the coordinator cannot leave a fixed CLI, the person still can', async (t) => {
   const rt = await runtime(t);
   await rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5'));
@@ -379,6 +439,10 @@ test('guidance: silent when unset, names fixed and default roles otherwise', asy
   assert.doesNotMatch(models.guidance('ws'), /usage limit/);
   await models.set('ws', 'task', withBackup(set('codex', 'gpt-5.5'), 'claude', 'opus'));
   assert.match(models.guidance('ws'), /while codex is out of quota .* claude · opus/);
+  assert.doesNotMatch(models.guidance('ws'), /kind=/);
+  await models.set('ws', 'task:review', set('claude', 'opus'));
+  await models.set('ws', 'task:research', AUTO);
+  assert.match(models.guidance('ws'), /Other task agents: fixed to codex[\s\S]*kind="research": .*yours to choose[\s\S]*kind="review": fixed to claude · opus/);
 });
 
 test('IPC: strict payloads, main window only, reads and writes one Workstream', async (t) => {
@@ -403,6 +467,7 @@ test('IPC: strict payloads, main window only, reads and writes one Workstream', 
   assert.equal(saved.ok, true, saved.error);
   assert.deepEqual(saved.agentModels.override, { task: setting });
   assert.equal(saved.agentModels.effective.swarm.followsTask, true);
+  assert.equal(saved.agentModels.effective['task:review'].followsTask, true);
   assert.deepEqual(saved.agentModels.orchestrator, { cliId: 'codex', sessionId: 'agent-session-orch' });
   const spare = withBackup(setting, 'claude', 'opus');
   assert.deepEqual((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting: spare })).agentModels.override, { task: spare });
@@ -626,6 +691,26 @@ test('renderer: drafts, summaries and rows', async (t) => {
   assert.deepEqual(m.draftEfforts(harness, { models: [], suggestions: [], efforts: ['high'] }, ''), []);
   assert.deepEqual(m.draftEfforts({ ...harness, efforts: true }, { models: CODEX, suggestions: [], efforts: ['max'] }, 'gpt-5.5-mini'), ['low']);
   assert.deepEqual(m.draftEfforts({ ...harness, efforts: true }, { models: CODEX, suggestions: [], efforts: ['max'] }, 'mine'), ['max']);
+
+  for (const scope of ['workstream', 'global']) {
+    for (const setting of [null, AUTO, spare]) assert.deepEqual(m.settingFromDraft('task:review', m.draftFromSetting('task:review', scope, setting)), setting);
+  }
+  assert.equal(m.roleName('task:review'), 'Task agent（审查）');
+  const grok = { id: 'grok', coordinatorProblem: null, agentProblem: null, efforts: true, readOnly: false };
+  assert.match(m.readOnlyWarning('task:review', grok, false), /不能强制只读/);
+  assert.equal(m.readOnlyWarning('task:test', grok, false), null);
+  assert.equal(m.readOnlyWarning('task:review', { ...grok, readOnly: true }, false), null);
+  const kindView = (override, global) => ({
+    override, global, orchestrator: { cliId: 'codex', sessionId: null },
+    effective: Object.fromEntries(m.AGENT_MODEL_ROLES.map((role) => [role, effectiveAgentModel(role, override, global)])),
+  });
+  const review = (override, global) => m.workstreamKindRows(kindView(override, global))[1];
+  assert.deepEqual([review({}, {}).value, review({}, {}).origin], ['跟随 Task agent（由协调者决定）', '跟随']);
+  assert.deepEqual([review({}, { 'task:review': set('claude') }).value, review({}, { 'task:review': set('claude') }).origin], ['Claude Code · 默认模型', '继承全局']);
+  assert.match(review({ task: set('codex') }, { 'task:review': set('claude') }).note, /全局默认里这一类是「Claude Code · 默认模型」.*不生效/);
+  assert.equal(review({ task: set('codex'), 'task:review': spare }, {}).origin, '本 Workstream');
+  assert.equal(m.workstreamModelRows(kindView({ 'task:review': spare }, {})).length, 3);
+  assert.deepEqual(m.globalKindRows({ task: set('codex'), 'task:test': AUTO }).map((row) => row.value), ['跟随 Task agent（Codex · 默认模型）', '跟随 Task agent（Codex · 默认模型）', '由协调者决定', '跟随 Task agent（Codex · 默认模型）']);
 
   const none = { setting: null, source: 'none', followsTask: false };
   const rows = m.workstreamModelRows({

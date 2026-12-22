@@ -211,7 +211,7 @@ export class StandInHost {
       if (task.status === 'todo') task.status = 'in_progress';
     }
     return {
-      agentId: agent.id, handle, role: agent.role, status: agent.status, cliId: agent.cliId, policy: readOnly ? 'read-only' : 'workspace-write',
+      agentId: agent.id, handle, role: agent.role, kind: str(args.kind) ?? 'other', status: agent.status, cliId: agent.cliId, policy: readOnly ? 'read-only' : 'workspace-write',
       readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
       note: '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
     };

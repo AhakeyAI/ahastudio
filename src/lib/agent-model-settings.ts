@@ -5,13 +5,31 @@ import type {
 import { effortLabel } from './composer-tokens';
 import { DRIVER_LABELS } from './session-capabilities';
 
-export const AGENT_MODEL_ROLES: readonly AgentModelRole[] = ['coordinator', 'task', 'swarm'];
+/** The roles shown as rows and tabs; the kinds belong to `task`. */
+export const MAIN_ROLES = ['coordinator', 'task', 'swarm'] as const satisfies readonly AgentModelRole[];
+export type MainRole = (typeof MAIN_ROLES)[number];
+export const TASK_KIND_ROLES = ['task:research', 'task:review', 'task:test', 'task:integration'] as const satisfies readonly AgentModelRole[];
+export const AGENT_MODEL_ROLES: readonly AgentModelRole[] = [...MAIN_ROLES, ...TASK_KIND_ROLES];
+
+export const isKindRole = (role: AgentModelRole): boolean => role.startsWith('task:');
+export const mainRole = (role: AgentModelRole): MainRole => (isKindRole(role) ? 'task' : role as MainRole);
 
 export const ROLE_META: Record<AgentModelRole, { label: string; description: string }> = {
   coordinator: { label: '协调者', description: '和你对话、拆分并分派任务的 Agent。' },
   task: { label: 'Task agent', description: '协调者为每个任务派出的 Agent。' },
   swarm: { label: 'Swarm 成员', description: '嵌套 Swarm 里的成员。' },
+  'task:research': { label: '调研与规划', description: '读代码、查原因、审计现有代码、出方案，不改代码。' },
+  'task:review': { label: '审查', description: '检查别人已经做的改动。' },
+  'task:test': { label: '测试', description: '主要写测试、跑测试或复现问题。' },
+  'task:integration': { label: '整合冲突', description: '解决合并冲突的临时 Agent，由应用自动识别。' },
 };
+
+/** A role's name on its own, outside the task agents' list. */
+export const roleName = (role: AgentModelRole): string => (isKindRole(role) ? `Task agent（${ROLE_META[role].label}）` : ROLE_META[role].label);
+
+/** Every role's own stored choice, null while it inherits. */
+export const storedSettings = (settings: AgentModelSettings): Record<AgentModelRole, AgentModelSetting | null> =>
+  Object.fromEntries(AGENT_MODEL_ROLES.map((role) => [role, settings[role] ?? null])) as Record<AgentModelRole, AgentModelSetting | null>;
 
 /** Whose settings are edited: one Workstream's own, or the global defaults. */
 export type ModelScope = 'workstream' | 'global';
@@ -42,6 +60,7 @@ export const cliLabel = (id: string): string => DRIVER_LABELS[id as AgentDriverI
 export function sourceOptions(role: AgentModelRole, scope: ModelScope): { value: DraftSource; label: string }[] {
   const custom = { value: 'custom' as const, label: '指定配置' };
   const auto = { value: 'auto' as const, label: '由协调者决定' };
+  if (isKindRole(role)) return [{ value: 'inherit', label: '不单独设置' }, auto, custom];
   if (scope === 'global') {
     if (role === 'coordinator') return [{ value: 'inherit', label: '不指定' }, custom];
     if (role === 'task') return [{ value: 'inherit', label: '由协调者决定' }, custom];
@@ -104,6 +123,13 @@ export function draftEfforts(harness: AgentHarness | null, provider: ProviderMod
   return listed ? listed.efforts.map((entry) => entry.value) : provider.efforts;
 }
 
+/** Research and review agents are usually started read-only, which some CLIs cannot enforce. */
+export function readOnlyWarning(role: AgentModelRole, harness: AgentHarness | null, fallback: boolean): string | null {
+  if ((role !== 'task:research' && role !== 'task:review') || !harness || harness.agentProblem || harness.readOnly) return null;
+  const name = cliLabel(harness.id);
+  return `${name} 不能强制只读，而这类 Agent 通常以只读方式派发。${fallback ? '只读的 Agent 不会用到这个备用。' : `派发只读的 Agent 时 ${name} 会报错，建议选 Codex 或 Claude Code。`}`;
+}
+
 /** The first reason a draft cannot be saved, or null. */
 export function draftProblem(role: AgentModelRole, draft: AgentModelDraft, harnesses: readonly AgentHarness[]): string | null {
   if (draft.source !== 'custom') return null;
@@ -154,7 +180,7 @@ const modeLabel = (setting: AgentModelSetting | null) => (setting?.cliId ? (sett
 
 /** The rows of a Workstream's settings tab, from what really applies there. */
 export function workstreamModelRows(view: WorkstreamAgentModelsView): AgentModelRow[] {
-  return AGENT_MODEL_ROLES.map((role) => {
+  return MAIN_ROLES.map((role) => {
     const { setting, source, followsTask } = view.effective[role];
     const overridden = Boolean(view.override[role]);
     const origin = overridden ? ORIGIN_LABELS.workstream : view.global[role] || source === 'global' ? ORIGIN_LABELS.global : ORIGIN_LABELS.none;
@@ -179,6 +205,44 @@ export function workstreamModelRows(view: WorkstreamAgentModelsView): AgentModel
   });
 }
 
+const followValue = (setting: AgentModelSetting | null) => `跟随 Task agent（${setting?.cliId ? modelSummary(setting) : '由协调者决定'}）`;
+
+/** The rows of the task agents' kinds in a Workstream. */
+export function workstreamKindRows(view: WorkstreamAgentModelsView): AgentModelRow[] {
+  return TASK_KIND_ROLES.map((role) => {
+    const { setting, followsTask } = view.effective[role];
+    const overridden = Boolean(view.override[role]);
+    const shadowed = !overridden && view.override.task ? view.global[role] : null;
+    return {
+      role,
+      label: ROLE_META[role].label,
+      overridden,
+      origin: overridden ? ORIGIN_LABELS.workstream : followsTask ? '跟随' : ORIGIN_LABELS.global,
+      cliId: setting?.cliId ?? null,
+      value: followsTask ? followValue(setting) : setting ? modelSummary(setting) : '由协调者决定',
+      mode: modeLabel(setting),
+      note: shadowed ? `全局默认里这一类是「${modelSummary(shadowed)}」，但当前 Workstream 单独设置了 Task agent，所以在这里不生效。`
+        : followsTask ? null : fallbackNote(setting),
+    };
+  });
+}
+
+export function globalKindRows(settings: AgentModelSettings): AgentModelRow[] {
+  return TASK_KIND_ROLES.map((role) => {
+    const setting = settings[role] ?? null;
+    return {
+      role,
+      label: ROLE_META[role].label,
+      overridden: false,
+      origin: setting ? '已设置' : '跟随',
+      cliId: (setting ?? settings.task)?.cliId ?? null,
+      value: setting ? modelSummary(setting) : followValue(settings.task ?? null),
+      mode: modeLabel(setting ?? settings.task ?? null),
+      note: fallbackNote(setting),
+    };
+  });
+}
+
 /**
  * One role's global choice as the card shows and edits it. The default orchestrator CLI itself is a
  * launcher preference (`defaultOrchestratorCli`), so the stored model only counts for that CLI.
@@ -190,7 +254,7 @@ export function globalSetting(settings: AgentModelSettings, role: AgentModelRole
 }
 
 export function globalModelRows(settings: AgentModelSettings, defaultCoordinatorCli: string | null): AgentModelRow[] {
-  return AGENT_MODEL_ROLES.map((role) => {
+  return MAIN_ROLES.map((role) => {
     const setting = globalSetting(settings, role, defaultCoordinatorCli);
     const follows = role === 'swarm' && (!setting || Boolean(setting.follow));
     const unset = role === 'coordinator' ? '自动选择可用的 CLI' : '由协调者决定';

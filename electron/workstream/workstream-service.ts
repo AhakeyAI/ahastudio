@@ -47,7 +47,7 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
-import type { AgentModelRole, ResolvedAgentModel } from '../agent-runtime/model-settings.js';
+import { TASK_KIND_LABELS, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
 import type { WorkstreamAgentModels } from './workstream-agent-models.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
@@ -190,6 +190,15 @@ function str(value: unknown): string | undefined {
 /** What a new agent actually runs on, and which of the coordinator's values were not used. */
 function agentModelResult(agent: WorkstreamAgent, chosen: ResolvedAgentModel): Record<string, unknown> {
   return { cliId: agent.cliId, model: agent.model, effort: agent.effort, ...(chosen.notes.length ? { modelNotes: chosen.notes } : {}) };
+}
+
+/** The kind of work the coordinator named; the host knows an integration agent itself. */
+function spawnKind(args: Record<string, unknown>): TaskKind | null {
+  if (args.integration === true) return 'integration';
+  const kind = str(args.kind)?.toLowerCase();
+  if (!kind || kind === 'other') return null;
+  if (kind === 'research' || kind === 'review' || kind === 'test') return kind;
+  throw new WorkstreamError('invalid_argument', `未知的任务类型：${kind}（可用：research、review、test、other）。`);
 }
 
 const fallbackMark = (chosen: ResolvedAgentModel): string => (chosen.limitedCli ? `，${chosen.limitedCli} 因额度切换到备用` : '');
@@ -917,7 +926,7 @@ export class WorkstreamService {
   }
 
   /** The CLI, model and effort of a new task agent: the person's choices, then the coordinator's. */
-  private chooseTaskModel(ws: Workstream, args: Record<string, unknown>): ResolvedAgentModel {
+  private chooseTaskModel(ws: Workstream, args: Record<string, unknown>, kind: TaskKind | null): ResolvedAgentModel {
     const request = { cliId: str(args.cli), model: str(args.model), effort: str(args.effort) };
     const fallback = this.deps.availableClis?.()[0] ?? 'codex';
     const readOnly = args.readOnly === true || args.role === 'listener' || args.policyCap === 'read-only';
@@ -929,7 +938,7 @@ export class WorkstreamService {
         return error instanceof Error ? error.message : String(error);
       }
     };
-    return this.deps.agentModels?.resolve(ws.id, 'task', request, fallback, refuse)
+    return this.deps.agentModels?.resolve(ws.id, taskModelRole(kind), request, fallback, refuse)
       ?? { cliId: request.cliId ?? fallback, model: request.model ?? null, effort: request.effort ?? null, notes: [] };
   }
 
@@ -948,7 +957,8 @@ export class WorkstreamService {
     // Pre-check the task before any worktree exists: present, open, writable.
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
-    const chosen = this.chooseTaskModel(ws, args);
+    const kind = spawnKind(args);
+    const chosen = this.chooseTaskModel(ws, args, kind);
     const { cliId } = chosen;
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
@@ -985,7 +995,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${kind ? `${TASK_KIND_LABELS[kind]}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -996,9 +1006,13 @@ export class WorkstreamService {
     }
     const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
     await this.store.flushWorkstreamDurable(ws.id);
+    if (kind) {
+      await this.deps.agentModels?.noteKind(ws.id, agent.id, kind)
+        .catch((error: unknown) => console.warn('[workstream] the kind of a new agent was not stored:', error));
+    }
     if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
     return {
-      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, chosen), policy,
+      agentId: agent.id, handle: agent.handle, role: agent.role, kind: kind ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
       ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
       note: plan.worktree
@@ -1661,7 +1675,8 @@ export class WorkstreamService {
     const sameCli = targetCli === target.cliId;
     // The person hands off to whatever they pick; the Orchestrator stays within the person's choices.
     const chosen = caller.role === 'user' ? null
-      : this.deps.agentModels?.resolveHandoff(ws.id, { cliId: targetCli, model: str(args.model), effort: str(args.effort) }) ?? null;
+      : this.deps.agentModels?.resolveHandoff(ws.id, { cliId: targetCli, model: str(args.model), effort: str(args.effort) },
+        target.integrationId ? 'integration' : this.deps.agentModels.kindOf(ws.id, target.id)) ?? null;
     // A model or effort name of one CLI means nothing to another: cleared unless given again.
     const model = chosen?.model ?? (args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null);
     const effort = chosen?.effort ?? (args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null);

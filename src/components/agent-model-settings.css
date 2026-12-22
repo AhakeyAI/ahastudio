@@ -6,6 +6,14 @@
 .ams-rows { flex: none; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 .ams-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; width: 100%; padding: 10px 12px; border: 0; background: transparent; color: var(--ink-primary); font: inherit; font-size: var(--fs-dense); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
 .ams-row + .ams-row { border-top: 1px solid var(--border-subtle); }
+.ams-kinds-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 7px 12px; border: 0; border-top: 1px solid var(--border-subtle); background: transparent; color: var(--ink-muted); font: inherit; font-size: var(--fs-meta); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
+.ams-kinds-toggle:hover { background: var(--bg-hover-subtle); }
+.ams-kinds-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ams-kinds-toggle > svg { flex: none; transition: transform var(--dur-fast) var(--ease-standard); }
+.ams-kinds-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.ams-kinds-count { margin-left: auto; color: var(--ink-faint); }
+.ams-kinds + .ams-row, .ams-kinds > .ams-row { border-top: 1px solid var(--border-subtle); }
+.ams-row.is-kind { padding-left: 31px; }
 .ams-row:hover:not(:disabled) { background: var(--bg-hover-subtle); }
 .ams-row:disabled { cursor: default; }
 .ams-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }

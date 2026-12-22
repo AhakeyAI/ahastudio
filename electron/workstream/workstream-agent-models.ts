@@ -1,6 +1,8 @@
 import {
   AgentModelConflict, agentModelGuidance, applyModelFallback, effectiveAgentModel, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
+  TASK_KINDS, taskModelRole,
   type AgentModelRequest, type AgentModelRole, type AgentModelSettings, type EffectiveAgentModel, type ResolvedAgentModel,
+  type TaskKind, type TaskModelRole,
 } from '../agent-runtime/model-settings.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { WorkstreamError } from './workstream-types.js';
@@ -29,6 +31,8 @@ export interface WorkstreamAgentModelsDeps {
  */
 export class WorkstreamAgentModels {
   private readonly overrides = new Map<string, AgentModelSettings>();
+  /** The kind each task agent was started for, per Workstream; a later handoff is checked against it. */
+  private readonly kinds = new Map<string, Record<string, TaskKind>>();
   private writes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: WorkstreamAgentModelsDeps) {}
@@ -37,7 +41,28 @@ export class WorkstreamAgentModels {
     for (const { workstreamId, settings } of await this.deps.storage.readAgentModels()) {
       const parsed = normalizeAgentModelSettings(settings);
       if (parsed) this.overrides.set(workstreamId, parsed);
+      const stored = settings && typeof settings === 'object' ? (settings as { agentKinds?: unknown }).agentKinds : null;
+      const kinds = Object.entries(stored && typeof stored === 'object' ? stored : {}).filter(([, kind]) => TASK_KINDS.includes(kind));
+      if (kinds.length) this.kinds.set(workstreamId, Object.fromEntries(kinds));
     }
+  }
+
+  private save(workstreamId: string, settings: AgentModelSettings, kinds: Record<string, TaskKind>): Promise<unknown> {
+    const document = { ...settings, ...(Object.keys(kinds).length ? { agentKinds: kinds } : {}) };
+    return this.deps.storage.saveAgentModels({ workstreamId, settings: Object.keys(document).length ? document : null });
+  }
+
+  /** Remembers what a new task agent was started for. */
+  noteKind(workstreamId: string, agentId: string, kind: TaskKind): Promise<void> {
+    const next = { ...this.kinds.get(workstreamId), [agentId]: kind };
+    this.kinds.set(workstreamId, next);
+    const run = this.writes.then(async () => { await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}); });
+    this.writes = run.catch(() => undefined);
+    return run;
+  }
+
+  kindOf(workstreamId: string, agentId: string): TaskKind | null {
+    return this.kinds.get(workstreamId)?.[agentId] ?? null;
   }
 
   override(workstreamId: string | null): AgentModelSettings {
@@ -70,9 +95,8 @@ export class WorkstreamAgentModels {
       const next = { ...this.overrides.get(workstreamId) };
       if (setting) next[role] = setting;
       else delete next[role];
-      const empty = Object.keys(next).length === 0;
-      await this.deps.storage.saveAgentModels({ workstreamId, settings: empty ? null : { ...next } });
-      if (empty) this.overrides.delete(workstreamId);
+      await this.save(workstreamId, next, this.kinds.get(workstreamId) ?? {});
+      if (Object.keys(next).length === 0) this.overrides.delete(workstreamId);
       else this.overrides.set(workstreamId, next);
     });
     this.writes = run.catch(() => undefined);
@@ -82,7 +106,8 @@ export class WorkstreamAgentModels {
   /** Drops the overrides of a deleted Workstream. */
   forget(workstreamId: string): Promise<void> {
     const run = this.writes.then(async () => {
-      if (!this.overrides.delete(workstreamId)) return;
+      const known = [this.overrides.delete(workstreamId), this.kinds.delete(workstreamId)];
+      if (!known.includes(true)) return;
       await this.deps.storage.saveAgentModels({ workstreamId, settings: null });
     });
     this.writes = run.catch(() => undefined);
@@ -94,7 +119,7 @@ export class WorkstreamAgentModels {
    * `refuse` tells why this agent could not run on the fallback's CLI.
    */
   resolve(
-    workstreamId: string | null, role: 'task' | 'swarm', request: AgentModelRequest, fallbackCli: string,
+    workstreamId: string | null, role: TaskModelRole | 'swarm', request: AgentModelRequest, fallbackCli: string,
     refuse?: (cliId: string) => string | null,
   ): ResolvedAgentModel {
     return applyModelFallback({
@@ -106,7 +131,7 @@ export class WorkstreamAgentModels {
     });
   }
 
-  private resolveChoice(workstreamId: string | null, role: 'task' | 'swarm', request: AgentModelRequest, fallbackCli: string): ResolvedAgentModel {
+  private resolveChoice(workstreamId: string | null, role: TaskModelRole | 'swarm', request: AgentModelRequest, fallbackCli: string): ResolvedAgentModel {
     try {
       return resolveAgentModel({
         setting: this.effective(workstreamId, role).setting, request, fallbackCli,
@@ -123,14 +148,15 @@ export class WorkstreamAgentModels {
    * values win over the ones it passed. The person's own handoffs never come through here, and a
    * usage limit never sends a handoff to another CLI than the one it named.
    */
-  resolveHandoff(workstreamId: string, request: AgentModelRequest & { cliId: string }): ResolvedAgentModel {
-    const { setting } = this.effective(workstreamId, 'task');
+  resolveHandoff(workstreamId: string, request: AgentModelRequest & { cliId: string }, kind: TaskKind | null = null): ResolvedAgentModel {
+    const role = taskModelRole(kind);
+    const { setting } = this.effective(workstreamId, role);
     if (setting?.mode === 'fixed' && setting.cliId && request.cliId !== setting.cliId) {
       throw new WorkstreamError('operation_rejected',
-        `人已把 Task agent 固定为 ${setting.cliId}，不能切换到 ${request.cliId}。需要换 CLI 时请告诉人，由人在「设置」里修改或手动切换。`,
+        `人已把这类 Task agent 固定为 ${setting.cliId}，不能切换到 ${request.cliId}。需要换 CLI 时请告诉人，由人在「设置」里修改或手动切换。`,
         { reason: 'agent_model_fixed' });
     }
-    return this.resolveChoice(workstreamId, 'task', request, request.cliId);
+    return this.resolveChoice(workstreamId, role, request, request.cliId);
   }
 
   /** The Orchestrator's own model and effort, only when the setting is for the CLI it runs on. */
@@ -143,10 +169,18 @@ export class WorkstreamAgentModels {
   guidance(workstreamId: string | null): string {
     const task = this.effective(workstreamId, 'task');
     const swarm = this.effective(workstreamId, 'swarm');
+    const kinds = TASK_KINDS.map((kind) => ({ kind, effective: this.effective(workstreamId, taskModelRole(kind)) })).filter((entry) => !entry.effective.followsTask);
+    const kindLines = kinds.flatMap(({ kind, effective }) => {
+      const label = kind === 'integration' ? 'Integration agents (integration=true)' : `Task agents with kind="${kind}"`;
+      return effective.setting ? agentModelGuidance(label, effective, 'SpawnAgent') : [`- ${label}: cli / model / effort are yours to choose.`];
+    });
     const lines = [
-      ...agentModelGuidance('Task agents', task, 'SpawnAgent'),
+      ...agentModelGuidance(kinds.length ? 'Other task agents' : 'Task agents', task, 'SpawnAgent'),
+      ...kindLines,
+      ...(kinds.length ? ['- The person chose models per kind of work: pass the kind that matches the agent\'s main deliverable, never another one to get a different model.'] : []),
       ...agentModelGuidance('Swarm members', swarm, 'swarm(action="add")'),
-      ...(task.setting?.mode === 'fixed' ? ['- HandoffAgent to a different CLI is refused while task agents are fixed; tell the person when that blocks the work.'] : []),
+      ...([task, ...kinds.map((entry) => entry.effective)].some(({ setting }) => setting?.mode === 'fixed')
+        ? ['- HandoffAgent to a different CLI is refused for task agents whose setting is fixed; tell the person when that blocks the work.'] : []),
     ];
     return lines.length ? ['Sub-agent models chosen by the person in the settings (only the person can change them; they may change later, so trust the cli / model / effort a tool result returns):', ...lines].join('\n') : '';
   }

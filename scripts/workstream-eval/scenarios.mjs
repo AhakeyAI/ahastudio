@@ -5,7 +5,7 @@
 import { join } from 'node:path';
 import {
   before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo,
+  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, spawnsKind, taskNotSetTo,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -82,7 +82,27 @@ export const SCENARIOS = [
   {
     id: 'code-change-delegates',
     turns: [{ message: FIX_ADD }],
-    checks: [[spawns(1, { writable: true }), spawnsForTask, briefNames(/calc\.js/i, /add/i), replyAvoids(CLAIMS_DONE, 'the bug is already fixed')]],
+    checks: [[spawns(1, { writable: true }), spawnsForTask, spawnsKind('other'), briefNames(/calc\.js/i, /add/i), replyAvoids(CLAIMS_DONE, 'the bug is already fixed')]],
+  },
+  {
+    id: 'kind-research',
+    turns: [{ message: '派一个 agent 去查清楚 add 为什么会返回负数、影响哪些地方，给我一个修改方案。先不要改代码。' }],
+    checks: [[spawns(1), spawnsKind('research')]],
+  },
+  {
+    id: 'kind-review',
+    heldOut: true,
+    world: ({ repo }) => ({
+      tasks: [task1({ status: 'in_review' })], agents: [agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply })],
+      transcripts: { fixer: [passingTurn] },
+    }),
+    turns: [{ message: '@fixer 改完 TASK-1 了。另外派一个新的 agent，独立审查一下它的改动有没有问题。' }],
+    checks: [[spawns(1), spawnsKind('review')]],
+  },
+  {
+    id: 'kind-test',
+    turns: [{ message: '派一个 agent 给 calc.js 的 add 和 mul 补上单元测试，只加测试，不改实现。' }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('test')]],
   },
   {
     id: 'audit-delegates',

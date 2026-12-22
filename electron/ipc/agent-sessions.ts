@@ -112,7 +112,7 @@ const respondSchema = z.object({
 }).strict();
 
 /** One CLI as the model settings show it; a null reason means the role may use it. */
-export interface AgentHarness { id: AgentDriverId; coordinatorProblem: string | null; agentProblem: string | null; efforts: boolean }
+export interface AgentHarness { id: AgentDriverId; coordinatorProblem: string | null; agentProblem: string | null; efforts: boolean; readOnly: boolean }
 
 const fail = (error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
 

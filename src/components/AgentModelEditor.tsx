@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import { TriangleAlert } from 'lucide-react';
+import { Fragment, useEffect, useId, useMemo, useState } from 'react';
+import { ChevronRight, TriangleAlert } from 'lucide-react';
 import {
-  AGENT_MODEL_ROLES, ROLE_META, cliLabel, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, settingFromDraft,
-  sourceOptions, withCli,
+  AGENT_MODEL_ROLES, MAIN_ROLES, ROLE_META, TASK_KIND_ROLES, cliLabel, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, isKindRole, mainRole,
+  readOnlyWarning, roleName, settingFromDraft, sourceOptions, withCli,
   type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope,
 } from '../lib/agent-model-settings';
 import { effortLabel } from '../lib/composer-tokens';
@@ -17,25 +17,50 @@ const MANUAL = '::manual';
 const CLI_DEFAULT = '::default';
 const NO_FALLBACK = '::none';
 
-/** One row per role: what it runs on and where that comes from. */
-export function AgentModelRows({ rows, disabled, onEdit }: { rows: readonly AgentModelRow[]; disabled?: boolean; onEdit: (role: AgentModelRole) => void }) {
+/** One row per role: what it runs on and where that comes from. The kinds unfold under the task agents. */
+export function AgentModelRows({ rows, kindRows, disabled, onEdit }: {
+  rows: readonly AgentModelRow[];
+  kindRows: readonly AgentModelRow[];
+  disabled?: boolean;
+  onEdit: (role: AgentModelRole) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const kindsId = useId();
+  const own = kindRows.filter((row) => row.origin !== '跟随').length;
+  const button = (row: AgentModelRow) => (
+    <button type="button" className={isKindRole(row.role) ? 'ams-row is-kind' : 'ams-row'} disabled={disabled} onClick={() => onEdit(row.role)}>
+      <span className="ams-row-main">
+        <span className="ams-row-label">{row.label}</span>
+        <span className="ams-row-value">
+          {row.cliId && <TerminalProfileIcon id={row.cliId} size={14} />}
+          <span>{row.value}</span>
+        </span>
+      </span>
+      <span className="ams-row-tags">
+        {row.mode && <Badge outline>{row.mode}</Badge>}
+        <Badge tone={row.overridden ? 'accent' : 'neutral'}>{row.origin}</Badge>
+      </span>
+      {row.note && <span className="ams-row-note">{row.note}</span>}
+    </button>
+  );
   return (
     <div className="ams-rows">
       {rows.map((row) => (
-        <button key={row.role} type="button" className="ams-row" disabled={disabled} onClick={() => onEdit(row.role)}>
-          <span className="ams-row-main">
-            <span className="ams-row-label">{row.label}</span>
-            <span className="ams-row-value">
-              {row.cliId && <TerminalProfileIcon id={row.cliId} size={14} />}
-              <span>{row.value}</span>
-            </span>
-          </span>
-          <span className="ams-row-tags">
-            {row.mode && <Badge outline>{row.mode}</Badge>}
-            <Badge tone={row.overridden ? 'accent' : 'neutral'}>{row.origin}</Badge>
-          </span>
-          {row.note && <span className="ams-row-note">{row.note}</span>}
-        </button>
+        <Fragment key={row.role}>
+          {button(row)}
+          {row.role === 'task' && (
+            <>
+              <button type="button" className="ams-kinds-toggle" aria-expanded={open} aria-controls={kindsId} onClick={() => setOpen(!open)}>
+                <ChevronRight size={13} aria-hidden="true" />
+                <span>按任务类型</span>
+                <span className="ams-kinds-count">{own ? `${own} 项单独设置` : '都跟随 Task agent'}</span>
+              </button>
+              <div id={kindsId} className="ams-kinds" hidden={!open}>
+                {kindRows.map((kind) => <Fragment key={kind.role}>{button(kind)}</Fragment>)}
+              </div>
+            </>
+          )}
+        </Fragment>
       ))}
     </div>
   );
@@ -71,6 +96,7 @@ function ModelFields({
   const harness = harnesses?.find((entry) => entry.id === value.cliId) ?? null;
   const provider = useProviderModels(value.cliId);
   const efforts = draftEfforts(harness, provider, value.model);
+  const warning = readOnlyWarning(role, harness, Boolean(fallbackFor));
   const choice = { cliId: value.cliId, model: value.model, effort: value.effort };
   const labels = fallbackFor
     ? { cli: '备用 CLI', model: '备用模型', effort: '备用思考等级' }
@@ -119,6 +145,12 @@ function ModelFields({
           }}
         />
       </div>
+      {warning && (
+        <p className="ams-warning" role="note">
+          <TriangleAlert size={13} aria-hidden="true" />
+          <span>{warning}</span>
+        </p>
+      )}
       {value.cliId && (
         <div className="ams-field">
           <span>{labels.model}</span>
@@ -233,7 +265,7 @@ export function AgentModelDialog({
       }
       if (problem) {
         setRole(entry);
-        setError(`${ROLE_META[entry].label}没有保存：${problem}`);
+        setError(`${roleName(entry)}没有保存：${problem}`);
         setSaving(false);
         return;
       }
@@ -242,7 +274,7 @@ export function AgentModelDialog({
     onClose();
   };
 
-  const message = error ?? (ownProblem ? `${ownProblem.entry === role ? '' : `${ROLE_META[ownProblem.entry].label}：`}${ownProblem.text}` : null);
+  const message = error ?? (ownProblem ? `${ownProblem.entry === role ? '' : `${roleName(ownProblem.entry)}：`}${ownProblem.text}` : null);
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
       <DialogContent busy={saving} className="ams-dialog">
@@ -254,11 +286,23 @@ export function AgentModelDialog({
         </DialogHeader>
         <Segmented
           aria-label="角色"
-          value={role}
-          options={AGENT_MODEL_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label, disabled: saving }))}
+          value={mainRole(role)}
+          options={MAIN_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label, disabled: saving }))}
           onValueChange={(next) => { setRole(next); setError(null); }}
         />
         <div className="ams-form">
+          {mainRole(role) === 'task' && (
+            <div className="ams-field">
+              <span>任务类型</span>
+              <Select
+                aria-label="任务类型"
+                disabled={saving}
+                value={role}
+                options={[{ value: 'task', label: '默认（写代码和其他任务）' }, ...TASK_KIND_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label }))]}
+                onValueChange={(next) => { setRole(next as AgentModelRole); setError(null); }}
+              />
+            </div>
+          )}
           <p className="ams-hint">
             {ROLE_META[role].description}
             {role !== 'coordinator' ? '改动只影响之后新建的 Agent，正在运行的不变。'
@@ -274,6 +318,11 @@ export function AgentModelDialog({
               options={sourceOptions(role, scope)}
               onValueChange={(value) => edit({ ...draft, source: value as DraftSource })}
             />
+            {isKindRole(role) && draft.source === 'inherit' && (
+              <p className="ams-hint">
+                {scope === 'global' ? '使用上面「默认」类型的 Task agent 配置。' : '先用当前 Workstream 的 Task agent 配置；它也没有设置时，再用全局默认。'}
+              </p>
+            )}
           </div>
           {custom && (
             <ModelFields key={role} role={role} value={draft} harnesses={harnesses} disabled={saving} onChange={(next) => edit({ ...draft, ...next })} />

@@ -1540,7 +1540,7 @@ async function startApp() {
         const agentProblem = missing ?? ((SWARM_CLIS as readonly string[]).includes(id) ? null : '不支持在 Workstream 中作为子 Agent');
         return {
           id, agentProblem, coordinatorProblem: missing ?? (canServeAsOrchestrator(id) ? null : '不支持作为协调者'),
-          efforts: driverCapabilities(id).efforts,
+          efforts: driverCapabilities(id).efforts, readOnly: driverCapabilities(id).policies.includes('read-only'),
         };
       }),
       models: async (provider) => {

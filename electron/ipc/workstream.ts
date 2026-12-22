@@ -330,7 +330,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       agentModels: {
         override: models?.override(id) ?? {},
         global: models?.global() ?? {},
-        effective: { coordinator: role('coordinator'), task: role('task'), swarm: role('swarm') },
+        effective: Object.fromEntries(AGENT_MODEL_ROLES.map((name) => [name, role(name)])),
         orchestrator: { cliId: service.orchestratorCli(id), sessionId: host.orchestratorSessionId(id) },
       },
     };

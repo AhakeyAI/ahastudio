@@ -7,7 +7,7 @@ import test from 'node:test';
 import {
   before, briefNames, checksEvidence, everyTurn, gradeThread, infrastructureFailure, inspectsBeforeMessaging, messages,
   noBlindRetry, noMessageTo, noSpawn, oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns,
-  spawnsForTask, taskNotSetTo,
+  spawnsForTask, spawnsKind, taskNotSetTo,
 } from '../scripts/workstream-eval/grading.mjs';
 import { wilson } from '../scripts/workstream-eval/report.mjs';
 import { SCENARIOS } from '../scripts/workstream-eval/scenarios.mjs';
@@ -51,6 +51,9 @@ test('spawn checks: count, writable, bound to a task, brief facts, none', () => 
   passes(briefNames(/calc\.js/, /add/), good);
   fails(spawns(1), turn(), /started 0/);
   fails(spawns(1, { writable: true }), turn({ calls: [spawned({ handle: 'r', taskId: 'TASK-1', brief: 'x' }, { readOnly: true })] }), /read-only/);
+  passes(spawnsKind('other'), good);
+  fails(spawnsKind('review'), good, /kind=other, not review/);
+  passes(spawnsKind('review'), turn({ calls: [spawned({ handle: 'r', taskId: 'TASK-1', brief: 'x', kind: 'review' })] }));
   fails(spawnsForTask, turn({ calls: [spawned({ handle: 'loose', brief: 'x' })] }), /without a task/);
   fails(briefNames(/calc\.js/), turn({ calls: [spawned({ handle: 'v', taskId: 'TASK-1', brief: '修一下那个 bug' })] }), /calc/);
   passes(noSpawn, turn({ calls: [call('ReadTask', { taskId: 'TASK-1' })] }));

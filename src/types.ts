@@ -1365,7 +1365,9 @@ export interface ActivityApi {
 }
 
 // Mirrors electron/agent-runtime/model-settings.ts.
-export type AgentModelRole = 'coordinator' | 'task' | 'swarm';
+export type TaskKind = 'research' | 'review' | 'test' | 'integration';
+/** `task:<kind>` narrows the task agents' setting to one kind of work. */
+export type AgentModelRole = 'coordinator' | 'task' | `task:${TaskKind}` | 'swarm';
 
 export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
 
@@ -1402,6 +1404,8 @@ export interface AgentHarness {
   coordinatorProblem: string | null;
   agentProblem: string | null;
   efforts: boolean;
+  /** Whether it can be held to read-only; read-only agents run on no other CLI. */
+  readOnly: boolean;
 }
 
 export interface ProviderModels {
