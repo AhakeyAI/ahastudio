@@ -504,7 +504,8 @@ export const TurnView = memo(function TurnView({
   return (
     <section className={`asv-turn is-${turn.status}`} aria-label={`第 ${turn.generation} 轮`} style={minHeight ? { minHeight } : undefined}>
       {turn.freshContext && <FreshSessionDivider />}
-      {turn.origin === 'system' ? (
+      {/* The notice below already says what changed. */}
+      {turn.stopReason === 'model-changed' ? null : turn.origin === 'system' ? (
         <SystemWakeRow text={turn.prompt} generation={turn.generation} turnKey={turn.key} />
       ) : isCompactTurn ? (
         <div className="asv-turn-cmd" data-asv-row>

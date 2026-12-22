@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
+import { effortLabel } from '../../lib/composer-tokens';
 import {
   Check,
   ChevronDown,
@@ -258,7 +259,7 @@ function WorkstreamUnifiedMembers({
         ? (firstPerm ? '等你授权' : agent.lastOutcomeUnknown ? '结果未知，需要你确认' : '等你处理')
         : tier === 'working'
           ? (agent.status === 'pending' ? '排队中' : '运行中')
-          : '空闲';
+          : agent.pausedByPerson ? '已暂停' : '空闲';
     const time = formatCompactRelativeTime(agent.updatedAt, now);
 
     return (
@@ -268,7 +269,7 @@ function WorkstreamUnifiedMembers({
           <button
             type="button"
             className="ws-agent-title"
-            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}`}
+            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}${agent.effort ? ` · ${effortLabel(agent.effort)}` : ''}`}
             onClick={(event) => { event.stopPropagation(); openEntry(entry); }}
           >
             {agent.title || `@${agent.handle}`}
@@ -286,6 +287,7 @@ function WorkstreamUnifiedMembers({
               {agent.taskId}
             </button>
           )}
+          {agent.pausedByPerson && !archived && <span className="ws-agent-flag" title="你暂停了它，打开会话点「继续」">已暂停</span>}
           {agent.readOnly && <span className="ws-agent-flag">read-only</span>}
           {agent.pendingMessageCount > 0 && <span className="ws-agent-flag" title="等待送达的消息">{agent.pendingMessageCount} queued</span>}
           <span className="swarm-spacer" />

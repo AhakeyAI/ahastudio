@@ -286,6 +286,8 @@ export interface WorkstreamAgentRunnerDeps {
   dormancySweepMs?: number;
   /** Turn admission shared with Swarm members; absent: no cap and no cool-down bookkeeping across services. */
   admission?: AgentAdmission;
+  /** The person paused this agent: its messages stay queued and no turn starts. */
+  isPaused?: (workstreamId: string, agentId: string) => boolean;
   /** Start order when turns wait for a slot (lower first). */
   turnPriority?: (agent: WorkstreamAgent) => number;
   /**
@@ -352,6 +354,9 @@ interface AgentRuntime {
   policy: AgentSessionPolicy;
   permission: AgentPermissionState;
   network: boolean;
+  /** What the live conversation runs on; a change by the person goes along with the next turn. */
+  model: string | null;
+  effort: string | null;
   lastActivity: number;
   /** A host stop began: this process's events no longer change the agent, and nobody delivers to it. */
   stopping: boolean;
@@ -925,6 +930,7 @@ export class WorkstreamAgentRunner {
   /** Whether a queued turn may start now: not closed, not held, and the agent is live and gate-free. */
   private mayStart(agentId: string): boolean {
     const queue = this.queues.get(agentId);
+    if (queue && this.deps.isPaused?.(queue.workstreamId, agentId)) return false;
     if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0 || this.deps.store.isWorkstreamReadOnly(queue.workstreamId)) return false;
     const agent = this.deps.store.getAgent(queue.workstreamId, agentId);
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
@@ -1126,7 +1132,10 @@ export class WorkstreamAgentRunner {
       // The prompt may already be with the provider: only an explicit not_accepted may be retried (I4).
       // A startTurn that does not answer in time is unknown too: never re-sent.
       const turnTimeout: { error: HostTimeoutError | null } = { error: null };
-      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + prompt, permission: rt.permission }, {
+      const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + prompt, permission: rt.permission,
+        ...(currentAgent.model && currentAgent.model !== rt.model ? { model: currentAgent.model } : {}),
+        ...(currentAgent.effort !== rt.effort ? { effort: currentAgent.effort } : {}),
+      }, {
         timeoutMs: this.deps.startTurnTimeoutMs ?? DEFAULT_AGENT_START_TURN_TIMEOUT_MS, label: latestAgent.cliId,
         onTimeout: (error) => { turnTimeout.error = error; },
       });
@@ -1146,6 +1155,8 @@ export class WorkstreamAgentRunner {
         recall?.accepted();
         rt.needsPreamble = false;
         rt.needsMemoryRefresh = false;
+        rt.model = currentAgent.model;
+        rt.effort = currentAgent.effort;
         const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
         // A fast driver can complete before startTurn resolves. Its first confirm then
         // preceded settlement, and its pump may have found this dispatch still in flight.
@@ -1261,7 +1272,7 @@ export class WorkstreamAgentRunner {
       this.deps.revokeCredentials(agent.id);
       throw error;
     }
-    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, lastActivity: this.now(), stopping: false, activeTurnId: null };
+    rt = { workstreamId: workstream.id, driver, turnKey: null, needsPreamble: true, policy: driverPolicy, permission, network, model: agent.model, effort: agent.effort, lastActivity: this.now(), stopping: false, activeTurnId: null };
     // Only the OS exit releases the writer slot (a lost transport or a timed-out close does not).
     this.runtimes.register(agent.id, rt);
     return rt;
@@ -2058,11 +2069,13 @@ export class WorkstreamAgentRunner {
    * is asked to stop the turn first; if it cannot (or does not finish in time) the process is stopped
    * through the fence and its exit confirmed. The conversation and worktree are kept, the agent
    * falls back to idle, and an idle agent is a no-op.
+   * A pause keeps the queue and runs `onHeld` inside the hold, before anything is stopped.
    */
-  async interrupt(workstreamId: string, agentId: string, opts: { timeoutMs?: number; reason?: string } = {}):
+  async interrupt(workstreamId: string, agentId: string, opts: { timeoutMs?: number; reason?: string; label?: string; keepQueue?: boolean; onHeld?: () => Promise<void> } = {}):
     Promise<{ interrupted: boolean; via: 'turn' | 'process' | 'none'; dropped: number }> {
-    return this.withLifecycleHold(agentId, '中断', async () => {
-      const dropped = this.dropQueue(workstreamId, agentId);
+    return this.withLifecycleHold(agentId, opts.label ?? '中断', async () => {
+      await opts.onHeld?.();
+      const dropped = opts.keepQueue ? 0 : this.dropQueue(workstreamId, agentId);
       // A delivery that already started its turn finishes handing it over; one still opening stops itself.
       if (this.delivering.has(agentId)) await this.waitOn(this.deliverWaiters, agentId, opts.timeoutMs ?? 15_000);
       const rt = this.runtimes.get(agentId);
@@ -2165,6 +2178,52 @@ export class WorkstreamAgentRunner {
     });
   }
 
+  /** The model and effort the agent's live process reports; null when it has none. */
+  effectiveModel(agentId: string): { model: string | null; effort: string | null } | null {
+    const rt = this.runtimes.get(agentId);
+    if (!rt || rt.stopping) return null;
+    // The driver still reports the previous choice until the next turn takes the new one along.
+    const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
+    if (agent && (agent.model !== rt.model || agent.effort !== rt.effort)) return null;
+    return { model: rt.driver.effectiveModel ?? null, effort: rt.driver.effectiveEffort ?? null };
+  }
+
+  /** A handoff brief waits for the next message (`autoStart: false`). */
+  hasPendingBrief(agentId: string): boolean {
+    return this.pendingBriefs.has(agentId);
+  }
+
+  /**
+   * The person picks another model or effort on the same CLI. The conversation, worktree and queue
+   * stay; the next turn (or the next process) takes the new values along.
+   */
+  async changeModel(workstreamId: string, agentId: string, next: { model: string | null; effort: string | null; note: string }): Promise<WorkstreamAgent> {
+    if (this.closed) throw new WorkstreamError('operation_rejected', 'Workstream 运行时已关闭。');
+    return this.withLifecycleHold(agentId, '修改模型', async () => {
+      if (this.delivering.has(agentId)) await this.waitOn(this.deliverWaiters, agentId, 15_000);
+      const before = this.deps.store.getAgent(workstreamId, agentId);
+      if (!before) throw new WorkstreamError('not_found', `Agent 不存在：${agentId}`);
+      if (this.delivering.has(agentId) || this.isRunning(agentId) || before.status === 'running' || this.isParked(agentId)) {
+        throw new WorkstreamError('operation_rejected', `@${before.handle} 正在执行回合；请先暂停再切换模型。`, { reason: 'agent_busy' });
+      }
+      if (before.lastOutcomeUnknown) {
+        throw new WorkstreamError('operation_rejected', `@${before.handle} 上一轮结果未知；请先「确认并继续」，再切换模型。`, { reason: 'outcome_unknown' });
+      }
+      // No turn parameter means "back to the CLI's own effort": only a fresh process returns there.
+      if (before.effort && !next.effort && this.runtimes.has(agentId)) await this.stopInstance(agentId, null, 'reasoning effort reset');
+      const updated = this.deps.store.updateAgent(workstreamId, agentId, { model: next.model, effort: next.effort, lastError: null });
+      const timeline = this.timelineFor(updated);
+      timeline.setMeta({ model: next.model });
+      timeline.beginTurn({ dispatchId: `model:${agentId}:${randomUUID().slice(0, 8)}`, origin: 'system', prompt: '人切换了模型' });
+      timeline.apply({ type: 'notice', level: 'info', text: next.note });
+      timeline.completeTurn({ status: 'completed', stopReason: 'model-changed' });
+      this.bumpTimeline(agentId, 'model changed by the person');
+      // A delivery the old model refused gets a fresh try when the hold ends.
+      this.clearRetry(agentId);
+      return updated;
+    });
+  }
+
   /**
    * Idle agents past their Workstream's dormancy delay release their process (keeping the
    * conversation and worktree); a later SendMessage resumes it. Each runtime is judged by its own
@@ -2176,7 +2235,9 @@ export class WorkstreamAgentRunner {
     for (const [agentId, rt] of this.runtimes.entries()) {
       if (!this.runtimes.isCurrent(agentId, rt) || rt.stopping) continue;
       const idleMs = overrideIdleMs ?? this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0;
-      if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0 || this.holds.has(agentId)) continue;
+      if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.holds.has(agentId)) continue;
+      // The queue of a paused agent waits for the person, so it does not keep the process.
+      if (this.queuedMessages(agentId) > 0 && !this.deps.isPaused?.(rt.workstreamId, agentId)) continue;
       if (this.isParked(agentId)) continue;
       if (this.now() - rt.lastActivity < idleMs) continue;
       const agent = this.deps.store.getAgent(rt.workstreamId, agentId);

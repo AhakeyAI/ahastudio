@@ -13,6 +13,20 @@ export interface AgentModelStorage {
   saveAgentModels(input: { workstreamId: string; settings: Record<string, unknown> | null }): Promise<unknown>;
 }
 
+/** What the person decided about one running task agent, apart from its record (kept across restarts). */
+export interface AgentControl {
+  /** Paused: messages queue and no turn starts. `interrupted`: the pause cut a turn short. */
+  paused?: { interrupted: boolean };
+  /** The person picked this agent's model; the Orchestrator may no longer change it. */
+  pinned?: true;
+}
+
+function parseControl(value: unknown): AgentControl | null {
+  const raw = value && typeof value === 'object' ? value as { paused?: unknown; pinned?: unknown } : {};
+  const paused = raw.paused && typeof raw.paused === 'object' ? { interrupted: (raw.paused as { interrupted?: unknown }).interrupted === true } : null;
+  return paused || raw.pinned === true ? { ...(paused ? { paused } : {}), ...(raw.pinned === true ? { pinned: true as const } : {}) } : null;
+}
+
 export interface WorkstreamAgentModelsDeps {
   storage: AgentModelStorage;
   /** The global defaults (app settings). */
@@ -35,6 +49,7 @@ export class WorkstreamAgentModels {
   private readonly overrides = new Map<string, AgentModelSettings>();
   /** The kind each task agent was started for, per Workstream; a later handoff is checked against it. */
   private readonly kinds = new Map<string, Record<string, TaskKind>>();
+  private readonly controls = new Map<string, Record<string, AgentControl>>();
   private writes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: WorkstreamAgentModelsDeps) {}
@@ -46,11 +61,21 @@ export class WorkstreamAgentModels {
       const stored = settings && typeof settings === 'object' ? (settings as { agentKinds?: unknown }).agentKinds : null;
       const kinds = Object.entries(stored && typeof stored === 'object' ? stored : {}).filter(([, kind]) => TASK_KINDS.includes(kind) || isCustomTaskKindId(kind));
       if (kinds.length) this.kinds.set(workstreamId, Object.fromEntries(kinds));
+      const rawControls = settings && typeof settings === 'object' ? (settings as { agentControls?: unknown }).agentControls : null;
+      const controls = Object.entries(rawControls && typeof rawControls === 'object' ? rawControls : {}).flatMap(([id, value]) => {
+        const control = parseControl(value);
+        return control ? [[id, control] as const] : [];
+      });
+      if (controls.length) this.controls.set(workstreamId, Object.fromEntries(controls));
     }
   }
 
-  private save(workstreamId: string, settings: AgentModelSettings, kinds: Record<string, TaskKind>): Promise<unknown> {
-    const document = { ...settings, ...(Object.keys(kinds).length ? { agentKinds: kinds } : {}) };
+  private save(
+    workstreamId: string, settings: AgentModelSettings, kinds: Record<string, TaskKind>, controls: Record<string, AgentControl> = this.controls.get(workstreamId) ?? {},
+  ): Promise<unknown> {
+    const document = {
+      ...settings, ...(Object.keys(kinds).length ? { agentKinds: kinds } : {}), ...(Object.keys(controls).length ? { agentControls: controls } : {}),
+    };
     return this.deps.storage.saveAgentModels({ workstreamId, settings: Object.keys(document).length ? document : null });
   }
 
@@ -59,6 +84,29 @@ export class WorkstreamAgentModels {
     const next = { ...this.kinds.get(workstreamId), [agentId]: kind };
     this.kinds.set(workstreamId, next);
     const run = this.writes.then(async () => { await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}); });
+    this.writes = run.catch(() => undefined);
+    return run;
+  }
+
+  control(workstreamId: string, agentId: string): AgentControl {
+    return this.controls.get(workstreamId)?.[agentId] ?? {};
+  }
+
+  /** Changes one agent's control; it applies once it is durable, so a pause never outlives a failed write. */
+  setControl(workstreamId: string, agentId: string, patch: { paused?: AgentControl['paused'] | null; pinned?: boolean }): Promise<void> {
+    const run = this.writes.then(async () => {
+      const controls = { ...this.controls.get(workstreamId) };
+      const current = controls[agentId] ?? {};
+      const next = parseControl({
+        paused: patch.paused === undefined ? current.paused : patch.paused,
+        pinned: patch.pinned === undefined ? current.pinned : patch.pinned,
+      });
+      if (JSON.stringify(next ?? {}) === JSON.stringify(current)) return;
+      if (next) controls[agentId] = next;
+      else delete controls[agentId];
+      await this.save(workstreamId, this.overrides.get(workstreamId) ?? {}, this.kinds.get(workstreamId) ?? {}, controls);
+      this.controls.set(workstreamId, controls);
+    });
     this.writes = run.catch(() => undefined);
     return run;
   }
@@ -166,7 +214,7 @@ export class WorkstreamAgentModels {
   /** Drops the overrides of a deleted Workstream. */
   forget(workstreamId: string): Promise<void> {
     const run = this.writes.then(async () => {
-      const known = [this.overrides.delete(workstreamId), this.kinds.delete(workstreamId)];
+      const known = [this.overrides.delete(workstreamId), this.kinds.delete(workstreamId), this.controls.delete(workstreamId)];
       if (!known.includes(true)) return;
       await this.deps.storage.saveAgentModels({ workstreamId, settings: null });
     });

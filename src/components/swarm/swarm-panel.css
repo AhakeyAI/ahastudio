@@ -354,7 +354,27 @@
 .swarm-ms-brief { margin: 4px 0 12px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--sw-surface); font-size: var(--fs-meta); color: var(--sw-muted); }
 .swarm-ms-brief b { color: var(--sw-ink-strong); font-size: 11.5px; }
 .swarm-ms-brief p { margin: 3px 0 0; white-space: pre-wrap; }
-.swarm-ms-composer { display: flex; align-items: flex-end; gap: 6px; padding: 8px 12px 10px; border-top: 1px solid var(--sw-line); }
+.swarm-ms-composer { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 10px; border-top: 1px solid var(--sw-line); }
+.swarm-ms-composer-bar { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.swarm-ms-composer-bar > .swarm-btn { flex: none; }
+.swarm-ms-composer-hint { flex: 1; min-width: 0; overflow: hidden; color: var(--sw-muted); font-size: var(--fs-meta); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.agent-session-view .sam-trigger { max-width: min(320px, 46vw); padding: 0 6px; }
+.agent-session-view .sam-trigger[aria-disabled] { cursor: default; }
+.agent-session-view .sam-trigger[aria-disabled]:hover { background: none; }
+.sam-trigger .asv-tool-label, .sam-static .asv-tool-label { font-family: var(--sw-mono); font-size: 11.5px; }
+.sam-static { display: inline-flex; align-items: center; gap: 5px; min-width: 0; height: 28px; font-size: 12.5px; }
+.agent-session-view .asv-pop.sam-pop { width: 340px; }
+.sam-models { max-height: 200px; }
+.sam-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 8px 4px; }
+.agent-session-view .sam-chips button { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 1px solid var(--sw-line-strong); border-radius: var(--radius-pill); background: none; color: var(--sw-ink); font-size: 12px; cursor: pointer; }
+.agent-session-view .sam-chips button:hover { background: var(--asv-hover); }
+.agent-session-view .sam-chips button.is-selected { border-color: var(--sw-accent); background: var(--asv-tint); color: var(--sw-ink-strong); font-weight: 600; }
+.agent-session-view .sam-input { flex: none; height: 28px; margin: 4px 8px; padding: 0 8px; border: 1px solid var(--sw-line-strong); border-radius: var(--radius-sm); background: var(--sw-raised); color: var(--sw-ink); font-family: var(--sw-mono); font-size: 12px; outline: none; }
+.agent-session-view .sam-input:focus { border-color: var(--sw-accent); }
+.asv-pop-note.is-warn { color: var(--sw-warn); }
+.sam-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; }
+.sam-foot .is-bad { color: var(--sw-bad); }
+.sam-foot .swarm-btn { flex: none; }
 .swarm-diff { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; padding: 0 12px 12px; }
 .swarm-diff-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-meta); padding: 4px 0 8px; flex-shrink: 0; }
 .swarm-diff-branch { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--sw-mono); }

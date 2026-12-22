@@ -625,10 +625,10 @@ export function handoffChoices(
   return { targets, disabledReason };
 }
 
-export function classifyMemberTier(agent: Pick<WorkstreamAgentView, 'archived' | 'waitingOn' | 'pendingPermissions' | 'lastOutcomeUnknown' | 'status'>): MemberTier {
+export function classifyMemberTier(agent: Pick<WorkstreamAgentView, 'archived' | 'waitingOn' | 'pendingPermissions' | 'lastOutcomeUnknown' | 'status' | 'pausedByPerson'>): MemberTier {
   if (agent.archived) return 'archived';
   if (isAgentWaitingOnYou(agent)) return 'waiting_on_you';
-  if (agent.status === 'running' || agent.status === 'pending') return 'working';
+  if (agent.status === 'running' || (agent.status === 'pending' && !agent.pausedByPerson)) return 'working';
   return 'idle';
 }
 

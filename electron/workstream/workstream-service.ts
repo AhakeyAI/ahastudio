@@ -428,6 +428,7 @@ export class WorkstreamService {
       ...(deps.agentOpenTimeoutMs !== undefined ? { openTimeoutMs: deps.agentOpenTimeoutMs } : {}),
       ...(deps.agentStartTurnTimeoutMs !== undefined ? { startTurnTimeoutMs: deps.agentStartTurnTimeoutMs } : {}),
       ...(deps.agentDeliveryRetryBackoffMs ? { deliveryRetryBackoffMs: deps.agentDeliveryRetryBackoffMs } : {}),
+      isPaused: (workstreamId, agentId) => Boolean(this.deps.agentModels?.control(workstreamId, agentId).paused),
       turnPriority: (agent) => taskPriorityRank(agent.taskId ? this.tasks.readTask(agent.workstreamId, agent.taskId) : null),
       onTurnStalled: (agent, idleMs, info) => this.hostNotice(agent, describeStall(agent, idleMs, info)),
       onDeliveryTimeout: (agent, { phase, timeoutMs, exitConfirmed }) => {
@@ -523,6 +524,25 @@ export class WorkstreamService {
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
     });
+  }
+
+  /** An agent as the Orchestrator and the person see it, with what the person decided about it. */
+  agentView(agent: WorkstreamAgent, pending: PendingPermissionRequest[] = []): Record<string, unknown> {
+    const view = workstreamAgentView(agent, pending);
+    if (agent.role !== 'task-agent' && agent.role !== 'listener') return view;
+    const control = this.deps.agentModels?.control(agent.workstreamId, agent.id) ?? {};
+    const effective = this.runner.effectiveModel(agent.id);
+    return {
+      ...view,
+      ...(control.paused ? { pausedByPerson: true } : {}),
+      ...(control.pinned ? { modelPinned: true } : {}),
+      ...(effective?.model ? { effectiveModel: effective.model } : {}),
+      ...(effective?.effort ? { effectiveEffort: effective.effort } : {}),
+    };
+  }
+
+  private isPausedByPerson(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): boolean {
+    return Boolean(this.deps.agentModels?.control(agent.workstreamId, agent.id).paused);
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -1230,7 +1250,7 @@ export class WorkstreamService {
       agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true }).map((a) => {
         const block = this.runner.admission.waitReason(a.id);
         const stall = this.runner.stallState(a.id);
-        const view = coordinator ? workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)) : workstreamPeerAgentView(a);
+        const view = coordinator ? this.agentView(a, requests.filter((r) => r.agentId === a.id)) : workstreamPeerAgentView(a);
         return {
           ...view,
           // Parked: waiting on the person with its running slot released (not counted in capacity.running).
@@ -1473,7 +1493,8 @@ export class WorkstreamService {
       recordBoardEvent();
       const startsNow = steered.outcome === 'not_running' && this.runner.queuedMessages(agent.id) === 1;
       return {
-        delivered: startsNow ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
+        delivered: startsNow && !this.isPausedByPerson(agent) ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
+        ...(caller.role !== 'user' && this.isPausedByPerson(agent) ? { pausedByPerson: true } : {}),
         ...(steered.outcome === 'fallback_queued' ? { steerFallbackReason: steered.reason } : {}),
         ...(newTask ? { taskId: newTask.id } : {}),
       };
@@ -1483,6 +1504,8 @@ export class WorkstreamService {
     return {
       delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
       ...(newTask ? { taskId: newTask.id } : {}),
+      ...(caller.role !== 'user' && this.isPausedByPerson(agent)
+        ? { pausedByPerson: true, note: `人已暂停 @${agent.handle}：消息已排队，等人继续后才会执行。不要为同一件事另派 Agent。` } : {}),
     };
   }
 
@@ -1666,14 +1689,26 @@ export class WorkstreamService {
     }
     this.runner.assertSubAgentCli(ws, target, targetCli);
     const sameCli = targetCli === target.cliId;
+    const byPerson = caller.role === 'user';
+    const control = this.deps.agentModels?.control(ws.id, target.id) ?? {};
+    if (byPerson) {
+      const asked = { model: str(args.model) ?? null, effort: str(args.effort) ?? null };
+      if (asked.model || asked.effort) this.deps.agentModels?.parse('task', { cliId: targetCli, ...asked, mode: 'fixed' });
+    } else {
+      this.refuseWhilePaused(target, '切换 CLI');
+      const changes = !sameCli || (str(args.model) && str(args.model) !== target.model) || (str(args.effort) && str(args.effort) !== target.effort);
+      if (control.pinned && changes) {
+        throw new WorkstreamError('operation_rejected', `人已为 @${target.handle} 指定 ${[target.cliId, target.model, target.effort].filter(Boolean).join(' · ')}，不能改成别的 CLI、模型或推理强度；需要更换时请告诉人。`, { reason: 'agent_model_pinned' });
+      }
+    }
     // The person hands off to whatever they pick; the Orchestrator stays within the person's choices.
-    const chosen = caller.role === 'user' ? null
+    const chosen = byPerson || control.pinned ? null
       : this.deps.agentModels?.resolveHandoff(ws.id, { cliId: targetCli, model: str(args.model), effort: str(args.effort) },
         target.integrationId ? 'integration' : this.deps.agentModels.kindOf(ws.id, target.id)) ?? null;
     // A model or effort name of one CLI means nothing to another: cleared unless given again.
     const model = chosen?.model ?? (args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null);
     const effort = chosen?.effort ?? (args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null);
-    const autoStart = args.autoStart !== false;
+    const autoStart = args.autoStart !== false && !control.paused;
     const ackToken = str(args.acknowledgeUnknownOutcome);
     const from = caller.role === 'user' ? 'user' : caller.handle;
     const outcome = await this.runner.handoff(ws.id, target.id, {
@@ -1701,6 +1736,10 @@ export class WorkstreamService {
       }),
     });
     const agent = outcome.agent;
+    if (byPerson) {
+      await this.deps.agentModels?.setControl(ws.id, agent.id, { pinned: true })
+        .catch((error: unknown) => console.warn('[workstream] could not keep the person\'s model choice pinned:', error));
+    }
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from, to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
       summary: `@${agent.handle} 热接力：${outcome.fromCli} → ${outcome.toCli}（同一工作区${agent.branch ? ` ${agent.branch}` : ''}${outcome.carriedMessages ? `，携带 ${outcome.carriedMessages} 条排队消息` : ''}${autoStart ? '' : '，等待下一条消息再开始'}）${reason ? `：${excerpt(reason, 400)}` : ''}`,
@@ -1709,11 +1748,11 @@ export class WorkstreamService {
     if (caller.role === 'user') {
       this.notifyOrchestrator(ws.id, {
         priority: 'P1', kind: 'notice',
-        text: `[human-takeover] 人把 @${agent.handle} 从 ${outcome.fromCli} 切换到 ${outcome.toCli}${reason ? `（${excerpt(reason, 300)}）` : ''}；同一 worktree 与任务，${autoStart ? '新 CLI 已带交接包开始接力' : '新 CLI 等待下一条消息'}。`,
+        text: `[human-takeover] 人把 @${agent.handle} 从 ${outcome.fromCli} 切换到 ${outcome.toCli}${reason ? `（${excerpt(reason, 300)}）` : ''}；同一 worktree 与任务，${autoStart ? '新 CLI 已带交接包开始接力' : control.paused ? '仍处于暂停，等人继续' : '新 CLI 等待下一条消息'}。`,
       });
     }
     return {
-      agent: workstreamAgentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
+      agent: this.agentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
       fromCli: outcome.fromCli, toCli: outcome.toCli, model: agent.model, effort: agent.effort, started: outcome.started,
       ...(chosen?.notes.length ? { modelNotes: chosen.notes } : {}),
       worktreePath: agent.worktreePath, branch: agent.branch, carriedMessages: outcome.carriedMessages,
@@ -1736,6 +1775,7 @@ export class WorkstreamService {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 属于嵌套 Swarm：请用 swarm(action="kill") 结束它。`);
     }
     if (agent.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
+    if (caller.role !== 'user') this.refuseWhilePaused(agent, '归档');
     const keepWorkspace = args.keepWorkspace !== false;
     const force = args.force === true;
     const busy = agent.status !== 'idle' || agent.waitingOn !== null || this.runner.isRunning(agent.id);
@@ -1767,6 +1807,8 @@ export class WorkstreamService {
       this.runner.releaseAgentTimeline(agent.id);
       return { archived, state, warning };
     });
+    await this.deps.agentModels?.setControl(ws.id, agent.id, { paused: null, ...(state === 'computer-deleted' ? { pinned: false } : {}) })
+      .catch((error: unknown) => console.warn('[workstream] could not clear the pause of an archived agent:', error));
     this.git.pruneAgentApprovals(ws.id, agent.id, `@${agent.handle} 已归档`);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
@@ -1973,7 +2015,7 @@ export class WorkstreamService {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 是嵌套 Swarm 成员，名字由 Swarm 维护。`);
     }
     const updated = this.store.updateAgent(caller.workstreamId, agent.id, { title, ...(byPerson ? { renamedByUser: true } : {}) });
-    return { agent: workstreamAgentView(updated) };
+    return { agent: this.agentView(updated) };
   }
 
   /**
@@ -1989,6 +2031,7 @@ export class WorkstreamService {
         : `@${agent.handle} 属于嵌套 Swarm：请在 Swarm 看板上用 post_message 引导，或 swarm(action="kill")。`);
     }
     if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，没有运行中的回合。`);
+    if (caller.role !== 'user') this.refuseWhilePaused(agent, '中断');
     const from = caller.role === 'user' ? 'user' : caller.handle;
     const result = await this.runner.interrupt(caller.workstreamId, agent.id, { reason: `interrupted by @${from}` });
     const after = this.store.getAgent(caller.workstreamId, agent.id) ?? agent;
@@ -2019,13 +2062,136 @@ export class WorkstreamService {
     // The person asked for this agent directly: do not hold the turn behind a usage-limit cool-down.
     if (agent.role !== 'orchestrator') this.runner.admission.clearCooldown(agent.cliId);
     const result = await this.sendMessage(caller, { sessionId: agent.id, message: text, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
+    let stillPaused = false;
+    if (this.isPausedByPerson(agent)) {
+      // The message is queued already: a failed write must not look like a failed send (it would be sent twice).
+      try {
+        await this.deps.agentModels!.setControl(workstreamId, agent.id, { paused: null });
+        this.runner.pump(agent.id);
+      } catch (error) {
+        console.warn('[workstream] could not lift the pause:', error);
+        stillPaused = true;
+      }
+      this.store.notifyChanged(workstreamId, 'agent-models');
+    }
     if (agent.role !== 'orchestrator') {
       this.notifyOrchestrator(workstreamId, {
         priority: 'P1', kind: 'notice',
         text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」。请据此更新你的计划，不要重复下达冲突的指令。`,
       });
     }
-    return result;
+    return stillPaused ? { ...result, pausedByPerson: true } : result;
+  }
+
+  private refuseWhilePaused(agent: WorkstreamAgent, action: string): void {
+    if (!this.isPausedByPerson(agent)) return;
+    throw new WorkstreamError('operation_rejected',
+      `人已暂停 @${agent.handle}，不能${action}。等人继续；要追加的说明可以用 SendMessage 排队。`, { reason: 'paused_by_person' });
+  }
+
+  /** The standalone, live sub-agent of a person-only control, or a refusal that says why it has none. */
+  private controllableAgent(workstreamId: string, agentId: string, action: string): { agent: WorkstreamAgent; models: WorkstreamAgentModels } {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', `当前环境不支持${action}。`);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    const agent = this.resolveAgent(workstreamId, agentId);
+    if (agent.role !== 'task-agent' && agent.role !== 'listener') {
+      throw new WorkstreamError('operation_rejected', agent.role === 'orchestrator' ? `协调者不能这样${action}，请在主对话里操作。` : `@${agent.handle} 是嵌套 Swarm 成员，由 Swarm 管理，不能${action}。`);
+    }
+    if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，不能${action}。`, { reason: 'agent_archived' });
+    if (this.runner.workspacePreparation(agent.id) || workspacePending(agent)) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 的独立 worktree 还在创建，建好后再${action}。`, { reason: 'workspace_preparing' });
+    }
+    return { agent, models };
+  }
+
+  /**
+   * The person pauses a sub-agent: the running turn stops, queued messages stay queued, and nothing
+   * starts (also after a restart) until the person resumes it or sends a new instruction.
+   */
+  async personPauseAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
+    const { agent, models } = this.controllableAgent(workstreamId, agentId, '暂停');
+    if (models.control(workstreamId, agent.id).paused) return { paused: true, interrupted: false, agent: this.agentView(agent) };
+    const result = await this.runner.interrupt(workstreamId, agent.id, {
+      reason: 'paused by the person', label: '暂停', keepQueue: true,
+      onHeld: () => models.setControl(workstreamId, agent.id, { paused: { interrupted: this.runner.isRunning(agent.id) } }),
+    });
+    await models.setControl(workstreamId, agent.id, { paused: { interrupted: result.interrupted } });
+    const after = this.store.getAgent(workstreamId, agent.id) ?? agent;
+    const queued = this.runner.queuedMessages(agent.id);
+    const who = `@${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''}`;
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人暂停了 ${who}${result.interrupted ? '，当前回合已停止' : ''}${queued ? `，${queued} 条消息继续排队` : ''}；会话与工作区保留。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[human-takeover] 人暂停了 ${who}，可能要更换模型，稍后由人继续。不要为它的工作另派 Agent，也不要切换或归档它；发给它的消息会排队，继续后再执行。`,
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { paused: true, interrupted: result.interrupted, via: result.via, lastOutcomeUnknown: after.lastOutcomeUnknown, agent: this.agentView(after) };
+  }
+
+  /** The person lets a paused sub-agent go on: queued messages run, an interrupted turn is picked up again. */
+  async personResumeAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
+    const { agent, models } = this.controllableAgent(workstreamId, agentId, '继续');
+    const { paused } = models.control(workstreamId, agent.id);
+    if (!paused) return { resumed: false, agent: this.agentView(agent) };
+    const hold = this.runner.lifecycleHold(agent.id);
+    if (hold) throw new WorkstreamError('operation_rejected', `@${agent.handle} 正在${hold}，请稍后再试。`, { reason: 'lifecycle_busy' });
+    if (agent.lastOutcomeUnknown) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 上一轮结果未知；请先「确认并继续」。`, { reason: 'outcome_unknown' });
+    }
+    // Queued behind the pause first, so the note and the resume cannot come apart.
+    const unfinished = paused.interrupted || this.runner.hasPendingBrief(agent.id);
+    if (unfinished) {
+      this.runner.enqueueMessage(workstreamId, agent.id,
+        '[from @user] 上一轮被人暂停，现在继续。先检查工作区里已经完成的部分，再接着做没有完成的工作；如果本条之外还有新的指令，以新指令为准。');
+    }
+    await models.setControl(workstreamId, agent.id, { paused: null });
+    this.runner.admission.clearCooldown(agent.cliId);
+    this.runner.pump(agent.id);
+    const queued = this.runner.queuedMessages(agent.id);
+    const who = `@${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''}`;
+    const runsOn = [agent.cliId, agent.model ?? '默认模型', agent.effort].filter(Boolean).join(' · ');
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人让 ${who} 继续（${runsOn}）${queued ? '' : '；没有待处理的消息，等待下一条指令'}。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[human-takeover] 人让 ${who} 继续（${runsOn}）；${queued ? '它正在接着做，不要重复派发' : '它没有待处理的消息，可以照常给它发消息'}。`,
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { resumed: true, agent: this.agentView(this.store.getAgent(workstreamId, agent.id) ?? agent) };
+  }
+
+  /**
+   * The person picks this one agent's model and effort on its current CLI (another CLI is a handoff).
+   * The conversation stays, the next turn uses them, and the Orchestrator can no longer change them.
+   */
+  async personChangeAgentModel(workstreamId: string, agentId: string, choice: { model: string | null; effort: string | null }): Promise<Record<string, unknown>> {
+    const { agent, models } = this.controllableAgent(workstreamId, agentId, '修改模型');
+    const next = models.parse('task', { cliId: agent.cliId, model: choice.model, effort: choice.effort, mode: 'fixed' });
+    if (next.model === null && agent.model !== null) {
+      throw new WorkstreamError('invalid_argument', '已有会话不能改回 CLI 默认模型，请选择一个具体的模型。');
+    }
+    if (next.model === agent.model && next.effort === agent.effort) return { changed: false, agent: this.agentView(agent) };
+    const label = (value: Pick<WorkstreamAgent, 'model' | 'effort'>): string => `${value.model ?? '默认模型'} · ${value.effort ?? '默认强度'}`;
+    const change = `${label(agent)} → ${label(next)}`;
+    const updated = await this.runner.changeModel(workstreamId, agent.id, { model: next.model, effort: next.effort, note: `你切换了模型：${change}，从下一轮开始生效；会话保留。` });
+    await models.setControl(workstreamId, agent.id, { pinned: true })
+      .catch((error: unknown) => console.warn('[workstream] could not keep the person\'s model choice pinned:', error));
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人把 @${agent.handle} 的模型改为：${change}（同一会话，下一轮生效）。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { changed: true, agent: this.agentView(updated) };
   }
 
   /** The person stopped a sub-agent's turn from the UI: interrupt, then a P1 direction-sync note. */

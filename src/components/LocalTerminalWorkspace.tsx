@@ -1502,7 +1502,7 @@ export function LocalTerminalWorkspace({
     if (!agent) return { label: `@${handle}`, title: `Agent @${handle}`, status: 'idle' };
     const status: StageStripStatus = agent.waitingOn || agent.pendingPermissions.length > 0 || agent.lastOutcomeUnknown
       ? 'waiting'
-      : agent.status === 'running' || agent.status === 'pending' ? 'running' : agent.lastError ? 'error' : 'idle';
+      : agent.status === 'running' || (agent.status === 'pending' && !agent.pausedByPerson) ? 'running' : agent.lastError ? 'error' : 'idle';
     return { label: agent.title || `@${handle}`, title: `${agent.title} (@${agent.handle})`, status };
   };
 

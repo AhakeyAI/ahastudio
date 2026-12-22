@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
+import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pause, Pencil, Play, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
 import { useTimelineHistory } from '../../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage, isBrainCommand } from '../../lib/composer-slash-commands';
@@ -31,6 +31,9 @@ import {
   useSessionReplyReveals,
 } from '../agent-session/session-disclosure-store';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
+import { subAgentControls, type SubAgentModelDraft } from '../../lib/sub-agent-composer';
+import { cliLabel } from '../../lib/agent-model-settings';
+import { RunsOnText, SubAgentModelPicker } from './SubAgentModelPicker';
 import { SwarmAvatar } from './SwarmAvatar';
 import '../agent-session-view.css';
 import { LoadingSpinner, SpinnerFrame } from '../ui';
@@ -210,7 +213,7 @@ export function SwarmMemberSessionView({
 }: {
   detail?: SwarmDetail;
   member?: SwarmMemberView;
-  workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean };
+  workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean; availableClis?: readonly string[] };
   onNotify?: (message: string) => void;
   onBackToSwarm: () => void;
   /** Center-stage tabs go back to the Orchestrator / coordinator conversation instead of a panel. */
@@ -225,6 +228,7 @@ export function SwarmMemberSessionView({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [control, setControl] = useState<'pause' | 'resume' | 'model' | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
 
@@ -238,7 +242,7 @@ export function SwarmMemberSessionView({
 
   const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
-  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset: 12 });
+  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null, composerInset: 12 });
   const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
   const { timeline } = history;
 
@@ -255,12 +259,14 @@ export function SwarmMemberSessionView({
   const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
+  const controls = isStandalone ? subAgentControls(wsAgent!, readOnly) : null;
+  const paused = Boolean(controls?.paused);
   const activity = isStandalone
     ? (wsAgent!.archived
       ? 'retired'
       : isAgentWaitingOnYou(wsAgent!)
         ? 'attention'
-        : wsAgent!.status === 'running' || wsAgent!.status === 'pending'
+        : wsAgent!.status === 'running' || (wsAgent!.status === 'pending' && !paused)
           ? 'working'
           : 'waiting')
     : memberActivity(member!);
@@ -280,7 +286,7 @@ export function SwarmMemberSessionView({
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending || readOnly) return;
+    if (!text || sending || readOnly || control) return;
     if (isBrainCommand(text)) {
       if (await brain.run(text)) setDraft(previous => previous.trim() === text ? '' : previous);
       return;
@@ -335,6 +341,53 @@ export function SwarmMemberSessionView({
       setBusyAction(false);
     }
   };
+
+  /** Runs one person-only control; the snapshot that follows shows the new state. */
+  const runControl = async (kind: 'pause' | 'resume' | 'model', act: (target: { workstreamId: string; agentId: string }) => Promise<string | null>): Promise<boolean> => {
+    if (!workstreamAgent || readOnly || control) return false;
+    setControl(kind);
+    try {
+      const failed = await act({ workstreamId: workstreamAgent.workstreamId, agentId: workstreamAgent.agent.id });
+      if (failed) onNotify?.(failed);
+      refreshWs();
+      return !failed;
+    } finally {
+      setControl(null);
+    }
+  };
+
+  const handlePause = () => runControl('pause', async (target) => {
+    const res = await getWorkstreamTransport().pauseAgent(target);
+    if (!res.ok) return res.error;
+    onNotify?.(res.lastOutcomeUnknown
+      ? `已暂停 @${handle}，但这一轮是强制停止的：先核对改动并「确认并继续」`
+      : `已暂停 @${handle}，可以切换模型后再继续`);
+    return null;
+  });
+
+  const handleResume = () => runControl('resume', async (target) => {
+    const res = await getWorkstreamTransport().resumeAgent(target);
+    if (!res.ok) return res.error;
+    onNotify?.(`@${handle} 继续工作`);
+    return null;
+  });
+
+  const handleModel = (next: SubAgentModelDraft) => runControl('model', async (target) => {
+    const transport = getWorkstreamTransport();
+    if (next.cliId === cliId) {
+      const res = await transport.changeAgentModel({ ...target, model: next.model || null, effort: next.effort });
+      if (!res.ok) return res.error;
+      onNotify?.('已切换模型，下一轮开始生效');
+      return null;
+    }
+    const res = await transport.handoffAgent({
+      ...target, targetCli: next.cliId, autoStart: false,
+      ...(next.model ? { model: next.model } : {}), ...(next.effort ? { effort: next.effort } : {}),
+    });
+    if (!res.ok) return res.error;
+    onNotify?.(`已切换到 ${cliLabel(next.cliId)}，${paused ? '点「继续」' : '发送下一条指令'}后带交接摘要开始`);
+    return null;
+  });
 
   const handleRename = async () => {
     if (!workstreamAgent || readOnly || !renameDraft.trim() || busyAction) return;
@@ -437,7 +490,7 @@ export function SwarmMemberSessionView({
                 </span>
               </div>
               <span className="swarm-spacer" />
-              <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
+              <span className={`swarm-state is-${activity}`}><i />{paused && activity === 'waiting' ? '已暂停' : ACTIVITY_LABELS[activity]}</span>
               {isStandalone && wsAgent && (wsAgent.role === 'task-agent' || wsAgent.role === 'listener') && !retired && (
                 <>
                   <button
@@ -452,7 +505,7 @@ export function SwarmMemberSessionView({
                   >
                     <Pencil size={11} />
                   </button>
-                  {(wsAgent.status === 'running' || wsAgent.status === 'pending') && (
+                  {(wsAgent.status === 'running' || (wsAgent.status === 'pending' && !paused)) && (
                     <button
                       type="button"
                       className="swarm-mini-btn is-danger"
@@ -573,13 +626,35 @@ export function SwarmMemberSessionView({
                           ? '请先核对改动并点击上方「确认并继续」解除 I4 门禁'
                           : wsAgent?.role === 'orchestrator'
                             ? `直接给 @${handle} 发送消息（Enter 发送）`
-                            : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
+                            : paused
+                              ? `已暂停：发送新指令会让 @${handle} 继续，或点「继续」接着做`
+                              : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
                         : `在看板上 @${handle} 插话纠偏（Enter 发送；正在工作时会排到本轮结束后）`
                   }
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={onKeyDown}
                 />
-                <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly || (isStandalone && lastOutcomeUnknown)} onClick={() => void send()}><Send size={12} /> 发送</button>
+                <div className="swarm-ms-composer-bar">
+                  {wsAgent && controls && wsAgent.role !== 'orchestrator' ? (
+                    <SubAgentModelPicker agent={wsAgent} availableClis={workstreamAgent?.availableClis ?? []} lock={controls.modelLock} busy={control !== null} onApply={handleModel} />
+                  ) : (
+                    <span className="sam-static" title={member ? 'Swarm 成员的模型由 Swarm 管理' : undefined}>
+                      <RunsOnText value={member ?? wsAgent!} />
+                    </span>
+                  )}
+                  <span className="swarm-ms-composer-hint" role="status">{controls?.hint ?? (controls?.canPause ? controls.modelLock : null)}</span>
+                  {controls?.canPause && (
+                    <button type="button" className="swarm-btn" disabled={control !== null} title="停下当前回合，排队的消息保留；可以切换模型后再继续" onClick={() => void handlePause()}>
+                      <Pause size={12} /> {control === 'pause' ? '暂停中…' : '暂停'}
+                    </button>
+                  )}
+                  {paused && (
+                    <button type="button" className="swarm-btn" disabled={!controls?.canResume || control !== null} title="接着做没有完成的工作，并处理排队的消息" onClick={() => void handleResume()}>
+                      <Play size={12} /> 继续
+                    </button>
+                  )}
+                  <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly || control !== null || (isStandalone && lastOutcomeUnknown)} onClick={() => void send()}><Send size={12} /> 发送</button>
+                </div>
               </div>
             )}
           </div>

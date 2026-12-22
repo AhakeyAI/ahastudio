@@ -350,6 +350,15 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     briefing). Renderer: `src/lib/agent-model-settings.ts`, `src/components/AgentModel{Editor,DefaultsPanel}.tsx`,
     `src/components/workstream/WorkstreamSettingsTab.tsx` (pinned right-panel tool `settings`). Tests:
     `tests/agent-model-settings.test.mjs`.
+  - Pausing one task agent and changing its model (person only; task-agent / listener, never Swarm members):
+    `WorkstreamService.person{PauseAgent,ResumeAgent,ChangeAgentModel}` (IPC `pause-agent`, `resume-agent`, `change-agent-model`).
+    A pause is `agentControls[agentId].paused` in the `agent-models:<workstreamId>` document: it stops the turn, keeps the queue,
+    survives a restart and gates `mayStart` until the person resumes or sends an instruction. Orchestrator messages only queue, and
+    it may not hand off, archive or interrupt the agent meanwhile. A change needs a paused or idle agent with a known outcome,
+    keeps the conversation and goes along with the next `startTurn` (resetting the effort to the default restarts the process);
+    another CLI is a `HandoffAgent`. `pinned` then keeps the Orchestrator from changing that agent's CLI / model / effort.
+    Renderer: `src/lib/sub-agent-composer.ts`, `src/components/swarm/SubAgentModelPicker.tsx`, composer bar in
+    `SwarmMemberSessionView.tsx`. Tests: `tests/sub-agent-pause-model.test.mjs`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.
