@@ -198,9 +198,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   dirty or unmerged work survives unless the person forces removal.
   - Workstream or Swarm: a Swarm serves one task whose members must discuss with each other while they work; everything
     else is one task-agent per task, however many. The Orchestrator rules, the `StartTaskSwarm` description, UI copy and the
-    eval's Swarm scenarios state this same rule. An Orchestrator sees the four Swarm tools once a Swarm is mounted; Codex reads
-    `tools/list` once per thread, so it is launched with `fixedToolList` and sees them from the start (calls are still refused with `no_swarm`);
-    Antigravity too, because it sometimes got HTTP 400 right after the list changed (suspected cause). `workstreamAutoTeam` (default on) lets Orchestrators start Swarms on their own.
+    eval's Swarm scenarios state this same rule. Every Orchestrator sees the four Swarm tools in `tools/list` from the start
+    (matching plain Swarm lobby; calls before `StartTaskSwarm` are refused with `no_swarm`), so no CLI relies on mid-turn
+    `tools/list_changed` and restarts with several active Swarms never hide them. `workstreamAutoTeam` (default on) lets Orchestrators start Swarms on their own.
   - S2 / S2.5 wiring: `SwarmCoordinatorWakes` (`swarm-coordinator.ts`) wakes the bound main
     conversation on `@coordinator` posts through the shared `SystemWakeQueue` via
     `AgentSessionManager.wakeSwarm`; `electron/ipc/swarm.ts` serves `swarm:*` IPC and

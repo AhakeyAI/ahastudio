@@ -835,8 +835,8 @@ export class AgentSessionManager {
   private drainQueue(session: Session): boolean {
     const { info } = session;
     if (info.queuePaused || !info.queued.length || this.disposing) return false;
-    const idle = info.status === 'idle' && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
-    if (!idle && !this.resumable(session)) return false;
+    const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
+    if (!ready && !this.resumable(session)) return false;
     const unsaved = this.storageRefusal();
     if (unsaved) {
       info.queuePaused = true;

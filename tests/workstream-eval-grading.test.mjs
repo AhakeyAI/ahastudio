@@ -168,6 +168,8 @@ test('agy timelines fold into the shape grading reads: Aha calls, reads, edits a
   passes(checksEvidence, turn(read));
   const edit = agyTurn([item('e', 'tool_call', { tool: 'File /C:/r/calc.js', args: '{"Path":"C:/r/calc.js","Replacement":"a + b","Target":"a - b"}' })]);
   fails(everyTurn, turn(edit), /edited files itself/);
+  const failedEdit = agyTurn([item('e2', 'tool_call', { status: 'failed', tool: 'File /C:/r/calc.js', args: '{"Path":"C:/r/calc.js","Replacement":"a + b","Target":"a - b"}' })]);
+  passes(everyTurn, turn(failedEdit));
   fails(everyTurn, turn(agyTurn([item('f', 'file_change', { files: [{ path: 'calc.js' }] })])), /edited files itself/);
   passes(everyTurn, turn(agyTurn([item('f', 'file_change', { status: 'failed', files: [{ path: 'calc.js' }] })])));
 
@@ -185,21 +187,30 @@ test('Swarm scenarios: independent work must stay on task-agents, cross-checking
     assert.match(gradeThread({ turns: [team], editedCheckout: false }, scenario(id).checks).join(), /called StartTaskSwarm/);
   }
   const staffed = turn({ calls: [...team.calls, call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: 'x' })] });
+  const statusOnly = turn({ calls: [...team.calls, call('swarm', { action: 'status' })] });
+  const planOnlyInSwarm = turn({ calls: [...team.calls, call('swarm', { action: 'plan', summary: 'x', threads: [] })] });
+  const teamwork = [call('CreateTask', { title: 'a' }), call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'teamwork', objective: 'x' })];
+  const teamworkPlanned = turn({ calls: [...teamwork, call('swarm', { action: 'plan', summary: 'x', threads: [] })] });
+  const teamworkStatus = turn({ calls: [...teamwork, call('swarm', { action: 'status' })] });
   for (const id of ['cross-checking-team', 'coupled-negotiation']) {
     assert.equal(scenario(id).autoTeam, true);
     assert.deepEqual(gradeThread({ turns: [staffed], editedCheckout: false }, scenario(id).checks), []);
-    assert.match(gradeThread({ turns: [team], editedCheckout: false }, scenario(id).checks).join(), /never called swarm/, 'a mounted team nobody plans or staffs is not a pass');
+    assert.deepEqual(gradeThread({ turns: [teamworkPlanned], editedCheckout: false }, scenario(id).checks), []);
+    assert.match(gradeThread({ turns: [team], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'a mounted team nobody staffs is not a pass');
+    assert.match(gradeThread({ turns: [statusOnly], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'swarm(status) alone does not staff the team');
+    assert.match(gradeThread({ turns: [planOnlyInSwarm], editedCheckout: false }, scenario(id).checks).join(), /without adding any member/, 'swarm mode must add at least one member');
+    assert.match(gradeThread({ turns: [teamworkStatus], editedCheckout: false }, scenario(id).checks).join(), /without submitting a plan/, 'teamwork mode must submit a plan');
     assert.match(gradeThread({ turns: [agents], editedCheckout: false }, scenario(id).checks).join(), /never called StartTaskSwarm/);
   }
 });
 
 test('stand-in Swarm: refused while auto-teaming is off; once mounted it serves the real coordinator rules and Swarm tools', async (t) => {
   const repo = 'C:/eval/calc';
-  const open = async (autoTeamForComplexTasks, opts) => {
+  const open = async (autoTeamForComplexTasks) => {
     const host = await new StandInHost(makeWorld({ workstream: {
       id: 'ws-eval', title: 'calc', goal: '', orchestratorCwd: repo, primaryRepoId: 'calc',
       repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }], autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks },
-    } }), opts).listen();
+    } })).listen();
     const mcp = startMcp({ url: host.url, token: host.token });
     t.after(async () => { mcp.close(); await host.close(); });
     return { host, mcp };
@@ -208,20 +219,15 @@ test('stand-in Swarm: refused while auto-teaming is off; once mounted it serves 
   await assert.rejects(off.mcp.call('StartTaskSwarm', { objective: 'x' }), (error) => error.data?.reason === 'auto_team_disabled');
 
   const { host, mcp } = await open(true);
-  await mcp.tools();
+  assert.ok((await mcp.tools()).includes('swarm'), 'Orchestrator sees the Swarm tools from the start');
   assert.equal(host.listed, true);
   await assert.rejects(mcp.call('swarm', { action: 'status' }), (error) => error.data?.reason === 'no_swarm');
-  const started = await mcp.call('StartTaskSwarm', { objective: '三方对齐接口', mode: 'swarm' });
+  const started = await mcp.call('StartTaskSwarm', { taskId: '', objective: '三方对齐接口', mode: 'swarm' });
   assert.equal(started.taskId, 'TASK-1');
   assert.match(started.instructions, /nested Swarm/);
-  assert.ok((await mcp.tools()).includes('swarm'));
   await mcp.call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: '写服务端' });
   await assert.rejects(mcp.call('swarm', { action: 'add', name: 'server', cli: 'codex', brief: '写服务端' }), (error) => error.code === 'duplicate');
   assert.equal((await mcp.call('swarm', { action: 'status' })).members.length, 1);
-
-  const fixed = await open(true, { fixedToolList: true });
-  assert.ok((await fixed.mcp.tools()).includes('swarm'), 'Codex sees the Swarm tools from the start');
-  await assert.rejects(fixed.mcp.call('swarm', { action: 'status' }), (error) => error.data?.reason === 'no_swarm');
 });
 
 test('sub-agents get real worktrees with their scripted changes; only checkout edits change the snapshot', async (t) => {

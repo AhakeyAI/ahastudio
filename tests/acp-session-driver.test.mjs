@@ -126,7 +126,7 @@ test('Antigravity: a model error reported as the last reply text fails the turn;
     return rec.finished;
   };
   const bad = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.';
-  const failed = await run('antigravity', ['⚠ INVALID_ARG', 'UMENT (code 400): Request contains an invalid argument.\n']);
+  const failed = await run('antigravity', ['⚠ INVALID_ARG', 'UMENT (code 400): Request contains an invalid argument.  \r\n']);
   assert.deepEqual([failed.stopReason, failed.error], ['failed', bad]);
   const partial = await run('antigravity', ['任务已建好。\n\n', `⚠ ${bad}\n`]);
   assert.deepEqual([partial.stopReason, partial.error], ['failed', bad]);
@@ -134,6 +134,21 @@ test('Antigravity: a model error reported as the last reply text fails the turn;
 
   const quota = await run('antigravity', ['⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n']);
   assert.equal(classifyTurnFailure(quota).kind, 'usage-limit', 'a spent quota cools the CLI down');
+
+  const individualQuota = await run('antigravity', ['⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.\r\n']);
+  assert.equal(individualQuota.stopReason, 'failed');
+  assert.deepEqual(classifyTurnFailure(individualQuota), { kind: 'usage-limit', retryAfterMs: 150 * 60_000 });
+
+  for (const line of [
+    'RESOURCE_EXHAUSTED (code 8): quota exceeded',
+    'You have exhausted your capacity on this model.',
+    'agent executor error: generating: Error 500, Message: internal',
+    'request failed (code 503): unavailable',
+    'There was a network issue connecting to the server, please try again.',
+  ]) {
+    const out = await run('antigravity', [`\n⚠ ${line}\n`]);
+    assert.deepEqual([out.stopReason, out.error], ['failed', line], line);
+  }
 
   for (const reply of [
     ['日志里有这一行：\n\n⚠ ' + bad + '\n\n我已经改好了参数。'],

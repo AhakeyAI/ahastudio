@@ -393,24 +393,21 @@ test('setup notes: injected into the task-agent preamble in path order within 4 
   await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle' });
 });
 
-test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTaskSwarm emits tools/list_changed', async (t) => {
+test('Orchestrator lists the Swarm tools from the start; MCP notifies list_changed only if they were previously unlisted', async (t) => {
   for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(WORKSTREAM_TOOL_NAMES.includes(tool), tool);
-  const noSwarm = workstreamToolsForCaller({ role: 'orchestrator' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(noSwarm.includes(tool), false, tool);
-  const withSwarm = workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(withSwarm.includes(tool), tool);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null }), WORKSTREAM_TOOL_NAMES);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' }), WORKSTREAM_TOOL_NAMES);
   assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
-  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null, fixedToolList: true }), WORKSTREAM_TOOL_NAMES);
-  for (const role of ['task-agent', 'listener', 'swarm-member']) {
-    assert.deepEqual(workstreamToolsForCaller({ role, swarmId: null, fixedToolList: true }), workstreamToolsForCaller({ role, swarmId: null }), role);
+  for (const role of ['task-agent', 'listener']) {
+    for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(workstreamToolsForCaller({ role, swarmId: null }).includes(tool), false, `${role}:${tool}`);
   }
 
-  // Real host: `_context` for an Orchestrator without a Swarm hides them.
+  // Real host: `_context` for an Orchestrator lists the Swarm tools up front (no_swarm still refuses before StartTaskSwarm).
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const { service, ws } = await makeRuntime(t, { root, repo });
   const context = await rawCall(service.orchestratorCredentials(ws.id), '_context');
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(context.body.result.tools.includes(tool), false, tool);
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(context.body.result.tools.includes(tool), tool);
 
   // MCP server over a scripted host: the notification follows a successful StartTaskSwarm only.
   let swarmBound = false;
@@ -478,7 +475,7 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   assert.equal(notified(), 1);
   assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
 
-  // Swarm tools already listed (as for a fixedToolList client): the list did not change, so no notice.
+  // Swarm tools already listed: the list did not change, so no notice.
   await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-2', objective: 'x' } });
   await rpc('ping');
   assert.equal(notified(), 1);

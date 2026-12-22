@@ -141,8 +141,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const { service, store, ws, wakes, drivers } = rt;
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
-  // Before any nested Swarm exists the Orchestrator's tools/list hides the four Swarm tools.
-  assert.deepEqual((await orch.tools()).sort(), WORKSTREAM_TOOL_NAMES.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)).sort());
+  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
 
   const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
   assert.equal(task.id, 'TASK-1');
@@ -256,8 +255,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
     assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
     const mcp = startMcp(creds[role]);
     t.after(() => mcp.close());
-    const listed = role === 'orchestrator' ? names.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)) : names;
-    assert.deepEqual((await mcp.tools()).sort(), [...listed].sort(), `tools/list for ${role}`);
+    assert.deepEqual((await mcp.tools()).sort(), [...names].sort(), `tools/list for ${role}`);
     const context = await rawCall(creds[role], '_context');
     assert.equal(context.body.result.role, role);
   }

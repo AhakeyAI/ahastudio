@@ -2,15 +2,18 @@
 // each turn resuming the last as the app's long-lived conversation does. A turn is a person message or a
 // system wake built from the world; between turns the world may change (a sub-agent finished).
 // Thread shape adapted from Orca's bot-orchestration-eval-conversation.ts (stablyai/orca `9632b2a32d1`, MIT).
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { cliLaunch, runTurn } from './agent.mjs';
 import { buildWorkstreamOrchestratorInstructions, formatWorkstreamWake } from './dist.mjs';
 import { FIXTURE_FILES } from './scenarios.mjs';
 import { makeWorld, StandInHost } from './stand-in.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
 
@@ -81,7 +84,9 @@ async function forgetSessions(agent, cwd, sessionIds) {
   }
   if (agent === 'agy') {
     const plan = cliLaunch('agy');
-    for (const id of sessionIds) execFileSync(plan.file, [...plan.args, 'conversations', 'clean', '--yes', id], { windowsHide: true, stdio: 'ignore', timeout: 30_000 });
+    for (const id of sessionIds) {
+      await execFileAsync(plan.file, [...plan.args, 'conversations', 'clean', '--yes', id], { windowsHide: true, timeout: 30_000 }).catch(() => {});
+    }
     return;
   }
   const root = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'sessions');
@@ -109,7 +114,7 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     const world = makeWorld({ workstream, ...(scenario.world?.({ repo }) ?? {}) });
     const spaces = workspaces(repo);
     spaces.sync(world);
-    host = await new StandInHost(world, { workspaces: spaces, fixedToolList: agent !== 'claude' }).listen();
+    host = await new StandInHost(world, { workspaces: spaces }).listen();
     const mcp = { AHA_AGENT_URL: host.url, AHA_AGENT_TOKEN: host.token };
     // As in the app: the rules are built once when the Orchestrator conversation launches.
     const instructions = buildWorkstreamOrchestratorInstructions(workstream, { availableClis: ['codex', 'claude'], tasks: world.tasks });

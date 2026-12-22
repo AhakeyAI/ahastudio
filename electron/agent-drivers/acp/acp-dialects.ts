@@ -89,8 +89,6 @@ export interface AcpLaunchSpec {
   permissionModeConfig?: AcpPermissionModeConfig;
   /** Arguments appended to `args` for a full-access launch when `fullAccessAtLaunch` is set. */
   fullAccessArgs?: readonly string[];
-  /** Lists the Orchestrator's Swarm tools from the start, so its tool list never changes during a turn. */
-  fixedToolList?: boolean;
 }
 
 /** Whether this launch's own arguments grant full access: a direct conversation's pick only. */
@@ -198,8 +196,20 @@ function normalizeAgyToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
   };
 }
 
-/** agy ends a turn its model request broke with `end_turn` and this as the last line, e.g. "⚠ INVALID_ARGUMENT (code 400): ...". */
-const ANTIGRAVITY_REPLY_ERROR = /(?:^|\n)⚠ ([A-Z][A-Z_]*[A-Z] \(code \d{3}\): [^\n]+)\s*$/;
+/**
+ * agy ends a turn its model request, quota or executor broke with `end_turn` and a standalone `⚠ ...`
+ * line at the end of the reply (e.g. "⚠ INVALID_ARGUMENT (code 400): ...", "⚠ Individual quota reached...").
+ * Tested against `finalText.trimEnd()` so CRLF and trailing spaces never leak or backtrack.
+ */
+const ANTIGRAVITY_REPLY_ERROR = new RegExp(
+  '(?:^|\\r?\\n)⚠ (' +
+    '[A-Z][A-Z_]*[A-Z] \\(code (?:\\d{3}|[1-9]|1[0-6])\\)(?::[^\\r\\n]*)?' +
+    '|(?:(?:Individual|Third-party|Weekly) quota reached|(?:5-hour|Weekly) (?:third-party )?(?:(?:usage|quota) )?limit reached|(?:Third-party (?:usage|quota)|Usage|Quota) limit reached|You have exhausted your (?:quota|capacity) on this model|Your organization\'s prepaid balance is insufficient)\\b[^\\r\\n]*' +
+    '|(?:agent executor error|failed to construct executor|request failed \\(code [45]\\d{2}\\)|request failed with status [45]\\d{2}):[^\\r\\n]*' +
+    '|request failed with empty body \\(code [45]\\d{2}\\)' +
+    '|There was a network issue connecting to the server, please try again\\.' +
+  ')$',
+);
 
 export const ANTIGRAVITY_DIALECT: AcpDialect = {
   // With forms, ask_question carries a write-in field per question; permissions cannot carry text.
@@ -216,7 +226,7 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
     const cause = AGY_RETRY_NOTICE.exec(chunk)?.[1];
     return cause ? `模型输出无效，Antigravity 正在重试（${cause}）` : undefined;
   },
-  replyError: (finalText) => ANTIGRAVITY_REPLY_ERROR.exec(finalText)?.[1],
+  replyError: (finalText) => ANTIGRAVITY_REPLY_ERROR.exec(finalText.trimEnd())?.[1]?.trim(),
   promptErrorDetail: (error) => {
     const raw = text(object(error.data).details) ?? error.message;
     const prefix = /^Cloud Code Assist API error \(\d{3}\):\s*/u.exec(raw);
@@ -349,8 +359,6 @@ export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunc
       fullAccessAtLaunch: true,
     },
     fullAccessArgs: ['--dangerously-skip-permissions'],
-    // agy 1.6.1 sometimes got HTTP 400 on the model request right after StartTaskSwarm changed the list.
-    fixedToolList: true,
   },
   grok: { driver: 'grok', label: 'Grok', command: 'grok', args: ['agent', 'stdio'], env: {}, dialect: GROK_DIALECT },
   opencode: {

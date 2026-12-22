@@ -1107,11 +1107,11 @@ async function startApp() {
   syncWorkstreamAutonomy();
   await workstreamStore.flushDurable();
   const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
-  const workstreamMcp = (sessionId: string, workstreamId: string, client: { fixedToolList: boolean }) => {
+  const workstreamMcp = (sessionId: string, workstreamId: string) => {
     if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
     if (!workstreamService) throw new Error('Workstream 服务尚未就绪');
-    const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId, client);
+    const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
@@ -1150,8 +1150,7 @@ async function startApp() {
       launch: (sessionId, cwd, events, { swarmId, swarmLobby, workstreamId, brainMcp, env }) => {
         const userEnv = env && Object.keys(env).length ? { env } : {};
         if (workstreamId) {
-          // Codex reads tools/list once per thread and ignores tools/list_changed (checked on 0.179).
-          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId, { fixedToolList: true });
+          const { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, workstreamId);
           return launchCodexPilot({ cwd, events, ...userEnv, mcp: { serverPath, env: mcpEnv, requiredTool, approvedTools, secrets } });
         }
         if (swarmId || swarmLobby) {
@@ -1168,7 +1167,7 @@ async function startApp() {
     ...nativeDriverEntries({
       coordinatorMcp: (sessionId, options) => {
         if (options?.workstreamId) {
-          const { command, args, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, options.workstreamId, { fixedToolList: options.fixedToolList ?? false });
+          const { command, args, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, options.workstreamId);
           return { command, args, env, requiredTool, approvedTools, secrets };
         }
         if (options?.swarmId || options?.swarmLobby) {

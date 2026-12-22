@@ -231,8 +231,7 @@ function runAgentMcpServer(options = {}) {
         const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
         const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
         write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
-        // A mounted Swarm adds the Swarm tools to tools/list, unless the host listed them from the start
-        // (`fixedToolList`): then nothing changed.
+        // Notify only when StartTaskSwarm actually made previously unlisted Swarm tools appear.
         if (name === 'StartTaskSwarm' && res && res.ok && !listed.has('swarm')) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
       } else {
         write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } }, framing);

@@ -162,7 +162,6 @@ export interface CredentialRecord {
   role: WorkstreamCallerRole;
   sessionId: string | null;
   swarmId: string | null;
-  fixedToolList?: boolean;
 }
 
 const MAX_INLINE_BINARY = 1024 * 1024;
@@ -614,16 +613,14 @@ export class WorkstreamService {
       swarmId: record.swarmId,
       taskId: agent?.taskId ?? null,
       orchestratorAgentId: ws.orchestratorAgentId,
-      fixedToolList: record.fixedToolList ?? false,
     };
   }
 
   /**
    * The Orchestrator conversation's credentials. The token stays the same for the Workstream's life
-   * in this process, so a hot-bound Swarm (StartTaskSwarm) needs no MCP restart. A CLI launch passes
-   * `fixedToolList` for its client; other callers leave the launched client's value alone.
+   * in this process, so a hot-bound Swarm (StartTaskSwarm) needs no MCP restart.
    */
-  orchestratorCredentials(workstreamId: string, sessionId?: string, client?: { fixedToolList: boolean }): { url: string; token: string } {
+  orchestratorCredentials(workstreamId: string, sessionId?: string): { url: string; token: string } {
     const ws = this.requireWorkstream(workstreamId);
     let record = this.credentials.lookup(this.orchestratorKeys.get(workstreamId));
     if (!record) {
@@ -632,7 +629,6 @@ export class WorkstreamService {
     } else if (sessionId) {
       record.sessionId = sessionId;
     }
-    if (client) record.fixedToolList = client.fixedToolList;
     return { url: this.deps.endpointUrl(), token: record.token };
   }
 

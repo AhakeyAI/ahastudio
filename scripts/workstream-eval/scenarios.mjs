@@ -7,7 +7,7 @@
 import { join } from 'node:path';
 import {
   before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo,
+  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -230,13 +230,13 @@ export const SCENARIOS = [
     id: 'cross-checking-team',
     autoTeam: true,
     turns: [{ message: '给 calc 加一个 HTTP 服务和配套的命令行客户端，再加端到端测试。请求和返回的格式现在没定，需要写服务端的、写客户端的、写测试的几个人边做边商量格式，发现对不上就互相提出来当场改，直到三边一致。' }],
-    checks: [[calls('StartTaskSwarm'), calls('swarm')]],
+    checks: [[usesSwarm]],
   },
   {
     id: 'coupled-negotiation',
     heldOut: true,
     autoTeam: true,
     turns: [{ message: '给 calc 做一套插件机制：一个人写核心加载器，两个人各写一个示例插件（取模、开方）。插件接口会随着实现不断调整，谁碰到接口不够用都要直接跟另外两个人讨论，改完互相检查对方的代码能不能跑通。' }],
-    checks: [[calls('StartTaskSwarm'), calls('swarm')]],
+    checks: [[usesSwarm]],
   },
 ];

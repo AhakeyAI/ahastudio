@@ -343,15 +343,6 @@ test('Claude and ACP require explicit MCP configuration before spawning', () => 
   }
 });
 
-test('Antigravity asks the host for a tool list that never changes; Claude and Grok keep the refreshed one', () => {
-  const asked = {};
-  const entries = nativeDriverEntries({ coordinatorMcp: (id, options) => { asked[id] = options; throw new Error('stop before spawning'); } });
-  for (const id of ['claude', 'antigravity', 'grok']) {
-    assert.throws(() => entries.find((entry) => entry.id === id).launch(id, cwd, {}, { policy: 'workspace-write', workstreamId: 'ws' }), /stop before spawning/);
-  }
-  assert.deepEqual(asked, { claude: { workstreamId: 'ws' }, antigravity: { workstreamId: 'ws', fixedToolList: true }, grok: { workstreamId: 'ws' } });
-});
-
 test('CodexAppServerPilot supports requiredMcpTool=null without checking legacy report_done', async () => {
   const fake = makeFakeChild((msg, io) => {
     if (msg.method === 'initialize') {

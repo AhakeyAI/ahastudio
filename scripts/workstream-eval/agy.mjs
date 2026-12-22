@@ -7,8 +7,23 @@ const AHA_SERVER = 'aha_orchestration';
 /** agy opens a conversation while its MCP servers still load; a turn sent then runs without the Aha tools. */
 const TOOLS_WAIT_MS = 30_000;
 const TOOLS_SETTLE_MS = 1_500;
-const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const short = (value) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').slice(0, 300);
+
+/** Waits up to `ms` for `promise` (or just sleeps when omitted), clearing its timer on settle or abort. */
+function waitCancellable(promise, ms, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', done, { once: true });
+    promise?.then(done, done);
+  });
+}
 
 function antigravityEntry(mcp) {
   const node = resolveBinaryFromPath('node') ?? 'node';
@@ -69,7 +84,8 @@ export function agyTurn(timeline) {
       if (item.status !== 'failed' && item.status !== 'declined') tools.push('file_change');
       steps.push(`  [file_change ${item.status}] ${short((item.files ?? []).map((file) => file.path))}`);
     } else {
-      tools.push(toolName(item));
+      const name = toolName(item);
+      if (name !== 'file_change' || (item.status !== 'failed' && item.status !== 'declined')) tools.push(name);
       steps.push(`  [${item.tool}] ${short(item.args)}`);
     }
   }
@@ -86,8 +102,14 @@ function usageOf(usage) {
 export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed }) {
   const timeline = [];
   const picked = splitModel(model);
+  const stopWait = new AbortController();
   let settle;
-  const finished = new Promise((resolve) => { settle = resolve; });
+  const finished = new Promise((resolve) => {
+    settle = (value) => {
+      stopWait.abort();
+      resolve(value);
+    };
+  });
   const driver = antigravityEntry(mcp).launch('eval-session', cwd, {
     onTurnStarted: () => {},
     onTurnCompleted: (_turnKey, result) => settle({ result }),
@@ -102,16 +124,19 @@ export async function runAgyTurn({ cwd, instructions, message, mcp, sessionId, m
     const common = { model: picked.model, effort: picked.effort, policy: 'full-auto', permission: PERMISSION, executionScope: 'direct' };
     const run = (async () => {
       conversation = await driver.open({ cwd, ...common, ...(sessionId ? { resumeSessionId: sessionId } : {}), developerInstructions: instructions });
+      if (stopWait.signal.aborted) return;
       if (toolsListed) {
-        await Promise.race([toolsListed, sleep(TOOLS_WAIT_MS)]);
-        await sleep(TOOLS_SETTLE_MS);
+        await waitCancellable(toolsListed, TOOLS_WAIT_MS, stopWait.signal);
+        await waitCancellable(null, TOOLS_SETTLE_MS, stopWait.signal);
       }
+      if (stopWait.signal.aborted) return;
       const delivery = await driver.startTurn({ turnKey: 'turn', prompt: message, ...common });
       if (delivery.status !== 'accepted') settle({ error: `turn ${delivery.status}: ${delivery.reason}` });
     })().catch((error) => settle({ error: error instanceof Error ? error.message : String(error) }));
     outcome = await finished;
     void run;
   } finally {
+    stopWait.abort();
     clearTimeout(timer);
     await driver.close(true).catch(() => {});
   }

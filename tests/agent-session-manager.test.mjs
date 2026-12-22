@@ -481,6 +481,24 @@ test('an interrupted turn pauses the queue until the person resumes it', async (
   assert.equal(manager.resumeQueue('agent-session-00000000-0000-0000-0000-000000000000'), false);
 });
 
+test('a failed turn on a still-live process pauses the queue and resumeQueue drains it', async (t) => {
+  const { manager, sent, turns, status } = setup(t);
+  const session = await manager.create({ cwd, policy: 'workspace-write' });
+  await manager.send(session.id, { text: 'FAIL_LATER' });
+  assert.deepEqual(await manager.enqueue(session.id, { text: 'queued after failure' }), { ok: true, queued: true });
+
+  await until(() => status(session.id) === 'failed' && manager.list()[0].queuePaused);
+  assert.equal((await manager.timeline(session.id)).alive, true, 'driver stayed alive after turn failure');
+  assert.equal(turns(session.id)[0].status, 'failed');
+  await delay(60);
+  assert.equal(sent('turn/start').length, 1, 'a failed turn never drains queued messages automatically');
+
+  assert.equal(manager.resumeQueue(session.id), true);
+  await until(() => sent('turn/start').length === 2 && status(session.id) === 'idle' && manager.list()[0].queued.length === 0);
+  assert.deepEqual(turns(session.id).map((turn) => turn.status), ['failed', 'completed']);
+  assert.equal(manager.list()[0].queuePaused, false);
+});
+
 test('queued messages can be removed, are capped, and never send after the session closes', async (t) => {
   const { manager, sent } = setup(t);
   const session = await manager.create({ cwd, policy: 'workspace-write' });

@@ -43,8 +43,6 @@ export class StandInHost {
     this.now = opts.now ?? (() => new Date().toISOString());
     /** Real Git worktrees for sub-agents (`create(agent)`, `measure(agent)`); without it outcomes come from `world.outcomes`. */
     this.workspaces = opts.workspaces ?? null;
-    /** As the app launches Codex and Antigravity: the Swarm tools are listed from the start. */
-    this.fixedToolList = opts.fixedToolList ?? false;
     this.server = createServer((req, res) => void this.handle(req, res));
   }
 
@@ -109,7 +107,7 @@ export class StandInHost {
   }
 
   tools() {
-    return workstreamToolsForCaller({ role: 'orchestrator', swarmId: this.world.swarm?.id ?? null, fixedToolList: this.fixedToolList });
+    return workstreamToolsForCaller({ role: 'orchestrator', swarmId: this.world.swarm?.id ?? null });
   }
 
   context() {
@@ -397,10 +395,11 @@ export class StandInHost {
     const objective = str(args.objective) ?? fail('invalid_argument', 'StartTaskSwarm 需要 objective。');
     const { workstream } = this.world;
     if (!workstream.autonomy.autoTeamForComplexTasks) {
-      fail('operation_rejected', '这个 Workstream 关闭了「复杂任务自动组队」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。', { reason: 'auto_team_disabled' });
+      fail('operation_rejected', '这个 Workstream 关闭了「Workstream 自动组 Swarm」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。', { reason: 'auto_team_disabled' });
     }
     const title = str(args.title) ?? objective.slice(0, 80);
-    const task = args.taskId === undefined ? this.task(this.tool_CreateTask({ title, notes: objective }).id) : this.task(args.taskId);
+    const taskId = str(args.taskId);
+    const task = taskId ? this.task(taskId) : this.task(this.tool_CreateTask({ title, notes: objective }).id);
     if (!OPEN.has(task.status)) fail('operation_rejected', `${task.id} 已是 ${task.status}，不能再拉起 Swarm。`);
     if (this.openBlockers(task).length) fail('operation_rejected', `${task.id} 仍被 ${this.openBlockers(task).join('、')} 阻塞，不能拉起 Swarm。`, { reason: 'task_blocked' });
     const reused = this.world.swarm !== null;
