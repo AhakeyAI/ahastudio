@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "ahakey") (type "KiCad") (uri "${KIPRJMOD}/lib/ahakey.kicad_sym") (options "") (descr "AhaKey parts"))
+)
