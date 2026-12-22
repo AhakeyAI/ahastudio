@@ -400,6 +400,10 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   const withSwarm = workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' });
   for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(withSwarm.includes(tool), tool);
   assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null, fixedToolList: true }), WORKSTREAM_TOOL_NAMES);
+  for (const role of ['task-agent', 'listener', 'swarm-member']) {
+    assert.deepEqual(workstreamToolsForCaller({ role, swarmId: null, fixedToolList: true }), workstreamToolsForCaller({ role, swarmId: null }), role);
+  }
 
   // Real host: `_context` for an Orchestrator without a Swarm hides them.
   const root = tmpDir(t);
@@ -473,6 +477,11 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   await rpc('ping');
   assert.equal(notified(), 1);
   assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
+
+  // Swarm tools already listed (as for a fixedToolList client): the list did not change, so no notice.
+  await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-2', objective: 'x' } });
+  await rpc('ping');
+  assert.equal(notified(), 1);
 });
 
 test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitly turned on', () => {

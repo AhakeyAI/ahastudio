@@ -170,6 +170,8 @@ function runAgentMcpServer(options = {}) {
   const hostState = { idempotent: false };
   /** The caller's last `_context` (tool names and error format); fetched again when a call needs it. */
   let context = null;
+  /** Tool names of the client's last `tools/list`. */
+  let listed = new Set();
   const loadContext = async (signal) => {
     const res = await callTool(target, '_context', {}, signal, undefined, hostState, options);
     if (res && res.ok) context = res.result;
@@ -209,7 +211,9 @@ function runAgentMcpServer(options = {}) {
         write({ jsonrpc: '2.0', id: msg.id, result: {} }, framing);
       } else if (method === 'tools/list') {
         const res = await loadContext(controller.signal);
-        write({ jsonrpc: '2.0', id: msg.id, result: { tools: res && res.ok ? toolsFor(res.result) : [] } }, framing);
+        const tools = res && res.ok ? toolsFor(res.result) : [];
+        listed = new Set(tools.map((tool) => tool.name));
+        write({ jsonrpc: '2.0', id: msg.id, result: { tools } }, framing);
       } else if (method === 'tools/call') {
         const name = typeof params.name === 'string' ? params.name : '';
         // Unknown names still go to the host, which refuses them with its own message (and accepts
@@ -227,9 +231,9 @@ function runAgentMcpServer(options = {}) {
         const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
         const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
         write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
-        // A mounted Swarm adds the Swarm tools to tools/list; clients that ignore this still reach
-        // them through tools/call, which the host accepts once the Swarm is bound.
-        if (name === 'StartTaskSwarm' && res && res.ok) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
+        // A mounted Swarm adds the Swarm tools to tools/list, unless the host listed them from the start
+        // (`fixedToolList`): then nothing changed.
+        if (name === 'StartTaskSwarm' && res && res.ok && !listed.has('swarm')) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
       } else {
         write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } }, framing);
       }

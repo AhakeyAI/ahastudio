@@ -60,6 +60,8 @@ export interface WorkstreamCaller {
   taskId: string | null;
   /** Agent id of the Workstream's Orchestrator (the only message target of a task-agent or listener). */
   orchestratorAgentId: string;
+  /** The client needs a tool list that never changes (Codex reads it once; Antigravity): it sees tools that only work later. */
+  fixedToolList?: boolean;
 }
 
 const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
@@ -72,8 +74,8 @@ export const WORKSTREAM_GIT_TOOLS: ReadonlySet<string> = new Set<string>(['GitCo
 
 /** Declarative role matrix: what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
-  // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
-  // advertises them once a Swarm is mounted, and the host refuses them until then.
+  // `workstreamToolsForCaller` decides when the Swarm primitives are advertised; until a Swarm is
+  // mounted the host refuses them (`no_swarm`), advertised or not.
   orchestrator: ALL,
   user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && !WORKSTREAM_GIT_TOOLS.has(tool)),
   'task-agent': [
@@ -131,10 +133,12 @@ export function workstreamToolsForRole(role: WorkstreamCallerRole): readonly Wor
 /**
  * What `tools/list` advertises to one caller: an Orchestrator without a mounted Swarm does not see
  * the Swarm primitives (the MCP server emits `notifications/tools/list_changed` once one is bound).
+ * A `fixedToolList` client sees them from the start: Codex ignores that notification and its model can
+ * only call listed tools.
  */
-export function workstreamToolsForCaller(caller: Pick<WorkstreamCaller, 'role' | 'swarmId'>): readonly WorkstreamToolName[] {
+export function workstreamToolsForCaller(caller: Pick<WorkstreamCaller, 'role' | 'swarmId' | 'fixedToolList'>): readonly WorkstreamToolName[] {
   const tools = TOOLS_BY_ROLE[caller.role];
-  if (caller.role === 'orchestrator' && !caller.swarmId) return tools.filter((tool) => !WORKSTREAM_SWARM_TOOLS.has(tool));
+  if (caller.role === 'orchestrator' && !caller.swarmId && !caller.fixedToolList) return tools.filter((tool) => !WORKSTREAM_SWARM_TOOLS.has(tool));
   return tools;
 }
 

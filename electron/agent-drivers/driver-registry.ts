@@ -57,7 +57,9 @@ export interface NativeDriverOptions {
    * The Aha MCP server for an orchestrating session's process; throws when it cannot start. Without
    * it, a driver's orchestration capability is unused (the manager refuses to switch it on).
    */
-  coordinatorMcp?: (sessionId: string, options?: { swarmId?: string; swarmLobby?: boolean; workstreamId?: string; brainMcp?: boolean }) => AhaMcpServerSpec;
+  coordinatorMcp?: (sessionId: string, options?: {
+    swarmId?: string; swarmLobby?: boolean; workstreamId?: string; brainMcp?: boolean; fixedToolList?: boolean;
+  }) => AhaMcpServerSpec;
 }
 
 const AHA_ACP_SERVER_NAME: Readonly<Record<AcpLaunchSpec['driver'], string>> = {
@@ -242,13 +244,13 @@ export class DriverRegistry {
 /** Claude Code, ACP, and Pi drivers, launched as the person's own installed CLIs. */
 export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriverEntry[] {
   const coordinatorMcp = (
-    sessionId: string, swarmId?: string, swarmLobby?: boolean, workstreamId?: string, brainMcp?: boolean,
+    sessionId: string, swarmId?: string, swarmLobby?: boolean, workstreamId?: string, brainMcp?: boolean, fixedToolList?: boolean,
   ): AhaMcpServerSpec | undefined => {
     if (!swarmId && !swarmLobby && !workstreamId && !brainMcp) return undefined;
     if (!native.coordinatorMcp) throw new Error('Aha MCP Server is unavailable');
     const mcp = native.coordinatorMcp(sessionId, {
       ...(swarmId ? { swarmId } : {}), ...(swarmLobby ? { swarmLobby } : {}), ...(workstreamId ? { workstreamId } : {}),
-      ...(brainMcp ? { brainMcp } : {}),
+      ...(brainMcp ? { brainMcp } : {}), ...(fixedToolList ? { fixedToolList } : {}),
     });
     validateAhaMcpTools(mcp);
     return mcp;
@@ -275,7 +277,7 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   const acp = Object.values(ACP_LAUNCH_SPECS).map((spec): AgentDriverEntry => ({
     id: spec.driver, label: spec.label, command: spec.command, capabilities: driverCapabilities(spec.driver),
     launch: (sessionId, cwd, events, { policy, permission, executionScope, swarmId, swarmLobby, workstreamId, brainMcp, env }) => {
-      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
+      const mcp = coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp, spec.fixedToolList);
       return launchAcp(spec, cwd, events, {
         ...(mcp ? { mcp, role: 'coordinator' as const } : {}),
         ...(env ? { userEnv: env } : {}),

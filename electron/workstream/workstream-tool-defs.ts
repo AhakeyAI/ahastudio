@@ -280,7 +280,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   swarm: {
-    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | complete | title | models | model | channel. There is no sync / land: members commit with GitCommit only within the person\'s delivery ceiling, and you integrate their branches with GitMergePreview / GitMerge (under keep-changes the person reviews, commits and merges in the 变更 / 工作树 tabs). kill never forces. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    description: 'Nested Swarm management, only after StartTaskSwarm mounted one. action: status | add | kill | plan | approve_plan | grant | complete | title | models | model | channel. There is no sync / land: members commit with GitCommit only within the person\'s delivery ceiling, and you integrate their branches with GitMergePreview / GitMerge (under keep-changes the person reviews, commits and merges in the 变更 / 工作树 tabs). kill never forces. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
       type: 'object',
       properties: {

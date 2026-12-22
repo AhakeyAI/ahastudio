@@ -138,6 +138,36 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   return { ...rt, root, repo, swarm, orch };
 }
 
+test('a client that reads tools/list once (Codex) gets the Swarm tools at start; they are refused until StartTaskSwarm, then work', async (t) => {
+  const { service, ws, swarm } = await makeBridged(t);
+  const creds = service.orchestratorCredentials(ws.id, 'conv-1', { fixedToolList: true });
+  const orch = startMcp(creds);
+  t.after(() => orch.close());
+  const listed = await orch.tools();
+  const calls = {
+    swarm: { action: 'add', name: 'backend', cli: 'codex', brief: 'x' },
+    post_message: { text: 'hi' },
+    read_board: {},
+    board_wait: { timeoutSeconds: 1 },
+  };
+  for (const [tool, args] of Object.entries(calls)) {
+    assert.ok(listed.includes(tool), tool);
+    await assert.rejects(orch.call(tool, args), (error) => error instanceof McpToolError && error.data?.reason === 'no_swarm', tool);
+  }
+
+  // The host's own later lookups (hot bind, restore) keep the launched client's list.
+  await orch.call('CreateTask', { title: 'Fix add' });
+  const { swarmId } = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'swarm', objective: 'Agree on the interface.', reason: 'shared interface' });
+  await orch.call('swarm', { action: 'add', name: 'backend', cli: 'codex', brief: 'Stand by.' });
+  assert.ok(swarm.store.findMember(swarmId, 'backend'));
+  assert.equal(service.authenticate(creds.token).fixedToolList, true);
+
+  // The same conversation relaunched on a CLI that refreshes its list.
+  const relaunched = service.orchestratorCredentials(ws.id, 'conv-1', { fixedToolList: false });
+  assert.equal(relaunched.token, creds.token);
+  assert.equal(service.authenticate(creds.token).fixedToolList, false);
+});
+
 function mirror(store, wsId, swarmMemberId) {
   return store.listAgents(wsId, { includeArchived: true }).find((a) => a.swarmMemberId === swarmMemberId);
 }

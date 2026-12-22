@@ -164,7 +164,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - **任务管理**：`CreateTask`、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
 - **子 Agent 生命周期与热接力**：`SpawnAgent`（可写 Agent 立即返回并异步后台建工作树 `workspacePending`，失败自动退场并唤醒 `[spawn-failed]`）、`ListAgents`、`ReadAgentTranscript`、`InspectAgentOutcome`、`SendMessage`（含实时 `steer`）、`InterruptAgent`、`HandoffAgent`（同 Worktree / 分支跨 CLI 接力）、`RenameAgent`、`ArchiveAgent`
 - **人机协同与共享空间**：`AskUser`、`WithdrawAskUser`、`RequestAttention`、`SpaceDoc`
-- **嵌套 Swarm**：`StartTaskSwarm` + 4 个 Swarm 原语（`swarm`、`post_message`、`read_board`、`board_wait`；多个未完成嵌套 Swarm 时须显式传 `swarmId`）
+- **嵌套 Swarm**：`StartTaskSwarm` + 4 个 Swarm 原语（`swarm`、`post_message`、`read_board`、`board_wait`；多个未完成嵌套 Swarm 时须显式传 `swarmId`）。4 个原语在挂载 Swarm 后才列出；Codex 每个线程只读一次工具列表，Antigravity 则曾在列表中途变化后偶发模型接口 400，所以对这两者从一开始就列出（`fixedToolList`），挂载前调用仍被宿主以 `no_swarm` 拒绝
 - **D7.1 受管 Git**：`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`
 
 此外，`workstream-rollover.ts` 结合 `context-watermark.ts` 监控 Orchestrator 上下文水位，支持空闲自动压缩与无状态换脑交接；`sweepStalled` / `sweepStalledWakes` 在达到 `agentStallWarningMinutes`（默认 10 分钟）与 2× 时长时发出停滞提醒（不自动强杀）。

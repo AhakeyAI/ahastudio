@@ -87,6 +87,8 @@ export interface AcpLaunchSpec {
   permissionModeConfig?: AcpPermissionModeConfig;
   /** Arguments appended to `args` for a full-access launch when `fullAccessAtLaunch` is set. */
   fullAccessArgs?: readonly string[];
+  /** Lists the Orchestrator's Swarm tools from the start, so its tool list never changes during a turn. */
+  fixedToolList?: boolean;
 }
 
 /** Whether this launch's own arguments grant full access: a direct conversation's pick only. */
@@ -341,6 +343,8 @@ export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunc
       fullAccessAtLaunch: true,
     },
     fullAccessArgs: ['--dangerously-skip-permissions'],
+    // agy 1.6.1 sometimes got HTTP 400 on the model request right after StartTaskSwarm changed the list.
+    fixedToolList: true,
   },
   grok: { driver: 'grok', label: 'Grok', command: 'grok', args: ['agent', 'stdio'], env: {}, dialect: GROK_DIALECT },
   opencode: {
