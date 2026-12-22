@@ -31,7 +31,7 @@ export interface WorkstreamAutonomyConfig {
    * permission; fed to agent-runtime/autonomy.ts. Older snapshots carry only `policy`.
    */
   memberCeiling: PermissionCeiling;
-  /** Mirrors S2.5 `settings.swarmAutoTeam` (on unless the person turned it off explicitly). */
+  /** Mirrors `settings.workstreamAutoTeam` (default true): the Orchestrator may start a nested Swarm on its own. */
   autoTeamForComplexTasks: boolean;
   /** Mirrors S2.5 `settings.swarmAutoCleanup` (default true): clean up ended members' worktrees. */
   autoCleanupAfterPublish: boolean;

@@ -138,6 +138,40 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   return { ...rt, root, repo, swarm, orch };
 }
 
+test('Orchestrator lists the Swarm tools from the start; calls fail with no_swarm until StartTaskSwarm and stay listed across multi-Swarm restore', async (t) => {
+  const { service, ws, swarm } = await makeBridged(t);
+  const creds = service.orchestratorCredentials(ws.id, 'conv-1');
+  const orch = startMcp(creds);
+  t.after(() => orch.close());
+  const listed = await orch.tools();
+  const calls = {
+    swarm: { action: 'add', name: 'backend', cli: 'codex', brief: 'x' },
+    post_message: { text: 'hi' },
+    read_board: {},
+    board_wait: { timeoutSeconds: 1 },
+  };
+  for (const [tool, args] of Object.entries(calls)) {
+    assert.ok(listed.includes(tool), tool);
+    await assert.rejects(orch.call(tool, args), (error) => error instanceof McpToolError && error.data?.reason === 'no_swarm', tool);
+  }
+
+  await orch.call('CreateTask', { title: 'Fix add' });
+  const { swarmId } = await orch.call('StartTaskSwarm', { taskId: 'TASK-1', mode: 'swarm', objective: 'Agree on the interface.', reason: 'shared interface' });
+  await orch.call('swarm', { action: 'add', name: 'backend', cli: 'codex', brief: 'Stand by.' });
+  assert.ok(swarm.store.findMember(swarmId, 'backend'));
+
+  // Two active Swarms after restart leave caller.swarmId null, yet the Swarm tools remain listed so explicit swarmId calls work.
+  await orch.call('CreateTask', { title: 'Fix mul' });
+  const second = await orch.call('StartTaskSwarm', { taskId: 'TASK-2', mode: 'swarm', objective: 'Align mul.', reason: 'shared interface' });
+  const restored = service.restoreOrchestratorSession(ws.id, 'conv-1');
+  assert.equal(restored.swarmId, null);
+  assert.equal(restored.candidates.length, 2);
+  const afterRestore = await orch.tools();
+  for (const tool of Object.keys(calls)) assert.ok(afterRestore.includes(tool), tool);
+  const status = await orch.call('swarm', { action: 'status', swarmId: second.swarmId });
+  assert.equal(status.id, second.swarmId);
+});
+
 function mirror(store, wsId, swarmMemberId) {
   return store.listAgents(wsId, { includeArchived: true }).find((a) => a.swarmMemberId === swarmMemberId);
 }

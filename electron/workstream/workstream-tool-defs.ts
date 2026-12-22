@@ -268,7 +268,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   StartTaskSwarm: {
-    description: 'Mount a nested Swarm team on this conversation for one complex task (no restart). Returns your coordinator instructions; the Swarm tools then work right away.',
+    description: 'Mount a nested Swarm team on this conversation (no restart) for one task whose members must discuss with each other while they work, e.g. settle a shared interface or check each other\'s unfinished work. Independent pieces, however many, go to separate task-agents with SpawnAgent instead. Returns your coordinator instructions; the Swarm tools then work right away.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -278,13 +278,13 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         title: { type: 'string' },
         repoId: { type: 'string' },
         targetBranch: { type: 'string' },
-        reason: { type: 'string', description: 'One line on why this needs a team.' },
+        reason: { type: 'string', description: 'One line on what the members need to discuss with each other.' },
       },
       required: ['objective'],
     },
   },
   swarm: {
-    description: 'Nested Swarm management. action: status | add | kill | plan | approve_plan | grant | complete | title | models | model | channel. There is no sync / land: members commit with GitCommit only within the person\'s delivery ceiling, and you integrate their branches with GitMergePreview / GitMerge (under keep-changes the person reviews, commits and merges in the 变更 / 工作树 tabs). kill never forces. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
+    description: 'Nested Swarm management, only after StartTaskSwarm mounted one. action: status | add | kill | plan | approve_plan | grant | complete | title | models | model | channel. There is no sync / land: members commit with GitCommit only within the person\'s delivery ceiling, and you integrate their branches with GitMergePreview / GitMerge (under keep-changes the person reviews, commits and merges in the 变更 / 工作树 tabs). kill never forces. approve_plan / grant: only in the turn where the person just confirmed in chat (grant also releases a paused task agent\'s request: name=<handle>, request=<id>).',
     inputSchema: {
       type: 'object',
       properties: {

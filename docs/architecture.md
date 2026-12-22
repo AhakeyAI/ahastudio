@@ -135,6 +135,16 @@ Workstream 与 Swarm 共享同一套执行底座，避免双份状态机漂移�
 
 ## 6. Workstreams 与 Swarm 2.0 协同平台
 
+| | Workstream | Swarm |
+| --- | --- | --- |
+| 管什么 | 一摊长期的事：多个任务、多个仓库 | 一个任务 |
+| 怎么干 | Orchestrator 把任务分别派给子 Agent，子 Agent 只向它汇报 | 成员在消息板上边做边互相讨论、互相检查 |
+| 何时结束 | 一直在，直到你归档 | 任务做完就解散 |
+
+判断只看一条：**干活的人之间需不需要互相讨论？** 需要就为那个任务组 Swarm；不需要，任务再多、再大也是分别派给子 Agent。做完之后再找人审一遍也不算需要讨论。
+
+Orchestrator 的分派规则（`buildWorkstreamOrchestratorInstructions`）与 `StartTaskSwarm` 的工具说明按同一条标准书写；改动前后用 `npm run eval:workstream` 的 Swarm 场景（`parallel-independent`、`many-modules`、`review-after-change`、`cross-checking-team`、`coupled-negotiation`）对比。
+
 ### 6.1 统一数据归属模型
 
 所有 Swarm 都归属某个 Workstream（普通对话的 Swarm 归对话所属 Workstream，缺省归默认 Workstream `ws_default`），统一存储于 `runtime.db`：
@@ -154,7 +164,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 - **任务管理**：`CreateTask`、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
 - **子 Agent 生命周期与热接力**：`SpawnAgent`（可写 Agent 立即返回并异步后台建工作树 `workspacePending`，失败自动退场并唤醒 `[spawn-failed]`）、`ListAgents`、`ReadAgentTranscript`、`InspectAgentOutcome`、`SendMessage`（含实时 `steer`）、`InterruptAgent`、`HandoffAgent`（同 Worktree / 分支跨 CLI 接力）、`RenameAgent`、`ArchiveAgent`
 - **人机协同与共享空间**：`AskUser`、`WithdrawAskUser`、`RequestAttention`、`SpaceDoc`
-- **嵌套 Swarm**：`StartTaskSwarm` + 4 个 Swarm 原语（`swarm`、`post_message`、`read_board`、`board_wait`；多个未完成嵌套 Swarm 时须显式传 `swarmId`）
+- **嵌套 Swarm**：`StartTaskSwarm` + 4 个 Swarm 原语（`swarm`、`post_message`、`read_board`、`board_wait`；多个未完成嵌套 Swarm 时须显式传 `swarmId`）。4 个原语从一开始就在 Orchestrator 的工具列表中列出（与普通 Swarm 一致），不依赖 CLI 中途处理 `tools/list_changed`，重启恢复多个活跃 Swarm 时也不会丢失工具；挂载前调用仍被宿主以 `no_swarm` 拒绝
 - **D7.1 受管 Git**：`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`
 
 此外，`workstream-rollover.ts` 结合 `context-watermark.ts` 监控 Orchestrator 上下文水位，支持空闲自动压缩与无状态换脑交接；`sweepStalled` / `sweepStalledWakes` 在达到 `agentStallWarningMinutes`（默认 10 分钟）与 2× 时长时发出停滞提醒（不自动强杀）。
@@ -171,7 +181,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 ### 6.3 Swarm 2.0 协作模式
 
-- **入口**：主对话使用 `/swarm` 直接协作，或 `/teamwork` 先进入 `scoping` 制定分工蓝图、经用户本人回合 `swarm(action="approve_plan")` 确认后再启动成员；设置中显式开启 `swarmAutoTeam` 后，普通对话进入 lobby 模式，可在回合中调用 `start_swarm` 零重启组队。
+- **入口**：主对话使用 `/swarm` 直接协作，或 `/teamwork` 先进入 `scoping` 制定分工蓝图、经用户本人回合 `swarm(action="approve_plan")` 确认后再启动成员；设置中显式开启 `swarmAutoTeam`（默认关，只管普通对话）后，普通对话进入 lobby 模式，可在回合中调用 `start_swarm` 零重启组队。Workstream 的自动组队由另一个开关 `workstreamAutoTeam`（默认开）控制，映射到每个 Workstream 的 `autonomy.autoTeamForComplexTasks`；拆分前保存的 `swarmAutoTeam: false` 读作 `workstreamAutoTeam: false`。
 - **协作机制**：成员 4 态（`working` / `waiting` / `stopped` / `killed`），回合自然结束即零成本回到 `waiting`；支持多频道、`@name` / `@coordinator` / `@#channel` 唤醒、`#seq` 引用、环形互 `@` 限速熔断、实时 `steer` 纠偏与 `swarmAutoCleanup`（默认开启，自动清理完成且通过统一合并证明的干净成员工作树）。
 
 ---

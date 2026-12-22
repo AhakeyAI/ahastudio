@@ -57,7 +57,9 @@ export interface NativeDriverOptions {
    * The Aha MCP server for an orchestrating session's process; throws when it cannot start. Without
    * it, a driver's orchestration capability is unused (the manager refuses to switch it on).
    */
-  coordinatorMcp?: (sessionId: string, options?: { swarmId?: string; swarmLobby?: boolean; workstreamId?: string; brainMcp?: boolean }) => AhaMcpServerSpec;
+  coordinatorMcp?: (sessionId: string, options?: {
+    swarmId?: string; swarmLobby?: boolean; workstreamId?: string; brainMcp?: boolean;
+  }) => AhaMcpServerSpec;
 }
 
 const AHA_ACP_SERVER_NAME: Readonly<Record<AcpLaunchSpec['driver'], string>> = {

@@ -15,8 +15,8 @@ export const DEFAULT_USAGE_LIMIT_COOLDOWN_MS = 5 * 60_000;
 const MIN_COOLDOWN_MS = 30_000;
 const MAX_COOLDOWN_MS = 6 * 60 * 60_000;
 
-const USAGE_LIMIT = /usage[ _-]?limit|rate[ _-]?limit|too many requests|\b429\b|quota|limit (?:reached|exceeded)|out of credits|insufficient credits|overloaded|限额|额度|请求过于频繁/i;
-const WAIT = /(?:try again|retry|retry[- ]after|resets?|available(?: again)?|wait)\D{0,24}?((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)/i;
+const USAGE_LIMIT = /usage[ _-]?limit|rate[ _-]?limit|too many requests|\b429\b|quota|limit (?:reached|exceeded)|out of credits|insufficient credits|exhausted your capacity|prepaid balance is insufficient|overloaded|限额|额度|请求过于频繁/i;
+const WAIT = /(?:try again|retry|retry[- ]after|resets?|available(?: again)?|wait)\D{0,24}?((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])[\s,]*(?:and\s+)?)+)/i;
 const UNIT_MS: Array<[RegExp, number]> = [
   [/^d/i, 24 * 60 * 60_000], [/^h/i, 60 * 60_000], [/^m/i, 60_000], [/^s/i, 1_000],
 ];

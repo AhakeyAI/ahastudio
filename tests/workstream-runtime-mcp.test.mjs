@@ -74,7 +74,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked\./,
     /1\. Delegate to a standalone task-agent \(the default\):.*multi-file codebase audits.*producing a new shared report document \(SpaceDoc\).*belong in Tier 1, not Tier 3 \("reading a few files"\)/,
     /Link shared docs in chat as \[path\]\(document:\/\/path\)/,
-    /2\. Nested team \(Swarm\):/,
+    /2\. Nested team \(Swarm\):.*do the people doing this need to discuss with each other\?/,
     /3\. Do it yourself \(narrow exception only\):/,
     /Fire and return/,
     /Silent execution/,
@@ -88,6 +88,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   ]) {
     assert.match(prompt, needle);
   }
+  assert.doesNotMatch(prompt, /4\+ parallel slices/, 'the number of pieces never decides for a Swarm');
 
   // Tier ordering regression: Delegate First must lead; direct handling is the narrow #3 exception.
   const idxDelegate = prompt.indexOf('1. Delegate to a standalone task-agent (the default):');
@@ -140,8 +141,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const { service, store, ws, wakes, drivers } = rt;
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
-  // Before any nested Swarm exists the Orchestrator's tools/list hides the four Swarm tools.
-  assert.deepEqual((await orch.tools()).sort(), WORKSTREAM_TOOL_NAMES.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)).sort());
+  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
 
   const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
   assert.equal(task.id, 'TASK-1');
@@ -255,8 +255,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
     assert.deepEqual([...workstreamToolsForRole(role)].sort(), [...names].sort(), role);
     const mcp = startMcp(creds[role]);
     t.after(() => mcp.close());
-    const listed = role === 'orchestrator' ? names.filter((n) => !WORKSTREAM_SWARM_TOOLS.has(n)) : names;
-    assert.deepEqual((await mcp.tools()).sort(), [...listed].sort(), `tools/list for ${role}`);
+    assert.deepEqual((await mcp.tools()).sort(), [...names].sort(), `tools/list for ${role}`);
     const context = await rawCall(creds[role], '_context');
     assert.equal(context.body.result.role, role);
   }

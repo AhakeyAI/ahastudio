@@ -30,11 +30,15 @@ export function normalizeMemoryTidyUp(raw: unknown): MemoryTidyUpSettings | unde
 
 export interface OrchestrationSettings {
   /**
-   * Swarm: plain main conversations decide on their own when to start a team. Default off: only an
-   * explicit `true` mounts the lobby (manual /swarm and /teamwork always work). Workstream
-   * auto-teaming (`autonomy.autoTeamForComplexTasks`) stays on unless this is explicitly `false`.
+   * Plain conversations decide on their own when to start a Swarm (default off; stored only when on).
+   * Off, no lobby is mounted; manual /swarm and /teamwork always work.
    */
-  swarmAutoTeam?: boolean;
+  swarmAutoTeam?: true;
+  /**
+   * A Workstream's Orchestrator may start a nested Swarm on its own (`autonomy.autoTeamForComplexTasks`;
+   * default on; stored only when off). Off, it starts one only on the person's /swarm or /teamwork.
+   */
+  workstreamAutoTeam?: false;
   /** Swarm/Workstream: end members and remove clean worktrees when they are done (default on; stored only when off). */
   swarmAutoCleanup?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; stored only when off). */
@@ -76,6 +80,11 @@ export function plainConversationAutoTeam(settings: Pick<OrchestrationSettings, 
   return settings?.swarmAutoTeam === true;
 }
 
+/** A Workstream's Orchestrator may start nested Swarms on its own unless the person turned it off. */
+export function workstreamAutoTeam(settings: Pick<OrchestrationSettings, 'workstreamAutoTeam'> | null | undefined): boolean {
+  return settings?.workstreamAutoTeam !== false;
+}
+
 export function normalizeOrchestrationSettings(
   raw?: Partial<OrchestrationSettings> | null,
 ): OrchestrationSettings {
@@ -85,7 +94,9 @@ export function normalizeOrchestrationSettings(
   const taskKinds = normalizeCustomTaskKinds(raw.taskKinds);
   const agentModels = withoutUnknownKinds(normalizeAgentModelSettings(raw.agentModels), taskKinds ?? []);
   return {
-    ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
+    ...(raw.swarmAutoTeam === true ? { swarmAutoTeam: true as const } : {}),
+    // Before the two switches were split, a stored `swarmAutoTeam: false` also turned Workstream auto-teaming off.
+    ...(raw.workstreamAutoTeam === false || (raw.swarmAutoTeam as unknown) === false ? { workstreamAutoTeam: false as const } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),

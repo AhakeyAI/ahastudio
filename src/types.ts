@@ -1422,11 +1422,10 @@ export interface ProviderModels {
 }
 
 export interface OrchestrationSettings {
-  /**
-   * Swarm: plain conversations start teams on their own only when `true` (default off). Workstream
-   * auto-teaming stays on unless this is explicitly `false`.
-   */
-  swarmAutoTeam?: boolean;
+  /** Plain conversations start a Swarm on their own (default off; `true` when on). */
+  swarmAutoTeam?: true;
+  /** A Workstream's Orchestrator starts nested Swarms on its own (default on; `false` when off). */
+  workstreamAutoTeam?: false;
   /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
@@ -1453,6 +1452,7 @@ export interface PermissionPolicySettings {
 
 export interface OrchestrationSettingsPatch {
   swarmAutoTeam?: boolean;
+  workstreamAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
   memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;

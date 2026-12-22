@@ -65,7 +65,7 @@ import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
-import { agentScheduling, plainConversationAutoTeam } from './orchestration/orchestration-settings.js';
+import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
 import { AGENT_DRIVER_IDS, normalizeDriverId } from './agent-drivers/driver-capabilities.js';
 import { effortLevels } from './agent-runtime/model-settings.js';
 import { WORKER_LAUNCH_OPTION_CATALOG } from './orchestration/worker-launch-catalog.js';
@@ -1006,7 +1006,7 @@ async function startApp() {
   await workstreamService.recoverSpace();
   const orchestrationToggleDefaults = () => {
     const settings = swarmSettings();
-    return { autoTeamForComplexTasks: settings.swarmAutoTeam !== false, autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
+    return { autoTeamForComplexTasks: workstreamAutoTeam(settings), autoCleanupAfterPublish: settings.swarmAutoCleanup !== false };
   };
   const workstreamAutonomyDefaults = (cliId?: string) => {
     const driver = normalizeDriverId(cliId ?? defaultOrchestratorCli());
@@ -1016,7 +1016,7 @@ async function startApp() {
       memberCeiling: snapshotRunningPermission({ permission: resolved, network: false }),
     };
   };
-  // swarmAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
+  // workstreamAutoTeam / swarmAutoCleanup map onto every Workstream's autonomy (I3: settings UI only).
   const syncWorkstreamAutonomy = () => {
     const wanted = orchestrationToggleDefaults();
     for (const ws of workstreamStore.listWorkstreams()) {

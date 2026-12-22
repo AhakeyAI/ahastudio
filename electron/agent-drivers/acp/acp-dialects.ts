@@ -64,6 +64,8 @@ export interface AcpDialect {
   /** Picks the authentication method when `session/new` says sign-in is required. */
   authMethod?(advertised: readonly string[], env: NodeJS.ProcessEnv): string | undefined;
   promptErrorDetail?(error: { message: string; data?: unknown }): string | undefined;
+  /** The model error an `end_turn` turn really stopped on, when the agent reports it only as its last reply text. */
+  replyError?(finalText: string): string | undefined;
 }
 
 /**
@@ -194,6 +196,21 @@ function normalizeAgyToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
   };
 }
 
+/**
+ * agy ends a turn its model request, quota or executor broke with `end_turn` and a standalone `⚠ ...`
+ * line at the end of the reply (e.g. "⚠ INVALID_ARGUMENT (code 400): ...", "⚠ Individual quota reached...").
+ * Tested against `finalText.trimEnd()` so CRLF and trailing spaces never leak or backtrack.
+ */
+const ANTIGRAVITY_REPLY_ERROR = new RegExp(
+  '(?:^|\\r?\\n)⚠ (' +
+    '[A-Z][A-Z_]*[A-Z] \\(code (?:\\d{3}|[1-9]|1[0-6])\\)(?::[^\\r\\n]*)?' +
+    '|(?:(?:Individual|Third-party|Weekly) quota reached|(?:5-hour|Weekly) (?:third-party )?(?:(?:usage|quota) )?limit reached|(?:Third-party (?:usage|quota)|Usage|Quota) limit reached|You have exhausted your (?:quota|capacity) on this model|Your organization\'s prepaid balance is insufficient)\\b[^\\r\\n]*' +
+    '|(?:agent executor error|failed to construct executor|request failed \\(code [45]\\d{2}\\)|request failed with status [45]\\d{2}):[^\\r\\n]*' +
+    '|request failed with empty body \\(code [45]\\d{2}\\)' +
+    '|There was a network issue connecting to the server, please try again\\.' +
+  ')$',
+);
+
 export const ANTIGRAVITY_DIALECT: AcpDialect = {
   // With forms, ask_question carries a write-in field per question; permissions cannot carry text.
   clientCapabilities: { elicitation: { form: {} } },
@@ -209,6 +226,7 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
     const cause = AGY_RETRY_NOTICE.exec(chunk)?.[1];
     return cause ? `模型输出无效，Antigravity 正在重试（${cause}）` : undefined;
   },
+  replyError: (finalText) => ANTIGRAVITY_REPLY_ERROR.exec(finalText.trimEnd())?.[1]?.trim(),
   promptErrorDetail: (error) => {
     const raw = text(object(error.data).details) ?? error.message;
     const prefix = /^Cloud Code Assist API error \(\d{3}\):\s*/u.exec(raw);

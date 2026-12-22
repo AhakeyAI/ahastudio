@@ -17,7 +17,7 @@ import {
 import { headCap, paginateTranscript, tailCap, TRANSCRIPT_MAX_BYTES } from '../dist-electron/workstream/workstream-transcript.js';
 import { isInsideRoot } from '../dist-electron/workstream/workstream-service.js';
 import { SETUP_NOTES_MAX_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
-import { normalizeOrchestrationSettings, plainConversationAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
+import { normalizeOrchestrationSettings, plainConversationAutoTeam, workstreamAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
 import { makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor, WS_MCP_SERVER } from './helpers/workstream-harness.mjs';
 
 const question = (header = '方案') => ({
@@ -393,20 +393,21 @@ test('setup notes: injected into the task-agent preamble in path order within 4 
   await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle' });
 });
 
-test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTaskSwarm emits tools/list_changed', async (t) => {
+test('Orchestrator lists the Swarm tools from the start; MCP notifies list_changed only if they were previously unlisted', async (t) => {
   for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(WORKSTREAM_TOOL_NAMES.includes(tool), tool);
-  const noSwarm = workstreamToolsForCaller({ role: 'orchestrator' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(noSwarm.includes(tool), false, tool);
-  const withSwarm = workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(withSwarm.includes(tool), tool);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null }), WORKSTREAM_TOOL_NAMES);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' }), WORKSTREAM_TOOL_NAMES);
   assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
+  for (const role of ['task-agent', 'listener']) {
+    for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(workstreamToolsForCaller({ role, swarmId: null }).includes(tool), false, `${role}:${tool}`);
+  }
 
-  // Real host: `_context` for an Orchestrator without a Swarm hides them.
+  // Real host: `_context` for an Orchestrator lists the Swarm tools up front (no_swarm still refuses before StartTaskSwarm).
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const { service, ws } = await makeRuntime(t, { root, repo });
   const context = await rawCall(service.orchestratorCredentials(ws.id), '_context');
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(context.body.result.tools.includes(tool), false, tool);
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(context.body.result.tools.includes(tool), tool);
 
   // MCP server over a scripted host: the notification follows a successful StartTaskSwarm only.
   let swarmBound = false;
@@ -473,6 +474,11 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   await rpc('ping');
   assert.equal(notified(), 1);
   assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
+
+  // Swarm tools already listed: the list did not change, so no notice.
+  await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-2', objective: 'x' } });
+  await rpc('ping');
+  assert.equal(notified(), 1);
 });
 
 test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitly turned on', () => {
@@ -481,7 +487,11 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: false }), false);
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: true }), true);
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
-  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
+  // Saved before the split, `false` had also switched Workstream auto-teaming off; it still does.
+  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { workstreamAutoTeam: false });
+  assert.equal(workstreamAutoTeam(undefined), true);
+  assert.equal(workstreamAutoTeam({}), true);
+  assert.equal(workstreamAutoTeam({ workstreamAutoTeam: false }), false);
   assert.deepEqual(normalizeOrchestrationSettings({}), {});
   // Project Brain's retired switches are read without error and dropped.
   assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), {});

@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
+import { classifyTurnFailure } from '../dist-electron/agent-runtime/turn-failure.js';
 import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 
 const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
@@ -40,7 +41,7 @@ function fakeChild() {
 }
 
 /** A scripted ACP agent; `permissionOptions` makes each prompt ask once before ending the turn. */
-function agent(child, { sessionNew, permissionOptions = null, refuseMode = null, toolCall = null } = {}) {
+function agent(child, { sessionNew, permissionOptions = null, refuseMode = null, toolCall = null, reply = null, stopReason = 'end_turn' } = {}) {
   const seen = [];
   const answers = [];
   const send = (message) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -63,7 +64,8 @@ function agent(child, { sessionNew, permissionOptions = null, refuseMode = null,
       send({ id, result: { configOptions: sessionNew.configOptions?.map((o) => (o.id === params.configId ? { ...o, currentValue: params.value } : o)) } });
     } else if (method === 'session/prompt') {
       if (!permissionOptions) {
-        send({ id, result: { stopReason: 'end_turn' } });
+        for (const text of reply ?? []) send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+        send({ id, result: { stopReason } });
         return;
       }
       const requestId = 900 + seen.length;
@@ -114,6 +116,54 @@ const OPTIONS = [
   { optionId: 'once', name: 'Once', kind: 'allow_once' },
   { optionId: 'no', name: 'No', kind: 'reject_once' },
 ];
+
+test('Antigravity: a model error reported as the last reply text fails the turn; prose about errors does not', async (t) => {
+  const run = async (driver, reply, stopReason) => {
+    const sessionNew = driver === 'opencode' ? OPENCODE_SESSION : AGY_MODES();
+    const { acp, rec } = await openDriver(driver, { sessionNew, reply, ...(stopReason ? { stopReason } : {}) });
+    t.after(() => acp.close(true));
+    await acp.startTurn({ turnKey: 't', prompt: 'go', policy: 'workspace-write' });
+    return rec.finished;
+  };
+  const bad = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.';
+  const failed = await run('antigravity', ['⚠ INVALID_ARG', 'UMENT (code 400): Request contains an invalid argument.  \r\n']);
+  assert.deepEqual([failed.stopReason, failed.error], ['failed', bad]);
+  const partial = await run('antigravity', ['任务已建好。\n\n', `⚠ ${bad}\n`]);
+  assert.deepEqual([partial.stopReason, partial.error], ['failed', bad]);
+  assert.match(partial.finalText, /任务已建好/);
+
+  const quota = await run('antigravity', ['⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n']);
+  assert.equal(classifyTurnFailure(quota).kind, 'usage-limit', 'a spent quota cools the CLI down');
+
+  const individualQuota = await run('antigravity', ['⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.\r\n']);
+  assert.equal(individualQuota.stopReason, 'failed');
+  assert.deepEqual(classifyTurnFailure(individualQuota), { kind: 'usage-limit', retryAfterMs: 150 * 60_000 });
+
+  for (const line of [
+    'RESOURCE_EXHAUSTED (code 8): quota exceeded',
+    'You have exhausted your capacity on this model.',
+    'agent executor error: generating: Error 500, Message: internal',
+    'request failed (code 503): unavailable',
+    'There was a network issue connecting to the server, please try again.',
+  ]) {
+    const out = await run('antigravity', [`\n⚠ ${line}\n`]);
+    assert.deepEqual([out.stopReason, out.error], ['failed', line], line);
+  }
+
+  for (const reply of [
+    ['日志里有这一行：\n\n⚠ ' + bad + '\n\n我已经改好了参数。'],
+    ['接口返回了 ' + bad],
+    ['⚠ 注意：接口可能返回 400。'],
+    ['```\n⚠ ' + bad + '\n```'],
+  ]) {
+    const done = await run('antigravity', reply);
+    assert.deepEqual([done.stopReason, done.error], ['completed', null], reply[0]);
+  }
+  const cancelled = await run('antigravity', [`⚠ ${bad}`], 'cancelled');
+  assert.equal(cancelled.error, null, 'only an end_turn is reread');
+  const other = await run('opencode', [`⚠ ${bad}`]);
+  assert.deepEqual([other.stopReason, other.error], ['completed', null], 'other agents report errors their own way');
+});
 
 test('Antigravity full access is a direct-only launch flag; sandboxed workers never get it', () => {
   const spec = ACP_LAUNCH_SPECS.antigravity;

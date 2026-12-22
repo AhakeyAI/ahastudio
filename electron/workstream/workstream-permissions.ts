@@ -72,8 +72,9 @@ export const WORKSTREAM_GIT_TOOLS: ReadonlySet<string> = new Set<string>(['GitCo
 
 /** Declarative role matrix: what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
-  // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
-  // advertises them once a Swarm is mounted, and the host refuses them until then.
+  // Swarm primitives are listed from the start for every Orchestrator (matching plain Swarm lobby),
+  // so no CLI depends on mid-turn `tools/list_changed` and multi-Swarm restarts never hide them;
+  // the host still refuses them with `no_swarm` until a Swarm is mounted or named by `swarmId`.
   orchestrator: ALL,
   user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && !WORKSTREAM_GIT_TOOLS.has(tool)),
   'task-agent': [
@@ -129,13 +130,12 @@ export function workstreamToolsForRole(role: WorkstreamCallerRole): readonly Wor
 }
 
 /**
- * What `tools/list` advertises to one caller: an Orchestrator without a mounted Swarm does not see
- * the Swarm primitives (the MCP server emits `notifications/tools/list_changed` once one is bound).
+ * What `tools/list` advertises to one caller. Orchestrators see the Swarm primitives from the start
+ * (matching plain Swarm lobby) so clients never rely on mid-turn `tools/list_changed` and restarts
+ * with multiple active Swarms still expose them; calls before mounting still fail with `no_swarm`.
  */
 export function workstreamToolsForCaller(caller: Pick<WorkstreamCaller, 'role' | 'swarmId'>): readonly WorkstreamToolName[] {
-  const tools = TOOLS_BY_ROLE[caller.role];
-  if (caller.role === 'orchestrator' && !caller.swarmId) return tools.filter((tool) => !WORKSTREAM_SWARM_TOOLS.has(tool));
-  return tools;
+  return TOOLS_BY_ROLE[caller.role];
 }
 
 export function isWorkstreamToolName(tool: string): tool is WorkstreamToolName {

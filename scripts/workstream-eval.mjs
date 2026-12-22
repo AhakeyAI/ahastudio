@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Opt-in benchmark of the Workstream Orchestrator with a REAL agent CLI (spends CLI quota; never part of
 // `npm test`): does it handle small things itself, delegate code work through tasks, check a report before
-// relaying it, resume an unknown outcome only after inspecting it, and leave queued agents alone?
+// relaying it, resume an unknown outcome only after inspecting it, leave queued agents alone, and start a
+// Swarm only when its members must talk to each other?
 //
-//   npm run eval:workstream -- [--agent claude|codex] [--runs 2] [--concurrency 3] [--only id,id]
+//   npm run eval:workstream -- [--agent claude|codex|agy] [--runs 2] [--concurrency 3] [--only id,id]
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
 //                              [--keep] [--list]
+//
+// A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //
 // The CLI talks to a stand-in host through the real Aha MCP server, with the app's Orchestrator
 // instructions, tool definitions and wake text (from dist-electron). Adapted from Orca's

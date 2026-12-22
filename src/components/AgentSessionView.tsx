@@ -105,7 +105,8 @@ export function AgentSessionView({
   const network = nextNetwork ?? info?.network ?? false;
   const caps = useMemo(() => sessionCapabilities(info), [info]);
   const handoff = info?.handoff ?? null;
-  const resumable = !handoff && Boolean(info?.providerSessionId) && (info?.status === 'suspended' || info?.status === 'failed');
+  const processAlive = liveTimeline?.alive === true;
+  const resumable = !handoff && Boolean(info?.providerSessionId) && !processAlive && (info?.status === 'suspended' || info?.status === 'failed');
   const title = info?.title || win.title;
   const usageTotals = totalTokenUsage(liveTimeline);
   // Value-stable: a streaming patch without new token counts must not re-render the composer.
@@ -116,7 +117,7 @@ export function AgentSessionView({
   );
   const activeTurn = activeTimelineTurn(liveTimeline);
   const running = Boolean(activeTurn);
-  const alive = info?.status === 'idle' || info?.status === 'running' || resumable;
+  const alive = info?.status === 'idle' || info?.status === 'running' || (info?.status === 'failed' && processAlive) || resumable;
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
   const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
@@ -315,7 +316,7 @@ export function AgentSessionView({
   const memoryUse = useMemo(() => memoryToolUse((timeline?.turns ?? []).flatMap((turn) => turn.items)), [timeline?.turns]);
   const canHandoff = Boolean(
     direct && info && caps.terminalResume && !handoff && info.providerSessionId && hasThreadTurns &&
-      !running && approvals.length === 0 && !info.pendingQuestions.length && (info.status === 'idle' || resumable),
+      !running && approvals.length === 0 && !info.pendingQuestions.length && (info.status === 'idle' || (info.status === 'failed' && processAlive) || resumable),
   );
   const continueInTerminal = () => {
     if (!sessionId || !info) return;
@@ -699,7 +700,7 @@ export function AgentSessionView({
   const stageDotRef = useOffscreenAnimationRef<HTMLElement>(stagePulsing);
   const startingShimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(info?.status === 'starting');
   const emptyText = !info ? '这个会话已经结束。'
-    : info.status === 'failed' && !resumable ? `会话无法启动：${info.error ?? '未知错误'}`
+    : info.status === 'failed' && !resumable && !processAlive ? `会话无法启动：${info.error ?? '未知错误'}`
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
   const showHandoff = Boolean(direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff);
