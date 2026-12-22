@@ -64,6 +64,8 @@ export interface AcpDialect {
   /** Picks the authentication method when `session/new` says sign-in is required. */
   authMethod?(advertised: readonly string[], env: NodeJS.ProcessEnv): string | undefined;
   promptErrorDetail?(error: { message: string; data?: unknown }): string | undefined;
+  /** The model error an `end_turn` turn really stopped on, when the agent reports it only as its last reply text. */
+  replyError?(finalText: string): string | undefined;
 }
 
 /**
@@ -196,6 +198,9 @@ function normalizeAgyToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
   };
 }
 
+/** agy ends a turn its model request broke with `end_turn` and this as the last line, e.g. "⚠ INVALID_ARGUMENT (code 400): ...". */
+const ANTIGRAVITY_REPLY_ERROR = /(?:^|\n)⚠ ([A-Z][A-Z_]*[A-Z] \(code \d{3}\): [^\n]+)\s*$/;
+
 export const ANTIGRAVITY_DIALECT: AcpDialect = {
   // With forms, ask_question carries a write-in field per question; permissions cannot carry text.
   clientCapabilities: { elicitation: { form: {} } },
@@ -211,6 +216,7 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
     const cause = AGY_RETRY_NOTICE.exec(chunk)?.[1];
     return cause ? `模型输出无效，Antigravity 正在重试（${cause}）` : undefined;
   },
+  replyError: (finalText) => ANTIGRAVITY_REPLY_ERROR.exec(finalText)?.[1],
   promptErrorDetail: (error) => {
     const raw = text(object(error.data).details) ?? error.message;
     const prefix = /^Cloud Code Assist API error \(\d{3}\):\s*/u.exec(raw);
