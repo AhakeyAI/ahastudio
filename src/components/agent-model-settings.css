@@ -14,6 +14,7 @@
 .ams-kinds-count { margin-left: auto; color: var(--ink-faint); }
 .ams-kinds + .ams-row, .ams-kinds > .ams-row { border-top: 1px solid var(--border-subtle); }
 .ams-row.is-kind { padding-left: 31px; }
+.ams-add-kind { gap: 6px; color: var(--ink-muted); font-size: var(--fs-meta); }
 .ams-row:hover:not(:disabled) { background: var(--bg-hover-subtle); }
 .ams-row:disabled { cursor: default; }
 .ams-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
@@ -38,4 +39,8 @@
 .ams-hint { margin: 0; color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.5; }
 .ams-warning { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--status-warning-soft); color: var(--status-warning-ink); font-size: var(--fs-meta); line-height: 1.5; }
 .ams-warning svg { flex: none; margin-top: 2px; }
+.ams-textarea { height: auto; min-height: 52px; padding: 6px 10px; line-height: 1.5; resize: vertical; }
+.ams-warning p { margin: 0; }
+.ams-delete-actions { display: flex; gap: 6px; margin-top: 8px; }
+.ams-delete-kind { margin-right: auto; }
 .ams-form .ams-error, .ams-section > .ams-error { margin: 0; color: var(--status-danger-ink); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }

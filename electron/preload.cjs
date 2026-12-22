@@ -132,6 +132,7 @@ const api = {
   orchestrationSettings: {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),
+    taskKindUsage: (kind) => ipcRenderer.invoke('settings:task-kind-usage', kind),
     onChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('settings:orchestration-changed', listener);

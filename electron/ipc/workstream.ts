@@ -5,7 +5,7 @@ import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
-import { AGENT_MODEL_ROLES, type AgentModelRole } from '../agent-runtime/model-settings.js';
+import { AGENT_MODEL_ROLES, isAgentModelRole, taskModelRole, type AgentModelRole } from '../agent-runtime/model-settings.js';
 import type { IpcContext } from './context.js';
 import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
 import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
@@ -325,19 +325,21 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   // The model settings of one Workstream: reads and writes never touch another Workstream or the global defaults.
   const agentModels = (id: string) => {
     const models = service.agentModels;
+    const kinds = models?.customKinds() ?? [];
     const role = (name: AgentModelRole) => models?.effective(id, name) ?? { setting: null, source: 'none' as const, followsTask: false };
     return {
       agentModels: {
         override: models?.override(id) ?? {},
         global: models?.global() ?? {},
-        effective: Object.fromEntries(AGENT_MODEL_ROLES.map((name) => [name, role(name)])),
+        effective: Object.fromEntries([...AGENT_MODEL_ROLES, ...kinds.map((kind) => taskModelRole(kind.id))].map((name) => [name, role(name)])),
+        kinds,
         orchestrator: { cliId: service.orchestratorCli(id), sessionId: host.orchestratorSessionId(id) },
       },
     };
   };
   secure('agent-models', z.object({ workstreamId }).strict(), (input) => agentModels(input.workstreamId));
   secure('set-agent-model', z.object({
-    workstreamId, role: z.enum(AGENT_MODEL_ROLES),
+    workstreamId, role: z.string().max(40).refine(isAgentModelRole, 'unknown role'),
     setting: z.object({
       cliId: z.string().max(32).nullable(), model: z.string().max(200).nullable(), effort: z.string().max(64).nullable(),
       mode: z.enum(['fixed', 'default']), follow: z.literal('task').optional(),
@@ -347,7 +349,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     }).strict().nullable(),
   }).strict(), async (input) => {
     writable(input.workstreamId);
-    await service.setAgentModel(input.workstreamId, input.role, input.setting);
+    await service.setAgentModel(input.workstreamId, input.role as AgentModelRole, input.setting);
     return agentModels(input.workstreamId);
   });
   secure('acknowledge-unknown-outcome', z.object({ workstreamId, agentId }).strict(), (input) => ({

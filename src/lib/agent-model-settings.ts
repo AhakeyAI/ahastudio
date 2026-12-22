@@ -1,5 +1,5 @@
 import type {
-  AgentDriverId, AgentHarness, AgentModelFallback, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, EffectiveAgentModel, ProviderModels,
+  AgentDriverId, AgentHarness, AgentModelFallback, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, CustomTaskKind, CustomTaskKindId, EffectiveAgentModel, ProviderModels,
   WorkstreamAgentModelsView,
 } from '../types';
 import { effortLabel } from './composer-tokens';
@@ -9,12 +9,17 @@ import { DRIVER_LABELS } from './session-capabilities';
 export const MAIN_ROLES = ['coordinator', 'task', 'swarm'] as const satisfies readonly AgentModelRole[];
 export type MainRole = (typeof MAIN_ROLES)[number];
 export const TASK_KIND_ROLES = ['task:research', 'task:review', 'task:test', 'task:integration'] as const satisfies readonly AgentModelRole[];
-export const AGENT_MODEL_ROLES: readonly AgentModelRole[] = [...MAIN_ROLES, ...TASK_KIND_ROLES];
+export const customKindRole = (id: CustomTaskKindId): AgentModelRole => `task:${id}`;
+/** The kinds in the order they are listed: built-in ones, then the person's. */
+export const kindRoles = (kinds: readonly CustomTaskKind[]): AgentModelRole[] => [...TASK_KIND_ROLES, ...kinds.map((kind) => customKindRole(kind.id))];
+export const modelRoles = (kinds: readonly CustomTaskKind[]): AgentModelRole[] => [...MAIN_ROLES, ...kindRoles(kinds)];
 
 export const isKindRole = (role: AgentModelRole): boolean => role.startsWith('task:');
 export const mainRole = (role: AgentModelRole): MainRole => (isKindRole(role) ? 'task' : role as MainRole);
 
-export const ROLE_META: Record<AgentModelRole, { label: string; description: string }> = {
+export const customKindId = (role: AgentModelRole): CustomTaskKindId | null => (role.startsWith('task:custom-') ? role.slice('task:'.length) as CustomTaskKindId : null);
+
+const ROLE_META: Record<MainRole | (typeof TASK_KIND_ROLES)[number], { label: string; description: string }> = {
   coordinator: { label: '协调者', description: '和你对话、拆分并分派任务的 Agent。' },
   task: { label: 'Task agent', description: '协调者为每个任务派出的 Agent。' },
   swarm: { label: 'Swarm 成员', description: '嵌套 Swarm 里的成员。' },
@@ -24,12 +29,40 @@ export const ROLE_META: Record<AgentModelRole, { label: string; description: str
   'task:integration': { label: '整合冲突', description: '解决合并冲突的临时 Agent，由应用自动识别。' },
 };
 
+export function roleMeta(role: AgentModelRole, kinds: readonly CustomTaskKind[] = []): { label: string; description: string } {
+  const id = customKindId(role);
+  if (!id) return ROLE_META[role as keyof typeof ROLE_META];
+  const kind = kinds.find((entry) => entry.id === id);
+  return { label: kind ? kind.name.trim() || '未命名类型' : '已删除的类型', description: kind?.description ?? '' };
+}
+
 /** A role's name on its own, outside the task agents' list. */
-export const roleName = (role: AgentModelRole): string => (isKindRole(role) ? `Task agent（${ROLE_META[role].label}）` : ROLE_META[role].label);
+export const roleName = (role: AgentModelRole, kinds: readonly CustomTaskKind[] = []): string =>
+  (isKindRole(role) ? `Task agent（${roleMeta(role, kinds).label}）` : roleMeta(role).label);
+
+// Mirrors CUSTOM_TASK_KIND_LIMITS and parseCustomTaskKind in electron/agent-runtime/model-settings.ts, which has the last word.
+export const KIND_LIMITS = { count: 8, name: 20, description: 200 } as const;
+const RESERVED_NAMES = new Set(['research', 'review', 'test', 'integration', 'other', '其他', '默认', 'task', 'task agent', ...TASK_KIND_ROLES.map((role) => ROLE_META[role].label)]);
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+export function kindProblem(kind: CustomTaskKind, kinds: readonly CustomTaskKind[]): string | null {
+  const name = oneLine(kind.name);
+  if (!name) return '请填写类型名称。';
+  if ([...name].length > KIND_LIMITS.name) return `类型名称不能超过 ${KIND_LIMITS.name} 个字。`;
+  if (/["`<>]/.test(name)) return '类型名称不能包含引号、反引号或尖括号。';
+  if (RESERVED_NAMES.has(name.toLowerCase())) return `「${name}」是内置名称，请换一个。`;
+  if (kinds.some((entry) => entry.id !== kind.id && oneLine(entry.name).toLowerCase() === name.toLowerCase())) return `已经有名为「${name}」的类型。`;
+  const description = oneLine(kind.description);
+  if (!description) return '请填写什么时候用这个类型。';
+  return [...description].length > KIND_LIMITS.description ? `使用说明不能超过 ${KIND_LIMITS.description} 个字。` : null;
+}
+
+export const sameKind = (a: CustomTaskKind, b: CustomTaskKind | undefined): boolean =>
+  Boolean(b) && oneLine(a.name) === b!.name && oneLine(a.description) === b!.description;
 
 /** Every role's own stored choice, null while it inherits. */
-export const storedSettings = (settings: AgentModelSettings): Record<AgentModelRole, AgentModelSetting | null> =>
-  Object.fromEntries(AGENT_MODEL_ROLES.map((role) => [role, settings[role] ?? null])) as Record<AgentModelRole, AgentModelSetting | null>;
+export const storedSettings = (settings: AgentModelSettings, kinds: readonly CustomTaskKind[] = []): Record<AgentModelRole, AgentModelSetting | null> =>
+  Object.fromEntries(modelRoles(kinds).map((role) => [role, settings[role] ?? null])) as Record<AgentModelRole, AgentModelSetting | null>;
 
 /** Whose settings are edited: one Workstream's own, or the global defaults. */
 export type ModelScope = 'workstream' | 'global';
@@ -209,13 +242,13 @@ const followValue = (setting: AgentModelSetting | null) => `跟随 Task agent（
 
 /** The rows of the task agents' kinds in a Workstream. */
 export function workstreamKindRows(view: WorkstreamAgentModelsView): AgentModelRow[] {
-  return TASK_KIND_ROLES.map((role) => {
+  return kindRoles(view.kinds).map((role) => {
     const { setting, followsTask } = view.effective[role];
     const overridden = Boolean(view.override[role]);
     const shadowed = !overridden && view.override.task ? view.global[role] : null;
     return {
       role,
-      label: ROLE_META[role].label,
+      label: roleMeta(role, view.kinds).label,
       overridden,
       origin: overridden ? ORIGIN_LABELS.workstream : followsTask ? '跟随' : ORIGIN_LABELS.global,
       cliId: setting?.cliId ?? null,
@@ -227,12 +260,12 @@ export function workstreamKindRows(view: WorkstreamAgentModelsView): AgentModelR
   });
 }
 
-export function globalKindRows(settings: AgentModelSettings): AgentModelRow[] {
-  return TASK_KIND_ROLES.map((role) => {
+export function globalKindRows(settings: AgentModelSettings, kinds: readonly CustomTaskKind[] = []): AgentModelRow[] {
+  return kindRoles(kinds).map((role) => {
     const setting = settings[role] ?? null;
     return {
       role,
-      label: ROLE_META[role].label,
+      label: roleMeta(role, kinds).label,
       overridden: false,
       origin: setting ? '已设置' : '跟随',
       cliId: (setting ?? settings.task)?.cliId ?? null,

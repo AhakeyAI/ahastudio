@@ -1,12 +1,12 @@
-import { Fragment, useEffect, useId, useMemo, useState } from 'react';
-import { ChevronRight, TriangleAlert } from 'lucide-react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChevronRight, Plus, TriangleAlert } from 'lucide-react';
 import {
-  AGENT_MODEL_ROLES, MAIN_ROLES, ROLE_META, TASK_KIND_ROLES, cliLabel, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, isKindRole, mainRole,
-  readOnlyWarning, roleName, settingFromDraft, sourceOptions, withCli,
+  KIND_LIMITS, MAIN_ROLES, cliLabel, customKindId, customKindRole, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, isKindRole, kindProblem, kindRoles, mainRole, modelRoles,
+  readOnlyWarning, roleMeta, roleName, sameKind, settingFromDraft, sourceOptions, withCli,
   type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope,
 } from '../lib/agent-model-settings';
 import { effortLabel } from '../lib/composer-tokens';
-import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, ProviderModels } from '../types';
+import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId, ProviderModels } from '../types';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import {
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, LoadingSpinner, Segmented, Select,
@@ -18,11 +18,14 @@ const CLI_DEFAULT = '::default';
 const NO_FALLBACK = '::none';
 
 /** One row per role: what it runs on and where that comes from. The kinds unfold under the task agents. */
-export function AgentModelRows({ rows, kindRows, disabled, onEdit }: {
+export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, canAddKind = true }: {
   rows: readonly AgentModelRow[];
   kindRows: readonly AgentModelRow[];
   disabled?: boolean;
   onEdit: (role: AgentModelRole) => void;
+  /** Only where kinds are defined (the global defaults). */
+  onAddKind?: () => void;
+  canAddKind?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const kindsId = useId();
@@ -57,6 +60,12 @@ export function AgentModelRows({ rows, kindRows, disabled, onEdit }: {
               </button>
               <div id={kindsId} className="ams-kinds" hidden={!open}>
                 {kindRows.map((kind) => <Fragment key={kind.role}>{button(kind)}</Fragment>)}
+                {onAddKind && (
+                  <button type="button" className="ams-row is-kind ams-add-kind" disabled={disabled || !canAddKind} onClick={onAddKind}>
+                    <Plus size={13} aria-hidden="true" />
+                    <span>{canAddKind ? '新增类型' : `最多添加 ${KIND_LIMITS.count} 个自定义类型`}</span>
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -201,20 +210,33 @@ function ModelFields({
 }
 
 export function AgentModelDialog({
-  scope, initialRole, settings, runningCli, onSave, onClose,
+  scope, initialRole, settings, kinds, runningCli, onSave, onDeleteKind, onClose,
 }: {
   scope: ModelScope;
   initialRole: AgentModelRole;
   /** What each role stores itself; null while it inherits. */
   settings: Readonly<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** The kinds the person defined; an `initialRole` of a kind that is not among them adds it. */
+  kinds: readonly CustomTaskKind[];
   /** The CLI the Workstream's Orchestrator runs on now. */
   runningCli?: string | null;
-  /** Saves one role; resolves to an error message or null. */
-  onSave: (role: AgentModelRole, setting: AgentModelSetting | null) => Promise<string | null>;
+  /** Saves one role, and with `kind` the definition of its kind (`setting` undefined: unchanged); resolves to an error message or null. */
+  onSave: (role: AgentModelRole, setting: AgentModelSetting | null | undefined, kind?: CustomTaskKind) => Promise<string | null>;
+  /** Only where kinds are defined (the global defaults). */
+  onDeleteKind?: (id: CustomTaskKindId) => Promise<string | null>;
   onClose: () => void;
 }) {
   const [role, setRole] = useState(initialRole);
   const [drafts, setDrafts] = useState<Partial<Record<AgentModelRole, AgentModelDraft>>>({});
+  const [kindDrafts, setKindDrafts] = useState<readonly CustomTaskKind[]>(() => {
+    const id = customKindId(initialRole);
+    return onDeleteKind && id && !kinds.some((kind) => kind.id === id) ? [{ id, name: '', description: '' }] : [];
+  });
+  /** The kind about to be deleted, with the Workstreams that have their own setting for it (null while loading). */
+  const [deleting, setDeleting] = useState<{ id: CustomTaskKindId; workstreams: string[] | 'unknown' | null } | null>(null);
+  const deleteRef = useRef<HTMLDivElement>(null);
+  // The dialog scrolls in a short window, and the text grows once the Workstreams are known.
+  useEffect(() => { if (deleting) deleteRef.current?.scrollIntoView({ block: 'nearest' }); }, [deleting]);
   const [harnesses, setHarnesses] = useState<AgentHarness[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -237,6 +259,22 @@ export function AgentModelDialog({
     return () => { live = false; };
   }, []);
 
+  const allKinds = [
+    ...kinds.map((kind) => kindDrafts.find((entry) => entry.id === kind.id) ?? kind),
+    ...kindDrafts.filter((entry) => !kinds.some((kind) => kind.id === entry.id)),
+  ];
+  const kindId = customKindId(role);
+  const editedKind = kindId && onDeleteKind ? allKinds.find((kind) => kind.id === kindId) ?? null : null;
+  const isNewKind = Boolean(editedKind) && !kinds.some((kind) => kind.id === kindId);
+  const editKind = (next: CustomTaskKind) => {
+    setError(null);
+    setKindDrafts((current) => [...current.filter((entry) => entry.id !== next.id), next]);
+  };
+  const changedKind = (entry: AgentModelRole) => {
+    const kind = kindDrafts.find((item) => item.id === customKindId(entry));
+    return kind && !sameKind(kind, kinds.find((item) => item.id === kind.id)) ? kind : undefined;
+  };
+  const roleTitle = (entry: AgentModelRole) => roleName(entry, allKinds);
   const draft = drafts[role] ?? draftFromSetting(role, scope, settings[role]);
   const custom = draft.source === 'custom';
   const edit = (next: AgentModelDraft) => {
@@ -244,8 +282,12 @@ export function AgentModelDialog({
     setDrafts((current) => ({ ...current, [role]: next }));
   };
 
-  const pending = AGENT_MODEL_ROLES.filter((entry) => draftChanged(entry, drafts[entry], settings[entry]));
-  const problems = harnesses ? pending.map((entry) => ({ entry, text: draftProblem(entry, drafts[entry]!, harnesses) })).filter((item) => item.text) : [];
+  const settingChanged = (entry: AgentModelRole) => draftChanged(entry, drafts[entry], settings[entry] ?? null);
+  const pending = modelRoles(allKinds).filter((entry) => settingChanged(entry) || changedKind(entry));
+  const problems = harnesses ? pending.map((entry) => {
+    const kind = changedKind(entry);
+    return { entry, text: (kind && kindProblem(kind, allKinds)) || (settingChanged(entry) ? draftProblem(entry, drafts[entry]!, harnesses) : null) };
+  }).filter((item) => item.text) : [];
   const ownProblem = problems.find((item) => item.entry === role) ?? problems[0];
   const target = drafts.coordinator?.source === 'custom' ? drafts.coordinator.cliId : null;
   const switchTo = scope === 'workstream' && runningCli && target && target !== runningCli ? target : null;
@@ -259,13 +301,13 @@ export function AgentModelDialog({
     for (const entry of order) {
       let problem: string | null;
       try {
-        problem = await onSave(entry, settingFromDraft(entry, drafts[entry]!));
+        problem = await onSave(entry, settingChanged(entry) ? settingFromDraft(entry, drafts[entry]!) : undefined, changedKind(entry));
       } catch (cause) {
         problem = cause instanceof Error ? cause.message : String(cause);
       }
       if (problem) {
         setRole(entry);
-        setError(`${roleName(entry)}没有保存：${problem}`);
+        setError(`${roleTitle(entry)}没有保存：${problem}`);
         setSaving(false);
         return;
       }
@@ -274,7 +316,37 @@ export function AgentModelDialog({
     onClose();
   };
 
-  const message = error ?? (ownProblem ? `${ownProblem.entry === role ? '' : `${roleName(ownProblem.entry)}：`}${ownProblem.text}` : null);
+  const askDelete = () => {
+    if (!kindId) return;
+    if (isNewKind) {
+      setKindDrafts((current) => current.filter((entry) => entry.id !== kindId));
+      setDrafts(({ [role]: _dropped, ...rest }) => rest);
+      setRole('task');
+      return;
+    }
+    setDeleting({ id: kindId, workstreams: null });
+    const load = window.vibeMeet?.orchestrationSettings?.taskKindUsage;
+    void (load ? load(kindId).catch(() => null) : Promise.resolve(null)).then((res) => {
+      setDeleting((current) => (current?.id === kindId ? { id: kindId, workstreams: res?.ok ? res.workstreams : 'unknown' } : current));
+    });
+  };
+  const confirmDelete = async () => {
+    if (!deleting || !onDeleteKind) return;
+    setSaving(true);
+    setError(null);
+    const problem = await onDeleteKind(deleting.id);
+    setSaving(false);
+    setDeleting(null);
+    if (problem) return setError(problem);
+    if (!pending.some((entry) => entry !== role)) return onClose();
+    setKindDrafts((current) => current.filter((entry) => entry.id !== deleting.id));
+    setDrafts(({ [customKindRole(deleting.id)]: _dropped, ...rest }) => rest);
+    setRole('task');
+  };
+
+  // A new kind starts empty; its fields and the disabled button say enough until something is typed.
+  const untouched = isNewKind && !editedKind!.name && !editedKind!.description && ownProblem?.entry === role;
+  const message = error ?? (ownProblem && !untouched ? `${ownProblem.entry === role ? '' : `${roleTitle(ownProblem.entry)}：`}${ownProblem.text}` : null);
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
       <DialogContent busy={saving} className="ams-dialog">
@@ -287,8 +359,8 @@ export function AgentModelDialog({
         <Segmented
           aria-label="角色"
           value={mainRole(role)}
-          options={MAIN_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label, disabled: saving }))}
-          onValueChange={(next) => { setRole(next); setError(null); }}
+          options={MAIN_ROLES.map((entry) => ({ value: entry, label: roleMeta(entry).label, disabled: saving }))}
+          onValueChange={(next) => { setRole(next); setError(null); setDeleting(null); }}
         />
         <div className="ams-form">
           {mainRole(role) === 'task' && (
@@ -298,13 +370,44 @@ export function AgentModelDialog({
                 aria-label="任务类型"
                 disabled={saving}
                 value={role}
-                options={[{ value: 'task', label: '默认（写代码和其他任务）' }, ...TASK_KIND_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label }))]}
-                onValueChange={(next) => { setRole(next as AgentModelRole); setError(null); }}
+                options={[{ value: 'task', label: '默认（写代码和其他任务）' }, ...kindRoles(allKinds).map((entry) => ({ value: entry, label: roleMeta(entry, allKinds).label }))]}
+                onValueChange={(next) => { setRole(next as AgentModelRole); setError(null); setDeleting(null); }}
               />
             </div>
           )}
+          {editedKind && (
+            <>
+              <div className="ams-field">
+                <span>类型名称</span>
+                <Input
+                  aria-label="类型名称"
+                  autoFocus={isNewKind}
+                  disabled={saving}
+                  maxLength={KIND_LIMITS.name * 2}
+                  placeholder="例如：写文档"
+                  value={editedKind.name}
+                  onChange={(event) => editKind({ ...editedKind, name: event.target.value })}
+                />
+              </div>
+              <div className="ams-field">
+                <span>什么时候用</span>
+                <textarea
+                  className="aha-ui-input ams-textarea"
+                  aria-label="什么时候用"
+                  disabled={saving}
+                  rows={2}
+                  maxLength={KIND_LIMITS.description * 2}
+                  placeholder="例如：主要产出是 README、使用说明或接口文档，不改代码"
+                  value={editedKind.description}
+                  onChange={(event) => editKind({ ...editedKind, description: event.target.value })}
+                />
+                <p className="ams-hint">协调者靠这句话判断。写清主要产出，以及和其他类型的区别。所有 Workstream 共用这个类型。</p>
+              </div>
+            </>
+          )}
           <p className="ams-hint">
-            {ROLE_META[role].description}
+            {!editedKind && roleMeta(role, allKinds).description.replace(/([^。！？.!?])$/, '$1。')}
+            {kindId && !editedKind && '名称和说明在全局设置里修改。'}
             {role !== 'coordinator' ? '改动只影响之后新建的 Agent，正在运行的不变。'
               : scope === 'global' ? '新建的 Workstream 使用这里的 CLI；继承它的协调者从下一轮起使用新的模型和思考等级。'
                 : '模型和思考等级从它的下一轮起生效。'}
@@ -368,9 +471,29 @@ export function AgentModelDialog({
               </span>
             </p>
           )}
+          {deleting && editedKind && (
+            <div ref={deleteRef} className="ams-warning ams-delete" role="alertdialog" aria-label="删除类型">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <div>
+                <p>
+                  删除「{roleMeta(role, kinds).label}」？{deleting.workstreams === null ? '正在查找单独设置过它的 Workstream…'
+                    : deleting.workstreams === 'unknown' ? '没能查到哪些 Workstream 单独设置过它，有的话会一起清除。'
+                    : deleting.workstreams.length ? `${deleting.workstreams.length} 个 Workstream 单独设置过它，这些设置会一起清除：${deleting.workstreams.join('、')}。`
+                      : '没有 Workstream 单独设置过它。'}已经建好的 Agent 继续运行，之后按普通 Task agent 处理。
+                </p>
+                <div className="ams-delete-actions">
+                  <Button variant="secondary" size="sm" disabled={saving} onClick={() => setDeleting(null)}>不删除</Button>
+                  <Button variant="destructive" size="sm" disabled={saving || deleting.workstreams === null} onClick={() => void confirmDelete()}>确认删除</Button>
+                </div>
+              </div>
+            </div>
+          )}
           {message && <p className="ams-error" role="alert">{message}</p>}
         </div>
         <DialogFooter>
+          {editedKind && !deleting && (
+            <Button variant="ghost" className="ams-delete-kind" disabled={saving} onClick={askDelete}>{isNewKind ? '放弃这个类型' : '删除类型'}</Button>
+          )}
           <Button variant="secondary" disabled={saving} onClick={onClose}>取消</Button>
           <Button disabled={saving || !harnesses || !pending.length || problems.length > 0} onClick={() => void save()}>
             {saving && <LoadingSpinner size={12} />}

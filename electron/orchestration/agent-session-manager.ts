@@ -204,6 +204,8 @@ interface Session {
   turnSubmittedAt?: number;
   /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
   launchedWorkstreamId?: string | null;
+  /** The sub-agent model guidance in the live process's rules, and the last one the conversation was told. */
+  modelGuidance?: { launched: string; told: string };
   /** Built and prepended to the provider prompt of the next accepted turn only (display stays clean). */
   nextTurnPrefix?: (() => string) | null;
   /** A maintenance step (compact / rollover) owns the session: no idle signal or system wake meanwhile. */
@@ -259,6 +261,8 @@ export interface AgentSessionManagerDependencies {
   onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
+  /** What the Orchestrator's rules say about sub-agent models; a change made while it runs is told on its next turn. */
+  subAgentModelGuidance?: (workstreamId: string) => string;
   /** The person's model and effort for a Workstream's Orchestrator on this provider; used by every turn that names none. */
   coordinatorModel?: (workstreamId: string, provider: AgentProvider) => { model: string | null; effort: string | null } | null;
   /** Fence the Orchestrator running marker and policy before dispatch. */
@@ -943,6 +947,8 @@ export class AgentSessionManager {
     const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
     const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
     if (correction) memory = correction.text + memory;
+    const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
+    if (guidance) memory = `${guidance.text}${memory}`;
     const personTurn = !origin && !display?.commandKind;
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
     if (personTurn) {
@@ -1008,6 +1014,7 @@ export class AgentSessionManager {
     if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      guidance?.accepted();
       recall?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
@@ -1952,6 +1959,7 @@ export class AgentSessionManager {
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
+      const guidance = workstreamId ? this.deps.subAgentModelGuidance?.(workstreamId) ?? null : null;
       let developerInstructions: string | undefined;
       if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
       else if (swarmId) developerInstructions = this.deps.swarmInstructions!(info.id, swarmId);
@@ -1973,6 +1981,7 @@ export class AgentSessionManager {
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
       session.launchedBrainMcp = brainMcp;
       session.launchedWorkstreamId = workstreamId;
+      session.modelGuidance = guidance === null ? undefined : { launched: guidance, told: guidance };
       info.provider = driver.provider;
       const openedId = await driver.open({
         cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
@@ -2036,6 +2045,23 @@ export class AgentSessionManager {
   /** The Workstream this session orchestrates, or null (not an Orchestrator, or Workstreams are off). */
   private orchestratorOf(info: AgentSessionInfo): string | null {
     return this.workstreamsOn() && info.sessionRole === 'orchestrator' && info.workstreamId ? info.workstreamId : null;
+  }
+
+  /**
+   * The rules are fixed when the process starts, so a later change of the person's model settings or
+   * task kinds is told once. A turn after a compaction hears it again: the earlier note may be gone.
+   */
+  private changedModelGuidance(session: Session, contextRenewed: boolean): { text: string; accepted: () => void } | null {
+    const known = session.modelGuidance;
+    const workstreamId = session.launchedWorkstreamId;
+    if (!known || !workstreamId) return null;
+    const now = this.deps.subAgentModelGuidance?.(workstreamId) ?? '';
+    if (now === known.told && !(contextRenewed && now !== known.launched)) return null;
+    const body = now || 'The person removed their sub-agent model settings: cli / model / effort are yours to choose, and SpawnAgent `kind` takes research | review | test | other.';
+    return {
+      text: `[Host notice, not from the person] The settings for sub-agent models and task kinds changed. This replaces what your instructions said about them:\n${body}\n\n`,
+      accepted: () => { known.told = now; },
+    };
   }
 
   private coordinatorModel(info: AgentSessionInfo): { model: string | null; effort: string | null } | null {

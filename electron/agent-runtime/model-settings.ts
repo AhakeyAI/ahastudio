@@ -7,12 +7,17 @@ import { resolveWorkerLaunchConfig, WORKER_LAUNCH_OPTION_CATALOG } from '../orch
  * the settings validators, the Orchestrator, SpawnAgent / HandoffAgent and Swarm `add`.
  */
 export const TASK_KINDS = ['research', 'review', 'test', 'integration'] as const;
+export type BuiltInTaskKind = (typeof TASK_KINDS)[number];
+export type CustomTaskKindId = `custom-${string}`;
 /** What a task agent mainly does; anything else is a plain task agent. */
-export type TaskKind = (typeof TASK_KINDS)[number];
-export const TASK_KIND_LABELS: Record<TaskKind, string> = { research: '调研与规划', review: '审查', test: '测试', integration: '整合冲突' };
-/** `task:<kind>` narrows the task agents' setting to one kind of work. */
+export type TaskKind = BuiltInTaskKind | CustomTaskKindId;
+/** A kind the person defined (global); the coordinator names it by `name` and picks it by `description`. */
+export interface CustomTaskKind { id: CustomTaskKindId; name: string; description: string }
+export const CUSTOM_TASK_KIND_LIMITS = { count: 8, name: 20, description: 200 } as const;
+export const TASK_KIND_LABELS: Record<BuiltInTaskKind, string> = { research: '调研与规划', review: '审查', test: '测试', integration: '整合冲突' };
+/** The built-in roles; `task:<custom kind id>` is one too. `task:<kind>` narrows the task agents' setting to one kind of work. */
 export const AGENT_MODEL_ROLES = ['coordinator', 'task', 'task:research', 'task:review', 'task:test', 'task:integration', 'swarm'] as const;
-export type AgentModelRole = (typeof AGENT_MODEL_ROLES)[number];
+export type AgentModelRole = (typeof AGENT_MODEL_ROLES)[number] | `task:${CustomTaskKindId}`;
 export type TaskModelRole = 'task' | `task:${TaskKind}`;
 export const taskModelRole = (kind: TaskKind | null): TaskModelRole => (kind ? `task:${kind}` : 'task');
 /** `fixed`: the coordinator cannot change it. `default`: used for whatever the coordinator left out. */
@@ -57,7 +62,65 @@ const isObject = (value: unknown): value is Record<string, unknown> => Boolean(v
 const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
 export function isAgentModelRole(value: unknown): value is AgentModelRole {
-  return (AGENT_MODEL_ROLES as readonly unknown[]).includes(value);
+  return (AGENT_MODEL_ROLES as readonly unknown[]).includes(value) || customKindOfRole(value) !== null;
+}
+
+export const isCustomTaskKindId = (value: unknown): value is CustomTaskKindId => typeof value === 'string' && /^custom-[a-z0-9]{4,16}$/.test(value);
+
+/** The custom kind a role narrows to, or null for every built-in role. */
+export function customKindOfRole(role: unknown): CustomTaskKindId | null {
+  const id = typeof role === 'string' && role.startsWith('task:') ? role.slice('task:'.length) : null;
+  return isCustomTaskKindId(id) ? id : null;
+}
+
+const RESERVED_KIND_NAMES: ReadonlySet<string> = new Set(
+  [...TASK_KINDS, ...Object.values(TASK_KIND_LABELS), 'other', '其他', '默认', 'task', 'task agent'].map((name) => name.toLowerCase()));
+
+/** Strict parse of one kind the person defines; `others` are the kinds that stay beside it. */
+export function parseCustomTaskKind(
+  id: unknown, value: unknown, others: readonly CustomTaskKind[],
+): { ok: true; kind: CustomTaskKind } | { ok: false; error: string } {
+  if (!isCustomTaskKindId(id)) return { ok: false, error: '任务类型的编号无效' };
+  if (!isObject(value)) return { ok: false, error: '任务类型格式无效' };
+  const unknown = Object.keys(value).find((key) => key !== 'name' && key !== 'description');
+  if (unknown) return { ok: false, error: `未知的任务类型字段：${unknown}` };
+  if (typeof value.name !== 'string' || typeof value.description !== 'string') return { ok: false, error: '任务类型需要名称和使用说明' };
+  // Both go into the coordinator's rules on one line, the name inside quotes.
+  const line = (raw: string) => raw.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+  const name = line(value.name);
+  const description = line(value.description);
+  const limits = CUSTOM_TASK_KIND_LIMITS;
+  if (!name) return { ok: false, error: '请填写类型名称' };
+  if ([...name].length > limits.name) return { ok: false, error: `类型名称不能超过 ${limits.name} 个字` };
+  if (/["`<>]/.test(name)) return { ok: false, error: '类型名称不能包含引号、反引号或尖括号' };
+  if (!description) return { ok: false, error: '请填写什么时候用这个类型' };
+  if ([...description].length > limits.description) return { ok: false, error: `使用说明不能超过 ${limits.description} 个字` };
+  const key = name.toLowerCase();
+  if (RESERVED_KIND_NAMES.has(key)) return { ok: false, error: `「${name}」是内置名称，请换一个` };
+  const rest = others.filter((entry) => entry.id !== id);
+  if (rest.some((entry) => entry.name.toLowerCase() === key)) return { ok: false, error: `已经有名为「${name}」的类型` };
+  if (rest.length >= limits.count) return { ok: false, error: `最多添加 ${limits.count} 个自定义类型` };
+  return { ok: true, kind: { id, name, description } };
+}
+
+/** Stored kinds, keeping only valid ones; undefined when there are none. */
+export function normalizeCustomTaskKinds(raw: unknown): CustomTaskKind[] | undefined {
+  const out: CustomTaskKind[] = [];
+  for (const entry of Array.isArray(raw) ? raw : []) {
+    if (!isObject(entry)) continue;
+    const parsed = parseCustomTaskKind(entry.id, { name: entry.name, description: entry.description }, out);
+    if (parsed.ok && !out.some((kind) => kind.id === parsed.kind.id)) out.push(parsed.kind);
+  }
+  return out.length ? out : undefined;
+}
+
+/** Without the settings of custom kinds that no longer exist; undefined when nothing is left. */
+export function withoutUnknownKinds(settings: AgentModelSettings | undefined, kinds: readonly CustomTaskKind[]): AgentModelSettings | undefined {
+  const kept = Object.entries(settings ?? {}).filter(([role]) => {
+    const id = customKindOfRole(role);
+    return !id || kinds.some((kind) => kind.id === id);
+  });
+  return kept.length ? Object.fromEntries(kept) : undefined;
 }
 
 /** Why a model id cannot be passed to a CLI, or null. */
@@ -126,7 +189,8 @@ export function parseAgentModelSetting(
 export function normalizeAgentModelSettings(raw: unknown): AgentModelSettings | undefined {
   if (!isObject(raw)) return undefined;
   const out: AgentModelSettings = {};
-  for (const role of AGENT_MODEL_ROLES) {
+  for (const role of Object.keys(raw)) {
+    if (!isAgentModelRole(role)) continue;
     const parsed = raw[role] == null ? null : parseAgentModelSetting(role, raw[role]);
     if (parsed?.ok) out[role] = parsed.setting;
   }

@@ -936,7 +936,7 @@ async function startApp() {
   const agentOverlaps = new FileOverlapTracker();
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
-    storage: db, global: () => swarmSettings().agentModels,
+    storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
     cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });
@@ -1126,7 +1126,12 @@ async function startApp() {
   workstreamService.attachSwarm(swarmService);
   syncWorkstreamAutonomy();
   await workstreamStore.flushDurable();
-  const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
+  const offWorkstreamSettings = onOrchestrationSettingsChanged(() => {
+    syncWorkstreamAutonomy();
+    void agentModels.pruneKinds()
+      .then((changed) => { for (const id of changed) if (workstreamStore.getWorkstream(id)) workstreamStore.notifyChanged(id, 'agent-models'); })
+      .catch((error: unknown) => console.warn('[workstream] settings of a deleted task kind were kept:', error));
+  });
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
     if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
@@ -1244,6 +1249,7 @@ async function startApp() {
           memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id),
         });
       },
+      subAgentModelGuidance: (workstreamId: string) => agentModels.guidance(workstreamId),
       coordinatorModel: (workstreamId: string, provider: string) => agentModels.coordinator(workstreamId, provider),
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
@@ -2002,6 +2008,7 @@ async function startApp() {
 
   registerSettingsIpc({
     isPersonSender: isAppWindowSender,
+    taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
   registerOnboardingIpc({

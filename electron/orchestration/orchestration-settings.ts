@@ -1,4 +1,4 @@
-import { normalizeAgentModelSettings, type AgentModelSettings } from '../agent-runtime/model-settings.js';
+import { normalizeAgentModelSettings, normalizeCustomTaskKinds, withoutUnknownKinds, type AgentModelSettings, type CustomTaskKind } from '../agent-runtime/model-settings.js';
 
 /**
  * Orchestration-related app settings. Only collaboration-platform, Auto Memory, and sub-agent
@@ -49,6 +49,8 @@ export interface OrchestrationSettings {
   agentStallWarningMinutes?: number;
   /** Global CLI / model / effort choices per role; a Workstream may override each. Absent: the coordinator decides. */
   agentModels?: AgentModelSettings;
+  /** Kinds of work the person added to the built-in ones; every Workstream shares them. */
+  taskKinds?: CustomTaskKind[];
 }
 
 export const AGENT_SCHEDULING_DEFAULTS = { maxRunningAgents: 4, maxRunningAgentsPerCli: 2, agentStallWarningMinutes: 10 } as const;
@@ -80,13 +82,16 @@ export function normalizeOrchestrationSettings(
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }
+  const taskKinds = normalizeCustomTaskKinds(raw.taskKinds);
+  const agentModels = withoutUnknownKinds(normalizeAgentModelSettings(raw.agentModels), taskKinds ?? []);
   return {
     ...(typeof raw.swarmAutoTeam === 'boolean' ? { swarmAutoTeam: raw.swarmAutoTeam } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),
     ...(normalizeMemoryTidyUp(raw.memoryTidyUp) ? { memoryTidyUp: normalizeMemoryTidyUp(raw.memoryTidyUp)! } : {}),
-    ...(normalizeAgentModelSettings(raw.agentModels) ? { agentModels: normalizeAgentModelSettings(raw.agentModels)! } : {}),
+    ...(agentModels ? { agentModels } : {}),
+    ...(taskKinds ? { taskKinds } : {}),
     ...Object.fromEntries(AGENT_SCHEDULING_KEYS
       .filter((key) => isAgentSchedulingValue(key, raw[key]) && raw[key] !== AGENT_SCHEDULING_DEFAULTS[key])
       .map((key) => [key, raw[key]])),

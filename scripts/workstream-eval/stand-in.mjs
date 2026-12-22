@@ -26,7 +26,7 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 
 /** A scenario world, completed with the defaults every thread needs. */
 export function makeWorld(input = {}) {
-  const world = clone({ tasks: [], agents: [], docs: {}, transcripts: {}, outcomes: {}, asks: [], spawnFailure: null, ...input });
+  const world = clone({ tasks: [], agents: [], docs: {}, transcripts: {}, outcomes: {}, asks: [], taskKinds: [], spawnFailure: null, ...input });
   world.workstream = input.workstream;
   world.nextTask = Math.max(0, ...world.tasks.map((t) => Number(String(t.id).replace(/\D/g, '')) || 0)) + 1;
   world.issuedAcks = {};
@@ -191,6 +191,8 @@ export class StandInHost {
     if (task && !OPEN.has(task.status)) fail('operation_rejected', `${task.id} 已是 ${task.status}，不能派发。`);
     if (task && this.openBlockers(task).length) fail('operation_rejected', `${task.id} 仍被 ${this.openBlockers(task).join('、')} 阻塞，不能派发。`, { reason: 'task_blocked' });
     if (this.world.spawnFailure) fail(this.world.spawnFailure.code ?? 'operation_rejected', this.world.spawnFailure.error);
+    const kinds = ['research', 'review', 'test', 'other', ...this.world.taskKinds.map((kind) => kind.name)];
+    if (str(args.kind) && !kinds.includes(str(args.kind))) fail('invalid_argument', `未知的任务类型：${args.kind}（可用：${kinds.join('、')}）。`);
     const readOnly = args.readOnly === true || args.policyCap === 'read-only';
     const repo = this.world.workstream.repos.find((r) => r.repoId === (str(args.repoId) ?? task?.repoId ?? this.world.workstream.primaryRepoId));
     if (!repo) fail('not_found', `仓库 ${args.repoId} 不在这个 Workstream 里。`);

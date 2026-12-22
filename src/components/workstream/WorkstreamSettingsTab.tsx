@@ -27,11 +27,12 @@ export function WorkstreamSettingsTab({ workstreamId, locked, onNotify }: {
         <AgentModelDialog
           scope="workstream"
           initialRole={editing}
-          settings={storedSettings(view.override)}
+          settings={storedSettings(view.override, view.kinds)}
+          kinds={view.kinds}
           runningCli={view.orchestrator.cliId}
           onSave={async (role, setting) => {
-            const problem = await save(role, setting);
-            if (!problem) onNotify?.(`模型设置已保存：${roleName(role)}`);
+            const problem = await save(role, setting ?? null);
+            if (!problem) onNotify?.(`模型设置已保存：${roleName(role, view.kinds)}`);
             return problem;
           }}
           onClose={() => setEditing(null)}

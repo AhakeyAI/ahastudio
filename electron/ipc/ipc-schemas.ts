@@ -104,6 +104,7 @@ export const IPC_CHANNELS = {
   'settings:set-voice-input': spec(z.tuple([boundedJson(16 * 1024)]), okFalse, true),
   'settings:list-cli-inventory': spec(z.tuple([]), (_reason, error) => ({ ok: false, error, clis: [] })),
   'settings:get-orchestration': spec(z.tuple([]), okFalse),
+  'settings:task-kind-usage': spec(z.tuple([z.string().max(40)]), okFalse),
   'settings:set-orchestration': spec(z.tuple([boundedJson(16 * 1024)]), okFalse, true),
   'settings:open-window': spec(z.tuple([z.object({ focus: z.string().max(40).nullish() }).strict().optional()]), okFalse),
   'settings:close-window': spec(z.tuple([]), () => ({ ok: false })),

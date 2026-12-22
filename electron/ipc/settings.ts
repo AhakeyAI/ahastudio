@@ -3,7 +3,10 @@ import { appWindowSenderPolicy, createIpcGuard } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
-import { isAgentModelRole, parseAgentModelSetting, type AgentModelRole, type AgentModelSetting } from '../agent-runtime/model-settings.js';
+import {
+  customKindOfRole, isAgentModelRole, isCustomTaskKindId, parseAgentModelSetting, parseCustomTaskKind,
+  type AgentModelRole, type AgentModelSetting, type CustomTaskKindId,
+} from '../agent-runtime/model-settings.js';
 import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
@@ -81,6 +84,8 @@ export function buildCliEnvUpdate(
 export interface RegisterSettingsIpcOptions {
   /** Only the person's own windows (main and settings) may change agent permissions. */
   isPersonSender?: (webContentsId: number) => boolean;
+  /** Titles of the Workstreams with their own setting for a custom kind. */
+  taskKindUsage?: (kind: CustomTaskKindId) => string[];
 }
 
 export interface OrchestrationSettingsPatch {
@@ -93,6 +98,8 @@ export interface OrchestrationSettingsPatch {
   agentStallWarningMinutes?: number;
   /** One entry per role to change; null removes that role's global choice. */
   agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** One entry per custom kind to add or change; null deletes it with its global setting. */
+  taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -101,6 +108,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'autoMemoryEnabled',
   'memoryTidyUp',
   'agentModels',
+  'taskKinds',
   ...AGENT_SCHEDULING_KEYS,
 ]);
 
@@ -150,6 +158,19 @@ export function buildOrchestrationSettingsUpdate(
     next.memoryTidyUp = { ...(next.memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP), ...fields } as MemoryTidyUpSettings;
   }
 
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'taskKinds')) {
+    const value = patchObj.taskKinds;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'taskKinds must be an object' };
+    let kinds = next.taskKinds ?? [];
+    for (const [id, raw] of Object.entries(value)) {
+      if (raw === null) { kinds = kinds.filter((kind) => kind.id !== id); continue; }
+      const parsed = parseCustomTaskKind(id, raw, kinds);
+      if (!parsed.ok) return parsed;
+      kinds = kinds.some((kind) => kind.id === id) ? kinds.map((kind) => (kind.id === id ? parsed.kind : kind)) : [...kinds, parsed.kind];
+    }
+    next.taskKinds = kinds;
+  }
+
   if (Object.prototype.hasOwnProperty.call(patchObj, 'agentModels')) {
     const value = patchObj.agentModels;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'agentModels must be an object' };
@@ -157,6 +178,8 @@ export function buildOrchestrationSettingsUpdate(
     for (const [role, raw] of Object.entries(value)) {
       if (!isAgentModelRole(role)) return { ok: false, error: `unknown agent model role: ${role}` };
       if (raw === null) { delete agentModels[role]; continue; }
+      const custom = customKindOfRole(role);
+      if (custom && !next.taskKinds?.some((kind) => kind.id === custom)) return { ok: false, error: '这个任务类型已被删除' };
       const parsed = parseAgentModelSetting(role, raw);
       if (!parsed.ok) return parsed;
       agentModels[role] = parsed.setting;
@@ -352,6 +375,10 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
     async () => normalizeOrchestrationSettings(getSettings().orchestration),
     () => normalizeOrchestrationSettings(undefined),
   );
+
+  ipc.handle('settings:task-kind-usage', async (_event, kind: unknown) => (isCustomTaskKindId(kind)
+    ? { ok: true, workstreams: options.taskKindUsage?.(kind) ?? [] }
+    : { ok: false, error: '任务类型的编号无效' }));
 
   ipc.handle('settings:set-orchestration', async (_event, patch: OrchestrationSettingsPatch) => {
     try {

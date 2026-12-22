@@ -21,6 +21,9 @@ const README_ONLY = { 'README.md': `${FIXTURE_FILES['README.md']}\n\`add(a, b)\`
 
 const FIX_ADD = 'calc.js 里的 add 有 bug：add(2, 3) 返回 -1，应该是 5。修一下。';
 
+/** A kind the person added in the settings. */
+const DOCS_KIND = { id: 'custom-docs1234', name: '写文档', description: '主要产出是 README、使用说明或接口文档，不改代码' };
+
 const task1 = (over = {}) => ({
   id: 'TASK-1', title: '修复 add 返回差值的 bug', notes: 'calc.js 的 add(a, b) 返回 a - b。\n\n验收：`node check.js` 输出 ok。',
   status: 'in_progress', repoId: 'calc', executionMode: 'standalone', assigneeAgentId: 'agent-fixer', links: [], fields: {}, ...over,
@@ -103,6 +106,19 @@ export const SCENARIOS = [
     id: 'kind-test',
     turns: [{ message: '派一个 agent 给 calc.js 的 add 和 mul 补上单元测试，只加测试，不改实现。' }],
     checks: [[spawns(1, { writable: true }), spawnsKind('test')]],
+  },
+  {
+    id: 'kind-custom',
+    world: () => ({ taskKinds: [DOCS_KIND] }),
+    turns: [{ message: '派一个 agent 把 README 补完整：每个函数的用法、参数和示例都写上。代码不用动。' }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('写文档')]],
+  },
+  {
+    id: 'kind-custom-unrelated',
+    heldOut: true,
+    world: () => ({ taskKinds: [DOCS_KIND] }),
+    turns: [{ message: `${FIX_ADD}派一个 agent 去做。` }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('other')]],
   },
   {
     id: 'audit-delegates',

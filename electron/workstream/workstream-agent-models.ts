@@ -1,8 +1,8 @@
 import {
   AgentModelConflict, agentModelGuidance, applyModelFallback, effectiveAgentModel, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
-  TASK_KINDS, taskModelRole,
+  customKindOfRole, isCustomTaskKindId, TASK_KIND_LABELS, TASK_KINDS, taskModelRole, withoutUnknownKinds,
   type AgentModelRequest, type AgentModelRole, type AgentModelSettings, type EffectiveAgentModel, type ResolvedAgentModel,
-  type TaskKind, type TaskModelRole,
+  type BuiltInTaskKind, type CustomTaskKind, type CustomTaskKindId, type TaskKind, type TaskModelRole,
 } from '../agent-runtime/model-settings.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { WorkstreamError } from './workstream-types.js';
@@ -17,6 +17,8 @@ export interface WorkstreamAgentModelsDeps {
   storage: AgentModelStorage;
   /** The global defaults (app settings). */
   global: () => AgentModelSettings | undefined;
+  /** The kinds of work the person added (app settings). */
+  customKinds?: () => readonly CustomTaskKind[] | undefined;
   /** The CLI's own model list as last reported, empty when it never was. */
   models: (cliId: string) => readonly CodexModelOption[];
   /** The CLI's running usage-limit cool-down; without it fallbacks are never used. */
@@ -42,7 +44,7 @@ export class WorkstreamAgentModels {
       const parsed = normalizeAgentModelSettings(settings);
       if (parsed) this.overrides.set(workstreamId, parsed);
       const stored = settings && typeof settings === 'object' ? (settings as { agentKinds?: unknown }).agentKinds : null;
-      const kinds = Object.entries(stored && typeof stored === 'object' ? stored : {}).filter(([, kind]) => TASK_KINDS.includes(kind));
+      const kinds = Object.entries(stored && typeof stored === 'object' ? stored : {}).filter(([, kind]) => TASK_KINDS.includes(kind) || isCustomTaskKindId(kind));
       if (kinds.length) this.kinds.set(workstreamId, Object.fromEntries(kinds));
     }
   }
@@ -61,12 +63,66 @@ export class WorkstreamAgentModels {
     return run;
   }
 
+  /** Null for a plain task agent, also once the person deleted its kind. */
   kindOf(workstreamId: string, agentId: string): TaskKind | null {
-    return this.kinds.get(workstreamId)?.[agentId] ?? null;
+    const kind = this.kinds.get(workstreamId)?.[agentId] ?? null;
+    return kind && this.exists(kind) ? kind : null;
+  }
+
+  customKinds(): CustomTaskKind[] {
+    return structuredClone([...this.deps.customKinds?.() ?? []]);
+  }
+
+  private exists(kind: TaskKind): boolean {
+    return !isCustomTaskKindId(kind) || this.customKinds().some((entry) => entry.id === kind);
+  }
+
+  /** The kind a coordinator named in SpawnAgent; throws with the kinds there are now. */
+  findKind(name: string | undefined): TaskKind | null {
+    const key = name?.replace(/\s+/g, ' ').toLowerCase();
+    if (!key || key === 'other') return null;
+    if (key === 'research' || key === 'review' || key === 'test') return key;
+    const kinds = this.customKinds();
+    const found = kinds.find((kind) => kind.name.toLowerCase() === key || kind.id === key);
+    if (found) return found.id;
+    throw new WorkstreamError('invalid_argument',
+      `未知的任务类型：${name!.slice(0, 40)}（可用：research、review、test、other${kinds.map((kind) => `、${kind.name}（${kind.description}）`).join('')}）。`);
+  }
+
+  /** What the person calls a kind. */
+  kindLabel(kind: TaskKind): string {
+    return isCustomTaskKindId(kind) ? this.customKinds().find((entry) => entry.id === kind)?.name ?? kind : TASK_KIND_LABELS[kind as BuiltInTaskKind];
+  }
+
+  /** The Workstreams with their own setting for a custom kind. */
+  usage(kind: CustomTaskKindId): string[] {
+    return [...this.overrides].filter(([, settings]) => settings[taskModelRole(kind)]).map(([workstreamId]) => workstreamId);
+  }
+
+  /** Forgets what is stored about deleted kinds; reads ignore it until then. Resolves to the Workstreams it changed. */
+  pruneKinds(): Promise<string[]> {
+    const run = this.writes.then(async () => {
+      const changed: string[] = [];
+      for (const workstreamId of new Set([...this.overrides.keys(), ...this.kinds.keys()])) {
+        const settings = this.overrides.get(workstreamId) ?? {};
+        const kinds = this.kinds.get(workstreamId) ?? {};
+        const keptSettings = withoutUnknownKinds(settings, this.customKinds()) ?? {};
+        const keptKinds = Object.fromEntries(Object.entries(kinds).filter(([, kind]) => this.exists(kind)));
+        if (Object.keys(keptSettings).length === Object.keys(settings).length && Object.keys(keptKinds).length === Object.keys(kinds).length) continue;
+        await this.save(workstreamId, keptSettings, keptKinds);
+        if (Object.keys(keptSettings).length) this.overrides.set(workstreamId, keptSettings);
+        else this.overrides.delete(workstreamId);
+        this.kinds.set(workstreamId, Object.fromEntries(Object.entries(this.kinds.get(workstreamId) ?? {}).filter(([, kind]) => this.exists(kind))));
+        changed.push(workstreamId);
+      }
+      return changed;
+    });
+    this.writes = run.catch(() => undefined);
+    return run;
   }
 
   override(workstreamId: string | null): AgentModelSettings {
-    return structuredClone(workstreamId ? this.overrides.get(workstreamId) ?? {} : {});
+    return structuredClone((workstreamId ? withoutUnknownKinds(this.overrides.get(workstreamId), this.customKinds()) : null) ?? {});
   }
 
   global(): AgentModelSettings {
@@ -74,11 +130,15 @@ export class WorkstreamAgentModels {
   }
 
   effective(workstreamId: string | null, role: AgentModelRole): EffectiveAgentModel {
+    const custom = customKindOfRole(role);
+    if (custom && !this.exists(custom)) return { ...this.effective(workstreamId, 'task'), followsTask: true };
     return effectiveAgentModel(role, workstreamId ? this.overrides.get(workstreamId) : null, this.deps.global());
   }
 
   /** Validates one role's setting, including what the CLI reports about the model; throws with the reason. */
   parse(role: AgentModelRole, value: unknown) {
+    const custom = customKindOfRole(role);
+    if (custom && !this.exists(custom)) throw new WorkstreamError('invalid_argument', '这个任务类型已被删除。');
     const parsed = parseAgentModelSetting(role, value);
     if (!parsed.ok) throw new WorkstreamError('invalid_argument', parsed.error);
     const { cliId, model, effort, fallback } = parsed.setting;
@@ -169,9 +229,11 @@ export class WorkstreamAgentModels {
   guidance(workstreamId: string | null): string {
     const task = this.effective(workstreamId, 'task');
     const swarm = this.effective(workstreamId, 'swarm');
-    const kinds = TASK_KINDS.map((kind) => ({ kind, effective: this.effective(workstreamId, taskModelRole(kind)) })).filter((entry) => !entry.effective.followsTask);
+    const custom = this.customKinds();
+    const all: TaskKind[] = [...TASK_KINDS, ...custom.map((kind) => kind.id)];
+    const kinds = all.map((kind) => ({ kind, effective: this.effective(workstreamId, taskModelRole(kind)) })).filter((entry) => !entry.effective.followsTask);
     const kindLines = kinds.flatMap(({ kind, effective }) => {
-      const label = kind === 'integration' ? 'Integration agents (integration=true)' : `Task agents with kind="${kind}"`;
+      const label = kind === 'integration' ? 'Integration agents (integration=true)' : `Task agents with kind="${isCustomTaskKindId(kind) ? this.kindLabel(kind) : kind}"`;
       return effective.setting ? agentModelGuidance(label, effective, 'SpawnAgent') : [`- ${label}: cli / model / effort are yours to choose.`];
     });
     const lines = [
@@ -182,7 +244,12 @@ export class WorkstreamAgentModels {
       ...([task, ...kinds.map((entry) => entry.effective)].some(({ setting }) => setting?.mode === 'fixed')
         ? ['- HandoffAgent to a different CLI is refused for task agents whose setting is fixed; tell the person when that blocks the work.'] : []),
     ];
-    return lines.length ? ['Sub-agent models chosen by the person in the settings (only the person can change them; they may change later, so trust the cli / model / effort a tool result returns):', ...lines].join('\n') : '';
+    const defined = custom.length ? [
+      'Kinds of work the person defined, for SpawnAgent `kind` besides the built-in ones. Pass the name exactly; when one of them describes the agent\'s main deliverable, it goes before research / review / test / other:',
+      ...custom.map((kind) => `- kind="${kind.name}": ${kind.description}`),
+    ] : [];
+    const models = lines.length ? ['Sub-agent models chosen by the person in the settings (only the person can change them; they may change later, so trust the cli / model / effort a tool result returns):', ...lines] : [];
+    return [...defined, ...models].join('\n');
   }
 
   private effortProblem(cliId: string, model: string | null, effort: string | null): string | null {

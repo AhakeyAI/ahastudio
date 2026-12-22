@@ -47,7 +47,7 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
-import { TASK_KIND_LABELS, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
+import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
 import type { WorkstreamAgentModels } from './workstream-agent-models.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
@@ -190,15 +190,6 @@ function str(value: unknown): string | undefined {
 /** What a new agent actually runs on, and which of the coordinator's values were not used. */
 function agentModelResult(agent: WorkstreamAgent, chosen: ResolvedAgentModel): Record<string, unknown> {
   return { cliId: agent.cliId, model: agent.model, effort: agent.effort, ...(chosen.notes.length ? { modelNotes: chosen.notes } : {}) };
-}
-
-/** The kind of work the coordinator named; the host knows an integration agent itself. */
-function spawnKind(args: Record<string, unknown>): TaskKind | null {
-  if (args.integration === true) return 'integration';
-  const kind = str(args.kind)?.toLowerCase();
-  if (!kind || kind === 'other') return null;
-  if (kind === 'research' || kind === 'review' || kind === 'test') return kind;
-  throw new WorkstreamError('invalid_argument', `未知的任务类型：${kind}（可用：research、review、test、other）。`);
 }
 
 const fallbackMark = (chosen: ResolvedAgentModel): string => (chosen.limitedCli ? `，${chosen.limitedCli} 因额度切换到备用` : '');
@@ -957,7 +948,9 @@ export class WorkstreamService {
     // Pre-check the task before any worktree exists: present, open, writable.
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
-    const kind = spawnKind(args);
+    // The host knows an integration agent itself; every other kind is the coordinator's to name.
+    const kind = args.integration === true ? 'integration' : this.deps.agentModels?.findKind(str(args.kind)) ?? null;
+    const kindName = kind ? this.deps.agentModels?.kindLabel(kind) ?? kind : null;
     const chosen = this.chooseTaskModel(ws, args, kind);
     const { cliId } = chosen;
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
@@ -995,7 +988,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${kind ? `${TASK_KIND_LABELS[kind]}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -1012,7 +1005,7 @@ export class WorkstreamService {
     }
     if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
     return {
-      agentId: agent.id, handle: agent.handle, role: agent.role, kind: kind ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
+      agentId: agent.id, handle: agent.handle, role: agent.role, kind: (isCustomTaskKindId(kind) ? kindName : kind) ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
       ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
       note: plan.worktree

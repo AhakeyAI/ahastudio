@@ -1030,6 +1030,8 @@ export interface VibeMeetApi {
     set: (
       patch: OrchestrationSettingsPatch,
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
+    /** Titles of the Workstreams with their own setting for a custom kind. */
+    taskKindUsage?: (kind: CustomTaskKindId) => Promise<{ ok: true; workstreams: string[] } | { ok: false; error: string }>;
     onChanged: (cb: () => void) => () => void;
   };
   agentSessions?: AgentSessionsApi;
@@ -1365,7 +1367,10 @@ export interface ActivityApi {
 }
 
 // Mirrors electron/agent-runtime/model-settings.ts.
-export type TaskKind = 'research' | 'review' | 'test' | 'integration';
+export type CustomTaskKindId = `custom-${string}`;
+export type TaskKind = 'research' | 'review' | 'test' | 'integration' | CustomTaskKindId;
+/** A kind of work the person added; all Workstreams share it. */
+export interface CustomTaskKind { id: CustomTaskKindId; name: string; description: string }
 /** `task:<kind>` narrows the task agents' setting to one kind of work. */
 export type AgentModelRole = 'coordinator' | 'task' | `task:${TaskKind}` | 'swarm';
 
@@ -1395,6 +1400,7 @@ export interface WorkstreamAgentModelsView {
   override: AgentModelSettings;
   global: AgentModelSettings;
   effective: Record<AgentModelRole, EffectiveAgentModel>;
+  kinds: CustomTaskKind[];
   orchestrator: { cliId: string; sessionId: string | null };
 }
 
@@ -1435,6 +1441,7 @@ export interface OrchestrationSettings {
   agentStallWarningMinutes?: number;
   /** Global model defaults per role; a Workstream's own setting wins. */
   agentModels?: AgentModelSettings;
+  taskKinds?: CustomTaskKind[];
 }
 
 export interface PermissionPolicySettings {
@@ -1454,6 +1461,8 @@ export interface OrchestrationSettingsPatch {
   agentStallWarningMinutes?: number;
   /** One entry per role to change; null removes it. */
   agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** One entry per custom kind to add or change; null deletes it. */
+  taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';

@@ -11,12 +11,13 @@ import electron from 'electron';
 import ts from 'typescript';
 
 import {
-  applyModelFallback, effectiveAgentModel, effortLevels, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, resolveAgentModel,
+  applyModelFallback, effectiveAgentModel, effortLevels, effortProblem, normalizeAgentModelSettings, parseAgentModelSetting, parseCustomTaskKind, resolveAgentModel,
 } from '../dist-electron/agent-runtime/model-settings.js';
 import { AgentAdmission } from '../dist-electron/agent-runtime/admission.js';
 import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
 import { registerWorkstreamIpc } from '../dist-electron/ipc/workstream.js';
 import { buildOrchestrationSettingsUpdate } from '../dist-electron/ipc/settings.js';
+import { normalizeOrchestrationSettings } from '../dist-electron/orchestration/orchestration-settings.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { dispatchSwarmTool } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
@@ -44,10 +45,11 @@ function memoryStorage() {
     saveAgentModels: async ({ workstreamId, settings }) => { if (settings) rows.set(workstreamId, structuredClone(settings)); else rows.delete(workstreamId); },
   };
 }
-const makeModels = (global = {}, storage = memoryStorage(), admission = null) => {
-  const state = { global };
+const DOCS = { id: 'custom-docs1234', name: '写文档', description: '主要产出是 README 或使用说明，不改代码' };
+const makeModels = (global = {}, storage = memoryStorage(), admission = null, kinds = []) => {
+  const state = { global, kinds };
   const models = new WorkstreamAgentModels({
-    storage, global: () => state.global, models: (cli) => (cli === 'codex' ? CODEX : []), cooldown: (cli) => admission?.cooldown(cli) ?? null,
+    storage, global: () => state.global, customKinds: () => state.kinds, models: (cli) => (cli === 'codex' ? CODEX : []), cooldown: (cli) => admission?.cooldown(cli) ?? null,
   });
   return { models, storage, state };
 };
@@ -132,6 +134,39 @@ test('global settings patch: per role, null removes, invalid roles and values ar
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { 'task:boss': set('codex') } }, {}).ok, false);
   assert.deepEqual(buildOrchestrationSettingsUpdate({ agentModels: { 'task:review': set('claude') } }, second.settings).settings.agentModels['task:review'], set('claude'));
   assert.equal(buildOrchestrationSettingsUpdate({ agentModels: { coordinator: AUTO } }, {}).ok, false);
+});
+
+test('custom kinds: strict names and descriptions, a limit, and stored junk is dropped', () => {
+  const parse = (value, others = [], id = DOCS.id) => parseCustomTaskKind(id, value, others);
+  const good = { name: DOCS.name, description: DOCS.description };
+  assert.deepEqual(parse({ name: '  写  文档 ', description: ' 一\n二 ' }).kind, { id: DOCS.id, name: '写 文档', description: '一 二' });
+  for (const [value, pattern] of [
+    [{ ...good, name: ' ' }, /填写类型名称/], [{ ...good, name: '字'.repeat(21) }, /20 个字/], [{ ...good, name: 'a"b' }, /引号/],
+    [{ ...good, name: 'Review' }, /内置名称/], [{ ...good, name: '审查' }, /内置名称/], [{ ...good, description: '' }, /什么时候用/],
+    [{ ...good, description: '字'.repeat(201) }, /200 个字/], [{ ...good, extra: 1 }, /未知/], [{ name: 'x' }, /需要/],
+  ]) assert.match(parse(value).error ?? '', pattern, JSON.stringify(value));
+  assert.equal(parse(good, [], 'custom-../x').ok, false);
+  assert.match(parse(good, [{ ...DOCS, id: 'custom-other123' }]).error, /已经有/);
+  assert.equal(parse(good, [DOCS]).ok, true, 'a kind may keep its own name');
+  const eight = Array.from({ length: 8 }, (_, i) => ({ id: `custom-kind${i}`, name: `类型${i}`, description: 'x' }));
+  assert.match(parse(good, eight).error, /最多/);
+  assert.deepEqual(normalizeOrchestrationSettings({ taskKinds: [DOCS, DOCS, { id: 'x' }, null] }).taskKinds, [DOCS]);
+});
+
+test('custom kinds: one patch adds a kind with its model, a rename keeps it, deleting takes the global setting along', () => {
+  const role = `task:${DOCS.id}`;
+  const value = { name: DOCS.name, description: DOCS.description };
+  const update = (patch, current) => buildOrchestrationSettingsUpdate(patch, current);
+  const added = update({ taskKinds: { [DOCS.id]: value }, agentModels: { [role]: set('claude', 'opus'), task: set('codex') } }, {});
+  assert.equal(added.ok, true, added.error);
+  assert.deepEqual(added.settings.taskKinds, [DOCS]);
+  const renamed = update({ taskKinds: { [DOCS.id]: { ...value, name: '文档' } } }, added.settings).settings;
+  assert.equal(renamed.taskKinds[0].name, '文档');
+  assert.deepEqual(renamed.agentModels, added.settings.agentModels);
+  const deleted = update({ taskKinds: { [DOCS.id]: null } }, renamed).settings;
+  assert.deepEqual(deleted, { agentModels: { task: set('codex') } });
+  assert.match(update({ agentModels: { [role]: set('claude') } }, deleted).error, /已被删除/);
+  assert.equal(update({ taskKinds: { [DOCS.id]: { ...value, name: '测试' } } }, {}).ok, false);
 });
 
 // Fallback on a usage limit ----------------------------------------------------------------------
@@ -240,6 +275,32 @@ test('the kind of an agent survives a restart next to the settings and goes with
   assert.equal(storage.rows.has('ws'), false);
 });
 
+test('deleting a custom kind: its settings and agents fall back to task agents at once, and the stored rest is cleaned up', async () => {
+  const role = `task:${DOCS.id}`;
+  const storage = memoryStorage();
+  const { models, state } = makeModels({ task: set('codex') }, storage, null, [DOCS]);
+  await models.set('ws_a', role, set('claude'));
+  await models.set('ws_b', 'task', set('grok'));
+  await models.noteKind('ws_a', 'wsa_1', DOCS.id);
+  await models.noteKind('ws_a', 'wsa_2', 'review');
+  assert.deepEqual(models.usage(DOCS.id), ['ws_a']);
+  assert.equal(models.effective('ws_a', role).setting.cliId, 'claude');
+  const { models: again } = makeModels({}, storage, null, [DOCS]);
+  await again.load();
+  assert.equal(again.kindOf('ws_a', 'wsa_1'), DOCS.id);
+  assert.deepEqual(again.override('ws_a'), { [role]: set('claude') });
+
+  state.kinds = [];
+  assert.deepEqual(models.override('ws_a'), {});
+  assert.equal(models.kindOf('ws_a', 'wsa_1'), null);
+  assert.deepEqual(models.effective('ws_a', role), { setting: set('codex'), source: 'global', followsTask: true });
+  assert.throws(() => models.parse(role, set('claude')), /已被删除/);
+  assert.deepEqual(await models.pruneKinds(), ['ws_a']);
+  assert.deepEqual(storage.rows.get('ws_a'), { agentKinds: { wsa_2: 'review' } });
+  assert.deepEqual(storage.rows.get('ws_b'), { task: set('grok') });
+  assert.deepEqual(await models.pruneKinds(), []);
+});
+
 test('a failed write leaves the setting as it was', async () => {
   const storage = memoryStorage();
   const { models } = makeModels({}, storage);
@@ -251,9 +312,9 @@ test('a failed write leaves the setting as it was', async () => {
 
 // Workstream service -----------------------------------------------------------------------------
 
-async function runtime(t, { global = {}, extra = {}, ...rest } = {}) {
+async function runtime(t, { global = {}, kinds = [], extra = {}, ...rest } = {}) {
   const root = tmpDir(t);
-  const { models, state, storage } = makeModels(global, memoryStorage(), extra.admission);
+  const { models, state, storage } = makeModels(global, memoryStorage(), extra.admission, kinds);
   const rt = await makeRuntime(t, { root, repo: makeRepo(root), ...rest, extra: { agentModels: models, ...extra } });
   const orch = rt.service.authenticate(rt.service.orchestratorCredentials(rt.ws.id).token);
   const byHandle = (handle) => rt.store.listAgents(rt.ws.id, { includeArchived: true }).find((agent) => agent.handle === handle);
@@ -366,6 +427,22 @@ test('SpawnAgent kind: picks that kind\'s setting, shows it on the board and kee
   assert.equal((await handoff('look', 'codex')).toCli, 'codex', 'research is not fixed');
 });
 
+test('SpawnAgent with a custom kind: named by the person\'s name, shown on the board, refused with the current names once deleted', async (t) => {
+  const rt = await runtime(t, { kinds: [DOCS], global: { task: set('codex'), [`task:${DOCS.id}`]: set('claude', 'opus') } });
+  const spawn = (handle, kind) => rt.service.spawnAgent(rt.orch, { handle, brief: 'go', readOnly: true, kind });
+  const docs = await spawn('docs', ' 写文档 ');
+  assert.deepEqual([docs.kind, docs.cliId, docs.model], ['写文档', 'claude', 'opus']);
+  assert.equal(rt.models.kindOf(rt.ws.id, docs.agentId), DOCS.id);
+  assert.match(JSON.stringify(rt.store.listBoardEvents(rt.ws.id)), /派发 @docs（写文档，claude，/);
+  await assert.rejects(spawn('bad', 'docs'), /未知的任务类型：docs（可用：research、review、test、other、写文档（主要产出/);
+  await settled(rt, ['docs']);
+  const handoff = () => rt.service.handoffAgent(rt.orch, { sessionId: 'docs', targetCli: 'codex', autoStart: false });
+  await assert.rejects(handoff(), (error) => error.data?.reason === 'agent_model_fixed');
+  rt.state.kinds = [];
+  await assert.rejects(spawn('late', '写文档'), /未知的任务类型：写文档（可用：research、review、test、other）/);
+  assert.equal((await handoff()).toCli, 'codex', 'an agent of a deleted kind is a plain task agent');
+});
+
 test('HandoffAgent: the coordinator cannot leave a fixed CLI, the person still can', async (t) => {
   const rt = await runtime(t);
   await rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5'));
@@ -443,6 +520,10 @@ test('guidance: silent when unset, names fixed and default roles otherwise', asy
   await models.set('ws', 'task:review', set('claude', 'opus'));
   await models.set('ws', 'task:research', AUTO);
   assert.match(models.guidance('ws'), /Other task agents: fixed to codex[\s\S]*kind="research": .*yours to choose[\s\S]*kind="review": fixed to claude · opus/);
+  const { models: custom } = makeModels({}, memoryStorage(), null, [DOCS]);
+  assert.match(custom.guidance('ws'), /- kind="写文档": 主要产出是 README 或使用说明，不改代码$/, 'described even without a model of its own');
+  await custom.set('ws', `task:${DOCS.id}`, set('claude'));
+  assert.match(custom.guidance('ws'), /Task agents with kind="写文档": fixed to claude/);
 });
 
 test('IPC: strict payloads, main window only, reads and writes one Workstream', async (t) => {
@@ -462,6 +543,12 @@ test('IPC: strict payloads, main window only, reads and writes one Workstream', 
   const setting = set('codex', 'gpt-5.5', 'high');
   assert.equal((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting }, 9)).ok, false);
   assert.equal((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'boss', setting })).ok, false);
+  assert.equal((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: `task:${DOCS.id}`, setting })).ok, false, 'no such kind');
+  rt.state.kinds = [DOCS];
+  const custom = await invoke('set-agent-model', { workstreamId: rt.ws.id, role: `task:${DOCS.id}`, setting });
+  assert.deepEqual([custom.agentModels.kinds, custom.agentModels.effective[`task:${DOCS.id}`].source], [[DOCS], 'workstream']);
+  rt.state.kinds = [];
+  await rt.models.pruneKinds();
   assert.equal((await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting: { ...setting, x: 1 } })).ok, false);
   const saved = await invoke('set-agent-model', { workstreamId: rt.ws.id, role: 'task', setting });
   assert.equal(saved.ok, true, saved.error);
@@ -591,6 +678,35 @@ test('coordinator: a new model and effort apply from the next turn, also after a
   assert.equal(h.launches[2].opened.effort, 'low');
 });
 
+test('coordinator: a change of the sub-agent model settings is told once, on the next turn, never in a command or to others', async (t) => {
+  let guidance = '';
+  const h = conversation(t, { deps: { subAgentModelGuidance: () => guidance } });
+  const orch = await h.create();
+  const plain = await h.create({ sessionRole: undefined, workstreamId: undefined });
+  const say = async (id, text) => { await h.manager.send(id, { text }); await h.idle(id); };
+  const prompts = () => h.launches[0].turns.map((turn) => turn.prompt);
+  await say(orch.id, 'one');
+  guidance = '- kind="写文档": 文档';
+  await say(orch.id, 'two');
+  await say(orch.id, 'three');
+  guidance = '';
+  await say(orch.id, 'four');
+  await say(plain.id, 'hi');
+  assert.equal(prompts()[0], 'one');
+  assert.match(prompts()[1], /^\[Host notice, not from the person\][\s\S]*kind="写文档": 文档\n\ntwo$/);
+  assert.equal(prompts()[2], 'three');
+  assert.match(prompts()[3], /removed their sub-agent model settings[\s\S]*four$/);
+  assert.equal(h.launches[1].turns[0].prompt, 'hi');
+  assert.doesNotMatch(JSON.stringify(await h.manager.timeline(orch.id)), /Host notice/, 'the conversation shows only what the person wrote');
+
+  guidance = '- kind="写文档": 文档';
+  Object.assign(h.launches[0], { alive: false, processExited: true });
+  h.launches[0].events.onExit('process ended');
+  await h.manager.send(orch.id, { text: 'after a break' });
+  await waitFor(() => h.launches.length === 3 && h.launches[2].turns.length === 1, { label: 'resumed' });
+  assert.equal(h.launches[2].turns[0].prompt, 'after a break', 'a new process has it in its rules');
+});
+
 test('switchProvider: same id and timeline, new CLI after the old exit, briefing as a system turn, stored for the next start', async (t) => {
   const store = await sessionHistory();
   const h = conversation(t, { deps: await store.start() });
@@ -700,9 +816,9 @@ test('renderer: drafts, summaries and rows', async (t) => {
   assert.match(m.readOnlyWarning('task:review', grok, false), /不能强制只读/);
   assert.equal(m.readOnlyWarning('task:test', grok, false), null);
   assert.equal(m.readOnlyWarning('task:review', { ...grok, readOnly: true }, false), null);
-  const kindView = (override, global) => ({
-    override, global, orchestrator: { cliId: 'codex', sessionId: null },
-    effective: Object.fromEntries(m.AGENT_MODEL_ROLES.map((role) => [role, effectiveAgentModel(role, override, global)])),
+  const kindView = (override, global, kinds = []) => ({
+    override, global, kinds, orchestrator: { cliId: 'codex', sessionId: null },
+    effective: Object.fromEntries(m.modelRoles(kinds).map((role) => [role, effectiveAgentModel(role, override, global)])),
   });
   const review = (override, global) => m.workstreamKindRows(kindView(override, global))[1];
   assert.deepEqual([review({}, {}).value, review({}, {}).origin], ['跟随 Task agent（由协调者决定）', '跟随']);
@@ -711,6 +827,23 @@ test('renderer: drafts, summaries and rows', async (t) => {
   assert.equal(review({ task: set('codex'), 'task:review': spare }, {}).origin, '本 Workstream');
   assert.equal(m.workstreamModelRows(kindView({ 'task:review': spare }, {})).length, 3);
   assert.deepEqual(m.globalKindRows({ task: set('codex'), 'task:test': AUTO }).map((row) => row.value), ['跟随 Task agent（Codex · 默认模型）', '跟随 Task agent（Codex · 默认模型）', '由协调者决定', '跟随 Task agent（Codex · 默认模型）']);
+
+  const docsRole = m.customKindRole(DOCS.id);
+  assert.equal(m.roleName(docsRole, [DOCS]), 'Task agent（写文档）');
+  assert.equal(m.roleMeta(docsRole, []).label, '已删除的类型');
+  assert.deepEqual(m.workstreamKindRows(kindView({ [docsRole]: set('claude') }, {}, [DOCS])).at(-1).label, '写文档');
+  assert.equal(m.globalKindRows({ [docsRole]: set('claude') }, [DOCS]).at(-1).value, 'Claude Code · 默认模型');
+  assert.deepEqual(Object.keys(m.storedSettings({}, [DOCS])).at(-1), docsRole);
+  assert.equal(m.sameKind({ ...DOCS, name: ' 写文档 ' }, DOCS), true);
+  assert.equal(m.sameKind({ ...DOCS, name: '文档' }, DOCS), false);
+  // The dialog refuses exactly what the host refuses.
+  const taken = { ...DOCS, id: 'custom-other123' };
+  for (const kind of [DOCS, { ...DOCS, name: '' }, { ...DOCS, name: 'TEST' }, { ...DOCS, name: '整合冲突' }, { ...DOCS, name: 'a<b' }, { ...DOCS, name: '字'.repeat(21) }, { ...DOCS, description: ' ' }, { ...DOCS, description: '字'.repeat(201) }]) {
+    for (const others of [[], [taken]]) {
+      const host = parseCustomTaskKind(kind.id, { name: kind.name, description: kind.description }, others);
+      assert.equal(m.kindProblem(kind, [...others, kind]) === null, host.ok, `${kind.name} ${host.error}`);
+    }
+  }
 
   const none = { setting: null, source: 'none', followsTask: false };
   const rows = m.workstreamModelRows({

@@ -336,7 +336,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     `ResolvedAgentModel.limitedCli`), or stays and waits when the fallback cannot run them; handoffs and existing agents
     never move. `task:<kind>` settings (research / review / test / integration) narrow the task agents' one: `SpawnAgent`
     takes `kind`, integration agents are recognized by the host, a Workstream's task setting beats a global kind, and the
-    kind of each agent is kept as `agentKinds` in the same document so handoffs follow it. The Orchestrator's model applies from its next turn; another CLI goes through
+    kind of each agent is kept as `agentKinds` in the same document so handoffs follow it. The person adds up to 8 own kinds
+    (`OrchestrationSettings.taskKinds`, global, role `task:custom-<id>`): the coordinator names them by name, reads ignore a
+    deleted kind at once and `pruneKinds` cleans up behind it. Orchestrator rules are fixed at launch, so
+    `AgentSessionManager.changedModelGuidance` tells a running one about changed model settings and kinds on its next turn.
+    The Orchestrator's model applies from its next turn; another CLI goes through
     `AgentSessionManager.switchProvider` (idle only, after the OS exit, same conversation id, fresh context with a
     briefing). Renderer: `src/lib/agent-model-settings.ts`, `src/components/AgentModel{Editor,DefaultsPanel}.tsx`,
     `src/components/workstream/WorkstreamSettingsTab.tsx` (pinned right-panel tool `settings`). Tests:
