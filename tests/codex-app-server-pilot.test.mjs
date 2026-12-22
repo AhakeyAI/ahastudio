@@ -214,7 +214,7 @@ test('stored sessions with only a policy tier load as the 5-choice state', async
     2: [S('ask'), 'workspace-write'],
     3: [S('full-access'), 'full-auto'],
     4: [S('auto'), 'workspace-write'],
-    5: [S('full-access', true), 'read-only'],
+    5: [S('ask'), 'workspace-write'],
   });
 });
 

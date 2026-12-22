@@ -40,7 +40,8 @@ test('the driver matrix matches the plan and clamping never widens', () => {
   assert.equal(DRIVER_PERMISSION_SUPPORT.antigravity.supportsReadOnly, false);
   assert.deepEqual(DRIVER_PERMISSION_SUPPORT.grok.permissionModes, ['own', 'ask', 'full-access']);
   assert.equal(DRIVER_PERMISSION_SUPPORT.opencode.supportsReadOnly, true);
-  assert.equal(DRIVER_PERMISSION_SUPPORT.pi.asksNoApprovals, true);
+  assert.deepEqual(DRIVER_PERMISSION_SUPPORT.pi.permissionModes, ['own', 'ask', 'accept-edits', 'full-access']);
+  assert.equal(DRIVER_PERMISSION_SUPPORT.pi.asksNoApprovals, false);
   assert.equal(DRIVER_PERMISSION_SUPPORT.pi.readOnlyNeedsRelaunch, true);
   for (const id of Object.keys(DRIVER_PERMISSION_SUPPORT)) {
     assert.deepEqual(AGENT_DRIVER_CAPABILITIES[id].permissionModes, DRIVER_PERMISSION_SUPPORT[id].permissionModes, `${id} capabilities carry the matrix`);
@@ -55,9 +56,15 @@ test('the driver matrix matches the plan and clamping never widens', () => {
   }
   assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.codex, S('own'), 'sandboxed-worker'),
     { state: S('ask'), fallbackReason: 'own_not_allowed_for_worker' });
-  // Pi cannot ask: asking becomes read-only tools, the nearest state that is not wider.
-  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('ask')).state, S('full-access', true));
-  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('full-access')).state, S('full-access'));
+  // A driver with asksNoApprovals: true clamps asking to read-only tools, the nearest state that is not wider.
+  const noApprovalDriver = { permissionModes: ['full-access'], asksNoApprovals: true, supportsReadOnly: true };
+  assert.deepEqual(clampPermissionChoice(noApprovalDriver, S('ask')).state, S('full-access', true));
+  assert.deepEqual(clampPermissionChoice(noApprovalDriver, S('full-access')).state, S('full-access'));
+  // Pi supports ask / accept-edits / full-access / own via its RPC bridge, clamping only auto and worker `own`.
+  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('ask')).state, S('ask'));
+  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('accept-edits')).state, S('accept-edits'));
+  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('auto')).state, S('ask'));
+  assert.deepEqual(clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.pi, S('own'), 'sandboxed-worker').state, S('ask'));
   assert.deepEqual(supportedPermission('opencode', S('accept-edits')).state, S('ask'));
   // Exhaustive: no clamp result is ever a mode outside the driver's list.
   for (const [id, support] of Object.entries(DRIVER_PERMISSION_SUPPORT)) {
@@ -102,9 +109,9 @@ test('all-agents and per-agent choices resolve with the no-auto fallback', () =>
   assert.deepEqual(applyAgentPermissionOverrides(followed, ['claude', 'codex'], 'accept-edits').overrides, { claude: 'accept-edits', codex: 'accept-edits' });
   assert.equal(applyAllAgentsPermission(normalizeAgentPermissionsSettings({ defaultChoice: 'ask' }), 'auto').withoutAutoChoice, 'ask',
     'switching everyone to auto keeps agents without it on the previous choice');
-  // New conversations: stored intent clamped per driver (Pi cannot ask, so it gets read-only tools).
+  // New conversations: stored intent clamped per driver (Pi enforces ask via its RPC approval bridge).
   assert.deepEqual(resolveDriverPermission('grok', settings), { state: S('ask'), fallbackReason: null, source: 'agent' });
-  assert.deepEqual(resolveDriverPermission('pi', normalizeAgentPermissionsSettings({ defaultChoice: 'ask' })).state, S('full-access', true));
+  assert.deepEqual(resolveDriverPermission('pi', normalizeAgentPermissionsSettings({ defaultChoice: 'ask' })).state, S('ask'));
   assert.deepEqual(resolveDriverPermission('codex', normalizeAgentPermissionsSettings({ defaultChoice: 'own' }), false, 'sandboxed-worker').state, S('ask'));
 });
 

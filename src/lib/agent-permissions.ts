@@ -133,8 +133,9 @@ export const DRIVER_PERMISSION_SUPPORT: Readonly<Record<PermissionDriverId, Driv
   antigravity: { permissionModes: ['own', 'ask', 'accept-edits', 'auto', 'full-access'], asksNoApprovals: false, supportsReadOnly: false, readOnlyNeedsRelaunch: false },
   grok: { permissionModes: ['own', 'ask', 'full-access'], asksNoApprovals: false, supportsReadOnly: false, readOnlyNeedsRelaunch: false },
   opencode: { permissionModes: ['own', 'ask', 'full-access'], asksNoApprovals: false, supportsReadOnly: true, readOnlyNeedsRelaunch: false },
-  // Pi never asks before a tool: its only honest mode is full access, narrowed by read-only tools.
-  pi: { permissionModes: ['full-access'], asksNoApprovals: true, supportsReadOnly: true, readOnlyNeedsRelaunch: true },
+  // Pi runs through AhaStudio's RPC bridge extension for per-call approval / boundary gating;
+  // read-only also restricts Pi's CLI tool set (`--tools read,grep,find,ls --no-mcp`), requiring a relaunch.
+  pi: { permissionModes: ['own', 'ask', 'accept-edits', 'full-access'], asksNoApprovals: false, supportsReadOnly: true, readOnlyNeedsRelaunch: true },
 };
 
 export interface ClampedPermission {

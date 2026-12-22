@@ -615,7 +615,7 @@ test('capability table: legacy providers fall back to Codex, policies never wide
   for (const id of ['claude', 'antigravity', 'grok', 'opencode', 'pi']) {
     const caps = AGENT_DRIVER_CAPABILITIES[id];
     assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.skills || caps.plugins || caps.history || caps.network, false, id);
-    assert.equal(caps.orchestration, id === 'claude' || id === 'antigravity' || id === 'grok', `${id} orchestration`);
+    assert.equal(caps.orchestration, id === 'claude' || id === 'antigravity' || id === 'grok' || id === 'pi', `${id} orchestration`);
   }
   const claude = AGENT_DRIVER_CAPABILITIES.claude;
   assert.deepEqual(claude.policies, ['workspace-write', 'read-only', 'full-auto']);
@@ -688,11 +688,11 @@ test('manager: a stored session with an unknown provider loads as Codex with its
   await manager.dispose();
 });
 
-test('manager: Pi restarts onto the same conversation when its tool tier changes', async () => {
+test('manager: Pi keeps workspace-write live and restarts onto the same conversation when read-only toggles', async () => {
   const log = [];
   const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log) });
-  const pi = await manager.create({ cwd: tmpdir(), policy: 'workspace-write', provider: 'pi' });
-  assert.equal(pi.policy, 'read-only', 'a workspace-write request must not grant full-auto');
+  const pi = await manager.create({ cwd: tmpdir(), policy: 'read-only', provider: 'pi' });
+  assert.equal(pi.policy, 'read-only');
   assert.equal((await manager.send(pi.id, { text: 'one' })).status, 'accepted');
   await until(() => manager.list()[0].status === 'idle');
   assert.equal((await manager.send(pi.id, { text: 'two', policy: 'full-auto' })).status, 'accepted');
@@ -700,6 +700,10 @@ test('manager: Pi restarts onto the same conversation when its tool tier changes
     ['read-only', null], ['full-auto', 'prov-1'],
   ]);
   assert.equal(manager.list()[0].policy, 'full-auto');
+  await until(() => manager.list()[0].status === 'idle');
+  assert.equal((await manager.send(pi.id, { text: 'three', policy: 'workspace-write' })).status, 'accepted');
+  assert.equal(log.length, 2, 'switching between full-auto and workspace-write needs no relaunch');
+  assert.equal(manager.list()[0].policy, 'workspace-write');
   await manager.dispose();
 });
 

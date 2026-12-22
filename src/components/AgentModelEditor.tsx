@@ -168,7 +168,7 @@ function ModelFields({
               aria-label={`${labels.model} ID`}
               disabled={disabled}
               spellCheck={false}
-              placeholder="模型 ID，和 CLI 的模型参数一致"
+              placeholder={value.cliId === 'pi' ? 'provider/model，例如 anthropic/claude-sonnet-4-6' : '模型 ID，和 CLI 的模型参数一致'}
               value={value.model}
               onChange={(event) => onChange({ ...choice, model: event.target.value })}
             />

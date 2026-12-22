@@ -68,6 +68,7 @@ test('the model choice falls back to the default model and to an effort the mode
   assert.deepEqual(tokens.resolveModelChoice(models, 'hidden-from-config', 'high'), { model: null, effort: 'high' },
     'a model the catalog does not list is not replaced by the default');
   assert.deepEqual(tokens.resolveModelChoice([], 'x', 'low'), { model: null, effort: 'low' });
+  assert.equal(tokens.effortLabel('off'), '关闭');
   assert.equal(tokens.effortLabel('xhigh'), '很高');
   assert.equal(tokens.effortLabel(null), '默认');
   assert.equal(tokens.effortLabel('turbo'), 'turbo');

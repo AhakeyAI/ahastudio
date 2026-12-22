@@ -165,7 +165,7 @@ export const launcherCatalog: LauncherCatalog = createLauncherCatalog({
 // ---------------------------------------------------------------- Agents
 
 /** Drivers that may act as the resident Workstream Orchestrator when the host has not said (D6). */
-export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok'];
+export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok', 'pi'];
 
 export type LauncherMode = 'orchestrator' | 'session';
 
@@ -341,7 +341,7 @@ const STATIC_POLICIES: Record<AgentDriverId, AgentSessionPolicy[]> = {
   antigravity: ['workspace-write', 'full-auto'],
   grok: ['workspace-write', 'full-auto'],
   opencode: ['workspace-write', 'read-only', 'full-auto'],
-  pi: ['read-only', 'full-auto'],
+  pi: ['workspace-write', 'read-only', 'full-auto'],
 };
 
 export function staticDriverPolicies(driverId: AgentDriverId): readonly AgentSessionPolicy[] {

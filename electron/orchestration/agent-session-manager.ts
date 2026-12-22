@@ -611,9 +611,10 @@ export class AgentSessionManager {
     if (session.info.status === 'failed') {
       session.info.error = null;
     }
-    // A driver that fixes its tool approvals at launch (Pi) is restarted onto the same
-    // conversation when the tier changes.
+    // A driver that fixes its tool set at launch (Pi read-only) is restarted onto the same
+    // conversation when that launch-time tier changes.
     const relaunch = (info.capabilities.policyNeedsRelaunch && wanted !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver.requiresRelaunchForPermission === undefined && wantedPermission.readOnly !== (session.launchedPolicy === 'read-only')) ||
       session.driver.requiresRelaunchForPermission?.(wantedPermission) === true;
     if (relaunch) {
       const previous = info.policy;
@@ -1535,6 +1536,7 @@ export class AgentSessionManager {
   private needsPermissionRelaunch(session: Session): boolean {
     const { info } = session;
     return (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver?.requiresRelaunchForPermission === undefined && info.permission.readOnly !== (session.launchedPolicy === 'read-only')) ||
       session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
   }
 

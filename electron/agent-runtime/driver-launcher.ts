@@ -36,8 +36,8 @@ export interface AgentDriverLauncherOptions {
 
 /**
  * Real-CLI launch for every sub-agent (Swarm members and Workstream sub-agents alike): Codex through
- * its app-server, Claude / Antigravity / Grok through their native drivers. Each process's MCP server
- * (`agent-mcp-server.cjs`) gets only its own credentials. Null for a CLI that cannot run headless.
+ * its app-server, Claude / Antigravity / Grok / Pi through their native drivers. Each process gets
+ * only its own credentials. Null for a CLI that cannot run headless.
  */
 export function launchAgentDriver(
   opts: AgentDriverLauncherOptions,
@@ -50,7 +50,7 @@ export function launchAgentDriver(
   if (spec.cliId === 'codex') {
     return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
   }
-  if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok') {
+  if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok' || spec.cliId === 'pi') {
     return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
       policy: spec.policy, userDataDir: opts.userDataDir,
       ...(spec.permission ? { permission: spec.permission } : {}),

@@ -10,6 +10,7 @@ import {
   type AgentDriverId,
 } from '../agent-drivers/driver-capabilities.js';
 import { runGitCommand } from '../git/git-exec.js';
+import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import type {
   AgentRuntimeRequest,
   AgentRuntimeResponse,
@@ -65,7 +66,7 @@ import {
 
 /**
  * D6: a CLI may be the resident Orchestrator only when the capability table says it can orchestrate
- * through MCP and resume its conversation; OpenCode and Pi never qualify.
+ * through MCP/bridge tools and resume its conversation; OpenCode never qualifies.
  */
 export function canServeAsOrchestrator(cliId: unknown): boolean {
   if (typeof cliId !== 'string' || !(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return false;
@@ -278,6 +279,8 @@ export interface WorkstreamAgentRunnerDeps {
   outbox?: OutboxPort;
   /** Live timeline patches of a sub-agent (the desktop coalesces them for the renderer). */
   onTimelinePatch?: (change: WorkerTimelineChange) => void;
+  /** Models reported by a newly opened sub-agent driver, for populating provider model caches. */
+  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
   /**
    * Durable sub-agent history (runtime.db): every turn kept in full, read back a page at a time.
    */
@@ -657,7 +660,7 @@ export class WorkstreamAgentRunner {
     const refusal = headlessWorkerSupportError(cliId, readOnly ? 'read-only' : driverPolicyFor(cliId, policy));
     if (refusal) {
       throw new WorkstreamError('invalid_argument', agent.readOnly
-        ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex 或 claude。`
+        ? `${cliId} 不能强制只读，不能作为只读 Agent（它会在主检出目录里运行）。请换用 codex、claude 或 pi。`
         : refusal.message);
     }
     const installed = this.deps.availableClis?.();
@@ -1335,6 +1338,8 @@ export class WorkstreamAgentRunner {
       throw error;
     }
     settleLaunch({ state: 'acked', externalRef: started.sessionId });
+    const offeredModels = started.rt.driver.models?.() ?? [];
+    if (offeredModels.length > 0) this.deps.onDriverModels?.(agent.cliId, offeredModels);
     if (started.resumed) started.rt.needsPreamble = false;
     else this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
