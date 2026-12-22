@@ -400,6 +400,8 @@ interface RoomTools {
 export function launchCodexPilot(options: {
   /** Dedicated room capability. Never wired to Workstream MCP or to renderer IPC. */
   roomTools?: RoomTools;
+  /** Bound product workspace; keeps visual evidence tools while allowing sandboxed local execution. */
+  roomWorkspace?: boolean;
   /** Disable general purpose tools and delegation for the visual discussion. */
   visualOnly?: boolean;
   cwd: string;
@@ -430,7 +432,12 @@ export function launchCodexPilot(options: {
   const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
-  if (options.roomTools && !options.visualOnly) throw new Error('Room tools require visual scope');
+  if (options.roomTools && !options.visualOnly && !options.roomWorkspace) throw new Error('Room tools require visual scope');
+  if (options.roomWorkspace) {
+    if (!options.roomTools || options.visualOnly || options.mcp) throw new Error('Invalid product workspace scope');
+    for (const feature of ['apps', 'multi_agent', 'multi_agent_v2']) args.push('-c', `features.${feature}=false`);
+    args.push('-c', 'mcp_servers={}');
+  }
   if (options.visualOnly) {
     if (options.mcp) throw new Error('Visual sessions cannot enable Aha MCP');
     for (const feature of ['apps', 'shell_tool', 'unified_exec', 'multi_agent', 'multi_agent_v2']) {
@@ -458,6 +465,7 @@ export function launchCodexPilot(options: {
     options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
     options.diagnostics === true,
     options.roomTools,
+    options.roomWorkspace === true,
   );
 }
 
@@ -516,6 +524,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly requiredMcpTool: string | null = 'report_done',
     private readonly diagnostics = false,
     private readonly roomTools?: RoomTools,
+    private readonly roomWorkspace = false,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -581,7 +590,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
-    if (this.roomTools && (!permission?.readOnly || network || executionScope === 'direct')) {
+    if (this.roomTools && ((!permission?.readOnly && !this.roomWorkspace) || (network && !this.roomWorkspace) || executionScope === 'direct')) {
       throw new Error('Room sessions must remain read-only');
     }
     this.scope = executionScope ?? 'sandboxed-worker';
@@ -755,8 +764,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       // override hands sandbox compilation back to Codex instead of inventing an empty workspace.
       return own ? { ...own, networkAccess: networkAccess || own.networkAccess } : undefined;
     }
-    // Workers stay pinned to their own bare workspace; direct ask keeps its explicit sandbox too.
-    return { type: 'workspaceWrite', writableRoots: [], networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    // Product rooms exclude implicit temp write roots; the thread cwd is the one writable project.
+    return { type: 'workspaceWrite', writableRoots: [], networkAccess,
+      excludeTmpdirEnvVar: false, excludeSlashTmp: this.roomWorkspace };
   }
 
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
@@ -821,7 +831,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     if (!this.alive || !this.threadId || this.active) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
     }
-    if (this.roomTools && (!permission?.readOnly || network || !roomContext)) {
+    if (this.roomTools && ((!permission?.readOnly && !this.roomWorkspace) || (network && !this.roomWorkspace) || !roomContext || executionScope === 'direct')) {
       return { status: 'not_accepted', reason: 'Missing read-only room context' };
     }
     // A turn may narrow the scope to a sandboxed worker, never widen it.

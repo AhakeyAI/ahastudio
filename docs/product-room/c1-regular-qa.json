@@ -1,0 +1,71 @@
+{
+  "command": "npm run room:c1 -- --check",
+  "runs": [
+    {
+      "date": "2026-12-21",
+      "source": "previous isolated terminal run",
+      "exitCode": 0,
+      "markers": [
+        "PANEL PASS",
+        "ROOM C1 PASS",
+        "ROOM A2 PASS",
+        "ROOM B PASS"
+      ],
+      "limit": "Terminal result was observed; full stdout was not retained as a file."
+    },
+    {
+      "date": "2026-12-21",
+      "source": "single isolated rerun for documentation",
+      "exitCode": 1,
+      "markers": [],
+      "failure": {
+        "message": "Current display surface not available for capture",
+        "file": "room-a/verify-shell.mjs",
+        "line": 25,
+        "stage": "initial shell capture, before modal and C1"
+      },
+      "limit": "This run does not test the modal or later assertions."
+    }
+  ],
+  "earlierModalFailure": {
+    "message": "modal backdrop",
+    "file": "room-a/verify-shell.mjs",
+    "line": 69,
+    "stage": "waiting for modalPreview to be visible with naturalWidth > 0",
+    "rootCause": "unconfirmed; another full run passed this assertion"
+  },
+  "watchControl": {
+    "setup": "Synthetic disk index.html and src/main.ts, then recursive fs.watch; formal Catalog.prepare, no model",
+    "immediate": {
+      "events": [
+        {
+          "ms": 12,
+          "type": "change",
+          "name": "product"
+        },
+        {
+          "ms": 13,
+          "type": "rename",
+          "name": "src"
+        },
+        {
+          "ms": 13,
+          "type": "rename",
+          "name": "index.html"
+        },
+        {
+          "ms": 13,
+          "type": "rename",
+          "name": "src/main.ts"
+        }
+      ],
+      "hashesUnchanged": true,
+      "sizeMtimeCtimeInodeUnchanged": true
+    },
+    "delayedStart": {
+      "delayMs": 150,
+      "events": 0
+    },
+    "inference": "The matching notifications can arise without a model or file mutation after baseline; exact event origin is not established and zero transient writes are not proved."
+  }
+}

@@ -65,12 +65,17 @@ function addProduct(project=''){
   const group=state.projects.find(g=>g.id===project)
   const root=creationForm(group?'添加 Web 产物':'新建项目',group?'添加并运行':'创建项目',async()=>{
     if(!info)return
+    if(info.existing){
+      await ipc('create',{token:info.token,project:'',name:'',title:'打开已有项目',source:consent.checked})
+      return true
+    }
     if(!group&&!name.value.trim()){name.focus();throw Error('请填写项目名称')}
     if(!title.value.trim())throw Error('请填写产物名称')
-    await ipc('create',{token:info.token,project,name:name.value.trim(),title:title.value.trim(),source:consent.checked})
+    await ipc('create',{token:info.token,project,name:name.value.trim(),title:title.value.trim(),source:consent.checked,
+      candidate:selectedCandidate,confirmEmpty:emptyConfirmed})
     return true
   })
-  let info
+  let info,selectedCandidate,emptyConfirmed=false
   const name=field(root,'项目名称'),title=field(root,'如 售票页')
   name.maxLength=title.maxLength=60
   if(group)root.append(node('p',group.name,'projectBadge'))
@@ -97,20 +102,47 @@ function addProduct(project=''){
       if(!name.value||name.value===info?.title)name.value=next.title
       if(!title.value||title.value===info?.title)title.value=next.title
       info=next
+      selectedCandidate=undefined
+      emptyConfirmed=false
       root.querySelector('.prompt')?.remove()
       path.textContent=info.folder
       path.title=info.folder
       change.textContent='更换'
       hint.textContent=info.baseline+' · '+info.hash.slice(0,12)
+      confirmCreation.textContent=info.existing?'打开已有项目':group?'添加并运行':'创建项目'
       const label=node('label',null,'sourceConsent')
-      consent.checked=false
+      consent.checked=true
       label.append(consent,'提问时允许自动关联相关源码给 Codex')
       data.replaceChildren(
+        ...(info.existing?[node('p','该文件夹已绑定至项目 '+info.existing.name+'；请直接打开已有项目。','prompt')]:[]),
+        ...(info.overlaps?.length?[node('p','作用域重叠：'+info.overlaps.map(g=>g.name+'（'+g.folder+'）').join('、')+'。请确认项目边界。','prompt')]:[]),
         detail('将复制 '+info.names.length+' 个文件 · '+(info.bytes/1048576).toFixed(2)+' MB',node('pre',info.names.join('\n'))),
         detail('跳过 '+info.skipped.length+' 项',node('pre',info.skipped.join('\n'))),
         node('p','包含本地未提交和未跟踪的文件。快照仅在本机预览，不执行项目启动脚本。'),label)
+      if(!info.existing){
+        if(info.candidates.length){
+          const list=node('fieldset')
+          list.append(node('legend','请选择初始可视化产物'))
+          for(const candidate of info.candidates){
+            const option=node('label')
+            const radio=node('input')
+            radio.type='radio';radio.name='initialArtifact';radio.value=candidate
+            radio.onchange=()=>{selectedCandidate=candidate;confirmCreation.disabled=false}
+            option.append(radio,candidate)
+            list.append(option)
+          }
+          data.prepend(list)
+        }else{
+          const notice=node('label',null,'sourceConsent')
+          const accept=node('input')
+          accept.type='checkbox'
+          accept.onchange=()=>{emptyConfirmed=accept.checked;confirmCreation.disabled=!emptyConfirmed}
+          notice.append(accept,'未识别到有效产物；确认以空项目开始，目录不会被自动写入。')
+          data.prepend(notice)
+        }
+      }
     }catch(e){feedback(root,e.message)}
-    finally{if(root===currentForm){creationBusy(false);confirmCreation.disabled=!info;if(info)(group?title:name).focus()}}
+    finally{if(root===currentForm){creationBusy(false);confirmCreation.disabled=!info||!info.existing&&!(selectedCandidate||emptyConfirmed);if(info)(group?title:name).focus()}}
   }
   picker.focus()
 }
@@ -144,7 +176,6 @@ function createRoom(group){
   }
   source.onchange()
   root.append(help)
-  $('creationAlternate').append(button('从其他 Web 目录添加',()=>addProduct(group.id)))
   title.focus()
 }
 $('add').onclick=()=>addProduct()

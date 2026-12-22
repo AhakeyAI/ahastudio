@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-22",
+  "scope": "synthetic temporary directories only",
+  "storage": {
+    "objectHash": "SHA-256",
+    "checks": ["cross-version hard-link deduplication", "protected reference survives reclaim", "seven-day preview", "single-use reclaim token", "object quota stops new captures"],
+    "result": "tested for deduplication, protection and token consumption; quota guard tested with a sparse synthetic object"
+  },
+  "writeback": {
+    "checks": ["separate one-time grant", "source baseline conflict rejection", "complete writeback", "restart inspection", "interrupted mixed files refuse replay"],
+    "result": "3 synthetic directory tests passed; no real product directory was written"
+  },
+  "wal": {
+    "injection": "isolated child-process exit",
+    "points": ["wal:prepared", "receipt:prepared", "wal:writing", "receipt:writing", "file:index.html", "file:src/main.js", "wal:written", "receipt:written"],
+    "checks": ["disk preimage or afterimage", "mixed-file needs-check", "SQLite phase receipt", "no replay after interruption"],
+    "result": "8 child-process tests passed",
+    "physicalPowerLoss": "not tested"
+  },
+  "verification": {
+    "fullSuite": "1394 passed, 13 skipped, 0 failed out of 1407 tests",
+    "typecheck": "passed",
+    "electronBuild": "passed",
+    "rendererBuild": "passed",
+    "nativeHumanAuthorization": "pending real-window manual denial, grant, single consumption and replay evidence; repeatable synthetic Electron entry smoke launched without an authorization dialog; see c2-native-manual-qa.md"
+  }
+}

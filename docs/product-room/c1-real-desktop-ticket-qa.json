@@ -1,0 +1,78 @@
+{
+  "fixture": "synthetic disk TypeScript product",
+  "case": "ticket",
+  "monitoring": {
+    "baselineAt": "2026-12-21T13:39:59.320Z",
+    "observer": "node:fs.watch recursive",
+    "eventOrigin": "unknown; notifications do not identify the writer",
+    "firstLaunchAt": "2026-12-21T13:39:59.325Z",
+    "reopenAt": "2026-12-21T13:41:29.223Z"
+  },
+  "baseline": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a011bc2ccb51f3e551147ea8410c0682db05db85715b3c323f9f6c8236269ed4",
+      "src/main.ts": "ec983a5451b64a62a64a2b1d05759eeeb726b0ee95eaff580e3f8cb498c74d95"
+    }
+  },
+  "after": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a011bc2ccb51f3e551147ea8410c0682db05db85715b3c323f9f6c8236269ed4",
+      "src/main.ts": "ec983a5451b64a62a64a2b1d05759eeeb726b0ee95eaff580e3f8cb498c74d95"
+    }
+  },
+  "unchanged": true,
+  "watchEvents": [],
+  "first": {
+    "phase": "first",
+    "productId": "p-a7b4bb62-4254-4fc9-abe6-57179eec6af8",
+    "selection": {
+      "file": "src/main.ts",
+      "start": 2,
+      "end": 2
+    },
+    "preview": "发送前核对 · 林夏\n仅第二张门票半价，每张原价198元，第三张起恢复原价；请修改计算逻辑并让确认提示与合计一致。1/2/3/6张应为198/297/495/1089元。\n\nsrc/main.ts · 第 2 行\n\n允许按需读取 · 1 段原文 · 328 字节\n\nsrc/main.ts · 2–2 · f7469ed28f80abb88\n发送给林夏并预检\n重新填写",
+    "review": "预检通过 · 待确认\n每张门票原价198元，仅第二张半价。合计随数量更新，确认提示显示相同的张数与合计。\n\n第 1 版 · 基线 30214400 · 1 个文件\n\n原始目标 · 仅第二张门票半价，每张原价198元，第三张起恢复原价；请修改计算逻辑并让确认提示与合计一致。1/2/3/6张应为198/297/495/1089元。\n\n修改 · src/main.ts\n原文 · 第 2–2 行\nfunction update(){const total=198*count; (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n候选内容\nfunction update(){const total=198*count-(count>=2?99:0); (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥396 / ¥594 / ¥1188\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥297 / ¥495 / ¥1089\n\n风险\n\n需确认数量控件允许的最小值为1；若允许0张，现有逻辑会显示¥0。\n\n验收步骤\n\n选择1、2、3、6张，合计应依次显示¥198、¥297、¥495、¥1089。\n\n分别点击确认，提示中的张数和金额应与当前控件及合计一致。\n\n确认方案，不执行修改\n请林夏修订 · 还可 2 次\n重新填写目标",
+    "toolCalls": [
+      {
+        "name": "room_read_evidence",
+        "ids": [
+          "f7469ed28f80abb88"
+        ],
+        "returned": [
+          {
+            "id": "f7469ed28f80abb88",
+            "file": "src/main.ts",
+            "start": 2,
+            "end": 2,
+            "startByte": 12,
+            "endByte": 340
+          }
+        ]
+      }
+    ],
+    "confirm": "已确认 · 尚未执行\n每张门票原价198元，仅第二张半价。合计随数量更新，确认提示显示相同的张数与合计。\n\n第 1 版 · 基线 30214400 · 1 个文件\n\n原始目标 · 仅第二张门票半价，每张原价198元，第三张起恢复原价；请修改计算逻辑并让确认提示与合计一致。1/2/3/6张应为198/297/495/1089元。\n\n修改 · src/main.ts\n原文 · 第 2–2 行\nfunction update(){const total=198*count; (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n候选内容\nfunction update(){const total=198*count-(count>=2?99:0); (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥396 / ¥594 / ¥1188\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥297 / ¥495 / ¥1089\n\n风险\n\n需确认数量控件允许的最小值为1；若允许0张，现有逻辑会显示¥0。\n\n验收步骤\n\n选择1、2、3、6张，合计应依次显示¥198、¥297、¥495、¥1089。\n\n分别点击确认，提示中的张数和金额应与当前控件及合计一致。\n\n确认时间 · 2026/12/21 21:41:28\n\n方案摘要 · ded0a03d98b7ad700777979044c8dbc4cb7f981d93038c8900efd400a3a614d8\n\n在隔离副本申请本次写入\n查看本房执行状态\n返回",
+    "sqliteRows": 1,
+    "ok": true
+  },
+  "reopen": {
+    "phase": "reopen",
+    "productId": "p-a7b4bb62-4254-4fc9-abe6-57179eec6af8",
+    "history": "已确认 · 尚未执行\n每张门票原价198元，仅第二张半价。合计随数量更新，确认提示显示相同的张数与合计。\n\n第 1 版 · 基线 30214400 · 1 个文件\n\n原始目标 · 仅第二张门票半价，每张原价198元，第三张起恢复原价；请修改计算逻辑并让确认提示与合计一致。1/2/3/6张应为198/297/495/1089元。\n\n修改 · src/main.ts\n原文 · 第 2–2 行\nfunction update(){const total=198*count; (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n候选内容\nfunction update(){const total=198*count-(count>=2?99:0); (document.getElementById('count') as HTMLInputElement).value=String(count);document.getElementById('total')!.textContent='¥'+total};document.getElementById('buy')!.onclick=()=>{document.getElementById('hint')!.textContent=count+' 张 · '+document.getElementById('total')!.textContent}\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥396 / ¥594 / ¥1188\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 1 / 2 / 3 / 6 张 · 显示与确认一致 · ¥198 / ¥297 / ¥495 / ¥1089\n\n风险\n\n需确认数量控件允许的最小值为1；若允许0张，现有逻辑会显示¥0。\n\n验收步骤\n\n选择1、2、3、6张，合计应依次显示¥198、¥297、¥495、¥1089。\n\n分别点击确认，提示中的张数和金额应与",
+    "sqliteRows": 1,
+    "ok": true
+  }
+}

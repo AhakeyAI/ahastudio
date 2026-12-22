@@ -36,7 +36,7 @@
     get('work').textContent=speaking?'播报中':live.length?live.length+' 位处理':''
     get('mute').hidden=!speaking
     const selected=members.find(m=>m.id===target)
-    get('who').textContent=error?'发送提示':draft?'语音草稿未发送':last?last.name+' · '+last.role:selected?'发给 '+selected.name:'房间讨论'
+    get('who').textContent=error?'发送提示':draft?'语音草稿未发送':last?last.name+' · '+last.role:selected?'发给 '+selected.name:'讨论室'
     get('latest').classList.toggle('warning',!!error)
     get('text').textContent=error||(draft?'点击查看并编辑草稿':last?.text|| (live.length?live.map(m=>m.name).join('、')+' 正在处理…':'点头像指定成员，或展开查看讨论'))
   })

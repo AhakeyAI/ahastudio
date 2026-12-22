@@ -11,12 +11,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const LONG_E2E_TESTS = new Set(['workstream-swarm-git-e2e.test.mjs', 'permission-cross-layer-e2e.test.mjs']);
 
 export function discoverTestFiles(testsDir) {
-  return readdirSync(testsDir)
-    .filter((name) => name.endsWith('.test.mjs'))
+  return readdirSync(testsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.test.mjs'))
+    .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
 }
 
 export function selectTestFiles(allFiles, mode) {
+  if (mode === 'room') {
+    return allFiles.filter((file) => file.startsWith('product-room-'));
+  }
   if (mode === 'fast') {
     return allFiles.filter((file) => !LONG_E2E_TESTS.has(file));
   }
@@ -24,6 +28,15 @@ export function selectTestFiles(allFiles, mode) {
     return allFiles.filter((file) => LONG_E2E_TESTS.has(file));
   }
   return [...allFiles];
+}
+
+// Only top-level *.test.mjs files are Node suites. Desktop QA and real-CLI
+// evaluations keep their separate opt-in entry points.
+export function discoverSuite(repoRoot, mode) {
+  const tests = selectTestFiles(discoverTestFiles(join(repoRoot, 'tests')), mode)
+    .map((name) => join('tests', name));
+  if (mode === 'e2e') return tests;
+  return tests.concat(discoverTestFiles(join(repoRoot, 'room-a')).map((name) => join('room-a', name)));
 }
 
 export function parseRunnerArgs(argv) {
@@ -36,6 +49,8 @@ export function parseRunnerArgs(argv) {
     const arg = argv[i];
     if (arg === '--fast') {
       mode = 'fast';
+    } else if (arg === '--room') {
+      mode = 'room';
     } else if (arg === '--e2e') {
       mode = 'e2e';
     } else if (arg === '--all') {
@@ -78,12 +93,10 @@ export function shouldForceExit(platform) {
 function main() {
   const here = dirname(fileURLToPath(import.meta.url));
   const repoRoot = join(here, '..');
-  const testsDir = join(repoRoot, 'tests');
-
   const { mode, concurrency, extraNodeArgs, explicitFiles } = parseRunnerArgs(process.argv.slice(2));
   const files = explicitFiles.length > 0
     ? explicitFiles
-    : selectTestFiles(discoverTestFiles(testsDir), mode).map((name) => join('tests', name));
+    : discoverSuite(repoRoot, mode);
 
   if (files.length === 0) {
     console.error(`[run-tests] No test files matched mode "${mode}".`);
@@ -105,7 +118,7 @@ function main() {
     nodeArgs.push(`--test-concurrency=${resolvedConcurrency}`);
   }
   const hasExplicitTimeout = extraNodeArgs.some((arg) => arg.startsWith('--test-timeout'));
-  if (mode === 'fast' && explicitFiles.length === 0 && !hasExplicitTimeout) {
+  if ((mode === 'fast' || mode === 'room') && explicitFiles.length === 0 && !hasExplicitTimeout) {
     nodeArgs.push('--test-timeout=90000');
   }
   const hasExplicitReporter = extraNodeArgs.some((arg) => arg.startsWith('--test-reporter'));

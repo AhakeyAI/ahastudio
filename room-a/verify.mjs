@@ -8,7 +8,7 @@ import { speak } from './speech.mjs'
 import { parseReply } from './agent.mjs'
 import { trace } from './test-pilot.mjs'
 import { History } from './history.mjs'
-const out=name=>join(import.meta.dirname,'../.room-a/',name)
+const out=name=>join(process.env.ROOM_QA_DIR,name)
 const screenshot=async(wc,name)=>writeFileSync(out(name+'.png'),(await wc.capturePage()).toPNG())
 async function wait(check,label,timeout=18000) {
   for (let i=0;i<timeout/100;i++) {
@@ -46,6 +46,12 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   const ui=code=>win.webContents.executeJavaScript(code)
   const dock=code=>floats.dock.webContents.executeJavaScript(code)
   const choose=async key=>{
+    if(await ui("side==='chat'")){
+      const target=JSON.stringify(key)
+      await wait(()=>ui("!$('chatVersion').disabled&&[...$('chatVersion').options].some(v=>v.value==="+target+")"),'sidebar versions available')
+      await ui("$('chatVersion').value="+target+";$('chatVersion').dispatchEvent(new Event('change'))")
+      return wait(()=>ui("!$('chatVersion').disabled&&$('chatVersion').value==="+target),'sidebar version switch',37000)
+    }
     await wait(()=>dock('Array.from(document.getElementById("version").options).some(o=>o.value==='+JSON.stringify(key)+') && !document.getElementById("version").disabled'),'version menu hydrated')
     await dock('document.getElementById("version").value='+JSON.stringify(key)+';document.getElementById("version").dispatchEvent(new Event("change"))')
     await wait(async()=>{if(current().error) throw Error(current().error);return dock('!document.getElementById("version").disabled && document.getElementById("version").value==='+JSON.stringify(key))},'switch '+key,37000)
@@ -60,7 +66,9 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   }
   const state=()=>({note:current().note,label:current().focus?.label,error:current().error})
   const ready=async()=>{await wait(()=>current().ready,'ready');console.log(state())}
-  const button=async id=>{await (id==='area'?floats.dock.webContents:win.webContents).executeJavaScript('document.getElementById("'+id+'").click()');await sleep(150)}
+  const button=async id=>{
+    if(id==='area'&&await ui("side==='chat'"))id='chatArea'
+    await (id==='area'?floats.dock.webContents:win.webContents).executeJavaScript('document.getElementById("'+id+'").click()');await sleep(150)}
   const value=()=>wc.executeJavaScript('document.getElementById("total").textContent')
   const pick=async(id,selector)=>{
     await button(id)
@@ -97,6 +105,46 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   await pick('area','.total')
   assert.equal(await value(),'¥396')
   await screenshot(win.webContents,'selected')
+  await ui("setSide('chat');$('planOpen').click();$('planGoal').value='仅第二张票半价，其余原价';$('planPreview').click()")
+  async function planWait(id){
+    await wait(async()=>{
+      const result=await ui("[$('"+id+"')!=null,$('details').querySelector('.prompt')?.textContent,$('details').innerText.slice(0,120)]")
+      if(result[1])throw Error('C1 '+result[1])
+      return result[0]
+    },id,35000)
+  }
+  await planWait('planGenerate')
+  await ui("$('planGenerate').click()")
+  await planWait('planConfirm')
+  assert.ok(await ui("$('details').innerText.includes('¥495')"))
+  await screenshot(win.webContents,'c1-review')
+  await ui("document.querySelector('.proposal textarea').value='再核对三张价格'; [...document.querySelectorAll('.proposal button')].find(b=>b.textContent.includes('请林夏修订')).click()")
+  await planWait('planConfirm')
+  assert.ok(await ui("$('details').innerText.includes('第 2 版')"))
+  await ui("$('planConfirm').click()")
+  await wait(()=>ui("$('details').innerText.includes('已确认 · 尚未执行')"),'C1 receipt')
+  assert.equal(room().proposals.length,1)
+  assert.equal(await value(),'¥396')
+  await ui("closeDrawer();$('planOpen').click();$('planHistory').click()")
+  await wait(()=>ui("!!document.querySelector('.planRecord')"),'C1 history')
+  await ui("closeDrawer();setSide('')")
+  const request=(op,payload)=>ui('window.room.call('+JSON.stringify('plan-'+op)+','+JSON.stringify(payload)+')')
+  const prepare=question=>request('preview',{scene:awaitScene,question,create:false,inline:true})
+  let awaitScene=await ui('state.scene')
+  assert.match((await prepare('第二张半价')).error,/第二张起/)
+  const inline=await prepare('错误计价测试，仅第二张半价')
+  const invalid=await request('generate',{revision:0,id:inline.changeId,feedback:''})
+  assert.match(invalid.error,/候选.*验收/)
+  assert.ok((await request('confirm',{id:inline.changeId,revision:1,hash:'0'.repeat(64)})).error)
+  assert.equal(room().proposals.length,1)
+  await input('sources',false)
+  await wait(()=>ui('!state.codeEnabled'),'C1 source disabled')
+  awaitScene=await ui('state.scene')
+  assert.match((await prepare('仅第二张半价')).error,/未授权/)
+  await input('sources',true)
+  await wait(()=>ui('state.codeEnabled'),'C1 source enabled')
+  assert.ok((await request('generate',{revision:1,id:inline.changeId,feedback:''})).error)
+  console.log('ROOM C1 PASS · pricing, revision, confirmation, history, inline, failure and source revocation')
   writeFileSync(out('crop.png'),Buffer.from(current().focus.image.split(',')[1],'base64'))
   assert.throws(()=>parseReply('{"targetId":"other","say":"这里"}',current().focus.items))
   await input('voice',false)
@@ -126,6 +174,7 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   assert.equal(await value(),'¥396')
   assert.equal(await ui('!!document.getElementById("code")'),false)
   await input('sources',false)
+  await button('options')
   await button('inspect')
   await wait(()=>ui("document.getElementById('details').innerText.includes('关闭源码访问')"),'sources off')
   await button('back')
@@ -139,7 +188,8 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   assert.equal(follow.stats.images,0)
   assert.equal(follow.stats.codeCount,0)
   assert.ok(follow.stats.chars<300)
-  const saved=new History(history.folder)
+  await history.documents.flush()
+  const saved=new History(history.folder,history.documents)
   assert.equal(saved.page(saved.current('web')).rows.length,2)
   assert.equal(saved.page(saved.current('web'),'两张').rows.length,1)
   assert.ok(saved.page(saved.current('web')).rows[0].image)
@@ -221,6 +271,7 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   assert.equal(await contents.executeJavaScript("!!document.querySelector('[role=dialog]')"),true)
   assert.equal(await win.webContents.executeJavaScript('document.activeElement.id'),'question')
   await win.webContents.executeJavaScript('document.getElementById("question").value='+JSON.stringify(question))
+  await button('options')
   await button('inspect')
   await wait(()=>ui("document.querySelectorAll('#details pre').length>1"),'source preview')
   await button('back')
@@ -258,7 +309,7 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   assert.equal(room().turns.length,4)
   const original=room().id
   await ui("setSide('chat')")
-  await button('new')
+  await input('new')
   assert.notEqual(room().id,original)
   assert.equal(room().turns.length,0)
   await input('switch',original)
@@ -267,10 +318,8 @@ export async function verify({surfaces,floats,win,view,current,desktop:panel,inp
   assert.equal(current().focus.label,'合计')
   await input('pin',first.id)
   const n=trace.length
-  await button('search')
-  await ui('document.getElementById("filter").value="两张";document.getElementById("filter").dispatchEvent(new Event("input"))')
-  await wait(()=>ui("document.querySelectorAll('#messages article').length===1"),'filter history')
-  await button('search')
+  assert.equal(history.page(room(),'两张').rows.length,1)
+  assert.ok(await ui("!$('search')&&!$('filter')&&!$('new')"))
   assert.equal(trace.length,n)
   const compact=await ask('压缩测试')
   const after=await ask('继续')

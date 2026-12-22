@@ -1,25 +1,37 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { bounded, captureRect, confirmCapture, parseReply, privacyMessage, ProbeError, recallTarget, sensitiveText } from '../dist-electron/product-room/probe.js'
+import { captureState, restoreState } from '../dist-electron/product-room/scene-adapter.js'
 
-const source = readFileSync(new URL('./probe.js', import.meta.url),'utf8')
-export function connect(win, kind, url, send,{index:{locateSources},id:buildId}) {
+const source = readFileSync(new URL('./probe.js', import.meta.url),'utf8')+
+  '('+sensitiveText.toString()+','+JSON.stringify(privacyMessage)+')'
+export function connect(win, kind, url, send,{index:{locateSources},id:buildId,isolated=false}) {
   const wc = win.webContents
   const web = kind !== 'desktop'
-  let documentId
+  let documentId, pendingRestore
   let epoch = 0, context, polling, scroll, focus, ready = false, mode = 'operate'
   const emit = data => send({kind,documentId,...data})
   const cdp = (name,params) => wc.debugger.sendCommand(name,params)
-  async function evaluate(code) {
-    if (web && kind!=='web' ? !wc.getURL().startsWith(url) : wc.getURL() !== url) throw Error('目标地址已变化')
+  async function run(code) {
+    if (web && kind!=='web' ? new URL(wc.getURL()).origin!==new URL(url).origin : wc.getURL() !== url) throw new ProbeError('目标地址已变化')
     if (web) return wc.executeJavaScriptInIsolatedWorld(1012,[{code}])
     const {result,exceptionDetails} = await cdp('Runtime.evaluate',{expression:code, contextId:context, returnByValue:true})
-    if (exceptionDetails) throw Error(exceptionDetails.exception?.description || exceptionDetails.text)
+    if (exceptionDetails) throw new ProbeError('无法核验目标页面')
     return result.value
   }
-  const call = (op,data=null) => evaluate('globalThis.ahaFocus(...' + JSON.stringify([op,data]) + ')')
+  async function evaluate(code) {
+    try { return await bounded(run(code)) }
+    catch(e) { throw e instanceof ProbeError ? e : new ProbeError('无法核验目标页面') }
+  }
+  const call = async (op,data=null) => parseReply(op,await evaluate('globalThis.ahaFocus(...' + JSON.stringify([op,data]) + ')'))
   const publish = note => emit({ready,mode,focus,note})
-  const fail = e => { console.error(kind,e); publish(e.message) }
+  const fail = e => {
+    focus=null
+    pendingRestore=null
+    if(ready) void call('clear').catch(()=>{})
+    publish(e instanceof ProbeError ? e.message : '无法核验目标页面，请重新选取')
+  }
   // A price or label may change even without navigation. Never answer from an old crop.
   let validating=false
   const monitor=setInterval(async()=>{
@@ -29,7 +41,7 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
     try {
       if (!await call('valid') && version===epoch && ready) {
         focus=null
-        await call('mode','operate')
+        await call('clear')
         publish('选区内容已变化，请重新选取')
       }
     } catch(e) {
@@ -40,6 +52,7 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
   },500)
   function dispose() {
     ++epoch
+    focus=pendingRestore=null
     ready=false
     clearInterval(monitor)
     clearTimeout(polling)
@@ -50,12 +63,14 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
     clearTimeout(polling)
     mode = 'operate'
     ready = false
+    if(focus)pendingRestore=focus.fileRange?focus:recallTarget(focus)
+    focus=null
     publish('正在接入真实界面…')
   }
   wc.on('did-start-navigation', (details) => {
     if (details.isMainFrame && !details.isSameDocument) reset()
   })
-  wc.on('did-fail-load',(_e,code,reason,_url,main)=>{ if(main && code!==-3) publish('加载失败 · '+reason) })
+  wc.on('did-fail-load',(_e,code,_reason,_url,main)=>{ if(main && code!==-3) publish('页面加载失败，请重试') })
   wc.on('render-process-gone',()=>{ reset(); publish('页面已断开，请重载') })
   wc.on('did-finish-load', async () => {
     reset()
@@ -74,39 +89,32 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
         if (await call('ready',{run:process.env.ROOM_RUN,web,project:web&&kind!=='web'})) {
           if (scroll) await call('scrollTo',scroll)
           scroll = null
-          let restored = false
-          if(focus?.fileRange){ready=true;publish('已保留文件选区');return}
-          if (focus) {
-            for (let i=0;i<24 && !restored;i++) {
-              const {image,hash,...target}=focus
-              restored = await call('restore',target)
+          if(version!==epoch)return
+          let restored
+          const previous=pendingRestore
+          pendingRestore=null
+          if(previous?.fileRange){focus=previous;ready=true;publish('已保留文件选区');return}
+          if (previous) {
+            for (let i=0;i<24 && !restored && version===epoch;i++) {
+              restored = await call('resolve',previous)
               if (!restored) await sleep(80)
             }
           }
           if (version!==epoch) return
           ready = true
-          const missing = focus && !restored
+          const missing = previous && !restored
           if (missing) focus = null
           if (restored) {
-            const snapshot=await capture().catch(()=>null)
+            const mapped=await enrich(restored)
             if(version!==epoch) return
-            if (snapshot) {
-              const mapped=await enrich(focus)
-              if (version!==epoch) return
-              focus={...mapped,...snapshot,token:randomUUID()}
-              await call('highlight',{id:'selection'})
-            } else {
-              focus=null
-              publish('目标没有完整显示，请重新选取')
-              return
-            }
+            if(!await accept(mapped,version))return
           }
           publish(missing ? '未找到原控件，请重新选取' : restored ? '已重新定位 · '+focus.label : '已连接')
           return
         }
         await sleep(100)
       }
-      throw Error('未确认应用就绪，请重载')
+      throw new ProbeError('未确认应用就绪，请重载')
     } catch(e) { if (version===epoch) fail(e) }
   })
   async function enrich(target) {
@@ -114,24 +122,37 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
     try {
       const items=await locateSources(wc,kind,target.items)
       return {...target,items}
-    } catch(e) {
-      console.warn('源码定位失败',e.message)
+    } catch {
+      console.warn('未能验证源码坐标')
       return {...target,items:target.items.map(i=>({...i,locations:[]}))}
     }
   }
-  async function capture() {
-    const measured = await call('measure')
-    if (!measured?.visible) throw Error('请将目标完整移入窗口，再重新选取')
-    const scale = wc.getZoomFactor()
-    const rect = Object.fromEntries(Object.entries(measured.r).map(([k,v]) => [k, Math.max(0, Math.round(v*scale))]))
-    await sleep(60)
-    const image = await wc.capturePage(rect)
-    if (image.isEmpty()) throw Error('没有截到目标，请重新选取')
+  async function guardedImage(version,viewport=false) {
+    const measure=()=>call('measure',viewport?'viewport':'selection')
+    if(!viewport){
+      captureRect(await measure(),wc.getZoomFactor())
+      await sleep(60)
+    }
+    const before=await measure()
+    const scale=wc.getZoomFactor()
+    const rect=captureRect(before,scale)
+    if(version!==epoch)throw new ProbeError(privacyMessage)
+    const image=await bounded(wc.capturePage(rect))
+    confirmCapture(before,await measure(),scale,wc.getZoomFactor())
+    if(version!==epoch || image.isEmpty())throw new ProbeError(privacyMessage)
+    return image
+  }
+  async function accept(mapped,version) {
+    const image=await guardedImage(version)
     const size = image.getSize()
     const ratio = Math.min(1, 800/size.width, 600/size.height)
-    const thumbnail = ratio<1 ? image.resize({width:Math.round(size.width*ratio)}) : image
+    const thumbnail = ratio<1 ? image.resize({width:Math.max(1,Math.round(size.width*ratio))}) : image
     const png = thumbnail.toPNG()
-    return {image:'data:image/png;base64,'+png.toString('base64'),hash:createHash('sha256').update(png).digest('hex')}
+    if(!await call('highlight',{id:'selection'}))throw new ProbeError(privacyMessage)
+    if(version!==epoch)return false
+    focus={...mapped,token:randomUUID(),image:'data:image/png;base64,'+png.toString('base64'),
+      hash:createHash('sha256').update(png).digest('hex')}
+    return true
   }
   async function poll(version) {
     try {
@@ -139,14 +160,12 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
       if (version!==epoch) return
       if (!picked) { polling=setTimeout(()=>poll(version),60); return }
       mode = 'operate'
-      if (picked.cancelled || picked.error) return publish(picked.error || '已取消选取')
+      if (picked.error) return fail(new ProbeError(picked.error))
+      if (picked.cancelled) return publish('已取消选取')
       focus = null
-      const snapshot = await capture()
-      if (version!==epoch) return
       const mapped=await enrich(picked)
       if (version!==epoch) return
-      focus = {...mapped,...snapshot,token:randomUUID()}
-      await call('highlight',{id:'selection'})
+      if(!await accept(mapped,version))return
       publish('已选中 · 已切回操作')
     } catch(e) { if (version===epoch) { mode='operate'; fail(e) } }
   }
@@ -157,8 +176,25 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
       wc.reloadIgnoringCache()
       return
     }
+    if(op==='safe-preview')return ready && mode==='operate' ? guardedImage(epoch,true).catch(()=>null) : null
     if (!ready) return
-    if (op==='validate') return !!focus && focus.token===token && (focus.fileRange ? focus.buildId===buildId : await call('valid'))
+    if (op==='failed') return call('failed')
+    if (op==='scene-read' || op==='scene-restore') {
+      const version=epoch
+      const execute=code=>version===epoch ? evaluate(code) : Promise.reject(new ProbeError('现场已变化'))
+      const target=focus && !focus.fileRange && await command({op:'validate',token:focus.token}) ? focus : null
+      const scene=op==='scene-read'?await captureState(kind,execute,target):await restoreState(kind,execute,value,isolated)
+      return version===epoch ? scene : null
+    }
+    if (op==='validate') {
+      if(!focus||focus.token!==token||mode!=='operate')return false
+      if(focus.fileRange)return focus.buildId===buildId
+      const version=epoch
+      const valid=await call('valid').catch(()=>false)
+      if(version!==epoch || token!==focus?.token)return false
+      if(!valid)fail(new ProbeError('选区内容已变化或无法核验，请重新选取'))
+      return valid
+    }
     if (op==='file-focus') {
       if(!value.fileRange||value.buildId!==buildId||mode!=='operate')return false
       const version=++epoch
@@ -177,18 +213,15 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
       if(version!==epoch) return
       if(op==='clear') return publish('请选择要讨论的内容')
       if(value.buildId!==buildId) return publish('产品版本已改变，请切换到对应版本')
-      const target=await call('resolve',value)
-      if(version!==epoch) return
-      if(!target) return publish('未找到当时的界面，请打开对应页面后再定位')
-      const shot=await capture().catch(()=>null)
-      if(version!==epoch) return
-      if(!shot) return publish('选区无法完整显示，请重新选取')
-      const mapped=await enrich(target)
-      if(version!==epoch) return
-      focus={...mapped,...shot,token:randomUUID()}
-      await call('highlight',{id:'selection'})
-      publish(shot.hash===value.hash?'已定位历史选区':'已重新取图 · 画面与历史快照不同')
-      return true
+      try {
+        const target=await call('resolve',recallTarget(value))
+        if(version!==epoch) return
+        if(!target) return publish('未找到当时的界面或无法核验选区，请重新选取')
+        const mapped=await enrich(target)
+        if(version!==epoch || !await accept(mapped,version)) return
+        publish(focus.hash===value.hash?'已定位历史选区':'已重新取图 · 画面与历史快照不同')
+        return true
+      } catch(e) { if(version===epoch)fail(e);return false }
     }
     if (op==='mode' && ['operate','area'].includes(value)) {
       const version = ++epoch
@@ -200,8 +233,9 @@ export function connect(win, kind, url, send,{index:{locateSources},id:buildId})
       publish(mode==='area'?'拖动框选 · Esc 取消':'可直接操作产物')
     }
     if (op==='highlight' && focus && mode==='operate' && token===focus.token) {
-      const ok = await call('highlight',value)
-      if (!ok) { focus=null; publish('目标已失效，请重新选取'); return }
+      const ok = await call('highlight',value).catch(()=>false)
+      if(token!==focus?.token)return
+      if (!ok) { fail(new ProbeError('目标已失效，请重新选取')); return }
       publish(value.agent?(value.name||'Codex')+' 已标出目标':'已高亮选区')
       return true
     }

@@ -1,0 +1,83 @@
+{
+  "cli": "real Codex app-server",
+  "fixture": "synthetic disk TypeScript product",
+  "disk": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "before": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    },
+    "after": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    },
+    "unchanged": true,
+    "watchEvents": [
+      {
+        "event": "change",
+        "name": "product"
+      },
+      {
+        "event": "rename",
+        "name": "src"
+      },
+      {
+        "event": "rename",
+        "name": "index.html"
+      },
+      {
+        "event": "rename",
+        "name": "src/main.ts"
+      }
+    ],
+    "skipped": []
+  },
+  "calls": [
+    {
+      "name": "room_read_evidence",
+      "ids": [
+        "f1125ccabadd07072"
+      ],
+      "bytes": [
+        89
+      ],
+      "hashes": [
+        "b5dcbe836b4b09b7a0a43f9284e966c6dba4edd62058309f54406905498ec025"
+      ]
+    }
+  ],
+  "range": {
+    "id": "f1125ccabadd07072",
+    "file": "src/main.ts",
+    "buildId": "2f4139fe4891ce88eb7a30fcd291310ca3f8c03493d75c0fe9aa0de8fe989dc5",
+    "fileDigest": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b",
+    "start": 2,
+    "end": 2,
+    "startByte": 27,
+    "endByte": 116,
+    "sourceDigest": "b5dcbe836b4b09b7a0a43f9284e966c6dba4edd62058309f54406905498ec025"
+  },
+  "edits": [
+    {
+      "op": "replace",
+      "rangeId": "f1125ccabadd07072",
+      "replacementHash": "000780f455e55bf5b646971ececc27d8e4aa19b84b0e48574fac5ffa03ef624f"
+    }
+  ],
+  "before": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b",
+  "afterOriginal": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b",
+  "candidate": "54b8555cbfe13b03b87302fa14659cd04a6ce5ef7dc41531a907d97f33597d86",
+  "changed": 1,
+  "modelTurn": true,
+  "preflight": {
+    "baseline": true,
+    "candidate": true,
+    "engine": "esbuild 0.25.12 · TypeScript 5.9.3"
+  }
+}

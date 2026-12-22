@@ -1,13 +1,22 @@
-import { existsSync,copyFileSync,readdirSync,mkdirSync,writeFileSync } from 'node:fs'
+import { proposalHost } from './plans.mjs'
+import { protectedVersions } from './protected-versions.mjs'
+import { publishC2Version,revertC2Version } from './c2-version-publication.mjs'
+import { checkWeb } from './plan-check.mjs'
+import { freezeChange, candidateDigest } from '../dist-electron/product-room/changes.js'
+import { appPaths } from '../dist-electron/app-paths.js'
+import { readMaterials } from './materials.mjs'
 import { Team } from './team.mjs'
-import { Catalog } from './catalog.mjs'
+import { Catalog, inspectProject } from './catalog.mjs'
 import { openRoomSettings } from './settings.mjs'
 import { fileSelection,fileEvidence } from './file-content.mjs'
 import { roomHost } from './room-host.mjs'
-import { custom,captureProject,demoCopy } from './versions.mjs'
+import { ArtifactVersionManager,custom,captureProject,scanProject,demoCopy,fingerprint } from './versions.mjs'
 import { randomUUID } from 'node:crypto'
-import { app, BrowserWindow, ipcMain,dialog } from 'electron'
+import { app, BrowserWindow, dialog } from 'electron'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { ProductRoomService } from '../dist-electron/product-room/service.js'
+import { registerRoomIpc } from '../dist-electron/product-room/ipc.js'
 import { mountWorkbench } from '../dist-electron/workbench-frame.js'
 import { floatingViews } from './floats.mjs'
 import { Surfaces } from './surfaces.mjs'
@@ -17,26 +26,50 @@ import { speak,silence } from './speech.mjs'
 import { History,selectBuild } from './history.mjs'
 import { plan } from './context.mjs'
 
+// All session state belongs to this mount. Real and test boots have separate entry points.
+export async function mountRoom({launchPilot,verify,openAudio}={}){
 profile('embedded')
-const check=process.argv.includes('--check')
-if(check) {
-  app.commandLine.appendSwitch('use-fake-device-for-media-stream')
-  process.on('uncaughtException',e=>{console.error(e);app.exit(1)})
-  setTimeout(()=>{console.error('QA timeout');app.exit(1)},180000).unref()
-}
+const check=!!verify
 const dir=import.meta.dirname
-let win, surfaces, floats, rect, team, speaking, quitting=false
-let catalog,voiceHost,settingsOpen=false
+let win, surfaces, floats, rect, team, speaking, quitting=false, draining
+const exitSignal=new AbortController()
+let catalog,projectMemory,codexStatus,voiceHost,settingsOpen=false
 let active='web', history, agent, revision=0,replyTo=null,importing=false
+let emptyPoll,promoting=false
+let refreshing=false
+const promotionFailures=new Map(),refreshFailures=new Map()
+let promotionEpoch=0
+let lastBindingAvailable=true
 const panel=()=>surfaces.active[active]
 const current=()=>panel().state
 const room=()=>history.current(active)
 const product=()=>catalog.product(active)
 const codeEnabled=()=>history.settings.sources?.[active]??product().source??true
+const service=new ProductRoomService(()=>({
+  roomId:active,conversationId:room().id,viewKey:panel().key,documentId:current().documentId,focusRef:liveFocus().token
+}),event=>{if(process.env.ROOM_TRACE==='1')console.info(JSON.stringify(event))})
 const scene=()=>({roomId:room().id,version:panel().key,token:liveFocus().token,
   ready:!!current().ready&&!importing&&current().mode==='operate',
-  key:JSON.stringify([active,room().id,panel().id,panel().key,current().documentId,liveFocus().token,replyTo?.id,codeEnabled()])})
+  key:JSON.stringify([service.capture().generation,active,room().id,panel().id,panel().key,current().documentId,liveFocus().token,replyTo?.id,codeEnabled()])})
 const liveFocus=()=>current().focus || {token:'unselected',items:[],label:'未选区 · 文字讨论',buildId:panel().id}
+let policy=0
+const proposals=proposalHost({
+  catalog:()=>catalog,folder:()=>agent.folder,launch:launchPilot,
+  current:()=>({topic:room(),product:product(),surface:panel(),focus:current().focus,
+    enabled:codeEnabled(),busy:quitting||settingsOpen||product().empty||!scene().ready||team.active(room()).length>0,
+    generation:service.capture().generation,policy,reply:replyTo?.id,scene:scene().key}),
+  stamp:()=>JSON.stringify([scene().key,revision,policy,product().ws,product().main,product().members,room().session.threadId,
+    room().turns.length,room().turns.at(-1)?.jobs?.map(j=>[j.id,j.revision,j.status])]),
+  async validate(focus){
+    if(!await command({op:'validate',token:focus.token}))throw Error('选区已变化，请重新选取')
+  },
+  async save(topic){
+    if(room()!==topic)throw Error('讨论话题已切换')
+    history.save(topic)
+    await catalog.flush()
+    changed()
+  }
+})
 function changed() { revision++;render() }
 // A public answer can finish much later than the question which started it.
 function latestReply(r){
@@ -56,10 +89,10 @@ function render() {
   const r=room()
   if(!team.active(r).length && !importing) selectBuild(r,panel().id)
   win.webContents.send('room:state',{
-    ...current(),settingsOpen,latestReply:latestReply(r),active,projects:catalog.products(),product:product().title,
-    scene:scene().key,asr:voiceHost?.status(),binding:product().ws,
-    draft:r.draft,workspace:panel().path,origin:product().folder||catalog.db.projects.find(g=>g.id===product().project)?.workspace,revision,replyTo,roomId:r.id,rooms:history.list(active),
-    voice:history.settings.voice,keepDays:history.settings.keepDays,warning:history.warnings[0],
+    ...current(),settingsOpen,latestReply:latestReply(r),active,projects:catalog.products(),product:product().title,emptyProject:!!product().empty,
+    scene:scene().key,asr:voiceHost?.status(),binding:product().ws,bindingUnavailable:!catalog.bindingAvailable(product().project),
+    draft:r.draft,workspace:panel().path,origin:product().folder||catalog.db.projects.find(g=>g.id===product().project)?.workspace,revision,replyTo,roomId:r.id,
+    approval:r.approval||'auto',voice:history.settings.voice,keepDays:history.settings.keepDays,warning:history.warnings[0],
     versions:surfaces.rows[active].map(({key,label})=>({key,label})),
     version:panel().key,isolated:panel().isolated,codeEnabled:codeEnabled(),
     evidence:current().focus?.fileRange?[fileEvidence(panel().files,current().focus.fileRange)]:current().focus?panel().index.localEvidence(current().focus.items):[],
@@ -72,7 +105,7 @@ function error(e) {
   current().error=String(e.message||e).slice(0,450)
   render()
 }
-let epoch=0, playId=0, playback=Promise.resolve(), narrator=null
+let playId=0, playback=Promise.resolve(), narrator=null
 function mute(){
   playId++
   silence()
@@ -80,7 +113,8 @@ function mute(){
   playback=Promise.resolve()
 }
 function stop(){
-  epoch++
+  proposals.cancel()
+  service.invalidate()
   voiceHost?.abort()
   mute()
 }
@@ -95,8 +129,7 @@ async function play(text,who=product().members.main){
 }
 function present({r,d,job,member}){
   const queue=playId
-  const valid=()=>queue===playId&&!quitting&&!importing&&room()===r&&d.epoch===epoch&&panel().key===d.viewKey&&
-    current().documentId===d.documentId&&liveFocus().token===d.focus.token&&!voiceHost.stream.live
+  const valid=()=>queue===playId&&!quitting&&!importing&&room()===r&&service.valid(d.lease)&&!voiceHost.stream.live
   if(!valid())return
   playback=playback.then(async()=>{
     if(!valid())return
@@ -118,7 +151,7 @@ function update(surface,data) {
   if(data.ready && !state.ready) console.log(data.kind==='desktop'?'Electron 工作台已就绪':'Web 产物已就绪')
   if(!data.ready || data.mode!=='operate' || data.focus?.token!==state.focus?.token) {
     if(surface===panel()){
-      if(voiceHost?.stream.live?.ending){epoch++;mute()}
+      if(voiceHost?.stream.live?.ending){service.invalidate();mute()}
       else stop()
     }
     state.answer=null
@@ -179,31 +212,56 @@ function submission(value) {
   if(!value || (value.scene&&value.scene!==scene().key) || (value.source==='voice'&&!value.question?.trim()) || value.version!==panel().key || value.roomId!==room().id || value.token!==liveFocus().token ||
     current().mode!=='operate' || !current().ready || importing) return null
   if(current().focus?.fileRange&&!codeEnabled())throw Error('请先在讨论设置中开启自动关联源码')
-  const question=String(value.question||'').trim().slice(0,1200) || '这里是什么？请指出并简短解释。'
-  return {id:value.id,roomId:room().id,focus:liveFocus(),replyTo:replyTo?.id,question,withCode:codeEnabled()}
+  const materials=readMaterials(value.materials)
+  const question=String(value.question||'').trim().slice(0,1200) || (materials.length?'请结合本轮附件分析并简要说明。':'这里是什么？请指出并简短解释。')
+  return {id:value.id,roomId:room().id,viewKey:panel().key,documentId:current().documentId,materials,focus:liveFocus(),replyTo:replyTo?.id,question,withCode:codeEnabled()}
 }
 async function ask(value,validated=false) {
+  const lease=service.capture(value.id)
   const data=submission(value)
   if(!data) return
   const r=room(), state=current(), focus=data.focus
+  function saveVoiceDraft(){
+    if(value.source!=='voice')return
+    r.draft={id:value.id,text:data.question}
+    history.save(r)
+  }
+  if(r.approval==='confirm'&&!(value.taskId&&value.question==='停止')){
+    let names
+    try{names=team.resolve(product(),r,data,value).map(p=>p.member.name)}
+    catch(e){saveVoiceDraft();error(e);return}
+    const detail=[data.question,focus.items.length?'选区 · '+focus.label:'',
+      data.materials.length?'附件 · '+data.materials.map(m=>m.name).join('、'):'',
+      data.withCode?'可按需读取已授权的关联源码':'不提供新源码',
+      value.review?'额外邀请一名只读助手核对选区':''].filter(Boolean).join('\n')
+    const answer=await dialog.showMessageBox(win,{type:'question',message:'发送给 '+names.join('、')+'？',
+      detail,buttons:['取消','确认发送'],defaultId:1,cancelId:0})
+    if(!answer.response){
+      saveVoiceDraft()
+      render()
+      return
+    }
+    if(room()!==r||state!==current()||!submission(value))return
+    validated=false
+  }
   if(!validated && !(value.taskId&&value.question==='停止') && focus.items.length && !await command({op:'validate',token:focus.token})) {
     if(state===current()) error('选区已变化，请重新选取')
     return
   }
-  if(r!==room() || !submission(value)) return
-  Object.assign(data,{manager:panel().manager,viewKey:panel().key,documentId:state.documentId,epoch})
+  if(!service.valid(lease)||r!==room() || !submission(value)) return
+  Object.assign(data,{manager:panel().manager,viewKey:panel().key,documentId:state.documentId,lease})
   const count=r.turns.length
   let result
   try {
     result=team.submit(product(),r,data,value)
   }catch(e){
-    if(value.source==='voice'){
-      r.draft={id:value.id,text:data.question}
-      history.save(r)
-    }
+    saveVoiceDraft()
     error(e)
     return
   }
+  // The synchronous dispatch registered jobs before returning. Do not hold the
+  // room queue across a model turn: stop, steer and switch must stay responsive.
+  void Promise.resolve(result).catch(e=>{if(!quitting&&service.valid(lease))error(e)})
   if(r.turns.length===count)return
   if(speaking)mute()
   replyTo=null
@@ -211,7 +269,6 @@ async function ask(value,validated=false) {
   state.answer=null
   state.lastSubmitted=data.id
   changed()
-  return result
 }
 async function review(p,r,job,d,signal){
   await catalog.review(p,job,async()=>{
@@ -229,10 +286,18 @@ async function submitVoice(a,question) {
   const r=history.rooms.get(a.scene.roomId)
   if(!r)return
   if(voiceHost.stream.live===a && a.scene.key===scene().key&&question.length<=1200&&scene().ready){
-    const value={...a.scene,id:a.id,source:'voice',question,scene:a.scene.key}
+    const combined=[a.scene.prefix,question].filter(Boolean).join('\n')
+    if(combined.length>1200){
+      r.draft={id:a.id,text:question}
+      history.save(r)
+      render()
+      return
+    }
+    const value={...a.scene,id:a.id,source:'voice',question:combined,scene:a.scene.key}
     if(!current().focus||await command({op:'validate',token:a.scene.token})){
       if(voiceHost.stream.live===a && submission(value)){
-        void ask(value,true).catch(error)
+        const lease=service.capture(value.id)
+        await service.run(lease,()=>ask(value,true)).catch(e=>{if(service.valid(lease))error(e)})
         return
       }
     }
@@ -244,6 +309,7 @@ async function submitVoice(a,question) {
   }
 }
 async function activate(id) {
+  promotionEpoch++
   const p=catalog.product(id)
   if(importing) throw Error('正在切换，请稍后')
   if(active===id)return
@@ -252,7 +318,8 @@ async function activate(id) {
   render()
   try{
     if(current().ready)await command({op:'mode',value:'operate'})
-    if((custom(id)||demoCopy(id))&&!surfaces.active[id]){
+    if(p.empty&&!surfaces.active[id])surfaces.empty(id)
+    else if((custom(id)||demoCopy(id))&&!surfaces.active[id]){
       surfaces.latest[id]=p.latest
       surfaces.refresh(id)
       await surfaces.prepare(id,surfaces.rows[id][0],true)
@@ -260,16 +327,15 @@ async function activate(id) {
     const destination=surfaces.active[id]
     if(rect)destination.panel.setBounds(rect)
     if(!destination.state.ready)await surfaces.load(destination)
-    const previousSeed=id==='desktop'&&p.lastKey===process.env.ROOM_PREVIOUS_DESKTOP
-    const key=previousSeed?surfaces.latest[id]:p.lastKey||surfaces.latest[id]
-    if(!destination.restored && key && surfaces.rows[id].some(row=>row.key===key)) {
-      await surfaces.switch(id,key)
+    const key=p.lastKey||surfaces.latest[id]
+    if(key && destination.key!==key && surfaces.rows[id].some(row=>row.key===key)) {
+      await surfaces.switch(id,key,undefined,false)
     }
-    destination.restored=true
+    surfaces.active[id].restored=true
     history.ensure(id)
     active=id
     replyTo=null
-    p.failed=false
+    p.failed=!catalog.bindingAvailable(p.project)
     catalog.db.active=id
     catalog.save()
     layout()
@@ -284,6 +350,116 @@ async function activate(id) {
     }
     throw e
   } finally {importing=false;render()}
+}
+async function promoteFirstArtifact(){
+  if(quitting||importing||!catalog||!surfaces)return
+  const available=catalog.bindingAvailable(catalog.product(active).project)
+  if(available!==lastBindingAvailable){lastBindingAvailable=available;render()}
+  if(!catalog.product(active).empty){void refreshActiveArtifact();return}
+  if(promoting)return
+  const id=active,product=catalog.product(id)
+  const epoch=promotionEpoch
+  const eligible=()=>!quitting&&!exitSignal.signal.aborted&&!importing&&active===id&&
+    promotionEpoch===epoch&&catalog.product(id).empty
+  if(!available)return
+  promoting=true
+  let attemptedHash
+  try{
+    const info=inspectProject(product.folder,{userData:catalog.userData})
+    attemptedHash=info.hash
+    if(promotionFailures.get(id)===attemptedHash)return
+    if(!eligible())return
+    if(!info.candidates.length)return
+    const original=scanProject(info.folder).files
+    if(!eligible())return
+    if(fingerprint(original)!==info.hash)throw Error('目录在检查期间发生变化，请稍后重试')
+    for(const candidate of info.candidates){
+      const files=new Map(original)
+      if(candidate!=='index.html')files.set('index.html',files.get(candidate))
+      let versionId
+      try{
+        await checkWeb(files,'other',AbortSignal.any([AbortSignal.timeout(45000),exitSignal.signal]))
+        if(!eligible())return
+        versionId=await surfaces.preloadVersion(id,files)
+        if(quitting||exitSignal.signal.aborted){surfaces.releasePrepared(id,versionId);return}
+        await service.runPinned(id,async()=>{
+          if(quitting||exitSignal.signal.aborted||!catalog.product(id).empty)throw Error('空项目状态已变化')
+          catalog.completeEmpty(id,info.folder,info.hash,versionId,candidate)
+          surfaces.latest[id]=versionId
+          surfaces.refresh(id)
+          catalog.save()
+          await catalog.flush()
+        })
+        if(!quitting&&active===id&&!importing&&promotionEpoch===epoch){
+          stop()
+          if(surfaces.active[id]?.empty)delete surfaces.active[id]
+          surfaces.showPrepared(id,versionId)
+          revision++
+          render()
+          layout()
+        }else{
+          if(surfaces.active[id]?.empty)delete surfaces.active[id]
+          surfaces.releasePrepared(id,versionId)
+        }
+        return
+      }catch(e){
+        if(versionId)surfaces.releasePrepared(id,versionId)
+        if(promotionFailures.get(id)!==attemptedHash)error(e)
+        promotionFailures.set(id,attemptedHash)
+        if(process.env.ROOM_TRACE==='1')console.warn('空项目候选尚未就绪',candidate,e)
+      }
+    }
+  }catch(e){if(process.env.ROOM_TRACE==='1')console.warn('空项目扫描失败',e);if(promotionFailures.get(id)!==attemptedHash)error(e);promotionFailures.set(id,attemptedHash)}
+  finally{promoting=false}
+}
+async function refreshActiveArtifact(){
+  if(refreshing||quitting||importing)return
+  const id=active,product=catalog.product(id)
+  if(!custom(id)||product.empty||!product.folder||!catalog.bindingAvailable(product.project))return
+  const entry=product.entry??'index.html',group=catalog.db.projects.find(g=>g.id===product.project)
+  if(!group)return
+  refreshing=true
+  let attemptedHash
+  let versionId
+  try{
+    const info=inspectProject(product.folder,{userData:catalog.userData})
+    attemptedHash=info.hash
+    if(refreshFailures.get(id)===attemptedHash)return
+    if(info.hash===group.bindingHash)return
+    if(!info.candidates.includes(entry))throw Error('当前可视化入口已不存在：'+entry)
+    const original=scanProject(info.folder).files
+    if(fingerprint(original)!==info.hash)throw Error('目录在检查期间发生变化，请稍后重试')
+    const files=new Map(original)
+    if(entry!=='index.html')files.set('index.html',files.get(entry))
+    await checkWeb(files,'other',AbortSignal.any([AbortSignal.timeout(45000),exitSignal.signal]))
+    if(quitting||!catalog.bindingAvailable(product.project))return
+    versionId=await surfaces.preloadVersion(id,files)
+    if(quitting||!catalog.bindingAvailable(product.project)||inspectProject(info.folder,{userData:catalog.userData}).hash!==info.hash){
+      surfaces.releasePrepared(id,versionId);return
+    }
+    const prior=product.latest
+    await service.runPinned(id,async()=>{
+      if(quitting||!catalog.bindingAvailable(product.project))throw Error('工作区已失效，停止刷新')
+      product.latest=versionId
+      product.lastKey=versionId
+      group.bindingHash=info.hash
+      surfaces.latest[id]=versionId
+      surfaces.refresh(id)
+      catalog.save()
+      await catalog.flush()
+    })
+    if(!quitting&&active===id&&!importing&&surfaces.active[id]?.id===prior){
+      stop()
+      surfaces.showPrepared(id,versionId)
+      changed()
+      layout()
+    }else surfaces.releasePrepared(id,versionId)
+  }catch(e){
+    if(versionId)surfaces.releasePrepared(id,versionId)
+    if(refreshFailures.get(id)!==attemptedHash)error(e)
+    refreshFailures.set(id,attemptedHash)
+    if(process.env.ROOM_TRACE==='1')console.warn('工作区自动刷新待核对',e)
+  }finally{refreshing=false}
 }
 async function input(op,value) {
   if(op==='bounds') {
@@ -300,6 +476,11 @@ async function input(op,value) {
   state.error=null
   const r=room()
   if(op==='acknowledge')return team.acknowledge(product(),value)
+  if(op==='approval'&&value?.roomId===r.id&&['auto','confirm'].includes(value.mode)){
+    r.approval=value.mode
+    history.save(r)
+    return render()
+  }
   if(op==='ask') return ask(value)
   if(op==='tab') return activate(value)
   if(op==='dismiss-draft' && r.draft?.id===value){
@@ -313,10 +494,17 @@ async function input(op,value) {
       if(state.ready) await command({op:'mode',value:'operate'})
       let files
       if(value==='latest'&&custom(active)){
-        const info=captureProject(product().folder)
+        catalog.requireBinding(product().project)
+        const info=scanProject(product().folder)
+        const entry=product().entry??'index.html'
+        if(!info.files.has(entry))throw Error('当前可视化入口已失效，请核对 '+entry)
+        const sourceHash=fingerprint(info.files)
+        if(entry!=='index.html')info.files.set('index.html',info.files.get(entry))
         const result=await dialog.showMessageBox(win,{type:'question',message:'从原目录创建新的只读快照？',detail:product().folder+' · '+info.files.size+' 个文件。新源码沿用本产物的分享设置。',buttons:['取消','加载更新'],cancelId:0})
         if(!result.response)return
         files=info.files
+        const group=catalog.db.projects.find(g=>g.id===product().project)
+        if(group)group.bindingHash=sourceHash
       }
       await surfaces.switch(active,value,files)
       if((custom(active)||demoCopy(active))&&value==='latest') product().latest=surfaces.latest[active]
@@ -338,8 +526,8 @@ async function input(op,value) {
     const t=r.turns.find(t=>t.id===value)
     const j=r.turns.flatMap(t=>t.jobs||[]).find(j=>j.id===value&&j.answer)
     if(speaking)mute()
-    else if(j)return play(j.say,product().members[j.handle])
-    else if(t?.say)return play(t.say)
+    else if(j)void play(j.say,product().members[j.handle])
+    else if(t?.say)void play(t.say)
   } else if(op==='cancel'){
     const run=team.active(r).find(x=>x.member.handle==='main')
     if(run)return ask({...scene(),id:randomUUID(),question:'停止',to:run.member.id,taskId:run.job.taskId,jobId:run.job.id})
@@ -356,12 +544,14 @@ async function input(op,value) {
         if(op==='new') history.create(active)
         if(op==='switch') history.select(active,value)
         if(op==='delete') history.remove(active,value)
-        if(op==='import') history.importLegacy(active,await readLegacy(agent.folder,value))
+        if(op==='import') history.importVisualThread(active,await readLegacy(agent.folder,value))
         replyTo=null
         for(const s of surfaces.pool.values()) if(s.kind===active) await s.command({op:'clear'})
         revision++
       } finally { importing=false;render() }
     } else if(op==='sources' && typeof value==='boolean') {
+      proposals.cancel()
+      policy++
       history.settings.sources??={}
       if(!value)for(const s of surfaces.pool.values())if(s.kind===active&&s.state.focus?.fileRange)await s.command({op:'clear'})
       history.settings.sources[active]=value
@@ -408,73 +598,122 @@ async function input(op,value) {
   }
   render()
 }
-const launchPilot=check?(await import('./test-pilot.mjs')).testPilot:undefined
 mountWorkbench(preload=>{
-  const storage=join(app.getPath('userData'),'product-rooms-v2')
-  const backup=join(storage,'before-b')
-  if(existsSync(storage)&&!existsSync(join(backup,'complete'))){
-    mkdirSync(backup,{recursive:true,mode:0o700})
-    for(const name of readdirSync(storage)){
-      if(name==='preferences.json'||/^[a-f0-9-]{36}\.json$/.test(name))copyFileSync(join(storage,name),join(backup,name))
-    }
-    writeFileSync(join(backup,'complete'),'B0')
-  }
-  history=new History(storage)
-  agent=new RoomAgent(join(storage,'agents'),launchPilot)
   const prefs={sandbox:true,contextIsolation:true,nodeIntegration:false}
   win=new BrowserWindow({title:'AhaStudio · 产品讨论室',width:1340,height:850,minWidth:1024,minHeight:670,
     ...(process.platform==='darwin'?{titleBarStyle:'hiddenInset',trafficLightPosition:{x:17,y:18}}:{}),
     backgroundColor:'#f8f8f8',webPreferences:{...prefs,partition:'room-host',preload:join(dir,'bridge.cjs')}})
   surfaces=new Surfaces(win,preload,update)
-  catalog=new Catalog(join(storage,'products'),surfaces.archive)
+  if(catalog.product('web').latest){
+    surfaces.latest.web=catalog.product('web').latest
+    surfaces.refresh('web')
+  }
   team=new Team({catalog,history,agent,launch:launchPilot,changed,review,present})
   const desktop=surfaces.create('desktop',surfaces.rows.desktop.find(row=>row.key===process.env.ROOM_DESKTOP),true).panel
   const host=win.webContents
-  if(check)host.on('console-message',details=>{if(details.level==='error')console.error('Shell',details.message,details.sourceId,details.lineNumber)})
+  if(check)host.on('console-message',details=>{if(['error','warning'].includes(details.level))console.error('Shell',details.message,details.sourceId,details.lineNumber)})
   host.setWindowOpenHandler(()=>({action:'deny'}))
   host.on('will-navigate',e=>e.preventDefault())
 
   host.on('before-input-event',(_e,key)=>{
     if(key.type==='keyDown' && key.key==='Escape'&&current().mode!=='operate') void input('mode','operate').catch(error)
   })
-  const trusted=e=>!win.isDestroyed()&&e.sender===win.webContents && e.senderFrame===win.webContents.mainFrame
+  const trustedUrl=pathToFileURL(join(dir,'index.html')).href
+  const trusted=e=>!win.isDestroyed()&&e.sender===host&&e.senderFrame===host.mainFrame&&e.senderFrame?.url===trustedUrl
   floats=floatingViews(win,trusted)
-  voiceHost=roomHost({win,trusted,history,catalog,surfaces,scene,mute,submit:submitVoice,activate,render,check,selectRange})
-  ipcMain.handle('room:preview',(e,value)=>{
-    if(!trusted(e)) return null
-    const d=submission(value)
-    if(!d) return null
+  voiceHost=roomHost({win,projectMemory,codexStatus,history,catalog,surfaces,scene,mute,submit:submitVoice,activate,render,check,selectRange,openAudio,exitSignal:exitSignal.signal})
+  function read(op,value){
+    if(op==='page'){
+      if(room().id!==value.id)return null
+      return history.page(room(),value.query,value.before??Infinity)
+    }
     try{
+      const d=submission(value)
+      if(!d) return null
       return team.preview(product(),room(),d,value).map(({member,question,thread})=>({
         name:member.name,question,...plan(thread,d.focus,question,d.replyTo,d.withCode,panel().manager).preview()
       }))
     }catch(e){error(e);return null}
+  }
+  const unregister=registerRoomIpc({
+    trusted,service,scope:()=>scene().key,command:input,host:(op,value,runShort)=>op.startsWith('plan-')?proposals.handle(op,value):voiceHost.handle(op,value,runShort),read,error,
+    c2:{root:join(history.folder,'c2'),archive:surfaces.archive,protectedVersions:()=>protectedVersions(catalog,surfaces,history),context:digest=>{
+      if(!scene().ready||!codeEnabled()||settingsOpen||quitting||team.active(room()).length||active==='desktop')throw Error('当前房间不能执行方案')
+      if(product().empty)throw Error('尚无有效可视化产物，不能执行方案')
+      catalog.requireBinding(product().project)
+      const item=(room().proposals??[]).find(x=>x.review.digest===digest)
+      if(!item||item.review.build!==panel().id||item.review.confirmed===undefined)throw Error('已确认方案不属于当前版本')
+      const {candidate,proof}=JSON.parse(item.snapshot)
+      if(candidateDigest(candidate)!==item.review.hash||freezeChange(candidate,proof,candidate.scope).digest!==digest||
+        proof.baseBuildId!==panel().id)throw Error('冻结方案或预检摘要不一致')
+      return {roomId:active,base:panel().files,digest,edits:item.review.changes,images:candidate.images,
+        summary:item.review.goal,risks:item.review.risks,origin:product().folder??null}
+    },check:files=>checkWeb(files,'other',AbortSignal.any([AbortSignal.timeout(45000),exitSignal.signal])),preloadVersion:(id,files)=>surfaces.preloadVersion(id,files),async published(id,expectedViewId,files,foreground){
+      return publishC2Version({surfaces,catalog,changed,foreground:()=>foreground&&active===id},id,expectedViewId,files)
+    },roomId:()=>active,viewId:()=>panel().id,ready:buildId=>scene().ready&&active!=='desktop'&&panel().id===buildId&&panel().id===surfaces.latest[active],
+    base:(roomId,baseId)=>surfaces.archive.open(roomId,baseId).files,
+    origin:roomId=>catalog.product(roomId).folder??null,
+    async record(journal){
+      catalog.documents.put('c2-execution:'+journal.roomId,journal)
+      await catalog.flush()
+    },
+    async recordSource(journal){
+      catalog.documents.put('c2-source-writeback:'+journal.roomId,journal)
+      if(journal.phase==='written')try{
+        const entry=catalog.product(journal.roomId)
+        const group=catalog.db.projects.find(g=>g.id===entry.project)
+        if(group&&entry.folder&&catalog.bindingAvailable(entry.project))group.bindingHash=inspectProject(entry.folder,{userData:catalog.userData}).hash
+      }catch{}
+      await catalog.flush()
+    },
+    async reverted(id,expectedViewId,baseId,foreground){
+      return revertC2Version({surfaces,catalog,changed,foreground:()=>foreground&&active===id},id,expectedViewId,baseId)
+    }},
+    flush:()=>catalog.flush(),badFrame:id=>voiceHost.stream.cancel(id,'音频帧异常，已取消'),
+    frame:(...args)=>voiceHost.stream.frame(...args)
   })
-  ipcMain.handle('room:page',(e,id,query,before)=>{
-    if(!trusted(e)||room().id!==id) return null
-    return history.page(room(),String(query||'').slice(0,120),Number.isSafeInteger(before)?before:Infinity)
-  })
-  ipcMain.on('room:command',(e,op,value)=>{
-    if (e.sender===win.webContents && e.senderFrame===win.webContents.mainFrame) void input(op,value).catch(error)
-  })
+  win.once('closed',unregister)
   for(const event of ['move','resize','focus','restore','minimize']) win.on(event,layout)
-  win.on('close',()=>surfaces.close())
   win.on('closed',()=>app.quit())
   app.once('before-quit',()=>{
     quitting=true
-    team.close()
     stop()
-    void agent.close()
-    catalog.store.close()
   })
   process.on('SIGTERM',()=>app.quit())
-  launch(desktop).catch(e=>{console.error(e);app.exit(1)})
+  launch(desktop).catch(e=>{console.error(e);if(check)app.exit(1);else app.quit()})
   return {window:win,view:desktop}
+},{
+  async prepare(ports){
+    projectMemory=ports.projectMemory
+    codexStatus=ports.codexStatus
+    const paths=appPaths(app.getPath('userData'))
+    const profileRoot=join(paths.profiles,'discussion')
+    const storage=join(profileRoot,'products')
+    const archive=new ArtifactVersionManager(process.env.ROOM_ARCHIVE)
+    catalog=await Catalog.open(storage,archive,{profileRoot,previous:join(paths.userData,'product-rooms-v2'),userData:paths.userData})
+    history=new History(storage,catalog.documents)
+    agent=new RoomAgent(join(paths.runtime,'room-agents'),launchPilot)
+    await catalog.flush()
+  },
+  async drain(){
+    if(draining)return draining
+    quitting=true
+    promotionEpoch++
+    clearInterval(emptyPoll)
+    exitSignal.abort()
+    draining=(async()=>{
+      const results=await Promise.allSettled([proposals.close(),team?.close(),agent?.close(true)])
+      surfaces?.close()
+      await catalog?.close()
+      const failed=results.find(result=>result.status==='rejected')
+      if(failed)throw failed.reason
+    })()
+    return draining
+  }
 })
 
 async function launch(desktop) {
   const start=await surfaces.prepare('web',surfaces.rows.web[0],true)
-  const view=start.panel
   await floats.ready
   await win.loadFile(join(dir,'index.html'))
   console.log("讨论室已启动")
@@ -484,18 +723,8 @@ async function launch(desktop) {
     else if(product().lastKey&&surfaces.rows.web.some(v=>v.key===product().lastKey))
       await input('version',product().lastKey).catch(error)
   }
-  if (check) {
-    try {
-      const {verifyShell}=await import('./verify-shell.mjs')
-      await verifyShell({surfaces,floats,win,current,activate,input,room})
-      const {verify}=await import('./verify.mjs')
-      if(!process.argv.includes('--b-only'))await verify({surfaces,floats,win,view,current,desktop,input,ask,history,room,agent})
-      console.log('ROOM A2 PASS')
-      const {verifyB}=await import('./verify-b.mjs')
-      await verifyB({floats,win,room,catalog,input,voiceHost,scene,surfaces,current,activate})
-      console.log('ROOM B PASS')
-    } catch(e) { console.error(e); app.exit(1); return }
-    app.quit()
-  }
+  emptyPoll=setInterval(()=>void promoteFirstArtifact(),2500)
+  emptyPoll.unref?.()
+  if(verify)await verify({surfaces,floats,win,view:start.panel,current,desktop,input,ask,history,room,agent,activate,catalog,voiceHost,scene})
 }
-await import('../dist-electron/main.js')
+}

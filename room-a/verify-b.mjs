@@ -20,15 +20,21 @@ export async function verifyB({floats,win,room,catalog,input,voiceHost,scene,sur
   for(const product of ['web','desktop']){
     await activate(product)
     const r=room(),n=r.turns.length
-    await wait(()=>ui('state.ready&&!state.importing'),'ready')
+    await wait(()=>ui("state.active==="+JSON.stringify(product)+"&&state.ready&&!state.importing&&state.asr.enabled"),'room and microphone ready')
     const dock=floats.dock.webContents
-    await wait(()=>floats.dock.getVisible(),'floating dock missing')
+    await ui("setSide('')")
+    await wait(async()=>floats.dock.getVisible()&&await dock.executeJavaScript("!document.body.classList.contains('chat')&&state.enabled&&!hold.disabled&&hold.offsetWidth>0"),'floating microphone control')
+    await dock.executeJavaScript("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
     await mouse(dock,'#hold')
-    await wait(()=>ui('press?.count>5'),'no PCM from test device')
+    await wait(async()=>{
+      const [count,reason]=await ui("[press?.count,$('partial').textContent]")
+      if(!count&&reason&&!reason.startsWith('正在'))throw Error('Microphone input · '+reason)
+      return count>5
+    },'no PCM from test device')
     await sleep(600)
-    console.log('Recording',await dock.executeJavaScript("[state.recording,state.level,Math.max(...levels),frame,wave.width]"),voiceHost.stream.live?.peak)
-    await wait(()=>dock.executeJavaScript("!document.querySelector('.listening').hidden&&levels.some(v=>v>0)"),'no voice waveform')
-    writeFileSync(join(import.meta.dirname,'../.room-a/shell-voice.png'),(await dock.capturePage()).toPNG())
+    console.log('Recording',await dock.executeJavaScript("[state.recording,state.level,Math.max(...envelope.levels),wave.width]"),voiceHost.stream.live?.peak)
+    await wait(()=>dock.executeJavaScript("!document.querySelector('.listening').hidden&&envelope.levels.some(v=>v>0)"),'no voice waveform')
+    writeFileSync(join(process.env.ROOM_QA_DIR,'shell-voice.png'),(await dock.capturePage()).toPNG())
     await mouse(dock,'#finish')
     await ui("release('click')")
     await wait(()=>r.turns[n]?.status==='complete','no voice result')
@@ -39,11 +45,11 @@ export async function verifyB({floats,win,room,catalog,input,voiceHost,scene,sur
     await mouse(dock,'#hold')
     await wait(()=>ui('press?.count>1'),'no second input')
     await ui("setSide('chat')")
-    await wait(()=>dock.executeJavaScript("state.recording&&document.body.classList.contains('chat')"),'active recording in sidebar')
+    await wait(()=>ui("!$('chatRecording').hidden&&$('chatWave').width>0"),'active recording in sidebar')
     await ui("setSide('info')")
     await wait(()=>dock.executeJavaScript("state.recording&&!document.body.classList.contains('chat')"),'active recording in product')
     await ui("setSide('chat')")
-    await mouse(dock,'#cancel')
+    await mouse(wc,'#chatCancel')
     await sleep(200)
     assert.equal(voiceHost.stream.live,null)
     assert.equal(r.turns.length,n+1)
@@ -131,6 +137,8 @@ export async function verifyB({floats,win,room,catalog,input,voiceHost,scene,sur
   assert.equal(room().id,id)
   assert.equal(surfaces.rows[a.id].length,2)
   console.log('B2.1 isolated projects and compiled React product OK')
+  await verifyComposer({win,ui,room,catalog,voiceHost})
+
 }
 
 async function verifyTeam({catalog,room,voiceHost,scene,ui,activate,current,surfaces,input,wc}){
@@ -182,9 +190,10 @@ async function verifyTeam({catalog,room,voiceHost,scene,ui,activate,current,surf
   await ui("setSide('info');document.querySelector('.toolItem[data-tool=board]').click()")
   // The Board virtualizes rows. Filter using its own search control so a
   // public turn is discoverable even when it has scrolled offscreen.
-  await wait(()=>panel.executeJavaScript("!!document.querySelector('.swarm-search input')"),'board search')
+  await wait(async()=>await ui("!$('toolFrame').hidden")&&
+    await panel.executeJavaScript("!!document.querySelector('[data-tool=board] .swarm-search input')"),'board search')
   await panel.executeJavaScript(`(()=>{
-    const box=document.querySelector('.swarm-search input')
+    const box=document.querySelector('[data-tool=board] .swarm-search input')
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(box,'我同意阿澈的意见')
     box.dispatchEvent(new Event('input',{bubbles:true}))
   })()`)
@@ -224,6 +233,7 @@ async function verifyTeam({catalog,room,voiceHost,scene,ui,activate,current,surf
     await ui(`document.querySelector('.newDiscussion[data-project="${projects[i].id}"]').click();document.querySelector('#creationBody input').value='体验讨论室';document.querySelector('#creationConfirm').click()`)
     await wait(()=>room().kind.startsWith('d-'+base+'-'),'new demo '+base)
     const id=room().kind
+    await wait(()=>ui("state.active==="+JSON.stringify(id)+"&&!state.importing&&!$('creation').open"),'new room committed')
     assert.equal(room().turns.length,0)
     assert.notEqual(catalog.product(id).ws,catalog.product(base).ws)
     assert.notEqual(surfaces.active[id].path,surfaces.active[base].path)
@@ -232,6 +242,7 @@ async function verifyTeam({catalog,room,voiceHost,scene,ui,activate,current,surf
     await input('version','save')
     assert.equal(surfaces.rows[id].length,2)
     await activate(base)
+    await wait(()=>ui("state.active==="+JSON.stringify(base)+"&&!state.importing&&!$('creation').open"),'product tree restored')
   }
   // Exercise a non-active project. Opening the dialog must not navigate away.
   const group=projects[0].id
@@ -248,4 +259,71 @@ async function verifyTeam({catalog,room,voiceHost,scene,ui,activate,current,surf
   await ui(`document.querySelector('${list} .showMore').click()`)
   assert.equal((await visible()).length,7)
   console.log('Independent ticket and desktop project folders, new rooms, latest five, expand and points OK')
+}
+
+async function verifyComposer({win,ui,room,catalog,voiceHost}){
+  const wc=win.webContents
+  const original=win.getContentSize()
+  await wait(()=>ui("state.roomId==="+JSON.stringify(room().id)+"&&!state.importing&&state.ready&&state.mode==='operate'"),'composer room mounted')
+  await ui("setSide('chat')")
+  await mouse(wc,'#invite')
+  await wait(()=>ui("document.querySelectorAll('#details .field').length===2"),'invitation form')
+  await ui("(()=>{const [name,role]=document.querySelectorAll('#details .field');name.value='小满';role.value='测试验收';document.querySelector('#details .primary').click()})()")
+  await wait(()=>ui("state.members.some(m=>m.name==='小满')"),'invite member')
+  const member=Object.values(catalog.product(room().kind).members).find(m=>m.name==='小满')
+  assert.ok(member)
+  await ui("document.querySelector('#avatars .guest-1').click();$('question').value+='看一下附件';$('question').dispatchEvent(new Event('input'))")
+  assert.equal(await ui("$('question').value"),'@小满 看一下附件')
+  await ui(`(async()=>{
+    const files=new DataTransfer()
+    files.items.add(new File(['本轮的测试文本'],'需求.md'))
+    const blob=await new Promise(resolve=>document.createElement('canvas').toBlob(resolve))
+    files.items.add(new File([blob],'样图.png',{type:'image/png'}))
+    $('filePicker').files=files.files
+    $('filePicker').dispatchEvent(new Event('change'))
+  })()`)
+  await wait(()=>ui("!composer.loading"),'read attachments')
+  assert.equal(await ui("composer.files.length"),2,await ui("$('partial').textContent"))
+  await ui("$('approval').value='confirm';$('approval').dispatchEvent(new Event('change'))")
+  await wait(()=>room().approval==='confirm','set approval')
+  win.setContentSize(1024,680)
+  await sleep(350)
+  assert.ok(await ui("$('composeBar').scrollWidth<=$('composeBar').clientWidth&&$('ask').getBoundingClientRect().right<$('inputBox').getBoundingClientRect().right"))
+  writeFileSync(join(process.env.ROOM_QA_DIR,'shell-compact.png'),(await wc.capturePage()).resize({scaleFactor:1,width:win.getContentSize()[0]}).toPNG())
+  win.setContentSize(...original)
+  const originalDialog=dialog.showMessageBox
+  const n=room().turns.length
+  const confirmations=[]
+  try{
+    dialog.showMessageBox=async(_win,options)=>{
+      confirmations.push(options)
+      return {response:confirmations.length===1?0:1}
+    }
+    await ui("$('ask').click()")
+    await wait(()=>confirmations.length===1,'confirm dialog')
+    assert.equal(room().turns.length,n)
+    assert.match(confirmations[0].message,/小满/)
+    assert.match(confirmations[0].detail,/需求.md/)
+    assert.equal(await ui("composer.files.length"),2)
+    await ui("$('ask').click()")
+    await wait(()=>room().turns[n]?.status==='complete','attachment sent')
+    assert.equal(confirmations.length,2)
+    const t=room().turns[n]
+    assert.equal(t.memberId,member.id)
+    assert.equal(trace.at(-1).context.materials[0].text,'本轮的测试文本')
+    assert.equal(trace.at(-1).opts.attachments.at(-1).name,'样图.png')
+    assert.equal(t.materials.length,2)
+    assert.ok(!JSON.stringify(t).includes('本轮的测试文本'))
+    await wait(()=>ui("!composer.files.length&&!$('question').value"),'clean after submission')
+    await ui("$('approval').value='auto';$('approval').dispatchEvent(new Event('change'))")
+    await wait(()=>room().approval==='auto','reset approval')
+    await ui("document.querySelector('#avatars .design').click();$('chatMic').click()")
+    await wait(async()=>voiceHost.stream.live?.peak>0.001&&await ui("press?.count>8&&!$('chatRecording').hidden"),'chat microphone signal')
+    await sleep(280)
+    await mouse(wc,'#chatFinish')
+    await wait(()=>room().turns[n+1]?.status==='complete','chat recording sent')
+    assert.equal(room().turns[n+1].jobs[0].handle,'design')
+    assert.equal(confirmations.length,2)
+  }finally{dialog.showMessageBox=originalDialog}
+  console.log('COMPOSER PASS · narrow width, invitations, approval, image, text and voice')
 }

@@ -16,12 +16,17 @@
     "build": "node scripts/fetch-speaker-model.mjs --optional && vite build && npm run build:electron",
     "test": "npm run build:electron && node scripts/run-tests.mjs",
     "test:fast": "npm run build:electron && node scripts/run-tests.mjs --fast",
+    "docs:room": "npm run build:electron && node scripts/product-room-ipc.mjs && node scripts/product-room-guide.mjs",
+    "test:room": "npm run build:electron && node scripts/run-tests.mjs --room --concurrency=2",
     "eval:workstream": "npm run build:electron && node --import ./tests/register-electron-stub.mjs scripts/workstream-eval.mjs",
     "test:e2e": "npm run build:electron && node scripts/run-tests.mjs --e2e",
     "dist": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/dist-current-platform.mjs",
     "dist:dmg": "node scripts/fetch-speaker-model.mjs && npm run build && node scripts/build-mac-dmg.mjs",
     "room:a": "npm run build:electron && node room-a/start.mjs",
     "room:a2": "npm run room:a --",
+    "room:c1": "npm run room:b --",
+    "room:c2:native": "npm run build:electron && node scripts/qa-c2-native.mjs",
+    "room:c2": "npm run build:electron && node scripts/run-tests.mjs tests/product-room-controlled-apply.test.mjs tests/product-room-protocol.test.mjs --concurrency=2",
     "room:b": "npm run build:electron && node room-a/start.mjs"
   },
   "dependencies": {

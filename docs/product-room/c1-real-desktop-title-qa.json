@@ -1,0 +1,119 @@
+{
+  "fixture": "synthetic disk TypeScript product",
+  "case": "title",
+  "monitoring": {
+    "baselineAt": "2026-12-22T03:28:34.701Z",
+    "observer": "node:fs.watch recursive",
+    "eventOrigin": "unknown; notifications do not identify the writer",
+    "firstLaunchAt": "2026-12-22T03:28:34.702Z",
+    "reopenAt": "2026-12-22T03:29:02.588Z"
+  },
+  "baseline": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    }
+  },
+  "after": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    }
+  },
+  "unchanged": true,
+  "watchEvents": [
+    {
+      "phase": "first",
+      "time": "2026-12-22T03:28:34.711Z",
+      "type": "change",
+      "name": "product",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-22T03:28:34.711Z",
+      "type": "rename",
+      "name": "src",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-22T03:28:34.711Z",
+      "type": "rename",
+      "name": "index.html",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-22T03:28:34.711Z",
+      "type": "rename",
+      "name": "src/main.ts",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    }
+  ],
+  "first": {
+    "phase": "first",
+    "productId": "p-88aff202-02db-4bb8-8335-a6f5c48229a6",
+    "selection": {
+      "file": "src/main.ts",
+      "start": 2,
+      "end": 2
+    },
+    "preview": "发送前核对 · 林夏\n仅将页面标题原价改为体验价，金额和其他内容保持不变\n\nsrc/main.ts · 第 2 行\n\n允许按需读取 · 1 段原文 · 89 字节\n\nsrc/main.ts · 2–2 · f1125ccabadd07072\n发送给林夏并预检\n重新填写",
+    "review": "预检通过 · 待确认\n将页面标题“原价”改为“体验价”；金额仍由原有 price 变量显示，其他内容保持不变。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 仅将页面标题原价改为体验价，金额和其他内容保持不变\n\n修改 · src/main.ts\n原文 · 第 2–2 行\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `原价 ¥${price}`\r\n\n候选内容\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `体验价 ¥${price}`\r\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n需确认页面其他位置是否另有“原价”文案；本方案仅覆盖所选标题。\n\n验收步骤\n\n打开页面，确认标题显示“体验价 ¥”及原有金额。\n\n核对金额和页面其他内容未变化。\n\n确认方案，不执行修改\n请林夏修订 · 还可 2 次\n重新填写目标",
+    "toolCalls": [
+      {
+        "name": "room_read_evidence",
+        "ids": [
+          "f1125ccabadd07072"
+        ],
+        "returned": [
+          {
+            "id": "f1125ccabadd07072",
+            "file": "src/main.ts",
+            "start": 2,
+            "end": 2,
+            "startByte": 27,
+            "endByte": 116
+          }
+        ]
+      }
+    ],
+    "confirm": "已确认 · 尚未执行\n将页面标题“原价”改为“体验价”；金额仍由原有 price 变量显示，其他内容保持不变。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 仅将页面标题原价改为体验价，金额和其他内容保持不变\n\n修改 · src/main.ts\n原文 · 第 2–2 行\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `原价 ¥${price}`\r\n\n候选内容\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `体验价 ¥${price}`\r\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n需确认页面其他位置是否另有“原价”文案；本方案仅覆盖所选标题。\n\n验收步骤\n\n打开页面，确认标题显示“体验价 ¥”及原有金额。\n\n核对金额和页面其他内容未变化。\n\n确认时间 · 2026/12/22 11:29:02\n\n方案摘要 · 8aaa788e38044e55acd8ee54eacef77ec025735531db1b028fa8c962b60d9556\n\n在隔离副本申请本次写入\n查看本房执行状态\n返回",
+    "sqliteRows": 1,
+    "ok": true
+  },
+  "reopen": {
+    "phase": "reopen",
+    "productId": "p-88aff202-02db-4bb8-8335-a6f5c48229a6",
+    "history": "已确认 · 尚未执行\n将页面标题“原价”改为“体验价”；金额仍由原有 price 变量显示，其他内容保持不变。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 仅将页面标题原价改为体验价，金额和其他内容保持不变\n\n修改 · src/main.ts\n原文 · 第 2–2 行\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `原价 ¥${price}`\r\n\n候选内容\ndocument.querySelector<HTMLHeadingElement>(\"#price\")!.textContent = `体验价 ¥${price}`\r\n\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n需确认页面其他位置是否另有“原价”文案；本方案仅覆盖所选标题。\n\n验收步骤\n\n打开页面，确认标题显示“体验价 ¥”及原有金额。\n\n核对金额和页面其他内容未变化。\n\n确认时间 · 2026/12/22 11:29:02\n\n方案摘要 · 8aaa788e38044e55acd8ee54eacef77ec025735531db1b028fa8c962b60d9556\n\n在隔离副本申请本次写入\n查看本房执行状态\n返回",
+    "sqliteRows": 1,
+    "ok": true
+  }
+}

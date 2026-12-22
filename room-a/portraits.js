@@ -9,6 +9,6 @@ function portrait(handle){
   const span=document.createElement('span')
   span.className='portrait'
   span.setAttribute('aria-hidden','true')
-  span.innerHTML='<svg viewBox="0 0 40 40" fill="#26252a">'+(artwork[handle]||artwork.main)+'</svg>'
+  span.innerHTML='<svg viewBox="0 0 40 40" fill="#26252a">'+(artwork[handle]||artwork.design.replace('#cfc4f6',['#bcebd9','#abd9ff','#ffc9cf'][Number(handle.split('-')[1])-1]||'#bcebd9'))+'</svg>'
   return span
 }

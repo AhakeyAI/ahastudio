@@ -77,6 +77,8 @@ $('dismiss').onclick=()=>send('dismiss-draft',state.draft.id)
 $('useDraft').onclick=()=>{
   if($('question').value.trim())return note('请先处理输入框中的文字')
   $('question').value=state.draft.text
+  syncMention()
+  updateSend()
   $('question').focus()
   updateSend()
   $('dismiss').click()
@@ -132,7 +134,7 @@ function setup(){
     save.disabled=true
     try{
       await ipc('save-asr',{provider:select.value,keys:Object.values(keys).some(Boolean)?keys:null})
-      setSide('')
+      closeDrawer()
       note()
     }catch(e){feedback(root,e.message)}
     finally{save.disabled=false}
@@ -167,14 +169,15 @@ window.room.transcript((id,data)=>{
 async function startVoice(pointer) {
   if(press||!state.ready||state.mode!=='operate'||state.importing)return
   if(!state.asr?.enabled)return setup()
-  const a=press={pointer,count:0,key:state.scene,recipient:{...recipient}}
+  const a=press={pointer,count:0,key:state.scene,text:$('question').value,recipient:{...recipient},draft:side==='chat'?composer.voiceDraft():{}}
   note('正在打开麦克风…')
   try{
     a.ctx=new AudioContext({sampleRate:16000})
     await a.ctx.resume()
     if(press!==a)return
-    const result=await ipc('start',{key:a.key,...a.recipient})
+    const result=await ipc('start',{key:a.key,...a.recipient,...a.draft})
     a.id=result.id
+    submitted={id:a.id,draft:a.draft.materials||!messageBody()?a.text:null,materials:a.draft.materials||[]}
     if(press!==a)return ipc('cancel',a.id)
     await a.ctx.audioWorklet.addModule('microphone.js')
     if(press!==a)return
@@ -192,7 +195,8 @@ async function startVoice(pointer) {
         let sum=0
         for(const sample of frame)sum+=sample*sample
         meter=Math.min(1,Math.sqrt(sum/frame.length)*5)
-        window.room.sendLevel(meter)
+        if(side==='chat')composer.sample(meter)
+        else window.room.sendLevel(meter)
         window.room.frame(a.id,a.count++,data)
       }
     }

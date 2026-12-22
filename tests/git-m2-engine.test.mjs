@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,8 @@ const run = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: 'pipe', en
 const tryRun = (cwd, ...args) => { try { return run(cwd, ...args); } catch { return null; } };
 
 function fixture(t) {
-  const base = mkdtempSync(join(tmpdir(), 'aha git m2 '));
+  // Git reports physical paths. macOS tmpdir() may use the /var alias for /private/var.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'aha git m2 ')));
   // rmSync does not follow links, so junction targets outside the worktrees survive.
   t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
   const repo = join(base, 'repo');

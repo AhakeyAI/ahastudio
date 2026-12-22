@@ -24,23 +24,23 @@ export function floatingViews(win,trusted){
     bounds=rect
     if(!bounds||!model)return
     const chat=model.chat, mini=!chat&&model.dock.mini
-    const {x,y,width,height}=chat?model.slot:bounds
-    const visible=!model.hidden&&width>=290&&height>0
+    const {x,y,width,height}=bounds
+    const visible=!chat&&!model.hidden&&width>=290&&height>0
     if(!visible){
       drag=null
       if(dock.getVisible())dock.setVisible(false)
       return
     }
     const w=mini?62:Math.min(350,width)
-    const h=mini?58:(chat?70:182)+(model.selection?48:0)
+    const h=mini?58:182+(model.selection?48:0)
     const at=positions.get(model.product)||{x:1,y:0}
-    const next={x:x+Math.round((width-w)*(chat ? .5 : at.x)),y:y+(chat?0:Math.round(Math.max(0,height-h)*at.y)),width:w,height:h}
+    const next={x:x+Math.round((width-w)*at.x),y:y+Math.round(Math.max(0,height-h)*at.y),width:w,height:h}
     const old=dock.getBounds()
     if(Object.keys(next).some(k=>next[k]!==old[k]))dock.setBounds(next)
     if(!dock.getVisible())dock.setVisible(true)
   }
   const update=(e,next)=>{
-    if(!trusted(e)||!next?.dock||!next?.reply||!next.slot)return
+    if(!trusted(e)||!next?.dock||!next?.reply)return
     if(next.product!==model?.product||next.chat||next.dock.mini)drag=null
     model=next
     layout()

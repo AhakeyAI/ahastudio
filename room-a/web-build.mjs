@@ -41,7 +41,9 @@ async function start(){
         if(files.has(name)&&/\.[jt]sx$/.test(name))return markJSX(code,name)
       },
       transformIndexHtml:{order:'pre',handler(html){
-      return html.replace(/<head(?:\s[^>]*)?>/i,tag=>tag+marker)
+      return /<head(?:\s[^>]*)?>/i.test(html)?html.replace(/<head(?:\s[^>]*)?>/i,tag=>tag+marker):
+        /<html(?:\s[^>]*)?>/i.test(html)?html.replace(/<html(?:\s[^>]*)?>/i,tag=>tag+'<head>'+marker+'</head>'):
+        '<head>'+marker+'</head>'+html
     }}}]
   })
   const resources=new Map([...files].filter(([key])=>key.startsWith('public/')).map(([k,b])=>[k.slice(7),b]))

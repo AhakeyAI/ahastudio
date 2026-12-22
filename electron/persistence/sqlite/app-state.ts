@@ -116,6 +116,30 @@ export function appRepository(db: DatabaseSync, root: string) {
       .run(scope, row.id, row.at, Number(row.undoable), JSON.stringify(row));
   };
   return {
+    // The isolated discussion Profile owns this namespace, never the general
+    // workspace layout. The revision covers additions, updates and deletions.
+    readProductRooms() {
+      const { revision, document } = read('product-rooms');
+      if (document && document.version !== 1) throw new StorageError('READ_ONLY', 'Unsupported room data version');
+      const rows = db.prepare("SELECT part_key,payload FROM state_document_parts WHERE domain='product-rooms'").all();
+      return { revision, entries: rows.map(row => [String(row.part_key), parse<Json>(row.payload)] as const) };
+    },
+    saveProductRooms(revision: number, updates: [string, Json | null][]) {
+      return immediate(db, () => {
+        const current = read('product-rooms');
+        if (current.document && current.document.version !== 1) throw new StorageError('READ_ONLY', 'Unsupported room data version');
+        const next = save('product-rooms', revision, { version: 1 });
+        const put = db.prepare(`INSERT INTO state_document_parts VALUES ('product-rooms',?,0,?)
+          ON CONFLICT(domain,part_key) DO UPDATE SET payload=excluded.payload`);
+        const remove = db.prepare("DELETE FROM state_document_parts WHERE domain='product-rooms' AND part_key=?");
+        for (const [key, value] of updates) {
+          if (!/^(catalog|preferences|[a-f0-9-]{36}|c2-(?:execution|source-writeback):(?:web|p-[a-f0-9-]{36}|d-web-[a-f0-9-]{36}))$/i.test(key)) throw new StorageError('INVALID_PROFILE', 'Invalid discussion key');
+          if (value === null) remove.run(key);
+          else put.run(key, JSON.stringify(value));
+        }
+        return next;
+      });
+    },
     readSettings() {
       const secrets: Record<string, string> = {};
       for (const row of db.prepare('SELECT * FROM app_secrets').all()) secrets[String(row.name)] = String(row.ciphertext);

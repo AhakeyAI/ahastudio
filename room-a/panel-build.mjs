@@ -4,11 +4,11 @@ import {createHash} from 'node:crypto'
 import {join} from 'node:path'
 import {createElement} from 'react'
 import {renderToStaticMarkup} from 'react-dom/server'
-import {Bot,ClipboardList,Network,MessagesSquare,FileText,GitBranch,FolderTree,GitFork,
+import {Bot,Brain,ClipboardList,Network,MessagesSquare,FileText,GitBranch,FolderTree,GitFork,
   Maximize2,Minimize2,PanelRightClose,Plus,X} from 'lucide-react'
 
 export async function buildPanel(root){
-  const icons={agents:Bot,tasks:ClipboardList,graph:Network,board:MessagesSquare,docs:FileText,
+  const icons={agents:Bot,tasks:ClipboardList,graph:Network,board:MessagesSquare,docs:FileText,memory:Brain,
     changes:GitBranch,files:FolderTree,worktrees:GitFork,max:Maximize2,min:Minimize2,close:PanelRightClose,plus:Plus,x:X}
   const markup=Object.fromEntries(Object.entries(icons).map(([id,icon])=>[id,renderToStaticMarkup(
     createElement(icon,{size:16,strokeWidth:1.8,'aria-hidden':true}))]))

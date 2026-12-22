@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
-import { workbenchFrame } from './workbench-frame.js';
+import { workbenchFrame, roomLifecycle } from './workbench-frame.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -435,7 +435,7 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
 
 /** Opens the Profile, asking the person how to proceed on first start or any failure. */
 async function openProfileAtStartup() {
-  let create = false;
+  let create = Boolean(roomLifecycle);
   for (;;) {
     const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
     if (result.kind === 'opened') {
@@ -462,7 +462,7 @@ async function startApp() {
   const memoryRoot = paths.memory;
   const workspace = await installWorkspaceState(db);
   if (!await installSettings(db)) dialog.showErrorBox('无法解密语音凭据', '已保留原密文，请在设置中重新配置。');
-  if (started.created) {
+  if (started.created && !roomLifecycle) {
     // Only a Profile this run created opens the quick start; a failed write just leaves it closed.
     await onboarding.profileCreated().catch((error) => console.warn('[onboarding] could not record first start:', error));
   }
@@ -1719,6 +1719,38 @@ async function startApp() {
   screen.on('display-removed', broadcastDisplayChanged);
 
   if (quitting) return;
+  try {
+    await roomLifecycle?.prepare({
+      codexStatus() {
+        const tool = localTools.get('codex');
+        if (!tool.launch) return tool.problemText || '未找到本机 Codex';
+        return tool.source === 'chosen' ? 'Codex · 使用工具中心指定的程序' : 'Codex · 本机自动发现';
+      },
+      // Project facts only. No registration, no USER_MEMORY, no ensure/write.
+      async projectMemory(cwd) {
+        if (!memoryEnabled()) return [];
+        const key = await memoryProjects.bind(cwd, false);
+        if (!key || key === USER_MEMORY_KEY) return [];
+        const text = await autoMemory.fs.readText(autoMemory.paths(key).file);
+        if (!text) return [];
+        const { parseMemoryFacts } = await import('./project-brain/memory-lines.js');
+        const { looksSecret } = await import('./project-brain/memory-secrets.js');
+        const secrets = agentTokens.redactionSecrets();
+        return parseMemoryFacts(text).filter(f => !looksSecret(f.text, secrets))
+          .slice(-100).map(f => f.text.slice(0, 1000));
+      },
+    });
+  } catch (error) {
+    // The workbench recovery dialog restores profiles/default only. Never
+    // offer to replace a healthy workbench when discussion failed to open.
+    if (!quitting) {
+      dialog.showErrorBox('无法打开产品讨论室',
+        `${startupError(error).message}\n请检查讨论室数据目录 ${join(paths.profiles, 'discussion')}。工作台备份不包含讨论室数据。`);
+      app.quit();
+    }
+    return;
+  }
+  if (quitting) return;
   platformReady = true;
   createWindow();
   appUpdater.start();
@@ -1746,6 +1778,7 @@ async function shutdownApp() {
   try {
     await startup;
     await accepted;
+    await roomLifecycle?.drain().catch(error => console.warn('[room shutdown]', error));
     let disposeError: unknown;
     try { disposeOrchestration?.(); } catch (error) { disposeError = error; console.warn('[shutdown]', error); }
     await stopPlatform?.().catch(error => {

@@ -20,8 +20,12 @@ export const app = {
   isPackaged: false,
   setBadgeCount: () => true,
 };
-export const ipcMain = { handle: () => {}, on: () => {} };
+export const ipcMain = {
+  handlers: new Map(), handle(channel,fn) { this.handlers.set(channel,fn); },
+  removeHandler(channel) { this.handlers.delete(channel); }, on: () => {}, off: () => {}
+};
 export const desktopCapturer = {};
+export const session = {};
 export const systemPreferences = {
   getMediaAccessStatus: () => 'granted',
   askForMediaAccess: async () => true,
@@ -34,6 +38,7 @@ export const shell = {
 export const dialog = { showMessageBox: async () => ({ response: 1 }) };
 export const BrowserWindow = class {
   static getFocusedWindow() { return null; }
+  static fromWebContents() { return {}; }
 };
 export const safeStorage = {
   isEncryptionAvailable: () => true,
@@ -71,4 +76,5 @@ export class Notification {
   close() { this.handlers.close?.(); }
 }
 
-export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents, nativeImage, Notification };
+export const WebContentsView = class {};
+export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, WebContentsView, safeStorage, screen, nativeTheme, webContents, nativeImage, Notification };

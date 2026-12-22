@@ -1,0 +1,119 @@
+{
+  "fixture": "synthetic disk TypeScript product",
+  "case": "create",
+  "monitoring": {
+    "baselineAt": "2026-12-21T13:42:08.723Z",
+    "observer": "node:fs.watch recursive",
+    "eventOrigin": "unknown; notifications do not identify the writer",
+    "firstLaunchAt": "2026-12-21T13:42:08.727Z",
+    "reopenAt": "2026-12-21T13:42:29.169Z"
+  },
+  "baseline": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    }
+  },
+  "after": {
+    "files": [
+      "index.html",
+      "src"
+    ],
+    "src": [
+      "main.ts"
+    ],
+    "sha256": {
+      "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+      "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+    }
+  },
+  "unchanged": true,
+  "watchEvents": [
+    {
+      "phase": "first",
+      "time": "2026-12-21T13:42:08.732Z",
+      "type": "change",
+      "name": "product",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-21T13:42:08.732Z",
+      "type": "rename",
+      "name": "src",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-21T13:42:08.732Z",
+      "type": "rename",
+      "name": "index.html",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    },
+    {
+      "phase": "first",
+      "time": "2026-12-21T13:42:08.732Z",
+      "type": "rename",
+      "name": "src/main.ts",
+      "sample": {
+        "index.html": "a6f2b511e37adc49dd6020b23688b86244fc4531bab98664e874f24bcac9b9ec",
+        "src/main.ts": "f9e84a8a7166b6d383c41fd126782cff0d3bca1cf4718a0240ea946d744dce8b"
+      }
+    }
+  ],
+  "first": {
+    "phase": "first",
+    "productId": "p-34107838-626f-4428-b4e1-186d2ae42686",
+    "selection": {
+      "file": "src/main.ts",
+      "start": 2,
+      "end": 2
+    },
+    "preview": "发送前核对 · 林夏\n请先用 room_read_evidence 核对所选源码原文，再新增 src/room-change.css 样式槽位，内容为 .price { color: teal; }，保持现有页面标题逻辑不变。\n\nsrc/main.ts · 第 2 行\n\n允许按需读取 · 1 段原文 · 89 字节\n\nsrc/main.ts · 2–2 · f1125ccabadd07072\n\n允许提议新增 src/room-change.css\n\n发送给林夏并预检\n重新填写",
+    "review": "预检通过 · 待确认\n新增 .price 的青绿色文字样式；已核对现有 #price 标题显示原价的逻辑，方案不改动该逻辑。样式是否呈现取决于页面是否加载此样式表及元素是否使用 price 类。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 请先用 room_read_evidence 核对所选源码原文，再新增 src/room-change.css 样式槽位，内容为 .price { color: teal; }，保持现有页面标题逻辑不变。\n\n新增 · src/room-change.css\n候选内容\n.price { color: teal; }\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n仅新增样式文件时，若页面未引入该文件或价格元素未使用 price 类，颜色不会变化。\n\n验收步骤\n\n确认 src/room-change.css 的内容为 .price { color: teal; }。\n\n确认 src/main.ts 中 #price 标题仍显示 `原价 ¥${price}`。\n\n在页面中确认样式表已加载且目标元素使用 price 类后，检查文字呈青绿色。\n\n确认方案，不执行修改\n请林夏修订 · 还可 2 次\n重新填写目标",
+    "toolCalls": [
+      {
+        "name": "room_read_evidence",
+        "ids": [
+          "f1125ccabadd07072"
+        ],
+        "returned": [
+          {
+            "id": "f1125ccabadd07072",
+            "file": "src/main.ts",
+            "start": 2,
+            "end": 2,
+            "startByte": 27,
+            "endByte": 116
+          }
+        ]
+      }
+    ],
+    "confirm": "已确认 · 尚未执行\n新增 .price 的青绿色文字样式；已核对现有 #price 标题显示原价的逻辑，方案不改动该逻辑。样式是否呈现取决于页面是否加载此样式表及元素是否使用 price 类。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 请先用 room_read_evidence 核对所选源码原文，再新增 src/room-change.css 样式槽位，内容为 .price { color: teal; }，保持现有页面标题逻辑不变。\n\n新增 · src/room-change.css\n候选内容\n.price { color: teal; }\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n仅新增样式文件时，若页面未引入该文件或价格元素未使用 price 类，颜色不会变化。\n\n验收步骤\n\n确认 src/room-change.css 的内容为 .price { color: teal; }。\n\n确认 src/main.ts 中 #price 标题仍显示 `原价 ¥${price}`。\n\n在页面中确认样式表已加载且目标元素使用 price 类后，检查文字呈青绿色。\n\n确认时间 · 2026/12/21 21:42:28\n\n方案摘要 · 955c517c17690f2330aaecff52a141275f1ebd3349cad0c4027d3042a94f5acf\n\n在隔离副本申请本次写入\n查看本房执行状态\n返回",
+    "sqliteRows": 1,
+    "ok": true
+  },
+  "reopen": {
+    "phase": "reopen",
+    "productId": "p-34107838-626f-4428-b4e1-186d2ae42686",
+    "history": "已确认 · 尚未执行\n新增 .price 的青绿色文字样式；已核对现有 #price 标题显示原价的逻辑，方案不改动该逻辑。样式是否呈现取决于页面是否加载此样式表及元素是否使用 price 类。\n\n第 1 版 · 基线 2f4139fe · 1 个文件\n\n原始目标 · 请先用 room_read_evidence 核对所选源码原文，再新增 src/room-change.css 样式槽位，内容为 .price { color: teal; }，保持现有页面标题逻辑不变。\n\n新增 · src/room-change.css\n候选内容\n.price { color: teal; }\n精确字符与换行\n隔离预检\n\n基线 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n候选 · esbuild 0.25.12 · TypeScript 5.9.3 · 语法与构建通过 · 页面渲染正常\n\n风险\n\n仅新增样式文件时，若页面未引入该文件或价格元素未使用 price 类，颜色不会变化。\n\n验收步骤\n\n确认 src/room-change.css 的内容为 .price { color: teal; }。\n\n确认 src/main.ts 中 #price 标题仍显示 `原价 ¥${price}`。\n\n在页面中确认样式表已加载且目标元素使用 price 类后，检查文字呈青绿色。\n\n确认时间 · 2026/12/21 21:42:28\n\n方案摘要 · 955c517c17690f2330aaecff52a141275f1ebd3349cad0c4027d3042a94f5acf\n\n在隔离副本申请本次写入\n查看本房执行状态\n返回",
+    "sqliteRows": 1,
+    "ok": true
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-22",
+  "cli": "real Codex app-server",
+  "fixture": "disposable synthetic bound project and isolated room runtime",
+  "projectWrite": true,
+  "heredoc": true,
+  "temporaryFile": true,
+  "siblingUnchanged": true,
+  "localCommandEvent": true,
+  "networkCommandSucceeded": true,
+  "networkResponse": true,
+  "searchEventCompleted": true,
+  "source": "scripts/qa-p1-real-workspace.mjs",
+  "limits": "Uses the existing local Codex login; no user project or private prompt data was sent."
+}

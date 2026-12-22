@@ -22,7 +22,7 @@ const drafts = new Map<string, ComposerDraft>();
 
 const storage = () => {
   try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
+    return typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function' ? localStorage : null;
   } catch {
     return null;
   }
@@ -37,7 +37,9 @@ export const composerDrafts = {
   get(key: string): ComposerDraft {
     const cached = drafts.get(key);
     if (cached) return cached;
-    const draft = { text: storage()?.getItem(STORAGE_PREFIX + key) ?? '', attachments: [] };
+    let text = '';
+    try { text = storage()?.getItem(STORAGE_PREFIX + key) ?? ''; } catch { /* use the in-memory draft */ }
+    const draft = { text, attachments: [] };
     drafts.set(key, draft);
     return draft;
   },

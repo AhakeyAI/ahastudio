@@ -140,15 +140,16 @@ function retiredMentions(path, relativePath, violations) {
   visit(sf);
 }
 
-function walkSourceFiles(dirPath) {
+function walkSourceFiles(dirPath, includeRoomScripts = false) {
   if (!existsSync(dirPath)) return [];
   const results = [];
   for (const entry of readdirSync(dirPath)) {
     const full = join(dirPath, entry);
     const stat = statSync(full);
     if (stat.isDirectory()) {
-      results.push(...walkSourceFiles(full));
-    } else if (/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry) && !entry.endsWith('.d.ts')) {
+      results.push(...walkSourceFiles(full, includeRoomScripts));
+    } else if (includeRoomScripts ? /\.[cm]?[jt]sx?$/i.test(entry)
+        : /\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry) && !entry.endsWith('.d.ts')) {
       results.push(full);
     }
   }
@@ -159,13 +160,13 @@ function walkSourceFiles(dirPath) {
  * Extracts module imports from a TypeScript source file, distinguishing pure type-only
  * imports (`import type ...` or `import { type A, type B }`) from runtime value imports.
  */
-export function collectImports(filePath, sourceText) {
+export function collectImports(filePath, sourceText, { strictDynamic = false } = {}) {
   const sf = ts.createSourceFile(
     filePath,
     sourceText,
     ts.ScriptTarget.Latest,
     true,
-    filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : filePath.endsWith('.jsx') ? ts.ScriptKind.JSX : ts.ScriptKind.TS,
   );
   const imports = [];
 
@@ -218,11 +219,13 @@ export function collectImports(filePath, sourceText) {
   }
 
   function visit(node) {
-    if (ts.isCallExpression(node) && node.arguments.length && ts.isStringLiteral(node.arguments[0]) &&
-        (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-         (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
-      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-      imports.push({ specifier: node.arguments[0].text, isTypeOnly: false, line });
+    if (ts.isCallExpression(node)) {
+      const arg = sqliteModuleArgument(node);
+      const specifier = staticSpecifier(arg);
+      if (arg && (specifier !== undefined || strictDynamic)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        imports.push({ specifier, isTypeOnly: false, line });
+      }
     } else if (
       ts.isImportTypeNode(node) &&
       ts.isLiteralTypeNode(node.argument) &&
@@ -315,6 +318,73 @@ function checkSqliteBoundary(root, path, relativePath, violations) {
     ts.forEachChild(node, visit);
   }
   visit(sf);
+}
+
+// Ask for review when the prototype starts depending on another compiled system.
+// The SQLite client owns the Profile. The shell must never load its private worker.
+const ROOM_BRIDGES = new Set([
+  'app-paths', 'main', 'workbench-frame', 'store', 'renderer-security',
+  'ipc/asr', 'ipc/settings-window', 'asr/ws-transport', 'asr/xfyun-iat',
+  'orchestration/codex-app-server-pilot', 'orchestration/context-watermark',
+  'workstream/local-shared-space', 'git/git-service', 'persistence/sqlite/client',
+  'product-room/agent', 'product-room/catalog', 'product-room/commands',
+  'product-room/context', 'product-room/credential-guard', 'product-room/driver', 'product-room/evidence',
+  'product-room/evidence-adapters', 'product-room/history', 'product-room/ipc',
+  'product-room/probe', 'product-room/routing', 'product-room/scene-adapter',
+  'product-room/service', 'product-room/source-context', 'product-room/team-runtime',
+  'product-room/versions', 'product-room/proposal', 'product-room/changes',
+]);
+
+const qaModule = /(?:^|\/)(?:tests?|fixtures|qa|verify|test-pilot|synthetic-check)(?:[-./]|$)|\.test$/i;
+const writeModule = /(?:executor|authori[sz]|auth(?:[-_]|challenge|grant|$)|approval|grant|apply[-_]?patch|patch[-_]?writer|write[-_]?service)/i;
+
+function checkProductRoom(root, rel, violations) {
+  for (const tree of ['electron/product-room', 'room-a']) {
+    const domain = tree === 'electron/product-room';
+    for (const file of walkSourceFiles(join(root, tree), true)) {
+      const path = rel(file);
+      const stem = stripModuleExt(path);
+      if (!domain && qaModule.test(stem)) continue;
+      const text = readFileSync(file, 'utf8');
+      if (domain && (!path.endsWith('.ts') || /\/\/\/?\s*@ts-nocheck\b/i.test(text))) {
+        violations.push(path + ': product-room domain requires checked .ts files (no @ts-nocheck).');
+      }
+      if (!domain && writeModule.test(stem)) {
+        violations.push(path + ': executors and authorization modules must not live in room-a.');
+      }
+      for (const imp of collectImports(file, text, { strictDynamic: true })) {
+        const at = path + ':' + imp.line + ': ';
+        if (!imp.specifier) {
+          violations.push(at + 'product-room imports must be statically resolvable.');
+          continue;
+        }
+        const spec = imp.specifier.replace(/\\/g, '/').split(/[?#]/, 1)[0];
+        const target = resolveRepoRelativeTarget(root, file, spec) ?? stripModuleExt(spec);
+        const runtime = !imp.isTypeOnly;
+        if (domain) {
+          if (/(^|\/)(?:room-a|dist-electron|src)(\/|$)/.test(target)) {
+            violations.push(at + 'product-room must not depend on prototype, renderer or compiled output: ' + imp.specifier);
+          }
+          if (runtime && path !== 'electron/product-room/ipc.ts' &&
+              (/^electron(?:\/|$)/.test(spec) || /^electron\/(?:main|ipc|store|product-room\/ipc)(?:\/|$)/.test(target))) {
+            violations.push(at + 'only product-room/ipc.ts may depend on Electron at runtime: ' + imp.specifier);
+          }
+        } else {
+          if (qaModule.test(target) || spec === 'node:test' || spec.startsWith('node:test/')) {
+            violations.push(at + 'room-a production code must not import QA: ' + imp.specifier);
+          }
+          if (writeModule.test(target) || /^electron\//.test(target)) {
+            violations.push(at + 'room-a must not import executors, authorization or Electron sources: ' + imp.specifier);
+          }
+          if (/(^|\/)dist-electron\//.test(target) &&
+              !(target.startsWith('dist-electron/') && ROOM_BRIDGES.has(target.slice('dist-electron/'.length)))) {
+            violations.push(at + 'room-a compiled dependency is not an audited bridge: ' + imp.specifier);
+          }
+        }
+      }
+      if (!domain) checkSqliteBoundary(root, file, path, violations);
+    }
+  }
 }
 
 export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
@@ -478,6 +548,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
       }
     }
   }
+
+  checkProductRoom(root, rel, violations);
 
   // P0: keep synchronous SQLite and worker implementation details off the main thread.
   for (const tree of ['electron', 'src']) {

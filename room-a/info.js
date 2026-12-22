@@ -64,7 +64,7 @@ const infoPanel=(()=>{
       item.dataset.tool=id
       item.disabled=disabled
       const text=node('span')
-      text.append(node('strong',title),node('small',disabled?'Open a Git repository to use this':description))
+      text.append(node('strong',title),node('small',disabled?'Open a Git repository to use this':id==='memory'?'当前话题固定消息与只读项目记忆':description))
       item.append(icon(id),text)
       if(open)item.append(node('span','OPEN','toolOpen'))
       menu.append(item)

@@ -6,6 +6,8 @@
 
 简体中文 | [English](./README.en.md)
 
+[产品说明文档](docs/product-room/product-spec.md) · [产品讨论室 · 开发框架 V3.1](docs/product-room/README.md) · [启动和体验](room-a/README.md) · [离线阅读版](docs/product-room/index.html)
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](https://react.dev/)

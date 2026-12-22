@@ -13,26 +13,25 @@ import { Team } from './team.mjs'
 import { route } from './routing.mjs'
 import { trace,testPilot } from './test-pilot.mjs'
 
-function fixture(t){
+async function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'aha-team-'))
   const archive=new ArtifactVersionManager(join(dir,'versions'))
-  const catalog=new Catalog(join(dir,'products'),archive)
+  const catalog=await Catalog.open(join(dir,'products'),archive)
   const p=catalog.product('web'),m=p.members
-  const history=new History(join(dir,'topics')),r=history.current('web')
+  const history=new History(join(dir,'topics'),catalog.documents),r=history.current('web')
   const agent=new RoomAgent(join(history.folder,'agents'),testPilot)
   const team=new Team({catalog,agent,history,launch:testPilot,changed(){},present(){}})
   const submit=(question,v={})=>team.submit(p,r,{id:randomUUID(),question,focus:{token:'unselected',items:[],buildId:'1',label:'未选'},viewKey:'1',documentId:'doc',withCode:false},v)
   t.after(async()=>{
-    team.close()
+    await team.close()
     await agent.close()
-    await catalog.store.flushDurable()
-    catalog.store.close()
+    await catalog.close()
     rmSync(dir,{recursive:true,force:true})
   })
   return {catalog,history,archive,team,m,p,r,submit}
 }
-test('vocatives, split, ordinary mention, quoted history, ambiguous names and conflicting explicit targets',t=>{
-  const {m}=fixture(t)
+test('vocatives, split, ordinary mention, quoted history, ambiguous names and conflicting explicit targets',async t=>{
+  const {m}=await fixture(t)
   const parse=(text,id)=>route(m,text,id).map(a=>[a.member.handle,a.question])
   assert.deepEqual(parse('阿澈看布局，小屿核算价格'),[['design','看布局'],['dev','核算价格']])
   assert.deepEqual(parse('@小屿，阿澈刚提的文案影响计算吗？'),[['dev','阿澈刚提的文案影响计算吗？']])
@@ -44,7 +43,7 @@ test('vocatives, split, ordinary mention, quoted history, ambiguous names and co
   assert.throws(()=>parse('查价格',randomUUID()))
 })
 test('queue keeps task identity and marks prior result, stop with queue requires exact confirmation, then reassign',async t=>{
-  const {submit,r,m,team}=fixture(t)
+  const {submit,r,m,team}=await fixture(t)
   const first=submit('小屿，延迟测试')
   await sleep(45)
   await submit('还要算六张',{to:m.dev.id,mode:'queue'})
@@ -71,7 +70,7 @@ test('queue keeps task identity and marks prior result, stop with queue requires
   assert.equal(team.live.size,0)
 })
 test('ambiguous steer is never resent, blocks new work until explicit acknowledgement',async t=>{
-  const {submit,r,m,team,p}=fixture(t)
+  const {submit,r,m,team,p}=await fixture(t)
   const run=submit('小屿，延迟测试')
   await sleep(35)
   await submit('小屿，未知送达')
@@ -79,17 +78,18 @@ test('ambiguous steer is never resent, blocks new work until explicit acknowledg
   await run
   assert.throws(()=>submit('小屿，继续'),/待核对/)
   assert.equal(trace.filter(x=>x.steer==='未知送达').length,1)
-  team.acknowledge(p,m.dev.id)
+  await team.acknowledge(p,m.dev.id)
   await submit('小屿，重新核对')
   assert.equal(r.turns.at(-1).status,'complete')
 })
 test('migration preserves original workstreams, active topic, independent rooms and consent across restart',async t=>{
-  const {catalog,archive,history,r,p}=fixture(t)
-  const db=JSON.parse(readFileSync(catalog.file))
+  const {catalog,archive,history,r,p}=await fixture(t)
+  const db=catalog.documents.get('catalog')
   db.projects=[{id:'examples',name:'本地体验'}]
   for(const item of db.products)item.project='examples'
-  writeFileSync(catalog.file,JSON.stringify(db))
-  const again=new Catalog(catalog.folder,archive)
+  catalog.documents.put('catalog',db)
+  await catalog.close()
+  const again=await Catalog.open(catalog.folder,archive)
   assert.equal(again.product('web').ws,p.ws)
   assert.notEqual(again.products()[0].workspace,again.products()[1].workspace)
   const v=archive.capture('web',archive.workingFiles('web'))
@@ -101,17 +101,19 @@ test('migration preserves original workstreams, active topic, independent rooms 
   assert.equal(copy.source,false)
   assert.notEqual(copy.ws,p.ws)
   assert.notEqual(copy.members.dev.id,p.members.dev.id)
-  const other=history.ensure(copy.id)
+  const reopened=new History(history.folder,again.documents)
+  assert.equal(reopened.current('web').id,r.id)
+  const other=reopened.ensure(copy.id)
   assert.notEqual(other.id,r.id)
-  assert.equal(new History(history.folder).current(copy.id).id,other.id)
+  assert.equal(new History(history.folder,again.documents).current(copy.id).id,other.id)
   await again.store.flushDurable()
-  again.store.close()
+  await again.close()
 })
 test('interrupted child conversation does not resume or reissue a pending turn on restart',async t=>{
-  const {submit,history,m,r}=fixture(t)
+  const {submit,history,m,r,catalog}=await fixture(t)
   const first=submit('小屿，延迟测试')
   await sleep(50)
-  const copy=new History(history.folder).current('web')
+  const copy=new History(history.folder,catalog.documents).current('web')
   assert.equal(copy.turns[0].jobs[0].status,'interrupted')
   assert.equal(copy.threads[m.dev.id].session.threadId,undefined)
   await first

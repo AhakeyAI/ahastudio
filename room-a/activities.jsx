@@ -61,6 +61,16 @@ function Panel({data}){
     return ()=>clearTimeout(timer)
   },[notice])
   const {tool,agents,tasks,workstream,events,docs,comments,unreadableTasks}=data
+  if(tool==='memory')return <div className="repo" data-tool="memory">
+    <div className="repo-title"><strong>当前话题 · 已固定</strong><button onClick={()=>send('refresh')}>刷新</button></div>
+    {!data.pinned.length&&<p>在消息中点击「固定」，可在这里回看决定。</p>}
+    {data.pinned.map(item=><section key={item.id}><strong>{item.question}</strong>
+      {item.build&&<small> · 版本 {item.build}</small>}<p>{item.answer}</p></section>)}
+    <h3>项目记忆</h3>
+    <p>只读展示工作台中该仓库已有的记忆。不会自动加入讨论。</p>
+    {!data.facts.length&&<p>{data.gitAvailable?'当前仓库暂无可显示的记忆。':'从 Git 仓库导入项目后可查看关联记忆。'}</p>}
+    {data.facts.map((text,i)=><section key={i}>{text}</section>)}
+  </div>
   if(!workstream)return <Repo data={data}/>
   const task=tasks.find(t=>t.id===taskId)
   const ctx={agents,tasks,workstreamId:workstream.id,readOnly:true,

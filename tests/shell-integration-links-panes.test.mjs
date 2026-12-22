@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { ipcMain, shell } from 'electron';
 import { spawn as spawnPty } from '@lydell/node-pty';
@@ -59,7 +59,7 @@ async function loadRendererTsModule(absPath, customOverrides = {}) {
   return outUrl;
 }
 
-const rootDir = resolve(new URL('..', import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, '$1'));
+const rootDir = fileURLToPath(new URL('..', import.meta.url));
 const paneTree = await import(await loadRendererTsModule(join(rootDir, 'src/lib/terminal-pane-tree.ts')));
 const oscTrackerMod = await import(await loadRendererTsModule(join(rootDir, 'src/lib/terminal-osc-tracker.ts')));
 const httpUrlExtract = await import(

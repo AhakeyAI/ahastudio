@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id)
 const {send}=window.room
-let state={}, submitted=null, pageVersion=0,firstSeq=Infinity, filterTimer
+let state={}, submitted=null, pageVersion=0,firstSeq=Infinity
 const node=(tag,text,cls)=>{
   const el=document.createElement(tag)
   if(text!=null) el.textContent=text
@@ -33,6 +33,7 @@ function sources(title,entries) {
   return detail(title+' · '+entries.length+' 处',list)
 }
 function drawer(title) {
+  window.cancelProposal?.()
   if(!side)setSide('chat')
   delete $('details').dataset.members
   $('drawer').hidden=false
@@ -42,21 +43,24 @@ function drawer(title) {
   $('details').scrollTop=0
   return $('details')
 }
-function closeDrawer() { $('drawer').hidden=true;$('details').replaceChildren();paintFloats() }
+function closeDrawer() { window.cancelProposal?.(); $('drawer').hidden=true;$('details').replaceChildren();paintFloats() }
 $('back').onclick=closeDrawer
 function submitData() {
-  return {...recipient,id:crypto.randomUUID(),roomId:state.roomId,token:state.focus?.token||'unselected',
-    question:$('question').value.trim(),version:state.version,scene:state.scene}
+  const question=messageBody()?$('question').value.trim():''
+  const routing=/[,，;；。!！\n]\s*[@＠]/.test(question)&&!recipient.jobId?{}:recipient
+  return {...routing,id:crypto.randomUUID(),roomId:state.roomId,token:state.focus?.token||'unselected',
+    question,materials:composer.files,version:state.version,scene:state.scene}
 }
-function updateSend() {
-  $('ask').disabled=!stopMain() && (!state.ready || state.importing || state.mode!=='operate' ||
-    (!state.focus && !$('question').value.trim()))
-  $('ask').textContent=stopMain()?'停止林夏':recipient.mode==='queue'?'排队 ↑':'发送 ↑'
+function updateSend(){
+  const stop=stopMain(),ask=$('ask')
+  ask.disabled=!!press||composer.loading||(!stop&&(!state.ready||state.importing||state.mode!=='operate'||
+    (!state.focus&&!messageBody()&&!composer.files.length)))
+  ask.classList.toggle('stop',stop)
+  ask.title=stop?'停止林夏':recipient.mode==='queue'?'加入队列':recipient.jobId?'补充要求':'发送'
+  ask.setAttribute('aria-label',ask.title)
 }
-
-for(const id of ['new','unquote']) $(id).onclick=()=>send(id)
-$('rooms').onchange=()=>send('switch',$('rooms').value)
-$('voice').onchange=()=>send('voice',$('voice').checked)
+$('unquote').onclick=()=>send('unquote')
+$('muteChat').onclick=()=>send('audio')
 $('question').oninput=updateSend
 $('question').onkeydown=e=>{
   if(e.key==='Enter' && !e.shiftKey && !e.isComposing) {
@@ -66,10 +70,10 @@ $('question').onkeydown=e=>{
 }
 $('ask').onclick=()=>{
   if(stopMain()) return send('cancel')
-  submitted=submitData()
+  submitted={...submitData(),draft:$('question').value}
   send('ask',submitted)
 }
-$('inspect').onclick=async()=>{
+async function inspectInput(){
   const value=submitData()
   const previews=await window.room.preview(value)
   if(!previews || value.roomId!==state.roomId || value.token!==(state.focus?.token||'unselected')) return
@@ -79,10 +83,11 @@ $('inspect').onclick=async()=>{
     node('p','预计新增 '+p.stats.chars+' 个文本字符 · '+(p.context.fileRange?'按文件行号提供源码':p.image?'附一张选区图':'不重复附图')+' · 复用 '+p.stats.reused+' 段证据'))
   if(state.focus&&p.name==='林夏'&&previews.length===1)root.append(button('邀请只读助手核对选区并发送',()=>{
     if(value.scene!==state.scene)return closeDrawer()
-    submitted=value
+    submitted={...value,draft:$('question').value}
     send('ask',{...value,review:true})
     closeDrawer()
   },''),node('p','选区和必要证据会额外发送给一个独立的只读 Codex 会话，主 Agent 汇总答复。'))
+  for(const f of value.materials)root.append(node('p','随本轮附上 '+f.name+' · '+Math.ceil(f.bytes.length/1024)+' KB'))
   if(p.image) root.append(picture(state.focus.image))
   root.append(node('p',p.reason+'。仅允许补读下列范围内的源码。'))
   if(p.initial.length) root.append(sources('随本轮发送',p.initial))
@@ -100,7 +105,19 @@ function showFocus(){
   else root.append(node('p','没有运行时源码位置，文字匹配仅供参考。'))
 }
 $('options').onclick=()=>{
-  const root=drawer('讨论设置')
+  const root=drawer('讨论室设置')
+  const voice=node('input')
+  voice.type='checkbox'
+  voice.checked=state.voice
+  voice.onchange=()=>send('voice',voice.checked)
+  const voiceLabel=node('label')
+  voiceLabel.append(voice,'自动播报回复')
+  const toolbar=node('div',null,'row')
+  toolbar.append(voiceLabel,node('div',null,'spacer'),button('语音设置',setup))
+  const inspect=button('预览本轮输入',inspectInput)
+  inspect.id='inspect'
+  root.append(toolbar,node('p',state.count+' 轮 · 本地保存'+(state.usage?' · 上下文 '+Math.ceil(state.usage.ratio*100)+'%':'')),inspect)
+
   const toggle=node('input')
   toggle.type='checkbox'
   toggle.checked=state.codeEnabled
@@ -135,10 +152,6 @@ $('options').onclick=()=>{
 }
 function action(op,t) {
   closeDrawer()
-  const filtered=!!$('filter').value
-  $('filter').value=''
-  $('filter').hidden=true
-  if(filtered) void page(false,true)
   if(op==='recall'&&!t.fileRange)homeTab()
   send(op,t.id)
   if(op==='quote') $('question').focus()
@@ -167,6 +180,7 @@ function message(t) {
     snap.append(node('span',t.label,'previewText'))
     q.append(snap)
   }
+  for(const f of t.materials||[])q.append(node('span','附件 · '+f.name,'fileRef'))
   q.append(document.createTextNode(t.question))
   article.append(top,q)
   const actions=node('div',null,'row actions')
@@ -176,7 +190,11 @@ function message(t) {
   }
   if(t.jobs) {
     for(const j of t.jobs)renderJob(article,t,j)
-    if(t.status==='complete')actions.append(button('从这里继续',()=>action('quote',t)),button(t.pin?'取消固定':'固定',()=>send('pin',t.id)))
+    if(t.status==='complete'){
+      actions.append(button('从这里继续',()=>action('quote',t)))
+      if(t.jobs.length===1)actions.append(button('重播',()=>send('audio',t.jobs[0].id)))
+      actions.append(button(t.pin?'取消固定':'固定',()=>send('pin',t.id)))
+    }
     if(t.refs.length)article.append(sources('回答依据',t.refs))
   } else if(t.status==='complete') {
     const answer=node('div',null,'answer')
@@ -195,7 +213,7 @@ function message(t) {
   } else {
     article.append(node('p',t.error||'已中断'))
     actions.append(button('重新编辑',()=>{
-      action('quote',t);$('question').value=t.question;updateSend()
+      action('quote',t);$('question').value=t.question;syncMention();updateSend()
     }))
   }
   if(t.focusRef && t.focusRef!=='unselected') actions.append(button('定位',()=>action('recall',t)))
@@ -226,7 +244,7 @@ function message(t) {
 }
 async function page(older=false,scrollEnd=false) {
   const version=++pageVersion,scroll=$('scroll'),list=$('messages')
-  const result=await window.room.page(state.roomId,$('filter').value,older?firstSeq:null)
+  const result=await window.room.page(state.roomId,'',older?firstSeq:null)
   if(!result || version!==pageVersion || result.id!==state.roomId) return
   const oldHeight=scroll.scrollHeight,oldTop=scroll.scrollTop
   const nodes=result.rows.map(message)
@@ -235,54 +253,36 @@ async function page(older=false,scrollEnd=false) {
   firstSeq=result.rows[0]?.seq||Infinity
   $('older').hidden=!result.more
   $('empty').hidden=!!list.childElementCount
-  $('empty').querySelector('b').textContent=$('filter').value?'没有匹配消息':'从一个选区开始讨论'
-  $('guide').textContent=$('filter').value?'试试其他关键词。':'圈选画面，点击语音输入试试「阿澈看布局，小屿核算价格」。未点名时由林夏回答。'
+  $('guide').textContent='圈选页面或添加附件，和林夏讨论。也可以点头像，邀请其他智能体回答。'
   scroll.scrollTop=older?oldTop+scroll.scrollHeight-oldHeight:scrollEnd?scroll.scrollHeight:oldTop
 }
 $('older').onclick=()=>page(true)
 $('scroll').onscroll=()=>{
   if($('scroll').scrollTop<=2 && !$('older').hidden) page(true)
 }
-$('search').onclick=()=>{
-  $('filter').hidden=!$('filter').hidden
-  if(!$('filter').hidden) $('filter').focus()
-  else { $('filter').value='';page(false,true) }
-}
-$('filter').oninput=()=>{clearTimeout(filterTimer);filterTimer=setTimeout(()=>page(),130)}
 window.room.listen(s=>{
   const changed=s.roomId!==state.roomId
   const refresh=changed || state.revision!==s.revision
   const scrollEnd=changed || state.revision!==s.revision&&$('scroll').scrollHeight-$('scroll').scrollTop-$('scroll').clientHeight<80 || state.count!==s.count || state.busy!==s.busy
   if(changed || state.version!==s.version || state.focus?.token!==s.focus?.token) closeDrawer()
-  if(changed) {
-    $('filter').value='';$('filter').hidden=true
-    $('question').value=''
-  }
-  if(changed||s.lastSubmitted&&s.lastSubmitted!==state.lastSubmitted) {
-    recipient={}
-    $('picker').hidden=true
-  }
-  if(submitted && s.lastSubmitted===submitted.id) {
-    $('question').value=''
-    $('filter').value='';$('filter').hidden=true
+  const accepted=submitted&&s.lastSubmitted===submitted.id
+  if(changed||accepted){
+    if(changed||submitted?.draft===$('question').value){
+      $('question').value=''
+      recipient={}
+      $('picker').hidden=true
+    }
+    composer.clear(changed?null:submitted.materials)
     submitted=null
   }
   const before=state
   state=s
   paintControls(before)
   paintShell(before)
-  $('sourceMode').textContent=!s.codeEnabled?'源码已关闭':s.evidence.length?'已关联源码':'源码自动管理'
-  if(refresh) {
-    $('rooms').replaceChildren(...s.rooms.map(r=>new Option((r.title==='新讨论'?'新话题':r.title)+'  ·  '+r.count,r.id)))
-    $('rooms').value=s.roomId
-    void page(false,scrollEnd)
-  }
-  for(const id of ['rooms','new','options','inspect']) $(id).disabled=s.busy||s.importing
+  if(refresh)void page(false,scrollEnd)
+  $('options').disabled=s.importing
   $('quote').hidden=!s.replyTo
   $('quoted').textContent='↳ '+(s.replyTo?.question||'')
-  $('voice').checked=s.voice
-  $('usage').textContent=s.speaking?'正在播报，点击停止':s.usage?'上下文 '+Math.ceil(s.usage.ratio*100)+'% · '+s.count+' 轮':s.count+' 轮 · 本地保存'
-  $('usage').onclick=()=>{if(s.speaking) send('audio')}
   $('error').hidden=!s.error
   $('error').textContent=s.error||''
   updateSend()

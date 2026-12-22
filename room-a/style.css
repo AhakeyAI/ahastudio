@@ -5,11 +5,10 @@
 .toolbar strong{font-size:16px}
 .spark,.icon{font:16px -apple-system;background:#282a43;margin:0}
 .tag{background:#e4f7ef;color:#20765f;padding:3px 7px;border-radius:6px}
-select,#filter,#legacy{background:#f7f8fb;min-width:0;border:1px solid #e2e5ee;color:#363c54;border-radius:8px;font:13px -apple-system,"PingFang SC";padding:8px}
+select,#legacy{background:#f7f8fb;min-width:0;border:1px solid #e2e5ee;color:#363c54;border-radius:8px;font:13px -apple-system,"PingFang SC";padding:8px}
 select{flex:1;text-overflow:ellipsis}
 #options{letter-spacing:1px;padding:5px 8px;color:#596075;border:0}
 .link{padding:4px 3px;border:0;background:transparent;color:#365c51;font-size:12px}
-#new{font-size:13px}
 .scroll{flex:1;overflow:auto;padding:15px 17px;scrollbar-gutter:stable}
 #empty{padding:38px 10px;text-align:center}
 .icon{margin:0 auto 14px;width:45px;height:45px;color:#575bcd;background:#efefff;font:28px -apple-system;border-radius:13px}
@@ -41,7 +40,6 @@ label{font-size:13px;color:#575d70;gap:4px}
 input{accent-color:#5754d5}
 #ask{background:#5554d8;color:white;font-weight:600;padding:10px 17px;border:0}
 #ask:hover:enabled{background:#4342b6}
-.foot{margin-top:7px}
 #drawer{position:absolute;inset:0;background:white;display:flex;flex-direction:column;padding:16px 0;box-shadow:-5px 0 15px #23315a08}
 #drawer>.row{border-bottom:1px solid #eceef4;padding:0 16px 13px}
 #details{overflow:auto;padding:16px}
@@ -56,15 +54,13 @@ input{accent-color:#5754d5}
 #details .primary,#ask{color:white;background:#216c59;border:0}
 #details .primary{margin-top:16px;width:100%;padding:12px}
 #details .prompt{color:#a23d24}
-.link,summary,article .agent,#new{color:var(--deep)}
+.link,summary,article .agent{color:var(--deep)}
 #ask:hover:enabled{background:#215748}
 #image{border-radius:5px}
 #details label{margin:12px 0}
 #details label input{flex:none}
-#targetBar{margin:0 0 5px}
 #picker{padding-bottom:8px}
 #picker button{font-size:11px;padding:7px}
-#target{font-weight:600}
 .job{margin-top:12px}
 .job .agent{margin:6px 0 4px}
 .job p{margin:3px 0 7px}
@@ -113,6 +109,10 @@ header #tabs{-webkit-app-region:drag}
 #content{flex:1;min-height:0;display:flex}
 #stage{position:relative;min-width:0;flex:1;overflow:hidden;background:#f5f6f6}
 #surface{position:absolute;inset:0}
+body.emptyProject #stage{display:flex;align-items:center;justify-content:center;padding:24px}
+body.emptyProject #stage>#chat{position:relative;z-index:1;display:flex;width:min(760px,100%);height:min(780px,100%);min-height:420px;border:1px solid #e2e4e6;border-radius:16px;background:#fff;box-shadow:0 12px 36px #19293712;overflow:hidden}
+body.emptyProject #stage>#info{position:relative;z-index:1;display:flex;width:min(760px,100%);height:min(780px,100%);min-height:420px;border:1px solid #e2e4e6;border-radius:16px;background:#fff;overflow:hidden}
+body.emptyProject #stage>#drawer{inset:auto;width:min(760px,calc(100% - 48px));height:min(780px,calc(100% - 48px));min-height:420px;border:1px solid #e2e4e6;border-radius:16px;overflow:hidden}
 .sideButtons{gap:7px}
 #cancelSelection{display:flex;align-items:center;gap:6px;white-space:nowrap;background:#e9edff;color:#3a4cb2;padding:6px 10px;border:none;font-size:12px;flex:none}
 #cancelSelection .symbol{width:15px;height:15px}
@@ -127,11 +127,8 @@ aside{width:min(var(--panel),calc(100% - 384px));position:relative;min-width:322
 #avatars .person{padding:0;border:0;position:relative;border-radius:50%}
 #avatars .chosen{outline:2px solid #1e8369;outline-offset:1px}
 #avatars .working:after{content:"";position:absolute;right:-1px;bottom:-1px;background:#27a37f;border-radius:50%;width:7px;height:7px;border:1px solid white}
-#presence{margin-left:auto}
-#chat #rooms,#filter,#legacy{background:#f6f6f7;border:1px solid #e9e9ea;color:#393b3f}
+#legacy{background:#f6f6f7;border:1px solid #e9e9ea;color:#393b3f}
 #chat .scroll{flex:1;min-height:0}
-#chatDock{flex:none;height:70px;box-shadow:inset 0 1px var(--line)}
-#chatDock.withSelection{height:118px}
 #chat .composer{padding:0 15px 10px;border-top:0;max-height:50%;overflow:auto}
 .rosterLine{margin-bottom:5px}
 body.recording #partial{display:none}

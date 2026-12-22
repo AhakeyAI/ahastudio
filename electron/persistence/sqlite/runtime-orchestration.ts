@@ -1559,9 +1559,9 @@ export function orchestrationRepository(db: DatabaseSync) {
     listSharedComments({ workstreamId, docPath }: { workstreamId: string; docPath?: string }): SharedCommentRecord[] {
       const rows = docPath === undefined
         ? sql(`SELECT c.*, d.path AS doc_path FROM shared_space_comments c JOIN shared_space_docs d ON d.id=c.doc_id
-            WHERE c.workstream_id=? ORDER BY c.created_at, c.id`).all(workstreamId)
+            WHERE c.workstream_id=? ORDER BY c.created_at, c.rowid`).all(workstreamId)
         : sql(`SELECT c.*, d.path AS doc_path FROM shared_space_comments c JOIN shared_space_docs d ON d.id=c.doc_id
-            WHERE c.workstream_id=? AND d.path_key=? ORDER BY c.created_at, c.id`).all(workstreamId, docPath.toLowerCase());
+            WHERE c.workstream_id=? AND d.path_key=? ORDER BY c.created_at, c.rowid`).all(workstreamId, docPath.toLowerCase());
       return rows.map(commentRow);
     },
 

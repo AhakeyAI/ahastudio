@@ -8,6 +8,7 @@ import { connect } from './controller.mjs'
 import { sourceIndex } from './sources.mjs'
 import { SourceContextManager } from './source-context.mjs'
 import { ArtifactVersionManager,custom,baseKind,demoCopy } from './versions.mjs'
+import { readScene } from '../dist-electron/product-room/scene-adapter.js'
 
 const prefs={sandbox:true,contextIsolation:true,nodeIntegration:false}
 const run=process.env.ROOM_RUN
@@ -72,18 +73,64 @@ export class Surfaces {
     if(!current) throw Error('找不到当前产物')
     this.rows[kind]=[
       {...current,key:id,label:'当前版本 · '+id.slice(0,7)},
-      ...this.archive.points(kind).map(p=>({...p,label:'对比点 · '+date(p.time)})),
+      ...this.archive.points(kind).map(p=>({...p,scene:readScene(baseKind(kind),p.scene),label:'对比点 · '+date(p.time)})),
       ...versions.filter(v=>v.id!==id).map(v=>({...v,key:v.id,label:'历史版本 · '+date(v.time)+' · '+v.id.slice(0,7)}))
     ]
   }
+  empty(kind){
+    const files=new Map(),id='empty'
+    const index=sourceIndex('',files)
+    const panel={setBounds(){},getVisible:()=>false,setVisible(){},webContents:{isDestroyed:()=>true}}
+    const surface={kind,id,key:id,empty:true,files,index,manager:new SourceContextManager(index,id),panel,
+      path:null,isolated:false,state:{ready:true,mode:'operate',note:'未识别到有效产物，请从主对话开始。'},
+      async command(message){return message.op==='validate'?message.token==='unselected':null}}
+    this.active[kind]=surface
+    this.rows[kind]=[]
+    return surface
+  }
+  showPrepared(kind,versionId){
+    const surface=this.pool.get(identity(kind,versionId))
+    if(!surface?.state.ready)throw Error('产物尚未就绪')
+    this.active[kind]=surface
+    this.latest[kind]=versionId
+    this.refresh(kind)
+    this.layout(kind,this.rect)
+    return surface
+  }
+  releasePrepared(kind,versionId){
+    const surface=this.pool.get(identity(kind,versionId))
+    if(surface&&surface!==this.active[kind])this.drop(surface)
+  }
   async prepare(kind,row,native=false) {
     const serverKey=identity(kind,row.id)
+    let created=false
     if(!this.servers.has(serverKey)) {
       const v=this.archive.open(kind,row.id)
       const server=custom(kind)?await projectServer(kind,row.id):baseKind(kind)==='web'?await ticketServer(sourceIndex(v.path,v.files)):await archiveServer(kind,row.id)
       this.servers.set(serverKey,server)
+      created=true
     }
-    return this.create(kind,row,native)
+    try{return this.create(kind,row,native)}catch(error){
+      if(created){this.servers.get(serverKey)?.close?.();this.servers.delete(serverKey)}
+      throw error
+    }
+  }
+  async preloadVersion(kind,files){
+    if(this.closed)throw Error('产物视图已关闭')
+    const version=this.archive.capture(kind,files)
+    const key=identity(kind,version.id)
+    const prior=this.pool.get(key)
+    let surface
+    try{
+      surface=prior??await this.prepare(kind,{id:version.id,key:version.id})
+      if(this.closed)throw Error('产物视图已关闭')
+      await this.load(surface)
+      if(this.closed)throw Error('产物视图已关闭')
+    }catch(error){
+      if(surface&&!prior)this.drop(surface)
+      throw error
+    }
+    return version.id
   }
   create(kind,row,native=false) {
     const {id,key}=row
@@ -133,29 +180,17 @@ export class Surfaces {
     throw Error('无法打开此版本，已保留原画面')
   }
   async scene(s) {
-    const data=await s.panel.webContents.executeJavaScript('({x:scrollX,y:scrollY,quantity:Number(sessionStorage.getItem("quantity")),tab:[...document.querySelectorAll(".ncm-tabs [role=tab]")].findIndex(el=>el.getAttribute("aria-selected")==="true")})')
-    const f=s.state.focus
-    const target=f && !f.fileRange && {kind:f.kind,label:f.label,anchor:f.anchor,offset:f.offset,
-      items:f.items.map(({id,key,role})=>({id,key,role}))}
-    return {x:data.x,y:data.y,quantity:baseKind(s.kind)==='web'?data.quantity:undefined,tab:data.tab,target}
+    return s.command({op:'scene-read'})
   }
   async restore(s,scene) {
-    if(!scene) return
-    const wc=s.panel.webContents
-    if(baseKind(s.kind)==='web' && Number.isInteger(scene.quantity) && scene.quantity>0 && scene.quantity<=6) {
-      await wc.executeJavaScript('if(typeof change==="function" && typeof quantity==="number") change('+scene.quantity+'-quantity)')
-    }
-    if(s.isolated && [0,1].includes(scene.tab)) {
-      // Only open the known landing dialog in the capability-free preview.
-      await wc.executeJavaScript('document.querySelectorAll(".wl-actions .wl-action")['+scene.tab+']?.click()')
-      await sleep(260)
-    }
-    await wc.executeJavaScript('scrollTo('+(Number(scene.x)||0)+','+(Number(scene.y)||0)+')')
+    return scene ? s.command({op:'scene-restore',value:scene}) : null
   }
-  async switch(kind,key,files) {
+  async switch(kind,key,files,show=true) {
     const from=this.active[kind]
     if(key==='save') {
-      this.archive.savePoint(kind,from.id,await this.scene(from))
+      const scene=await this.scene(from)
+      if(!scene)throw Error('当前现场无法核验，未保存对比点，请稍后重试')
+      this.archive.savePoint(kind,from.id,scene)
       this.refresh(kind)
       from.state.note='对比点已保存 · 可从版本菜单打开'
       return
@@ -163,7 +198,7 @@ export class Surfaces {
     const latest=key==='latest'
     if(latest) {
       const version=this.archive.capture(kind,files??this.archive.workingFiles(kind))
-      key=kind==='desktop'&&version.id===process.env.ROOM_PREVIOUS_DESKTOP?startup.desktop:version.id
+      key=version.id
       if(key===from.key) {
         this.latest[kind]=key
         this.refresh(kind)
@@ -182,16 +217,14 @@ export class Surfaces {
       to.panel.setBounds(this.rect)
       await this.load(to)
       this.active[kind]=to
-      this.layout(kind,this.rect)
+      if(show)this.layout(kind,this.rect)
       if(fresh) {
         await sleep(120)
-        const scene=row.scene||await this.scene(from)
-        await this.restore(to,scene)
-        if(to.isolated) {
-          const failure=await to.panel.webContents.executeJavaScript('document.querySelector("#root h1")?.textContent==="Application Error" && document.querySelector("#root p")?.textContent')
-          if(failure) throw Error('此版本无法预览，已保留原画面。'+failure)
-        }
-        if(scene.target) await to.command({op:'recall',value:{...scene.target,buildId:to.id}})
+        const scene=await this.restore(to,Object.hasOwn(row,'scene')?row.scene:await this.scene(from))
+        if(to.isolated && await to.command({op:'failed'}))throw Error('此版本无法预览，已保留原画面')
+        if(!scene)to.state.note='已打开版本，未能核验原现场，请手动定位'
+        else if(scene.target)await to.command({op:'recall',value:{...scene.target,buildId:to.id}})
+        else if(scene.adapter==='generic')to.state.note='已恢复页面滚动位置，其他状态请手动定位'
       }
       if(latest) {
         this.latest[kind]=key
@@ -201,7 +234,7 @@ export class Surfaces {
     } catch(e) {
       this.active[kind]=from
       if(fresh) this.drop(to)
-      this.layout(kind,this.rect)
+      if(show)this.layout(kind,this.rect)
       throw e
     }
   }
@@ -216,6 +249,7 @@ export class Surfaces {
     }
   }
   close() {
+    this.closed=true
     for(const s of this.pool.values()) this.drop(s)
     for(const server of this.servers.values()) server.close?.()
   }

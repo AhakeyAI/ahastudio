@@ -1,30 +1,48 @@
 let recipient={}
+function mentionFor(m){return m&&m.handle!=='main'?'@'+m.name+' ':''}
+function messageBody(){
+  const text=$('question').value
+  const prefix=mentionFor(state.members?.find(m=>m.id===recipient.to))
+  if(state.members?.some(m=>text.trim()==='@'+m.name))return ''
+  return (prefix&&text.startsWith(prefix)?text.slice(prefix.length):text).trim()
+}
 function stopMain(){
-  return state.members?.[0]?.working&&!recipient.to&&!$('question').value.trim()
+  return state.members?.[0]?.working&&!recipient.to&&!messageBody()&&!composer.files.length
 }
 function choose(m,j,mode,quick=false){
   if(press)return
-  recipient=m?{to:m.id,...(j?{jobId:j.id,taskId:j.taskId,mode}:{})}:{}
+  const input=$('question')
+  let text=input.value
+  for(const member of state.members){
+    const prefix=mentionFor(member)
+    if(prefix&&(text.startsWith(prefix)||text===prefix.trim())){text=text.slice(prefix.length);break}
+  }
+  text=text.replace(/^\s*[@＠]\s*$/,'')
+  const prefix=mentionFor(m)
+  if(text.length+prefix.length>input.maxLength)return note('请先缩短输入，再点名。')
+  input.value=prefix+text
+  recipient=m&&(m.handle!=='main'||j)?{to:m.id,...(j?{jobId:j.id,taskId:j.taskId,mode}:{})}:{}
   $('picker').hidden=true
   closeDrawer()
   if(!quick&&side!=='chat')setSide('chat')
-  $('question').value=$('question').value.replace(/^\s*[@＠]\s*/,'')
   paintTeam(state)
   updateSend()
   paintFloats()
-  if(!quick)$('question').focus()
+  if(!quick){input.focus();input.setSelectionRange(input.value.length,input.value.length)}
 }
-function showPicker(){
-  $('picker').hidden=false
-  $('picker').replaceChildren(...state.members.map(m=>button(m.name+' · '+m.role,()=>choose(m),'person '+m.handle)))
+function syncMention(){
+  const text=$('question').value
+  const match=state.members.find(m=>m.handle!=='main'&&text.startsWith(mentionFor(m)))
+  const selected=state.members.find(m=>m.id===recipient.to)
+  if(match?.id!==recipient.to&&!(selected?.handle==='main'&&recipient.jobId&&!match)){
+    recipient=match?{to:match.id}:{}
+    paintTeam(state)
+    paintFloats()
+  }
+  $('picker').hidden=!/^[@＠]$/.test(text.trim())
+  if(!$('picker').hidden)$('picker').replaceChildren(...state.members.map(m=>button(m.name+' · '+m.role,()=>choose(m),'person '+m.handle)))
 }
-$('at').onclick=()=>{if($('picker').hidden)showPicker();else $('picker').hidden=true}
-$('question').addEventListener('input',()=>{
-  if(/^[@＠]$/.test($('question').value.trim()))showPicker()
-  else $('picker').hidden=true
-})
-$('target').onclick=()=>choose()
-$('presence').onclick=$('tasks').onclick=()=>showTeam()
+$('question').addEventListener('input',syncMention)
 function showTeam(focus){
   const root=drawer('成员与任务')
   root.dataset.members=focus||'all'
@@ -33,7 +51,7 @@ function showTeam(focus){
 function listTeam(root){
   const wanted=root.dataset.members
   const people=state.members.slice().sort((a,b)=>Number(b.id===wanted)-Number(a.id===wanted))
-  root.replaceChildren(node('p','本机 1 人 · 3 个只读 Agent。点头像直接提问，未点名由林夏回答。'))
+  root.replaceChildren(node('p','本机 1 人 · '+people.length+' 个只读 Agent。点头像直接提问，未点名由林夏回答。'))
   for(const m of people){
     const row=node('div',null,'row member')
     row.append(node('strong',m.name+' · '+m.role),node('div',null,'spacer'),button('@ 提问',()=>choose(m)))
@@ -51,25 +69,27 @@ function listTeam(root){
   }
 }
 function paintTeam(before){
-  const people=state.members, live=people.filter(m=>m.working)
-  $('avatars').replaceChildren(portrait('self'))
-  for(const m of people){
-    const b=button(m.name,()=>choose(m),'person '+m.handle+(m.working?' working':'')+(m.id===recipient.to?' chosen':''))
-    b.title='发给'+m.name+' · '+m.role+(m.task?' · '+m.task.receipt:'')
-    b.replaceChildren(portrait(m.handle))
-    $('avatars').append(b)
+  const people=state.members
+  const avatars=$('avatars')
+  const key=JSON.stringify([people.map(m=>[m.id,m.working,m.task?.receipt]),recipient.to])
+  if(avatars.dataset.key!==key){
+    avatars.dataset.key=key
+    avatars.replaceChildren()
+    for(const m of people){
+      const selected=m.id===recipient.to
+      const b=button('',()=>choose(selected?null:m),'person '+m.handle+(m.working?' working':'')+(selected?' chosen':''))
+      b.title=(m.handle==='main'?'默认发给':selected?'取消点名 ':'点名 ')+m.name+' · '+m.role+(m.task?' · '+m.task.receipt:'')
+      b.setAttribute('aria-label',b.title)
+      b.setAttribute('aria-pressed',String(selected))
+      b.append(portrait(m.handle))
+      avatars.append(b)
+    }
   }
-  $('presence').textContent=state.speaking?'停止播报':live.length?live.length+' 位处理中':'成员与任务'
-  $('presence').onclick=()=>state.speaking?send('audio'):showTeam()
-  $('tasks').textContent=live.length?'任务 ('+live.length+')':'任务'
-  const target=people.find(m=>m.id===recipient.to)
-  $('target').textContent=target?(recipient.mode==='queue'?'排队给':recipient.jobId?'调整':'发给')+target.name+' · '+target.role+' ×':'默认 · 林夏'
-  $('target').disabled=!target
-  $('target').title=target?'取消点名':''
+  $('muteChat').hidden=!state.speaking
   if(!$('drawer').hidden&&$('details').dataset.members&&before.revision!==state.revision)listTeam($('details'))
 }
 function taskMessage(extra){
-  const {to,mode,jobId,taskId,...base}=submitData()
+  const {to,mode,jobId,taskId,materials,...base}=submitData()
   send('ask',{...base,...extra})
 }
 function jobButtons(root,j,m){
@@ -87,17 +107,21 @@ function renderJob(article,t,j){
   const m=state.members.find(m=>m.id===j.memberId)
   const card=node('div',null,'job')
   const line=node('div',null,'row agent')
-  line.append(node('span',j.name,'person '+j.handle),node('b',j.role),node('small',j.taskId+' · R'+j.revision))
+  line.append(portrait(j.handle),node('b',j.name),node('small',j.role))
   card.append(line)
   if(t.transferredFrom)card.append(node('p','接续自 '+t.transferredFrom))
   if(t.continued)card.append(node('p','按排队要求继续'))
   if(j.question!==t.question)card.append(node('p',j.question))
   const receipt=node('div',(j.stale?'此前要求 · ':'')+j.receipt,'receipt')
-  card.append(receipt)
+  if(j.status!=='complete'||j.stale)card.append(receipt)
+  if(j.unknown&&m?.unknown)card.append(button('确认状态并解锁',()=>{
+    if(confirm(m.name+' 上次任务结果未知。请先核对历史和线程；确认后仅解锁新任务，不重发旧要求。'))send('acknowledge',m.id)
+  },'danger'))
   if(j.status==='pending'&&m?.working)jobButtons(card,j,m)
   if(j.error)card.append(node('p',j.error))
   if(j.answer){
-    card.append(node('div',j.answer,'answer'),button('重播',()=>send('audio',j.id)))
+    card.append(node('div',j.answer,'answer'))
+    if(t.jobs.length>1)card.append(button('重播',()=>send('audio',j.id)))
     if(j.sources?.length)card.append(detail('参考的成员回报',node('p',j.sources.map(s=>s.member+' · '+s.task+' · R'+s.revision).join('　'))))
     if(j.review?.answer)card.append(detail('独立核对 · '+j.review.taskId,node('p',j.review.answer)))
     if(j.handle==='main'&&j.assignments?.length&&!j.delegated&&!j.stale){

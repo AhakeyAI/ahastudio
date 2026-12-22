@@ -6,16 +6,19 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { RoomAgent, parseReply } from './agent.mjs'
+import { Catalog } from './catalog.mjs'
+import { ArtifactVersionManager } from './versions.mjs'
 import { History } from './history.mjs'
 import { plan } from './context.mjs'
 import { testPilot, trace } from './test-pilot.mjs'
 
-function fixture(t,launch=testPilot) {
+async function fixture(t,launch=testPilot) {
   trace.length=0
   const dir=mkdtempSync(join(tmpdir(),'aha-a2-test-'))
-  const history=new History(dir)
+  const catalog=await Catalog.open(join(dir,'products'),new ArtifactVersionManager(join(dir,'versions')))
+  const history=new History(dir,catalog.documents)
   const agent=new RoomAgent(join(dir,'agents'),launch)
-  t.after(async()=>{await agent.close();rmSync(dir,{recursive:true,force:true})})
+  t.after(async()=>{await agent.close();await catalog.close();rmSync(dir,{recursive:true,force:true})})
   const room=history.current('web')
   const focus={token:randomUUID(),buildId:'v1',label:'合计',image:'data:image/png;base64,dGVzdA==',
     items:[{id:'a',label:'合计',locations:[{file:'room-a/tickets.html',line:50}],classes:['total']}]}
@@ -33,7 +36,7 @@ function fixture(t,launch=testPilot) {
 }
 
 test('raw question, incremental focus, deduplication, pagination and crash recovery',async t=>{
-  const {dir,history,room,focus,send}=fixture(t)
+  const {dir,history,room,focus,send}=await fixture(t)
   const first=await send('怎么实现合计？')
   assert.equal(trace.at(-1).opts.prompt,first.question)
   assert.equal(first.stats.images,1)
@@ -45,7 +48,7 @@ test('raw question, incremental focus, deduplication, pagination and crash recov
   assert.equal(next.stats.images+next.stats.codeCount,0)
   assert.ok(next.stats.chars<=300)
   for(let i=0;i<32;i++) history.begin(room,{id:randomUUID(),focus,question:'测试'+i})
-  const restored=new History(dir)
+  const restored=new History(dir,history.documents)
   const r=restored.current('web')
   const page=restored.page(r)
   assert.equal(page.rows.length,30)
@@ -63,12 +66,12 @@ test('raw question, incremental focus, deduplication, pagination and crash recov
   assert.equal(restored.page(r).rows[0].image,null)
   assert.equal(readdirSync(history.media).length,0)
   restored.remove('web',room.id)
-  assert.notEqual(new History(dir).current('web').id,room.id)
+  assert.notEqual(new History(dir,history.documents).current('web').id,room.id)
 })
 
 test('native compaction and high-water rollover both restore context and pinned decisions',async t=>{
   let high=false
-  const {room,send}=fixture(t,options=>{
+  const {room,send}=await fixture(t,options=>{
     const pilot=testPilot(options)
     const normal=pilot.compactThread
     pilot.compactThread=async key=>{
@@ -97,7 +100,7 @@ test('native compaction and high-water rollover both restore context and pinned 
 })
 
 test('abort detaches late events, changing the build rotates the thread',async t=>{
-  const {room,focus,send}=fixture(t)
+  const {room,focus,send}=await fixture(t)
   const abort=new AbortController()
   const pending=send('延迟测试',abort.signal)
   await sleep(20)
@@ -116,7 +119,7 @@ test('abort detaches late events, changing the build rotates the thread',async t
 })
 
 test('resume failure recovers once before delivery, ambiguous submissions are never replayed',async t=>{
-  const {room,agent,send}=fixture(t,options=>{
+  const {room,agent,send}=await fixture(t,options=>{
     const pilot=testPilot(options)
     const open=pilot.open.bind(pilot)
     pilot.open=opts=>opts.resumeSessionId?Promise.reject(Error('thread not found')):open(opts)
@@ -136,8 +139,8 @@ test('resume failure recovers once before delivery, ambiguous submissions are ne
   assert.equal(room.session.threadId,undefined)
 })
 
-test('scoped tools, evidence IDs and local quote validation',t=>{
-  const {room,focus}=fixture(t)
+test('scoped tools, evidence IDs and local quote validation',async t=>{
+  const {room,focus}=await fixture(t)
   const off=plan(room,focus,'实现',null,false)
   assert.equal(off.entries.length,0)
   assert.equal(off.read('room_focus',{}).items[0].at,undefined)
@@ -158,17 +161,17 @@ test('scoped tools, evidence IDs and local quote validation',t=>{
 })
 
 test('old room import is scoped, idempotent and resumes via summary without replaying its JSON',async t=>{
-  const {history,send}=fixture(t)
+  const {history,send}=await fixture(t)
   const original={question:'原始问题',candidates:[{label:'合计'}],projectSources:[
     {id:'s',file:'room-a/tickets.html',line:1,code:'sample'}]}
   const thread={id:randomUUID(),cwd:'/tmp/aha-visual-abc',createdAt:100,turns:[{items:[
     {type:'userMessage',content:[{type:'text',text:JSON.stringify(original)+'\n\n[Attached image 1]'}]},
     {type:'agentMessage',text:JSON.stringify({answer:'回答',say:'语音',references:['s']})}
   ]}]}
-  assert.throws(()=>history.importLegacy('web',{...thread,cwd:'/tmp/another'}))
-  assert.throws(()=>history.importLegacy('desktop',thread))
-  const r=history.importLegacy('web',thread)
-  assert.equal(r.id,history.importLegacy('web',thread).id)
+  assert.throws(()=>history.importVisualThread('web',{...thread,cwd:'/tmp/another'}))
+  assert.throws(()=>history.importVisualThread('desktop',thread))
+  const r=history.importVisualThread('web',thread)
+  assert.equal(r.id,history.importVisualThread('web',thread).id)
   const page=history.page(r).rows
   assert.equal(page.length,1)
   assert.equal(page[0].image,null)
@@ -178,8 +181,8 @@ test('old room import is scoped, idempotent and resumes via summary without repl
   assert.doesNotMatch(trace.at(-1).opts.roomContext,/projectSources/)
 })
 
-test('sidebar concept, quantity follow-up and default workstream lookup',t=>{
-  const {history,focus}=fixture(t)
+test('sidebar concept, quantity follow-up and default workstream lookup',async t=>{
+  const {history,focus}=await fixture(t)
   const r=history.current('desktop')
   const project='src/components/workspace/WorkspaceSidebar.tsx'
   const streams='src/components/workstream/WorkstreamSidebarSwitcher.tsx'
@@ -206,7 +209,7 @@ test('sidebar concept, quantity follow-up and default workstream lookup',t=>{
 })
 
 test('automatic evidence uses the selected build, handles follow-ups and honors the product switch',async t=>{
-  const {room,focus,send}=fixture(t)
+  const {room,focus,send}=await fixture(t)
   const {SourceContextManager}=await import('./source-context.mjs')
   focus.hash='same-image'
   const a=await send('合计怎么计算')
@@ -233,9 +236,9 @@ test('automatic evidence uses the selected build, handles follow-ups and honors 
 })
 
 test('immutable versions persist, verify content and restore comparison points',async t=>{
-  const {dir}=fixture(t)
+  const {dir}=await fixture(t)
   const {ArtifactVersionManager}=await import('./versions.mjs')
-  const {writeFileSync}=await import('node:fs')
+  const {writeFileSync,unlinkSync}=await import('node:fs')
   const versions=new ArtifactVersionManager(dir)
   const make=text=>versions.capture('web',new Map([['room-a/tickets.html',Buffer.from(text)]]))
   const a=make('first')
@@ -249,6 +252,7 @@ test('immutable versions persist, verify content and restore comparison points',
   assert.equal(restarted.points('web')[0].scene.quantity,3)
   assert.equal(restarted.open('web',a.id).files.get('room-a/tickets.html').toString(),'first')
   assert.throws(()=>restarted.open('web','../invalid'))
+  unlinkSync(join(a.path,'room-a/tickets.html'))
   writeFileSync(join(a.path,'room-a/tickets.html'),'edited')
-  assert.throws(()=>restarted.open('web',a.id),/版本内容已变化/)
+  assert.throws(()=>restarted.open('web',a.id),/版本对象已变化|版本内容已变化/)
 })

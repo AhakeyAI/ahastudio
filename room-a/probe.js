@@ -1,5 +1,5 @@
 // Evaluated only in a private Chromium world. All coordinates are CSS pixels.
-(() => {
+((sensitiveText,privacyMessage) => {
   if (globalThis.ahaFocus) return
   const selector = '[data-aha-key],button,a[href],input,select,textarea,[role="button"],.wl-title,.wl-subtitle'
   const box = el => {
@@ -67,6 +67,55 @@
   const layer = document.createElement('div')
   layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none'
   const root = layer.attachShadow({mode:'closed'})
+  let revision=0
+  const mutations=new MutationObserver(changes=>{
+    if (changes.some(change=>change.target!==layer)) revision++
+  })
+  mutations.observe(document,{subtree:true,attributes:true,childList:true,characterData:true})
+  // Test overlap, including a sliver of an input or a child of display:contents.
+  // Opaque rendering surfaces cannot be inspected, so skip the entire capture.
+  const opaque='[data-sensitive],[data-private],input[type=password],iframe,frame,object,embed,canvas,video,img,image'
+  const editable='input:not([type=button],[type=checkbox],[type=radio],[type=range],[type=submit],[type=reset]),textarea,select'
+  function sensitive(el) {
+    if(el.matches(opaque) || el.isContentEditable || el.shadowRoot || el.localName.includes('-') ||
+        (el.matches(editable) && el.value)) return true
+    const attrs=['id','name','type','placeholder','autocomplete','aria-label','data-aha-key','alt','class','title']
+    if(attrs.some(attr=>sensitiveText(el.getAttribute(attr)||'')))return true
+    for(const node of el.childNodes) {
+      if(node.nodeType===3 && sensitiveText(node.textContent)) return true
+    }
+    return false
+  }
+  function safeRegion(r,items=[]) {
+    try {
+      if(!document.body || !r || r.width<=0 || r.height<=0 || !Number.isFinite(r.x+r.y+r.width+r.height))return false
+      const intersects=b=>b.width>0 && b.height>0 && b.x<r.x+r.width+1 && b.x+b.width>r.x-1 &&
+        b.y<r.y+r.height+1 && b.y+b.height>r.y-1
+      const selected=items.map(i=>find(i.key))
+      if(selected.some(el=>!el))return false
+      const elements=document.querySelectorAll('html,body,body *')
+      if(elements.length>20000)return false
+      const tainted=new WeakSet()
+      for(const el of elements){
+        if(el===layer || el.matches('script,style,template,noscript'))continue
+        const unsafe=tainted.has(el.parentElement) || sensitive(el)
+        if(unsafe) {
+          tainted.add(el)
+          // A label can include descendants outside the crop, including hidden text.
+          if(selected.some(parent=>parent.contains(el)))return false
+        }
+        if(!intersects(box(el)))continue
+        if(unsafe)return false
+        const style=getComputedStyle(el)
+        if(/url\(/i.test(style.backgroundImage))return false
+        for(const pseudo of ['::before','::after']){
+          const content=getComputedStyle(el,pseudo).content
+          if(content && content!=='none' && content!=='normal' && content!=='""')return false
+        }
+      }
+      return true
+    } catch { return false }
+  }
   const mark = document.createElement('div')
   mark.style.cssText = 'position:absolute;border-radius:7px;pointer-events:none'
   const badge=document.createElement('span')
@@ -90,10 +139,13 @@
     const b=box(el), x=b.x+b.width/2, y=b.y+b.height/2
     const covered=x>=0 && y>=0 && x<innerWidth && y<innerHeight && !el.contains(document.elementFromPoint(x,y))
     return [el.innerText,el.getAttribute('aria-selected'),el.getAttribute('aria-checked'),
-      el.getAttribute('aria-expanded'),el.checked,el.disabled,el.value,el.currentSrc,covered]
+      el.getAttribute('aria-expanded'),el.checked,el.disabled,covered]
   })
   let snapshot
-  const unchanged = () => focus && JSON.stringify(content(focus)) === snapshot
+  const unchanged = () => {
+    const current=focus && locate(focus)
+    return !!current && safeRegion(current.r,focus.items) && JSON.stringify(content(focus))===snapshot
+  }
   function locate(f, id) {
     const selected = id && id !== 'selection' ? f.items.find(i => i.id === id) : null
     if (id && id !== 'selection' && !selected) return
@@ -129,6 +181,7 @@
   function pick(p) {
     const r=rectangle(start,p)
     if (r.width < 10 || r.height < 10) return {error:'请拖出一个更大的选区'}
+    if (!safeRegion(r)) return {error:privacyMessage}
     const targets=regionTargets(r)
     const anchor=targets[0]
     if(!anchor) return {error:'请在产品画面内重新选取'}
@@ -138,6 +191,7 @@
       return {id:'t'+i,key:key(el),label:name(el),path:path(el),role:el.getAttribute('role')||el.tagName,classes:[...el.classList].slice(0,8),
         selected:el.getAttribute('aria-selected'),x:Math.round(rect.x-r.x),y:Math.round(rect.y-r.y)}
     })
+    if (!safeRegion(r,items)) return {error:privacyMessage}
     return {kind:mode, label:items.slice(0,5).map(i=>i.label).join(' · ')+(items.length>5?' …':''), items,
       anchor:key(anchor), offset:{...r, x:r.x-b.x, y:r.y-b.y}, r}
   }
@@ -149,6 +203,7 @@
   }
   function finish(value) {
     result = value
+    if(value.error) {focus=null;snapshot=undefined}
     if (value.items) { focus = value; snapshot = JSON.stringify(content(focus)) }
     setMode('operate')
   }
@@ -161,7 +216,7 @@
     if (e.type === 'pointermove' && start)draw(rectangle(start,point(e)))
     if (e.type === 'pointerup' && start && e.button===0) {
       guardUntil = performance.now()+350
-      finish(pick(point(e)))
+      try { finish(pick(point(e))) } catch { finish({error:privacyMessage}) }
     }
   }
   for (const type of ['pointerdown','mousedown','pointermove','mousemove','pointerup','mouseup','click','auxclick','dblclick','dragstart','contextmenu'])
@@ -174,18 +229,24 @@
   },true)
   globalThis.ahaFocus = (op,data) => {
     if (op === 'ready') return document.querySelector('meta[name="aha-run"]')?.content === data.run &&
-      (data.project ? !!document.body?.children.length && !document.querySelector('#root:empty,#app:empty') :
+      (data.project ? !!(document.body?.children.length||document.body?.innerText.trim()) && !document.querySelector('#root:empty,#app:empty') :
         !!document.querySelector(data.web ? '#tickets' : '#root > *')?.getClientRects().length)
     if (op === 'mode') { result=null; setMode(data); return true }
-    if (op === 'poll') { const value=result; result=null; return value }
-    if (op === 'clear') { focus=null; setMode('operate'); return true }
+    if (op === 'poll') {
+      const value=result
+      result=null
+      if(value?.items && !unchanged()){focus=null;snapshot=undefined;return {error:privacyMessage}}
+      return value??null
+    }
+    if (op === 'failed') return document.querySelector('#root h1')?.textContent==='Application Error'
+    if (op === 'clear') { result=null;focus=null;snapshot=undefined;setMode('operate');return true }
     if (op === 'resolve') {
       const current=locate(data)
       if(!current) return null
       const r=current.r
       if(r.y<0 || r.y+r.height>innerHeight) current.el.scrollIntoView({block:'center',behavior:'instant'})
       const updated=locate(data)
-      if(!updated) return null
+      if(!updated || !safeRegion(updated.r,data.items)) return null
       const items=[]
       for(const item of data.items) {
         const el=find(item.key)
@@ -197,25 +258,23 @@
         items.push({...item,path:path(el),x:Math.round(b.x-updated.r.x),y:Math.round(b.y-updated.r.y),
           selected:el.getAttribute('aria-selected'),label:name(el),classes:[...el.classList].slice(0,8)})
       }
-      focus={...data,items,r:updated.r}
+      const label=items.slice(0,5).map(i=>i.label).join(' · ')+(items.length>5?' …':'')
+      focus={...data,items,label,r:updated.r}
       snapshot=JSON.stringify(content(focus))
       return focus
-    }
-    if (op === 'restore') {
-      focus=data
-      snapshot=JSON.stringify(content(focus))
-      return highlight(focus,'selection',false)
     }
     if (op === 'valid') return unchanged()
     if (op === 'highlight') return unchanged() && highlight(focus,data.id,data.agent,data.name)
     if (op === 'measure') {
-      clear()
-      const current = focus && locate(focus)
-      if (!current) return null
-      const r=current.r
-      return { r, visible:r.x>=-1 && r.y>=-1 && r.x+r.width<=innerWidth+1 && r.y+r.height<=innerHeight+1 }
+      const viewport={width:innerWidth,height:innerHeight}
+      const full=data==='viewport'
+      if(!full)clear()
+      const r=full?{x:0,y:0,...viewport}:focus && locate(focus)?.r
+      if (!r) return null
+      const visible=r.x>=0 && r.y>=0 && r.x+r.width<=innerWidth && r.y+r.height<=innerHeight
+      return {r,viewport,visible,revision,safe:visible && (full?safeRegion(r):unchanged())}
     }
     if (op === 'scroll') return {left:scrollX,top:scrollY}
     if (op === 'scrollTo') { window.scrollTo(data); return true }
   }
-})()
+})

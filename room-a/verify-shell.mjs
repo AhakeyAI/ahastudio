@@ -12,7 +12,15 @@ async function wait(fn,message) {
 }
 export async function verifyShell({surfaces,floats,win,current,activate,input,room}){
   const ui=code=>win.webContents.executeJavaScript(code)
-  const snap=async(wc,name)=>writeFileSync(join(import.meta.dirname,'../.room-a/shell-'+name+'.png'),(await wc.capturePage()).resize({scaleFactor:1,width:wc===win.webContents?win.getContentBounds().width:undefined}).toPNG())
+  const capture=async wc=>{
+    let error
+    for(let n=0;n<30;n++){
+      try{const shot=await wc.capturePage();if(!shot.isEmpty())return shot}catch(e){error=e}
+      await sleep(100)
+    }
+    throw error??Error('显示面尚不可抓帧')
+  }
+  const snap=async(wc,name)=>writeFileSync(join(process.env.ROOM_QA_DIR,'shell-'+name+'.png'),(await capture(wc)).resize({scaleFactor:1,width:wc===win.webContents?win.getContentBounds().width:undefined}).toPNG())
   await wait(()=>floats.dock.getVisible(),'overlay initial visibility')
   const dock=floats.dock.webContents,web=surfaces.active.web
   await sleep(220)
@@ -22,8 +30,8 @@ export async function verifyShell({surfaces,floats,win,current,activate,input,ro
   assert.ok(full.height>win.getContentSize()[1]*.9)
   assert.ok(await ui("!$('point')&&!$('operate')&&!side"))
   for(const [wc,name] of [[win.webContents,'main'],[dock,'dock']]){
-    const shot=await wc.capturePage()
-    writeFileSync(join(import.meta.dirname,'../.room-a/shell-'+name+'.png'),shot.toPNG())
+    const shot=await capture(wc)
+    writeFileSync(join(process.env.ROOM_QA_DIR,'shell-'+name+'.png'),shot.toPNG())
   }
   const ctl=code=>dock.executeJavaScript(code)
   assert.ok(await ui("!$('newDiscussion')&&document.querySelectorAll('.newDiscussion').length===2&&!$('settings').textContent"))
@@ -50,9 +58,16 @@ export async function verifyShell({surfaces,floats,win,current,activate,input,ro
   await mouse(dock,'.design')
   await mouse(dock,'#latest')
   await wait(()=>ui("side==='chat'"),'conversation sidebar')
-  assert.ok(floats.dock.getVisible()&&web.panel.getBounds().width<full.width)
-  assert.ok(await ctl("document.body.classList.contains('chat')&&$('card').hidden&&!$('area').disabled"))
-  assert.ok(floats.dock.getBounds().x>=web.panel.getBounds().x+web.panel.getBounds().width)
+  assert.ok(!floats.dock.getVisible()&&web.panel.getBounds().width<full.width)
+  assert.ok(await ui("!$('new')&&!$('search')&&!$('rooms')&&!$('presence')&&!$('tasks')&&document.querySelector('#chat strong').textContent==='讨论室'"))
+  assert.ok(await ui("['approval','attach','chatVersion','chatArea','chatMic','ask'].every(id=>$('inputBox').contains($(id)))"))
+  await ui("$('question').value='检查布局';document.querySelector('#avatars .design').click()")
+  assert.equal(await ui("$('question').value"),'@阿澈 检查布局')
+  await ui("document.querySelector('#avatars .dev').click()")
+  assert.equal(await ui("$('question').value"),'@小屿 检查布局')
+  await ui("document.querySelector('#avatars .main').click()")
+  assert.equal(await ui("$('question').value"),'检查布局')
+  await ui("$('question').value='';updateSend()")
   await snap(win.webContents,'chat')
   await mouse(win.webContents,'#infoToggle')
   await wait(()=>ui("side==='info'&&$('chat').hidden&&document.querySelector('#library .pf-leaf')!==null"),'library')
@@ -68,11 +83,11 @@ export async function verifyShell({surfaces,floats,win,current,activate,input,ro
   const panelTool=()=>panel()?.executeJavaScript("document.querySelector('#root [data-tool]')?.dataset.tool")
   await wait(async()=>await panelTool()==='tasks','original task panel')
   await mouse(win.webContents,'#addTool')
-  assert.deepEqual(await ui("[...$('toolLauncher').children].map(b=>b.dataset.tool)"),['agents','tasks','graph','board','docs','changes','files','worktrees'])
+  assert.deepEqual(await ui("[...$('toolLauncher').children].map(b=>b.dataset.tool)"),['agents','tasks','graph','board','docs','memory','changes','files','worktrees'])
   assert.deepEqual(await ui("[...document.querySelectorAll('.toolItem:disabled')].map(b=>b.dataset.tool)"),['changes','worktrees'])
   assert.equal(await ui("document.querySelectorAll('.toolOpen').length"),3)
   await snap(win.webContents,'tools')
-  for(const tool of ['agents','graph','board','docs']){
+  for(const tool of ['agents','graph','memory','board','docs']){
     await ui("document.querySelector('.toolItem[data-tool="+tool+"]').click()")
     await wait(async()=>await panelTool()===tool,tool+' panel')
     if(tool==='agents')await snap(win.webContents,'agents')
@@ -93,7 +108,7 @@ export async function verifyShell({surfaces,floats,win,current,activate,input,ro
   await mouse(win.webContents,'#settings')
   await wait(()=>getSettingsWindow()?.webContents&&!getSettingsWindow().webContents.isLoading(),'settings load')
   const prefs=getSettingsWindow().webContents
-  await wait(()=>prefs.executeJavaScript("document.querySelectorAll('.settings-nav button').length===4"),'settings sections')
+  await wait(()=>prefs.executeJavaScript("document.querySelectorAll('.settings-nav button').length===5"),'settings sections')
   await snap(prefs,'prefs')
   await mouse(prefs,'.settings-icon-button')
   await wait(async()=>await ui("!state.settingsOpen&&getActiveFile()==='room-a/tickets.html'")&&floats.dock.getVisible(),'return to file')
@@ -114,8 +129,8 @@ export async function verifyShell({surfaces,floats,win,current,activate,input,ro
   assert.ok(await ctl("!$('selection').hidden&&$('chosenLabel').textContent.includes('合计')"))
   await snap(dock,'selected')
   await mouse(dock,'#latest')
-  await wait(()=>ctl("document.body.classList.contains('chat')&&!$('selection').hidden"),'selected in chat')
-  await mouse(dock,'#area')
+  await wait(()=>ui("side==='chat'&&!$('chatSelection').hidden"),'selected in chat')
+  await mouse(win.webContents,'#chatArea')
   await wait(()=>!floats.dock.getVisible()&&current().mode==='area','select from chat')
   await mouse(win.webContents,'#cancelSelection')
   await wait(()=>ui("side==='chat'"),'restore after cancel')
@@ -134,8 +149,10 @@ async function checkFile({win,ui,ctl,room,input,current,dock,snap}){
   const original=room().id
   await input('new')
   await input('voice',false)
-  await wait(()=>ui("!state.importing&&getActiveFile()==='room-a/tickets.html'"),'file ready')
+  await wait(()=>ui("!state.importing&&state.ready&&state.roomId!=="+JSON.stringify(original)+"&&getActiveFile()==='room-a/tickets.html'&&document.querySelectorAll('.pf-line').length>7"),'file ready')
+  await wait(()=>ctl("!$('area').disabled"),'file selection enabled')
   await mouse(dock,'#area')
+
   await wait(()=>ui("fileSelecting"),'file drag mode')
   const [a,b]=await ui("[4,7].map(line=>{const r=document.querySelector('.pf-line[data-line=\\\"'+line+'\\\"]').getBoundingClientRect();return {x:Math.round(r.left+80),y:Math.round(r.y+r.height/2)}})")
   host.focus()
@@ -161,8 +178,7 @@ async function checkFile({win,ui,ctl,room,input,current,dock,snap}){
   await wait(()=>ui("!!document.querySelector('#messages .answer')"),'file message')
   await sleep(200)
   await snap(host,'code-chat')
-  await snap(dock,'chat-actions')
-  await mouse(dock,'#dismissFocus')
+  await mouse(host,'#chatClear')
   await wait(()=>!current().focus,'clear file')
   await ui('homeTab()')
   await input('recall',turn.id)

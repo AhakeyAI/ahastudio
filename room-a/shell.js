@@ -40,6 +40,7 @@ function setFileMode(value){
   paintFloats()
 }
 function setSide(next){
+  if(state.emptyProject&&next==='')next='chat'
   if(!state.active||state.mode==='area'||fileSelecting)return
   closeDrawer()
   if(side==='info'&&next!=='info')infoPanel.hide()
@@ -47,7 +48,7 @@ function setSide(next){
   document.body.dataset.side=side
   $('chat').hidden=side!=='chat'
   $('info').hidden=side!=='info'
-  document.querySelector('aside').hidden=!side
+  document.querySelector('aside').hidden=state.emptyProject||!side
   for(const id of ['chat','info'])$(id+'Toggle').setAttribute('aria-pressed',String(id===side))
   if(side==='chat')requestAnimationFrame(()=>{$('scroll').scrollTop=$('scroll').scrollHeight})
   if(side==='info'){paintInfo();paintFiles(state)}
@@ -59,6 +60,13 @@ function paintInfo(){
   const info=$('projectInfo')
   info.replaceChildren(node('small',g.name),node('strong',state.product))
   info.title=state.origin||state.workspace
+  if(state.bindingUnavailable){
+    const warning=node('p','绑定目录不可用；历史快照仍可只读回看。','prompt')
+    const relocate=button('重定位文件夹',async()=>{
+      try{await ipc('relocate-folder')}catch(e){feedback(info,e.message)}
+    })
+    info.append(warning,relocate)
+  }
   infoPanel.paint()
   const devices=$('devices')
   devices.replaceChildren()
@@ -76,16 +84,13 @@ function paintInfo(){
 function paintFloats(){
   if(!state.active)return
   const chat=side==='chat'
-  const slot=$('chatDock')
-  slot.classList.toggle('withSelection',!!state.focus)
-  const box=slot.getBoundingClientRect()
+  composer.paint(chat)
   const members=state.members.map(({id,name,handle,working,role})=>({id,name,handle,working,role}))
   const target=members.find(m=>m.id===recipient.to)
   document.body.classList.toggle('recording',!!press)
   window.room.paint({
     product:state.active,chat,
-    slot:{x:Math.round(box.x),y:Math.round(box.y),width:Math.round(box.width),height:Math.round(box.height)},
-    hidden:$('creation').open||state.mode==='area'||fileSelecting||capturing||state.importing||state.settingsOpen||(chat&&!$('drawer').hidden),
+    hidden:chat||$('creation').open||state.mode==='area'||fileSelecting||capturing||state.importing||state.settingsOpen,
     selection:state.focus?{label:state.focus.label,image:state.focus.image,fileRange:state.focus.fileRange}:null,
     dock:{mini:!chat&&!press&&minimized.has(state.active),ready:state.ready&&state.mode==='operate',busy:state.busy,importing:state.importing,
       versions:state.versions,version:state.version,enabled:!!state.asr?.enabled,recording:!!press,
@@ -128,6 +133,21 @@ async function selectFileLines({file,start,end,rect}){
   }
 }
 function paintShell(before){
+  const chat=$('chat'),info=$('info'),drawerPanel=$('drawer'),aside=document.querySelector('aside'),stage=$('stage')
+  if(state.emptyProject){
+    for(const panel of [chat,info,drawerPanel])if(panel.parentElement!==stage)stage.append(panel)
+    if(before.active!==state.active||!before.emptyProject)side=document.body.dataset.side='chat'
+    chat.hidden=side!=='chat'
+    info.hidden=side!=='info'
+    aside.hidden=true
+  }else if(chat.parentElement!==aside||info.parentElement!==aside||drawerPanel.parentElement!==aside){
+    aside.append(info,chat,drawerPanel)
+    side=document.body.dataset.side='chat'
+    aside.hidden=false
+    chat.hidden=false
+    info.hidden=true
+  }
+  document.body.classList.toggle('emptyProject',!!state.emptyProject)
   const area=state.mode==='area'
   if(area&&side){
     if(side==='info')infoPanel.hide()
@@ -157,7 +177,7 @@ window.room.onRange(({token,agent})=>{
   if(!range||token!==state.focus.token||fileSelecting||state.importing)return
   if(!agent||getActiveFile()===range.file)void focusFileLines(range,agent)
 })
-window.room.onFloat((op,value,product)=>{
+function productAction(op,value,product){
   if($('creation').open||product&&product!==state.active)return
   if(op==='cancel')return cancelVoice()
   if(op==='release')return release(value)
@@ -171,6 +191,7 @@ window.room.onFloat((op,value,product)=>{
   if(op==='start')return startVoice(value)
   if(op==='setup')return setup()
   if(op==='area'){
+    if(state.emptyProject)return
     if(fileMode&&!state.codeEnabled){
       $('options').click()
       $('details').prepend(node('p','讨论代码行需要发送所选源码和截图。请先开启「自动关联源码」。','prompt'))
@@ -194,7 +215,6 @@ window.room.onFloat((op,value,product)=>{
     else minimized.delete(state.active)
     paintFloats()
   }
-})
+}
+window.room.onFloat(productAction)
 new ResizeObserver(bounds).observe($('surface'))
-new ResizeObserver(paintFloats).observe($('chatDock'))
-new ResizeObserver(paintFloats).observe($('chat').querySelector('.composer'))

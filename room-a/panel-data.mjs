@@ -20,8 +20,13 @@ function checked(result){
 }
 async function gitPanel(product,surface,v){
   const cwd=product.folder
-  if(v.tool==='worktrees')return checked(await listGitWorktrees(cwd))
+  if(v.tool==='worktrees'){
+    const result=checked(await listGitWorktrees(cwd))
+    if(!result.isGitRepo||!result.worktrees.some(w=>w.path===cwd))throw Error('仓库已切换，请重新打开工作树')
+    return result
+  }
   const status=checked(await getGitStatus(cwd))
+  if(!status.isGitRepo||status.rootPath!==cwd)throw Error('仓库已切换，请重新打开变更')
   // Only offer paths included by the product import filter. Git data is
   // always labelled as the original working directory, not the build.
   const approved=new Set(fileContent(surface,'files',v).files)
@@ -60,32 +65,57 @@ async function documentContent(space,ws,path){
   if(doc.mime.startsWith('image/'))return {ok:true,doc,dataUrl:'data:'+doc.mime+';base64,'+content.toString('base64')}
   return {ok:true,doc}
 }
-export function createPanelReader({catalog,history,surfaces}){
-  const space=new LocalSharedSpaceProvider({workstreamsRoot:()=>join(catalog.folder,'coordination')})
-  return async function readPanel(v){
-    const active=catalog.db.active
-    const surface=surfaces.active[active],room=history.current(active)
-    if(!surface||v?.active!==active||surface.key!==v.version||room.id!==v.roomId)throw Error('请重新打开当前讨论室的关联信息')
-    const p=catalog.product(active),ws=p.ws
+export function createPanelReader({catalog,history,surfaces,projectMemory}){
+  const {store,tasks}=catalog
+  const space=new LocalSharedSpaceProvider({
+    db:store.db,workstreamsRoot:()=>join(catalog.folder,'coordination'),
+    flush:()=>store.flushDurable(),settleForRead:()=>store.settleForRead(),
+    // Reading a changed file must not register an edit from the preview.
+    assertWritable:()=>{throw Error('讨论室的关联信息只读')}
+  })
+  async function read(v,p,surface,room){
+    const ws=p.ws
     const gitAvailable=await repository(p)
     if(gitTools.has(v.tool)){
       if(!gitAvailable)return {gitAvailable}
       return {gitAvailable,...await gitPanel(p,surface,v)}
     }
+    if(v.tool==='memory'){
+      const facts=gitAvailable&&projectMemory?await projectMemory(p.folder):[]
+      const pinned=room.turns.filter(t=>t.pin&&t.status==='complete'&&!t.stale&&!t.jobs?.some(j=>j.unknown||j.stale))
+        .slice(-50).reverse().map(t=>({id:t.id,question:t.question,answer:t.answer?.slice(0,500),build:t.buildId?.slice(0,7)}))
+      return {gitAvailable,facts,pinned}
+    }
     if(v.tool==='files')return {gitAvailable}
     if(!dataTools.has(v.tool))throw Error('未知的关联信息')
     if(v.tool==='docs'&&v.path!=null)return documentContent(space,ws,v.path)
-    const {store,tasks}=catalog
+    await store.settleForRead()
     const data={gitAvailable,workstream:store.getWorkstream(ws),tasks:tasks.listTasks(ws),
       agents:store.listAgents(ws).map(({outcomeInspection,providerSessionId,...a})=>({
         ...a,pendingPermissions:[],hasOutcomeInspection:!!outcomeInspection
       }))}
     if(v.tool==='tasks')data.unreadableTasks=tasks.listUnreadable(ws)
-    if(v.tool==='board'||v.tool==='graph')data.events=boardFeed(ws,room,store.listBoardEvents(ws,{limit:200}))
+    if(v.tool==='board'||v.tool==='graph'){
+      const page=await store.boardPage(ws,{limit:200})
+      data.events=boardFeed(ws,room,page.events)
+    }
     if(v.tool==='docs'){
       data.docs=await space.listDocs(ws)
       data.comments=await space.listComments(ws)
     }
+    return data
+  }
+  return async function readPanel(v){
+    const active=catalog.db.active
+    const surface=surfaces.active[active],room=history.current(active)
+    function checkScope(){
+      if(!surface||!room||v?.active!==active||surface.key!==v.version||room.id!==v.roomId||
+        catalog.db.active!==active||surfaces.active[active]!==surface||history.current(active)!==room)
+        throw Error('请重新打开当前讨论室的关联信息')
+    }
+    checkScope()
+    const data=await read(v,catalog.product(active),surface,room)
+    checkScope()
     return data
   }
 }
