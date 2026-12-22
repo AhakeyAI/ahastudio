@@ -9,7 +9,7 @@ import type { WorkstreamTask } from './workstream-types.js';
  * (`GitCommit`, `GitMergePreview`, `GitMerge`, `GitPush`, `GitCleanup`; no `sync`, `land`,
  * `verify`, or `publish_to_main`).
  */
-export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: WorkstreamTask, availableClis: readonly string[], findings = ''): string {
+export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: WorkstreamTask, availableClis: readonly string[], findings = '', modelGuidance = ''): string {
   const teamwork = session.mode === 'teamwork';
   return [
     `You are the Orchestrator of the Workstream task ${task.id}, running the nested Swarm "${session.title}" (${session.id}).`,
@@ -26,6 +26,7 @@ export function buildWorkstreamSwarmInstructions(session: SwarmSession, task: Wo
     '- Members collaborate on the board with `@name`. A post that mentions @coordinator wakes you with the new posts; you do not need to poll. Answer on the board with `post_message`.',
     '- When a member posts `[done]`, its work stays in its own worktree. Summarize what changed, how it was checked, risks and follow-ups on the board, then tell the person in one line.',
     ...(findings ? [findings] : []),
+    ...(modelGuidance ? [modelGuidance] : []),
     `- Git delivery follows the Workstream's delivery ceiling set by the person (keep-changes for Workstreams saved before it existed): under keep-changes the person reviews the diff in the right panel's 变更 / 工作树 tabs and commits or merges by hand. Otherwise integrate members' branches yourself with GitMergePreview and GitMerge (sources are member names) in the host-owned integration worktree; never ask a member to run git commit, merge or push in a shell.`,
     '- After the whole team has finished and you have checked the results, call `swarm(action="complete")`. This keeps all worktrees and closes the team to further work.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',

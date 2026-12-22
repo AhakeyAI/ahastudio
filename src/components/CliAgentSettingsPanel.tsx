@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { OrchestrationSettings, OrchestrationSettingsPatch } from '../types';
+import { AgentModelDefaultsPanel } from './AgentModelDefaultsPanel';
 import { AgentHooksPanel } from './AgentHooksPanel';
 import { LocalToolsPage } from './LocalToolsPage';
 import { SwarmSettingsPanel } from './SwarmSettingsPanel';
@@ -79,7 +80,10 @@ function CollaborationSettings() {
         </div>
       )}
       {orchApi ? (
-        <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+        <>
+          <AgentModelDefaultsPanel settings={orchSettings} onSave={persistOrchestrationPatch} />
+          <SwarmSettingsPanel settings={orchSettings} saving={orchSaving} onSave={persistOrchestrationPatch} />
+        </>
       ) : (
         <section className="settings-card">
           <p className="settings-muted">当前环境暂不支持修改协作与调度设置。</p>

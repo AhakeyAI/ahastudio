@@ -5,6 +5,7 @@ import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
+import { AGENT_MODEL_ROLES, type AgentModelRole } from '../agent-runtime/model-settings.js';
 import type { IpcContext } from './context.js';
 import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
 import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
@@ -28,7 +29,7 @@ const askAnswers = z.record(
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
-  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc',
+  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -320,6 +321,31 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('rollover-orchestrator', z.object({ workstreamId, mode: z.enum(['compact', 'rollover']) }).strict(), async (input) => {
     writable(input.workstreamId);
     return service.rolloverOrchestrator(input.workstreamId, input.mode);
+  });
+  // The model settings of one Workstream: reads and writes never touch another Workstream or the global defaults.
+  const agentModels = (id: string) => {
+    const models = service.agentModels;
+    const role = (name: AgentModelRole) => models?.effective(id, name) ?? { setting: null, source: 'none' as const, followsTask: false };
+    return {
+      agentModels: {
+        override: models?.override(id) ?? {},
+        global: models?.global() ?? {},
+        effective: { coordinator: role('coordinator'), task: role('task'), swarm: role('swarm') },
+        orchestrator: { cliId: service.orchestratorCli(id), sessionId: host.orchestratorSessionId(id) },
+      },
+    };
+  };
+  secure('agent-models', z.object({ workstreamId }).strict(), (input) => agentModels(input.workstreamId));
+  secure('set-agent-model', z.object({
+    workstreamId, role: z.enum(AGENT_MODEL_ROLES),
+    setting: z.object({
+      cliId: z.string().max(32).nullable(), model: z.string().max(200).nullable(), effort: z.string().max(64).nullable(),
+      mode: z.enum(['fixed', 'default']), follow: z.literal('task').optional(),
+    }).strict().nullable(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    await service.setAgentModel(input.workstreamId, input.role, input.setting);
+    return agentModels(input.workstreamId);
   });
   secure('acknowledge-unknown-outcome', z.object({ workstreamId, agentId }).strict(), (input) => ({
     agent: service.acknowledgeUnknownOutcomeByPerson(input.workstreamId, input.agentId),

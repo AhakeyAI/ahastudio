@@ -1,0 +1,30 @@
+.ams-section { display: flex; flex-direction: column; gap: 8px; }
+.ams-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ams-section-head h3 { margin: 0; color: var(--ink-strong); font-size: var(--fs-dense); font-weight: 600; }
+.ams-section > p { margin: 0; color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.5; }
+
+.ams-rows { flex: none; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+.ams-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; width: 100%; padding: 10px 12px; border: 0; background: transparent; color: var(--ink-primary); font: inherit; font-size: var(--fs-dense); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
+.ams-row + .ams-row { border-top: 1px solid var(--border-subtle); }
+.ams-row:hover:not(:disabled) { background: var(--bg-hover-subtle); }
+.ams-row:disabled { cursor: default; }
+.ams-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ams-row-main { display: flex; flex: 1 1 160px; flex-direction: column; gap: 3px; min-width: 0; }
+.ams-row-label { color: var(--ink-muted); font-size: var(--fs-meta); }
+.ams-row-value { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.ams-row-value > .terminal-profile-icon { flex: none; }
+.ams-row-tags { display: flex; flex: none; gap: 4px; }
+.ams-row-note { flex-basis: 100%; color: var(--ink-muted); font-size: var(--fs-label); line-height: 1.5; }
+
+.ams-dialog > .aha-ui-segmented { align-self: flex-start; justify-self: start; }
+.ams-form { display: flex; flex-direction: column; gap: 12px; }
+.ams-field { display: flex; flex-direction: column; gap: 5px; }
+.ams-field > span:first-child { color: var(--ink-muted); font-size: var(--fs-meta); }
+.ams-field > .aha-ui-select { width: 100%; justify-content: space-between; }
+.ams-field > .aha-ui-segmented { align-self: flex-start; }
+.ams-cli { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ams-cli small { color: var(--ink-faint); font-size: var(--fs-label); }
+.ams-hint { margin: 0; color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.5; }
+.ams-warning { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--status-warning-soft); color: var(--status-warning-ink); font-size: var(--fs-meta); line-height: 1.5; }
+.ams-warning svg { flex: none; margin-top: 2px; }
+.ams-form .ams-error, .ams-section > .ams-error { margin: 0; color: var(--status-danger-ink); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }

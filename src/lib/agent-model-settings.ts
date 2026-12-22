@@ -1,0 +1,182 @@
+import type {
+  AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, AgentModelSettings, CodexModelOption, EffectiveAgentModel, ProviderModels,
+  WorkstreamAgentModelsView,
+} from '../types';
+import { effortLabel } from './composer-tokens';
+import { DRIVER_LABELS } from './session-capabilities';
+
+export const AGENT_MODEL_ROLES: readonly AgentModelRole[] = ['coordinator', 'task', 'swarm'];
+
+export const ROLE_META: Record<AgentModelRole, { label: string; description: string }> = {
+  coordinator: { label: '协调者', description: '和你对话、拆分并分派任务的 Agent。' },
+  task: { label: 'Task agent', description: '协调者为每个任务派出的 Agent。' },
+  swarm: { label: 'Swarm 成员', description: '嵌套 Swarm 里的成员。' },
+};
+
+/** Whose settings are edited: one Workstream's own, or the global defaults. */
+export type ModelScope = 'workstream' | 'global';
+
+/** Where a role's choice comes from: `inherit` stores nothing, `auto` leaves it to the coordinator. */
+export type DraftSource = 'inherit' | 'auto' | 'follow' | 'custom';
+
+export interface AgentModelDraft {
+  source: DraftSource;
+  cliId: AgentDriverId | null;
+  model: string;
+  effort: string | null;
+  mode: AgentModelSetting['mode'];
+}
+
+export const cliLabel = (id: string): string => DRIVER_LABELS[id as AgentDriverId] ?? id;
+
+/** The sources a role offers; the first one stores nothing. */
+export function sourceOptions(role: AgentModelRole, scope: ModelScope): { value: DraftSource; label: string }[] {
+  const custom = { value: 'custom' as const, label: '指定配置' };
+  const auto = { value: 'auto' as const, label: '由协调者决定' };
+  if (scope === 'global') {
+    if (role === 'coordinator') return [{ value: 'inherit', label: '不指定' }, custom];
+    if (role === 'task') return [{ value: 'inherit', label: '由协调者决定' }, custom];
+    return [{ value: 'inherit', label: '跟随 Task agent' }, auto, custom];
+  }
+  const inherit = { value: 'inherit' as const, label: '继承全局默认' };
+  if (role === 'coordinator') return [inherit, custom];
+  if (role === 'task') return [inherit, auto, custom];
+  return [inherit, { value: 'follow', label: '跟随 Task agent' }, auto, custom];
+}
+
+export function draftFromSetting(role: AgentModelRole, scope: ModelScope, setting: AgentModelSetting | null | undefined): AgentModelDraft {
+  const stored: DraftSource = !setting ? 'inherit' : setting.follow ? 'follow' : setting.cliId ? 'custom' : 'auto';
+  return {
+    source: sourceOptions(role, scope).some((option) => option.value === stored) ? stored : 'inherit',
+    cliId: setting?.cliId ?? null,
+    model: setting?.model ?? '',
+    effort: setting?.effort ?? null,
+    mode: setting?.cliId ? setting.mode : 'fixed',
+  };
+}
+
+/** What a draft stores; null removes the role's own choice. */
+export function settingFromDraft(role: AgentModelRole, draft: AgentModelDraft): AgentModelSetting | null {
+  if (draft.source === 'inherit') return null;
+  const empty = { cliId: null, model: null, effort: null, mode: 'default' as const };
+  if (draft.source === 'follow') return { ...empty, follow: 'task' };
+  if (draft.source === 'auto') return empty;
+  return { cliId: draft.cliId, model: draft.model.trim() || null, effort: draft.effort, mode: role === 'coordinator' ? 'fixed' : draft.mode };
+}
+
+const sameSetting = (a: AgentModelSetting | null, b: AgentModelSetting | null) => a === b || Boolean(a && b
+  && a.cliId === b.cliId && a.model === b.model && a.effort === b.effort && a.mode === b.mode && (a.follow ?? null) === (b.follow ?? null));
+
+export function draftChanged(role: AgentModelRole, draft: AgentModelDraft | undefined, stored: AgentModelSetting | null): boolean {
+  return Boolean(draft) && !sameSetting(settingFromDraft(role, draft!), stored);
+}
+
+export function harnessProblem(harness: AgentHarness, role: AgentModelRole): string | null {
+  return role === 'coordinator' ? harness.coordinatorProblem : harness.agentProblem;
+}
+
+export const findModel = (models: readonly CodexModelOption[], model: string) =>
+  models.find((entry) => entry.model === model || entry.id === model);
+
+/** Effort levels to offer: the model's own ones, or the CLI's while the model is not in its list. */
+export function draftEfforts(harness: AgentHarness | null, provider: ProviderModels | null, model: string): string[] {
+  if (!harness?.efforts || !provider) return [];
+  const id = model.trim();
+  const listed = id ? findModel(provider.models, id) : provider.models.find((entry) => entry.isDefault);
+  return listed ? listed.efforts.map((entry) => entry.value) : provider.efforts;
+}
+
+/** The first reason a draft cannot be saved, or null. */
+export function draftProblem(role: AgentModelRole, draft: AgentModelDraft, harnesses: readonly AgentHarness[]): string | null {
+  if (draft.source !== 'custom') return null;
+  const harness = harnesses.find((entry) => entry.id === draft.cliId);
+  if (!harness) return '请选择一个 CLI。';
+  const problem = harnessProblem(harness, role);
+  if (problem) return `${cliLabel(harness.id)}：${problem}`;
+  const model = draft.model.trim();
+  if (model && (model.startsWith('-') || model.length > 128 || /\s/.test(model))) return '模型 ID 不能包含空格，也不能以 - 开头。';
+  return null;
+}
+
+/** Picking another CLI drops the model and effort of the previous one. */
+export function withCli(draft: AgentModelDraft, cliId: AgentDriverId): AgentModelDraft {
+  return cliId === draft.cliId ? draft : { ...draft, cliId, model: '', effort: null };
+}
+
+/** `Codex · gpt-5.5 · 思考 高` */
+export function modelSummary(setting: Pick<AgentModelSetting, 'cliId' | 'model' | 'effort'>): string {
+  if (!setting.cliId) return '由协调者决定';
+  return [cliLabel(setting.cliId), setting.model ?? '默认模型', ...(setting.effort ? [`思考 ${effortLabel(setting.effort)}`] : [])].join(' · ');
+}
+
+export interface AgentModelRow {
+  role: AgentModelRole;
+  label: string;
+  cliId: string | null;
+  value: string;
+  /** Where the value comes from. */
+  origin: string;
+  overridden: boolean;
+  /** 固定 / 默认, only for a concrete choice of a sub-agent role. */
+  mode: string | null;
+  note: string | null;
+}
+
+const ORIGIN_LABELS: Record<EffectiveAgentModel['source'], string> = { workstream: '本 Workstream', global: '继承全局', none: '未设置' };
+const modeLabel = (setting: AgentModelSetting | null) => (setting?.cliId ? (setting.mode === 'fixed' ? '固定' : '默认') : null);
+
+/** The rows of a Workstream's settings tab, from what really applies there. */
+export function workstreamModelRows(view: WorkstreamAgentModelsView): AgentModelRow[] {
+  return AGENT_MODEL_ROLES.map((role) => {
+    const { setting, source, followsTask } = view.effective[role];
+    const overridden = Boolean(view.override[role]);
+    const origin = overridden ? ORIGIN_LABELS.workstream : view.global[role] || source === 'global' ? ORIGIN_LABELS.global : ORIGIN_LABELS.none;
+    const base = { role, label: ROLE_META[role].label, overridden, origin };
+    if (role === 'coordinator') {
+      const running = view.orchestrator.cliId;
+      const matches = setting?.cliId === running;
+      return {
+        ...base,
+        cliId: running,
+        mode: null,
+        origin: setting && !matches ? '当前运行' : origin,
+        value: setting && matches ? modelSummary(setting) : `${cliLabel(running)} · 沿用对话里的模型`,
+        note: setting && !matches
+          ? `${overridden ? '这里' : '全局默认'}指定的是 ${modelSummary(setting)}。正在运行的协调者不会自动换 CLI，需要时点「编辑」切换。`
+          : null,
+      };
+    }
+    const value = setting ? modelSummary(setting) : '由协调者决定';
+    if (followsTask && !overridden && source === 'workstream') base.origin = '跟随';
+    return { ...base, cliId: setting?.cliId ?? null, value: followsTask ? `跟随 Task agent（${value}）` : value, mode: modeLabel(setting), note: null };
+  });
+}
+
+/**
+ * One role's global choice as the card shows and edits it. The default orchestrator CLI itself is a
+ * launcher preference (`defaultOrchestratorCli`), so the stored model only counts for that CLI.
+ */
+export function globalSetting(settings: AgentModelSettings, role: AgentModelRole, defaultCoordinatorCli: string | null): AgentModelSetting | null {
+  const setting = settings[role] ?? null;
+  if (role !== 'coordinator' || !defaultCoordinatorCli || setting?.cliId === defaultCoordinatorCli) return setting;
+  return { cliId: defaultCoordinatorCli as AgentDriverId, model: null, effort: null, mode: 'fixed' };
+}
+
+export function globalModelRows(settings: AgentModelSettings, defaultCoordinatorCli: string | null): AgentModelRow[] {
+  return AGENT_MODEL_ROLES.map((role) => {
+    const setting = globalSetting(settings, role, defaultCoordinatorCli);
+    const follows = role === 'swarm' && (!setting || Boolean(setting.follow));
+    const unset = role === 'coordinator' ? '自动选择可用的 CLI' : '由协调者决定';
+    const hidden = role === 'coordinator' && settings.coordinator?.cliId && settings.coordinator.cliId !== setting?.cliId ? settings.coordinator : null;
+    return {
+      role,
+      label: ROLE_META[role].label,
+      overridden: false,
+      origin: setting ? '已设置' : '未设置',
+      cliId: setting?.cliId ?? null,
+      value: follows ? '跟随 Task agent' : setting?.cliId ? modelSummary(setting) : unset,
+      mode: role === 'coordinator' ? null : modeLabel(setting),
+      note: hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : null,
+    };
+  });
+}

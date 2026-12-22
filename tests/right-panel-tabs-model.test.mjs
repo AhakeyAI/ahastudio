@@ -27,10 +27,10 @@ function memoryStorage(initial = {}) {
   return { getItem: (k) => (data.has(k) ? data.get(k) : null), setItem: (k, v) => data.set(k, v), data };
 }
 
-test('defaults: Agents / Tasks / Graph are pinned and lead the strip in that order', () => {
-  assert.deepEqual(m.DEFAULT_WORKSTREAM_TOOLS, ['agents', 'tasks', 'graph']);
-  assert.deepEqual(m.normalizeOpenTools(undefined), ['agents', 'tasks', 'graph']);
-  assert.deepEqual(m.normalizeOpenTools(['docs', 'tasks', 'bogus', 'docs', 'changes']), ['agents', 'tasks', 'graph', 'docs', 'changes']);
+test('defaults: Agents / Tasks / Graph / Settings are pinned and lead the strip in that order', () => {
+  assert.deepEqual(m.DEFAULT_WORKSTREAM_TOOLS, ['agents', 'tasks', 'graph', 'settings']);
+  assert.deepEqual(m.normalizeOpenTools(undefined), ['agents', 'tasks', 'graph', 'settings']);
+  assert.deepEqual(m.normalizeOpenTools(['docs', 'tasks', 'bogus', 'docs', 'changes']), ['agents', 'tasks', 'graph', 'settings', 'docs', 'changes']);
   assert.equal(m.isPinnedTool('graph'), true);
   assert.equal(m.isPinnedTool('board'), false);
   assert.equal(m.isRightPanelToolId('files'), true);
@@ -44,6 +44,7 @@ test('views <-> tools round-trip and keep the existing tab / sub-tab contracts',
   assert.equal(m.toolForView('swarm', 'members'), 'agents');
   assert.equal(m.toolForView('swarm', 'overview'), 'tasks');
   assert.equal(m.toolForView('swarm', 'graph'), 'graph');
+  assert.equal(m.toolForView('swarm', 'settings'), 'settings');
   assert.equal(m.toolForView('swarm', 'board'), 'board');
   assert.equal(m.toolForView('swarm', 'docs'), 'docs');
   assert.equal(m.toolForView('changes', 'overview'), 'changes');
@@ -60,22 +61,22 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
   let open = m.openTool(m.DEFAULT_WORKSTREAM_TOOLS, 'docs');
   open = m.openTool(open, 'changes');
   assert.deepEqual(m.openTool(open, 'docs'), open);
-  assert.deepEqual(open, ['agents', 'tasks', 'graph', 'docs', 'changes']);
+  assert.deepEqual(open, ['agents', 'tasks', 'graph', 'settings', 'docs', 'changes']);
 
   assert.deepEqual(m.closeTool(open, 'tasks', 'tasks'), { open, active: null });
-  assert.deepEqual(m.closeTool(open, 'changes', 'changes'), { open: ['agents', 'tasks', 'graph', 'docs'], active: 'docs' });
-  assert.deepEqual(m.closeTool(open, 'docs', 'docs'), { open: ['agents', 'tasks', 'graph', 'changes'], active: 'graph' });
-  assert.deepEqual(m.closeTool(open, 'docs', 'agents'), { open: ['agents', 'tasks', 'graph', 'changes'], active: null });
+  assert.deepEqual(m.closeTool(open, 'changes', 'changes'), { open: ['agents', 'tasks', 'graph', 'settings', 'docs'], active: 'docs' });
+  assert.deepEqual(m.closeTool(open, 'docs', 'docs'), { open: ['agents', 'tasks', 'graph', 'settings', 'changes'], active: 'settings' });
+  assert.deepEqual(m.closeTool(open, 'docs', 'agents'), { open: ['agents', 'tasks', 'graph', 'settings', 'changes'], active: null });
   assert.deepEqual(m.closeTool(open, 'board', 'docs'), { open, active: null });
   // With a detail tab in front, the caller passes the underlying tool so the fallback still moves.
-  assert.deepEqual(m.closeTool(['agents', 'tasks', 'graph', 'board'], 'board', m.toolForView('swarm', 'board')), { open: ['agents', 'tasks', 'graph'], active: 'graph' });
+  assert.deepEqual(m.closeTool(['agents', 'tasks', 'graph', 'settings', 'board'], 'board', m.toolForView('swarm', 'board')), { open: ['agents', 'tasks', 'graph', 'settings'], active: 'settings' });
 });
 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
-  const open = ['agents', 'tasks', 'graph', 'docs'];
+  const open = ['agents', 'tasks', 'graph', 'settings', 'docs'];
   const items = m.launcherItems(open, { gitAvailable: false });
-  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
-  assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'docs']);
+  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
+  assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);
   assert.equal(items.find((i) => i.id === 'board').label, '公告板');
@@ -83,13 +84,13 @@ test('[+] launcher lists every tool with OPEN state and disables Git tools outsi
 
 test('persistence stores only closable tools and survives bad storage', () => {
   const storage = memoryStorage();
-  m.saveOpenTools(storage, ['agents', 'tasks', 'graph', 'board', 'files']);
+  m.saveOpenTools(storage, ['agents', 'tasks', 'graph', 'settings', 'board', 'files']);
   assert.equal(storage.data.get(m.OPEN_TOOLS_STORAGE_KEY), JSON.stringify(['board', 'files']));
-  assert.deepEqual(m.loadOpenTools(storage), ['agents', 'tasks', 'graph', 'board', 'files']);
-  assert.deepEqual(m.loadOpenTools(memoryStorage({ [m.OPEN_TOOLS_STORAGE_KEY]: '{not json' })), ['agents', 'tasks', 'graph']);
-  assert.deepEqual(m.loadOpenTools(null), ['agents', 'tasks', 'graph']);
+  assert.deepEqual(m.loadOpenTools(storage), ['agents', 'tasks', 'graph', 'settings', 'board', 'files']);
+  assert.deepEqual(m.loadOpenTools(memoryStorage({ [m.OPEN_TOOLS_STORAGE_KEY]: '{not json' })), ['agents', 'tasks', 'graph', 'settings']);
+  assert.deepEqual(m.loadOpenTools(null), ['agents', 'tasks', 'graph', 'settings']);
   const throwing = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('full'); } };
-  assert.deepEqual(m.loadOpenTools(throwing), ['agents', 'tasks', 'graph']);
+  assert.deepEqual(m.loadOpenTools(throwing), ['agents', 'tasks', 'graph', 'settings']);
   assert.doesNotThrow(() => m.saveOpenTools(throwing, ['docs']));
 });
 

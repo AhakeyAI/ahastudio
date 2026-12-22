@@ -16,6 +16,7 @@ type History = { id: string; at: number; undoable: boolean; by: { kind: string; 
 type SalvageWrite = { revision: number; document: Json };
 const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
+const agentModelsPrefix = 'agent-models:';
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -171,6 +172,17 @@ export function appRepository(db: DatabaseSync, root: string) {
     saveProject(p: Project) {
       db.prepare(`INSERT INTO memory_projects VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET last_active=excluded.last_active`)
         .run(p.projectId, p.commonDir, p.identity, p.lastActive);
+    },
+    readAgentModels(): { workstreamId: string; settings: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(agentModelsPrefix.length, agentModelsPrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(agentModelsPrefix.length), settings: parse<Json>(row.payload) }));
+    },
+    saveAgentModels({ workstreamId, settings }: { workstreamId: string; settings: Json | null }) {
+      const domain = agentModelsPrefix + workstreamId;
+      immediate(db, () => {
+        if (settings) save(domain, read(domain).revision, settings);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
     },
     readSalvage(scope: string) { return read(salvageDomain(scope)); },
     readJournal() {

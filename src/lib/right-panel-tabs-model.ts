@@ -1,22 +1,22 @@
 // Pure state for the right panel's single-row tab strip, mode switching (Workstream vs standalone
 // project conversation / terminal) and [+] tool launcher.
 
-export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'changes' | 'files' | 'worktrees';
+export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'changes' | 'files' | 'worktrees' | 'settings';
 
 export type RightPanelMode = 'workstream' | 'project';
 
 /** Sub-views of the fused Workstream panel (`SwarmPanelTab`), kept structural to avoid a component import. */
-export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'graph';
+export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
 
 /** The right panel's persisted top-level tab (`RightPanelTab`). */
 export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
-export const DEFAULT_WORKSTREAM_TOOLS: readonly RightPanelToolId[] = ['agents', 'tasks', 'graph'];
+export const DEFAULT_WORKSTREAM_TOOLS: readonly RightPanelToolId[] = ['agents', 'tasks', 'graph', 'settings'];
 export const DEFAULT_PROJECT_TOOLS: readonly RightPanelToolId[] = ['changes', 'files', 'memory'];
 
 /** Launcher order in Workstream mode: the pinned tools first, then the closable ones. */
 export const RIGHT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
-  'agents', 'tasks', 'graph', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees',
+  'agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees',
 ];
 
 /** Launcher order in standalone project / conversation mode (plus `agents` when coordinating a Swarm). */
@@ -34,6 +34,7 @@ export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; de
   changes: { label: '变更', description: 'Git 差异与工作树审阅' },
   files: { label: '文件', description: '仓库文件与预览' },
   worktrees: { label: '工作树', description: '各代理独立的工作树与分支' },
+  settings: { label: '设置', description: '这个 Workstream 使用的模型与 CLI' },
 };
 
 export const OPEN_TOOLS_STORAGE_KEY = 'aha.rightPanel.openTools.v1';
@@ -121,6 +122,7 @@ export function viewForTool(id: RightPanelToolId): { view: RightPanelView; sub: 
     case 'graph': return { view: 'swarm', sub: 'graph' };
     case 'board': return { view: 'swarm', sub: 'board' };
     case 'docs': return { view: 'swarm', sub: 'docs' };
+    case 'settings': return { view: 'swarm', sub: 'settings' };
     default: return { view: id, sub: null };
   }
 }

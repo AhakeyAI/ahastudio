@@ -3,6 +3,7 @@ import { appWindowSenderPolicy, createIpcGuard } from './validators.js';
 import { listLocalCliInventory } from '../local-cli.js';
 import { parseAgentPermissionsSettings, type AgentPermissionsSettings } from '../orchestration/agent-permissions.js';
 import { parseCliEnvSettings, type CliEnvSettings } from '../local-tools/cli-env.js';
+import { isAgentModelRole, parseAgentModelSetting, type AgentModelRole, type AgentModelSetting } from '../agent-runtime/model-settings.js';
 import { AGENT_SCHEDULING_KEYS, AGENT_SCHEDULING_MAX, DEFAULT_MEMORY_TIDY_UP, isAgentSchedulingValue, type MemoryTidyUpSettings } from '../orchestration/orchestration-settings.js';
 import {
   getAgentPermissions,
@@ -90,6 +91,8 @@ export interface OrchestrationSettingsPatch {
   maxRunningAgents?: number;
   maxRunningAgentsPerCli?: number;
   agentStallWarningMinutes?: number;
+  /** One entry per role to change; null removes that role's global choice. */
+  agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
 }
 
 const ORCHESTRATION_SETTING_KEYS = new Set([
@@ -97,6 +100,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'swarmAutoCleanup',
   'autoMemoryEnabled',
   'memoryTidyUp',
+  'agentModels',
   ...AGENT_SCHEDULING_KEYS,
 ]);
 
@@ -144,6 +148,20 @@ export function buildOrchestrationSettingsUpdate(
     if (fields.at !== undefined && (typeof fields.at !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(fields.at))) return { ok: false, error: 'memoryTidyUp.at is invalid' };
     if (fields.cli !== undefined && fields.cli !== 'codex' && fields.cli !== 'claude' && fields.cli !== 'pi') return { ok: false, error: 'memoryTidyUp.cli is invalid' };
     next.memoryTidyUp = { ...(next.memoryTidyUp ?? DEFAULT_MEMORY_TIDY_UP), ...fields } as MemoryTidyUpSettings;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patchObj, 'agentModels')) {
+    const value = patchObj.agentModels;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { ok: false, error: 'agentModels must be an object' };
+    const agentModels = { ...next.agentModels };
+    for (const [role, raw] of Object.entries(value)) {
+      if (!isAgentModelRole(role)) return { ok: false, error: `unknown agent model role: ${role}` };
+      if (raw === null) { delete agentModels[role]; continue; }
+      const parsed = parseAgentModelSetting(role, raw);
+      if (!parsed.ok) return parsed;
+      agentModels[role] = parsed.setting;
+    }
+    next.agentModels = agentModels;
   }
 
   return { ok: true, settings: normalizeOrchestrationSettings(next) };

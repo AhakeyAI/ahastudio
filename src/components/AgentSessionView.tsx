@@ -12,6 +12,7 @@ import { DRIVER_LABELS, sessionCapabilities } from '../lib/session-capabilities'
 import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
 import { effortLabel } from '../lib/composer-tokens';
+import { useWorkstreamAgentModels } from '../hooks/useWorkstreamAgentModels';
 import { composerDrafts } from '../lib/composer-drafts';
 import { TidyUpLine } from './agent-session/TidyUpLine';
 import { SalvageLine } from './agent-session/SalvageLine';
@@ -650,13 +651,30 @@ export function AgentSessionView({
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
 
-  const onModelChange = useStableCallback((model: CodexModelOption) => {
-    setNextModel(model.id);
-    const effort = nextEffort !== undefined ? nextEffort : info?.effort;
-    if (!model.efforts.some((option) => option.value === effort)) setNextEffort(model.defaultEffort);
+  // An Orchestrator's model is its Workstream's coordinator setting, so a pick here is saved there. The pick also
+  // stays on the next message until the save is confirmed, in case the person sends before that.
+  const coordinatorModels = useWorkstreamAgentModels(orchestratorOf);
+  const coordinatorSetting = coordinatorModels.view?.effective.coordinator.setting;
+  const coordinatorChoice = coordinatorSetting && coordinatorSetting.cliId === info?.provider ? coordinatorSetting : null;
+  const toolbarModelId = nextModel ?? coordinatorChoice?.model ?? info?.model ?? null;
+  const toolbarEffort = nextEffort !== undefined ? nextEffort : coordinatorChoice?.effort ?? info?.effort ?? null;
+  const pickSeq = useRef(0);
+  const pickModel = useStableCallback(async (model: string | null, effort: string | null) => {
+    setNextModel(model);
+    setNextEffort(effort);
+    if (!orchestratorOf || !info) return;
+    const seq = ++pickSeq.current;
+    const error = await coordinatorModels.save('coordinator', { cliId: info.provider, model, effort, mode: 'fixed' });
+    if (seq !== pickSeq.current) return;
+    setNextModel(null);
+    setNextEffort(undefined);
+    if (error) onNotify?.(`协调者的模型没有保存：${error}`);
   });
-  const toolbarModelId = nextModel ?? info?.model ?? null;
-  const toolbarEffort = nextEffort !== undefined ? nextEffort : info?.effort ?? null;
+  const onModelChange = useStableCallback((model: CodexModelOption) => {
+    const supported = model.efforts.some((option) => option.value === toolbarEffort);
+    void pickModel(model.id, supported ? toolbarEffort : model.defaultEffort);
+  });
+  const onEffortChange = useStableCallback((effort: string) => void pickModel(nextModel ?? (orchestratorOf ? toolbarModelId : null), effort));
   const toolbar = useMemo(() => (direct && sessionId && info && info.status !== 'closed' ? {
     sessionId,
     ...(cwd ? { cwd } : {}),
@@ -666,9 +684,9 @@ export function AgentSessionView({
     modelId: toolbarModelId,
     effort: toolbarEffort,
     onModelChange,
-    onEffortChange: setNextEffort,
+    onEffortChange,
     onNotify,
-  } : undefined), [direct, sessionId, info, cwd, caps, toolbarModelId, toolbarEffort, onModelChange, onNotify]);
+  } : undefined), [direct, sessionId, info, cwd, caps, toolbarModelId, toolbarEffort, onModelChange, onEffortChange, onNotify]);
 
   const { stageTone, stageLabel } = deriveSessionStageBadge({
     direct,

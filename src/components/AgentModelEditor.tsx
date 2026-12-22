@@ -1,0 +1,287 @@
+import { useEffect, useMemo, useState } from 'react';
+import { TriangleAlert } from 'lucide-react';
+import {
+  AGENT_MODEL_ROLES, ROLE_META, cliLabel, draftChanged, draftEfforts, draftFromSetting, draftProblem, findModel, harnessProblem, settingFromDraft,
+  sourceOptions, withCli,
+  type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelScope,
+} from '../lib/agent-model-settings';
+import { effortLabel } from '../lib/composer-tokens';
+import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, ProviderModels } from '../types';
+import { TerminalProfileIcon } from './TerminalProfileIcon';
+import {
+  Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, LoadingSpinner, Segmented, Select,
+} from './ui';
+import './agent-model-settings.css';
+
+const MANUAL = '::manual';
+const CLI_DEFAULT = '::default';
+
+/** One row per role: what it runs on and where that comes from. */
+export function AgentModelRows({ rows, disabled, onEdit }: { rows: readonly AgentModelRow[]; disabled?: boolean; onEdit: (role: AgentModelRole) => void }) {
+  return (
+    <div className="ams-rows">
+      {rows.map((row) => (
+        <button key={row.role} type="button" className="ams-row" disabled={disabled} onClick={() => onEdit(row.role)}>
+          <span className="ams-row-main">
+            <span className="ams-row-label">{row.label}</span>
+            <span className="ams-row-value">
+              {row.cliId && <TerminalProfileIcon id={row.cliId} size={14} />}
+              <span>{row.value}</span>
+            </span>
+          </span>
+          <span className="ams-row-tags">
+            {row.mode && <Badge outline>{row.mode}</Badge>}
+            <Badge tone={row.overridden ? 'accent' : 'neutral'}>{row.origin}</Badge>
+          </span>
+          {row.note && <span className="ams-row-note">{row.note}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function useProviderModels(cliId: AgentDriverId | null): ProviderModels | null {
+  const [state, setState] = useState<{ cliId: string; value: ProviderModels } | null>(null);
+  useEffect(() => {
+    if (!cliId) return;
+    let live = true;
+    const empty: ProviderModels = { models: [], suggestions: [], efforts: [] };
+    const load = window.vibeMeet?.agentSessions?.providerModels;
+    void (load ? load({ provider: cliId }).catch(() => null) : Promise.resolve(null)).then((res) => {
+      if (live) setState({ cliId, value: res?.ok ? { models: res.models, suggestions: res.suggestions, efforts: res.efforts } : empty });
+    });
+    return () => { live = false; };
+  }, [cliId]);
+  return state && state.cliId === cliId ? state.value : null;
+}
+
+export function AgentModelDialog({
+  scope, initialRole, settings, runningCli, onSave, onClose,
+}: {
+  scope: ModelScope;
+  initialRole: AgentModelRole;
+  /** What each role stores itself; null while it inherits. */
+  settings: Readonly<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** The CLI the Workstream's Orchestrator runs on now. */
+  runningCli?: string | null;
+  /** Saves one role; resolves to an error message or null. */
+  onSave: (role: AgentModelRole, setting: AgentModelSetting | null) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const [role, setRole] = useState(initialRole);
+  const [drafts, setDrafts] = useState<Partial<Record<AgentModelRole, AgentModelDraft>>>({});
+  const [manual, setManual] = useState<Partial<Record<AgentModelRole, boolean>>>({});
+  const [harnesses, setHarnesses] = useState<AgentHarness[] | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const load = window.vibeMeet?.agentSessions?.harnesses;
+    void (async () => {
+      try {
+        const res = load ? await load() : { ok: false as const, error: '当前环境不能读取 CLI 列表' };
+        if (!live) return;
+        setHarnesses(res.ok ? res.harnesses : []);
+        if (!res.ok) setError(res.error);
+      } catch (cause) {
+        if (!live) return;
+        setHarnesses([]);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    })();
+    return () => { live = false; };
+  }, []);
+
+  const draft = drafts[role] ?? draftFromSetting(role, scope, settings[role]);
+  const custom = draft.source === 'custom';
+  const harness = harnesses?.find((entry) => entry.id === draft.cliId) ?? null;
+  const provider = useProviderModels(custom ? draft.cliId : null);
+  const efforts = draftEfforts(harness, provider, draft.model);
+  const edit = (next: AgentModelDraft) => {
+    setError(null);
+    setDrafts((current) => ({ ...current, [role]: next }));
+  };
+
+  const modelOptions = useMemo(() => {
+    if (!provider) return [];
+    const listed = provider.models.length
+      ? provider.models.map((entry) => ({ value: entry.model, label: entry.displayName }))
+      : provider.suggestions.map((id) => ({ value: id, label: id }));
+    return [{ value: CLI_DEFAULT, label: 'CLI 默认模型' }, ...listed, { value: MANUAL, label: '手动输入模型 ID…' }];
+  }, [provider]);
+  const listedModel = (provider && findModel(provider.models, draft.model)?.model) ?? draft.model;
+  const typing = manual[role] ?? Boolean(draft.model && provider && !modelOptions.some((option) => option.value === listedModel));
+
+  const pending = AGENT_MODEL_ROLES.filter((entry) => draftChanged(entry, drafts[entry], settings[entry]));
+  const problems = harnesses ? pending.map((entry) => ({ entry, text: draftProblem(entry, drafts[entry]!, harnesses) })).filter((item) => item.text) : [];
+  const ownProblem = problems.find((item) => item.entry === role) ?? problems[0];
+  const target = drafts.coordinator?.source === 'custom' ? drafts.coordinator.cliId : null;
+  const switchTo = scope === 'workstream' && runningCli && target && target !== runningCli ? target : null;
+
+  const save = async () => {
+    if (saving || !harnesses || !pending.length || problems.length) return;
+    setSaving(true);
+    setError(null);
+    // Moving the coordinator to another CLI is the step that can be refused (it must be idle), so it goes last.
+    const order = [...pending].sort((a, b) => Number(a === 'coordinator') - Number(b === 'coordinator'));
+    for (const entry of order) {
+      let problem: string | null;
+      try {
+        problem = await onSave(entry, settingFromDraft(entry, drafts[entry]!));
+      } catch (cause) {
+        problem = cause instanceof Error ? cause.message : String(cause);
+      }
+      if (problem) {
+        setRole(entry);
+        setError(`${ROLE_META[entry].label}没有保存：${problem}`);
+        setSaving(false);
+        return;
+      }
+    }
+    setSaving(false);
+    onClose();
+  };
+
+  const message = error ?? (ownProblem ? `${ownProblem.entry === role ? '' : `${ROLE_META[ownProblem.entry].label}：`}${ownProblem.text}` : null);
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
+      <DialogContent busy={saving} className="ams-dialog">
+        <DialogHeader>
+          <DialogTitle>{scope === 'global' ? '编辑全局默认模型' : '编辑当前 Workstream 的模型'}</DialogTitle>
+          <DialogDescription>
+            {scope === 'global' ? '用于没有单独设置的 Workstream。' : '只对当前 Workstream 生效，不影响其他 Workstream 和全局默认。'}
+          </DialogDescription>
+        </DialogHeader>
+        <Segmented
+          aria-label="角色"
+          value={role}
+          options={AGENT_MODEL_ROLES.map((entry) => ({ value: entry, label: ROLE_META[entry].label, disabled: saving }))}
+          onValueChange={(next) => { setRole(next); setError(null); }}
+        />
+        <div className="ams-form">
+          <p className="ams-hint">
+            {ROLE_META[role].description}
+            {role !== 'coordinator' ? '改动只影响之后新建的 Agent，正在运行的不变。'
+              : scope === 'global' ? '新建的 Workstream 使用这里的 CLI；继承它的协调者从下一轮起使用新的模型和思考等级。'
+                : '模型和思考等级从它的下一轮起生效。'}
+          </p>
+          <div className="ams-field">
+            <span>来源</span>
+            <Select
+              aria-label="来源"
+              disabled={saving}
+              value={draft.source}
+              options={sourceOptions(role, scope)}
+              onValueChange={(value) => edit({ ...draft, source: value as DraftSource })}
+            />
+          </div>
+          {custom && (
+            <div className="ams-field">
+              <span>Harness（CLI）</span>
+              <Select
+                aria-label="Harness（CLI）"
+                disabled={saving || !harnesses}
+                placeholder={harnesses ? '选择 CLI' : '正在读取…'}
+                value={draft.cliId ?? ''}
+                options={(harnesses ?? []).map((entry) => {
+                  const problem = harnessProblem(entry, role);
+                  return {
+                    value: entry.id,
+                    disabled: Boolean(problem),
+                    label: (
+                      <span className="ams-cli">
+                        <TerminalProfileIcon id={entry.id} size={14} />
+                        <span>{cliLabel(entry.id)}</span>
+                        {problem && <small>{problem}</small>}
+                      </span>
+                    ),
+                  };
+                })}
+                onValueChange={(value) => {
+                  if (value !== draft.cliId) setManual((current) => ({ ...current, [role]: undefined }));
+                  edit(withCli(draft, value as AgentDriverId));
+                }}
+              />
+            </div>
+          )}
+          {custom && draft.cliId && (
+            <div className="ams-field">
+              <span>模型</span>
+              <Select
+                aria-label="模型"
+                disabled={saving || !provider}
+                placeholder="正在读取…"
+                value={!provider ? '' : typing ? MANUAL : draft.model ? listedModel : CLI_DEFAULT}
+                options={modelOptions}
+                onValueChange={(value) => {
+                  setManual((current) => ({ ...current, [role]: value === MANUAL }));
+                  if (value === MANUAL) return;
+                  const model = value === CLI_DEFAULT ? '' : value;
+                  const effort = draft.effort && draftEfforts(harness, provider, model).includes(draft.effort) ? draft.effort : null;
+                  edit({ ...draft, model, effort });
+                }}
+              />
+              {typing && (
+                <Input
+                  aria-label="模型 ID"
+                  disabled={saving}
+                  spellCheck={false}
+                  placeholder="模型 ID，和 CLI 的模型参数一致"
+                  value={draft.model}
+                  onChange={(event) => edit({ ...draft, model: event.target.value })}
+                />
+              )}
+            </div>
+          )}
+          {custom && draft.cliId && provider && (efforts.length > 0 || draft.effort ? (
+            <div className="ams-field">
+              <span>思考等级</span>
+              <Select
+                aria-label="思考等级"
+                disabled={saving}
+                value={draft.effort ?? CLI_DEFAULT}
+                options={[
+                  { value: CLI_DEFAULT, label: 'CLI 默认' },
+                  ...efforts.map((value) => ({ value, label: effortLabel(value) })),
+                  ...(draft.effort && !efforts.includes(draft.effort) ? [{ value: draft.effort, label: `${effortLabel(draft.effort)}（不在支持列表里）`, disabled: true }] : []),
+                ]}
+                onValueChange={(value) => edit({ ...draft, effort: value === CLI_DEFAULT ? null : value })}
+              />
+            </div>
+          ) : <p className="ams-hint">{harness?.efforts ? '这个模型没有可选的思考等级。' : '这个 CLI 不支持设置思考等级。'}</p>)}
+          {custom && role !== 'coordinator' && (
+            <div className="ams-field">
+              <span>分配方式</span>
+              <Segmented
+                aria-label="分配方式"
+                value={draft.mode}
+                options={[{ value: 'fixed', label: '固定', disabled: saving }, { value: 'default', label: '默认', disabled: saving }]}
+                onValueChange={(mode) => edit({ ...draft, mode })}
+              />
+              <p className="ams-hint">
+                {draft.mode === 'fixed' ? '始终使用这个配置，协调者不能改。没有指定的项由协调者决定。' : '协调者没有另外指定时使用，它可以按任务换别的。'}
+              </p>
+            </div>
+          )}
+          {role === 'coordinator' && switchTo && (
+            <p className="ams-warning" role="note">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>
+                协调者会从 {cliLabel(runningCli!)} 换到 {cliLabel(switchTo)}。聊天记录保留，但新 CLI 从空白上下文开始，靠自动写的交接简报接手，并会自动运行一轮（消耗额度）。只有协调者空闲时才能切换。
+              </span>
+            </p>
+          )}
+          {message && <p className="ams-error" role="alert">{message}</p>}
+        </div>
+        <DialogFooter>
+          <Button variant="secondary" disabled={saving} onClick={onClose}>取消</Button>
+          <Button disabled={saving || !harnesses || !pending.length || problems.length > 0} onClick={() => void save()}>
+            {saving && <LoadingSpinner size={12} />}
+            {switchTo ? '切换并保存' : '保存'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

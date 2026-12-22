@@ -1,4 +1,6 @@
 import type {
+  AgentModelRole,
+  AgentModelSetting,
   AgentTurnAttachment,
   AskUserQueueItem,
   OrchestratorRolloverMode,
@@ -8,6 +10,7 @@ import type {
   WorkerTimelinePatch,
   WorkerTimelineSnapshot,
   Workstream,
+  WorkstreamAgentModelsView,
   WorkstreamAgentView,
   WorkstreamApi,
   WorkstreamBoardEvent,
@@ -60,6 +63,9 @@ export interface WorkstreamTransport {
   acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator(input: { workstreamId: string; mode: OrchestratorRolloverMode }): Promise<TransportResult<{ mode: OrchestratorRolloverMode; accepted: true }>>;
+  /** Models of the coordinator, task agents and Swarm members in this Workstream only. */
+  agentModels(input: { workstreamId: string }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  setAgentModel(input: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
   updateTaskStatus(input: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }): Promise<TransportResult<{ task: WorkstreamTask }>>;
   deleteTask(input: { workstreamId: string; taskId: string }): Promise<TransportResult<{ deleted: boolean }>>;
   archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
@@ -127,6 +133,8 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   respondAgentPermission: via('respondAgentPermission'),
   acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),
   rolloverOrchestrator: via('rolloverOrchestrator'),
+  agentModels: via('agentModels'),
+  setAgentModel: via('setAgentModel'),
   updateTaskStatus: via('updateTaskStatus'),
   deleteTask: via('deleteTask'),
   archiveAgent: via('archiveAgent'),

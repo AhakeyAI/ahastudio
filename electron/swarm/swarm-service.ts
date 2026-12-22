@@ -35,6 +35,7 @@ import { readTurnGitSnapshot, turnGitChanges } from '../git/worker-git.js';
 import { deliverSteer, resolveSteerTurn, startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import type { OutboxOutcome, OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
+import type { AgentModelRequest, ResolvedAgentModel } from '../agent-runtime/model-settings.js';
 import { removeAgentWorktree } from '../agent-runtime/worktree.js';
 import { newProjectGitDeliveryConfig, type DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
@@ -99,6 +100,10 @@ export interface SwarmServiceDeps {
   endpointUrl: () => string;
   /** Installed headless CLIs, in preference order. */
   availableClis: () => readonly string[];
+  /** Applies the person's CLI / model / effort choices for members; without it the coordinator's values are used as given. */
+  memberModel?: (swarmId: string, request: AgentModelRequest) => ResolvedAgentModel;
+  /** What the coordinator should know about those choices (empty: nothing set). */
+  memberModelGuidance?: (swarmId: string) => string;
   /** Approval prompts and questions from members the unattended permission policy does not
    * auto-answer first; the default declines approvals and blanks questions (members run unattended). */
   onMemberRequest?: (member: SwarmMember, request: AgentRuntimeRequest) => Promise<AgentRuntimeResponse>;
@@ -139,7 +144,8 @@ export interface SwarmServiceDeps {
 
 export interface AddMemberInput {
   name: string;
-  cli: string;
+  /** May be left out when the person chose a CLI for Swarm members. */
+  cli?: string;
   brief: string;
   model?: string | null;
   effort?: string | null;
@@ -812,6 +818,18 @@ export class SwarmService {
     }
   }
 
+  memberModelGuidance(swarmIdValue: string): string {
+    return this.deps.memberModelGuidance?.(swarmIdValue) ?? '';
+  }
+
+  /** The CLI, model and effort of a new member: the person's choices, then the coordinator's. */
+  chooseModel(swarmIdValue: string, input: Pick<AddMemberInput, 'cli' | 'model' | 'effort'>): ResolvedAgentModel {
+    const request = { cliId: input.cli?.trim() || null, model: input.model?.trim() || null, effort: input.effort?.trim() || null };
+    const chosen = this.deps.memberModel?.(swarmIdValue, request) ?? { ...request, cliId: request.cliId ?? '', notes: [] };
+    if (!chosen.cliId) throw new OrchestrationError('invalid_argument', 'add 需要 cli。');
+    return chosen;
+  }
+
   private async addMemberHeld(caller: SwarmCaller, input: AddMemberInput, session: SwarmSession): Promise<SwarmMember> {
     if (!this.store.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
     if (session.phase === 'scoping') {
@@ -839,7 +857,8 @@ export class SwarmService {
     if (!readOnly && workspaceMode !== 'worktree') {
       throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
     }
-    const cliId = String(input.cli ?? '').trim();
+    const chosen = this.chooseModel(session.id, input);
+    const { cliId } = chosen;
     const policy: AgentSessionPolicy = readOnly ? 'read-only' : 'workspace-write';
     const refusal = headlessWorkerSupportError(cliId, policy);
     if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
@@ -873,7 +892,7 @@ export class SwarmService {
     const at = this.iso();
     const member: SwarmMember = {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
-      model: input.model?.trim() || null, effort: input.effort?.trim() || null,
+      model: chosen.model, effort: chosen.effort,
       readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree,
       ...(gitBaseline ? { gitBaseline } : {}), channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
@@ -910,7 +929,7 @@ export class SwarmService {
       throw new OrchestrationError('operation_rejected', '这个整合已有一个临时整合成员；先 kill 它再添加新的。', { reason: 'integration_writer_exists' });
     }
     if (memberTier(session, { readOnly: false }) === 'read-only') throw new OrchestrationError('operation_rejected', '主对话是只读权限，不能添加可写的整合成员。');
-    const cliId = String(opts.input.cli ?? '').trim();
+    const { cliId, model, effort } = this.chooseModel(session.id, opts.input);
     const refusal = headlessWorkerSupportError(cliId, 'workspace-write');
     if (refusal) throw new OrchestrationError('invalid_argument', refusal.message);
     if (!this.availableClis().includes(cliId)) throw new OrchestrationError('invalid_argument', `本机未安装或未启用 ${cliId}。`);
@@ -920,7 +939,7 @@ export class SwarmService {
     const at = this.iso();
     const member: SwarmMember = {
       id: swarmId('swm'), swarmId: session.id, name: opts.name, roleKind: 'member', state: 'waiting', cliId,
-      model: opts.input.model?.trim() || null, effort: opts.input.effort?.trim() || null, readOnly: false,
+      model, effort, readOnly: false,
       ...(opts.input.policy ? { policyCap: opts.input.policy } : {}), workspaceMode: 'worktree', cwd: record.worktreePath,
       worktreePath: record.worktreePath, branch: record.integrationBranch, ownsBranch: false, baseCommit: record.headOid,
       integrationId: record.id, channels: [], brief: opts.brief,

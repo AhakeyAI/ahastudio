@@ -2252,7 +2252,7 @@ export class WorkstreamAgentRunner {
  */
 export function buildWorkstreamOrchestratorInstructions(
   workstream: Workstream,
-  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean } = {},
+  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean; modelGuidance?: string } = {},
 ): string {
   const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath} (target ${r.defaultBranch})`);
   const open = (opts.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').slice(0, 20)
@@ -2296,6 +2296,7 @@ export function buildWorkstreamOrchestratorInstructions(
     '- Host notices that wake you: `[silent]` / `[failed]` (a sub-agent turn ended without a report, or with an error), `[exited]` (outcome unknown), `[stalled]` (a running turn produced nothing for a while, or a delivery did not hand its turn over: read its transcript before interrupting; the host never stops it), `[waiting-approval]` (a sub-agent has waited long for an approval only the person can give: remind the person, you cannot answer it) and `[overlap]` (two writers changed the same files: settle who owns them before merging).',
     '- When you coordinate several nested Swarms at once, pass `swarmId` to swarm / post_message / read_board / board_wait.',
     '- Git delivery (D7.1) follows the person\'s delivery ceiling for this Workstream (keep-changes for Workstreams saved before it existed). The host never merges into the main checkout, never verifies or reviews for you, and pushes only through GitPush within the allowed remotes and branches. Under keep-changes agents leave their changes in their own worktree and branch and the person reviews and merges them in the Changes / Worktrees tabs. With local-commit or higher, task agents commit with GitCommit; you compare branches with GitMergePreview(sources) and integrate them with GitMerge(prepare → merge one source at a time) in a host-owned aha/integration/<id> worktree. On a conflict, SpawnAgent(integration=true) a temporary agent to resolve it, ArchiveAgent it, then GitMerge(continue, resolvedFiles) or abort. finalize (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target; GitCleanup removes finished worktrees only when proven safe. A paused or person-taken-over integration waits for the person. Ask a reviewer agent for a review only when the person wants one.',
+    ...(opts.modelGuidance ? ['', opts.modelGuidance] : []),
     ...(opts.memoryEnabled !== false ? ['', buildMemoryProtocol('orchestrator')] : []),
     ...setupNotesSection(opts.setupNotes),
   ].join('\n');

@@ -13,7 +13,7 @@ export { COORDINATOR_WAKE_WINDOW_MS } from '../agent-runtime/wake-queue.js';
  * the unified `agent-mcp-server.cjs` (Swarm plane). Hard rules (permissions, single-writer worktrees, gates) are enforced
  * by the host; this only explains the protocol.
  */
-export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[], findings = ''): string {
+export function buildSwarmCoordinatorInstructions(session: SwarmSession, availableClis: readonly string[], findings = '', modelGuidance = ''): string {
   if (session.phase === 'completed') return 'This Swarm is complete. Its board is available for reference. Start a new team for further collaboration.';
   const teamwork = session.mode === 'teamwork';
   return [
@@ -33,6 +33,7 @@ export function buildSwarmCoordinatorInstructions(session: SwarmSession, availab
     '- Integration (when allowed): `GitMergePreview(sources)` compares branches without writing; `GitMerge(action="prepare")` creates a host-owned `aha/integration/<id>` worktree (never the main checkout); `GitMerge(action="merge", source, expectedSourceOid)` merges one member at a time, bound to the `sourceOid` that `GitMergePreview` reported (a branch that moved since is refused). On a conflict, `swarm(action="add", workspace="integration")` a temporary member to resolve it, kill it, then `GitMerge(action="continue", resolvedFiles)` or `abort`. `finalize` (verifiedOid = the integration HEAD you checked) moves the delivery target only under deliver-target. A paused or person-taken-over integration waits for the person.',
     '- When a member posts `[done]`, check its diff yourself (read-only git diff in its worktree), steer it if something is missing, and once the work is solid tell the person in one line which worktree/branch holds it.',
     ...(findings ? [findings] : []),
+    ...(modelGuidance ? [modelGuidance] : []),
     '- `swarm(action="kill", name)` ends a member once its work is handed over; a dirty or unproven worktree, and a branch the delivery target does not contain, are kept for the person (only the person can force). `GitCleanup(agent)` re-checks a killed member later.',
     '- After the whole team has finished and you have checked the results, call `swarm(action="complete")`. This keeps all worktrees and closes the team to further work.',
     '- A `[permission]` notice means a member was refused something the person may grant once: ask the person here; in the turn their yes arrives, call `swarm(action="grant", name, request)`. Git and worktree boundaries are never grantable.',

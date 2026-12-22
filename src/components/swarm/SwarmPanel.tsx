@@ -20,6 +20,7 @@ import type {
 } from '../../types';
 import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { WorkstreamSettingsTab } from '../workstream/WorkstreamSettingsTab';
 import { WorkstreamAttentionList } from '../workstream/WorkstreamAttentionList';
 import { docRefTarget } from '../../lib/workstream-ui-model';
 import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
@@ -39,7 +40,7 @@ import {
 } from '../ui';
 import './swarm-panel.css';
 
-export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph';
+export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
 
 export interface WorkstreamPanelRequest {
   workstreamId?: string | null;
@@ -621,6 +622,14 @@ function WorkstreamFusedPanel({
             }}
           />
         )}
+        {tab === 'settings' && (
+          <WorkstreamSettingsTab
+            key={activeWorkstream.id}
+            workstreamId={activeWorkstream.id}
+            locked={readOnly || activeWorkstream.status === 'archived'}
+            onNotify={onNotify}
+          />
+        )}
       </div>
     </div>
   );
@@ -638,7 +647,7 @@ function ConversationSwarmPanel({
 }) {
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [chosen, setChosen] = useState<string | null>(null);
-  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>('overview');
+  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'settings'>>('overview');
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
   const current = pickSwarm(state.swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
@@ -671,7 +680,7 @@ function ConversationSwarmPanel({
   const team = teamMembers(detail.members);
   const activeCount = team.filter((m) => m.state !== 'killed').length;
   const openMember = (memberId: string) => onOpenMember(detail.session.id, memberId);
-  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs'>; label: string; count?: number }> = [
+  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs' | 'settings'>; label: string; count?: number }> = [
     { id: 'overview', label: '总览' },
     { id: 'board', label: '看板', count: detail.posts.length },
     { id: 'members', label: '成员', count: activeCount },

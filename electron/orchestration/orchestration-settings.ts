@@ -1,3 +1,5 @@
+import { normalizeAgentModelSettings, type AgentModelSettings } from '../agent-runtime/model-settings.js';
+
 /**
  * Orchestration-related app settings. Only collaboration-platform, Auto Memory, and sub-agent
  * scheduling switches remain: the v1 runtime's review, publication, dispatch and verification
@@ -45,6 +47,8 @@ export interface OrchestrationSettings {
   maxRunningAgentsPerCli?: number;
   /** Minutes a running sub-agent turn may stay silent before its coordinator is told; 0 = never. Stored only when not the default. */
   agentStallWarningMinutes?: number;
+  /** Global CLI / model / effort choices per role; a Workstream may override each. Absent: the coordinator decides. */
+  agentModels?: AgentModelSettings;
 }
 
 export const AGENT_SCHEDULING_DEFAULTS = { maxRunningAgents: 4, maxRunningAgentsPerCli: 2, agentStallWarningMinutes: 10 } as const;
@@ -82,6 +86,7 @@ export function normalizeOrchestrationSettings(
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),
     ...(normalizeMemoryTidyUp(raw.memoryTidyUp) ? { memoryTidyUp: normalizeMemoryTidyUp(raw.memoryTidyUp)! } : {}),
+    ...(normalizeAgentModelSettings(raw.agentModels) ? { agentModels: normalizeAgentModelSettings(raw.agentModels)! } : {}),
     ...Object.fromEntries(AGENT_SCHEDULING_KEYS
       .filter((key) => isAgentSchedulingValue(key, raw[key]) && raw[key] !== AGENT_SCHEDULING_DEFAULTS[key])
       .map((key) => [key, raw[key]])),

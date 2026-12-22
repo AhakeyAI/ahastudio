@@ -22,6 +22,7 @@ import {
 import { SHARED_SPACE_MAX_DOC_BYTES, type SharedDocWriteResult, type SharedSpaceProvider } from './shared-space-provider.js';
 import {
   buildTaskAgentPreamble,
+  canServeAsOrchestrator,
   placedWorkspace,
   resolveAgentPolicy,
   resolveAgentTier,
@@ -46,7 +47,9 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
-import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
+import type { AgentModelRole, ResolvedAgentModel } from '../agent-runtime/model-settings.js';
+import type { WorkstreamAgentModels } from './workstream-agent-models.js';
+import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
   type ListTasksPageResult,
@@ -100,6 +103,8 @@ export interface WorkstreamServiceDeps {
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
+  /** The person's CLI / model / effort choices per role; without it the coordinator's values are used as given. */
+  agentModels?: WorkstreamAgentModels;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Durable sub-agent history (runtime.db); without it each timeline is saved to its own JSON file. */
@@ -180,6 +185,11 @@ const OPEN_TASK_STATUSES: ReadonlySet<WorkstreamTaskStatus> = new Set(['todo', '
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** What a new agent actually runs on, and which of the coordinator's values were not used. */
+function agentModelResult(agent: WorkstreamAgent, chosen: ResolvedAgentModel): Record<string, unknown> {
+  return { cliId: agent.cliId, model: agent.model, effort: agent.effort, ...(chosen.notes.length ? { modelNotes: chosen.notes } : {}) };
 }
 
 function excerpt(text: string, max = 120): string {
@@ -357,6 +367,9 @@ export class WorkstreamService {
   private readonly deleting = new Set<string>();
   isDeleting(id: string): boolean { return this.deleting.has(id); }
   private closed = false;
+
+  /** The person's model settings; absent in environments without them (tests). */
+  get agentModels(): WorkstreamServiceDeps['agentModels'] { return this.deps.agentModels; }
 
   constructor(private readonly deps: WorkstreamServiceDeps) {
     this.store = deps.store;
@@ -806,6 +819,48 @@ export class WorkstreamService {
   }
 
   /**
+   * The person changes one role's model setting for this Workstream only (null: inherit the global one).
+   * Task agents and Swarm members use it from the next spawn; the Orchestrator's model and effort from its
+   * next turn, and another CLI for it moves the conversation there first.
+   */
+  async setAgentModel(workstreamId: string, role: AgentModelRole, value: unknown): Promise<void> {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', '当前环境不支持模型设置。');
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
+    if (value !== null) {
+      const setting = models.parse(role, value);
+      const { cliId } = setting;
+      if (cliId) {
+        if (role === 'coordinator' && !canServeAsOrchestrator(cliId)) throw new WorkstreamError('invalid_argument', `${cliId} 不能作为协调者。`);
+        const available = this.deps.availableClis?.();
+        if (available && !available.includes(cliId)) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${cliId}，或它不能在 Workstream 中使用。`);
+      }
+      if (role === 'coordinator' && cliId) await this.moveOrchestrator(ws, { cliId, model: setting.model, effort: setting.effort });
+    }
+    await models.set(ws.id, role, value);
+    this.store.notifyChanged(ws.id, 'agent-models');
+  }
+
+  /** The CLI the Orchestrator runs on: its conversation's, or the recorded one before it has a conversation. */
+  orchestratorCli(workstreamId: string): string {
+    const ws = this.requireWorkstream(workstreamId);
+    const sessions = this.deps.orchestratorMaintenance?.();
+    const sessionId = sessions?.sessionFor(workstreamId);
+    return (sessionId ? sessions?.cli?.(sessionId) : null) ?? this.store.getAgent(ws.id, ws.orchestratorAgentId)?.cliId ?? 'codex';
+  }
+
+  private async moveOrchestrator(ws: Workstream, target: RolloverTarget): Promise<void> {
+    if (this.orchestratorCli(ws.id) === target.cliId) return;
+    if (this.deps.orchestratorMaintenance?.()?.sessionFor(ws.id)) await this.rollover.switchCli(ws.id, target);
+    this.store.updateAgent(ws.id, ws.orchestratorAgentId, target);
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'agent-message', from: 'user', to: [ORCHESTRATOR_HANDLE], summary: `人把协调者切换到 ${target.cliId}。`,
+    });
+  }
+
+  /**
    * The person sent a new message in the Orchestrator conversation: it clears the Orchestrator's own
    * unknown outcome, but only a message submitted after the flag was set (a message queued earlier
    * and released later never counts). Returns whether it cleared the flag.
@@ -858,6 +913,14 @@ export class WorkstreamService {
     return agent;
   }
 
+  /** The CLI, model and effort of a new task agent: the person's choices, then the coordinator's. */
+  private chooseTaskModel(workstreamId: string, args: Record<string, unknown>): ResolvedAgentModel {
+    const request = { cliId: str(args.cli), model: str(args.model), effort: str(args.effort) };
+    const fallback = this.deps.availableClis?.()[0] ?? 'codex';
+    return this.deps.agentModels?.resolve(workstreamId, 'task', request, fallback)
+      ?? { cliId: request.cliId ?? fallback, model: request.model ?? null, effort: request.effort ?? null, notes: [] };
+  }
+
   async spawnAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
@@ -873,13 +936,14 @@ export class WorkstreamService {
     // Pre-check the task before any worktree exists: present, open, writable.
     const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
-    const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
+    const chosen = this.chooseTaskModel(ws.id, args);
+    const { cliId } = chosen;
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
-    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, cliId, taskId, args });
+    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, chosen, taskId, args });
     const plan = this.runner.planAgent(ws, {
-      role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
+      role, title: str(args.title) ?? handle, handle, cliId, model: chosen.model, effort: chosen.effort,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
       readOnly: args.readOnly === true || args.policyCap === 'read-only',
       ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
@@ -922,7 +986,7 @@ export class WorkstreamService {
     await this.store.flushWorkstreamDurable(ws.id);
     if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
     return {
-      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
+      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, chosen), policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
       ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
       note: plan.worktree
@@ -1015,7 +1079,7 @@ export class WorkstreamService {
    */
   private async spawnIntegrationAgent(
     caller: WorkstreamCaller, ws: Workstream,
-    input: { handle: string; brief: string; cliId: string; taskId: string | null; args: Record<string, unknown> },
+    input: { handle: string; brief: string; chosen: ResolvedAgentModel; taskId: string | null; args: Record<string, unknown> },
   ): Promise<Record<string, unknown>> {
     if (caller.role !== 'orchestrator') throw new WorkstreamError('permission_denied', '只有 Orchestrator 能派发临时整合 Agent。', { reason: 'permission_denied' });
     const record = ws.gitIntegration;
@@ -1026,10 +1090,10 @@ export class WorkstreamService {
     }
     if (input.args.readOnly === true || input.args.role === 'listener') throw new WorkstreamError('invalid_argument', '临时整合 Agent 必须可写。');
     const repo = ws.repos.find((r) => r.rootPath === record.repoRootPath) ?? ws.repos.find((r) => r.repoId === ws.primaryRepoId);
-    this.runner.assertSubAgentCli(ws, { readOnly: false, ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}) }, input.cliId);
+    this.runner.assertSubAgentCli(ws, { readOnly: false, ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}) }, input.chosen.cliId);
     let agent = this.store.insertAgent(ws.id, {
-      role: 'task-agent', title: str(input.args.title) ?? `整合 ${record.integrationBranch}`, handle: input.handle, cliId: input.cliId,
-      model: str(input.args.model) ?? null, effort: str(input.args.effort) ?? null, readOnly: false, repoId: repo?.repoId ?? null,
+      role: 'task-agent', title: str(input.args.title) ?? `整合 ${record.integrationBranch}`, handle: input.handle, cliId: input.chosen.cliId,
+      model: input.chosen.model, effort: input.chosen.effort, readOnly: false, repoId: repo?.repoId ?? null,
       taskId: input.taskId, cwd: record.worktreePath, workspaceMode: 'worktree', worktreePath: record.worktreePath,
       branch: record.integrationBranch, ownsBranch: false, baseCommit: record.headOid,
       ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}),
@@ -1042,7 +1106,7 @@ export class WorkstreamService {
     });
     const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
     return {
-      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy, integrationId: record.id,
+      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, input.chosen), policy, integrationId: record.id,
       cwd: agent.cwd, worktreePath: agent.worktreePath,
       note: '它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。',
     };
@@ -1583,9 +1647,12 @@ export class WorkstreamService {
     }
     this.runner.assertSubAgentCli(ws, target, targetCli);
     const sameCli = targetCli === target.cliId;
+    // The person hands off to whatever they pick; the Orchestrator stays within the person's choices.
+    const chosen = caller.role === 'user' ? null
+      : this.deps.agentModels?.resolveHandoff(ws.id, { cliId: targetCli, model: str(args.model), effort: str(args.effort) }) ?? null;
     // A model or effort name of one CLI means nothing to another: cleared unless given again.
-    const model = args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null;
-    const effort = args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null;
+    const model = chosen?.model ?? (args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null);
+    const effort = chosen?.effort ?? (args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null);
     const autoStart = args.autoStart !== false;
     const ackToken = str(args.acknowledgeUnknownOutcome);
     const from = caller.role === 'user' ? 'user' : caller.handle;
@@ -1627,7 +1694,8 @@ export class WorkstreamService {
     }
     return {
       agent: workstreamAgentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
-      fromCli: outcome.fromCli, toCli: outcome.toCli, started: outcome.started,
+      fromCli: outcome.fromCli, toCli: outcome.toCli, model: agent.model, effort: agent.effort, started: outcome.started,
+      ...(chosen?.notes.length ? { modelNotes: chosen.notes } : {}),
       worktreePath: agent.worktreePath, branch: agent.branch, carriedMessages: outcome.carriedMessages,
       note: outcome.started
         ? '已切换 CLI 并立即带交接包开始；它完成或被阻塞时会回报你。'
@@ -2764,6 +2832,7 @@ export class WorkstreamService {
       throw error;
     }
     this.deps.timelineHistory?.confirmDetach(ws.id);
+    await this.deps.agentModels?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] model settings of a deleted Workstream were kept:', error));
     for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);
     for (const agent of agents) {

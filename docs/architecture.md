@@ -159,6 +159,13 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 此外，`workstream-rollover.ts` 结合 `context-watermark.ts` 监控 Orchestrator 上下文水位，支持空闲自动压缩与无状态换脑交接；`sweepStalled` / `sweepStalledWakes` 在达到 `agentStallWarningMinutes`（默认 10 分钟）与 2× 时长时发出停滞提醒（不自动强杀）。
 
+**Agent 模型设置**：人可以为协调者、Task agent 和 Swarm 成员分别指定 CLI、模型和思考等级。规则在 `agent-runtime/model-settings.ts`（纯函数），按 Workstream 保存与解析在 `workstream/workstream-agent-models.ts`。
+
+- 取值顺序（逐项）：固定值 > 协调者传入的值 > 默认值 > CLI 自己的默认。先看当前 Workstream 的设置，没有才用全局默认（`OrchestrationSettings.agentModels`）；Swarm 成员默认跟随 Task agent。
+- `SpawnAgent`、整合 Agent、协调者的 `HandoffAgent` 和 `swarm(action="add")` 都经过同一个解析。被忽略的参数写在返回的 `modelNotes` 里；固定配置用不了时明确报错，不会悄悄换成别的。改动只影响之后新建的 Agent。
+- 协调者的模型和思考等级从下一轮生效。中途换 CLI 走 `AgentSessionManager.switchProvider`：只在空闲时允许，旧进程确认退出后才启动新 CLI，对话 ID 和聊天记录不变，新 CLI 从空白上下文加交接简报开始；启动失败时旧对话仍可继续。
+- 只有人能改这些设置（`workstream:set-agent-model` 与应用设置 IPC）；已归档或只读的 Workstream 不可修改。
+
 ### 6.3 Swarm 2.0 协作模式
 
 - **入口**：主对话使用 `/swarm` 直接协作，或 `/teamwork` 先进入 `scoping` 制定分工蓝图、经用户本人回合 `swarm(action="approve_plan")` 确认后再启动成员；设置中显式开启 `swarmAutoTeam` 后，普通对话进入 lobby 模式，可在回合中调用 `start_swarm` 零重启组队。

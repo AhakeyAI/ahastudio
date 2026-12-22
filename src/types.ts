@@ -644,6 +644,10 @@ export interface AgentSessionsApi {
   approveAutoReviewDenial?: (opts: { id: string; denialId: string }) => AgentSessionResult;
   /** Native drivers and whether their CLI is installed. */
   drivers?: () => AgentSessionResult<{ drivers: AgentDriverSummary[] }>;
+  /** Which CLIs each role of the model settings may use. */
+  harnesses?: () => AgentSessionResult<{ harnesses: AgentHarness[] }>;
+  /** A CLI's models without opening a conversation. */
+  providerModels?: (opts: { provider: AgentDriverId }) => AgentSessionResult<ProviderModels>;
   /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
   handoff?: (opts: { id: string }) => AgentSessionResult<{ ptyId: string; cliId: AgentDriverId; cwd: string }>;
   /** Takes a handed-off session back once its terminal has exited. */
@@ -1360,6 +1364,49 @@ export interface ActivityApi {
   onOpenItem: (cb: (payload: { itemId: string }) => void) => () => void;
 }
 
+// Mirrors electron/agent-runtime/model-settings.ts.
+export type AgentModelRole = 'coordinator' | 'task' | 'swarm';
+
+export interface AgentModelSetting {
+  /** Null leaves the choice to the coordinator. */
+  cliId: AgentDriverId | null;
+  model: string | null;
+  effort: string | null;
+  mode: 'fixed' | 'default';
+  /** Swarm members only: use the task agents' setting. */
+  follow?: 'task';
+}
+
+export type AgentModelSettings = Partial<Record<AgentModelRole, AgentModelSetting>>;
+
+export interface EffectiveAgentModel {
+  setting: AgentModelSetting | null;
+  source: 'workstream' | 'global' | 'none';
+  followsTask: boolean;
+}
+
+export interface WorkstreamAgentModelsView {
+  override: AgentModelSettings;
+  global: AgentModelSettings;
+  effective: Record<AgentModelRole, EffectiveAgentModel>;
+  orchestrator: { cliId: string; sessionId: string | null };
+}
+
+/** One CLI in the model settings; a null problem means the role may use it. */
+export interface AgentHarness {
+  id: AgentDriverId;
+  coordinatorProblem: string | null;
+  agentProblem: string | null;
+  efforts: boolean;
+}
+
+export interface ProviderModels {
+  models: CodexModelOption[];
+  /** Known model ids while the CLI has not reported its own list. */
+  suggestions: string[];
+  efforts: string[];
+}
+
 export interface OrchestrationSettings {
   /**
    * Swarm: plain conversations start teams on their own only when `true` (default off). Workstream
@@ -1378,6 +1425,8 @@ export interface OrchestrationSettings {
   maxRunningAgentsPerCli?: number;
   /** Minutes a running sub-agent turn may stay silent before its coordinator is told (default 10; 0 = never). */
   agentStallWarningMinutes?: number;
+  /** Global model defaults per role; a Workstream's own setting wins. */
+  agentModels?: AgentModelSettings;
 }
 
 export interface PermissionPolicySettings {
@@ -1395,6 +1444,8 @@ export interface OrchestrationSettingsPatch {
   maxRunningAgents?: number;
   maxRunningAgentsPerCli?: number;
   agentStallWarningMinutes?: number;
+  /** One entry per role to change; null removes it. */
+  agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -2170,6 +2221,9 @@ export interface WorkstreamApi {
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator?: (opts: { workstreamId: string; mode: OrchestratorRolloverMode }) => WorkstreamResult<{ mode: OrchestratorRolloverMode; accepted: true }>;
+  /** The model settings of one Workstream (null setting: inherit the global default). */
+  agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;

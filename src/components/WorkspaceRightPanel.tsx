@@ -12,7 +12,7 @@ import {
 } from 'react';
 import {
   Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
-  PanelRightClose, Plus, RefreshCw, X,
+  PanelRightClose, Plus, RefreshCw, Settings2, X,
 } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
 import { isGitStatusEqual } from '../lib/git-status-equality';
@@ -63,6 +63,7 @@ const TOOL_ICONS: Record<RightPanelToolId, ReactElement> = {
   changes: <GitBranch size={14} />,
   files: <FolderTree size={14} />,
   worktrees: <GitFork size={14} />,
+  settings: <Settings2 size={14} />,
 };
 
 const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
@@ -75,6 +76,7 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
   changes: <GitBranch size={17} />,
   files: <FolderTree size={17} />,
   worktrees: <GitFork size={17} />,
+  settings: <Settings2 size={17} />,
 };
 
 export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';

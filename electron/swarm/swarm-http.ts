@@ -51,7 +51,7 @@ export async function dispatchSwarmTool(
     if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });
     const started = await service.startFromLobby(caller, args);
     const session = service.requireSession(started.swarmId);
-    return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis()) };
+    return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis(), '', service.memberModelGuidance(session.id)) };
   }
   assertSwarmToolAllowed(caller, tool, args);
   if (SWARM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
@@ -77,16 +77,17 @@ export async function dispatchSwarmTool(
         if (args.policy !== undefined && !isWorkerPolicyCap(args.policy)) {
           throw new OrchestrationError('invalid_argument', `未知的权限档位：${String(args.policy)}`);
         }
+        const wanted = { cli: str(args.cli) ?? '', model: str(args.model) ?? null, effort: str(args.effort) ?? null };
         const member = await service.addMember(caller, {
-          name: str(args.name) ?? '', cli: str(args.cli) ?? '', brief: str(args.brief) ?? '',
-          model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true || args.policy === 'read-only',
+          name: str(args.name) ?? '', brief: str(args.brief) ?? '', ...wanted, readOnly: args.readOnly === true || args.policy === 'read-only',
           ...(args.workspace === 'inherit' || args.workspace === 'worktree' || args.workspace === 'integration' ? { workspace: args.workspace } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
           ...(isWorkerPolicyCap(args.policy) ? { policy: args.policy } : {}),
         });
+        const { notes } = service.chooseModel(caller.swarmId, wanted);
         return {
-          name: member.name, cli: member.cliId, state: member.state, worktreePath: member.worktreePath, cwd: member.cwd,
+          name: member.name, cli: member.cliId, model: member.model, effort: member.effort, ...(notes.length ? { modelNotes: notes } : {}), state: member.state, worktreePath: member.worktreePath, cwd: member.cwd,
           policy: effectiveMemberPolicy(service.requireSession(caller.swarmId), member),
           ...(member.integrationId ? { integrationId: member.integrationId } : {}),
         };
