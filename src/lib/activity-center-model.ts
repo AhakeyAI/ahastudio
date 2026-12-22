@@ -379,9 +379,9 @@ function workstreamItems(snapshot: WorkstreamSnapshot, inputs: ActivityInputs): 
         ...base, group: 'needs', statusLabel: '结果未知', at: updatedAt,
         detail: { kind: 'outcome-unknown' }, signature: `unknown:${agent.updatedAt}`,
       });
-    } else if (agent.status === 'running' || agent.status === 'pending') {
+    } else if (agent.pausedByPerson || agent.status === 'running' || agent.status === 'pending') {
       items.push({
-        ...base, group: 'running', statusLabel: agent.status === 'pending' ? '排队中' : '运行中', at: updatedAt,
+        ...base, group: 'running', statusLabel: agent.pausedByPerson ? '已暂停' : agent.status === 'pending' ? '排队中' : '运行中', at: updatedAt,
         detail: { kind: 'running', current: agent.lastTurnText ? clip(agent.lastTurnText, 120) : null },
         signature: `running:${agent.turnCount}`,
       });

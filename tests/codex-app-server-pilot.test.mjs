@@ -91,6 +91,26 @@ test('a direct full-access conversation runs danger-full-access; a sandboxed wor
   assert.equal(workerTurn.sandboxPolicy.type, 'workspaceWrite');
 });
 
+test('a worker sends the effort it was opened with; a turn override sticks, null goes back to the CLI default', async (t) => {
+  const dir = mkdtempSync(join(cwd, '.codex-worker-effort-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const worker = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], null);
+  t.after(() => worker.close());
+  await worker.open({ cwd, model: 'gpt-5.5', effort: 'high', policy: 'workspace-write', permission: S('auto') });
+  const run = async (turnKey, extra = {}) => {
+    assert.equal((await worker.startTurn({ turnKey, prompt: 'x', ...extra })).status, 'accepted');
+    await worker.waitForIdle(2_000);
+  };
+  await run('e1');
+  await run('e2', { model: 'gpt-5.5-mini', effort: 'low' });
+  await run('e3');
+  await run('e4', { effort: null });
+  await run('e5');
+  const turns = traceReader(join(dir, 'rpc.jsonl'))('turn/start');
+  assert.deepEqual(turns.map((turn) => turn.effort ?? null), ['high', 'low', 'low', null, null]);
+  assert.equal(turns[1].model, 'gpt-5.5-mini');
+});
+
 test('own leaves Codex on its config, auto uses the auto reviewer, and read-only overrides the mode', async (t) => {
   const { manager, sent, info } = setup(t);
   const own = await manager.create({ cwd, policy: 'workspace-write', permission: S('own') });

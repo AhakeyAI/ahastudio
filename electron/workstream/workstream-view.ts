@@ -2,7 +2,7 @@ import type { PersistenceHealth } from '../persistence/persistence-health.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { listSwarmSummaries, type SwarmSummaryView } from '../swarm/swarm-view.js';
 import type { PendingPermissionRequest } from './workstream-agent-runner.js';
-import { workstreamAgentView, type WorkstreamService } from './workstream-service.js';
+import type { WorkstreamService } from './workstream-service.js';
 import type {
   AskUserQueueItem,
   SharedDocComment,
@@ -192,7 +192,7 @@ export async function buildWorkstreamSnapshot(
             }
           }
         }
-        return workstreamAgentView(agent, pending);
+        return service.agentView(agent, pending);
       }),
     askUserQueue: asks.items,
     docs,

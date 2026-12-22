@@ -449,6 +449,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   readonly exitConfirmed: Promise<void>;
   effectiveModel: string | null = null;
   effectiveEffort: string | null = null;
+  /** Thread start and resume take no effort, so the last one asked for goes with every turn that names none. */
+  private wantedEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
 
   constructor(
@@ -522,11 +524,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get latestTurnKey(): string | null { return this.outputTurnKey; }
   get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
-  async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
-    cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
+  async open({ cwd, model, effort, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
+    cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
     this.scope = executionScope ?? 'sandboxed-worker';
+    this.wantedEffort = effort ?? null;
     this.requestedPermission = permissionStateFrom({ permission, policy });
     const effective = this.clamp(this.requestedPermission).state;
     const wanted = codexPermissionPolicy(effective, this.scope);
@@ -814,6 +817,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
     };
     this.active = turn;
+    const turnEffort = effort === undefined ? this.wantedEffort : effort;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
       this.outputBuffer.reset();
@@ -822,7 +826,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       const result = object(await this.request('turn/start', {
         threadId: this.threadId,
         input: codexTurnInput(prompt, attachments),
-        ...(effort ? { effort } : {}),
+        ...(turnEffort ? { effort: turnEffort } : {}),
         ...(model ? { model } : {}),
         ...(sandboxPolicy ? { sandboxPolicy } : {}),
         ...(wanted ? {
@@ -832,6 +836,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       }));
       const id = string(object(result.turn).id);
       if (!id) throw new Error('Codex did not acknowledge a turn ID');
+      this.wantedEffort = turnEffort;
+      if (model) this.effectiveModel = model;
+      if (turnEffort) this.effectiveEffort = turnEffort;
       this.requestedPermission = requested;
       this.appliedPermission = effectivePermission;
       if (wanted) this.appliedPolicy = wanted;

@@ -16,6 +16,7 @@ import type {
   WorkstreamBoardEvent,
   WorkstreamDeleteResult,
   WorkstreamEvent,
+  WorkstreamAgentModelInput,
   WorkstreamHandoffInput,
   WorkstreamHandoffResult,
   WorkstreamRepoBinding,
@@ -56,6 +57,9 @@ export interface WorkstreamTransport {
   // Conversation, tasks and decisions
   sendToAgent(input: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }): Promise<TransportResult<{ accepted: boolean }>>;
   interruptAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ interrupted: boolean }>>;
+  pauseAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown?: boolean; agent: WorkstreamAgentView }>>;
+  resumeAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ resumed: boolean; agent: WorkstreamAgentView }>>;
+  changeAgentModel(input: WorkstreamAgentModelInput): Promise<TransportResult<{ changed: boolean; agent: WorkstreamAgentView }>>;
   renameAgent(input: { workstreamId: string; agentId: string; title: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   handoffAgent(input: WorkstreamHandoffInput): Promise<TransportResult<WorkstreamHandoffResult>>;
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
@@ -127,6 +131,9 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   ensureOrchestrator: via('ensureOrchestrator'),
   sendToAgent: via('sendToAgent'),
   interruptAgent: via('interruptAgent'),
+  pauseAgent: via('pauseAgent'),
+  resumeAgent: via('resumeAgent'),
+  changeAgentModel: via('changeAgentModel'),
   renameAgent: via('renameAgent'),
   handoffAgent: via('handoffAgent'),
   answerAskUser: via('answerAskUser'),

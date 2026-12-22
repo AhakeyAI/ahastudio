@@ -5,8 +5,9 @@ import {
   readOnlyWarning, roleMeta, roleName, sameKind, settingFromDraft, sourceOptions, withCli,
   type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope,
 } from '../lib/agent-model-settings';
+import { useProviderModels } from '../hooks/useProviderModels';
 import { effortLabel } from '../lib/composer-tokens';
-import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId, ProviderModels } from '../types';
+import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId } from '../types';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
 import {
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, LoadingSpinner, Segmented, Select,
@@ -73,21 +74,6 @@ export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, ca
       ))}
     </div>
   );
-}
-
-function useProviderModels(cliId: AgentDriverId | null): ProviderModels | null {
-  const [state, setState] = useState<{ cliId: string; value: ProviderModels } | null>(null);
-  useEffect(() => {
-    if (!cliId) return;
-    let live = true;
-    const empty: ProviderModels = { models: [], suggestions: [], efforts: [] };
-    const load = window.vibeMeet?.agentSessions?.providerModels;
-    void (load ? load({ provider: cliId }).catch(() => null) : Promise.resolve(null)).then((res) => {
-      if (live) setState({ cliId, value: res?.ok ? { models: res.models, suggestions: res.suggestions, efforts: res.efforts } : empty });
-    });
-    return () => { live = false; };
-  }, [cliId]);
-  return state && state.cliId === cliId ? state.value : null;
 }
 
 /** CLI, model and effort of one configuration; with `fallbackFor` it is optional and must be another CLI. */

@@ -2048,6 +2048,15 @@ export interface WorkstreamAgentView {
   archived?: 'computer-kept' | 'computer-deleted';
   cliId: string;
   model: string | null;
+  effort?: string | null;
+  /** What the live process reports; tells what the CLI's own defaults are. */
+  effectiveModel?: string;
+  effectiveEffort?: string;
+  /** The person paused it: messages queue until they resume it. */
+  pausedByPerson?: boolean;
+  /** The person picked its model, so the Orchestrator cannot change it. */
+  modelPinned?: boolean;
+  integrationId?: string | null;
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: 'worktree' | 'inherit' | 'none';
@@ -2188,6 +2197,13 @@ export interface WorkstreamHandoffInput {
   autoStart?: boolean;
 }
 
+export interface WorkstreamAgentModelInput {
+  workstreamId: string;
+  agentId: string;
+  model: string | null;
+  effort: string | null;
+}
+
 export interface WorkstreamHandoffResult {
   agent: WorkstreamAgentView;
   fromCli: string;
@@ -2231,6 +2247,10 @@ export interface WorkstreamApi {
   ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
+  pauseAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown?: boolean; agent: WorkstreamAgentView }>;
+  resumeAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ resumed: boolean; agent: WorkstreamAgentView }>;
+  /** Same CLI only: the conversation stays (another CLI goes through `handoffAgent`). */
+  changeAgentModel: (opts: WorkstreamAgentModelInput) => WorkstreamResult<{ changed: boolean; agent: WorkstreamAgentView }>;
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
