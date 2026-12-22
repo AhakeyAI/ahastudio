@@ -1,13 +1,15 @@
-// One Orchestrator turn on a real agent CLI: Claude Code (`-p --resume`) or Codex (`exec` / `exec resume`),
+// One Orchestrator turn on a real agent CLI: Claude Code (`-p --resume`), Codex (`exec` / `exec resume`) or
+// Antigravity (`agy acp`, see agy.mjs),
 // with the app's Orchestrator instructions and only the Aha MCP server (the real stdio proxy) mounted.
 // Stream parsing adapted from Orca's bot-orchestration-eval-agent-stream.ts (stablyai/orca `9632b2a32d1`, MIT).
 import { spawn, spawnSync } from 'node:child_process';
+import { runAgyTurn } from './agy.mjs';
 import {
   CLAUDE_BUILTIN_MULTI_AGENT_TOOLS, CLAUDE_PARENT_SESSION_ENV_KEYS, WORKSTREAM_TOOL_NAMES,
-  agentMcpServerPath, claudeAhaMcpConfig, launchPlanFor, resolveBinaryFromPath,
+  agentMcpServerPath, claudeAhaMcpConfig, codexMcpConfigArgs, launchPlanFor, resolveBinaryFromPath,
 } from './dist.mjs';
 
-export const EVAL_AGENTS = ['claude', 'codex'];
+export const EVAL_AGENTS = ['claude', 'codex', 'agy'];
 
 /** How to start a CLI without a shell (npm shims run through node), or throws. */
 export function cliLaunch(cli) {
@@ -45,15 +47,13 @@ export function turnArgs({ agent, cwd, instructions, mcp, sessionId, model }) {
     ];
   }
   const config = [
-    `developer_instructions=${tomlString(instructions)}`,
+    '-c', `developer_instructions=${tomlString(instructions)}`,
     // The person's own MCP servers and plugins may reach real services; only the Aha server is mounted.
-    'mcp_servers={}',
-    `mcp_servers.aha.command=${tomlString(node)}`,
-    `mcp_servers.aha.args=${JSON.stringify([agentMcpServerPath.replace(/\\/g, '/')])}`,
-    `mcp_servers.aha.env={ AHA_AGENT_URL = ${tomlString(mcp.AHA_AGENT_URL)}, AHA_AGENT_TOKEN = ${tomlString(mcp.AHA_AGENT_TOKEN)} }`,
-    ...WORKSTREAM_TOOL_NAMES.map((tool) => `mcp_servers.aha.tools.${tool}.approval_mode="approve"`),
-    'features.plugins=false',
-  ].flatMap((entry) => ['-c', entry]);
+    '-c', 'mcp_servers={}',
+    '-c', 'features.plugins=false',
+    // The app's own arguments: they also turn off Codex's built-in multi-agent tools for an Orchestrator.
+    ...codexMcpConfigArgs(node, { serverPath: agentMcpServerPath, env: mcp, approvedTools: WORKSTREAM_TOOL_NAMES }),
+  ];
   const common = ['--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', ...(model ? ['-m', model] : []), ...config];
   return sessionId ? ['exec', 'resume', ...common, sessionId, '-'] : ['exec', ...common, '-C', cwd, '-'];
 }
@@ -64,8 +64,9 @@ function killTree(child) {
   else child.kill('SIGKILL');
 }
 
-/** Runs one turn; the prompt goes in on stdin (both CLIs read it with no prompt argument / `-`). */
-export function runTurn({ agent, cwd, instructions, message, mcp, sessionId, model, timeoutMs }) {
+/** Runs one turn; Claude Code and Codex take the prompt on stdin (no prompt argument / `-`), agy over ACP. */
+export function runTurn({ agent, cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed }) {
+  if (agent === 'agy') return runAgyTurn({ cwd, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed });
   const plan = cliLaunch(agent);
   const args = [...plan.args, ...turnArgs({ agent, cwd, instructions, mcp, sessionId, model })];
   return new Promise((resolve) => {

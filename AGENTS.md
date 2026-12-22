@@ -16,7 +16,7 @@ Swarm 2.0. Plain CSS, no Tailwind. UI text is Chinese; code comments are English
 | `npm run test:e2e` | `build:electron` + `tests/workstream-swarm-git-e2e.test.mjs` and `tests/permission-cross-layer-e2e.test.mjs` |
 | `npm run test:e2e:ui` | Real-Electron Playwright golden-path UI specs in `tests/e2e-ui/` (requires `npm run build` first) |
 | `npm test` | `build:electron` + every `tests/*.test.mjs` (includes the real-Git E2E) |
-| `npm run eval:workstream -- --agent claude\|codex` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
+| `npm run eval:workstream -- --agent claude\|codex\|agy` | Opt-in real-CLI Orchestrator benchmark (spends quota; never in `npm test`) |
 
 Run a subset after `npm run build:electron`:
 
@@ -29,10 +29,10 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   isolation, retired D7 tool/action absence, D7.1 managed delivery, I4 outcome recovery, and clean/dirty
   worktree lifecycle. Run it after touching worktree, permission, or runner code.
 - `npm run eval:workstream` (ported from Orca's `eval:bot-orchestration`) runs the real Orchestrator rules,
-  tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex CLI against a stand-in host
+  tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex / Antigravity CLI against a stand-in host
   (`scripts/workstream-eval/stand-in.mjs`) that records every Workstream tool call; sub-agents get real worktrees with
   scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`); the
-  report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model`,
+  report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model` (agy: `gemini-4-neon@medium` adds an effort),
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
   checks the graders and the stand-in without quota.

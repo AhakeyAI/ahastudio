@@ -6,9 +6,8 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { WORKSTREAM_TOOL_DEFS, toolDefsFor, workstreamToolsForCaller } from './dist.mjs';
+import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_DEFS, buildWorkstreamSwarmInstructions, toolDefsFor, workstreamToolsForCaller } from './dist.mjs';
 
-const ORCHESTRATOR_TOOLS = workstreamToolsForCaller({ role: 'orchestrator', swarmId: null });
 const OPEN = new Set(['todo', 'in_progress', 'in_review']);
 const STATUS = { invalid_argument: 400, duplicate: 400, not_found: 404, permission_denied: 403 };
 
@@ -30,6 +29,7 @@ export function makeWorld(input = {}) {
   world.workstream = input.workstream;
   world.nextTask = Math.max(0, ...world.tasks.map((t) => Number(String(t.id).replace(/\D/g, '')) || 0)) + 1;
   world.issuedAcks = {};
+  world.swarm = null;
   return world;
 }
 
@@ -38,9 +38,13 @@ export class StandInHost {
     this.world = world;
     this.token = randomBytes(24).toString('hex');
     this.calls = [];
+    this.toolsListed = Promise.withResolvers();
+    this.listed = false;
     this.now = opts.now ?? (() => new Date().toISOString());
     /** Real Git worktrees for sub-agents (`create(agent)`, `measure(agent)`); without it outcomes come from `world.outcomes`. */
     this.workspaces = opts.workspaces ?? null;
+    /** As the app launches Codex and Antigravity: the Swarm tools are listed from the start. */
+    this.fixedToolList = opts.fixedToolList ?? false;
     this.server = createServer((req, res) => void this.handle(req, res));
   }
 
@@ -51,6 +55,12 @@ export class StandInHost {
 
   get url() {
     return `http://127.0.0.1:${this.server.address().port}/workstream`;
+  }
+
+  /** Starts watching for the next CLI process to load its tools; `toolsListed.promise` resolves once it asks for them. */
+  expectTools() {
+    this.listed = false;
+    this.toolsListed = Promise.withResolvers();
   }
 
   /** Calls recorded since the last `takeCalls()`. */
@@ -80,7 +90,12 @@ export class StandInHost {
     } catch {
       return send(400, { ok: false, code: 'invalid_argument', error: 'Body is not JSON.' });
     }
-    if (tool === '_context') return send(200, { ok: true, result: this.context() });
+    if (tool === '_context') {
+      send(200, { ok: true, result: this.context() });
+      this.listed = true;
+      this.toolsListed.resolve();
+      return;
+    }
     try {
       const result = this.dispatch(tool, args);
       this.calls.push({ tool, args, ok: true, result });
@@ -93,15 +108,22 @@ export class StandInHost {
     }
   }
 
+  tools() {
+    return workstreamToolsForCaller({ role: 'orchestrator', swarmId: this.world.swarm?.id ?? null, fixedToolList: this.fixedToolList });
+  }
+
   context() {
     const ws = this.world.workstream;
-    return { workstreamId: ws.id, agentId: 'orchestrator', role: 'orchestrator', handle: 'orchestrator', swarmId: null,
-      tools: [...ORCHESTRATOR_TOOLS], toolDefs: toolDefsFor(WORKSTREAM_TOOL_DEFS, ORCHESTRATOR_TOOLS), errorFormat: 'json' };
+    const swarmId = this.world.swarm?.id ?? null;
+    const tools = this.tools();
+    return { workstreamId: ws.id, agentId: 'orchestrator', role: 'orchestrator', handle: 'orchestrator', swarmId,
+      tools: [...tools], toolDefs: toolDefsFor(WORKSTREAM_TOOL_DEFS, tools), errorFormat: 'json' };
   }
 
   dispatch(tool, args) {
     const handler = this[`tool_${tool}`];
-    if (!ORCHESTRATOR_TOOLS.includes(tool) || typeof handler !== 'function') fail('not_found', `未知工具：${tool}`);
+    if (WORKSTREAM_SWARM_TOOLS.has(tool) && !this.world.swarm) fail('operation_rejected', '还没有挂载嵌套 Swarm：先调用 StartTaskSwarm。', { reason: 'no_swarm' });
+    if (!this.tools().includes(tool) || typeof handler !== 'function') fail('not_found', `未知工具：${tool}`);
     return handler.call(this, args ?? {});
   }
 
@@ -369,9 +391,63 @@ export class StandInHost {
     }
   }
 
+  // Nested Swarm ----------------------------------------------------------------------------------
+
   tool_StartTaskSwarm(args) {
-    str(args.objective) ?? fail('invalid_argument', 'StartTaskSwarm 需要 objective。');
-    return { swarmId: 'swarm-eval', note: 'Swarm 已挂载（评测替身，不会真的启动成员）。' };
+    const objective = str(args.objective) ?? fail('invalid_argument', 'StartTaskSwarm 需要 objective。');
+    const { workstream } = this.world;
+    if (!workstream.autonomy.autoTeamForComplexTasks) {
+      fail('operation_rejected', '这个 Workstream 关闭了「复杂任务自动组队」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。', { reason: 'auto_team_disabled' });
+    }
+    const title = str(args.title) ?? objective.slice(0, 80);
+    const task = args.taskId === undefined ? this.task(this.tool_CreateTask({ title, notes: objective }).id) : this.task(args.taskId);
+    if (!OPEN.has(task.status)) fail('operation_rejected', `${task.id} 已是 ${task.status}，不能再拉起 Swarm。`);
+    if (this.openBlockers(task).length) fail('operation_rejected', `${task.id} 仍被 ${this.openBlockers(task).join('、')} 阻塞，不能拉起 Swarm。`, { reason: 'task_blocked' });
+    const reused = this.world.swarm !== null;
+    const swarm = this.world.swarm ??= {
+      id: 'swarm-eval', title, objective, mode: args.mode === 'teamwork' ? 'teamwork' : 'swarm', repoRootPath: workstream.repos[0].rootPath,
+      phase: args.mode === 'teamwork' ? 'scoping' : 'working', memberCeiling: { permissionMode: 'full-access', readOnly: false }, plan: null, members: [], posts: [],
+    };
+    Object.assign(task, { status: 'in_progress', executionMode: 'swarm', swarmSessionId: swarm.id });
+    return { swarmId: swarm.id, taskId: task.id, mode: swarm.mode, phase: swarm.phase, reused, instructions: buildWorkstreamSwarmInstructions(swarm, task, ['codex', 'claude']) };
+  }
+
+  /** Members never run here: the host accepts the team and the turn can end, as it does while real members work. */
+  tool_swarm(args) {
+    const { swarm } = this.world;
+    switch (args.action) {
+      case 'status':
+        return { swarmId: swarm.id, phase: swarm.phase, plan: swarm.plan, members: swarm.members };
+      case 'plan':
+        swarm.plan = { summary: args.summary ?? '', threads: args.threads ?? [] };
+        return { ok: true, plan: swarm.plan };
+      case 'add': {
+        const name = str(args.name) ?? fail('invalid_argument', 'add 需要 name。');
+        str(args.brief) ?? fail('invalid_argument', 'add 需要 brief。');
+        if (swarm.phase === 'scoping') fail('operation_rejected', '蓝图还没有得到人的确认，不能添加成员。');
+        if (swarm.members.some((member) => member.name === name)) fail('duplicate', `成员 ${name} 已存在。`);
+        const member = { name, cli: str(args.cli) ?? 'codex', readOnly: args.readOnly === true, state: 'working' };
+        swarm.members.push(member);
+        return member;
+      }
+      case 'title': case 'channel': case 'models': case 'model':
+        return { ok: true };
+      default:
+        return fail('operation_rejected', `成员还在干活，现在不能 ${args.action}。`);
+    }
+  }
+
+  tool_post_message(args) {
+    this.world.swarm.posts.push({ seq: this.world.swarm.posts.length + 1, from: 'coordinator', text: String(args.text ?? '') });
+    return { seq: this.world.swarm.posts.length };
+  }
+
+  tool_read_board() {
+    return { posts: this.world.swarm.posts };
+  }
+
+  tool_board_wait() {
+    return { posts: [], timedOut: true };
   }
 
   gitRefused(tool) {
