@@ -331,6 +331,25 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     backup/restore and unknown-outcome reviews through `ProfileBackupSection`. Run `tests/sqlite-p6.test.mjs`;
     after `npm run build` and `npx electron-builder --win dir --x64 --publish never`, run
     `node scripts/sqlite-p6-packaged-smoke.mjs` for the real app.asar smoke.
+  - Model settings (CLI / model / effort of the coordinator, task agents and Swarm members): pure rules in
+    `agent-runtime/model-settings.ts` (fixed > coordinator's value > default > CLI default, per field; a Workstream's own
+    choice before the global `OrchestrationSettings.agentModels`; Swarm members follow task agents), overrides and the one
+    resolver in `workstream/workstream-agent-models.ts` (`app-state.db` `state_documents`, domain
+    `agent-models:<workstreamId>`). Every path that creates or hands off an agent for a coordinator must go through it;
+    only the person writes it. A task / Swarm setting may carry a `fallback` on another CLI: while `AgentAdmission` has a
+    cool-down for the setting's CLI, `applyModelFallback` starts new agents on it (note in `modelNotes`, board event,
+    `ResolvedAgentModel.limitedCli`), or stays and waits when the fallback cannot run them; handoffs and existing agents
+    never move. `task:<kind>` settings (research / review / test / integration) narrow the task agents' one: `SpawnAgent`
+    takes `kind`, integration agents are recognized by the host, a Workstream's task setting beats a global kind, and the
+    kind of each agent is kept as `agentKinds` in the same document so handoffs follow it. The person adds up to 8 own kinds
+    (`OrchestrationSettings.taskKinds`, global, role `task:custom-<id>`): the coordinator names them by name, reads ignore a
+    deleted kind at once and `pruneKinds` cleans up behind it. Orchestrator rules are fixed at launch, so
+    `AgentSessionManager.changedModelGuidance` tells a running one about changed model settings and kinds on its next turn.
+    The Orchestrator's model applies from its next turn; another CLI goes through
+    `AgentSessionManager.switchProvider` (idle only, after the OS exit, same conversation id, fresh context with a
+    briefing). Renderer: `src/lib/agent-model-settings.ts`, `src/components/AgentModel{Editor,DefaultsPanel}.tsx`,
+    `src/components/workstream/WorkstreamSettingsTab.tsx` (pinned right-panel tool `settings`). Tests:
+    `tests/agent-model-settings.test.mjs`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

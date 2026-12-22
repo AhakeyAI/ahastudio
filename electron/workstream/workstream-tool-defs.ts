@@ -93,7 +93,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
   },
   SpawnAgent: {
-    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you.',
+    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you. The result returns the cliId / model / effort actually used: the person\'s model settings win over yours, and modelNotes says what was ignored.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,6 +112,10 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
           description: 'Lower this agent below the Workstream ceiling; never above it. Legacy tiers (read-only | workspace-write | full-auto) or permission modes (ask | accept-edits | auto | full-access); read-only also makes the agent read-only.',
         },
         role: { type: 'string', enum: ['task-agent', 'listener'] },
+        kind: {
+          type: 'string',
+          description: 'The agent\'s main deliverable; the person can choose a CLI / model per kind. One of research | review | test | other, or the exact name of a kind the person defined (listed in your instructions). research: read code or docs, find a cause, audit existing code or plan, without changing code. review: judge changes someone already made (a diff, a branch, another agent\'s work). test: mainly write or run tests, or reproduce a problem. other (default): everything else, including code changes that bring their own tests.',
+        },
         integration: { type: 'boolean', description: 'Temporary integration agent: works in the GitMerge integration worktree to resolve a conflict, never commits or pushes. Archive it before GitMerge continue / abort / finalize.' },
       },
       required: ['handle', 'brief'],

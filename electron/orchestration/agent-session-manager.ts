@@ -204,12 +204,18 @@ interface Session {
   turnSubmittedAt?: number;
   /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
   launchedWorkstreamId?: string | null;
+  /** The sub-agent model guidance in the live process's rules, and the last one the conversation was told. */
+  modelGuidance?: { launched: string; told: string };
   /** Built and prepended to the provider prompt of the next accepted turn only (display stays clean). */
   nextTurnPrefix?: (() => string) | null;
   /** A maintenance step (compact / rollover) owns the session: no idle signal or system wake meanwhile. */
   holdIdle?: boolean;
   /** Completed non-`/compact` turns, the cooldown clock of automatic maintenance. */
   regularTurns: number;
+  /** The coordinator model last asked for and what the driver made of it, so an alias is not sent again every turn. */
+  appliedModel?: { asked: string; got: string | null };
+  /** The provider is being replaced: the stored row stays on the old conversation until the new one is open. */
+  switching?: boolean;
   /** Durable history holds turns not loaded into the timeline yet (read on first view). */
   unloaded?: boolean;
   loading?: Promise<void>;
@@ -255,6 +261,10 @@ export interface AgentSessionManagerDependencies {
   onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
+  /** What the Orchestrator's rules say about sub-agent models; a change made while it runs is told on its next turn. */
+  subAgentModelGuidance?: (workstreamId: string) => string;
+  /** The person's model and effort for a Workstream's Orchestrator on this provider; used by every turn that names none. */
+  coordinatorModel?: (workstreamId: string, provider: AgentProvider) => { model: string | null; effort: string | null } | null;
   /** Fence the Orchestrator running marker and policy before dispatch. */
   flushOrchestration?: (workstreamId: string, dispatchOrchestrator?: boolean) => Promise<void>;
   /** The Workstream a new or adopted session belongs to when none is given (D1: the active one). */
@@ -871,6 +881,15 @@ export class AgentSessionManager {
     options?: { skipPrefix?: boolean },
   ): Promise<TurnDelivery> {
     const { info, timeline } = session;
+    const chosen = this.coordinatorModel(info);
+    if (chosen) {
+      const applied = session.appliedModel?.asked === chosen.model && session.appliedModel?.got === info.model;
+      input = {
+        ...input,
+        ...(!input.model && chosen.model && !applied ? { model: chosen.model } : {}),
+        ...(input.effort === undefined && chosen.effort ? { effort: chosen.effort } : {}),
+      };
+    }
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
     const armedPrefix = options?.skipPrefix ? null : session.nextTurnPrefix ?? null;
@@ -928,6 +947,8 @@ export class AgentSessionManager {
     const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
     const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
     if (correction) memory = correction.text + memory;
+    const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
+    if (guidance) memory = `${guidance.text}${memory}`;
     const personTurn = !origin && !display?.commandKind;
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
     if (personTurn) {
@@ -993,6 +1014,7 @@ export class AgentSessionManager {
     if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      guidance?.accepted();
       recall?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
@@ -1018,6 +1040,7 @@ export class AgentSessionManager {
         if (driver.effectiveEffort !== undefined) info.effort = driver.effectiveEffort;
         else if (input.effort !== undefined) info.effort = input.effort;
       }
+      if (input.model) session.appliedModel = { asked: input.model, got: info.model };
       if (input.network !== undefined) info.network = input.network;
       timeline.setMeta({
         model: info.model, readOnly: info.policy === 'read-only',
@@ -1345,6 +1368,27 @@ export class AgentSessionManager {
    * thread cannot start, the old thread stays resumable. Never counts as the person's message.
    */
   async rolloverSession(id: string, prompt: string, options: { displayPrompt?: string } = {}): Promise<TurnDelivery> {
+    return this.replaceThread(id, prompt, options);
+  }
+
+  /**
+   * Continues an idle conversation on another provider: same session id and timeline, a fresh provider
+   * thread, and one system turn with `prompt` (none when the conversation never had a turn). The new
+   * process starts only after the old one's OS exit is confirmed; until it is open the stored
+   * conversation stays the old one, and a failed start leaves that one resumable.
+   */
+  async switchProvider(
+    id: string, target: { provider: AgentProvider; model: string | null; effort: string | null }, prompt: string, options: { displayPrompt?: string } = {},
+  ): Promise<{ switched: boolean; delivery: TurnDelivery }> {
+    const before = this.sessions.get(id)?.info.provider;
+    const delivery = await this.replaceThread(id, prompt, options, target);
+    return { switched: before !== target.provider && this.sessions.get(id)?.info.provider === target.provider, delivery };
+  }
+
+  private async replaceThread(
+    id: string, prompt: string, options: { displayPrompt?: string },
+    target?: { provider: AgentProvider; model: string | null; effort: string | null },
+  ): Promise<TurnDelivery> {
     const unsaved = this.storageRefusal();
     if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
@@ -1354,6 +1398,17 @@ export class AgentSessionManager {
     const refusal = this.maintenanceRefusal(session);
     if (refusal) return { status: 'not_accepted', reason: refusal };
     const { info } = session;
+    const capabilities = target ? driverCapabilities(target.provider) : null;
+    if (capabilities && !capabilities.orchestration && this.orchestratorOf(info)) {
+      return { status: 'not_accepted', reason: '这个 CLI 不能作为协调者' };
+    }
+    if (capabilities && info.permission.readOnly && !capabilities.supportsReadOnly) {
+      return { status: 'not_accepted', reason: '当前会话是只读，而这个 CLI 不能强制只读；请先切换权限' };
+    }
+    const identity = {
+      provider: info.provider, capabilities: info.capabilities, model: info.model, effort: info.effort,
+      permission: info.permission, policy: info.policy, network: info.network,
+    };
     const previous = {
       hasTurns: session.hasTurns, providerSessionId: info.providerSessionId, goal: info.goal, usage: info.contextUsage, prefix: session.nextTurnPrefix ?? null,
     };
@@ -1370,7 +1425,16 @@ export class AgentSessionManager {
         session.driver = null;
         info.status = 'starting';
         this.sessionsChanged();
-        await driver.close();
+        await driver.close(Boolean(target));
+        if (target && !await waitForProcessExit(driver)) throw new Error('原协调者进程尚未确认退出，没有切换');
+      }
+      if (target && capabilities) {
+        session.switching = true;
+        session.appliedModel = undefined;
+        Object.assign(info, {
+          provider: target.provider, capabilities, model: target.model, effort: capabilities.efforts ? target.effort : null,
+          ...sessionPermission(target.provider, { permission: info.permission }), network: capabilities.network && info.network,
+        });
       }
       await this.connect(session, false);
     } catch (error) {
@@ -1386,9 +1450,23 @@ export class AgentSessionManager {
       info.goal = previous.goal;
       info.contextUsage = previous.usage;
       session.nextTurnPrefix = previous.prefix;
+      if (session.switching) {
+        Object.assign(info, identity);
+        session.appliedModel = undefined;
+        session.switching = false;
+      }
       this.sessionsChanged();
       if (!this.drainQueue(session)) this.coordinatorSettled(session);
       return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
+    }
+    if (session.switching) {
+      session.switching = false;
+      this.sessionsChanged();
+      if (!previous.hasTurns) {
+        session.brainPending = 'first';
+        if (!this.drainQueue(session)) this.coordinatorSettled(session);
+        return { status: 'accepted' };
+      }
     }
     session.turnSubmittedAt = undefined;
     const delivery = await this.startTurn(
@@ -1736,6 +1814,18 @@ export class AgentSessionManager {
     return !handoff && Boolean(providerSessionId) && !session.driver?.alive && (status === 'suspended' || status === 'failed');
   }
 
+  /** The last model list a provider reported, from any session or the persisted catalog. */
+  providerModelList(provider: AgentProvider): CodexModelOption[] {
+    return structuredClone(this.providerModels.get(provider) ?? []);
+  }
+
+  /** Keeps a model list read outside a session (Codex's own catalog). */
+  rememberModels(provider: AgentProvider, models: CodexModelOption[]): void {
+    if (!models.length || JSON.stringify(models) === JSON.stringify(this.providerModels.get(provider))) return;
+    this.providerModels.set(provider, structuredClone(models));
+    void this.deps.modelCache?.save(provider, models).catch(() => console.warn('[models] cache write skipped'));
+  }
+
   /**
    * Models the session's driver offers: the live process first, then another live session of the
    * same provider, then the last persisted catalog for that provider so suspended tabs can pick a
@@ -1857,6 +1947,9 @@ export class AgentSessionManager {
     info.effectivePermission = null;
     if (resume) this.sessionsChanged();
     const generation = ++session.generation;
+    const chosen = this.coordinatorModel(info);
+    const model = chosen?.model ?? info.model;
+    const effort = chosen?.effort ?? info.effort;
     try {
       if (info.workstreamId && this.deps.flushOrchestration) {
         await this.deps.flushOrchestration(info.workstreamId);
@@ -1866,6 +1959,7 @@ export class AgentSessionManager {
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
+      const guidance = workstreamId ? this.deps.subAgentModelGuidance?.(workstreamId) ?? null : null;
       let developerInstructions: string | undefined;
       if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
       else if (swarmId) developerInstructions = this.deps.swarmInstructions!(info.id, swarmId);
@@ -1887,12 +1981,13 @@ export class AgentSessionManager {
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
       session.launchedBrainMcp = brainMcp;
       session.launchedWorkstreamId = workstreamId;
+      session.modelGuidance = guidance === null ? undefined : { launched: guidance, told: guidance };
       info.provider = driver.provider;
       const openedId = await driver.open({
-        cwd: info.cwd, model: info.model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
+        cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
-        ...(rejoin || info.effort ? { effort: info.effort } : {}),
-        ...(rejoin ? { restoreSavedEffort: !explicitEffort } : {}),
+        ...(rejoin || effort ? { effort } : {}),
+        ...(rejoin ? { restoreSavedEffort: !explicitEffort && !chosen?.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
@@ -1920,13 +2015,13 @@ export class AgentSessionManager {
         void this.deps.modelCache?.save(info.provider, offeredModels).catch(() => console.warn('[models] cache write skipped'));
       }
       // What the provider actually uses, e.g. a default from the person's own config.
-      info.model = session.driver.effectiveModel ?? info.model;
+      info.model = session.driver.effectiveModel ?? model;
       info.effort = session.driver.provider !== 'codex' && session.driver.effectiveEffort !== undefined
         ? session.driver.effectiveEffort
-        : (session.driver.effectiveEffort ?? info.effort);
+        : (session.driver.effectiveEffort ?? effort);
       info.effectivePermission = session.driver.runningPermissionMode?.() ?? null;
       info.status = 'idle';
-      timeline.setMeta({ alive: true, providerSessionId: info.providerSessionId });
+      timeline.setMeta({ alive: true, cliId: info.provider, model: info.model, providerSessionId: info.providerSessionId });
       void this.syncName(session);
     } catch (error) {
       if (this.disposing) {
@@ -1950,6 +2045,28 @@ export class AgentSessionManager {
   /** The Workstream this session orchestrates, or null (not an Orchestrator, or Workstreams are off). */
   private orchestratorOf(info: AgentSessionInfo): string | null {
     return this.workstreamsOn() && info.sessionRole === 'orchestrator' && info.workstreamId ? info.workstreamId : null;
+  }
+
+  /**
+   * The rules are fixed when the process starts, so a later change of the person's model settings or
+   * task kinds is told once. A turn after a compaction hears it again: the earlier note may be gone.
+   */
+  private changedModelGuidance(session: Session, contextRenewed: boolean): { text: string; accepted: () => void } | null {
+    const known = session.modelGuidance;
+    const workstreamId = session.launchedWorkstreamId;
+    if (!known || !workstreamId) return null;
+    const now = this.deps.subAgentModelGuidance?.(workstreamId) ?? '';
+    if (now === known.told && !(contextRenewed && now !== known.launched)) return null;
+    const body = now || 'The person removed their sub-agent model settings: cli / model / effort are yours to choose, and SpawnAgent `kind` takes research | review | test | other.';
+    return {
+      text: `[Host notice, not from the person] The settings for sub-agent models and task kinds changed. This replaces what your instructions said about them:\n${body}\n\n`,
+      accepted: () => { known.told = now; },
+    };
+  }
+
+  private coordinatorModel(info: AgentSessionInfo): { model: string | null; effort: string | null } | null {
+    const workstreamId = this.orchestratorOf(info);
+    return workstreamId ? this.deps.coordinatorModel?.(workstreamId, info.provider) ?? null : null;
   }
 
   /** D1 ownership for a new session: the given Workstream, else the active / default one while Workstreams are on. */
@@ -2204,7 +2321,7 @@ export class AgentSessionManager {
   }
 
   private recordSession(session: Session, closedAt?: number): void {
-    if (!this.journal) return;
+    if (!this.journal || (session.switching && !closedAt)) return;
     const { record, key } = this.sessionRow(session, closedAt);
     if (key === session.recorded) return;
     session.recorded = key;

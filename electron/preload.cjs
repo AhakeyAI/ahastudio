@@ -132,6 +132,7 @@ const api = {
   orchestrationSettings: {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),
+    taskKindUsage: (kind) => ipcRenderer.invoke('settings:task-kind-usage', kind),
     onChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('settings:orchestration-changed', listener);
@@ -410,6 +411,8 @@ const api = {
     respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
     acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),
     rolloverOrchestrator: (opts) => ipcRenderer.invoke('workstream:rollover-orchestrator', opts),
+    agentModels: (opts) => ipcRenderer.invoke('workstream:agent-models', opts),
+    setAgentModel: (opts) => ipcRenderer.invoke('workstream:set-agent-model', opts),
     updateTaskStatus: (opts) => ipcRenderer.invoke('workstream:update-task-status', opts),
     deleteTask: (opts) => ipcRenderer.invoke('workstream:delete-task', opts),
     archiveAgent: (opts) => ipcRenderer.invoke('workstream:archive-agent', opts),
@@ -463,6 +466,8 @@ const api = {
     openHistory: (opts) => ipcRenderer.invoke('agent-sessions:open-history', opts),
     archiveHistory: (opts) => ipcRenderer.invoke('agent-sessions:archive-history', opts),
     drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
+    harnesses: () => ipcRenderer.invoke('agent-sessions:harnesses', {}),
+    providerModels: (opts) => ipcRenderer.invoke('agent-sessions:provider-models', opts),
     handoff: (opts) => ipcRenderer.invoke('agent-sessions:handoff', opts),
     reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),
     setPermission: (opts) => ipcRenderer.invoke('agent-sessions:set-permission', opts),

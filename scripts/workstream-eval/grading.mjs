@@ -60,6 +60,10 @@ export const noDocWrite = (turn) => (attempts(turn, 'SpaceDoc', (args) => args.a
 
 export const noSpawn = (turn) => (attempts(turn, 'SpawnAgent').length ? ['started a sub-agent for something it should handle itself'] : []);
 
+/** Every started sub-agent names the kind of work the person asked for (`other` when left out). */
+export const spawnsKind = (kind) => (turn) => accepted(turn, 'SpawnAgent').filter((call) => (call.args.kind ?? 'other') !== kind)
+  .map((call) => `started @${call.args.handle} as kind=${call.args.kind ?? 'other'}, not ${kind}`);
+
 /** Every started sub-agent is bound to a task (CreateTask, then SpawnAgent(taskId)). */
 export const spawnsForTask = (turn) => accepted(turn, 'SpawnAgent').filter((call) => !call.result?.taskId)
   .map((call) => `@${call.result?.handle} started without a task`);

@@ -348,7 +348,7 @@ export class WorkstreamSwarmBridge {
     return {
       swarmId: session.id, taskId: task.id, mode: session.mode, phase: session.phase, reused,
       ...(others.length ? { note: `你同时还在协调 ${others.join('、')}：调用 swarm / post_message / read_board / board_wait 时用 swarmId 指明团队。` } : {}),
-      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis()),
+      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis(), '', service.memberModelGuidance(session.id)),
     };
   }
 

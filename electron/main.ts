@@ -66,7 +66,11 @@ import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
-import { normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { AGENT_DRIVER_IDS, normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { effortLevels } from './agent-runtime/model-settings.js';
+import { WORKER_LAUNCH_OPTION_CATALOG } from './orchestration/worker-launch-catalog.js';
+import { OrchestrationError } from './orchestration/orchestration-types.js';
+import type { CodexModelOption } from './orchestration/codex-catalog.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
@@ -848,6 +852,7 @@ async function startApp() {
   // One runtime.db for conversations, Workstreams and both Swarm coordination modes.
   const { WorkstreamStore } = await import('./workstream/workstream-store.js');
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
+  const { WorkstreamAgentModels } = await import('./workstream/workstream-agent-models.js');
   const { workstreamControlMount } = await import('./workstream/workstream-http.js');
   const { WORKSTREAM_TOOL_NAMES } = await import('./workstream/workstream-permissions.js');
   const {
@@ -930,7 +935,14 @@ async function startApp() {
   });
   const agentOverlaps = new FileOverlapTracker();
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
+  const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
+    storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
+    models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
+    cooldown: (cliId) => agentAdmission.cooldown(cliId),
+  });
+  await agentModels.load();
   const workstreamService = new WorkstreamService({
+    agentModels,
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
@@ -1055,6 +1067,14 @@ async function startApp() {
     endpointUrl: () => controlPlane.url('swarm'),
     tokens: agentTokens.scope('swarm'),
     availableClis: swarmAvailableClis,
+    memberModel: (swarmId, request, refuse) => {
+      try {
+        return agentModels.resolve(workstreamService.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId), 'swarm', request, '', refuse);
+      } catch (error) {
+        throw new OrchestrationError('operation_rejected', error instanceof Error ? error.message : String(error));
+      }
+    },
+    memberModelGuidance: (swarmId) => agentModels.guidance(workstreamService.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId)),
     ...workstreamService.swarmHooks(swarmDownstream),
     startFromLobby: (sessionId, input) => {
       if (!swarmSessionHost) throw new Error('Swarm 当前不可用');
@@ -1106,7 +1126,12 @@ async function startApp() {
   workstreamService.attachSwarm(swarmService);
   syncWorkstreamAutonomy();
   await workstreamStore.flushDurable();
-  const offWorkstreamSettings = onOrchestrationSettingsChanged(syncWorkstreamAutonomy);
+  const offWorkstreamSettings = onOrchestrationSettingsChanged(() => {
+    syncWorkstreamAutonomy();
+    void agentModels.pruneKinds()
+      .then((changed) => { for (const id of changed) if (workstreamStore.getWorkstream(id)) workstreamStore.notifyChanged(id, 'agent-models'); })
+      .catch((error: unknown) => console.warn('[workstream] settings of a deleted task kind were kept:', error));
+  });
   const workstreamMcp = (sessionId: string, workstreamId: string) => {
     if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
@@ -1198,7 +1223,7 @@ async function startApp() {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis()),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
@@ -1221,9 +1246,11 @@ async function startApp() {
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
-          memoryEnabled: memoryEnabled(),
+          memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id),
         });
       },
+      subAgentModelGuidance: (workstreamId: string) => agentModels.guidance(workstreamId),
+      coordinatorModel: (workstreamId: string, provider: string) => agentModels.coordinator(workstreamId, provider),
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
@@ -1277,6 +1304,10 @@ async function startApp() {
       compact: (sessionId) => agentSessions.compactSession(sessionId),
       rollover: (sessionId, prompt, options) => agentSessions.rolloverSession(sessionId, prompt, options),
       armNextTurnPrefix: (sessionId, build) => agentSessions.armNextTurnPrefix(sessionId, build),
+      cli: (sessionId) => agentSessions.list().find((info) => info.id === sessionId)?.provider ?? null,
+      timeline: (sessionId) => agentSessions.timeline(sessionId),
+      switchCli: (sessionId, { cliId, model, effort }, prompt, options) =>
+        agentSessions.switchProvider(sessionId, { provider: normalizeDriverId(cliId), model, effort }, prompt, options),
     },
   };
   function orchestratorSessionFor(workstreamId: string): string | null {
@@ -1289,6 +1320,12 @@ async function startApp() {
       if (info.sessionRole !== 'orchestrator' || !info.workstreamId || info.status === 'closed' || !workstreamService.store.getWorkstream(info.workstreamId)) continue;
       // I10: a newer-version (read-only) Workstream gets no recovery side effects.
       if (workstreamService.store.isWorkstreamReadOnly(info.workstreamId)) continue;
+      // A crash between a CLI switch and its record: the stored conversation is what really runs.
+      const owner = workstreamStore.getWorkstream(info.workstreamId);
+      const recorded = owner ? workstreamStore.getAgent(owner.id, owner.orchestratorAgentId) : null;
+      if (owner && recorded && recorded.cliId !== info.provider) {
+        workstreamStore.updateAgent(owner.id, recorded.id, { cliId: info.provider, model: info.model, effort: info.effort });
+      }
       const restored = workstreamService.restoreOrchestratorSession(info.workstreamId, info.id);
       if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
     }
@@ -1343,6 +1380,7 @@ async function startApp() {
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
+        ...agentModels.coordinator(ws.id, orchestrator?.cliId ?? 'codex'),
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });
       workstreamService.restoreOrchestratorSession(ws.id, info.id);
@@ -1444,7 +1482,10 @@ async function startApp() {
       const repo = await inspectGitRepo(path);
       return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
     },
-    defaultOrchestratorCli,
+    defaultOrchestratorCli: () => {
+      const chosen = agentModels.global().coordinator?.cliId;
+      return chosen && canServeAsOrchestrator(chosen) && swarmAvailableClis().includes(chosen) ? chosen : defaultOrchestratorCli();
+    },
     defaultAutonomy: workstreamAutonomyDefaults,
     announceSwarmStart: async ({ sessionId, swarmId, taskId, mode, objective }) => {
       const res = await agentSessions.enqueue(sessionId, {
@@ -1499,6 +1540,23 @@ async function startApp() {
     attachmentClaims: sessionHistory,
     history: subAgentTimelines,
     assertWritable: assertSessionWritable,
+    modelSettings: {
+      harnesses: () => AGENT_DRIVER_IDS.map((id) => {
+        const missing = localTools.get(id).launch === null ? '未安装或已停用' : null;
+        const agentProblem = missing ?? ((SWARM_CLIS as readonly string[]).includes(id) ? null : '不支持在 Workstream 中作为子 Agent');
+        return {
+          id, agentProblem, coordinatorProblem: missing ?? (canServeAsOrchestrator(id) ? null : '不支持作为协调者'),
+          efforts: driverCapabilities(id).efforts, readOnly: driverCapabilities(id).policies.includes('read-only'),
+        };
+      }),
+      models: async (provider) => {
+        // Codex lists its models without a conversation; the other CLIs' lists are the ones their last conversation reported.
+        if (provider === 'codex') await codexCatalog.listModels().then((models) => agentSessions.rememberModels('codex', models)).catch(() => {});
+        const models = agentSessions.providerModelList(provider);
+        const catalog = (WORKER_LAUNCH_OPTION_CATALOG as Partial<Record<string, { seedModels: readonly string[] }>>)[provider];
+        return { models, suggestions: models.length ? [] : [...(catalog?.seedModels ?? [])], efforts: effortLevels(provider, null, []) };
+      },
+    },
     terminal: {
       // Main opens the pane with the resume arguments it built, so the renderer never supplies argv.
       open: ({ cliId, args, cwd }) => shellPtyCtrl.createPty({
@@ -1950,6 +2008,7 @@ async function startApp() {
 
   registerSettingsIpc({
     isPersonSender: isAppWindowSender,
+    taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
   registerOnboardingIpc({

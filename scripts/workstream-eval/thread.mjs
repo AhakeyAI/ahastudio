@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { cliLaunch, runTurn } from './agent.mjs';
-import { buildWorkstreamOrchestratorInstructions, formatWorkstreamWake } from './dist.mjs';
+import { buildWorkstreamOrchestratorInstructions, formatWorkstreamWake, WorkstreamAgentModels } from './dist.mjs';
 import { FIXTURE_FILES } from './scenarios.mjs';
 import { makeWorld, StandInHost } from './stand-in.mjs';
 
@@ -117,7 +117,10 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     host = await new StandInHost(world, { workspaces: spaces }).listen();
     const mcp = { AHA_AGENT_URL: host.url, AHA_AGENT_TOKEN: host.token };
     // As in the app: the rules are built once when the Orchestrator conversation launches.
-    const instructions = buildWorkstreamOrchestratorInstructions(workstream, { availableClis: ['codex', 'claude'], tasks: world.tasks });
+    const models = new WorkstreamAgentModels({ global: () => undefined, customKinds: () => world.taskKinds, models: () => [] });
+    const instructions = buildWorkstreamOrchestratorInstructions(workstream, {
+      availableClis: ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id),
+    });
     const before = checkoutSnapshot(repo);
     const turns = [];
     const transcript = [];

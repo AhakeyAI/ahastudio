@@ -169,6 +169,16 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 此外，`workstream-rollover.ts` 结合 `context-watermark.ts` 监控 Orchestrator 上下文水位，支持空闲自动压缩与无状态换脑交接；`sweepStalled` / `sweepStalledWakes` 在达到 `agentStallWarningMinutes`（默认 10 分钟）与 2× 时长时发出停滞提醒（不自动强杀）。
 
+**Agent 模型设置**：人可以为协调者、Task agent 和 Swarm 成员分别指定 CLI、模型和思考等级。规则在 `agent-runtime/model-settings.ts`（纯函数），按 Workstream 保存与解析在 `workstream/workstream-agent-models.ts`。
+
+- 取值顺序（逐项）：固定值 > 协调者传入的值 > 默认值 > CLI 自己的默认。先看当前 Workstream 的设置，没有才用全局默认（`OrchestrationSettings.agentModels`）；Swarm 成员默认跟随 Task agent。
+- `SpawnAgent`、整合 Agent、协调者的 `HandoffAgent` 和 `swarm(action="add")` 都经过同一个解析。被忽略的参数写在返回的 `modelNotes` 里；固定配置用不了时明确报错，不会悄悄换成别的。改动只影响之后新建的 Agent。
+- Task agent 和 Swarm 成员可以再设一个备用配置（`fallback`，必须是另一个 CLI，因为额度按 CLI 计算）。主配置的 CLI 处于 `AgentAdmission` 的用量冷却时，新建的 Agent 改用备用，并在 `modelNotes` 和看板里标明「因额度切换到备用」；冷却结束后新建的又用回主配置。备用也在冷却、未安装或不满足权限档位时仍用主配置排队，并说明原因。已有的 Agent 和 `HandoffAgent` 不受影响。冷却只来自子 Agent 遇到的限额，保存在内存里，重启后清空。
+- Task agent 可以再按任务类型（调研与规划、审查、测试、整合冲突）单独设置，存为 `task:<类型>`。类型由协调者在 `SpawnAgent` 的 `kind` 里给出，整合 Agent 由宿主识别；没有给出或没有单独设置时使用 Task agent 的配置。顺序是：当前 Workstream 的该类型 > 当前 Workstream 的 Task agent > 全局的该类型 > 全局的 Task agent。每个 Agent 的类型记在同一份设置文档的 `agentKinds` 里，协调者交接它时按该类型判断。
+- 人可以在全局设置里另加最多 8 个自定义类型（名称和「什么时候用」），存为 `OrchestrationSettings.taskKinds`，所有 Workstream 共用。协调者按名称填 `kind`，填了不存在的名称会被拒绝，错误里列出现有类型。删除后读取立即忽略它，随后清掉各 Workstream 的相关设置，已建的 Agent 按普通 Task agent 处理。协调者的规则在进程启动时固定，所以模型设置或类型改变后，运行中的协调者会在下一轮收到一次更新说明（`changedModelGuidance`）。
+- 协调者的模型和思考等级从下一轮生效。中途换 CLI 走 `AgentSessionManager.switchProvider`：只在空闲时允许，旧进程确认退出后才启动新 CLI，对话 ID 和聊天记录不变，新 CLI 从空白上下文加交接简报开始；启动失败时旧对话仍可继续。
+- 只有人能改这些设置（`workstream:set-agent-model` 与应用设置 IPC）；已归档或只读的 Workstream 不可修改。
+
 ### 6.3 Swarm 2.0 协作模式
 
 - **入口**：主对话使用 `/swarm` 直接协作，或 `/teamwork` 先进入 `scoping` 制定分工蓝图、经用户本人回合 `swarm(action="approve_plan")` 确认后再启动成员；设置中显式开启 `swarmAutoTeam`（默认关，只管普通对话）后，普通对话进入 lobby 模式，可在回合中调用 `start_swarm` 零重启组队。Workstream 的自动组队由另一个开关 `workstreamAutoTeam`（默认开）控制，映射到每个 Workstream 的 `autonomy.autoTeamForComplexTasks`；拆分前保存的 `swarmAutoTeam: false` 读作 `workstreamAutoTeam: false`。

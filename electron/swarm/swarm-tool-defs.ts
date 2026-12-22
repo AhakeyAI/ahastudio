@@ -24,7 +24,7 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
         action: { type: 'string', enum: ['status', 'add', 'kill', 'plan', 'approve_plan', 'grant', 'complete', 'title', 'models', 'model', 'channel'] },
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
-        cli: { type: 'string', description: 'codex | claude | antigravity | grok' },
+        cli: { type: 'string', description: 'codex | claude | antigravity | grok. Required for add unless the person chose a CLI for Swarm members.' },
         brief: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },

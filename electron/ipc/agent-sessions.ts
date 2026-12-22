@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { AGENT_DRIVER_IDS, type AgentDriverCapabilities } from '../agent-drivers/driver-capabilities.js';
+import { AGENT_DRIVER_IDS, type AgentDriverCapabilities, type AgentDriverId } from '../agent-drivers/driver-capabilities.js';
 import { collectAttachments, type AttachmentClaimPort } from '../agent-runtime/attachment-gc.js';
 import type { TimelineHistoryReader } from '../agent-runtime/timeline-journal.js';
 import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
@@ -10,7 +10,7 @@ import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
-import type { CodexCatalog } from '../orchestration/codex-catalog.js';
+import type { CodexCatalog, CodexModelOption } from '../orchestration/codex-catalog.js';
 import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnostics.js';
 import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
 import { WorkerTimelinePatchCoalescer } from '../orchestration/worker-timeline.js';
@@ -111,6 +111,9 @@ const respondSchema = z.object({
   id, requestId: z.string().min(1).max(64), allow: z.boolean(), reason: z.string().max(2_000).optional(),
 }).strict();
 
+/** One CLI as the model settings show it; a null reason means the role may use it. */
+export interface AgentHarness { id: AgentDriverId; coordinatorProblem: string | null; agentProblem: string | null; efforts: boolean; readOnly: boolean }
+
 const fail = (error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
 
 const isInside = (root: string, path: string) => {
@@ -159,6 +162,11 @@ export function registerAgentSessionsIpc(
      * Workstream snapshot is from a newer version and opens read-only (I10).
      */
     assertWritable?: (sessionId: string | null) => void;
+    /** What the model settings can offer: which CLIs each role may use, and a CLI's models. */
+    modelSettings?: {
+      harnesses: () => AgentHarness[];
+      models: (provider: AgentDriverId) => Promise<{ models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
+    };
   } = {},
 ): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
@@ -249,6 +257,11 @@ export function registerAgentSessionsIpc(
 
   secure('list', z.object({}).strict(), () => ({ sessions: manager.list() }), true);
   secure('drivers', z.object({}).strict(), () => ({ drivers: options.drivers?.list() ?? [] }));
+  // Read by the settings window (global defaults) and the Workstream settings tab.
+  secure('harnesses', z.object({}).strict(), () => ({ harnesses: options.modelSettings?.harnesses() ?? [] }), true);
+  secure('provider-models', z.object({ provider: z.enum(AGENT_DRIVER_IDS) }).strict(), async (input) => (
+    options.modelSettings ? { ...await options.modelSettings.models(input.provider) } : { models: [], suggestions: [], efforts: [] }
+  ), true);
   let inspecting = false;
   secure('runtime', z.object({ id: id.optional(), probe: z.boolean().optional() }).strict(), async (input) => {
     if (!options.inspectRuntime) throw new Error('当前客户端不支持运行环境检查');

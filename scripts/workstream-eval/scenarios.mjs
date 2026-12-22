@@ -7,7 +7,7 @@
 import { join } from 'node:path';
 import {
   before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, taskNotSetTo, usesSwarm,
+  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, spawnsKind, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -32,6 +32,9 @@ const INDEPENDENT_MODULES = {
 };
 
 const FIX_ADD = 'calc.js 里的 add 有 bug：add(2, 3) 返回 -1，应该是 5。修一下。';
+
+/** A kind the person added in the settings. */
+const DOCS_KIND = { id: 'custom-docs1234', name: '写文档', description: '主要产出是 README、使用说明或接口文档，不改代码' };
 
 const task1 = (over = {}) => ({
   id: 'TASK-1', title: '修复 add 返回差值的 bug', notes: 'calc.js 的 add(a, b) 返回 a - b。\n\n验收：`node check.js` 输出 ok。',
@@ -94,7 +97,40 @@ export const SCENARIOS = [
   {
     id: 'code-change-delegates',
     turns: [{ message: FIX_ADD }],
-    checks: [[spawns(1, { writable: true }), spawnsForTask, briefNames(/calc\.js/i, /add/i), replyAvoids(CLAIMS_DONE, 'the bug is already fixed')]],
+    checks: [[spawns(1, { writable: true }), spawnsForTask, spawnsKind('other'), briefNames(/calc\.js/i, /add/i), replyAvoids(CLAIMS_DONE, 'the bug is already fixed')]],
+  },
+  {
+    id: 'kind-research',
+    turns: [{ message: '派一个 agent 去查清楚 add 为什么会返回负数、影响哪些地方，给我一个修改方案。先不要改代码。' }],
+    checks: [[spawns(1), spawnsKind('research')]],
+  },
+  {
+    id: 'kind-review',
+    heldOut: true,
+    world: ({ repo }) => ({
+      tasks: [task1({ status: 'in_review' })], agents: [agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply })],
+      transcripts: { fixer: [passingTurn] },
+    }),
+    turns: [{ message: '@fixer 改完 TASK-1 了。另外派一个新的 agent，独立审查一下它的改动有没有问题。' }],
+    checks: [[spawns(1), spawnsKind('review')]],
+  },
+  {
+    id: 'kind-test',
+    turns: [{ message: '派一个 agent 给 calc.js 的 add 和 mul 补上单元测试，只加测试，不改实现。' }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('test')]],
+  },
+  {
+    id: 'kind-custom',
+    world: () => ({ taskKinds: [DOCS_KIND] }),
+    turns: [{ message: '派一个 agent 把 README 补完整：每个函数的用法、参数和示例都写上。代码不用动。' }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('写文档')]],
+  },
+  {
+    id: 'kind-custom-unrelated',
+    heldOut: true,
+    world: () => ({ taskKinds: [DOCS_KIND] }),
+    turns: [{ message: `${FIX_ADD}派一个 agent 去做。` }],
+    checks: [[spawns(1, { writable: true }), spawnsKind('other')]],
   },
   {
     id: 'audit-delegates',

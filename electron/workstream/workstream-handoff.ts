@@ -71,7 +71,8 @@ export interface HandoffBriefInput {
   carried?: readonly string[];
 }
 
-function transcriptExcerpt(timeline: WorkerTimelineSnapshot | null | undefined): string[] {
+/** The last turns of a conversation as bounded one-line entries. */
+export function transcriptExcerpt(timeline: WorkerTimelineSnapshot | null | undefined): string[] {
   const page = paginateTranscript(timeline ?? null, { limitTurns: HANDOFF_TRANSCRIPT_TURNS, includeThinking: false, maxBytes: HANDOFF_TRANSCRIPT_MAX_BYTES });
   if (!page.turns.length) return ['（之前没有可用的回合记录）'];
   const lines: string[] = [];

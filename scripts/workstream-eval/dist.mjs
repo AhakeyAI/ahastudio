@@ -7,6 +7,7 @@ export const repoRoot = join(fileURLToPath(new URL('.', import.meta.url)), '..',
 const dist = (path) => pathToFileURL(join(repoRoot, 'dist-electron', path)).href;
 
 export const { buildWorkstreamOrchestratorInstructions } = await import(dist('workstream/workstream-agent-runner.js'));
+export const { WorkstreamAgentModels } = await import(dist('workstream/workstream-agent-models.js'));
 export const { WORKSTREAM_TOOL_DEFS } = await import(dist('workstream/workstream-tool-defs.js'));
 export const { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller } = await import(dist('workstream/workstream-permissions.js'));
 export const { buildWorkstreamSwarmInstructions } = await import(dist('workstream/workstream-swarm-instructions.js'));
