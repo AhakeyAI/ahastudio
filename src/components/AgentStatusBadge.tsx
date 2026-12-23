@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { AlertCircle, Check, CircleHelp, KeyRound, ShieldQuestion } from 'lucide-react';
 import { agentStatusClient } from '../lib/agent-status-client';
 import { agentStatusLabel, agentStatusTooltip, isAgentStatusVisible } from '../lib/agent-status-view';
+import { useOffscreenAnimationRef } from '../hooks/useOffscreenAnimationRef';
 import type { AgentPaneStatus } from '../types';
 import { LoadingSpinner } from './ui';
 
@@ -44,10 +45,12 @@ export function AgentStatusBadge({
   variant?: 'icon' | 'label';
   size?: number;
 }) {
+  const waitingPulseRef = useOffscreenAnimationRef<HTMLSpanElement>(Boolean(status && status.state === 'waiting' && variant === 'icon'));
   if (!isAgentStatusVisible(status)) return null;
   const label = agentStatusLabel(status);
   return (
     <span
+      ref={waitingPulseRef}
       className={`agent-badge is-${status.state} ${status.unread ? 'is-unread' : ''} is-${variant}`}
       title={agentStatusTooltip(status)}
       role="status"

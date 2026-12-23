@@ -1,4 +1,13 @@
-import type { GitApprovalDecision, GitApprovalOutcome, GitDeliveryCeiling, GitDeliverySnapshot, GitDeliveryTargetConfig, GitIntegrationRecord, GitSettleMode, GitSettleResult } from '../types';
+import type {
+  GitApprovalDecision,
+  GitApprovalOutcome,
+  GitDeliveryCeiling,
+  GitDeliverySnapshot,
+  GitDeliveryTargetConfig,
+  GitIntegrationRecord,
+  GitSettleMode,
+  GitSettleResult,
+} from '../types';
 
 /**
  * Managed Git delivery snapshots per Workstream / Swarm and the person's actions on them. Reads go
@@ -23,29 +32,78 @@ export interface GitDeliveryClientState {
 }
 
 type Reply<T> = ({ ok: true } & T) | { ok: false; error: string };
+type Listener = () => void;
 const fail = (error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
 
-class GitDeliveryClient {
+function fingerprintSnapshot(snapshot: GitDeliverySnapshot | null): string {
+  return snapshot === null ? '' : JSON.stringify(snapshot);
+}
+
+export class GitDeliveryClient {
   private state: GitDeliveryClientState = { entries: {}, focus: null };
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<Listener>();
+  private readonly focusListeners = new Set<Listener>();
+  private readonly byScope = new Map<string, Set<Listener>>();
   private readonly inflight = new Map<string, { generation: number; promise: Promise<void> }>();
   /** Bumped when a person action on the scope finishes; a read started before it is stale. */
   private readonly actionGeneration = new Map<string, number>();
   private readonly appliedSeq = new Map<string, number>();
+  private readonly fingerprints = new Map<string, string>();
   private readonly pins = new Map<string, number>();
   private readSeq = 0;
   private focusNonce = 0;
 
-  subscribe = (listener: () => void): (() => void) => {
+  /** Subscribes to every entry and focus change (legacy catch-all). */
+  subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
 
-  getSnapshot = (): GitDeliveryClientState => this.state;
+  /** Subscribes only to one Workstream or Swarm scope's delivery entry. */
+  subscribeScope = (scope: GitScopeId | null | undefined, listener: Listener): (() => void) => {
+    if (!scope) return () => {};
+    const key = gitScopeKey(scope);
+    let set = this.byScope.get(key);
+    if (!set) this.byScope.set(key, (set = new Set()));
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (!set.size) this.byScope.delete(key);
+    };
+  };
 
-  private set(patch: Partial<GitDeliveryClientState>) {
+  /** Subscribes only to Activity Center focus jump requests (ignores background snapshot polls). */
+  subscribeFocus = (listener: Listener): (() => void) => {
+    this.focusListeners.add(listener);
+    return () => { this.focusListeners.delete(listener); };
+  };
+
+  getSnapshot = (): GitDeliveryClientState => this.state;
+  getFocus = (): GitDeliveryFocus | null => this.state.focus;
+
+  private notify(opts: { focus?: boolean; scopeKeys?: Iterable<string> }) {
+    const notified = new Set<Listener>();
+    const fire = (listener: Listener) => {
+      if (notified.has(listener)) return;
+      notified.add(listener);
+      listener();
+    };
+    if (opts.focus) {
+      for (const listener of [...this.focusListeners]) fire(listener);
+    }
+    if (opts.scopeKeys) {
+      for (const key of opts.scopeKeys) {
+        const set = this.byScope.get(key);
+        if (!set) continue;
+        for (const listener of [...set]) fire(listener);
+      }
+    }
+    for (const listener of [...this.listeners]) fire(listener);
+  }
+
+  private set(patch: Partial<GitDeliveryClientState>, scope: { focus?: boolean; scopeKeys?: Iterable<string> }) {
     this.state = { ...this.state, ...patch };
-    for (const listener of [...this.listeners]) listener();
+    this.notify(scope);
   }
 
   entry(scope: GitScopeId | null): GitDeliveryEntry | null {
@@ -54,17 +112,18 @@ class GitDeliveryClient {
 
   requestFocus(scope: GitScopeId, repoRootPath: string | null) {
     this.focusNonce += 1;
-    this.set({ focus: { scope, repoRootPath, nonce: this.focusNonce } });
+    this.set({ focus: { scope, repoRootPath, nonce: this.focusNonce } }, { focus: true });
   }
 
   /** A handled jump must not replay when the panel mounts again. */
   consumeFocus(nonce: number) {
-    if (this.state.focus?.nonce === nonce) this.set({ focus: null });
+    if (this.state.focus?.nonce === nonce) this.set({ focus: null }, { focus: true });
   }
 
   /**
    * Reads the scope's snapshot. A read joins an in-flight one only when no person action finished
-   * since that read started; results of an older read never overwrite a newer one.
+   * since that read started; results of an older read never overwrite a newer one. Unchanged
+   * snapshots skip state mutation and listener notifications so idle polls never churn React.
    */
   refresh(scope: GitScopeId): Promise<void> {
     const key = gitScopeKey(scope);
@@ -84,10 +143,22 @@ class GitDeliveryClient {
       if (seq < (this.appliedSeq.get(key) ?? 0)) return;
       this.appliedSeq.set(key, seq);
       const previous = this.state.entries[key];
-      const next: GitDeliveryEntry = res.ok
-        ? { snapshot: res.git, error: null, loadedAt: Date.now() }
-        : { snapshot: previous?.snapshot ?? null, error: res.error, loadedAt: Date.now() };
-      this.set({ entries: { ...this.state.entries, [key]: next } });
+      const nextSnapshot = res.ok ? res.git : (previous?.snapshot ?? null);
+      const nextError = res.ok ? null : res.error;
+      const nextFingerprint = fingerprintSnapshot(nextSnapshot);
+      const prevFingerprint = this.fingerprints.get(key);
+      if (
+        previous &&
+        previous.error === nextError &&
+        prevFingerprint !== undefined &&
+        prevFingerprint === nextFingerprint
+      ) {
+        previous.loadedAt = Date.now();
+        return;
+      }
+      this.fingerprints.set(key, nextFingerprint);
+      const next: GitDeliveryEntry = { snapshot: nextSnapshot, error: nextError, loadedAt: Date.now() };
+      this.set({ entries: { ...this.state.entries, [key]: next } }, { scopeKeys: [key] });
     })().finally(() => {
       if (this.inflight.get(key)?.promise === promise) this.inflight.delete(key);
     });
@@ -111,8 +182,17 @@ class GitDeliveryClient {
 
   /** Drops entries of scopes that no longer exist and that nothing on screen still shows. */
   retain(keys: ReadonlySet<string>) {
-    const kept = Object.fromEntries(Object.entries(this.state.entries).filter(([key]) => keys.has(key) || this.pins.has(key)));
-    if (Object.keys(kept).length !== Object.keys(this.state.entries).length) this.set({ entries: kept });
+    const dropped: string[] = [];
+    const kept: Record<string, GitDeliveryEntry> = {};
+    for (const [key, entry] of Object.entries(this.state.entries)) {
+      if (keys.has(key) || this.pins.has(key)) {
+        kept[key] = entry;
+      } else {
+        dropped.push(key);
+        this.fingerprints.delete(key);
+      }
+    }
+    if (dropped.length > 0) this.set({ entries: kept }, { scopeKeys: dropped });
   }
 
   private async act<T>(scope: GitScopeId, run: () => Promise<Reply<T>> | undefined): Promise<Reply<T>> {
@@ -127,6 +207,7 @@ class GitDeliveryClient {
     await this.refresh(scope);
     return res;
   }
+
   update(scope: GitScopeId, input: { config?: GitDeliveryTargetConfig | null; goal?: GitDeliveryCeiling | null }) {
     return this.act(scope, () => (scope.kind === 'workstream'
       ? window.vibeMeet.workstream?.updateGitDelivery({ workstreamId: scope.id, ...input })

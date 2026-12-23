@@ -1,5 +1,5 @@
 import type {
-  AgentDriverId, AgentDriverSummary, AgentPermissionState, AgentSessionInfo, AgentSessionPolicy, CodexModelOption, CodexRateLimits, CodexSkillOption,
+  AgentDriverId, AgentDriverSummary, AgentPermissionState, AgentSessionChange, AgentSessionInfo, AgentSessionPolicy, CodexModelOption, CodexRateLimits, CodexSkillOption,
 } from '../types';
 
 const STANDALONE_ID = /^agent-session-[a-f0-9-]{36}$/;
@@ -13,35 +13,124 @@ export const POLICY_LABELS: Record<AgentSessionPolicy, string> = {
   'full-auto': '自动',
 };
 
-let sessions: AgentSessionInfo[] = [];
+type Listener = () => void;
+const rows = new Map<string, AgentSessionInfo>();
+const listeners = new Set<Listener>();
+const bySession = new Map<string, Set<Listener>>();
+let snapshot: AgentSessionInfo[] | null = null;
+let overview: AgentSessionInfo[] | null = null;
+let revision = -1;
 let started = false;
-const listeners = new Set<() => void>();
+let reading = false;
+let missed = -1;
+let pending: AgentSessionChange[] = [];
 
-function publish(next: AgentSessionInfo[]) {
-  sessions = next;
-  for (const listener of listeners) listener();
+function publish(changes: Iterable<string>, detailOnly = false) {
+  snapshot = null;
+  for (const id of changes) for (const listener of bySession.get(id) ?? []) listener();
+  // Only the conversation renders goal/context samples. Lists still see them on their next read.
+  if (!detailOnly) {
+    overview = null;
+    for (const listener of listeners) listener();
+  }
+}
+
+function reset(next: AgentSessionInfo[], at: number) {
+  const changed = new Set(rows.keys());
+  rows.clear();
+  for (const row of next) {
+    rows.set(row.id, row);
+    changed.add(row.id);
+  }
+  revision = at;
+  publish(changed);
+}
+
+function apply(change: AgentSessionChange) {
+  for (const id of change.removed) rows.delete(id);
+  for (const info of change.upsert) rows.set(info.id, info);
+  revision = change.revision;
+  publish([...change.removed, ...change.upsert.map(row => row.id)], change.detailOnly);
+}
+
+async function refresh() {
+  const api = window.vibeMeet?.agentSessions;
+  if (!api || reading) return;
+  reading = true;
+  try {
+    const result = await api.list();
+    if (!result.ok) return;
+    const at = result.revision ?? 0;
+    if (at >= revision) reset(result.sessions, at);
+    for (const change of pending) {
+      if (change.revision === revision + 1) apply(change);
+      else if (change.revision > revision) missed = Math.max(missed, change.revision);
+    }
+    pending = [];
+  } catch {
+    // A later event or focus refresh can recover a failed initial read.
+    return;
+  } finally {
+    reading = false;
+  }
+  if (missed > revision) {
+    missed = -1;
+    void refresh();
+  }
+}
+
+function receive(change: AgentSessionChange | AgentSessionInfo[]) {
+  if (Array.isArray(change)) {
+    reset(change, revision + 1);
+    return;
+  }
+  if (change.revision <= revision) return;
+  if (revision >= 0 && change.revision === revision + 1) {
+    apply(change);
+    return;
+  }
+  // Register before requesting the initial snapshot. A gap needs an authoritative read,
+  // not a partial list. Bound the replay buffer even if an IPC request stalls.
+  if (pending.length < 128) pending.push(change);
+  else missed = change.revision;
+  void refresh();
 }
 
 function start() {
   const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
   if (started || !api) return;
   started = true;
-  api.onChanged(publish);
-  void api.list().then((res) => {
-    if (res.ok) publish(res.sessions);
-  });
+  api.onChanged(receive);
+  void refresh();
+}
+
+function showImmediately(info: AgentSessionInfo) {
+  if (rows.has(info.id)) return;
+  rows.set(info.id, info);
+  publish([info.id]);
 }
 
 export const agentSessionClient = {
   available: () => Boolean(typeof window !== 'undefined' && window.vibeMeet?.agentSessions),
-  subscribe(listener: () => void) {
+  subscribe(listener: Listener) {
     start();
     listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  },
+  subscribeSession(id: string, listener: Listener) {
+    start();
+    let set = bySession.get(id);
+    if (!set) bySession.set(id, set = new Set());
+    set.add(listener);
     return () => {
-      listeners.delete(listener);
+      set.delete(listener);
+      if (!set.size) bySession.delete(id);
     };
   },
-  getSnapshot: () => sessions,
+  refresh,
+  getSnapshot: () => snapshot ??= [...rows.values()],
+  getOverview: () => overview ??= snapshot ??= [...rows.values()],
+  getSession: (id: string) => rows.get(id),
   async create(opts: { cwd?: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; provider?: AgentDriverId }): Promise<
     { ok: true; session: AgentSessionInfo } | { ok: false; error: string }
   > {
@@ -51,7 +140,7 @@ export const agentSessionClient = {
     const res = await api.create(opts);
     if (!res.ok) return res;
     // The change event can arrive after this call resolves; the view needs the session right away.
-    if (!sessions.some((session) => session.id === res.session.id)) publish([...sessions, res.session]);
+    showImmediately(res.session);
     return res;
   },
   /**
@@ -65,7 +154,7 @@ export const agentSessionClient = {
     const res = await api.openHistory({ threadId, policy: 'workspace-write' })
       .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
     if (!res.ok) return res;
-    if (!sessions.some((session) => session.id === res.session.id)) publish([...sessions, res.session]);
+    showImmediately(res.session);
     return res;
   },
 };

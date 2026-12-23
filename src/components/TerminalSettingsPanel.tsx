@@ -3,9 +3,8 @@ import { SelectBox } from './ui';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 
 export function TerminalSettingsPanel() {
-  useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
-  const fontSize = terminalSessionStore.getFontSize();
-  const appearance = terminalSessionStore.getAppearance();
+  const fontSize = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getFontSize);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
 
   return (
     <div className="settings-panel">

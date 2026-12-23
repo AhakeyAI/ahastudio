@@ -83,6 +83,10 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `src/components/agent-session/SessionTurnView.tsx` (`FreshSessionDivider`, adapted from `FreshSessionRow` in `apps/web/src/components/chat/V2LifecycleRow.tsx`)
   - `electron/ipc/agent-sessions.ts` (attachment paths stated in the message text, adapted from `packages/provider-core/src/server/attachmentPrompt.ts`)
   - `src/lib/turn-changes.ts` (changed-file tree and compact diff counts, adapted from `apps/web/src/lib/turnDiffTree.ts` and `apps/web/src/components/chat/DiffStatLabel.tsx`)
+  - `src/lib/markdown-incremental.ts` (incremental streaming remark parser prefix cache, ported and extended from `apps/web/src/markdown-incremental.ts`)
+  - `src/lib/offscreen-animation-pause.ts` (document visibility pause integration adapted from `apps/web/src/lib/visibleAnimation.ts`)
+  - `src/lib/document-activity.ts` (shared document visibility/focus activity and return hooks, ported and adapted from `apps/web/src/lib/documentActivity.ts`)
+  - `src/lib/code-syntax-highlight-client.ts` (idle syntax-highlight worker termination to reclaim WASM memory, adapted from `apps/web/src/components/DiffWorkerPoolProvider.tsx`)
 
 ## 6. Catppuccin (`https://github.com/catppuccin/catppuccin`)
 

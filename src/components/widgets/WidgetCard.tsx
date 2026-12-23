@@ -1,6 +1,6 @@
 // A widget in the timeline. The turn that made or last changed it shows it in full; turns before that show one line.
 
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   AtSign, ChevronLeft, ChevronRight, CircleAlert, Code, Globe, LayoutDashboard, Maximize2, MoreHorizontal, RotateCw, Trash2, Wrench,
 } from 'lucide-react';
@@ -13,8 +13,11 @@ import {
   Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../ui';
 import { NetworkBar, WidgetStage } from './WidgetStage';
-import { WidgetDialog } from './WidgetDialog';
 import './widgets.css';
+
+const LazyWidgetDialog = lazy(() =>
+  import('./WidgetDialog').then((m) => ({ default: m.WidgetDialog })),
+);
 
 const UNLOAD_MARGIN = '1200px';
 const UNLOAD_MS = 20_000;
@@ -151,7 +154,11 @@ function WidgetPanel({ record, version }: { record: WidgetRecord; version: numbe
       {live
         ? <WidgetStage key={`${shown}:${reload}`} record={record} version={shown} place="inline" onTouched={onTouched} />
         : <div className="aha-widget-frame" style={{ height: widgetHeights.get(record.id, shown) ?? 240 }} />}
-      {dialog && <WidgetDialog sessionId={record.sessionId} start={{ id: record.id, version: shown, tab: dialog }} onClose={() => setDialog(null)} />}
+      {dialog && (
+        <Suspense fallback={null}>
+          <LazyWidgetDialog sessionId={record.sessionId} start={{ id: record.id, version: shown, tab: dialog }} onClose={() => setDialog(null)} />
+        </Suspense>
+      )}
     </div>
   );
 }

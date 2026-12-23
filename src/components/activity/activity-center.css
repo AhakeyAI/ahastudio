@@ -274,6 +274,7 @@
 .activity-entry-dot.is-error { background: var(--status-danger); }
 .activity-entry-running { display: inline-flex; color: var(--workspace-muted); margin-right: 3px; }
 .activity-entry-running svg { animation: activity-spin 1.2s linear infinite; }
+.activity-entry-running[data-animation-offscreen] svg { animation: none; }
 .activity-toolbar-btn { position: relative; }
 .activity-toolbar-btn.is-active { color: var(--accent-text); }
 .activity-toolbar-dot { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 2px var(--workspace-chrome); }

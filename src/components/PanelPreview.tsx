@@ -209,7 +209,7 @@ function DiffBody({
   const rows = useMemo(() => (result?.ok ? parseUnifiedDiff(result.diff) : []), [result]);
   const shown = useMemo(() => rows.slice(0, MAX_DIFF_ROWS), [rows]);
   const stats = useMemo(() => countDiffStats(rows), [rows]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const { lo, hi } = selectionBounds(selection, shown.length);
 
   useEffect(() => {
@@ -303,7 +303,7 @@ function FileBody({
   }, [result]);
 
   const shown = useMemo(() => lines.slice(0, MAX_FILE_LINES), [lines]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const codeLang = useCodeLanguage(relativePath);
   const tokenLines = useCodeHighlight('code', shown, codeLang, appearance);
   const widestText = useMemo(() => {

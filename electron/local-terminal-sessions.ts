@@ -88,6 +88,7 @@ export class LocalTerminalSessions {
     console.log(`[shell-pty] AUDIT create: ptyId=${ptyId} cwd=${cwd} shell=${integration.file}`);
     return result;
   }
+  snapshot(ptyId: string) { return this.core.get(ptyId) ?? null; }
   input(ptyId: string, data: string) { return this.core.input(ptyId, data); }
   resize(ptyId: string, rows: number, cols: number) { return this.core.resize(ptyId, rows, cols); }
   close(ptyId: string) { return this.core.close(ptyId); }

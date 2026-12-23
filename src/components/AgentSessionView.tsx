@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { memoryToolUse } from '../lib/session-work-log-model';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui';
 import { ChevronDown, Folder, History, MoreHorizontal, Square, SquareTerminal } from 'lucide-react';
@@ -8,6 +8,7 @@ import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
 import { agentSessionClient, codexCatalogClient, isStandaloneSession, usageLimitsClient } from '../lib/agent-session-client';
+import { getDocumentActivity, subscribeDocumentActivity } from '../lib/document-activity';
 import { DRIVER_LABELS, sessionCapabilities } from '../lib/session-capabilities';
 import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
@@ -57,11 +58,17 @@ import {
   permissionStateFrom, samePermissionState, sessionPermissionState, sessionPermissionSupport, toLegacySessionPolicy,
 } from '../lib/agent-permissions';
 import { agentPermissionsClient } from '../lib/agent-permissions-client';
-import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
+
+const LazySessionHistoryPanel = lazy(() =>
+  import('./agent-session/SessionHistoryPanel').then((m) => ({ default: m.SessionHistoryPanel })),
+);
 import { SessionTurnList } from './agent-session/SessionTurnList';
 import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
-import { WidgetDialog } from './widgets/WidgetDialog';
+
+const LazyWidgetDialog = lazy(() =>
+  import('./widgets/WidgetDialog').then((m) => ({ default: m.WidgetDialog })),
+);
 import {
   SessionDisclosureContext,
   SessionReplyRevealsContext,
@@ -91,12 +98,15 @@ export function AgentSessionView({
   interactive?: boolean;
 }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
+  const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey, hidden);
   // A direct session belongs to the person at the keyboard, not a sub-agent or Swarm member.
   const direct = isStandaloneSession(win.workerId);
+  const subscribeSession = useCallback((listener: () => void) =>
+    !hidden && direct && win.workerId ? agentSessionClient.subscribeSession(win.workerId, listener) : () => {},
+  [hidden, direct, win.workerId]);
   const info = useSyncExternalStore(
-    agentSessionClient.subscribe,
-    () => (direct ? agentSessionClient.getSnapshot().find((entry) => entry.id === win.workerId) : undefined),
+    subscribeSession,
+    () => (direct && win.workerId ? agentSessionClient.getSession(win.workerId) : undefined),
     () => undefined,
   );
   const [nextPolicy, setNextPolicy] = useState<AgentSessionPolicy | null>(null);
@@ -123,7 +133,7 @@ export function AgentSessionView({
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
   const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
@@ -180,7 +190,11 @@ export function AgentSessionView({
   const composerInset = dockHeight + DOCK_GAP;
   const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset });
   const { scrollToEnd } = scroll;
-  const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
+  useLayoutEffect(() => (!hidden || !scroll.following) && win.workerId
+    ? timelineSnapshotStore.holdAnchor(win.workerId) : undefined, [hidden, scroll.following, win.workerId]);
+  // Following tabs can rebuild the transcript from the live window. Keep the
+  // composer mounted and preserve the DOM of readers scrolled back into history.
+  const history = useTimelineHistory(hidden && scroll.following ? null : liveTimeline, scroll.scrollerRef);
   const { timeline } = history;
 
   const [replyIndex] = useState(createReplyIndex);
@@ -191,7 +205,7 @@ export function AgentSessionView({
 
   const sendMessage = useStableCallback((text: string) => send(text));
   const session = useMemo(() => ({
-    cwd, appearance, onNotify, fileLinkExistence,
+    cwd, appearance, onNotify, fileLinkExistence, hidden,
     scrollElementToTop: scroll.scrollElementToTop,
     ...(sessionId ? {
       sessionId,
@@ -200,7 +214,7 @@ export function AgentSessionView({
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage, sendMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, sendMessage]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, hidden, scroll.scrollElementToTop, sessionId, canEdit, editMessage, sendMessage]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -465,14 +479,14 @@ export function AgentSessionView({
   const [modelName, setModelName] = useState<string | null>(null);
   useEffect(() => {
     setModelName(null);
-    if (!direct || !headerModelId || !sessionId) return;
+    if (hidden || !direct || !headerModelId || !sessionId) return;
     let live = true;
     codexCatalogClient.sessionModels(sessionId, info?.provider).then((models) => {
       const match = models.find((entry) => entry.id === headerModelId || entry.model === headerModelId);
       if (live && match) setModelName(match.displayName);
     }, () => {});
     return () => { live = false; };
-  }, [direct, headerModelId, sessionId, info?.provider, info?.status]);
+  }, [hidden, direct, headerModelId, sessionId, info?.provider, info?.status]);
   const modelText = headerModelId
     ? `${modelName ?? headerModelId}${direct && info?.effort ? ` · ${effortLabel(info.effort)}` : ''}`
     : null;
@@ -482,7 +496,7 @@ export function AgentSessionView({
   const loadUsage = useRef<(force: boolean) => Promise<UsageSummary | null>>(async () => null);
   const showsUsageLimits = direct && caps.usageLimits;
   useEffect(() => {
-    if (!showsUsageLimits) return;
+    if (hidden || !showsUsageLimits) return;
     let live = true;
     loadUsage.current = async (force) => {
       const limits = await usageLimitsClient.read(force);
@@ -490,15 +504,41 @@ export function AgentSessionView({
       if (live) setUsageLimits(summary);
       return summary;
     };
-    void loadUsage.current(false);
-    // Also keeps the "resets in" text current.
-    const timer = setInterval(() => void loadUsage.current(false), 60_000);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && getDocumentActivity().visible) {
+        timer = setInterval(() => void loadUsage.current(false), 60_000);
+      }
+    };
+    if (getDocumentActivity().visible) {
+      void loadUsage.current(false);
+      startTimer();
+    }
+    let lastVisible = getDocumentActivity().visible;
+    const offActivity = subscribeDocumentActivity(() => {
+      const visible = getDocumentActivity().visible;
+      if (visible === lastVisible) return;
+      lastVisible = visible;
+      if (visible) {
+        void loadUsage.current(false);
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    });
     return () => {
       live = false;
-      clearInterval(timer);
+      offActivity();
+      stopTimer();
       loadUsage.current = async () => null;
     };
-  }, [showsUsageLimits]);
+  }, [hidden, showsUsageLimits]);
   const wasRunning = useRef(running);
   useEffect(() => {
     if (wasRunning.current && !running) void loadUsage.current(true);
@@ -570,13 +610,18 @@ export function AgentSessionView({
   }, [sessionId, onNotify]);
 
   // Session ownership does not depend on snapshot availability.
-  const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const orchestratorOf = info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
-  const scopeWorkstreamId = workstreamState.available ? info?.workstreamId ?? null : null;
-  useEffect(() => (scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [scopeWorkstreamId]);
+  const infoWorkstreamId = info?.workstreamId ?? null;
+  const subscribeSpace = useCallback((listener: () => void) =>
+    hidden || !infoWorkstreamId ? () => {} : workstreamClient.subscribeSpace(infoWorkstreamId, listener),
+  [hidden, infoWorkstreamId]);
+  const available = useSyncExternalStore(subscribeSpace, () => workstreamClient.getSnapshot().available);
+  const orchestratorSpace = useSyncExternalStore(subscribeSpace, () => workstreamClient.spaceSnapshot(orchestratorOf));
+  const scopeWorkstreamId = available ? info?.workstreamId ?? null : null;
+  useEffect(() => (!hidden && scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [hidden, scopeWorkstreamId]);
   // A nested /teamwork blueprint is confirmed in chat through the existing dock (actions stay gated by the host).
-  const nestedSwarmId = orchestratorOf && !workstreamClient.spaceSnapshot(orchestratorOf)?.readOnly
-    ? activeNestedSwarmId(workstreamClient.spaceSnapshot(orchestratorOf)?.swarms)
+  const nestedSwarmId = orchestratorOf && !orchestratorSpace?.readOnly
+    ? activeNestedSwarmId(orchestratorSpace?.swarms)
     : null;
   const runSwarmCommand = useCallback(async (mode: 'swarm' | 'teamwork', objective: string) => {
     if (!sessionId) return false;
@@ -601,7 +646,6 @@ export function AgentSessionView({
     }
   }, [sessionId, orchestratorOf, onNotify, scrollToEnd]);
   const canSwarm = caps.orchestration && Boolean(orchestratorOf ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
-  const orchestratorSpace = orchestratorOf ? workstreamClient.spaceSnapshot(orchestratorOf) : null;
   const maintenanceBlock = orchestratorOf ? orchestratorMaintenanceBlock({
     running,
     readOnly: Boolean(orchestratorSpace?.readOnly),
@@ -662,7 +706,7 @@ export function AgentSessionView({
 
   // An Orchestrator's model is its Workstream's coordinator setting, so a pick here is saved there. The pick also
   // stays on the next message until the save is confirmed, in case the person sends before that.
-  const coordinatorModels = useWorkstreamAgentModels(orchestratorOf);
+  const coordinatorModels = useWorkstreamAgentModels(hidden ? null : orchestratorOf);
   const coordinatorSetting = coordinatorModels.view?.effective.coordinator.setting;
   const coordinatorChoice = coordinatorSetting && coordinatorSetting.cliId === info?.provider ? coordinatorSetting : null;
   const toolbarModelId = nextModel ?? coordinatorChoice?.model ?? info?.model ?? null;
@@ -790,7 +834,7 @@ export function AgentSessionView({
                 <button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button>
               </div>
             )}
-            {!loading && !error && !timeline?.turns.length && (
+            {!hidden && !loading && !error && !timeline?.turns.length && (
               info && canEdit && info.status !== 'starting'
                 ? (
                   <SessionEmptyState
@@ -837,16 +881,20 @@ export function AgentSessionView({
           </button>
         )}
 
-        {sessionId && widgetsOpen && <WidgetDialog sessionId={sessionId} onClose={closeWidgets} />}
+        {sessionId && widgetsOpen && (
+          <Suspense fallback={null}>
+            <LazyWidgetDialog sessionId={sessionId} onClose={closeWidgets} />
+          </Suspense>
+        )}
 
         <div className="asv-dock" ref={dockRef}>
-          {direct && sessionId && info?.swarmId && info.status !== 'closed' && (
+          {!hidden && direct && sessionId && info?.swarmId && info.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={info.swarmId} {...(onNotify ? { onNotify } : {})} />
           )}
-          {direct && sessionId && orchestratorOf && nestedSwarmId && info?.status !== 'closed' && (
+          {!hidden && direct && sessionId && orchestratorOf && nestedSwarmId && info?.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={nestedSwarmId} {...(onNotify ? { onNotify } : {})} />
           )}
-          {direct && orchestratorOf && info?.status !== 'closed' && (
+          {!hidden && direct && orchestratorOf && info?.status !== 'closed' && (
             <WorkstreamAskUserCard workstreamId={orchestratorOf} {...(onNotify ? { onNotify } : {})} />
           )}
           {direct && handoff && (
@@ -869,7 +917,7 @@ export function AgentSessionView({
           )}
           {direct && sessionId && <TidyUpLine target={{ kind: 'session', id: sessionId }} />}
           {direct && sessionId && <SalvageLine target={{ kind: 'session', id: sessionId }} />}
-          {direct && orchestratorOf && info?.status !== 'closed' && (
+          {!hidden && direct && orchestratorOf && info?.status !== 'closed' && (
             <ObjectiveLine
               key={orchestratorOf}
               workstreamId={orchestratorOf}
@@ -915,7 +963,9 @@ export function AgentSessionView({
           />
         </div>
         {historyOpen && direct && cwd && (
-          <SessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
+          <Suspense fallback={null}>
+            <LazySessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
+          </Suspense>
         )}
       </div>
         </TimelineHistoryContext.Provider>

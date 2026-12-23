@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import { useWorkstreamObjective } from '../../hooks/useWorkstreamObjective';
 import { workstreamClient } from '../../lib/workstream-client';
 import { OBJECTIVE_FORM_LIMITS, objectiveProgress, objectiveStatus, pauseAdvice, pauseNeedsAttention, pauseText, resumeBudgetHint, stoppedAtText, usageItems } from '../../lib/workstream-objective-model';
@@ -24,8 +24,12 @@ function TaskTitles({ label, tasks }: { label: string; tasks: readonly Workstrea
 
 /** Done, under way and next, from the Workstream's own tasks. */
 function ObjectiveProgressView({ workstreamId, objective }: { workstreamId: string; objective: NonNullable<WorkstreamObjectiveView['objective']> }) {
-  const { spaces, snapshot } = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const tasks = (spaces[workstreamId] ?? snapshot)?.tasks.filter((task) => task.workstreamId === workstreamId) ?? [];
+  const subscribe = useCallback(
+    (listener: () => void) => workstreamClient.subscribeSpace(workstreamId, listener),
+    [workstreamId],
+  );
+  const space = useSyncExternalStore(subscribe, () => workstreamClient.spaceSnapshot(workstreamId));
+  const tasks = space?.tasks.filter((task) => task.workstreamId === workstreamId) ?? [];
   const progress = objectiveProgress(objective, tasks);
   if (!progress) return null;
   return (

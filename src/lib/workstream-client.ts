@@ -15,6 +15,20 @@ export interface WorkstreamClientState {
 
 type Listener = () => void;
 
+interface TaskSubscription {
+  key: string;
+  workstreamId: string;
+  taskId: string;
+  lastMeta: string;
+  listeners: Set<Listener>;
+}
+
+interface NotifyScope {
+  index?: boolean;
+  availability?: boolean;
+  spaces?: Iterable<string>;
+}
+
 const REFRESH_DEBOUNCE_MS = 80;
 
 export interface WorkstreamClientDeps {
@@ -34,6 +48,10 @@ export class WorkstreamClient {
   /** Latest issued sequence per Workstream for `refreshSpace` so out-of-order responses never overwrite newer ones. */
   private readonly spaceSeq = new Map<string, number>();
   private readonly listeners = new Set<Listener>();
+  private readonly indexListeners = new Set<Listener>();
+  private readonly bySpace = new Map<string, Set<Listener>>();
+  private readonly byTask = new Map<string, TaskSubscription>();
+  private readonly tasksByWorkstream = new Map<string, Set<TaskSubscription>>();
   private offEvent: (() => void) | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inflight: Promise<void> | null = null;
@@ -50,20 +68,154 @@ export class WorkstreamClient {
     this.isAvailable = deps.isAvailable ?? workstreamAvailable;
   }
 
+  private hasSubscribers(): boolean {
+    return this.listeners.size > 0 || this.indexListeners.size > 0 || this.bySpace.size > 0 || this.byTask.size > 0;
+  }
+
+  private maybeDisconnect(): void {
+    if (!this.hasSubscribers()) this.disconnect();
+  }
+
+  /** Subscribes to every index and space change (legacy catch-all). */
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
     this.connect();
     return () => {
       this.listeners.delete(listener);
-      if (this.listeners.size === 0) this.disconnect();
+      this.maybeDisconnect();
     };
+  };
+
+  /** Subscribes only to index/active snapshot, availability, and error changes (ignores non-active space refreshes). */
+  subscribeIndex = (listener: Listener): (() => void) => {
+    this.indexListeners.add(listener);
+    this.connect();
+    return () => {
+      this.indexListeners.delete(listener);
+      this.maybeDisconnect();
+    };
+  };
+
+  /** Subscribes only to one Workstream's space snapshot and host availability changes. */
+  subscribeSpace = (workstreamId: string, listener: Listener): (() => void) => {
+    let set = this.bySpace.get(workstreamId);
+    if (!set) this.bySpace.set(workstreamId, (set = new Set()));
+    set.add(listener);
+    this.connect();
+    return () => {
+      set.delete(listener);
+      if (!set.size) this.bySpace.delete(workstreamId);
+      this.maybeDisconnect();
+    };
+  };
+
+  /** Subscribes to a specific set of Workstream spaces. */
+  subscribeSpaces = (workstreamIds: readonly (string | null | undefined)[], listener: Listener): (() => void) => {
+    const unique = new Set<string>();
+    for (const id of workstreamIds) if (id) unique.add(id);
+    if (!unique.size) return () => {};
+    const offs = [...unique].map((id) => this.subscribeSpace(id, listener));
+    return () => { for (const off of offs) off(); };
+  };
+
+  /** Subscribes to one task's `status\0title` meta inside a specific Workstream (zero wakeups on unrelated events). */
+  subscribeTask = (workstreamId: string, taskId: string, listener: Listener): (() => void) => {
+    const key = `${workstreamId}\0${taskId}`;
+    let entry = this.byTask.get(key);
+    if (!entry) {
+      entry = { key, workstreamId, taskId, lastMeta: this.taskMeta(workstreamId, taskId), listeners: new Set() };
+      this.byTask.set(key, entry);
+      let group = this.tasksByWorkstream.get(workstreamId);
+      if (!group) this.tasksByWorkstream.set(workstreamId, (group = new Set()));
+      group.add(entry);
+    }
+    entry.listeners.add(listener);
+    this.connect();
+    return () => {
+      entry.listeners.delete(listener);
+      if (!entry.listeners.size) {
+        this.byTask.delete(key);
+        const group = this.tasksByWorkstream.get(workstreamId);
+        if (group) {
+          group.delete(entry);
+          if (!group.size) this.tasksByWorkstream.delete(workstreamId);
+        }
+      }
+      this.maybeDisconnect();
+    };
+  };
+
+  taskMeta = (workstreamId: string | null | undefined, taskId: string): string => {
+    const found = this.findTask(taskId, workstreamId);
+    return found ? `${found.status}\0${found.title}` : '';
   };
 
   getSnapshot = (): WorkstreamClientState => this.state;
 
-  private set(patch: Partial<WorkstreamClientState>): void {
-    this.state = { ...this.state, ...patch };
-    for (const listener of [...this.listeners]) listener();
+  private set(patch: Partial<WorkstreamClientState>, scope?: NotifyScope): void {
+    const prev = this.state;
+    const next = { ...prev, ...patch };
+    this.state = next;
+
+    const availabilityChanged = prev.available !== next.available || prev.loaded !== next.loaded;
+    const indexChanged = scope?.index ?? (
+      availabilityChanged || prev.snapshot !== next.snapshot || prev.error !== next.error
+    );
+    const changedSpaces = new Set<string>(scope?.spaces ?? []);
+    if (!scope?.spaces) {
+      if (prev.snapshot !== next.snapshot) {
+        if (prev.snapshot?.activeWorkstreamId) changedSpaces.add(prev.snapshot.activeWorkstreamId);
+        if (next.snapshot?.activeWorkstreamId) changedSpaces.add(next.snapshot.activeWorkstreamId);
+      }
+      if (prev.spaces !== next.spaces) {
+        for (const id of Object.keys(prev.spaces)) {
+          if (prev.spaces[id] !== next.spaces[id]) changedSpaces.add(id);
+        }
+        for (const id of Object.keys(next.spaces)) {
+          if (prev.spaces[id] !== next.spaces[id]) changedSpaces.add(id);
+        }
+      }
+    }
+
+    const notified = new Set<Listener>();
+    const fire = (listener: Listener) => {
+      if (notified.has(listener)) return;
+      notified.add(listener);
+      listener();
+    };
+
+    if (indexChanged) {
+      for (const listener of [...this.indexListeners]) fire(listener);
+    }
+    if (scope?.availability ?? availabilityChanged) {
+      for (const set of [...this.bySpace.values()]) {
+        for (const listener of [...set]) fire(listener);
+      }
+    } else {
+      for (const id of changedSpaces) {
+        const set = this.bySpace.get(id);
+        if (!set) continue;
+        for (const listener of [...set]) fire(listener);
+      }
+    }
+    if (changedSpaces.size > 0) {
+      for (const id of changedSpaces) {
+        const group = this.tasksByWorkstream.get(id);
+        if (!group || !group.size) continue;
+        const tasks = this.spaceSnapshot(id)?.tasks;
+        const byId = tasks && tasks.length > 0 && group.size > 1
+          ? new Map(tasks.map((task) => [task.id, task]))
+          : null;
+        for (const entry of [...group]) {
+          const found = byId ? byId.get(entry.taskId) : tasks?.find((task) => task.id === entry.taskId);
+          const meta = found ? `${found.status}\0${found.title}` : '';
+          if (meta === entry.lastMeta) continue;
+          entry.lastMeta = meta;
+          for (const listener of [...entry.listeners]) fire(listener);
+        }
+      }
+    }
+    for (const listener of [...this.listeners]) fire(listener);
   }
 
   private pruneSpaces(opts: { existingIds?: ReadonlySet<string>; dropUnwatchedExcept?: string | null } = {}): Readonly<Record<string, WorkstreamSnapshot>> {
@@ -129,7 +281,8 @@ export class WorkstreamClient {
       if (spaces === this.state.spaces) spaces = { ...spaces };
       (spaces as Record<string, WorkstreamSnapshot>)[key] = patchEntry(snap, workstream, summary);
     }
-    this.set({ snapshot: patchEntry(snapshot, workstream, summary), spaces });
+    // Only the index and the patched Workstream changed; unrelated watched spaces do not re-render.
+    this.set({ snapshot: patchEntry(snapshot, workstream, summary), spaces }, { index: true, spaces: [workstream.id] });
     return true;
   }
 
@@ -228,7 +381,7 @@ export class WorkstreamClient {
         if (Object.prototype.hasOwnProperty.call(this.state.spaces, workstreamId)) {
           const next = { ...this.state.spaces };
           delete next[workstreamId];
-          this.set({ spaces: next });
+          this.set({ spaces: next }, { index: false, spaces: [workstreamId] });
         }
       } else {
         this.watched.set(workstreamId, count);
@@ -246,17 +399,20 @@ export class WorkstreamClient {
       const syncActive =
         this.state.snapshot?.activeWorkstreamId === workstreamId &&
         (!this.wanted || this.wanted === workstreamId);
-      this.set({
-        spaces: { ...this.state.spaces, [workstreamId]: res.snapshot },
-        ...(syncActive ? { snapshot: res.snapshot } : {}),
-      });
+      this.set(
+        {
+          spaces: { ...this.state.spaces, [workstreamId]: res.snapshot },
+          ...(syncActive ? { snapshot: res.snapshot } : {}),
+        },
+        { index: syncActive, spaces: [workstreamId] },
+      );
     } else if (res.ok && !res.snapshot.workstreams.some((ws) => ws.id === workstreamId)) {
       this.spaceSeq.delete(workstreamId);
       this.watched.delete(workstreamId);
       if (Object.prototype.hasOwnProperty.call(this.state.spaces, workstreamId)) {
         const next = { ...this.state.spaces };
         delete next[workstreamId];
-        this.set({ spaces: next });
+        this.set({ spaces: next }, { index: false, spaces: [workstreamId] });
       }
     }
   }
@@ -271,7 +427,7 @@ export class WorkstreamClient {
   async setActive(workstreamId: string): Promise<string | null> {
     this.wanted = workstreamId;
     const pruned = this.pruneSpaces({ dropUnwatchedExcept: workstreamId });
-    if (pruned !== this.state.spaces) this.set({ spaces: pruned });
+    if (pruned !== this.state.spaces) this.set({ spaces: pruned }, { index: false });
     const res = await this.transport().setActive({ workstreamId });
     await this.refresh();
     while (this.inflight) await this.inflight;

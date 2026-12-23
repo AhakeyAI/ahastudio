@@ -1,4 +1,5 @@
 import { ArrowLeft, Inbox, LoaderCircle, X } from 'lucide-react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import type { ActivityBadge } from '../../lib/activity-center-model';
 import { formatShortcut } from '../ui';
 import { TipButton } from '../workspace/TipButton';
@@ -22,6 +23,7 @@ function describe(badge: ActivityBadge): string {
 /** Sidebar row: the global activity & to-do center. The number counts only what waits on the person. */
 export function ActivityEntry({ open, badge, onToggle }: ActivityEntryProps) {
   const label = describe(badge);
+  const runningSpinnerRef = useOffscreenAnimationRef<HTMLSpanElement>(badge.count === 0 && badge.errors === 0 && badge.tone === 'running');
   return (
     <button
       type="button"
@@ -41,7 +43,7 @@ export function ActivityEntry({ open, badge, onToggle }: ActivityEntryProps) {
       ) : badge.errors > 0 ? (
         <span className="activity-entry-dot is-error" aria-hidden />
       ) : badge.tone === 'running' ? (
-        <span className="activity-entry-running" aria-hidden><LoaderCircle size={12} /></span>
+        <span ref={runningSpinnerRef} className="activity-entry-running" aria-hidden><LoaderCircle size={12} /></span>
       ) : null}
     </button>
   );

@@ -355,6 +355,7 @@
 .agent-badge.is-label.is-error { background: var(--status-danger-soft); }
 .agent-badge.is-label.is-idle { background: var(--bg-hover); }
 .agent-badge.is-waiting.is-icon { animation: agent-badge-pulse 1.6s ease-in-out infinite; }
+.agent-badge.is-waiting.is-icon[data-animation-offscreen] { animation: none; }
 .agent-badge.is-unread::after { content: ''; position: absolute; top: -2px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--status-info); box-shadow: 0 0 0 1.5px var(--workspace-chrome); }
 .agent-badge.is-label.is-unread::after { top: -1px; right: -1px; }
 .agent-badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }

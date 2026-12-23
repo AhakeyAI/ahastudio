@@ -369,3 +369,31 @@ test('every preload invoke/send channel is registered by the main process with t
   const fabricated = registrationDiff(fabricatedUsed, registered);
   assert.ok(fabricated.missing.includes('nope:missing'));
 });
+
+test('split viewers share one watch until the last release and ignore duplicate cleanup', () => {
+  const { api, invocations } = loadPreload();
+  const first = api.agentSessions.watchTimeline('swarm:member');
+  const second = api.agentSessions.watchTimeline('swarm:member');
+  first();
+  first();
+  assert.equal(invocations.length, 1);
+  second();
+  assert.deepEqual(invocations, [
+    ['agent-sessions:watch-timeline', { id: 'swarm:member', visible: true }],
+    ['agent-sessions:watch-timeline', { id: 'swarm:member', visible: false }],
+  ]);
+});
+
+test('shellPty.watch ref-counts shared terminal viewers and ignores duplicate cleanup', () => {
+  const { api, invocations } = loadPreload();
+  const first = api.shellPty.watch('local-t1');
+  const second = api.shellPty.watch('local-t1');
+  first();
+  first();
+  assert.equal(invocations.length, 1);
+  second();
+  assert.deepEqual(invocations, [
+    ['shell-pty:watch', { ptyId: 'local-t1', visible: true }],
+    ['shell-pty:watch', { ptyId: 'local-t1', visible: false }],
+  ]);
+});

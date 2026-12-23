@@ -21,6 +21,8 @@ import {
 import { composerFocusRequests, launchDesktopSession, launchShell, launchTerminalAgent } from '../../lib/launch-actions';
 import {
   filterFolders,
+  lastNewConversationTab,
+  rememberNewConversationTab,
   repoConflicts,
   resolveSessionSurface,
   uniqueFolders,
@@ -80,12 +82,7 @@ export interface NewConversationModalProps {
   onNotify?: (message: string) => void;
 }
 
-let lastTab: NewConversationTab = 'workstream';
-
-/** The tab Ctrl/Cmd+N opens on: whichever the person used last. */
-export function lastNewConversationTab(): NewConversationTab {
-  return lastTab;
-}
+export { lastNewConversationTab };
 
 export function NewConversationModal(props: NewConversationModalProps) {
   const { request, onClose } = props;
@@ -115,7 +112,7 @@ function NewConversationBody({
 }: NewConversationModalProps & { request: NewConversationRequest }) {
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
   const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const wsState = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const snapshot = wsState.available ? wsState.snapshot : null;
   const workstreams = snapshot?.workstreams ?? [];
   const readOnly = Boolean(snapshot?.readOnly);
@@ -131,7 +128,7 @@ function NewConversationBody({
   }, [wsState.loaded, snapshot]);
   const setTab = (next: NewConversationTab) => {
     tabChosen.current = true;
-    lastTab = next;
+    rememberNewConversationTab(next);
     setTabState(next);
     setError(null);
   };

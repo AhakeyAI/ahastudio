@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { ClipboardCheck, Network, Unlink } from 'lucide-react';
 import { openSwarmPanel, swarmClient } from '../../lib/swarm-client';
 import { getSwarmTransport } from '../../lib/swarm-transport';
@@ -20,10 +20,10 @@ function PlanList({ title, items }: { title: string; items: string[] }) {
  * `/teamwork` scoping the structured blueprint the person approves before any member starts.
  */
 export function SwarmSessionDock({ sessionId, swarmId, onNotify }: { sessionId: string; swarmId: string; onNotify?: (message: string) => void }) {
-  const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const subscribeSwarm = useCallback((listener: () => void) => swarmClient.subscribeSwarm(swarmId, listener), [swarmId]);
+  const detail = useSyncExternalStore(subscribeSwarm, () => swarmClient.getDetail(swarmId));
   const [busy, setBusy] = useState<'approve' | 'unbind' | null>(null);
   useEffect(() => swarmClient.watch(swarmId), [swarmId]);
-  const detail = state.details[swarmId];
   if (!detail) return null;
   const { session } = detail;
   const plan = session.plan;

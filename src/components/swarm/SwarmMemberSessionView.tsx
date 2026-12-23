@@ -10,7 +10,7 @@ import { ACTIVITY_LABELS, memberActivity, memberTierBadge, postHeadline } from '
 import { createReplyIndex } from '../../lib/session-turn-model';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { createTimelinePatchRouter } from '../../lib/timeline-patch-router';
-import { applyWorkerTimelinePatch } from '../../lib/worker-timeline-model';
+import { applyWorkerTimelinePatch, createTimelineReplay } from '../../lib/worker-timeline-model';
 import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { getWorkstreamTransport, type WorkstreamTransport } from '../../lib/workstream-transport';
 import { agentPauseNotice, isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
@@ -44,88 +44,76 @@ import { diffDisplayRows } from '../../lib/unified-diff-model';
 const onMemberPatch = createTimelinePatchRouter<SwarmTransport>((source, cb) => source.onMemberTimelinePatch(cb));
 const onAgentPatch = createTimelinePatchRouter<WorkstreamTransport>((source, cb) => source.onAgentTimelinePatch(cb));
 
-/** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
-function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
-  const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
-    timeline: null, loading: Boolean(swarmId && member), error: null,
+type MemberTimelineState = { timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null };
+
+function followTimeline(
+  handle: string,
+  subscribe: (receive: (patch: WorkerTimelinePatch) => void) => () => void,
+  read: () => Promise<{ ok: true; timeline: WorkerTimelineSnapshot | null } | { ok: false; error: string }>,
+  publish: (state: MemberTimelineState) => void,
+) {
+  let cancelled = false, loaded = false;
+  let current: WorkerTimelineSnapshot | null = null;
+  const buffered = createTimelineReplay();
+  const off = subscribe(patch => {
+    if (!loaded) {
+      buffered.push(patch);
+      return;
+    }
+    const next = applyWorkerTimelinePatch(current, patch);
+    if (next === current) return;
+    current = next;
+    publish({ timeline: current, loading: false, error: null });
   });
-  useEffect(() => {
-    if (!swarmId || !member) return;
-    let cancelled = false;
-    let loaded = false;
-    let current: WorkerTimelineSnapshot | null = null;
-    const buffered: WorkerTimelinePatch[] = [];
-    const transport = getSwarmTransport();
-    const off = onMemberPatch(transport, member.timelineHandle, (patch) => {
-      if (!loaded) {
-        buffered.push(patch);
-        return;
-      }
-      const next = applyWorkerTimelinePatch(current, patch);
-      if (next === current) return;
-      current = next;
-      setState({ timeline: current, loading: false, error: null });
-    });
-    setState((prev) => ({ ...prev, loading: true }));
-    void transport.memberTimeline({ swarmId, memberId: member.id }).then((res) => {
+  const release = window.vibeMeet?.agentSessions?.watchTimeline?.(handle);
+  const load = async () => {
+    while (!cancelled) {
+      const res = await read();
       if (cancelled) return;
-      loaded = true;
       if (!res.ok) {
-        setState({ timeline: null, loading: false, error: res.error });
+        off();
+        release?.();
+        publish({ timeline: null, loading: false, error: res.error });
         return;
       }
+      const patches = buffered.take(res.timeline?.seq ?? -1);
+      if (!patches) continue;
       current = res.timeline;
-      for (const patch of buffered.splice(0)) current = applyWorkerTimelinePatch(current, patch);
-      setState({ timeline: current, loading: false, error: null });
-    });
-    return () => {
-      cancelled = true;
-      off();
-    };
-  }, [swarmId, member?.id, member?.timelineHandle, reloadKey]);
-  return state;
+      for (const patch of patches) current = applyWorkerTimelinePatch(current, patch);
+      loaded = true;
+      publish({ timeline: current, loading: false, error: null });
+      return;
+    }
+  };
+  void load();
+  return () => {
+    cancelled = true;
+    off();
+    release?.();
+  };
 }
 
-/** A standalone Workstream agent's live timeline from `WorkstreamTransport.agentTimeline` + patches. */
-function useWorkstreamAgentTimeline(workstreamId: string | null, agentId: string | null, reloadKey: number) {
-  const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
-    timeline: null, loading: Boolean(workstreamId && agentId), error: null,
-  });
+/** Swarm and Workstream members share the same read/subscribe and overflow rules. */
+function useMemberTimeline(swarmId: string | null, member: SwarmMemberView | null,
+  workstreamId: string | null, agentId: string | null, reloadKey: number, visible: boolean) {
+  const [state, setState] = useState<MemberTimelineState>({ timeline: null, loading: true, error: null });
   useEffect(() => {
-    if (!workstreamId || !agentId) return;
-    let cancelled = false;
-    let loaded = false;
-    let current: WorkerTimelineSnapshot | null = null;
-    const buffered: WorkerTimelinePatch[] = [];
-    const transport = getWorkstreamTransport();
-    const expectedHandle = `workstream:${agentId}`;
-    const off = onAgentPatch(transport, expectedHandle, (patch) => {
-      if (!loaded) {
-        buffered.push(patch);
-        return;
-      }
-      const next = applyWorkerTimelinePatch(current, patch);
-      if (next === current) return;
-      current = next;
-      setState({ timeline: current, loading: false, error: null });
-    });
-    setState((prev) => ({ ...prev, loading: true }));
-    void transport.agentTimeline({ workstreamId, agentId }).then((res) => {
-      if (cancelled) return;
-      loaded = true;
-      if (!res.ok) {
-        setState({ timeline: null, loading: false, error: res.error });
-        return;
-      }
-      current = res.timeline;
-      for (const patch of buffered.splice(0)) current = applyWorkerTimelinePatch(current, patch);
-      setState({ timeline: current, loading: false, error: null });
-    });
-    return () => {
-      cancelled = true;
-      off();
-    };
-  }, [workstreamId, agentId, reloadKey]);
+    if (!visible) return;
+    if (swarmId && member) {
+      setState(prev => ({ ...prev, loading: true }));
+      const transport = getSwarmTransport();
+      return followTimeline(member.timelineHandle,
+        cb => onMemberPatch(transport, member.timelineHandle, cb),
+        () => transport.memberTimeline({ swarmId, memberId: member.id }), setState);
+    }
+    if (workstreamId && agentId) {
+      setState(prev => ({ ...prev, loading: true }));
+      const transport = getWorkstreamTransport();
+      const handle = `workstream:${agentId}`;
+      return followTimeline(handle, cb => onAgentPatch(transport, handle, cb),
+        () => transport.agentTimeline({ workstreamId, agentId }), setState);
+    }
+  }, [swarmId, member?.id, member?.timelineHandle, workstreamId, agentId, reloadKey, visible]);
   return state;
 }
 
@@ -159,7 +147,7 @@ export function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string
     [diff.text],
   );
   const stats = useMemo(() => countDiffStats(rows), [rows]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   return (
     <div className="swarm-diff">
       <div className="swarm-diff-head">
@@ -232,15 +220,14 @@ export function SwarmMemberSessionView({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
 
-  const swarmTimeline = useSwarmMemberTimeline(detail?.session.id ?? null, member ?? null, reloadKey);
-  const wsTimeline = useWorkstreamAgentTimeline(
+  const { timeline: liveTimeline, loading, error } = useMemberTimeline(
+    detail?.session.id ?? null, member ?? null,
     isStandalone ? workstreamAgent!.workstreamId : null,
     isStandalone ? workstreamAgent!.agent.id : null,
-    reloadKey,
+    reloadKey, view === 'timeline',
   );
-  const { timeline: liveTimeline, loading, error } = isStandalone ? wsTimeline : swarmTimeline;
 
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
   const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null, composerInset: 12 });
   const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);

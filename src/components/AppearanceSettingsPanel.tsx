@@ -28,11 +28,11 @@ const APPEARANCE_OPTIONS: ReadonlyArray<{
 
 export function AppearanceSettingsPanel() {
   const preference = useSyncExternalStore(
-    terminalSessionStore.subscribe,
+    terminalSessionStore.subscribeAppearance,
     terminalSessionStore.getAppearancePreference,
   );
   const appearance = useSyncExternalStore(
-    terminalSessionStore.subscribe,
+    terminalSessionStore.subscribeAppearance,
     terminalSessionStore.getAppearance,
   );
   const handheld = useHandheldMode();

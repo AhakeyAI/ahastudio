@@ -177,7 +177,7 @@ function lastAssistantText(turn: WorkerTimelineTurn): string | null {
 export function describeTimelineItem(item: WorkerTimelineItem): string | null {
   switch (item.kind) {
     case 'command': return `执行命令 ${clip(item.command, 60)}`;
-    case 'file_change': return `修改 ${item.files.length} 个文件`;
+    case 'file_change': return `修改 ${item.activityFileCount ?? item.files.length} 个文件`;
     case 'tool_call': return `调用工具 ${item.tool}`;
     case 'approval': return `请求授权 ${clip(item.input || item.tool, 60)}`;
     case 'reasoning': return '思考中';
@@ -818,7 +818,7 @@ export function timelineEvents(timeline: WorkerTimelineSnapshot | null, limit = 
       if (item.kind === 'command') {
         events.push({ at: item.startedAt ?? at, text: `执行命令 ${clip(item.command, 40)}`, tone: item.status === 'failed' ? 'error' : 'info' });
       } else if (item.kind === 'file_change') {
-        events.push({ at, text: `修改 ${item.files.length} 个文件`, tone: 'info' });
+        events.push({ at, text: `修改 ${item.activityFileCount ?? item.files.length} 个文件`, tone: 'info' });
       } else if (item.kind === 'approval') {
         const event = APPROVAL_EVENT[item.status];
         events.push({ at: item.status === 'pending' ? item.startedAt ?? at : at, text: `${event.text}：${clip(item.input || item.tool, 32)}`, tone: event.tone });

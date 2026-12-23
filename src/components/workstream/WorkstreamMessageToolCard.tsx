@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Bot, ChevronDown, ChevronRight, Flag, UserRound } from 'lucide-react';
 import {
   openWorkstreamAgent,
@@ -21,17 +21,24 @@ import './workstream.css';
 /** Workstream title and agents of the conversation's own Workstream, for pill labels and links. */
 function useMessageContext(): { context: MessageCardContext; scope: string | null } {
   const scope = useContext(WorkstreamScopeContext);
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribe = useCallback(
+    (listener: () => void) => (scope ? workstreamClient.subscribeSpace(scope, listener) : workstreamClient.subscribeIndex(listener)),
+    [scope],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    () => (scope ? workstreamClient.spaceSnapshot(scope) : null) ?? workstreamClient.getSnapshot().snapshot,
+  );
   const context = useMemo<MessageCardContext>(() => {
-    const snapshot = (scope ? state.spaces[scope] : null) ?? state.snapshot;
+    const indexSnapshot = workstreamClient.getSnapshot().snapshot;
     const wsId = scope ?? snapshot?.activeWorkstreamId ?? null;
     const workstream = snapshot?.workstreams.find((ws) => ws.id === wsId)
-      ?? state.snapshot?.workstreams.find((ws) => ws.id === wsId);
+      ?? indexSnapshot?.workstreams.find((ws) => ws.id === wsId);
     return {
       workstreamTitle: workstream?.title ?? null,
       agents: (snapshot?.agents ?? []).filter((agent) => !wsId || agent.workstreamId === wsId),
     };
-  }, [scope, state]);
+  }, [scope, snapshot]);
   return { context, scope };
 }
 

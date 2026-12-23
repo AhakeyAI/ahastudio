@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Earendil Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { subscribeDocumentActivity } from '../../lib/document-activity';
 import { StateFlight, WIDGET_CHANNEL, widgetMessage } from '../../lib/widget-bridge';
 import { widgetRecords, widgetsApi, widgetTheme } from '../../lib/widget-client';
 import { useStableCallback } from '../../hooks/useStableValue';
@@ -192,12 +193,12 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
     const sized = new ResizeObserver(soon);
     seen.observe(element);
     sized.observe(element);
-    document.addEventListener('visibilitychange', soon);
+    const offActivity = subscribeDocumentActivity(soon);
     return () => {
       clearTimeout(timer);
       seen.disconnect();
       sized.disconnect();
-      document.removeEventListener('visibilitychange', soon);
+      offActivity();
     };
   }, [frameId]);
 

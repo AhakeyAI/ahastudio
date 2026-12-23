@@ -183,6 +183,56 @@ test('a turn larger than a page returns its newest items first and continues wit
   assert.equal(rest.more, false);
 });
 
+test('four concurrent log streams keep turn headers with their data across a lost write acknowledgement', async t => {
+  const fx = await fixture(t);
+  const history = fx.history;
+  const writes = [], pressure = [];
+  const journal = fx.journal({
+    retryDelayMs: () => 60_000, onPressure: paused => pressure.push(paused),
+    port: { async writeHistory(batch) {
+      writes.push(batch);
+      await history.writeHistory(batch);
+      if (writes.length === 1) throw Object.assign(new Error('lost acknowledgement'), { code: 'IO' });
+    } },
+  });
+  const ids = [0, 1, 2, 3].map(i => 'stream' + i);
+  const streams = ids.map(id => timelineFor(journal, id));
+  const output = (id, i) => (id + ':' + i + '\n').padEnd(128 * 1024, 'x');
+  // Fixed schedule: three complete rounds reach the same journal before its first microtask.
+  for (let i = 0; i < 3; i++) {
+    streams.forEach((timeline, n) => commandTurn(timeline, 'd' + i, output(ids[n], i), { items: 2, chunk: 16384 }));
+  }
+  assert.deepEqual(pressure, [true]);
+  await assert.rejects(journal.flush(), /lost acknowledgement/);
+  await journal.flush();
+  assert.deepEqual(pressure, [true, false]);
+  assert.equal(journal.stats().pendingBytes, 0);
+  assert.equal(journal.stats().pendingEntries, 0);
+  assert.equal(journal.stats().failures, 1);
+  const committed = writes.slice(1);
+  assert.equal(committed.flatMap(b => b.turns).length, 12, 'no extra running headers for later turns');
+  assert.equal(committed.flatMap(b => b.items).length, 24);
+  for (const batch of committed) {
+    assert.ok(batch.turns.every(row => row.turn.status === 'completed'));
+    for (const row of batch.items) {
+      const chunks = batch.texts.filter(x => x.sessionId === row.sessionId && x.turnKey === row.turnKey && x.itemId === row.item.id);
+      assert.equal(chunks.flatMap(x => x.chunks).join('').length, 128 * 1024);
+    }
+  }
+  const reopened = await fx.reopen();
+  for (const sessionId of ids) {
+    const page = await reopened.historyPage({ sessionId });
+    assert.deepEqual(page.turns.map(row => row.key), ['d0#1', 'd1#2', 'd2#3']);
+    for (const [i, turn] of page.turns.entries()) {
+      assert.equal(turn.status, 'completed');
+      assert.deepEqual(turn.items.map(item => item.id), ['cmd-0', 'cmd-1']);
+      for (const item of turn.items) {
+        assert.equal((await readAll(reopened, sessionId, turn.key, item.id, 'output')).text, output(sessionId, i));
+      }
+    }
+  }
+});
+
 test('the live snapshot of a durable timeline drops whole turns and item prefixes instead of cutting text', async t => {
   const fx = await fixture(t);
   const journal = fx.journal();
@@ -744,4 +794,40 @@ test('closing a session via IPC flushes queued attachment claims before running 
   // Let the fire-and-forget collect() settle after flushing journal.
   await delay(100);
   assert.equal(existsSync(file), true, 'an attachment claimed right before close keeps its 24h post-release grace period');
+});
+
+test('releasing large settled turns from memory preserves every log across a SQLite restart', async t => {
+  const fx = await fixture(t);
+  const journal = fx.journal();
+  const id = 'memory-test';
+  const timeline = timelineFor(journal, id);
+  const volatile = new WorkerTimeline({ workerHandle: 'volatile', cliId: 'codex', model: null, readOnly: false });
+  // Cover inline output at the boundary and paged text above it.
+  const output = n => String(n).padEnd(n % 2 ? 65537 : 65536, 'x');
+  for (let n = 0; n < 48; n++) {
+    for (const tl of [timeline, volatile]) commandTurn(tl, 'd' + n, output(n), { items: 2, chunk: 16384 });
+  }
+  assert.ok(!timeline.turnByKey('d0#1'));
+  assert.equal(timeline.snapshot().olderHistory, true);
+  assert.ok(volatile.turnByKey('d0#1'));
+  await journal.flush();
+  const history = await fx.reopen();
+  const turns = new Map();
+  const keys = [];
+  for (;;) {
+    const page = await history.historyPage({ sessionId: id, beforeTurn: keys[0] ?? null });
+    assert.ok(page.turns.length);
+    for (const turn of page.turns) turns.set(turn.key, turn);
+    keys.unshift(...page.turns.map(turn => turn.key));
+    if (!page.more) break;
+  }
+  assert.deepEqual(keys, Array.from({ length: 48 }, (_, n) => 'd' + n + '#' + (n + 1)));
+  for (const [n, key] of keys.entries()) {
+    const items = turns.get(key).items;
+    assert.deepEqual(items.map(item => item.id), ['cmd-0', 'cmd-1']);
+    for (const item of items) {
+      const actual = item.fullText?.output ? (await readAll(history, id, key, item.id, 'output')).text : item.output;
+      assert.equal(actual, output(n));
+    }
+  }
 });

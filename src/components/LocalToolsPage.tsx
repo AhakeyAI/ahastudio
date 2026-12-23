@@ -1,5 +1,6 @@
 import { Check, ChevronDown, ChevronRight, Minus, RotateCw, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useSharedNow } from '../hooks/useSharedNow';
 import type { CliEnvSettings, CliTerminalAction, CliUpdateCheck, EnvironmentItem, LocalToolSummary } from '../types';
 import {
   PERMISSION_CHOICE_LABELS,
@@ -68,12 +69,7 @@ export function useDefaultAgents(tools: readonly LocalToolSummary[]) {
 export type DefaultAgents = ReturnType<typeof useDefaultAgents>;
 
 function useNow(intervalMs: number): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
-  }, [intervalMs]);
-  return now;
+  return useSharedNow(intervalMs) || Date.now();
 }
 
 export function TonePill({ tone, children }: { tone: Tone; children: React.ReactNode }) {

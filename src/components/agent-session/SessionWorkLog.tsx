@@ -2,7 +2,7 @@
 // bounded reasoning disclosure, and notice cards adapted from Orca (https://github.com/stablyai/orca).
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
-import { memo, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -60,7 +60,7 @@ import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
 import { openSessionTarget, useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
-import { ItemFullTexts } from './timeline-history';
+import { ItemFullTexts, TimelineHistoryContext } from './timeline-history';
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
@@ -102,7 +102,7 @@ function WorkGlyph({ name, size = ICON.size }: { name: WorkIconName; size?: numb
 
 /** Shared visibility-gated second timer; rows only mount it for work that is still running. */
 export function LiveTimer({ startedAt }: { startedAt: number }) {
-  const now = useSharedNow(1_000, true);
+  const now = useSharedNow(1_000, !useAgentSession().hidden);
   return <span className="asv-row-time">{formatElapsed(startedAt, now)}</span>;
 }
 
@@ -217,8 +217,54 @@ export function WorkLogRow({
   );
 }
 
+type LiveCommand = Item<'command'>['liveOutput'];
+
+async function readCommand(token: string, action: 'read' | 'open') {
+  const result = await window.vibeMeet?.agentSessions?.liveOutput?.({ token, action });
+  if (!result?.ok || result.output === null) throw new Error('无法读取实时输出');
+  return result.output;
+}
+
+// Mounted only inside an expanded detail. The initial read fills the preview, then normal
+// full patches take over. A late response can never replace a final or newer full patch.
+function useCommandOutput(output: string, liveOutput?: LiveCommand) {
+  const token = useAgentSession().hidden ? undefined : liveOutput?.token;
+  const [initial, setInitial] = useState<{ token: string; text: string | null }>();
+  const lastFull = useRef<string | null>(null);
+  useEffect(() => {
+    if (!token) {
+      setInitial(undefined);
+      return;
+    }
+    let active = true;
+    void readCommand(token, 'open').then(
+      text => { if (active) setInitial({ token, text }); },
+      () => { if (active) setInitial({ token, text: null }); },
+    );
+    return () => {
+      active = false;
+      void window.vibeMeet?.agentSessions?.liveOutput?.({ token, action: 'close' }).catch(() => {});
+    };
+  }, [token]);
+  const resolved: { text: string; note?: string; full: boolean } = !liveOutput?.preview
+    ? { text: output, full: true }
+    : initial?.token !== liveOutput.token
+      ? lastFull.current !== null
+        // Hold already-displayed full output while `open` is in flight so scrollTop does not jump.
+        ? { text: lastFull.current, full: true }
+        : { text: output, note: '正在加载实时输出…', full: false }
+      : initial.text === null
+        ? { text: output, note: '暂时只能显示末尾预览，请重新展开', full: false }
+        : { text: initial.text, full: true };
+  useLayoutEffect(() => {
+    lastFull.current = resolved.full ? resolved.text : null;
+  }, [resolved.full, resolved.text]);
+  return resolved.note ? { text: resolved.text, note: resolved.note } : { text: resolved.text };
+}
+
 /** Output that keeps its newest line in view while it streams, unless the reader scrolled up. */
-function LiveOutput({ text, live }: { text: string; live: boolean }) {
+function LiveOutput({ text: preview, live, liveOutput }: { text: string; live: boolean; liveOutput?: LiveCommand }) {
+  const { text, note } = useCommandOutput(preview, liveOutput);
   const ref = useRef<HTMLPreElement>(null);
   const atEdge = useRef(true);
   useLayoutEffect(() => {
@@ -234,7 +280,7 @@ function LiveOutput({ text, live }: { text: string; live: boolean }) {
         atEdge.current = scrollHeight - scrollTop - clientHeight <= LIVE_EDGE_PX;
       }}
     >
-      {text}
+      {note && <span className="asv-detail-note">{note}{'\n'}</span>}{text}
     </pre>
   );
 }
@@ -328,7 +374,7 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
       }
       renderDetail={() => (
         <>
-          {output && <LiveOutput text={output} live={live} />}
+          {output && <LiveOutput text={output} live={live} liveOutput={item.kind === 'command' ? item.liveOutput : undefined} />}
           {error && <div className="asv-detail-note">{error}</div>}
           {!live && <ItemFullTexts turnKey={turnKey} item={item} />}
         </>
@@ -397,7 +443,8 @@ function TerminalCard({
 /** Expanded shell detail: extracts inline diff lazily only while open. */
 function ShellRowDetail({
   display,
-  output,
+  output: preview,
+  liveOutput,
   live,
   footer,
   disclosureKey,
@@ -406,15 +453,18 @@ function ShellRowDetail({
 }: {
   display: string;
   output: string;
+  liveOutput?: LiveCommand;
   live: boolean;
   footer: string | null;
   disclosureKey?: string;
   outputTruncated?: boolean;
   full?: { turnKey?: string; item: { id: string; fullText?: Record<string, number> } };
 }) {
+  const { text: output, note } = useCommandOutput(preview, liveOutput);
   const inlineDiff = useMemo(() => (!live ? extractInlineDiffFromText(output) : null), [live, output]);
   return (
     <div className="asv-shell-detail">
+      {note && <div className="asv-detail-note">{note}</div>}
       <TerminalCard
         command={display}
         output={inlineDiff ? '' : output}
@@ -435,6 +485,7 @@ function ShellRow({
   command,
   args,
   output,
+  liveOutput,
   status,
   exitCode,
   error,
@@ -448,6 +499,7 @@ function ShellRow({
   command: string;
   args?: string;
   output: string;
+  liveOutput?: LiveCommand;
   status: string;
   exitCode: number | null;
   error?: string | null;
@@ -465,6 +517,53 @@ function ShellRow({
   const { title, derived } = summarizeCommandTitle(command, args);
   const disclosureKey = turnKey ? `item:${turnKey}:${id}` : undefined;
   const footer = error ? error : failed && exitCode !== null && !output.trim() ? `exit ${exitCode}` : null;
+  const history = useContext(TimelineHistoryContext);
+  const latestRef = useRef({ output, liveOutput, live, fullText });
+  latestRef.current = { output, liveOutput, live, fullText };
+  const copyText = async () => {
+    let current = latestRef.current;
+    let text = current.output;
+    if (current.liveOutput?.preview) {
+      const token = current.liveOutput.token;
+      const result = await window.vibeMeet?.agentSessions?.liveOutput?.({ token, action: 'read' });
+      if (!result?.ok) throw new Error('无法读取实时输出');
+      if (result.output !== null) {
+        text = result.output;
+      } else {
+        // The command may have just settled on main before its final patch committed in React.
+        for (const waitMs of [0, 20]) {
+          if (latestRef.current.liveOutput?.token !== token || !latestRef.current.liveOutput.preview) break;
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+        current = latestRef.current;
+        if (current.liveOutput?.preview) {
+          if (current.liveOutput.token === token) throw new Error('无法读取实时输出');
+          text = await readCommand(current.liveOutput.token, 'read');
+        } else {
+          text = current.output;
+        }
+      }
+    }
+    // Only an explicit copy of a settled, oversized command loads its durable slices.
+    if (!current.live && current.fullText?.output && history && turnKey) {
+      const parts: string[] = [];
+      let offset = 0;
+      let total: number | null = null;
+      while (total === null || offset < total) {
+        const slice = await history.readText({ turnKey, itemId: id, field: 'output', offset });
+        if (total === null) {
+          if (slice.total === 0) break;
+          total = slice.total;
+        }
+        if (slice.offset !== offset || slice.total !== total || !slice.text) throw new Error('输出记录不完整');
+        parts.push(slice.text);
+        offset += slice.text.length;
+        if (slice.done && offset < total) throw new Error('输出记录不完整');
+      }
+      if (parts.length) text = parts.join('');
+    }
+    return text ? `${display}\n${text}` : display;
+  };
   return (
     <WorkLogRow
       icon={<SquareTerminal {...ICON} aria-hidden="true" />}
@@ -483,13 +582,17 @@ function ShellRow({
       trailing={
         <>
           {live && startedAt ? <LiveTimer startedAt={startedAt} /> : null}
-          <CopyButton text={output ? `${display}\n${output}` : display} label="复制命令与输出" className="asv-act asv-row-act" />
+          <CopyButton
+            text={copyText}
+            label="复制命令与输出" className="asv-act asv-row-act"
+          />
         </>
       }
       renderDetail={() => (
         <ShellRowDetail
           display={display}
           output={output}
+          liveOutput={liveOutput}
           live={live}
           footer={footer}
           disclosureKey={disclosureKey}
@@ -844,6 +947,7 @@ export const WorkItemRow = memo(function WorkItemRow({
           id={item.id}
           command={item.command}
           output={item.output}
+          liveOutput={item.liveOutput}
           status={item.status}
           exitCode={item.exitCode}
           cwd={item.cwd}

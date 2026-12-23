@@ -19,10 +19,14 @@ import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient } from '../lib/swarm-client';
 import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
+import { subscribeDocumentReturn, useDocumentActivity } from '../lib/document-activity';
 import { deliveryScopeFor } from '../lib/git-worktrees-outcome-model';
 import { workstreamClient } from '../lib/workstream-client';
 import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
 import {
+  RIGHT_PANEL_MAX_WIDTH,
+  RIGHT_PANEL_MIN_WIDTH,
+  clampRightPanelWidth,
   closeTool,
   isPinnedTool,
   isToolAllowedInMode,
@@ -108,16 +112,8 @@ interface ResolvedDetailTab {
   task: WorkstreamTask | null;
 }
 
-export const RIGHT_PANEL_MIN_WIDTH = 260;
-export const RIGHT_PANEL_MAX_WIDTH = 1100;
+export { RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth };
 const STATUS_POLL_MS = 10_000;
-
-export function clampRightPanelWidth(width: number): number {
-  const viewportMax = typeof window === 'undefined' ? RIGHT_PANEL_MAX_WIDTH : window.innerWidth - 380;
-  return Math.round(
-    Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(width, RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, viewportMax))),
-  );
-}
 
 export function useGitStatus(cwd: string | undefined) {
   const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });
@@ -233,8 +229,13 @@ export function WorkspaceRightPanel({
   const {
     status: targetStatus, loading: targetLoading, token: targetToken, refresh: refreshTarget,
   } = useGitStatus(gitTarget?.worktreePath || undefined);
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
+  const subscribeWs = useCallback((listener: () => void) => {
+    const offIndex = workstreamClient.subscribeIndex(listener);
+    const offSpace = mode === 'workstream' && workstreamId ? workstreamClient.subscribeSpace(workstreamId, listener) : () => {};
+    return () => { offIndex(); offSpace(); };
+  }, [mode, workstreamId]);
+  const wsState = useSyncExternalStore(subscribeWs, workstreamClient.getSnapshot);
   const [detailTabs, setDetailTabs] = useState<RightDetailTab[]>([]);
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null);
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
@@ -336,32 +337,26 @@ export function WorkspaceRightPanel({
     scheduleRefresh(true);
   }, [commandSignal, scheduleRefresh]);
 
+  const docActivity = useDocumentActivity();
+  const pollsGitStatus = docActivity.visible && docActivity.focused && (tab === 'changes' || tab === 'files' || tab === 'worktrees');
+
+  useEffect(() => subscribeDocumentReturn(() => {
+    scheduleRefresh(true, true);
+    if (tab === 'swarm') {
+      void swarmClient.refreshList();
+      void workstreamClient.refresh();
+    }
+    if (tab === 'memory') refreshBrain();
+  }), [scheduleRefresh, tab, refreshBrain]);
+
   useEffect(() => {
-    const onFocus = () => {
-      scheduleRefresh(true, true);
-      if (tab === 'swarm') {
-        void swarmClient.refreshList();
-        void workstreamClient.refresh();
-      }
-      if (tab === 'memory') refreshBrain();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') onFocus();
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisible);
+    if (!pollsGitStatus) return;
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
-        void refresh({ silent: true });
-        void refreshTarget({ silent: true });
-      }
+      void refresh({ silent: true });
+      void refreshTarget({ silent: true });
     }, STATUS_POLL_MS);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisible);
-      clearInterval(timer);
-    };
-  }, [refresh, refreshTarget, scheduleRefresh, tab, refreshBrain]);
+    return () => clearInterval(timer);
+  }, [pollsGitStatus, refresh, refreshTarget]);
 
   useEffect(() => {
     setPreview(null);
@@ -446,10 +441,9 @@ export function WorkspaceRightPanel({
   }, [onTabChange]);
 
   // Managed Git delivery shown in the Worktrees tab: an Activity Center jump, else the active scope.
-  const gitDeliveryState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
+  const deliveryFocus = useSyncExternalStore(gitDeliveryClient.subscribeFocus, gitDeliveryClient.getFocus);
   const [focusedDelivery, setFocusedDelivery] = useState<GitScopeId | null>(null);
   const lastDeliveryFocusRef = useRef<number | null>(null);
-  const deliveryFocus = gitDeliveryState.focus;
   useEffect(() => {
     if (!deliveryFocus || lastDeliveryFocusRef.current === deliveryFocus.nonce) return;
     lastDeliveryFocusRef.current = deliveryFocus.nonce;
@@ -481,31 +475,35 @@ export function WorkspaceRightPanel({
     [wsState.snapshot],
   );
   const standaloneSwarmId = activeSessionId
-    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && !nestedSwarmIds.has(s.id))?.id ?? null
+    ? swarms.find((s) => s.coordinatorSessionId === activeSessionId && !nestedSwarmIds.has(s.id))?.id ?? null
     : null;
   const coordinatedSwarmId = activeSessionId && wsState.snapshot
-    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed' && !nestedSwarmIds.has(s.id))?.id ?? null
+    ? swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed' && !nestedSwarmIds.has(s.id))?.id ?? null
     : null;
   const hasStandaloneSwarm = mode === 'project' && Boolean(standaloneSwarmId || (requestedSwarm && !nestedSwarmIds.has(requestedSwarm)));
   const watchedDeliverySwarm = focusedDelivery?.kind === 'swarm' ? focusedDelivery.id : coordinatedSwarmId;
   useEffect(() => (watchedDeliverySwarm && tab === 'worktrees' ? swarmClient.watch(watchedDeliverySwarm) : undefined), [watchedDeliverySwarm, tab]);
+  const subscribeDeliverySwarm = useCallback(
+    (listener: () => void) => (watchedDeliverySwarm ? swarmClient.subscribeSwarm(watchedDeliverySwarm, listener) : () => {}),
+    [watchedDeliverySwarm],
+  );
+  const watchedSwarmDetail = useSyncExternalStore(subscribeDeliverySwarm, () => swarmClient.getDetail(watchedDeliverySwarm));
   const swarmMembers = useMemo(() => {
     const out: Record<string, SwarmMemberView[]> = {};
-    if (watchedDeliverySwarm) {
-      const detail = swarmState.details[watchedDeliverySwarm];
-      if (detail) out[watchedDeliverySwarm] = detail.members;
+    if (watchedDeliverySwarm && watchedSwarmDetail) {
+      out[watchedDeliverySwarm] = watchedSwarmDetail.members;
     }
     return out;
-  }, [watchedDeliverySwarm, swarmState.details]);
+  }, [watchedDeliverySwarm, watchedSwarmDetail]);
   const deliveryScope = useMemo(() => deliveryScopeFor({
     coordinatedSwarmId,
     workstreams: wsState.snapshot?.workstreams ?? [],
     activeWorkstreamId: mode === 'workstream' ? targetWorkstreamId : null,
     agents: wsSpace?.agents ?? wsState.snapshot?.agents ?? [],
-    swarms: swarmState.swarms,
+    swarms,
     swarmMembers,
     focus: focusedDelivery,
-  }), [coordinatedSwarmId, mode, targetWorkstreamId, wsSpace, wsState.snapshot, swarmState.swarms, swarmMembers, focusedDelivery]);
+  }), [coordinatedSwarmId, mode, targetWorkstreamId, wsSpace, wsState.snapshot, swarms, swarmMembers, focusedDelivery]);
 
   // Drop stale per-context overrides (requested Swarm, task detail tab) when the person switches
   // to another conversation or Workstream in the left sidebar.

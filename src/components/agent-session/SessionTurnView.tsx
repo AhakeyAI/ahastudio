@@ -435,7 +435,7 @@ const FreshSessionDivider = memo(function FreshSessionDivider() {
  * A quiet stamp (the next turn followed soon after) takes no space and shows only on hover.
  */
 function TurnTimestamp({ completedAt, quiet }: { completedAt: number; quiet: boolean }) {
-  const now = useSharedNow(30_000, true);
+  const now = useSharedNow(30_000, !useAgentSession().hidden);
   const label = formatRelativeTime(completedAt, now || Date.now());
   if (!label) return null;
   return (

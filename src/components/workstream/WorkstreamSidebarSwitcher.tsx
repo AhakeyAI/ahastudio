@@ -1,6 +1,8 @@
-import { useEffect, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
+import { useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useSharedNow } from '../../hooks/useSharedNow';
 import { agentSessionClient } from '../../lib/agent-session-client';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { composerFocusRequests } from '../../lib/launch-actions';
@@ -31,8 +33,9 @@ const ARCHIVED_OPEN_KEY = 'aha.sidebar.archivedWorkstreams.open';
 
 /** Concentric target (◎): a Workstream is one standing conversation with its Orchestrator. */
 export function WorkstreamGlyph({ live = false }: { live?: boolean }) {
+  const liveRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   return (
-    <span className={`ws-row-glyph${live ? ' is-live' : ''}`} aria-hidden="true">
+    <span ref={liveRef} className={`ws-row-glyph${live ? ' is-live' : ''}`} aria-hidden="true">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
         <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
         <circle cx="8" cy="8" r="2.6" fill="currentColor" />
@@ -116,16 +119,11 @@ export function WorkstreamSidebarSwitcher({
   /** Sidebar search text; rows whose title does not match are hidden. */
   query?: string;
 }) {
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const state = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const now = useSharedNow(AGE_TICK_MS) || Date.now();
   const [archivedOpen, setArchivedOpen] = useState(readArchivedOpen);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), AGE_TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
 
   const snapshot = state.snapshot;
   if (!state.available || !snapshot) return null;

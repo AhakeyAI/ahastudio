@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { localTools } from '../local-tools/service.js';
 
 export interface WorkspaceFileMatch {
@@ -11,16 +11,17 @@ export interface WorkspaceFileMatch {
 
 const MAX_MATCHES = 30;
 const MAX_WALK_ENTRIES = 20_000;
-const LIST_TTL_MS = 10_000;
+export const WORKSPACE_FILE_LIST_TTL_MS = 30_000;
+export const WORKSPACE_FILE_CACHE_LIMIT = 8;
 const SKIPPED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-electron', 'build', 'out', 'target', '.next', '.venv', '__pycache__']);
 
 /** Git's own view (tracked plus untracked, minus ignored), so `@` never suggests ignored files. */
 function gitFiles(cwd: string, git: string | null): Promise<string[] | null> {
   if (!git) return Promise.resolve(null);
-  return new Promise((resolve) => {
+  return new Promise((resolveDone) => {
     execFile(git, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
       cwd, timeout: 5_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
-    }, (error, stdout) => resolve(error ? null : stdout.split('\0').filter(Boolean)));
+    }, (error, stdout) => resolveDone(error ? null : stdout.split('\0').filter(Boolean)));
   });
 }
 
@@ -62,18 +63,58 @@ export function scoreWorkspacePath(path: string, query: string): number | null {
   let at = 0;
   for (const char of q) {
     at = lowerPath.indexOf(char, at);
+    at = at === -1 ? -1 : at + 1;
     if (at === -1) return null;
-    at += 1;
   }
   return 4;
 }
 
-/** `@` file search for every session driver, rooted at the session's folder. */
-export class WorkspaceFileSearch {
-  private cached?: { cwd: string; git: string | null; at: number; files: Promise<string[]> };
-  private expiry?: NodeJS.Timeout;
+function normalizeCachePath(cwd: string): string {
+  const normalized = resolve(cwd).replace(/\\/gu, '/').replace(/\/+$/u, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
 
-  constructor(private readonly now: () => number = Date.now) {}
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+interface CacheEntry {
+  key: string;
+  git: string | null;
+  at: number;
+  files: Promise<string[]>;
+}
+
+export interface WorkspaceFileSearchOptions {
+  now?: () => number;
+  maxEntries?: number;
+  ttlMs?: number;
+  listFiles?: (cwd: string, gitPath: string | null) => Promise<string[]>;
+  getGitInfo?: () => { path: string | null; problem?: string | null; problemText?: string | null };
+}
+
+/**
+ * `@` file search for every session driver, rooted at the session's folder.
+ * Uses a per-`cwd` bounded LRU cache (8 worktrees, 30s TTL) so split panes and multi-worktree
+ * sessions do not evict each other, and drops matching entries when Git writes refresh a repo.
+ */
+export class WorkspaceFileSearch {
+  private readonly now: () => number;
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly listFiles: (cwd: string, gitPath: string | null) => Promise<string[]>;
+  private readonly getGitInfo: () => { path: string | null; problem?: string | null; problemText?: string | null };
+  private readonly cache = new Map<string, CacheEntry>();
+  private sweepTimer?: NodeJS.Timeout;
+
+  constructor(nowOrOptions: (() => number) | WorkspaceFileSearchOptions = Date.now) {
+    const opts: WorkspaceFileSearchOptions = typeof nowOrOptions === 'function' ? { now: nowOrOptions } : nowOrOptions;
+    this.now = opts.now ?? Date.now;
+    this.maxEntries = Math.max(1, opts.maxEntries ?? WORKSPACE_FILE_CACHE_LIMIT);
+    this.ttlMs = Math.max(1, opts.ttlMs ?? WORKSPACE_FILE_LIST_TTL_MS);
+    this.listFiles = opts.listFiles ?? ((cwd, gitPath) => gitFiles(cwd, gitPath).then((listed) => listed ?? walk(cwd)));
+    this.getGitInfo = opts.getGitInfo ?? (() => localTools.get('git'));
+  }
 
   async search(cwd: string, query: string, limit = MAX_MATCHES): Promise<WorkspaceFileMatch[]> {
     const files = await this.files(cwd);
@@ -87,16 +128,89 @@ export class WorkspaceFileSearch {
     return ranked.slice(0, limit).map(({ path }) => ({ path, fileName: path.slice(path.lastIndexOf('/') + 1) }));
   }
 
+  /** Invalidates entries overlapping `rootPath`, or the entire cache when `rootPath` is omitted. */
+  invalidate(rootPath?: string | null): void {
+    if (!rootPath) {
+      this.cache.clear();
+      this.clearSweep();
+      return;
+    }
+    const target = normalizeCachePath(rootPath);
+    for (const key of [...this.cache.keys()]) {
+      if (pathsOverlap(key, target)) this.cache.delete(key);
+    }
+    if (this.cache.size === 0) this.clearSweep();
+  }
+
+  /** Diagnostics / tests: normalized cached `cwd` keys from least to most recently used. */
+  cachedKeys(): string[] {
+    return [...this.cache.keys()];
+  }
+
+  dispose(): void {
+    this.cache.clear();
+    this.clearSweep();
+  }
+
+  private clearSweep(): void {
+    if (this.sweepTimer) {
+      clearTimeout(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  private scheduleSweep(): void {
+    this.clearSweep();
+    if (this.cache.size === 0) return;
+    let earliestExpiry = Number.POSITIVE_INFINITY;
+    for (const entry of this.cache.values()) {
+      const expiresAt = entry.at + this.ttlMs;
+      if (expiresAt < earliestExpiry) earliestExpiry = expiresAt;
+    }
+    const delay = Math.max(1, earliestExpiry - this.now());
+    this.sweepTimer = setTimeout(() => {
+      this.sweepTimer = undefined;
+      this.pruneExpired();
+      this.scheduleSweep();
+    }, delay);
+    this.sweepTimer.unref();
+  }
+
+  private pruneExpired(): void {
+    const now = this.now();
+    for (const [key, entry] of [...this.cache.entries()]) {
+      if (now - entry.at >= this.ttlMs) this.cache.delete(key);
+    }
+  }
+
   private files(cwd: string): Promise<string[]> {
-    const git = localTools.get('git');
+    const git = this.getGitInfo();
     if (git.problem === 'chosen-missing') throw new Error(git.problemText!);
-    const cached = this.cached;
-    if (cached?.cwd === cwd && cached.git === git.path && this.now() - cached.at < LIST_TTL_MS) return cached.files;
-    const files = gitFiles(cwd, git.path).then((listed) => listed ?? walk(cwd));
-    this.cached = { cwd, git: git.path, at: this.now(), files };
-    clearTimeout(this.expiry);
-    this.expiry = setTimeout(() => { this.cached = undefined; }, LIST_TTL_MS);
-    this.expiry.unref();
+    const key = normalizeCachePath(cwd);
+    const now = this.now();
+    const existing = this.cache.get(key);
+    if (existing && existing.git === git.path && now - existing.at < this.ttlMs) {
+      // Bump LRU recency.
+      this.cache.delete(key);
+      this.cache.set(key, existing);
+      return existing.files;
+    }
+
+    this.pruneExpired();
+    if (existing) this.cache.delete(key);
+    while (this.cache.size >= this.maxEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
+
+    const files = this.listFiles(cwd, git.path);
+    const entry: CacheEntry = { key, git: git.path, at: now, files };
+    this.cache.set(key, entry);
+    void files.catch(() => {
+      if (this.cache.get(key) === entry) this.cache.delete(key);
+    });
+    this.scheduleSweep();
     return files;
   }
 }

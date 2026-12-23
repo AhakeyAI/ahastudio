@@ -22,10 +22,7 @@ function usePersistenceFatal(): PersistenceFatalState | null {
  * Persistence health banner for Workstream persistence and the Profile's SQLite storage worker.
  */
 export function OrchestrationPersistenceBanner() {
-  const workstreamState = useSyncExternalStore(
-    (listener) => workstreamClient.subscribe(listener),
-    () => workstreamClient.getSnapshot(),
-  );
+  const workstreamState = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const storageFatal = usePersistenceFatal();
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const [exporting, setExporting] = useState(false);

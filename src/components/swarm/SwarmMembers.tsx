@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
 import { effortLabel } from '../../lib/composer-tokens';
 import {
@@ -51,6 +52,11 @@ export interface WorkstreamMembersContext {
   availableClis?: readonly string[];
   onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
   onOpenTask?: (taskId: string) => void;
+}
+
+function WorkstreamAgentDot({ tier, pending = false }: { tier: string; pending?: boolean }) {
+  const pulseRef = useOffscreenAnimationRef<HTMLSpanElement>(tier === 'working');
+  return <span ref={pulseRef} className={`ws-agent-dot is-${tier}${pending ? ' is-pending' : ''}`} aria-hidden="true" />;
 }
 
 function folder(path: string | null): string {
@@ -287,7 +293,7 @@ function WorkstreamUnifiedMembers({
     return (
       <li key={agent.id} className={`ws-agent-row is-${tier}${archived ? ' is-archived' : ''}`}>
         <div className="ws-agent-line" onClick={() => openEntry(entry)}>
-          <span className={`ws-agent-dot is-${tier}${agent.status === 'pending' && tier === 'working' ? ' is-pending' : ''}`} aria-hidden="true" />
+          <WorkstreamAgentDot tier={tier} pending={agent.status === 'pending' && tier === 'working'} />
           <button
             type="button"
             className="ws-agent-title"
@@ -527,7 +533,7 @@ function WorkstreamUnifiedMembers({
                 onClick={() => setCollapsed((prev) => ({ ...prev, [group.tier]: !isCollapsed }))}
               >
                 {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                {group.tier === 'working' && <span className="ws-agent-dot is-working" aria-hidden="true" />}
+                {group.tier === 'working' && <WorkstreamAgentDot tier="working" />}
                 <span className="ws-group-label">{group.label}</span>
                 <span className="ws-group-count">{entries.length}</span>
               </button>

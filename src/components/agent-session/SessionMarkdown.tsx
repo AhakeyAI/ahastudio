@@ -23,6 +23,15 @@ import remarkGfm from 'remark-gfm';
 import { parseFileLinkLocation } from '../../lib/shared/file-links/file-link-location';
 import { mayContainWorkspaceFileLink, splitMarkdownBlocks } from '../../lib/markdown-blocks';
 import {
+  createIncrementalMarkdownController,
+  type IncrementalMarkdownController,
+} from '../../lib/markdown-incremental';
+import {
+  registerWordFadeEntry,
+  unregisterWordFadeEntry,
+  type WordFadeEntry,
+} from '../../lib/markdown-word-fade';
+import {
   linkNativeChatFilePaths,
   rewriteFileDestinationLinks,
   type FileLinkExists,
@@ -38,7 +47,6 @@ import { isWorkstreamHref, linkTaskRefs, parseDocumentHref, parseTaskHref, TASK_
 import '../workstream/workstream.css';
 import { openSessionTarget, useAgentSession } from './session-context';
 
-const WORD_FADE_SETTLE_MS = 300;
 const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
 
 /** Elements whose renderers read their text directly or fade as one unit. */
@@ -99,10 +107,7 @@ const BASE_REMARK_PLUGINS: NonNullable<Options['remarkPlugins']> = [
 
 const WORD_FADE_REHYPE_PLUGINS: NonNullable<Options['rehypePlugins']> = [rehypeWordFade];
 
-type FadeArrival = { end: number; at: number };
-type FadeWindow = { text: string; arrivals: FadeArrival[] };
-
-/** One settle clock per text node; settled words collapse into a plain text prefix without breaking text selection. */
+/** Shares one global selectionchange listener and settle clock across all streaming text nodes. */
 const SessionMarkdownWords = memo(function SessionMarkdownWords({
   node,
   children,
@@ -111,68 +116,38 @@ const SessionMarkdownWords = memo(function SessionMarkdownWords({
   const isWordGroup = node?.properties?.dataWordGroup !== undefined;
   const text = isWordGroup ? String(children ?? '') : '';
   const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const [initial] = useState<FadeWindow>(() => ({
-    text,
-    arrivals: [{ end: text.length, at: nowMs() }],
-  }));
   const groupRef = useRef<HTMLSpanElement>(null);
-  const fadeWindow = useRef(initial);
+  const textRef = useRef(text);
   const [settled, setSettled] = useState(0);
+  const entryRef = useRef<WordFadeEntry | null>(null);
+  if (!entryRef.current) {
+    entryRef.current = {
+      getElement: () => groupRef.current,
+      arrivals: isWordGroup ? [{ end: text.length, at: nowMs() }] : [],
+      onSettle: setSettled,
+    };
+  }
 
   useIsomorphicLayoutEffect(() => {
-    if (!isWordGroup || typeof document === 'undefined') return;
-    const current = fadeWindow.current;
-    if (current.text !== text) {
-      if (!text.startsWith(current.text)) {
-        current.arrivals = [];
+    const entry = entryRef.current!;
+    if (!isWordGroup || typeof document === 'undefined') {
+      unregisterWordFadeEntry(entry);
+      return;
+    }
+    if (textRef.current !== text) {
+      if (!text.startsWith(textRef.current)) {
+        entry.arrivals = [];
         setSettled(0);
       }
-      current.text = text;
-      current.arrivals.push({ end: text.length, at: nowMs() });
+      textRef.current = text;
+      entry.arrivals.push({ end: text.length, at: nowMs() });
     }
-    let timer = 0;
-    const isSelected = (): boolean => {
-      const selection = document.getSelection();
-      const group = groupRef.current;
-      return Boolean(
-        group &&
-        selection &&
-        !selection.isCollapsed &&
-        (group.contains(selection.anchorNode) ||
-          group.contains(selection.focusNode) ||
-          selection.containsNode(group, true)),
-      );
-    };
-    const schedule = (): void => {
-      const first = current.arrivals[0];
-      if (!first) {
-        document.removeEventListener('selectionchange', onSelectionChange);
-        return;
-      }
-      timer = window.setTimeout(() => {
-        if (isSelected()) return;
-        const now = nowMs();
-        let end = 0;
-        current.arrivals = current.arrivals.filter((arrival) => {
-          if (arrival.at + WORD_FADE_SETTLE_MS > now) return true;
-          end = Math.max(end, arrival.end);
-          return false;
-        });
-        if (end > 0) setSettled(end);
-        schedule();
-      }, Math.max(0, first.at + WORD_FADE_SETTLE_MS - nowMs()));
-    };
-    const onSelectionChange = (): void => {
-      window.clearTimeout(timer);
-      if (!isSelected()) schedule();
-    };
-    document.addEventListener('selectionchange', onSelectionChange);
-    schedule();
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('selectionchange', onSelectionChange);
-    };
+    registerWordFadeEntry(entry);
   }, [text, isWordGroup]);
+
+  useEffect(() => () => {
+    if (entryRef.current) unregisterWordFadeEntry(entryRef.current);
+  }, []);
 
   if (!isWordGroup) {
     return <span {...props}>{children}</span>;
@@ -267,14 +242,15 @@ const activate = (open: () => void) => (event: KeyboardEvent) => {
 /** A `TASK-N` chip with the task's status dot; clicking asks the right panel to show the task. */
 function TaskChip({ taskId }: { taskId: string }) {
   // Resolved in the conversation's own Workstream, never in whichever one the sidebar shows.
-  // Value-compared string snapshot avoids re-rendering when unrelated tasks or workstreams update.
+  // Per-task subscription only fires when this task's status or title actually changes.
   const scope = useContext(WorkstreamScopeContext);
+  const subscribeTask = useMemo(
+    () => (scope ? (listener: () => void) => workstreamClient.subscribeTask(scope, taskId, listener) : noopSubscribe),
+    [scope, taskId],
+  );
   const taskMeta = useSyncExternalStore(
-    workstreamClient.subscribe,
-    () => {
-      const found = workstreamClient.findTask(taskId, scope);
-      return found ? `${found.status}\0${found.title}` : '';
-    },
+    subscribeTask,
+    () => workstreamClient.taskMeta(scope, taskId),
     () => '',
   );
   const sep = taskMeta.indexOf('\0');
@@ -414,6 +390,7 @@ const SessionMarkdownBlock = memo(function SessionMarkdownBlock({
   rowKey,
   plainCode,
   fadeWords,
+  incremental,
   remarkPlugins,
 }: {
   text: string;
@@ -421,8 +398,28 @@ const SessionMarkdownBlock = memo(function SessionMarkdownBlock({
   rowKey?: string;
   plainCode: boolean;
   fadeWords: boolean;
+  incremental: boolean;
   remarkPlugins: NonNullable<Options['remarkPlugins']>;
 }) {
+  const incrementalRef = useRef<IncrementalMarkdownController | null>(null);
+  if (incremental && !incrementalRef.current) {
+    incrementalRef.current = createIncrementalMarkdownController();
+  }
+  useEffect(() => {
+    if (!incremental && incrementalRef.current) {
+      incrementalRef.current.clear();
+      incrementalRef.current = null;
+    }
+  }, [incremental]);
+  useEffect(() => () => {
+    incrementalRef.current?.clear();
+    incrementalRef.current = null;
+  }, []);
+
+  const activePlugins = useMemo<NonNullable<Options['remarkPlugins']>>(
+    () => (incremental && incrementalRef.current ? [...remarkPlugins, incrementalRef.current.plugin] : remarkPlugins),
+    [incremental, remarkPlugins],
+  );
   const meta = useMemo<SessionMarkdownMeta>(
     () => ({ rowKey, plainCode, lineOffset }),
     [rowKey, plainCode, lineOffset],
@@ -430,7 +427,7 @@ const SessionMarkdownBlock = memo(function SessionMarkdownBlock({
   return (
     <SessionMarkdownMetaContext.Provider value={meta}>
       <Markdown
-        remarkPlugins={remarkPlugins}
+        remarkPlugins={activePlugins}
         rehypePlugins={fadeWords ? WORD_FADE_REHYPE_PLUGINS : undefined}
         components={fadeWords ? FADE_MARKDOWN_COMPONENTS : STATIC_MARKDOWN_COMPONENTS}
         urlTransform={keepRoutableHref}
@@ -513,6 +510,7 @@ export const SessionMarkdown = memo(function SessionMarkdown({
             rowKey={rowKey}
             plainCode={plainCode}
             fadeWords={fadeWords && (!tailOnlyFade || isTail)}
+            incremental={streaming && isTail}
             remarkPlugins={blockPlugins}
           />
         );

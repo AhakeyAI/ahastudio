@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
+import { getDocumentActivity, subscribeDocumentActivity } from '../../lib/document-activity';
 import type { ActivityFeed } from '../../hooks/useActivityFeed';
 import {
   ACTIVITY_FILTERS,
@@ -868,11 +869,38 @@ function TerminalTail({ ptyId, live }: { ptyId: string; live: boolean }) {
         })
         .catch(() => undefined);
     };
-    load();
-    const timer = live ? setInterval(load, TAIL_POLL_MS) : null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (live && timer === null && getDocumentActivity().visible) {
+        timer = setInterval(load, TAIL_POLL_MS);
+      }
+    };
+    if (getDocumentActivity().visible) {
+      load();
+      startTimer();
+    }
+    let lastVisible = getDocumentActivity().visible;
+    const offActivity = subscribeDocumentActivity(() => {
+      const visible = getDocumentActivity().visible;
+      if (visible === lastVisible) return;
+      lastVisible = visible;
+      if (visible) {
+        load();
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    });
     return () => {
       cancelled = true;
-      if (timer) clearInterval(timer);
+      offActivity();
+      stopTimer();
     };
   }, [ptyId, live]);
   useLayoutEffect(() => {

@@ -4,6 +4,17 @@ import { isSamePath } from './git-panel-model';
 /** Which tab the new-conversation dialog opens on, plus anything an entry point already knows. */
 export type NewConversationTab = 'workstream' | 'session';
 
+let lastTab: NewConversationTab = 'workstream';
+
+/** The tab Ctrl/Cmd+N opens on: whichever the person used last. */
+export function lastNewConversationTab(): NewConversationTab {
+  return lastTab;
+}
+
+export function rememberNewConversationTab(tab: NewConversationTab): void {
+  lastTab = tab;
+}
+
 export interface NewConversationRequest {
   tab: NewConversationTab;
   /** Repositories preselected on the Workstream tab. */

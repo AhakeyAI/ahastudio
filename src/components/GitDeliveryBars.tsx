@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { GitCommitHorizontal, GitMerge, Hand, Play, RotateCcw, ShieldCheck, Trash2, TriangleAlert, Upload } from 'lucide-react';
+import { useSharedNow } from '../hooks/useSharedNow';
 import {
   GIT_APPROVAL_DECISION_LABELS,
   GIT_APPROVAL_HINT,
@@ -135,13 +136,13 @@ export function GitPendingBar({
   now?: number;
   actions?: GitDeliveryActions;
 }) {
-  const [tick, setTick] = useState(() => now ?? Date.now());
-  useEffect(() => {
-    if (now !== undefined) return;
-    const timer = setInterval(() => setTick(Date.now()), 15_000);
-    return () => clearInterval(timer);
-  }, [now]);
-  const steps = pendingSteps(snapshot, now ?? tick).filter((step) => step.stuck);
+  const hasPendingActions = Boolean(
+    snapshot.integration?.pendingAction ||
+    snapshot.agents?.some((a) => Boolean(a.pendingAction)) ||
+    snapshot.members?.some((m) => Boolean(m.pendingAction)),
+  );
+  const sharedNow = useSharedNow(15_000, now === undefined && hasPendingActions);
+  const steps = pendingSteps(snapshot, now ?? (sharedNow || Date.now())).filter((step) => step.stuck);
   if (!steps.length) return null;
   return (
     <section className="gdb-pending" aria-label="未完成的 Git 步骤">
