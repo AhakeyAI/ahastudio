@@ -1404,6 +1404,35 @@ export interface WorkstreamAgentModelsView {
   orchestrator: { cliId: string; sessionId: string | null };
 }
 
+export type WorkstreamObjectiveAction = 'pause' | 'resume' | 'confirm' | 'reject' | 'clear';
+
+export interface WorkstreamObjectiveLimits { maxFollowUps: number; maxHours: number | null; maxAgentTurns: number | null }
+
+/** The goal of one Workstream with its acceptance criteria, limits and where it stands (null objective: none set). */
+export interface WorkstreamObjectiveView {
+  /** The proposed goal while the objective is a draft. */
+  goal: string;
+  objective: {
+    criteria: string[];
+    limits: WorkstreamObjectiveLimits;
+    /** False: after an app restart it waits until the person resumes it. */
+    resumeOnRestart: boolean;
+    status: 'draft' | 'active' | 'proposed' | 'achieved' | 'paused';
+    pauseReason: 'person' | 'interrupted' | 'budget' | 'no-progress' | 'blocked' | 'stuck' | 'restart' | null;
+    note: string | null;
+    createdAt: number;
+    startedAt: number;
+    /** When it stopped being active; null while active. */
+    stoppedAt: number | null;
+    followUps: number;
+    noProgress: number;
+    evidence: string[] | null;
+    updatedAt: number;
+  } | null;
+  usage: { followUps: number; hours: number; agentTurns: number } | null;
+  waiting: 'person' | 'agents' | null;
+}
+
 /** One CLI in the model settings; a null problem means the role may use it. */
 export interface AgentHarness {
   id: AgentDriverId;
@@ -2048,6 +2077,9 @@ export interface WorkstreamAgentView {
   archived?: 'computer-kept' | 'computer-deleted';
   cliId: string;
   model: string | null;
+  effort?: string | null;
+  /** What it may do unasked, under the Orchestrator conversation's ceiling; absent for the Orchestrator itself. */
+  tier?: SwarmMemberView['tier'];
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: 'worktree' | 'inherit' | 'none';
@@ -2059,6 +2091,8 @@ export interface WorkstreamAgentView {
   swarmMemberId: string | null;
   lastOutcomeUnknown: boolean;
   hasOutcomeInspection: boolean;
+  /** The person paused it (`objective`: together with the objective); nothing starts it until they resume it or write to it. */
+  paused?: { at: number; by: 'person' | 'objective' } | null;
   lastError: string | null;
   lastTurnText: string | null;
   turnCount: number;
@@ -2231,6 +2265,8 @@ export interface WorkstreamApi {
   ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
+  pauseAgent?: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown: boolean }>;
+  resumeAgent?: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ resumed: boolean; lastOutcomeUnknown: boolean }>;
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
@@ -2241,6 +2277,9 @@ export interface WorkstreamApi {
   /** The model settings of one Workstream (null setting: inherit the global default). */
   agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
   setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  objective?: (opts: { workstreamId: string }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  setObjective?: (opts: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  objectiveAction?: (opts: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;

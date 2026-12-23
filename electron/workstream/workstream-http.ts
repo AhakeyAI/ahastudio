@@ -49,6 +49,7 @@ export async function dispatchWorkstreamTool(
     case 'AskUser': return service.askUserQuestions(caller, args);
     case 'WithdrawAskUser': return service.withdrawAskUser(caller, args);
     case 'RequestAttention': return service.requestAttention(caller, args);
+    case 'ReportObjective': return service.reportObjective(caller, args);
     case 'SpaceDoc': return service.spaceDoc(caller, args);
     case 'StartTaskSwarm': return service.startTaskSwarm(caller, args);
     default: throw new WorkstreamError('not_found', `未知的 Workstream 工具：${tool}`);

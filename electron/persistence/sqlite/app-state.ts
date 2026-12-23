@@ -17,6 +17,8 @@ type SalvageWrite = { revision: number; document: Json };
 const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
 const agentModelsPrefix = 'agent-models:';
+const objectivePrefix = 'objective:';
+const agentPausesPrefix = 'agent-pauses:';
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -181,6 +183,28 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = agentModelsPrefix + workstreamId;
       immediate(db, () => {
         if (settings) save(domain, read(domain).revision, settings);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readObjectives(): { workstreamId: string; objective: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(objectivePrefix.length, objectivePrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(objectivePrefix.length), objective: parse<Json>(row.payload) }));
+    },
+    saveObjective({ workstreamId, objective }: { workstreamId: string; objective: Json | null }) {
+      const domain = objectivePrefix + workstreamId;
+      immediate(db, () => {
+        if (objective) save(domain, read(domain).revision, objective);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readAgentPauses(): { workstreamId: string; pauses: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(agentPausesPrefix.length, agentPausesPrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(agentPausesPrefix.length), pauses: parse<Json>(row.payload) }));
+    },
+    saveAgentPauses({ workstreamId, pauses }: { workstreamId: string; pauses: Json | null }) {
+      const domain = agentPausesPrefix + workstreamId;
+      immediate(db, () => {
+        if (pauses) save(domain, read(domain).revision, pauses);
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

@@ -29,7 +29,7 @@ const askAnswers = z.record(
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
-  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models',
+  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -283,6 +283,15 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const result = await service.personInterruptAgent(input.workstreamId, agent.id);
     return { interrupted: result.interrupted === true, result };
   });
+  // Pausing and resuming a sub-agent is the person's alone; no tool reaches it.
+  secure('pause-agent', z.object({ workstreamId, agentId }).strict(), (input) => {
+    writable(input.workstreamId);
+    return service.pauseAgent(input.workstreamId, input.agentId);
+  });
+  secure('resume-agent', z.object({ workstreamId, agentId }).strict(), (input) => {
+    writable(input.workstreamId);
+    return service.resumeAgent(input.workstreamId, input.agentId);
+  });
   secure('rename-agent', z.object({ workstreamId, agentId, title: z.string().trim().min(1).max(200) }).strict(), (input) => ({
     agent: service.renameAgent(person(input.workstreamId), { sessionId: input.agentId, title: input.title }).agent,
   }));
@@ -351,6 +360,31 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     writable(input.workstreamId);
     await service.setAgentModel(input.workstreamId, input.role as AgentModelRole, input.setting);
     return agentModels(input.workstreamId);
+  });
+  // The objective of one Workstream: only the person sets, resumes, confirms or removes it.
+  const objective = (id: string) => ({ objective: service.objectiveView(id) });
+  secure('objective', z.object({ workstreamId }).strict(), (input) => objective(input.workstreamId));
+  secure('set-objective', z.object({
+    workstreamId, goal: z.string().trim().min(1).max(4_000), criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(12),
+    limits: z.object({
+      maxFollowUps: z.number().int().min(1).max(200), maxHours: z.number().positive().max(720).nullable(), maxAgentTurns: z.number().int().min(1).max(10_000).nullable(),
+    }).strict(),
+    resumeOnRestart: z.boolean().optional(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    // Without a conversation the objective would be stored but nobody could be woken for it.
+    if (service.objectiveView(input.workstreamId).objective?.status !== 'paused') await host.ensureOrchestratorSession(input.workstreamId);
+    await service.setObjective(input.workstreamId, { goal: input.goal, criteria: input.criteria, limits: input.limits, resumeOnRestart: input.resumeOnRestart });
+    return objective(input.workstreamId);
+  });
+  secure('objective-action', z.object({
+    workstreamId, action: z.enum(['pause', 'resume', 'confirm', 'reject', 'clear']), note: z.string().trim().max(1_000).optional(),
+    stopAgents: z.boolean().optional(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    if (input.action === 'resume' || input.action === 'reject') await host.ensureOrchestratorSession(input.workstreamId);
+    await service.actOnObjective(input.workstreamId, input.action, input.note, { stopAgents: input.stopAgents === true });
+    return objective(input.workstreamId);
   });
   secure('acknowledge-unknown-outcome', z.object({ workstreamId, agentId }).strict(), (input) => ({
     agent: service.acknowledgeUnknownOutcomeByPerson(input.workstreamId, input.agentId),

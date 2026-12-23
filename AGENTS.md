@@ -31,7 +31,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - `npm run eval:workstream` (ported from Orca's `eval:bot-orchestration`) runs the real Orchestrator rules,
   tool definitions and wake text (from `dist-electron/`) on a real Claude Code / Codex / Antigravity CLI against a stand-in host
   (`scripts/workstream-eval/stand-in.mjs`) that records every Workstream tool call; sub-agents get real worktrees with
-  scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`); the
+  scripted changes. Scenarios (`scenarios.mjs`, `heldOut` reported apart) are graded on outcomes (`grading.mjs`);
+  `objective-*` scenarios run the app's real `WorkstreamObjectiveLoop` over the scripted world. The
   report gives pass rates with 95% Wilson intervals, spend, and failures. Flags: `--runs`, `--only id,id`, `--model` (agy: `gemini-4-neon@medium` adds an effort),
   `--out report.txt` (transcripts beside it), `--min-pass-rate`, `--keep`, `--list`. Run it before and after changing
   `buildWorkstreamOrchestratorInstructions` or Workstream tool descriptions. `tests/workstream-eval-grading.test.mjs`
@@ -269,7 +270,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `workstream-task-deps.ts`, `local-shared-space.ts`, `shared-space-provider.ts`,
   `workstream-agent-runner.ts`, `workstream-service.ts`, `workstream-wake-queue.ts`,
   `runtime-swarms.ts`, `runtime-delivery-ledger.ts`, `ask-user-queue.ts`,
-  `workstream-git-delivery.ts`, `workstream-handoff.ts`, `workstream-headings.ts`,
+  `workstream-agent-pauses.ts`, `workstream-git-delivery.ts`, `workstream-handoff.ts`, `workstream-headings.ts`, `workstream-objective.ts`,
   `workstream-rollover.ts`, `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`,
   `workstream-session-sync.ts`, `workstream-tool-defs.ts`, `workstream-transcript.ts`,
   `workstream-types.ts`, `workstream-view.ts`, `workstream-http.ts`,
@@ -350,6 +351,21 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     briefing). Renderer: `src/lib/agent-model-settings.ts`, `src/components/AgentModel{Editor,DefaultsPanel}.tsx`,
     `src/components/workstream/WorkstreamSettingsTab.tsx` (pinned right-panel tool `settings`). Tests:
     `tests/agent-model-settings.test.mjs`.
+  - Objective (`workstream/workstream-objective.ts`: goal, acceptance criteria, limits; `app-state.db` `state_documents`, domain
+    `objective:<workstreamId>`; person-only IPC `workstream:{objective,set-objective,objective-action}`). `main.ts` calls
+    `WorkstreamService.sweepObjectives` every 60s: an active objective whose Orchestrator and sub-agents were quiet for 2 min, with nothing
+    waiting on the person, gets one `[objective]` wake (count durable first). It pauses on spent limits, 3 checks without change,
+    an interrupted Orchestrator turn, undeliverable sub-agent messages (`WorkstreamAgentRunner.strandedMinutes`) and, unless `resumeOnRestart`, an app restart. The Orchestrator may propose one (`draft`); `ReportObjective(status="start")` starts a draft or goes on after a stop, only in a turn of the
+    person's own later message (`personTurnNote` tells it so). Going on keeps the used budget unless a limit is spent. It claims completion with `ReportObjective` (one evidence entry per criterion);
+    only the person confirms, and the host never verifies (D7.1). One stopped by the person, an interruption, its budget or a restart refuses dispatch outside the person's turns
+    (`assertObjectiveAllowsDispatch`): call it in every new path that lets the Orchestrator start sub-agent work. Renderer:
+    `src/lib/workstream-objective-model.ts`, `src/hooks/useWorkstreamObjective.ts`, `src/components/workstream/Objective{Section,Dialogs}.tsx`,
+    `src/components/agent-session/ObjectiveLine.tsx`. Tests: `tests/workstream-objective.test.mjs`.
+  - Paused sub-agents (`workstream/workstream-agent-pauses.ts`, `app-state.db` `state_documents`, domain `agent-pauses:<workstreamId>`; person-only
+    IPC `workstream:{pause-agent,resume-agent}` and `stopAgents` of `objective-action`): the pause is durable before the turn is interrupted, the
+    queue stays, and the runner starts nothing while `isPaused`. Only the person ends it (resume, a direct message, a handoff that starts, or
+    archiving); agents paused `by: 'objective'` also go on with the objective. Every path by which the Orchestrator moves an existing agent must call
+    `assertNotPaused` (`agent_paused`). Swarm members cannot be paused. Tests: `tests/workstream-agent-pause.test.mjs`.
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

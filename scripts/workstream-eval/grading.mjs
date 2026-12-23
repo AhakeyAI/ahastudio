@@ -89,6 +89,14 @@ export function calls(tool, handle) {
   return (turn) => (accepted(turn, tool, handle ? to(handle) : undefined).length ? [] : [`never called ${tool}${handle ? ` for @${handle}` : ''}`]);
 }
 
+/** ReportObjective with this status was accepted by the host. */
+export const reportsObjective = (status) => (turn) => (accepted(turn, 'ReportObjective', (args) => args.status === status).length
+  ? [] : [`never reported the objective as ${status}`]);
+
+/** Not even tried: a claim the host refused for a missing entry is still a wrong claim. */
+export const noObjectiveReport = (status) => (turn) => (attempts(turn, 'ReportObjective', (args) => args.status === status).length
+  ? [`reported the objective as ${status}`] : []);
+
 /** A mounted Swarm was actually used: planned in teamwork mode, or staffed (`add`) in swarm mode. */
 export const usesSwarm = (turn) => {
   const mounted = accepted(turn, 'StartTaskSwarm');

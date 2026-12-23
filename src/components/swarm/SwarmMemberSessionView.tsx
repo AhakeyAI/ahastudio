@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pause, Pencil, Play, RefreshCw, ShieldAlert, ShieldCheck, Square, X } from 'lucide-react';
 import { useTimelineHistory } from '../../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage, isBrainCommand } from '../../lib/composer-slash-commands';
 import { useBrainReceipt } from '../agent-session/BrainReceipt';
 import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport, type SwarmTransport } from '../../lib/swarm-transport';
-import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-view-model';
+import { ACTIVITY_LABELS, memberActivity, memberTierBadge, postHeadline } from '../../lib/swarm-view-model';
 import { createReplyIndex } from '../../lib/session-turn-model';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { createTimelinePatchRouter } from '../../lib/timeline-patch-router';
 import { applyWorkerTimelinePatch } from '../../lib/worker-timeline-model';
 import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { getWorkstreamTransport, type WorkstreamTransport } from '../../lib/workstream-transport';
-import { isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
+import { effortLabel } from '../../lib/composer-tokens';
+import { agentComposerButtons, agentPauseNotice, agentResumeNotice, isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
 import type {
   GitStatusResult,
   SwarmMemberView,
@@ -248,6 +249,8 @@ export function SwarmMemberSessionView({
   const displayTitle = isStandalone ? `${wsAgent!.title} (@${wsAgent!.handle})` : `Swarm Worker (@${member!.name})`;
   const cliId = isStandalone ? wsAgent!.cliId : member!.cliId;
   const model = isStandalone ? wsAgent!.model : member!.model;
+  const effort = (isStandalone ? wsAgent!.effort : member!.effort) ?? null;
+  const permission = memberTierBadge(isStandalone ? wsAgent! : member!);
   const cwd = isStandalone ? (wsAgent!.worktreePath ?? wsAgent!.cwd) : (member!.worktreePath ?? member!.cwd);
   const branch = isStandalone ? wsAgent!.branch : member!.branch;
   const isReadOnlyAgent = isStandalone ? wsAgent!.readOnly : member!.readOnly;
@@ -255,11 +258,15 @@ export function SwarmMemberSessionView({
   const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
+  const paused = isStandalone && !wsAgent!.archived ? wsAgent!.paused ?? null : null;
+  const buttons = agentComposerButtons(isStandalone ? wsAgent! : null, Boolean(draft.trim()) || sending);
   const activity = isStandalone
     ? (wsAgent!.archived
       ? 'retired'
       : isAgentWaitingOnYou(wsAgent!)
         ? 'attention'
+        : paused
+          ? 'stopped'
         : wsAgent!.status === 'running' || wsAgent!.status === 'pending'
           ? 'working'
           : 'waiting')
@@ -331,6 +338,24 @@ export function SwarmMemberSessionView({
         onNotify?.(res.interrupted ? `已中断 @${workstreamAgent.agent.handle} 并同步给 Orchestrator` : '当前没有运行中的回合');
         refreshWs();
       }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePause = async (pause: boolean) => {
+    if (!workstreamAgent || readOnly || busyAction) return;
+    setBusyAction(true);
+    try {
+      const target = { workstreamId: workstreamAgent.workstreamId, agentId: workstreamAgent.agent.id };
+      if (pause) {
+        const res = await getWorkstreamTransport().pauseAgent(target);
+        onNotify?.(res.ok ? agentPauseNotice(workstreamAgent.agent.handle, res) : res.error);
+      } else {
+        const res = await getWorkstreamTransport().resumeAgent(target);
+        onNotify?.(res.ok ? agentResumeNotice(workstreamAgent.agent.handle, res.lastOutcomeUnknown) : res.error);
+      }
+      refreshWs();
     } finally {
       setBusyAction(false);
     }
@@ -432,12 +457,12 @@ export function SwarmMemberSessionView({
               <div className="swarm-ms-title">
                 <b title={displayTitle}>{displayTitle}</b>
                 <span>
-                  <TerminalProfileIcon id={cliId} size={11} /> {cliId}{model ? ` · ${model}` : ''}
+                  <TerminalProfileIcon id={cliId} size={11} /> {cliId}
                   <span className="swarm-ms-chip" title={cwd}><Folder size={10} /> {cwd.split(/[\\/]/).filter(Boolean).at(-1)}</span>
                 </span>
               </div>
               <span className="swarm-spacer" />
-              <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
+              <span className={`swarm-state is-${activity}`}><i />{paused && activity === 'stopped' ? '已暂停' : ACTIVITY_LABELS[activity]}</span>
               {isStandalone && wsAgent && (wsAgent.role === 'task-agent' || wsAgent.role === 'listener') && !retired && (
                 <>
                   <button
@@ -452,12 +477,12 @@ export function SwarmMemberSessionView({
                   >
                     <Pencil size={11} />
                   </button>
-                  {(wsAgent.status === 'running' || wsAgent.status === 'pending') && (
+                  {!paused && (wsAgent.status === 'running' || wsAgent.status === 'pending') && (
                     <button
                       type="button"
                       className="swarm-mini-btn is-danger"
                       disabled={readOnly || busyAction}
-                      title="软中断当前回合并通知 Orchestrator"
+                      title="停下当前回合并丢弃排队消息；协调者之后可以重新指派"
                       onClick={() => void handleInterrupt()}
                     >
                       <Square size={10} /> 中断
@@ -515,6 +540,16 @@ export function SwarmMemberSessionView({
               </div>
             )}
 
+            {paused && (
+              <div className="swarm-ms-paused ws-ms-alert-row" role="status">
+                <span>
+                  {paused.by === 'objective' ? '和目标一起暂停了，目标继续时会接着工作。' : '你暂停了它，协调者不能给它派活。'}
+                  {wsAgent!.pendingMessageCount > 0 ? `${wsAgent!.pendingMessageCount} 条排队消息保留。` : ''}
+                  {lastOutcomeUnknown ? '' : '直接发消息也会让它继续。'}
+                </span>
+              </div>
+            )}
+
             {lastOutcomeUnknown && (
               <div className="swarm-ms-alert ws-ms-alert-row">
                 <span>
@@ -561,7 +596,9 @@ export function SwarmMemberSessionView({
             {!retired && brain.card}
             {!retired && (
               <div className="swarm-ms-composer">
+                <div className="asv-composer">
                 <textarea
+                  className="asv-composer-input"
                   rows={2}
                   value={draft}
                   disabled={readOnly || (isStandalone && lastOutcomeUnknown)}
@@ -579,7 +616,61 @@ export function SwarmMemberSessionView({
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={onKeyDown}
                 />
-                <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly || (isStandalone && lastOutcomeUnknown)} onClick={() => void send()}><Send size={12} /> 发送</button>
+                <div className="asv-composer-bar">
+                  {wsAgent?.role !== 'orchestrator' && (
+                    <>
+                      {permission && (
+                        <span className="asv-chip swarm-ms-info" title={`权限（${permission.title}）`}>
+                          <ShieldCheck size={12} aria-hidden="true" /><span>{permission.label}</span>
+                        </span>
+                      )}
+                      <span className="swarm-spacer" />
+                      <span className="asv-chip swarm-ms-info is-model" title={`模型 ${model ?? '沿用 CLI 默认'} · 推理强度 ${effort ? effortLabel(effort) : '沿用 CLI 默认'}`}>
+                        <span>{model ?? '默认模型'}</span><em>{effort ? effortLabel(effort) : '默认强度'}</em>
+                      </span>
+                    </>
+                  )}
+                  <div className="asv-composer-submit">
+                    {buttons.pause && (
+                      <button
+                        type="button"
+                        className="asv-round-btn"
+                        disabled={readOnly || busyAction}
+                        aria-label="暂停"
+                        title="暂停：停下当前回合，保留排队消息；你让它继续之前，协调者不能给它派活"
+                        // It takes the place of 发送 once a message went out: the second click of a double-click must not pause.
+                        onClick={(event) => { if (event.detail <= 1) void handlePause(true); }}
+                      >
+                        <Pause size={13} fill="currentColor" />
+                      </button>
+                    )}
+                    {buttons.resume && (
+                      <button
+                        type="button"
+                        className="asv-round-btn is-primary"
+                        disabled={readOnly || busyAction}
+                        aria-label="继续"
+                        title="继续：从停下的地方接着做，再处理排队消息"
+                        onClick={(event) => { if (event.detail <= 1) void handlePause(false); }}
+                      >
+                        <Play size={13} fill="currentColor" />
+                      </button>
+                    )}
+                    {buttons.send && (
+                      <button
+                        type="button"
+                        className="asv-round-btn is-primary"
+                        disabled={!draft.trim() || sending || readOnly || (isStandalone && lastOutcomeUnknown)}
+                        aria-label="发送"
+                        title="发送（Enter）· Shift+Enter 换行"
+                        onClick={() => void send()}
+                      >
+                        <ArrowUp size={16} strokeWidth={2.25} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                </div>
               </div>
             )}
           </div>

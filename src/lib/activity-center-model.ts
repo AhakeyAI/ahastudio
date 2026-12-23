@@ -379,6 +379,8 @@ function workstreamItems(snapshot: WorkstreamSnapshot, inputs: ActivityInputs): 
         ...base, group: 'needs', statusLabel: '结果未知', at: updatedAt,
         detail: { kind: 'outcome-unknown' }, signature: `unknown:${agent.updatedAt}`,
       });
+    } else if (agent.paused && agent.status !== 'running') {
+      continue;
     } else if (agent.status === 'running' || agent.status === 'pending') {
       items.push({
         ...base, group: 'running', statusLabel: agent.status === 'pending' ? '排队中' : '运行中', at: updatedAt,

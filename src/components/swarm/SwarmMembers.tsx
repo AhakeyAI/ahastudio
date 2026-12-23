@@ -9,7 +9,9 @@ import {
   ListTodo,
   MoreHorizontal,
   PanelRightOpen,
+  Pause,
   Pencil,
+  Play,
   Repeat2,
   RotateCcw,
   Search,
@@ -26,6 +28,8 @@ import {
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
+  agentPauseNotice,
+  agentResumeNotice,
   AGENT_TIME_RANGES,
   AGENT_TIME_RANGE_LABELS,
   filterEntriesByTimeRange,
@@ -158,6 +162,24 @@ function WorkstreamUnifiedMembers({
     }
   };
 
+  const handlePause = async (agent: WorkstreamAgentView, pause: boolean) => {
+    if (readOnly) return;
+    setBusy(`pause:${agent.id}`);
+    try {
+      const target = { workstreamId: ws.workstreamId, agentId: agent.id };
+      if (pause) {
+        const res = await getWorkstreamTransport().pauseAgent(target);
+        onNotify?.(res.ok ? agentPauseNotice(agent.handle, res) : res.error);
+      } else {
+        const res = await getWorkstreamTransport().resumeAgent(target);
+        onNotify?.(res.ok ? agentResumeNotice(agent.handle, res.lastOutcomeUnknown) : res.error);
+      }
+      refreshWs();
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleRenameSubmit = async (agent: WorkstreamAgentView) => {
     const title = renameText.trim();
     if (!title || readOnly) return;
@@ -258,13 +280,14 @@ function WorkstreamUnifiedMembers({
         ? (firstPerm ? '等你授权' : agent.lastOutcomeUnknown ? '结果未知，需要你确认' : '等你处理')
         : tier === 'working'
           ? (agent.status === 'pending' ? '排队中' : '运行中')
+          : tier === 'paused' ? (agent.paused?.by === 'objective' ? '已和目标一起暂停' : '已暂停')
           : '空闲';
     const time = formatCompactRelativeTime(agent.updatedAt, now);
 
     return (
       <li key={agent.id} className={`ws-agent-row is-${tier}${archived ? ' is-archived' : ''}`}>
         <div className="ws-agent-line" onClick={() => openEntry(entry)}>
-          <span className={`ws-agent-dot is-${tier}${agent.status === 'pending' ? ' is-pending' : ''}`} aria-hidden="true" />
+          <span className={`ws-agent-dot is-${tier}${agent.status === 'pending' && tier === 'working' ? ' is-pending' : ''}`} aria-hidden="true" />
           <button
             type="button"
             className="ws-agent-title"
@@ -306,10 +329,17 @@ function WorkstreamUnifiedMembers({
               </button>
             </span>
           )}
+          {entry.canResume && tier === 'paused' && (
+            <span className="ws-agent-actions" onClick={(event) => event.stopPropagation()}>
+              <button type="button" className="ws-act-btn" disabled={busyOrReadOnly} title={`${statusText}；从停下的地方继续`} onClick={() => void handlePause(agent, false)}>
+                <Play size={11} /> 继续
+              </button>
+            </span>
+          )}
           <span className="ws-agent-menu" onClick={(event) => event.stopPropagation()}>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="ws-row-more" aria-label={`Actions for @${agent.handle}`} title="操作">
+                <button type="button" className="ws-agent-more" aria-label={`Actions for @${agent.handle}`} title="操作">
                   <MoreHorizontal size={14} />
                 </button>
               </DropdownMenuTrigger>
@@ -325,6 +355,11 @@ function WorkstreamUnifiedMembers({
                 {entry.canRename && (
                   <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => { setRenamingId(agent.id); setRenameText(agent.title); }}>
                     <Pencil size={13} /> Rename
+                  </DropdownMenuItem>
+                )}
+                {(entry.canPause || entry.canResume) && (
+                  <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => void handlePause(agent, entry.canPause)}>
+                    {entry.canPause ? <><Pause size={12} /> 暂停</> : <><Play size={12} /> 继续</>}
                   </DropdownMenuItem>
                 )}
                 {entry.canInterrupt && (

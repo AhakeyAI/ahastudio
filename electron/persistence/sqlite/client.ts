@@ -234,6 +234,8 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       initializeMemory: operation('initializeMemory'), saveJournal: operation('saveJournal'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       readAgentModels: operation('readAgentModels'), saveAgentModels: operation('saveAgentModels'),
+      readObjectives: operation('readObjectives'), saveObjective: operation('saveObjective'),
+      readAgentPauses: operation('readAgentPauses'), saveAgentPauses: operation('saveAgentPauses'),
       clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),
     };
     const runtimeOperation = <K extends keyof HistoryState>(method: K) => (...args: Parameters<HistoryState[K]>) =>

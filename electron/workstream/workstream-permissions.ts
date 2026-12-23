@@ -3,7 +3,7 @@ import { SETUP_NOTES_PREFIX } from './shared-space-provider.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
- * The unified Workstream MCP surface (docs/architecture.md): 19 platform primitives, 4 retained
+ * The unified Workstream MCP surface (docs/architecture.md): 20 platform primitives, 4 retained
  * Swarm primitives, and 5 D7.1 managed Git tools (no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `WORKSTREAM_TOOL_DEFS` in `workstream-tool-defs.ts`.
  */
@@ -25,6 +25,7 @@ export const WORKSTREAM_TOOL_NAMES = [
   'AskUser',
   'WithdrawAskUser',
   'RequestAttention',
+  'ReportObjective',
   'SpaceDoc',
   'StartTaskSwarm',
   'swarm',
@@ -76,7 +77,7 @@ const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamTo
   // so no CLI depends on mid-turn `tools/list_changed` and multi-Swarm restarts never hide them;
   // the host still refuses them with `no_swarm` until a Swarm is mounted or named by `swarmId`.
   orchestrator: ALL,
-  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && !WORKSTREAM_GIT_TOOLS.has(tool)),
+  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && tool !== 'ReportObjective' && !WORKSTREAM_GIT_TOOLS.has(tool)),
   'task-agent': [
     'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage',
     'AskUser', 'WithdrawAskUser', 'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',

@@ -235,6 +235,24 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       required: ['note', 'target'],
     },
   },
+  ReportObjective: {
+    description: 'The objective of this Workstream. status: "read" returns goal, criteria, limits and usage. "propose" suggests one (goal, criteria); nothing starts before the person approves, so show it in your reply and end the turn. "start" when the person approved your proposal, told you to go on with a paused objective, or said what is missing from a claimed one; accepted only in a turn their own later message started. "achieved" claims completion: one evidence entry per criterion, in order, saying what you checked yourself and what it showed; the person confirms or sends it back. "blocked" pauses it when nothing can go on without the person (reason: what is stuck and what you need); for a single decision use AskUser and keep working.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['read', 'propose', 'start', 'achieved', 'blocked'] },
+        goal: { type: 'string', description: 'propose: the result to reach.' },
+        criteria: { type: 'array', items: { type: 'string' }, description: 'propose: 1-12 results that can be checked (<= 500 chars each).' },
+        limits: {
+          type: 'object', description: 'propose: only the limits the person named; the others keep their defaults (10 follow-ups, 8 hours).',
+          properties: { maxFollowUps: { type: 'integer' }, maxHours: { type: 'number' }, maxAgentTurns: { type: 'integer' } },
+        },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'achieved: one entry per acceptance criterion, in order (<= 1000 chars each; link longer proof as document://<path>).' },
+        reason: { type: 'string', description: 'blocked: what is stuck and what the person has to do. start: what the person decided or finds missing. (<= 1000 chars)' },
+      },
+      required: ['status'],
+    },
+  },
   WithdrawAskUser: {
     description: 'List or withdraw your pending AskUser cards. Omit askIds to list what is still pending (read-only); pass askIds to withdraw cards that are no longer needed (you found the answer, or the plan changed). Cards the person already answered or skipped are never changed and report not_found.',
     inputSchema: {

@@ -159,15 +159,37 @@ Orchestrator 的分派规则（`buildWorkstreamOrchestratorInstructions`）与 `
 
 Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等任务（支持 `blockedBy` 依赖阻断与 `priority` 优先级）、版本化共享文件空间（`Shared Space`，支持分段读取、编辑、评论与二进制发布）及非阻塞人工决策队列（`AskUser`）。
 
-`WORKSTREAM_TOOL_NAMES` 共包含 28 个受控工具（外加挂载的 3 个 Auto Memory 工具）：
+`WORKSTREAM_TOOL_NAMES` 共包含 29 个受控工具（外加挂载的 3 个 Auto Memory 工具）：
 
 - **任务管理**：`CreateTask`、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
 - **子 Agent 生命周期与热接力**：`SpawnAgent`（可写 Agent 立即返回并异步后台建工作树 `workspacePending`，失败自动退场并唤醒 `[spawn-failed]`）、`ListAgents`、`ReadAgentTranscript`、`InspectAgentOutcome`、`SendMessage`（含实时 `steer`）、`InterruptAgent`、`HandoffAgent`（同 Worktree / 分支跨 CLI 接力）、`RenameAgent`、`ArchiveAgent`
 - **人机协同与共享空间**：`AskUser`、`WithdrawAskUser`、`RequestAttention`、`SpaceDoc`
+- **目标**：`ReportObjective`（仅 Orchestrator；读取目标、提议目标、在人同意后开始或继续、附逐条证据报告完成、或说明无法继续）
 - **嵌套 Swarm**：`StartTaskSwarm` + 4 个 Swarm 原语（`swarm`、`post_message`、`read_board`、`board_wait`；多个未完成嵌套 Swarm 时须显式传 `swarmId`）。4 个原语从一开始就在 Orchestrator 的工具列表中列出（与普通 Swarm 一致），不依赖 CLI 中途处理 `tools/list_changed`，重启恢复多个活跃 Swarm 时也不会丢失工具；挂载前调用仍被宿主以 `no_swarm` 拒绝
 - **D7.1 受管 Git**：`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`
 
 此外，`workstream-rollover.ts` 结合 `context-watermark.ts` 监控 Orchestrator 上下文水位，支持空闲自动压缩与无状态换脑交接；`sweepStalled` / `sweepStalledWakes` 在达到 `agentStallWarningMinutes`（默认 10 分钟）与 2× 时长时发出停滞提醒（不自动强杀）。
+
+**目标**：人可以给 Workstream 写明目标、验收标准和预算，宿主让它在空闲时继续推进。规则在 `workstream/workstream-objective.ts`，宿主接线在 `workstream-service.ts`，`main.ts` 每 60 秒检查一次。
+
+- 两种来源：人在设置里写；或在对话里说要做到什么，协调者用 `ReportObjective(status="propose")` 提议（`draft`，不改 `Workstream.goal`，不开始）。人在设置里点同意，或在对话里回复同意后开始。已有未完成的目标时不能提议，只有人能改。
+- 对话里的同意和继续：协调者调用 `ReportObjective(status="start")`，只在人亲自发来的、晚于提议 / 暂停 / 完成报告的那条消息的轮次里有效（`requirePersonTurnConfirmation`）。等人发话期间，人的每条消息前会附一行宿主说明（`personTurnNote`），因为协调者的规则在启动时就固定了。
+- 状态：`draft`（提议，等人同意）、`active`（推进中）、`proposed`（协调者报告达成，等人确认）、`achieved`、`paused`（人暂停 / 上一轮被中断 / 预算用完 / 没有新进展 / 协调者报告受阻 / 子 Agent 收不到消息 / 应用重启后等人确认）。只有人能确认达成。宿主只检查每条标准都附了证据，不验证证据内容（ADR D7.1）。
+- 空闲检查：协调者和全部子 Agent 都空闲、没有等人处理的事项、没有排队的唤醒，并持续 2 分钟后，给协调者发一次系统唤醒（按检查间隔，实际约 2 到 4 分钟）。推进次数先落盘再唤醒。任务状态、子 Agent 轮次和共享文档连续 3 次检查都没有变化时暂停。
+- 送不出去的消息：剩下的子 Agent 都只是排着没有任何途径能送达的消息，并且第二次停滞提醒已发出（关闭提醒时按 20 分钟算）、协调者处理完后仍没恢复，就暂停目标并写明是哪个 Agent。还有子 Agent 在工作时不暂停。
+- 预算：自动推进次数（默认 10）、钟表时间（默认 8 小时）、子 Agent 轮次（默认不限）；不是金额上限。继续或退回时接着用剩下的部分，停下的时间不计入用时（`stoppedAt`）；已经有一项用完时才重新计算。编辑时保留。人继续时可以附一句说明，随唤醒交给协调者。
+- 因人暂停、中断、预算用完或应用重启而停止时，协调者在非人发起的轮次里不能派发新工作（`SpawnAgent`、`SendMessage`、`HandoffAgent`、`StartTaskSwarm`、Swarm 加成员和发帖），返回 `objective_stopped`。正在运行的轮次和已启动的嵌套 Swarm 不会被打断；人暂停目标时可以选「一并暂停子 Agent」（见下）。
+- 进度：设置里显示目标开始后（`createdAt`）的任务完成数，以及进行中和接下来的任务，来自 Workstream 自己的任务状态。
+- 只在应用打开时工作。重启后默认暂停，等人点「继续推进」；`resumeOnRestart` 打开时保持推进，已用预算保留，旧的目标唤醒被丢弃，由下一次空闲检查重新发出。
+
+**暂停子 Agent**：人可以单独暂停一个子 Agent，或在暂停目标时把正在工作的一起停下。记录在 `workstream/workstream-agent-pauses.ts`（先落盘再中断），应用重启后仍然保持。
+
+- 暂停：当前回合马上停下，会话、工作区和排队消息保留，执行器（runner）在继续之前不启动它。CLI 停不下回合时强制结束进程，结果标为未知，仍按 I4 核对后才能续做。
+- 继续：人点「继续」、直接给它发消息，或人把它接力到另一个 CLI 并开始。上一轮被打断时，先收到一条 `[resumed]` 说明，再处理排队消息。
+- 协调者不能给暂停的子 Agent 派活、接力、中断或归档，返回 `agent_paused`，人在对话里说也不行。其他子 Agent 和协调者照常工作。
+- 随目标停下的（`by: "objective"`）在目标继续时一起继续；人单独暂停的不会。目标被移除或完成后，仍停着的改由人逐个继续。
+- 暂停的子 Agent 不算在工作，也不会触发停滞提醒。其他都空闲而它还有没做完的事时，目标等人处理。
+- 嵌套 Swarm 的成员不能暂停，也不随目标停下。
 
 **Agent 模型设置**：人可以为协调者、Task agent 和 Swarm 成员分别指定 CLI、模型和思考等级。规则在 `agent-runtime/model-settings.ts`（纯函数），按 Workstream 保存与解析在 `workstream/workstream-agent-models.ts`。
 

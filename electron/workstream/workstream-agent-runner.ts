@@ -260,6 +260,8 @@ export interface WorkstreamAgentRunnerDeps {
   /** Issues the agent's in-memory Workstream MCP credentials for a fresh process. */
   issueCredentials: (agent: WorkstreamAgent) => { url: string; token: string };
   revokeCredentials: (agentId: string) => void;
+  /** The person paused this agent: its messages stay queued and no turn starts. */
+  isPaused?: (workstreamId: string, agentId: string) => boolean;
   /** Installed headless CLIs; when given, spawning another CLI is refused. */
   availableClis?: () => readonly string[];
   buildPreamble?: (workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy) => string;
@@ -328,6 +330,9 @@ export interface DeliveryRetry {
  * What a stall notice is about: a silent running turn, a delivery stuck before its turn, an unanswered
  * approval, or queued messages that nothing will deliver (failed delivery with the retries spent).
  */
+/** Twice the default stall reminder, for when the person turned reminders off. */
+const STRANDED_FALLBACK_MS = 20 * 60_000;
+
 export type AgentStallPhase = 'turn' | 'delivering' | 'approval' | 'queued';
 export interface AgentStallInfo {
   phase: AgentStallPhase;
@@ -726,6 +731,19 @@ export class WorkstreamAgentRunner {
   }
 
   /**
+   * Minutes this agent's queue has had nothing left to deliver it, once the last stall reminder is out
+   * (with reminders off: after `STRANDED_FALLBACK_MS`); null before that or when it can still go out.
+   */
+  strandedMinutes(agentId: string): number | null {
+    const since = this.strandedSince.get(agentId);
+    if (since === undefined || !this.isStranded(agentId)) return null;
+    const age = this.now() - since;
+    const reminders = (this.deps.stallWarningMs?.() ?? 0) > 0;
+    const spent = reminders ? this.stallMarks.get(`queued:${agentId}:${since}`)?.level === 'escalated' : age >= STRANDED_FALLBACK_MS;
+    return spent ? Math.max(1, Math.round(age / 60_000)) : null;
+  }
+
+  /**
    * True while a process of this agent may still write: a runtime is registered (possibly with a
    * stop that could not be confirmed) or a host stop is in flight. Outcome checks wait for false (I4).
    */
@@ -858,6 +876,12 @@ export class WorkstreamAgentRunner {
     });
   }
 
+  /** The person wants the queued messages out now: a fresh retry budget and one try at once. */
+  retryQueued(agentId: string): void {
+    this.clearRetry(agentId);
+    this.repumpQueued(agentId);
+  }
+
   /** Re-enters dispatch for messages that are still queued once nothing blocks them any more. */
   private repumpQueued(agentId: string): void {
     // A runtime that is stopping (lost transport, unconfirmed stop) pumps again from its exit hook.
@@ -925,7 +949,8 @@ export class WorkstreamAgentRunner {
   /** Whether a queued turn may start now: not closed, not held, and the agent is live and gate-free. */
   private mayStart(agentId: string): boolean {
     const queue = this.queues.get(agentId);
-    if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0 || this.deps.store.isWorkstreamReadOnly(queue.workstreamId)) return false;
+    if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0 || this.deps.store.isWorkstreamReadOnly(queue.workstreamId)
+      || this.deps.isPaused?.(queue.workstreamId, agentId)) return false;
     const agent = this.deps.store.getAgent(queue.workstreamId, agentId);
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
     // turn; the service gates before queueing, this is the last chokepoint.
@@ -2057,12 +2082,13 @@ export class WorkstreamAgentRunner {
    * Soft interrupt (InterruptAgent): drops queued messages, then ends the running turn. The provider
    * is asked to stop the turn first; if it cannot (or does not finish in time) the process is stopped
    * through the fence and its exit confirmed. The conversation and worktree are kept, the agent
-   * falls back to idle, and an idle agent is a no-op.
+   * falls back to idle, and an idle agent is a no-op. `keepQueue` (pause) leaves the queued messages
+   * alone; the caller must already have made `isPaused` true, or they start when the hold ends.
    */
-  async interrupt(workstreamId: string, agentId: string, opts: { timeoutMs?: number; reason?: string } = {}):
+  async interrupt(workstreamId: string, agentId: string, opts: { timeoutMs?: number; reason?: string; keepQueue?: boolean } = {}):
     Promise<{ interrupted: boolean; via: 'turn' | 'process' | 'none'; dropped: number }> {
-    return this.withLifecycleHold(agentId, '中断', async () => {
-      const dropped = this.dropQueue(workstreamId, agentId);
+    return this.withLifecycleHold(agentId, opts.keepQueue ? '暂停' : '中断', async () => {
+      const dropped = opts.keepQueue ? 0 : this.dropQueue(workstreamId, agentId);
       // A delivery that already started its turn finishes handing it over; one still opening stops itself.
       if (this.delivering.has(agentId)) await this.waitOn(this.deliverWaiters, agentId, opts.timeoutMs ?? 15_000);
       const rt = this.runtimes.get(agentId);
@@ -2176,7 +2202,8 @@ export class WorkstreamAgentRunner {
     for (const [agentId, rt] of this.runtimes.entries()) {
       if (!this.runtimes.isCurrent(agentId, rt) || rt.stopping) continue;
       const idleMs = overrideIdleMs ?? this.deps.store.getWorkstream(rt.workstreamId)?.autonomy.idleDormancyMs ?? 0;
-      if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.queuedMessages(agentId) > 0 || this.holds.has(agentId)) continue;
+      if (!(idleMs > 0) || rt.turnKey || this.delivering.has(agentId) || this.holds.has(agentId)
+        || (this.queuedMessages(agentId) > 0 && !this.deps.isPaused?.(rt.workstreamId, agentId))) continue;
       if (this.isParked(agentId)) continue;
       if (this.now() - rt.lastActivity < idleMs) continue;
       const agent = this.deps.store.getAgent(rt.workstreamId, agentId);
@@ -2252,7 +2279,7 @@ export class WorkstreamAgentRunner {
  */
 export function buildWorkstreamOrchestratorInstructions(
   workstream: Workstream,
-  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean; modelGuidance?: string } = {},
+  opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean; modelGuidance?: string; objective?: readonly string[] } = {},
 ): string {
   const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath} (target ${r.defaultBranch})`);
   const open = (opts.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').slice(0, 20)
@@ -2261,12 +2288,13 @@ export function buildWorkstreamOrchestratorInstructions(
   return [
     `You are @orchestrator of the AhaStudio Workstream "${workstream.title}" (${workstream.id}), talking with the person in this conversation.`,
     ...(workstream.goal ? [`Mission: ${workstream.goal}`] : []),
+    ...(opts.objective ?? []),
     `Your working directory: ${workstream.orchestratorCwd}. Installed sub-agent CLIs: ${(opts.availableClis ?? []).join(', ') || '(none)'}.`,
     'Repositories:',
     ...(repos.length ? repos : ['- (none bound)']),
     ...(open.length ? ['Open tasks:', ...open] : []),
     '',
-    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, RequestAttention, SpaceDoc, StartTaskSwarm, MemoryRead, MemoryRemember, MemoryForget; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
+    'Tools (Workstream MCP): CreateTask, ListTasks, ReadTask, UpdateTask, DeleteTask, SpawnAgent, ListAgents, ReadAgentTranscript, InspectAgentOutcome, SendMessage, InterruptAgent, HandoffAgent, RenameAgent, ArchiveAgent, AskUser, WithdrawAskUser, RequestAttention, ReportObjective, SpaceDoc, StartTaskSwarm, MemoryRead, MemoryRemember, MemoryForget; once a nested Swarm is mounted (StartTaskSwarm) also swarm, post_message, read_board, board_wait — call them right away even if your tool list has not refreshed yet.',
     '',
     'Operating rule — Delegate First (supersedes generic CLI/model defaults and solo-session AGENTS.md rules):',
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
@@ -2285,11 +2313,13 @@ export function buildWorkstreamOrchestratorInstructions(
     'Other rules:',
     '- AskUser is non-blocking: it queues a decision card and returns at once. Batch real decisions (with your recommendation and what you will do meanwhile) and keep working; the answer arrives as a high-priority wake. When a pending card is no longer needed (you found the answer, or the plan changed), take it back with WithdrawAskUser(askIds); WithdrawAskUser() without askIds lists what is still pending. Task agents may also AskUser about their own task; those answers go back to them and you get a short low-priority note (or the answer itself if it could not reach them). Give a card a detailedContext (Markdown the person can expand) when the choice needs a comparison, evidence or the exact wording being decided.',
     '- When you want the person to review a shared doc you wrote or changed, call RequestAttention(note, target="document://<path>#<heading-slug>"); it returns at once and lists the doc\'s heading slugs when the heading is not found. SendMessage(attachments=[absolute paths]) copies up to 8 files into system/attachments/ for the recipient. SpaceDoc(action="delete", path, expectedVersion?) removes a doc.',
+    '- Objective: a Workstream may have an objective with acceptance criteria and limits. When the person asks you to carry something through on your own until it is done, or asks for a goal, and there is none: settle the outcome, scope and how it is checked with them, submit it with ReportObjective(status="propose"), show it in your reply and wait; build only after they approve. Ordinary requests need no objective. While it is active, keep going on your own until every criterion holds; when everything is idle the host wakes you with `[objective]`. Answer such a wake by moving the work on, with AskUser for a decision only the person can make, or with ReportObjective. Claim status="achieved" only after you checked the evidence for each criterion yourself, then stop and wait: only the person can confirm it. The newest `[objective]` wake or ReportObjective(status="read") overrides what these instructions say about the objective. When it is paused by the person or out of budget, new sub-agent work is refused outside the person\'s own turns; when their message tells you to go on, call ReportObjective(status="start") and pick up where the work stopped.',
     '- To see what a sub-agent did or where it is stuck, read its turns with ReadAgentTranscript(sessionId) instead of asking it for progress; page older turns with turnOffset.',
     '- Deliverables (plans, reports, screenshots) are only visible to others once published with SpaceDoc. Whole-document writes need the expectedVersion you read; prefer edit for small changes. Publish a local image, PDF or ZIP with SpaceDoc(action="write", path, filePath=<absolute path>) instead of base64. Link shared docs in chat as [path](document://path) so the person can open them directly.',
     '- SpaceDoc list returns localMirrorDir and read returns localPath: a read-only copy you may open with your own file tools (e.g. to view an image or PDF). Never edit files there; always write through SpaceDoc.',
     '- A sub-agent whose last turn has an unknown outcome (crash or lost delivery) refuses SendMessage. Call InspectAgentOutcome, review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a non-empty instruction. If your own last turn was unknown, only the person can clear it.',
     '- HandoffAgent(sessionId, targetCli, reason?) hands an idle sub-agent over to another installed CLI on the same worktree and branch, keeping its uncommitted changes, task and timeline (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). The host stops the old process, waits for its exit, and starts the new CLI with a handoff brief (task, git status / diff --stat, last turns, your reason, any queued messages). Interrupt a running agent first; an unknown outcome needs acknowledgeUnknownOutcome=<ackToken> from InspectAgentOutcome.',
+    '- The person can pause a single sub-agent (ListAgents shows `paused`). Until they resume it, SendMessage, HandoffAgent, InterruptAgent and ArchiveAgent on it are refused (`agent_paused`): do not give its task to another agent, keep the other work moving, and if they ask you to continue it, tell them to press 继续 on that agent or message it directly.',
     '- Permission requests that pause a sub-agent can be granted once only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- Scheduling is the host\'s job: it caps how many sub-agent turns run at once (overall and per CLI) and pauses a CLI that reported a usage limit. Extra agents stay pending and start on their own, urgent / high priority tasks first; ListAgents shows `queuedFor` and `capacity`. Do not re-send or re-spawn because an agent is pending.',
     '- Task order: CreateTask / UpdateTask take `blockedBy` (task ids that must be done first) and `priority` (urgent | high | normal | low). A blocked task cannot be dispatched; you are woken with `[unblocked]` once its prerequisites are done, or `[blocked]` when one was canceled.',
