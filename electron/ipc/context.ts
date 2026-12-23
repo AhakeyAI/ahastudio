@@ -11,6 +11,8 @@ export interface IpcContext {
   liveCommandOutputs?: LiveCommandOutputs;
   /** Active detail views in the main window. Without a registry, send all (standalone hosts). */
   timelineWatches?: Set<string>;
+  /** Visible terminal PTYs in the main window. Without a registry, send all (still coalesced). */
+  ptyWatches?: Set<string>;
   liveWindow: () => BrowserWindow | null;
   getCurrentCwd: () => string | undefined;
   daemon?: DaemonSessionConfig;

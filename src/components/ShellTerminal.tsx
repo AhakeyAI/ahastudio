@@ -36,6 +36,8 @@ export function ShellTerminal(props: ShellTerminalProps) {
   return <LegacyShellTerminal cwd={props.cwd} cliId={props.cliId} terminalId={props.terminalId} />;
 }
 
+const PAUSED_SUBSCRIPTION = () => () => {};
+
 function isWorkspaceChord(event: KeyboardEvent): boolean {
   if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return false;
   return ['d', 'e', 'w', '[', ']', '{', '}', 'pageup', 'pagedown'].includes(event.key.toLowerCase());
@@ -79,10 +81,16 @@ function PersistentShellTerminal({
   const onCwdChangeRef = useRef(onCwdChange);
   onCwdChangeRef.current = onCwdChange;
 
-  useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
+  useSyncExternalStore(stageHidden ? PAUSED_SUBSCRIPTION : terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
   const state = terminalSessionStore.getState(terminalId);
   const appearance = terminalSessionStore.getAppearance();
   const isDark = appearance === 'dark';
+
+  // Register visibility before mount/attach so hidden retained tabs receive zero live output IPC.
+  useEffect(() => {
+    if (stageHidden) return;
+    return window.vibeMeet.shellPty.watch?.(`local-${terminalId}`);
+  }, [terminalId, stageHidden]);
 
   useEffect(() => {
     const host = container.current!;
@@ -268,13 +276,17 @@ function LegacyShellTerminal({ cwd, cliId, terminalId }: ShellTerminalProps) {
     void window.vibeMeet.shellPty.resize(ptyId, rows, cols);
   }, []);
   const onData = useCallback(
-    (cb: (e: { ptyId: string; data: string }) => void) =>
+    (cb: (e: { ptyId: string; data: string | Uint8Array }) => void) =>
       window.vibeMeet.shellPty.onData(cb),
     [],
   );
   const onExit = useCallback(
     (cb: (e: { ptyId: string; exitCode: number | null }) => void) =>
       window.vibeMeet.shellPty.onExit(cb),
+    [],
+  );
+  const watch = useCallback(
+    (ptyId: string) => window.vibeMeet.shellPty.watch?.(ptyId) ?? (() => {}),
     [],
   );
   const dispose = useCallback((ptyId: string) => {
@@ -289,6 +301,7 @@ function LegacyShellTerminal({ cwd, cliId, terminalId }: ShellTerminalProps) {
     resize,
     onData,
     onExit,
+    watch,
     dispose,
   });
 

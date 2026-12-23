@@ -1021,6 +1021,7 @@ export interface VibeMeetApi {
     input: (ptyId: string, data: string) => Promise<{ ok: boolean; error?: string; dropped?: boolean }>;
     resize: (ptyId: string, rows: number, cols: number) => Promise<{ ok: boolean; error?: string }>;
     kill: (ptyId: string) => Promise<{ ok: boolean; error?: string }>;
+    watch?: (ptyId: string) => () => void;
     openLink?: (opts: {
       target: string;
       cwd?: string;
@@ -1035,7 +1036,7 @@ export interface VibeMeetApi {
       | { ok: true; existing: Record<string, { path: string; isDirectory: boolean }> }
       | { ok: false; error?: string }
     >;
-    onData: (cb: (e: { ptyId: string; data: string; sequence: number }) => void) => () => void;
+    onData: (cb: (e: { ptyId: string; data: string | Uint8Array; sequence: number }) => void) => () => void;
     onRestore: (cb: (snapshot: TerminalRestoreEvent) => void) => () => void;
     onExit: (cb: (e: { ptyId: string; exitCode: number | null }) => void) => () => void;
   };

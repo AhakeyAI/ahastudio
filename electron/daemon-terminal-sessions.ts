@@ -301,6 +301,20 @@ export class DaemonTerminalSessions {
     });
   }
 
+  /** Reads a fresh bounded screen snapshot without replacing the active controller lease. */
+  async snapshot(ptyId: string): Promise<Snapshot | null> {
+    const daemonId = this.ptyToDaemonId.get(ptyId);
+    if (!daemonId) return null;
+    try {
+      const snap = await this.withClient((client) => client.attach(daemonId, false), daemonId);
+      return { ...snap, ptyId };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('Unknown terminal')) return null;
+      throw error;
+    }
+  }
+
   async input(ptyId: string, data: string): Promise<{ ok: boolean; error?: string }> {
     const daemonId = this.ptyToDaemonId.get(ptyId) ?? toDaemonUuid(ptyId);
     try {

@@ -213,6 +213,14 @@ test('DaemonTerminalSessions re-attaches every terminal after a dropped connecti
   for (let i = 0; i < 50 && restores.length < 2; i++) await delay(100);
   assert.deepEqual(restores.map((s) => s.ptyId).sort(), ['local-rc-a', 'local-rc-b']);
   assert.equal((await svc.input('local-rc-a', 'echo A_AFTER_DROP\r')).ok, true);
+  for (let i = 0; i < 50 && !text('local-rc-a').includes('A_AFTER_DROP'); i++) await delay(100);
+  // Read-only snapshot must return the latest screen without disrupting the controller lease.
+  const snapA = await svc.snapshot('local-rc-a');
+  assert.equal(snapA?.ptyId, 'local-rc-a');
+  assert.match(snapA?.screenSnapshot?.snapshotAnsi ?? '', /A_AFTER_DROP/);
+  assert.equal((await svc.input('local-rc-a', 'echo A_AFTER_SNAP\r')).ok, true);
+  assert.equal((await svc.resize('local-rc-a', 25, 81)).ok, true);
+  assert.equal(await svc.snapshot('local-missing'), null);
 
   // Terminal B was never touched through svc after the drop, so it only streams if re-attached.
   const other = await ensureTerminalDaemon({ dataDir, runtimePath });

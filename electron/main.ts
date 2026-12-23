@@ -249,6 +249,8 @@ async function offerSoftwareRendering(): Promise<void> {
 let mainWindow: BrowserWindow | null = null;
 const liveCommandOutputs = new LiveCommandOutputs();
 const timelineWatches = new Set<string>();
+const ptyWatches = new Set<string>();
+let resetPtyWatches: (() => void) | null = null;
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
@@ -379,6 +381,8 @@ function createWindow(): void {
   win.webContents.on('did-navigate', () => {
     liveCommandOutputs.clear();
     timelineWatches.clear();
+    if (resetPtyWatches) resetPtyWatches();
+    else ptyWatches.clear();
   });
   mainWindow = win;
   windowControls?.attach(win);
@@ -749,7 +753,7 @@ async function startApp() {
   }
 
   const ipcCtx: IpcContext = {
-    liveCommandOutputs, timelineWatches,
+    liveCommandOutputs, timelineWatches, ptyWatches,
     liveWindow: () => (!installingUpdate && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     getCurrentCwd: () => currentCwd,
     daemon: {
@@ -771,6 +775,7 @@ async function startApp() {
   });
   installWorktreeSetup(setup);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
+  resetPtyWatches = shellPtyCtrl.resetWatches;
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
     store: agentStatusStore,
     hookServer: agentHookServer,

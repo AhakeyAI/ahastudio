@@ -21,6 +21,25 @@ function watchTimeline(id) {
   };
 }
 
+const ptyViews = new Map();
+function watchPty(ptyId) {
+  const count = ptyViews.get(ptyId) ?? 0;
+  ptyViews.set(ptyId, count + 1);
+  const update = visible => ipcRenderer.invoke('shell-pty:watch', { ptyId, visible }).catch(() => {});
+  if (!count) update(true);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = ptyViews.get(ptyId) - 1;
+    if (remaining) ptyViews.set(ptyId, remaining);
+    else {
+      ptyViews.delete(ptyId);
+      update(false);
+    }
+  };
+}
+
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
   pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
@@ -254,6 +273,7 @@ const api = {
     input: (ptyId, data) => ipcRenderer.invoke('shell-pty:input', { ptyId, data }),
     resize: (ptyId, rows, cols) => ipcRenderer.invoke('shell-pty:resize', { ptyId, rows, cols }),
     kill: (ptyId) => ipcRenderer.invoke('shell-pty:kill', { ptyId }),
+    watch: watchPty,
     openLink: (opts) => ipcRenderer.invoke('shell-pty:open-link', opts),
     checkPaths: (opts) => ipcRenderer.invoke('shell-pty:check-paths', opts),
     onData: (cb) => {

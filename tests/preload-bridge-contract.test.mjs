@@ -383,3 +383,17 @@ test('split viewers share one watch until the last release and ignore duplicate 
     ['agent-sessions:watch-timeline', { id: 'swarm:member', visible: false }],
   ]);
 });
+
+test('shellPty.watch ref-counts shared terminal viewers and ignores duplicate cleanup', () => {
+  const { api, invocations } = loadPreload();
+  const first = api.shellPty.watch('local-t1');
+  const second = api.shellPty.watch('local-t1');
+  first();
+  first();
+  assert.equal(invocations.length, 1);
+  second();
+  assert.deepEqual(invocations, [
+    ['shell-pty:watch', { ptyId: 'local-t1', visible: true }],
+    ['shell-pty:watch', { ptyId: 'local-t1', visible: false }],
+  ]);
+});

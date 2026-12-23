@@ -22,7 +22,7 @@ export interface PtyTerminalHandle {
   >;
   input: (ptyId: string, data: string) => void | Promise<void>;
   resize: (ptyId: string, rows: number, cols: number) => void;
-  onData: (cb: (event: { ptyId: string; data: string; sequence?: number }) => void) => () => void;
+  onData: (cb: (event: { ptyId: string; data: string | Uint8Array; sequence?: number }) => void) => () => void;
   onRestore?: (cb: (snapshot: TerminalRestoreEvent) => void) => () => void;
   onExit: (cb: (event: { ptyId: string; exitCode: number | null }) => void) => () => void;
   dispose: (ptyId: string) => void | Promise<void>;
@@ -48,8 +48,16 @@ const MAX_PENDING_EVENTS = 4096;
 /** Local fit runs every frame; the PTY resize (a ConPTY reflow) trails the last fit by this long. */
 export const PTY_RESIZE_DEBOUNCE_MS = 80;
 
-function decode(data: string) {
-  return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+function decode(data: string | Uint8Array): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  const bin = atob(data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function payloadSize(data: string | Uint8Array): number {
+  return typeof data === 'string' ? data.length : data.byteLength;
 }
 
 function parseHexRgb(hex: string | undefined): [number, number, number] | null {
@@ -101,7 +109,7 @@ export class TerminalSession {
   private closeRequested = false;
   private ptyId: string | null = null;
   private connected = false;
-  private pending: Array<{ data: string; sequence?: number }> = [];
+  private pending: Array<{ data: string | Uint8Array; sequence?: number }> = [];
   private pendingSize = 0;
   private overflowed = false;
   private pendingExit: { exitCode: number | null } | null = null;
@@ -162,14 +170,15 @@ export class TerminalSession {
       if (event.ptyId !== (this.ptyId ?? transport.expectedPtyId)) return;
       if (this.destroyed || this.closeRequested || this.overflowed) return;
       if (!this.connected) {
-        if (this.pendingSize + event.data.length > MAX_PENDING_SIZE || this.pending.length >= MAX_PENDING_EVENTS) {
+        const size = payloadSize(event.data);
+        if (this.pendingSize + size > MAX_PENDING_SIZE || this.pending.length >= MAX_PENDING_EVENTS) {
           this.overflowed = true;
           this.clearPending();
           this.setState({ phase: 'error', error: '启动输出超过缓冲上限，请关闭此标签后重新打开。' });
           return;
         }
         this.pending.push(event);
-        this.pendingSize += event.data.length;
+        this.pendingSize += size;
       }
       else this.write(event);
     }));
@@ -427,7 +436,7 @@ export class TerminalSession {
     this.clearPending();
   }
 
-  private write(event: { data: string; sequence?: number }) {
+  private write(event: { data: string | Uint8Array; sequence?: number }) {
     if (event.sequence !== undefined) {
       if (event.sequence <= this.sequence) return;
       this.sequence = event.sequence;

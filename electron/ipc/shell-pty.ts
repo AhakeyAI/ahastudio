@@ -4,6 +4,7 @@ import { lstat, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { getPtyHost } from '../pty-host.js';
+import { PtyOutputGate } from '../pty-output-gate.js';
 import type { IpcContext } from './context.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { PTY_INPUT_PENDING_BYTES } from '../pty-input-queue.js';
@@ -41,6 +42,10 @@ export const shellPtyCreateSchema = z.object({
 }).strict().refine((value) => !(value.cliId && value.shellId), '选择 CLI 或 shell 其中一种');
 
 export const shellPtyIdSchema = z.object({ ptyId: z.string().regex(PTY_ID_RE) }).strict();
+export const shellPtyWatchSchema = z.object({
+  ptyId: z.string().regex(PTY_ID_RE),
+  visible: z.boolean(),
+}).strict();
 export const shellPtyInputSchema = z.object({
   ptyId: z.string().regex(PTY_ID_RE),
   // A paste is one ordered input; the daemon adapter splits it into bounded UTF-8 writes.
@@ -222,6 +227,8 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   }) => Promise<{ ptyId: string; cwd?: string }>;
   closePty: (ptyId: string) => Promise<{ ok: boolean }>;
   onPtyExit: (cb: (ptyId: string) => void) => () => void;
+  resetWatches: () => void;
+  dispose: () => void;
   tracker: TerminalRuntimeTracker;
   isPtyAlive: (ptyId: string) => boolean;
 } {
@@ -262,10 +269,24 @@ export function registerShellPtyIpc(ctx: IpcContext): {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };
+  const send = (channel: string, payload: unknown) => {
+    const win = ctx.liveWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  };
+  const outputGate = new PtyOutputGate<Snapshot>({
+    sendData: (packet) => send('shell-pty:data', packet),
+    sendRestore: (snapshot) => send('shell-pty:restore', snapshot),
+    sendExit: (event) => send('shell-pty:exit', event),
+    getSnapshot: (ptyId) => service.snapshot(ptyId),
+    watches: ctx.ptyWatches,
+  });
   const events = {
     data: (event: { ptyId: string; data: string; sequence: number }) => {
       if (lastOutputAt.has(event.ptyId)) lastOutputAt.set(event.ptyId, Date.now());
-      const utf8 = Buffer.from(event.data, 'base64').toString('utf8');
+      const raw = Buffer.from(event.data, 'base64');
+      const utf8 = raw.toString('utf8');
       tracker.ingestUtf8Data(event.ptyId, utf8);
       if (ctx.agentStatusStore) {
         const res = ctx.agentStatusStore.ingestPtyData(event.ptyId, utf8);
@@ -273,19 +294,19 @@ export function registerShellPtyIpc(ctx: IpcContext): {
           void service.input(event.ptyId, res.replyToWrite);
         }
       }
-      ctx.liveWindow()?.webContents.send('shell-pty:data', event);
+      outputGate.push(event.ptyId, raw, event.sequence);
     },
     exit: (event: { ptyId: string; exitCode: number | null }) => {
       if (lastOutputAt.has(event.ptyId)) exitedPtys.add(event.ptyId);
       tracker.markExited(event.ptyId, event.exitCode);
       ctx.agentStatusStore?.handlePtyExit(event.ptyId, event.exitCode);
       notifyExitListeners(event.ptyId);
-      ctx.liveWindow()?.webContents.send('shell-pty:exit', event);
+      outputGate.onExit(event);
     },
     restore: (snapshot: Snapshot) => {
       const screen = tracker.restoreScreen(snapshot.ptyId, snapshot.screenSnapshot);
       if (screen && !snapshot.exited) ctx.agentStatusStore?.seedStartupScreen(snapshot.ptyId, screen);
-      ctx.liveWindow()?.webContents.send('shell-pty:restore', snapshot);
+      outputGate.onRestore(snapshot);
     },
   };
   const shellIntegrationDir = ctx.userDataDir
@@ -334,6 +355,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     handler: async (payload) => {
       if (!cleanupBound) {
         ctx.liveWindow()!.webContents.once('destroyed', () => {
+          outputGate.resetWatches();
           if (daemonService) daemonService.detachAll();
           else localService?.closeAll();
           cleanupBound = false;
@@ -373,8 +395,18 @@ export function registerShellPtyIpc(ctx: IpcContext): {
           if (screen && !snapObj.exited) ctx.agentStatusStore?.seedStartupScreen(snapshot.ptyId, screen);
           if (snapObj.exited) ctx.agentStatusStore?.handlePtyExit(snapshot.ptyId, (snapshot as Snapshot).exitCode ?? null);
         }
+        if (typeof snapObj.sequence === 'number') {
+          outputGate.onSnapshotSent(snapshot.ptyId, snapObj.sequence);
+        }
       }
       return snapshot;
+    },
+  });
+  handleSecure('shell-pty:watch', {
+    schema: shellPtyWatchSchema, authorize, authorizeError,
+    handler: ({ ptyId, visible }) => {
+      outputGate.setVisible(ptyId, visible);
+      return { ok: true };
     },
   });
   handleSecure('shell-pty:input', {
@@ -396,6 +428,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     handler: async ({ ptyId }) => {
       const result = await service.close(ptyId);
       if (result && typeof result === 'object' && 'ok' in result && result.ok !== false) {
+        outputGate.forget(ptyId);
         ctx.agentStatusStore?.removePane(ptyId);
         tracker.markExited(ptyId, null);
         notifyExitListeners(ptyId);
@@ -570,6 +603,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
     closePty: async (ptyId: string) => {
       const result = (await service.close(ptyId)) as { ok?: boolean; error?: string } | undefined;
       if (result?.ok !== false) {
+        outputGate.forget(ptyId);
         ctx.agentStatusStore?.removePane(ptyId);
         tracker.markExited(ptyId, null);
         notifyExitListeners(ptyId);
@@ -580,6 +614,8 @@ export function registerShellPtyIpc(ctx: IpcContext): {
       exitListeners.add(cb);
       return () => exitListeners.delete(cb);
     },
+    resetWatches: () => outputGate.resetWatches(),
+    dispose: () => outputGate.dispose(),
     tracker,
     isPtyAlive: (ptyId: string) => {
       const tracked = tracker.getTerminal(ptyId);
