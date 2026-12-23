@@ -283,14 +283,19 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const result = await service.personInterruptAgent(input.workstreamId, agent.id);
     return { interrupted: result.interrupted === true, result };
   });
-  // Pausing and resuming a sub-agent is the person's alone; no tool reaches it.
-  secure('pause-agent', z.object({ workstreamId, agentId }).strict(), (input) => {
+  secure('pause-agent', z.object({ workstreamId, agentId }).strict(), async (input) => {
     writable(input.workstreamId);
-    return service.pauseAgent(input.workstreamId, input.agentId);
+    return service.personPauseAgent(input.workstreamId, agentOf(input.workstreamId, input.agentId).id);
   });
-  secure('resume-agent', z.object({ workstreamId, agentId }).strict(), (input) => {
+  secure('resume-agent', z.object({ workstreamId, agentId }).strict(), async (input) => {
     writable(input.workstreamId);
-    return service.resumeAgent(input.workstreamId, input.agentId);
+    return service.personResumeAgent(input.workstreamId, agentOf(input.workstreamId, input.agentId).id);
+  });
+  secure('change-agent-model', z.object({
+    workstreamId, agentId, model: z.string().trim().min(1).max(200).nullable(), effort: z.string().trim().min(1).max(64).nullable(),
+  }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return service.personChangeAgentModel(input.workstreamId, agentOf(input.workstreamId, input.agentId).id, { model: input.model, effort: input.effort });
   });
   secure('rename-agent', z.object({ workstreamId, agentId, title: z.string().trim().min(1).max(200) }).strict(), (input) => ({
     agent: service.renameAgent(person(input.workstreamId), { sessionId: input.agentId, title: input.title }).agent,

@@ -167,6 +167,7 @@ flowchart LR
 | :--- | :--- |
 | [docs/architecture.md](./docs/architecture.md) | 系统分层、模块依赖边界、`agent-runtime` 统一执行原语、Workstreams / Swarm 2.0 与桌面配套子系统 |
 | [docs/sqlite-storage.md](./docs/sqlite-storage.md) | SQLite Profile 目录边界、数据库表模型、时间线分页与背压、投递恢复、FTS5 检索、整组备份与 Schema 升级合同 |
+| [docs/html-widgets.md](./docs/html-widgets.md) | 生成式界面：对话里的图表、表单和原型，沙箱、确认发送、联网开关与代理工具 |
 | [docs/auto-memory.md](./docs/auto-memory.md) | Markdown 自动记忆、保护行与撤回历史、MCP 工具、零模型召回、后台无工具 Tidy-Up 与抢救机制 |
 | [docs/adr-d7-1-managed-git-delivery.md](./docs/adr-d7-1-managed-git-delivery.md) | ADR D7.1：人工定界的 5 工具受控 Git 交付、ASK 审批与会话信任、隔离实测记录 |
 | [docs/UI-STYLEGUIDE.md](./docs/UI-STYLEGUIDE.md) | 视觉令牌、主题派生、层级材质、组件原语与动效规范 |

@@ -634,38 +634,24 @@ export function objectivePauseScope(agents: readonly WorkstreamAgentView[]): {
   running: WorkstreamAgentView[]; swarmRunning: number; withObjective: WorkstreamAgentView[]; byPerson: WorkstreamAgentView[];
 } {
   const live = agents.filter((agent) => !agent.archived && agent.role !== 'orchestrator');
-  const working = live.filter((agent) => !agent.paused && (agent.status === 'running' || (agent.status === 'pending' && !agent.lastOutcomeUnknown)));
+  const working = live.filter((agent) => !agent.pausedByPerson && (agent.status === 'running' || (agent.status === 'pending' && !agent.lastOutcomeUnknown)));
+  const paused = live.filter((agent) => agent.pausedByPerson);
   return {
     running: working.filter((agent) => agent.role !== 'swarm-member'), swarmRunning: working.filter((agent) => agent.role === 'swarm-member').length,
-    withObjective: live.filter((agent) => agent.paused?.by === 'objective'), byPerson: live.filter((agent) => agent.paused?.by === 'person'),
+    withObjective: paused.filter((agent) => agent.pausedWithObjective), byPerson: paused.filter((agent) => !agent.pausedWithObjective),
   };
 }
 
-/** The buttons of a sub-agent's composer, by the coordinator's rule: while it works 暂停 takes the place of 发送 until there is text. */
-export function agentComposerButtons(
-  agent: Pick<WorkstreamAgentView, 'role' | 'archived' | 'paused' | 'status' | 'lastOutcomeUnknown'> | null, hasText: boolean,
-): { pause: boolean; resume: boolean; send: boolean } {
-  const pausable = agent !== null && (agent.role === 'task-agent' || agent.role === 'listener') && !agent.archived;
-  const pause = pausable && !agent.paused && agent.status !== 'idle';
-  // Sending resumes as well, but nothing can be sent before an unknown outcome is confirmed.
-  const resume = pausable && Boolean(agent.paused) && (!hasText || agent.lastOutcomeUnknown);
-  return { pause, resume, send: !resume && (!pause || hasText) };
+/** What the person is told after pausing a sub-agent. */
+export function agentPauseNotice(handle: string, result: { interrupted: boolean; lastOutcomeUnknown?: boolean }): string {
+  if (result.lastOutcomeUnknown) return `已暂停 @${handle}，但这一轮是强制停止的：先核对改动并「确认并继续」`;
+  return `已暂停 @${handle}${result.interrupted ? '，当前回合已停下' : ''}；可以切换模型后再继续`;
 }
 
-/** What the person is told after pausing or resuming a sub-agent. */
-export function agentPauseNotice(handle: string, result: { interrupted: boolean; lastOutcomeUnknown: boolean }): string {
-  if (result.lastOutcomeUnknown) return `已暂停 @${handle}，但它的进程只能强制停止，这一轮的结果未知；继续前请先核对改动`;
-  return result.interrupted ? `已暂停 @${handle}，当前回合已停下` : `已暂停 @${handle}`;
-}
-
-export function agentResumeNotice(handle: string, lastOutcomeUnknown: boolean): string {
-  return lastOutcomeUnknown ? `@${handle} 不再暂停，但上一轮结果未知；协调者会先核对改动再让它接着做，你也可以自己确认后给它发消息` : `@${handle} 继续工作`;
-}
-
-export function classifyMemberTier(agent: Pick<WorkstreamAgentView, 'archived' | 'waitingOn' | 'pendingPermissions' | 'lastOutcomeUnknown' | 'status' | 'paused'>): MemberTier {
+export function classifyMemberTier(agent: Pick<WorkstreamAgentView, 'archived' | 'waitingOn' | 'pendingPermissions' | 'lastOutcomeUnknown' | 'status' | 'pausedByPerson'>): MemberTier {
   if (agent.archived) return 'archived';
   if (isAgentWaitingOnYou(agent)) return 'waiting_on_you';
-  if (agent.paused) return 'paused';
+  if (agent.pausedByPerson) return 'paused';
   if (agent.status === 'running' || agent.status === 'pending') return 'working';
   return 'idle';
 }
@@ -709,9 +695,9 @@ export function groupUnifiedMembers(
       agent,
       swarmMember,
       tier,
-      canPause: isStandalone && !agent.archived && !agent.paused,
-      canResume: isStandalone && !agent.archived && Boolean(agent.paused),
-      canInterrupt: isStandalone && !agent.archived && !agent.paused && (agent.status === 'running' || agent.status === 'pending'),
+      canPause: isStandalone && !agent.archived && !agent.pausedByPerson,
+      canResume: isStandalone && !agent.archived && Boolean(agent.pausedByPerson) && !agent.lastOutcomeUnknown,
+      canInterrupt: isStandalone && !agent.archived && !agent.pausedByPerson && (agent.status === 'running' || agent.status === 'pending'),
       canRename: (isStandalone || agent.role === 'orchestrator') && agent.archived !== 'computer-deleted',
       canRevive: isStandalone && agent.archived === 'computer-kept',
       canHandoff: isStandalone && !agent.archived,

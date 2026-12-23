@@ -255,6 +255,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   (offline by default; `--live codex|claude` uses CLI quota).
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=facts|edit|history|user|review|receipt|empty&w=340&theme=dark`)
   with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.
+- `electron/widgets/` — HTML widgets, generative UI in the person's own conversations (`docs/html-widgets.md`), adapted from Pi Roam:
+  `widget-frame.ts` (page, script bridge, CSP), `widget-base-style.ts` (the default look and `aha-` classes; every rule in `:where()`), `widget-ops.ts` (state ops; its source text also runs in the frame, so it stays
+  self-contained), `widget-store.ts` (versions / state / errors in `app-state.db` `state_documents`, domains `widget:*`,
+  `widget-state:*`, `widget-html:*`), `widget-frames.ts` (open windows, `aha-widget:` pages, code runs), `widget-mcp.ts` (`WidgetMake` /
+  `WidgetEdit` / `WidgetRead` / `WidgetState` / `WidgetRun` on all three planes; never for sub-agents or Swarm members). IPC `widgets:*` in
+  `electron/ipc/widgets.ts`. A widget is untrusted: `aha.send` and network access need the person's click outside the iframe, the
+  preload bridge is exposed only in the main frame, and in subframes `preload.cjs` only removes WebRTC. Switch `htmlWidgetsEnabled` (default on), independent
+  of memory. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
+  `tests/e2e-ui/06-html-widgets.spec.mjs`; after touching the frame, CSP or preload run `node scripts/widget-sandbox-smoke.cjs`; real CLI:
+  `scripts/widget-acceptance.mjs` (uses quota).
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`
@@ -270,7 +280,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `workstream-task-deps.ts`, `local-shared-space.ts`, `shared-space-provider.ts`,
   `workstream-agent-runner.ts`, `workstream-service.ts`, `workstream-wake-queue.ts`,
   `runtime-swarms.ts`, `runtime-delivery-ledger.ts`, `ask-user-queue.ts`,
-  `workstream-agent-pauses.ts`, `workstream-git-delivery.ts`, `workstream-handoff.ts`, `workstream-headings.ts`, `workstream-objective.ts`,
+  `workstream-git-delivery.ts`, `workstream-handoff.ts`, `workstream-headings.ts`, `workstream-objective.ts`,
   `workstream-rollover.ts`, `workstream-swarm-bridge.ts`, `workstream-swarm-instructions.ts`,
   `workstream-session-sync.ts`, `workstream-tool-defs.ts`, `workstream-transcript.ts`,
   `workstream-types.ts`, `workstream-view.ts`, `workstream-http.ts`,
@@ -361,11 +371,18 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     (`assertObjectiveAllowsDispatch`): call it in every new path that lets the Orchestrator start sub-agent work. Renderer:
     `src/lib/workstream-objective-model.ts`, `src/hooks/useWorkstreamObjective.ts`, `src/components/workstream/Objective{Section,Dialogs}.tsx`,
     `src/components/agent-session/ObjectiveLine.tsx`. Tests: `tests/workstream-objective.test.mjs`.
-  - Paused sub-agents (`workstream/workstream-agent-pauses.ts`, `app-state.db` `state_documents`, domain `agent-pauses:<workstreamId>`; person-only
-    IPC `workstream:{pause-agent,resume-agent}` and `stopAgents` of `objective-action`): the pause is durable before the turn is interrupted, the
-    queue stays, and the runner starts nothing while `isPaused`. Only the person ends it (resume, a direct message, a handoff that starts, or
-    archiving); agents paused `by: 'objective'` also go on with the objective. Every path by which the Orchestrator moves an existing agent must call
-    `assertNotPaused` (`agent_paused`). Swarm members cannot be paused. Tests: `tests/workstream-agent-pause.test.mjs`.
+  - Pausing one task agent and changing its model (person only; task-agent / listener, never Swarm members):
+    `WorkstreamService.person{PauseAgent,ResumeAgent,ChangeAgentModel}` (IPC `pause-agent`, `resume-agent`, `change-agent-model`).
+    A pause is `agentControls[agentId].paused` in the `agent-models:<workstreamId>` document: it stops the turn, keeps the queue,
+    survives a restart and gates `mayStart` until the person resumes or sends an instruction. Orchestrator messages only queue, and
+    it may not hand off, archive or interrupt the agent meanwhile (`refuseWhilePaused`, `paused_by_person`: call it in every new path
+    that lets the Orchestrator move an existing agent). `paused.withObjective` marks agents stopped by `stopAgents` of `objective-action`:
+    they go on with the objective, and become ordinary pauses when paused on their own, when they cannot go on with it, or when it ends.
+    A change needs a paused or idle agent with a known outcome,
+    keeps the conversation and goes along with the next `startTurn` (resetting the effort to the default restarts the process);
+    another CLI is a `HandoffAgent`. `pinned` then keeps the Orchestrator from changing that agent's CLI / model / effort.
+    Renderer: `src/lib/sub-agent-composer.ts`, `src/components/swarm/SubAgentModelPicker.tsx`, composer in
+    `SwarmMemberSessionView.tsx`. Tests: `tests/sub-agent-pause-model.test.mjs`, `tests/workstream-agent-pause.test.mjs` (with the objective).
   - Tests: `tests/workstream-{store-and-space,runtime-mcp,swarm-bridge,ipc-transport,ui-models,graph-and-board-model,git-view-target,w2a1-regressions,orchestrator-ergonomics}.test.mjs`,
     `tests/w3b-cross-cli-handoff.test.mjs` (HandoffAgent), `tests/w3a-orchestrator-rollover.test.mjs`
     (context watermark, idle auto-compact / stateless rollover in `workstream-rollover.ts`), and real-Git E2E `tests/workstream-swarm-git-e2e.test.mjs`.

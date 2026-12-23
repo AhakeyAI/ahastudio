@@ -814,8 +814,10 @@ test('renderer: drafts, summaries and rows', async (t) => {
   assert.equal(m.draftChanged('task', spareDraft, set('codex', 'gpt-5.5')), true);
   assert.equal(m.draftChanged('task', { ...spareDraft, fallback: { ...spareDraft.fallback, effort: null } }, spare), true);
   assert.equal('fallback' in m.settingFromDraft('task', { ...spareDraft, fallback: m.withCli(spareDraft.fallback, null) }), false);
-  const both = ['codex', 'claude'].map((id) => ({ id, coordinatorProblem: null, agentProblem: null, efforts: true }));
+  const both = ['codex', 'claude', 'pi'].map((id) => ({ id, coordinatorProblem: null, agentProblem: null, efforts: true }));
   assert.equal(m.draftProblem('task', spareDraft, both), null);
+  assert.match(m.draftProblem('task', { ...m.draftFromSetting('task', 'workstream', set('pi', 'gpt-5.4')), source: 'custom' }, both), /provider\/model/);
+  assert.equal(m.draftProblem('task', { ...m.draftFromSetting('task', 'workstream', set('pi', 'openai/gpt-5.4')), source: 'custom' }, both), null);
   assert.match(m.draftProblem('task', m.withCli(spareDraft, 'claude'), both), /备用 CLI 不能也是 Claude Code/);
   assert.match(m.draftProblem('task', { ...spareDraft, fallback: { ...spareDraft.fallback, model: 'a b' } }, both), /^备用配置：模型 ID/);
   assert.equal(m.globalModelRows({ task: spare }, null)[1].note, '额度用完时备用：Claude Code · opus · 思考 高');

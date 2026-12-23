@@ -249,10 +249,13 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
     return mount
   }
 
-  /** The `brain` plane: one token per plain conversation, serving only the memory tools. */
-  function sessionPlane(tokens: TokenScope<BrainSessionCaller>, endpointUrl: () => string) {
+  /** The `brain` plane: one token per plain conversation, serving the memory tools and what `withMore` adds. */
+  function sessionPlane(
+    tokens: TokenScope<BrainSessionCaller>, endpointUrl: () => string,
+    withMore: (mount: ControlPlaneMount<BrainSessionCaller>) => ControlPlaneMount<BrainSessionCaller> = (mount) => mount,
+  ) {
     const issued = new Map<string, string>()
-    const mount = extend<BrainSessionCaller>({
+    const mount = extend<BrainSessionCaller>(withMore({
       prefix: 'brain',
       toolPattern: /^_context$/,
       authenticate: token => tokens.lookup(token),
@@ -262,7 +265,7 @@ export function createBrainMcp(deps: MemoryMcpDeps, ws?: WorkstreamService) {
         return { tools: [], toolDefs: [], errorFormat: 'json' }
       },
       failure: () => ({ status: 404, body: { ok: false, code: 'not_found', error: 'Unknown tool' } }),
-    })
+    }))
     return {
       mount,
       credentials(sessionId: string) {

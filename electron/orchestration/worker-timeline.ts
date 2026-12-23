@@ -134,7 +134,11 @@ export interface WorkerTimelineNoticeItem extends ItemBase {
   level: 'info' | 'warning' | 'error';
   text: string;
   memory?: WorkerTimelineMemoryNote;
+  /** An HTML widget version shown here; its content stays in the widget store. */
+  widget?: WorkerTimelineWidgetNote;
 }
+
+export interface WorkerTimelineWidgetNote { id: string; name: string; version: number }
 
 export interface WorkerTimelineSettlementItem extends ItemBase {
   kind: 'settlement';
@@ -775,10 +779,10 @@ export class WorkerTimeline {
   }
 
   /** A notice on the turn `turnKey`, running or ended (a turn end's own receipt); false once it is gone. */
-  noticeOnTurn(turnKey: string, notice: { id: string; level: 'info' | 'warning' | 'error'; text: string; memory?: WorkerTimelineMemoryNote }): boolean {
+  noticeOnTurn(turnKey: string, notice: { id: string; level: 'info' | 'warning' | 'error'; text: string; memory?: WorkerTimelineMemoryNote; widget?: WorkerTimelineWidgetNote }): boolean {
     const turn = this.turns.find((entry) => entry.key === turnKey);
     if (!turn) return false;
-    this.upsertItem(turn, { id: notice.id, kind: 'notice', level: notice.level, text: notice.text, ...(notice.memory ? { memory: notice.memory } : {}), completedAt: this.now() });
+    this.upsertItem(turn, { id: notice.id, kind: 'notice', level: notice.level, text: notice.text, ...(notice.memory ? { memory: notice.memory } : {}), ...(notice.widget ? { widget: notice.widget } : {}), completedAt: this.now() });
     return true;
   }
 

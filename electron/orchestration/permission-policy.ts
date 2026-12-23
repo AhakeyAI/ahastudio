@@ -128,7 +128,7 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const READ_TOOLS = new Set([
-  'read', 'grep', 'glob', 'ls', 'notebookread', 'read_file', 'read_many_files', 'list_directory', 'list_dir',
+  'read', 'grep', 'glob', 'find', 'ls', 'notebookread', 'read_file', 'read_many_files', 'list_directory', 'list_dir',
   'search_file_content', 'glob_search', 'view', 'search', 'find_files', 'read_text_file',
 ]);
 
@@ -144,7 +144,7 @@ const FILE_WRITE_TOOLS = new Set([
 
 /** Read tools that search or list a directory and default to the working directory without a path. */
 const SEARCH_TOOLS = new Set([
-  'grep', 'glob', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
+  'grep', 'glob', 'find', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
 ]);
 
 function toolKey(toolName: string): string {
@@ -182,7 +182,7 @@ export function permissionFactsFromHook(
     (isShellPermissionTool(name) && typeof rawInput === 'string' ? nonEmpty(rawInput) : undefined) ??
     (isShellPermissionTool(name) && Object.keys(input).length === 0 ? nonEmpty(toolInputPreview) : undefined);
   const paths = PATH_INPUT_KEYS.map((key) => nonEmpty(input[key])).filter((v): v is string => Boolean(v));
-  if (toolKey(name) === 'glob' && nonEmpty(input.pattern)) paths.push(input.pattern as string);
+  if ((toolKey(name) === 'glob' || toolKey(name) === 'find') && nonEmpty(input.pattern)) paths.push(input.pattern as string);
   const cwd = nonEmpty(rawPayload.cwd) ?? nonEmpty(input.cwd) ?? nonEmpty(input.Cwd);
   return { toolName: name, ...(command ? { command } : {}), ...(paths.length ? { paths } : {}), ...(cwd ? { cwd } : {}) };
 }

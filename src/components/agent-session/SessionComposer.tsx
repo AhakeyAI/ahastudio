@@ -22,6 +22,7 @@ import {
   BRAIN_LOCAL_NOTICE,
   isCompactCommand,
   isHistoryCommand,
+  isWidgetCommand,
   isModelCommand,
   isUsageLimitsCommand,
   parseFeedbackCommand,
@@ -48,6 +49,8 @@ import {
 } from './ComposerBanners';
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
+import { useWidgets } from '../../lib/widget-client';
+import { widgetMention } from '../../lib/widget-bridge';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
 import { ComposerPopover } from './ComposerPopover';
@@ -354,6 +357,8 @@ export interface ComposerSlashControl {
   onRefreshUsageLimits: () => void;
   onCloseUsageLimits: () => void;
   onOpenHistory: () => void;
+  /** Set where the conversation can hold widgets (`/widget`). */
+  onOpenWidgets?: () => void;
   onRename: (title: string) => Promise<boolean>;
   /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
   onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
@@ -646,6 +651,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     return () => clearTimeout(timer);
   }, [toolbar?.sessionId, trigger?.kind, trigger?.query, brainDraft]);
 
+  const widgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
   const suggestions = useMemo<ComposerSuggestion[]>(() => {
     if (!trigger || brainArguments) return [];
     if (trigger.kind === 'slash') {
@@ -670,6 +676,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         canRename: slash.canRename,
         canSwarm: Boolean(slash.onSwarmCommand),
         canBrain: Boolean(window.vibeMeet?.memory),
+        canWidget: Boolean(slash.onOpenWidgets),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -689,13 +696,18 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         sourceKind: resolveSkillSourceKind(skill),
       }));
     }
-    return files.map((file) => ({ kind: 'file' as const, id: `file:${file.path}`, file }));
-  }, [trigger, slash, draft, brainArguments, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files]);
+    const query = trigger.query.trim().toLowerCase();
+    return [
+      ...widgets.filter((widget) => widget.name.toLowerCase().includes(query)).slice(0, 5)
+        .map((widget) => ({ kind: 'widget' as const, id: `widget:${widget.id}`, widget })),
+      ...(query ? files.map((file) => ({ kind: 'file' as const, id: `file:${file.path}`, file })) : []),
+    ];
+  }, [trigger, slash, draft, brainArguments, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files, widgets]);
 
   const menuOpen = !brainArguments && (!brainDraft || suggestions.length > 0) && Boolean(trigger) && (
     (trigger!.kind === 'slash' && Boolean(slash)) ||
     trigger!.kind === 'skill' ||
-    (trigger!.kind === 'file' && Boolean(trigger!.query))
+    (trigger!.kind === 'file' && (Boolean(trigger!.query) || suggestions.length > 0))
   );
   const menuLoading =
     ((trigger?.kind === 'skill' || trigger?.kind === 'slash') && !catalog.skills) ||
@@ -720,6 +732,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     canHistory: Boolean(slash?.canHistory),
     canRename: Boolean(slash?.canRename),
     canSwarm: Boolean(slash?.onSwarmCommand),
+    canWidget: Boolean(slash?.onOpenWidgets),
     canGoal: slash?.canGoal !== false,
     canFeedback: slash?.canFeedback !== false,
     canModel: slash?.canModel !== false,
@@ -809,6 +822,10 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       replaceTrigger(fileMention(item.file.path));
       return;
     }
+    if (item.kind === 'widget') {
+      replaceTrigger(widgetMention(item.widget));
+      return;
+    }
     if (item.kind === 'skill') {
       replaceTrigger(skillMention(item.skill.name));
       return;
@@ -832,6 +849,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (cmd.command === 'history') {
         stripTrigger(false);
         slash?.onOpenHistory();
+        return;
+      }
+      if (cmd.command === 'widget') {
+        stripTrigger(false);
+        slash?.onOpenWidgets?.();
         return;
       }
       if (cmd.command === 'brain') {
@@ -1013,6 +1035,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         }
         clearDraft();
         slash.onOpenHistory();
+        return;
+      }
+      if (slash.onOpenWidgets && isWidgetCommand(text)) {
+        clearDraft();
+        slash.onOpenWidgets();
         return;
       }
       const renameCmd = parseRenameCommand(text);

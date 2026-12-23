@@ -18,7 +18,10 @@ const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
 const agentModelsPrefix = 'agent-models:';
 const objectivePrefix = 'objective:';
-const agentPausesPrefix = 'agent-pauses:';
+// One HTML widget: its record, its state, and one document per version (big ones are read alone).
+const widgetPrefix = 'widget:';
+const widgetStateDomain = (id: string) => 'widget-state:' + id;
+const widgetHtmlDomain = (id: string, version: number) => `widget-html:${id}:${version}`;
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -197,15 +200,34 @@ export function appRepository(db: DatabaseSync, root: string) {
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },
-    readAgentPauses(): { workstreamId: string; pauses: Json }[] {
-      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(agentPausesPrefix.length, agentPausesPrefix)
-        .map(row => ({ workstreamId: String(row.domain).slice(agentPausesPrefix.length), pauses: parse<Json>(row.payload) }));
+    readWidgets(): Json[] {
+      return db.prepare("SELECT payload FROM state_documents WHERE domain>='widget:' AND domain<'widget;'").all().map(row => parse<Json>(row.payload));
     },
-    saveAgentPauses({ workstreamId, pauses }: { workstreamId: string; pauses: Json | null }) {
-      const domain = agentPausesPrefix + workstreamId;
+    readWidgetHtml({ id, version }: { id: string; version: number }): string | null {
+      const { document } = read(widgetHtmlDomain(id, version));
+      return typeof document?.html === 'string' ? document.html : null;
+    },
+    readWidgetState(id: string) { return read(widgetStateDomain(id)); },
+    /** The record, and with it (all or none) a new version. */
+    saveWidget({ id, record, version }: { id: string; record: Json; version?: { number: number; html: string } }) {
       immediate(db, () => {
-        if (pauses) save(domain, read(domain).revision, pauses);
-        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+        const domain = widgetPrefix + id;
+        save(domain, read(domain).revision, record);
+        if (version) save(widgetHtmlDomain(id, version.number), 0, { html: version.html });
+      });
+    },
+    saveWidgetState({ id, revision, value }: { id: string; revision: number; value: Json }) {
+      return immediate(db, () => save(widgetStateDomain(id), revision, value));
+    },
+    deleteWidgets(ids: string[]) {
+      immediate(db, () => {
+        const one = db.prepare('DELETE FROM state_documents WHERE domain=?');
+        const versions = db.prepare('DELETE FROM state_documents WHERE domain>=? AND domain<?');
+        for (const id of ids) {
+          one.run(widgetPrefix + id);
+          one.run(widgetStateDomain(id));
+          versions.run(`widget-html:${id}:`, `widget-html:${id};`);
+        }
       });
     },
     readSalvage(scope: string) { return read(salvageDomain(scope)); },

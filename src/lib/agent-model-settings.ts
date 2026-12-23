@@ -180,6 +180,10 @@ function choiceProblem(role: AgentModelRole, choice: ModelChoice, harnesses: rea
   if (problem) return `${cliLabel(harness.id)}：${problem}`;
   const model = choice.model.trim();
   if (model && (model.startsWith('-') || model.length > 128 || /\s/.test(model))) return '模型 ID 不能包含空格，也不能以 - 开头。';
+  if (choice.cliId === 'pi' && model) {
+    const slash = model.indexOf('/');
+    if (slash <= 0 || slash === model.length - 1) return 'Pi 模型 ID 需写作 provider/model（例如 anthropic/claude-sonnet-4-6）。';
+  }
   return null;
 }
 

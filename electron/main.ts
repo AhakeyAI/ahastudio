@@ -62,11 +62,17 @@ import {
 } from './persistence/profile-startup.js';
 import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
 import { registerProfileSearchIpc } from './ipc/profile-search.js';
+import { registerWidgetsIpc } from './ipc/widgets.js';
+import { WIDGET_SCHEME } from './widgets/widget-frame.js';
+import { WidgetFrames } from './widgets/widget-frames.js';
+import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_READ, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
+import { WidgetStore } from './widgets/widget-store.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
-import { AGENT_DRIVER_IDS, normalizeDriverId } from './agent-drivers/driver-capabilities.js';
+import { AGENT_DRIVER_IDS, normalizeDriverId, type AgentDriverId } from './agent-drivers/driver-capabilities.js';
+import { probePiModels } from './agent-drivers/pi/pi-models.js';
 import { effortLevels } from './agent-runtime/model-settings.js';
 import { WORKER_LAUNCH_OPTION_CATALOG } from './orchestration/worker-launch-catalog.js';
 import { OrchestrationError } from './orchestration/orchestration-types.js';
@@ -102,6 +108,8 @@ protocol.registerSchemesAsPrivileged([
       corsEnabled: false,
     },
   },
+  // Agent-written HTML widgets, each window under a host name of its own (see electron/widgets/widget-frame.ts).
+  { scheme: WIDGET_SCHEME, privileges: { standard: true, secure: true } },
 ]);
 
 // ADR-01: the app owns only profiles/ and runtime/ under <userData>. Chromium session data moves
@@ -335,6 +343,8 @@ function installSecurityGuards(win: BrowserWindow): void {
   });
 }
 
+let mainPageGone = () => {};
+
 function createWindow(): void {
   const win = new BrowserWindow({
     width: 1200,
@@ -351,10 +361,16 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // The preload must run in widget frames too: there it only takes WebRTC away (see preload.cjs).
+      nodeIntegrationInSubFrames: true,
     },
   });
 
   installSecurityGuards(win);
+  // A reloaded or crashed page takes its widget windows with it.
+  win.webContents.on('did-start-navigation', (details) => { if (details.isMainFrame && !details.isSameDocument) mainPageGone(); });
+  win.webContents.on('render-process-gone', () => mainPageGone());
+  win.once('closed', () => mainPageGone());
   installWindowRecovery(win);
   mainWindow = win;
   windowControls?.attach(win);
@@ -842,7 +858,7 @@ async function startApp() {
     }
   })();
   const mcpServerReady = () => existsSync(agentMcpServerPath);
-  const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok'] as const;
+  const SWARM_CLIS = ['codex', 'claude', 'antigravity', 'grok', 'pi'] as const;
   // Same answer as settings and the launch menus: the CLI can start as a desktop process.
   const swarmAvailableClis = (): string[] => SWARM_CLIS.filter((cli) => localTools.get(cli).launch !== null);
   const swarmChangeListeners = new Set<(swarmId: string, reason: string) => void>();
@@ -854,7 +870,6 @@ async function startApp() {
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
   const { WorkstreamAgentModels } = await import('./workstream/workstream-agent-models.js');
   const { WorkstreamObjectives } = await import('./workstream/workstream-objective.js');
-  const { WorkstreamAgentPauses } = await import('./workstream/workstream-agent-pauses.js');
   const { workstreamControlMount } = await import('./workstream/workstream-http.js');
   const { WORKSTREAM_TOOL_NAMES } = await import('./workstream/workstream-permissions.js');
   const {
@@ -937,6 +952,7 @@ async function startApp() {
   });
   const agentOverlaps = new FileOverlapTracker();
   const agentStallWarningMs = () => agentScheduling(swarmSettings()).agentStallWarningMinutes * 60_000;
+  let rememberDriverModels: ((cliId: string, models: CodexModelOption[]) => void) | null = null;
   const agentModels: InstanceType<typeof WorkstreamAgentModels> = new WorkstreamAgentModels({
     storage: db, global: () => swarmSettings().agentModels, customKinds: () => swarmSettings().taskKinds,
     models: (cliId): readonly CodexModelOption[] => (cliId === normalizeDriverId(cliId) ? agentSessions.providerModelList(normalizeDriverId(cliId)) : []),
@@ -945,12 +961,9 @@ async function startApp() {
   await agentModels.load();
   const objectives = new WorkstreamObjectives(db);
   await objectives.load();
-  const agentPauses = new WorkstreamAgentPauses(db);
-  await agentPauses.load();
   const workstreamService = new WorkstreamService({
     agentModels,
     objectives,
-    agentPauses,
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
@@ -994,6 +1007,7 @@ async function startApp() {
     onAgentTimelinePatch: (change) => {
       for (const listener of workstreamTimelineListeners) listener(change);
     },
+    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
     dormancySweepMs: 60_000,
     orchestratorMaintenance: () => workstreamSessions?.maintenance ?? null,
   });
@@ -1091,6 +1105,7 @@ async function startApp() {
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
     admission: agentAdmission,
     overlaps: agentOverlaps,
+    onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
     history: subAgentTimelines,
     historyOwner: (swarmId) => workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId),
   });
@@ -1118,10 +1133,26 @@ async function startApp() {
   brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
   controlPlane.useReceipts(deliveryLedger.receipts());
-  controlPlane.mount(brain.extend(swarmControlMount(swarmService)));
-  controlPlane.mount(brain.extend(workstreamControlMount(workstreamService)));
+  // HTML widgets of the person's own conversations; independent of memory and auto-teaming.
+  const widgetsEnabled = () => swarmSettings().htmlWidgetsEnabled !== false;
+  const openConversation = (sessionId: string) => agentSessions.list().find((info) => info.id === sessionId && info.status !== 'closed');
+  const widgetEvent = (event: unknown) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('widgets:event', event); };
+  const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)));
+  const widgetFrames = new WidgetFrames(widgetStore, widgetEvent);
+  widgetStore.onChange(widgetEvent);
+  const widgets = createWidgetMcp({
+    store: widgetStore, frames: widgetFrames, enabled: widgetsEnabled,
+    conversation: (sessionId, workstreamId) => {
+      const info = openConversation(sessionId);
+      if (!info || info.sessionRole === 'member') return false;
+      return workstreamId ? info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId : info.sessionRole !== 'orchestrator';
+    },
+    shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
+  });
+  controlPlane.mount(brain.extend(widgets.extend(swarmControlMount(swarmService))));
+  controlPlane.mount(brain.extend(widgets.extend(workstreamControlMount(workstreamService))));
   // Plain conversations get project memory on its own plane, without any coordination tools.
-  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'));
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), widgets.extend);
   controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
@@ -1148,7 +1179,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -1159,7 +1190,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
@@ -1169,8 +1200,8 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      // Memory is optional: a missing tool never blocks a plain conversation, but warm it briefly before Turn 1.
-      requiredTool: null, warmTool: MEMORY_READ, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      // Memory and widgets are optional: a missing tool never blocks a plain conversation, but warm one briefly before Turn 1.
+      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : WIDGET_READ, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -1198,6 +1229,7 @@ async function startApp() {
       },
     },
     ...nativeDriverEntries({
+      runtimeDir: paths.agentRuntime,
       coordinatorMcp: (sessionId, options) => {
         if (options?.workstreamId) {
           const { command, args, env, requiredTool, approvedTools, secrets } = workstreamMcp(sessionId, options.workstreamId);
@@ -1221,6 +1253,7 @@ async function startApp() {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   };
+  const widgetRules = () => (widgetsEnabled() ? WIDGET_INSTRUCTIONS : '');
   const agentSessions = new AgentSessionManager({
     brainPrompt,
     launch: (sessionId, cwd, events, options) => {
@@ -1231,7 +1264,7 @@ async function startApp() {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)) + widgetRules(),
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
@@ -1255,7 +1288,7 @@ async function startApp() {
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
           memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id), objective: workstreamService.objectives?.promptLines(ws.id) ?? [],
-        });
+        }) + widgetRules();
       },
       subAgentModelGuidance: (workstreamId: string) => agentModels.guidance(workstreamId),
       workstreamTurnNote: (workstreamId: string) => workstreamService.objectives?.personTurnNote(workstreamId) ?? '',
@@ -1264,10 +1297,13 @@ async function startApp() {
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
-    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()),
+    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()) + widgetRules(),
     // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
-    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && memoryEnabled(),
-    brainInstructions: () => buildMemoryProtocol('direct'),
+    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && (memoryEnabled() || widgetsEnabled()),
+    brainMemory: memoryEnabled,
+    brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules(),
+    turnNote: (sessionId) => widgets.errorNote(sessionId),
+    onSessionRemoved: (sessionId) => { void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error)); },
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
     history: {
       journal: timelineJournal, port: sessionHistory, sessions: directSessionRows,
@@ -1287,7 +1323,15 @@ async function startApp() {
     // Returned so the session's next turn reads memory only after it (bounded).
     onTurnEnded: (sessionId, turn) => (memoryEnabled() ? memoryTurnEnd.end(sessionId, turn) : null),
   });
+  void widgetStore.sweep().catch((error) => console.warn('[widgets] sweep failed:', error));
+  protocol.handle(WIDGET_SCHEME, (request) => widgetFrames.page(request.url));
+  mainPageGone = () => widgetFrames.closeAll();
   agentSessionGeneration = (sessionId) => agentSessions.wakeGeneration(sessionId);
+  rememberDriverModels = (cliId, models) => {
+    if ((AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) {
+      agentSessions.rememberModels(cliId as AgentDriverId, models);
+    }
+  };
   stopPartialSessions = () => agentSessions.dispose();
   // A conversation's turn on a memory may be writing it: an outside change made since waits for its end.
   memoryTurnSince = (key) => {
@@ -1534,6 +1578,7 @@ async function startApp() {
   const codexCatalog = createCodexCatalog();
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
+  let piModelsProbe: Promise<CodexModelOption[]> | null = null;
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
@@ -1559,8 +1604,21 @@ async function startApp() {
         };
       }),
       models: async (provider) => {
-        // Codex lists its models without a conversation; the other CLIs' lists are the ones their last conversation reported.
-        if (provider === 'codex') await codexCatalog.listModels().then((models) => agentSessions.rememberModels('codex', models)).catch(() => {});
+        // Codex lists its models without a conversation; Pi probes offline before any session has reported its list.
+        if (provider === 'codex') {
+          await codexCatalog.listModels().then((models) => agentSessions.rememberModels('codex', models)).catch(() => {});
+        } else if (provider === 'pi' && agentSessions.providerModelList('pi').length === 0 && localTools.get('pi').launch !== null) {
+          piModelsProbe ??= probePiModels({
+            cwd: app.getPath('home'),
+            env: safeCliEnvOverlay(getCliEnv('pi')),
+          }).then((probed) => {
+            if (probed.length > 0 && agentSessions.providerModelList('pi').length === 0) {
+              agentSessions.rememberModels('pi', probed);
+            }
+            return probed;
+          }).catch(() => []).finally(() => { piModelsProbe = null; });
+          await piModelsProbe;
+        }
         const models = agentSessions.providerModelList(provider);
         const catalog = (WORKER_LAUNCH_OPTION_CATALOG as Partial<Record<string, { seedModels: readonly string[] }>>)[provider];
         return { models, suggestions: models.length ? [] : [...(catalog?.seedModels ?? [])], efforts: effortLevels(provider, null, []) };
@@ -1796,6 +1854,11 @@ async function startApp() {
       agentId: r.agentId, target: r.target, reason: r.reason, createdAt: r.createdAt })),
     resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),
   });
+  const disposeWidgets = registerWidgetsIpc({
+    isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+    enabled: widgetsEnabled, store: widgetStore, frames: widgetFrames,
+    shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
+  });
   const stopReceiptRetention = deliveryLedger.startRetention();
   const swarmIdleSweep = setInterval(() => {
     void swarmService.stopIdleMembers(15 * 60_000).catch((error) => console.warn('[swarm] idle sweep failed:', error));
@@ -1821,6 +1884,8 @@ async function startApp() {
     stopReceiptRetention();
     disposeSearch();
     disposeProfileBackup();
+    disposeWidgets();
+    widgetFrames.closeAll();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();
     clearInterval(memoryTidyTimer);
@@ -1856,7 +1921,7 @@ async function startApp() {
       shutdownPhases.enter('settle-pending-writes');
       const writes = await Promise.allSettled([
         workspace.waitForPendingWrite(), settingsSettled(), memoryProjects.settled(), setupStopped,
-        memoryJournal.settled(), memorySalvage.settled(),
+        memoryJournal.settled(), memorySalvage.settled(), widgetStore.settled(),
       ]);
       for (const result of writes) if (result.status === 'rejected') shutdownErrors.push(result.reason);
       shutdownPhases.enter('settle-memory-history');

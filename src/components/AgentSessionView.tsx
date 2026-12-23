@@ -61,6 +61,7 @@ import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import { SessionTurnList } from './agent-session/SessionTurnList';
 import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
+import { WidgetDialog } from './widgets/WidgetDialog';
 import {
   SessionDisclosureContext,
   SessionReplyRevealsContext,
@@ -188,16 +189,18 @@ export function AgentSessionView({
   );
   const replyReveals = useSessionReplyReveals(rowKeys, loadedIds, !loading && timeline !== null);
 
+  const sendMessage = useStableCallback((text: string) => send(text));
   const session = useMemo(() => ({
     cwd, appearance, onNotify, fileLinkExistence,
     scrollElementToTop: scroll.scrollElementToTop,
     ...(sessionId ? {
+      sessionId,
       resolveApproval: async (requestId: string, allow: boolean, reason?: string) =>
         (await window.vibeMeet?.agentSessions?.respond({ id: sessionId, requestId, allow, ...(reason ? { reason } : {}) }))
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
-    ...(canEdit ? { editMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage]);
+    ...(canEdit ? { editMessage, sendMessage } : {}),
+  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, sendMessage]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -453,6 +456,9 @@ export function AgentSessionView({
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const closeHistory = useCallback(() => setHistoryOpen(false), []);
+  const [widgetsOpen, setWidgetsOpen] = useState(false);
+  const openWidgets = useCallback(() => setWidgetsOpen(true), []);
+  const closeWidgets = useCallback(() => setWidgetsOpen(false), []);
 
   // The header names the model the way the composer's picker does, once the catalog is loaded.
   const headerModelId = info?.model ?? null;
@@ -640,6 +646,7 @@ export function AgentSessionView({
       onRefreshUsageLimits: refreshUsageLimits,
       onCloseUsageLimits: closeUsageLimits,
       onOpenHistory: openHistory,
+      ...(window.vibeMeet?.widgets ? { onOpenWidgets: openWidgets } : {}),
       onRename: rename,
       ...(canSwarm ? { onSwarmCommand: runSwarmCommand } : {}),
       onGoalCommand: runGoalCommand,
@@ -649,7 +656,7 @@ export function AgentSessionView({
   }, [
     direct, sessionId, info, caps, canHistory, title, hasThreadTurns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
-    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, rename,
+    openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, openWidgets, rename,
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,
   ]);
 
@@ -829,6 +836,8 @@ export function AgentSessionView({
             <ChevronDown size={16} strokeWidth={1.75} />
           </button>
         )}
+
+        {sessionId && widgetsOpen && <WidgetDialog sessionId={sessionId} onClose={closeWidgets} />}
 
         <div className="asv-dock" ref={dockRef}>
           {direct && sessionId && info?.swarmId && info.status !== 'closed' && (

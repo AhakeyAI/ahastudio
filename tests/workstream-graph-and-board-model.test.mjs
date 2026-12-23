@@ -732,7 +732,7 @@ test('W3b handoffChoices: other installed CLIs only, refused with a Chinese reas
 });
 
 test('paused sub-agents: tier, actions, and what pausing the objective covers', () => {
-  const pause = (by) => ({ paused: { at, by } });
+  const pause = (by) => ({ pausedByPerson: true, ...(by === 'objective' ? { pausedWithObjective: true } : {}) });
   const agents = [
     makeAgent('orch', 'orchestrator', { role: 'orchestrator', status: 'running' }),
     makeAgent('run', 'run', { status: 'running' }),
@@ -751,10 +751,7 @@ test('paused sub-agents: tier, actions, and what pausing the objective covers', 
   assert.deepEqual(actions('run'), [true, false, true]);
   assert.deepEqual(actions('mine'), [false, true, false]);
   assert.deepEqual(actions('orch'), [false, false, false]);
-  const buttons = (id, hasText, extra = {}) => Object.entries(m.agentComposerButtons({ ...agents.find((agent) => agent.id === id), ...extra }, hasText)).filter(([, shown]) => shown).map(([name]) => name).join();
-  assert.deepEqual([buttons('run', false), buttons('run', true), buttons('run', false, { status: 'idle' })], ['pause', 'pause,send', 'send']);
-  assert.deepEqual([buttons('mine', false), buttons('mine', true), buttons('mine', true, { lastOutcomeUnknown: true })], ['resume', 'send', 'resume']);
-  assert.deepEqual([buttons('member', false), buttons('orch', false), buttons('run', false, { archived: 'computer-kept' })], ['send', 'send', 'send']);
-  assert.match(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: true }), /结果未知/);
-  assert.equal(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: false }), '已暂停 @a，当前回合已停下');
+  assert.equal(m.groupUnifiedMembers([{ ...agents[2], lastOutcomeUnknown: true }], [])[0].entries[0].canResume, false, 'confirmed first');
+  assert.match(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: true }), /确认并继续/);
+  assert.equal(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: false }), '已暂停 @a，当前回合已停下；可以切换模型后再继续');
 });

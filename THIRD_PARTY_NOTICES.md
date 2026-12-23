@@ -100,13 +100,21 @@ Certain ported, adapted, or bundled components retain their original upstream co
 - **Full license text:** See [src/assets/fonts/OFL.txt](./src/assets/fonts/OFL.txt)
 - **Bundled file:** `src/assets/fonts/Geist-Variable.woff2` (copied unchanged via Orca `src/renderer/src/assets/fonts/`)
 
+## 8. Pi Roam html-widgets plugin (`https://github.com/earendil-works/pi`, `apps/roam/plugins/html-widgets/`)
+
+- **License:** MIT License
+- **Copyright:** Copyright (c) 2026 Earendil Inc.
+- **Used in:**
+  - `electron/widgets/` (sandboxed page and CSP, script bridge, state operations, versions, open windows, tool set and guide)
+  - `src/lib/widget-bridge.ts` (frame message validation and state ordering)
+
 ---
 
 ## License Texts
 
-### MIT License (Orca / Microsoft / T3 Code)
+### MIT License (Orca / Microsoft / T3 Code / Pi)
 
-Applies to the Orca, Visual Studio Code, ONNX Runtime Web, Silero VAD, and T3 Code components listed above (with the respective upstream Copyright notices).
+Applies to the Orca, Visual Studio Code, ONNX Runtime Web, Silero VAD, T3 Code, and Pi components listed above (with the respective upstream Copyright notices).
 
 ```text
 MIT License

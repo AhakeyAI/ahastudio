@@ -38,6 +38,7 @@ const HEADLESS_WORKER_CONTROLS: Partial<Record<AgentDriverId, HeadlessWorkerCont
   claude: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
   antigravity: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
   grok: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
+  pi: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
 };
 
 /** A driver's headless Worker controls, or null when its Workers run in a terminal. */

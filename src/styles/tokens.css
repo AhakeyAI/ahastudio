@@ -64,6 +64,14 @@
   --status-info: #1E66F5;
   --status-soft-pct: 12%;
 
+  /* ---- Chart series (Catppuccin Latte), told apart by hue only: never state, never chrome ---- */
+  --chart-1: var(--accent);
+  --chart-2: #179299;
+  --chart-3: #FE640B;
+  --chart-4: #1E66F5;
+  --chart-5: #EA76CB;
+  --chart-6: #DF8E1D;
+
   /* ---- Material: a 1px lit top edge and a translucent floating surface (always paired with --blur-floating) ---- */
   --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.72);
   --bg-floating: color-mix(in srgb, var(--bg-surface) 86%, transparent);
@@ -133,6 +141,12 @@
   --status-danger: #F38BA8;
   --status-info: #89B4FA;
   --status-soft-pct: 16%;
+
+  --chart-2: #94E2D5;
+  --chart-3: #FAB387;
+  --chart-4: #89B4FA;
+  --chart-5: #F5C2E7;
+  --chart-6: #F9E2AF;
 
   --highlight-top: inset 0 1px 0 color-mix(in srgb, var(--seed-fg) 8%, transparent);
   --bg-floating: color-mix(in srgb, var(--bg-surface) 82%, transparent);

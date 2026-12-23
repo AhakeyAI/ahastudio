@@ -12,6 +12,7 @@ import electron from 'electron';
 import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
 import { delay, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
@@ -41,13 +42,13 @@ function captureIpc(t) {
   return { handlers, sent, ctx, invoke };
 }
 
-async function setup(t, { behaviors = {}, host = {} } = {}) {
+async function setup(t, { behaviors = {}, host = {}, extra = {} } = {}) {
   const root = tmpDir(t, 'aha-ws-ipc-');
   const repo = makeRepo(root);
   const timelineListeners = new Set();
   const rt = await makeRuntime(t, {
     root, repo, behaviors,
-    extra: { onAgentTimelinePatch: (change) => { for (const listener of timelineListeners) listener(change); } },
+    extra: { onAgentTimelinePatch: (change) => { for (const listener of timelineListeners) listener(change); }, ...extra },
   });
   const ipc = captureIpc(t);
   const orchestratorMessages = [];
@@ -380,8 +381,33 @@ test('IPC: handoff-agent switches the CLI as the person; payloads are strict and
   assert.equal(after.model, null);
   assert.ok(store.listBoardEvents(ws.id).some((e) => e.from === 'user' && e.summary.includes('热接力：codex → claude')));
   await waitFor(() => wakes.some((w) => w.includes('[human-takeover]') && w.includes('@dev')), { label: 'orchestrator told' });
-  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'pi' });
+  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'opencode' });
   assert.equal(refused.ok, false);
+});
+
+test('IPC: pause, resume and change-agent-model are strict, main-window only, and act as the person', async (t) => {
+  const storage = { readAgentModels: async () => [], saveAgentModels: async () => {} };
+  const rt = await setup(t, { extra: { agentModels: new WorkstreamAgentModels({ storage, global: () => ({}) , models: () => [] }) } });
+  const { invoke, ws, store } = rt;
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'claude', cwd: rt.repo, readOnly: true });
+  const target = { workstreamId: ws.id, agentId: dev.id };
+  const invalid = { ok: false, error: 'Invalid IPC payload' };
+  for (const channel of ['pause-agent', 'resume-agent']) {
+    assert.deepEqual(await invoke(channel, target, 99), { ok: false, error: 'Unauthorized IPC sender' });
+    assert.deepEqual(await invoke(channel, { ...target, role: 'orchestrator' }), invalid);
+  }
+  for (const bad of [{ model: 'opus' }, { model: 1, effort: null }, { model: '', effort: null }, { model: 'opus', effort: null, cliId: 'grok' }]) {
+    assert.deepEqual(await invoke('change-agent-model', { ...target, ...bad }), invalid, JSON.stringify(bad));
+  }
+  assert.equal((await invoke('pause-agent', target)).paused, true);
+  const shown = async () => (await invoke('snapshot', { workstreamId: ws.id })).snapshot.agents.find((agent) => agent.id === dev.id);
+  assert.equal((await shown()).pausedByPerson, true);
+  assert.equal((await invoke('change-agent-model', { ...target, model: '--evil', effort: null })).ok, false);
+  const changed = await invoke('change-agent-model', { ...target, model: 'opus', effort: 'high' });
+  assert.equal(changed.ok, true, JSON.stringify(changed));
+  assert.deepEqual([(await shown()).model, (await shown()).effort, (await shown()).modelPinned], ['opus', 'high', true]);
+  assert.equal((await invoke('resume-agent', target)).resumed, true);
+  assert.equal((await shown()).pausedByPerson, undefined);
 });
 
 test('IPC: Workstream lifecycle channels are strict and act as the person', async (t) => {

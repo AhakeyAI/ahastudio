@@ -173,7 +173,8 @@ test('catalog: tool changes from the host update the menu and rescan, including 
   assert.equal(listCalls, 3);
 });
 test('policy: a new conversation always starts in a tier the driver enforces', () => {
-  assert.equal(catalogMod.resolveLaunchPolicy('pi', null, 'workspace-write'), 'read-only', 'Pi has no workspace-write');
+  assert.equal(catalogMod.resolveLaunchPolicy('pi', null, 'workspace-write'), 'workspace-write');
+  assert.equal(catalogMod.resolveLaunchPolicy('pi', caps(['read-only', 'full-auto']), 'workspace-write'), 'read-only', 'host capabilities without workspace-write clamp to read-only');
   assert.equal(catalogMod.resolveLaunchPolicy('pi', caps(['read-only', 'full-auto']), 'full-auto'), 'full-auto');
   assert.equal(catalogMod.resolveLaunchPolicy('grok', null, 'read-only'), 'workspace-write');
   assert.equal(catalogMod.resolveLaunchPolicy('codex', undefined), 'workspace-write');

@@ -21,7 +21,7 @@ import type {
 } from './agent-session-driver.js';
 import { contextUsageFromSample } from './context-watermark.js';
 import {
-  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote, type WorkerTimelineWidgetNote,
   type WorkerTimelineItem, type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
@@ -246,7 +246,13 @@ export interface AgentSessionManagerDependencies {
   ) => AgentSessionDriver;
   /** Whether a plain conversation gets the project memory tools (MemoryRemember / MemoryForget / MemoryRead). */
   brainMcp?: (sessionId: string) => boolean;
-  /** Standing memory rules for a plain conversation that has `brainMcp` mounted. */
+  /** Whether `brainMcp` carries the memory tools too, not only other optional tools; defaults to true. */
+  brainMemory?: () => boolean;
+  /** A line for the agent ahead of the person's next message, e.g. errors its widgets hit since. */
+  turnNote?: (sessionId: string) => string | null;
+  /** The conversation was closed and removed from the list. */
+  onSessionRemoved?: (sessionId: string) => void;
+  /** Standing rules for a plain conversation that has `brainMcp` mounted. */
   brainInstructions?: (sessionId: string) => string;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
@@ -613,9 +619,10 @@ export class AgentSessionManager {
     if (session.info.status === 'failed') {
       session.info.error = null;
     }
-    // A driver that fixes its tool approvals at launch (Pi) is restarted onto the same
-    // conversation when the tier changes.
+    // A driver that fixes its tool set at launch (Pi read-only) is restarted onto the same
+    // conversation when that launch-time tier changes.
     const relaunch = (info.capabilities.policyNeedsRelaunch && wanted !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver.requiresRelaunchForPermission === undefined && wantedPermission.readOnly !== (session.launchedPolicy === 'read-only')) ||
       session.driver.requiresRelaunchForPermission?.(wantedPermission) === true;
     if (relaunch) {
       const previous = info.policy;
@@ -822,6 +829,16 @@ export class AgentSessionManager {
     if (turn.status !== 'running') this.sessionsChanged();
   }
 
+  /** Shows a widget version in the running turn, else in the last one; one card per widget and turn. */
+  noteWidget(id: string, widget: WorkerTimelineWidgetNote): boolean {
+    const session = this.sessions.get(id);
+    const turn = session?.timeline.activeTurn ?? session?.timeline.snapshot().turns.at(-1);
+    if (!session || !turn) return false;
+    const shown = session.timeline.noticeOnTurn(turn.key, { id: `widget:${turn.key}:${widget.id}`, level: 'info', text: `组件「${widget.name}」第 ${widget.version} 版`, widget });
+    if (turn.status !== 'running') this.sessionsChanged();
+    return shown;
+  }
+
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
   unqueue(id: string, messageId: string): QueuedMessage | null {
     const session = this.sessions.get(id);
@@ -963,6 +980,7 @@ export class AgentSessionManager {
       } catch { /* Never block a turn on memory. */ }
     }
     if (recall) memory += recall.text;
+    if (personTurn) memory += this.deps.turnNote?.(info.id) ?? '';
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
     const occupancy = info.contextUsage?.ratio ?? 0;
     if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
@@ -1538,6 +1556,7 @@ export class AgentSessionManager {
   private needsPermissionRelaunch(session: Session): boolean {
     const { info } = session;
     return (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver?.requiresRelaunchForPermission === undefined && info.permission.readOnly !== (session.launchedPolicy === 'read-only')) ||
       session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
   }
 
@@ -1768,6 +1787,7 @@ export class AgentSessionManager {
       this.recordSession(session, this.now());
     }
     this.sessionsChanged();
+    this.deps.onSessionRemoved?.(id);
   }
 
   /** Stops every session's process but keeps them, so they can be resumed after a restart. */
@@ -1982,7 +2002,7 @@ export class AgentSessionManager {
       session.driver = driver;
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
-      session.launchedBrainMcp = brainMcp;
+      session.launchedBrainMcp = brainMcp && this.deps.brainMemory?.() !== false;
       session.launchedWorkstreamId = workstreamId;
       session.modelGuidance = guidance === null ? undefined : { launched: guidance, told: guidance };
       info.provider = driver.provider;

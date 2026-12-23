@@ -367,6 +367,25 @@ const api = {
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
     },
   },
+  widgets: {
+    list: (opts) => ipcRenderer.invoke('widgets:list', opts),
+    get: (opts) => ipcRenderer.invoke('widgets:get', opts),
+    source: (opts) => ipcRenderer.invoke('widgets:source', opts),
+    create: (opts) => ipcRenderer.invoke('widgets:create', opts),
+    remove: (opts) => ipcRenderer.invoke('widgets:remove', opts),
+    setNetwork: (opts) => ipcRenderer.invoke('widgets:set-network', opts),
+    open: (opts) => ipcRenderer.invoke('widgets:open', opts),
+    update: (opts) => ipcRenderer.invoke('widgets:update', opts),
+    close: (opts) => ipcRenderer.invoke('widgets:close', opts),
+    change: (opts) => ipcRenderer.invoke('widgets:change', opts),
+    error: (opts) => ipcRenderer.invoke('widgets:error', opts),
+    answer: (opts) => ipcRenderer.invoke('widgets:answer', opts),
+    onEvent: (cb) => {
+      const listener = (_, event) => cb(event);
+      ipcRenderer.on('widgets:event', listener);
+      return () => ipcRenderer.removeListener('widgets:event', listener);
+    },
+  },
   memory: {
     overview: (opts) => ipcRenderer.invoke('memory:overview', opts),
     history: (opts) => ipcRenderer.invoke('memory:history', opts),
@@ -407,6 +426,7 @@ const api = {
     interruptAgent: (opts) => ipcRenderer.invoke('workstream:interrupt-agent', opts),
     pauseAgent: (opts) => ipcRenderer.invoke('workstream:pause-agent', opts),
     resumeAgent: (opts) => ipcRenderer.invoke('workstream:resume-agent', opts),
+    changeAgentModel: (opts) => ipcRenderer.invoke('workstream:change-agent-model', opts),
     renameAgent: (opts) => ipcRenderer.invoke('workstream:rename-agent', opts),
     handoffAgent: (opts) => ipcRenderer.invoke('workstream:handoff-agent', opts),
     answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
@@ -498,4 +518,16 @@ const api = {
   },
 };
 
-contextBridge.exposeInMainWorld('vibeMeet', api);
+if (process.isMainFrame) {
+  contextBridge.exposeInMainWorld('vibeMeet', api);
+} else {
+  // Subframes hold agent-written widgets. They never get the bridge, and lose WebRTC before their own scripts run:
+  // no CSP directive covers it, and a nested srcdoc frame would otherwise bring a fresh copy of the constructors.
+  contextBridge.executeInMainWorld({
+    func: () => {
+      for (const name of Object.getOwnPropertyNames(globalThis)) {
+        if (/^(webkit)?RTC/.test(name)) delete globalThis[name];
+      }
+    },
+  });
+}

@@ -43,6 +43,8 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; stored only when off). */
   autoMemoryEnabled?: false;
+  /** Agents may show interactive HTML widgets in the person's conversations (default on; stored only when off). */
+  htmlWidgetsEnabled?: false;
   /** Background memory tidy-up: on by default, each night at 03:00 local time. */
   memoryTidyUp?: MemoryTidyUpSettings;
   /** Sub-agent turns (Workstream agents and Swarm members) running at once; 0 = no cap. Stored only when not the default. */
@@ -100,6 +102,7 @@ export function normalizeOrchestrationSettings(
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),
+    ...(raw.htmlWidgetsEnabled === false ? { htmlWidgetsEnabled: false as const } : {}),
     ...(normalizeMemoryTidyUp(raw.memoryTidyUp) ? { memoryTidyUp: normalizeMemoryTidyUp(raw.memoryTidyUp)! } : {}),
     ...(agentModels ? { agentModels } : {}),
     ...(taskKinds ? { taskKinds } : {}),

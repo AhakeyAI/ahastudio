@@ -21,6 +21,7 @@ import {
   Folder,
   Globe,
   Info,
+  LayoutDashboard,
   ListChecks,
   ListTodo,
   PencilLine,
@@ -94,6 +95,7 @@ function WorkGlyph({ name, size = ICON.size }: { name: WorkIconName; size?: numb
     case 'plug': return <Plug {...props} />;
     case 'bot': return <Bot {...props} />;
     case 'list-checks': return <ListChecks {...props} />;
+    case 'layout-dashboard': return <LayoutDashboard {...props} />;
     case 'wrench': return <Wrench {...props} />;
   }
 }

@@ -59,7 +59,8 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   for (const name of ['ReadAgentTranscript', 'WithdrawAskUser', 'RequestAttention', 'ReportObjective']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
-  for (const cli of ['opencode', 'pi', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
+  assert.equal(canServeAsOrchestrator('pi'), true);
+  for (const cli of ['opencode', 'gemini', '', null]) assert.equal(canServeAsOrchestrator(cli), false, String(cli));
 
   const root = tmpDir(t);
   const store = await runtimeStore(t, root);

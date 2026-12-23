@@ -141,6 +141,10 @@ function parseChoice(value: Record<string, unknown>): ParsedChoice {
   if (!(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return { ok: false, error: `未知的 CLI：${cliId}` };
   const badModel = model ? modelIdProblem(model) : null;
   if (badModel) return { ok: false, error: badModel };
+  if (cliId === 'pi' && model) {
+    const slash = model.indexOf('/');
+    if (slash <= 0 || slash === model.length - 1) return { ok: false, error: 'Pi 模型 ID 需写作 provider/model（例如 anthropic/claude-sonnet-4-6）。' };
+  }
   if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) return { ok: false, error: `思考等级无效：${effort.slice(0, 40)}` };
   return { ok: true, cliId: cliId as AgentDriverId, model, effort };
 }

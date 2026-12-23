@@ -50,6 +50,15 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
           />
           <span>自动记忆（默认开启）：会话开始时加载项目的 MEMORY.md（前 200 行）和跨项目偏好；模型可以直接记一条或删一条，无需审批，每次修改都记入右侧「记忆 › 历史」并可一键撤回。你写的规则、偏好、决策和无日期行，模型与定期整理都改不了。关闭后已保存的记忆保留不动</span>
         </label>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            disabled={saving}
+            checked={settings.htmlWidgetsEnabled !== false}
+            onChange={(e) => void onSave({ htmlWidgetsEnabled: e.target.checked })}
+          />
+          <span>交互组件（默认开启）：模型可以在对话里放图表、对比、表单和可点击的界面原型。组件在隔离的框里运行，碰不到你的文件和账号，默认不联网；它要发消息时由你确认。已经打开的对话要重新加载工具后才生效。关闭后已有的组件仍可查看</span>
+        </label>
         <label className="settings-row" htmlFor="max-running-agents">
           <div>
             <h3>同时运行的子 Agent</h3>

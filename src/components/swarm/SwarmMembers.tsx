@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
+import { effortLabel } from '../../lib/composer-tokens';
 import {
   Check,
   ChevronDown,
@@ -29,7 +30,6 @@ import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
   agentPauseNotice,
-  agentResumeNotice,
   AGENT_TIME_RANGES,
   AGENT_TIME_RANGE_LABELS,
   filterEntriesByTimeRange,
@@ -172,7 +172,7 @@ function WorkstreamUnifiedMembers({
         onNotify?.(res.ok ? agentPauseNotice(agent.handle, res) : res.error);
       } else {
         const res = await getWorkstreamTransport().resumeAgent(target);
-        onNotify?.(res.ok ? agentResumeNotice(agent.handle, res.lastOutcomeUnknown) : res.error);
+        onNotify?.(res.ok ? `@${agent.handle} 继续工作` : res.error);
       }
       refreshWs();
     } finally {
@@ -280,7 +280,7 @@ function WorkstreamUnifiedMembers({
         ? (firstPerm ? '等你授权' : agent.lastOutcomeUnknown ? '结果未知，需要你确认' : '等你处理')
         : tier === 'working'
           ? (agent.status === 'pending' ? '排队中' : '运行中')
-          : tier === 'paused' ? (agent.paused?.by === 'objective' ? '已和目标一起暂停' : '已暂停')
+          : tier === 'paused' ? (agent.pausedWithObjective ? '已和目标一起暂停' : '已暂停')
           : '空闲';
     const time = formatCompactRelativeTime(agent.updatedAt, now);
 
@@ -291,7 +291,7 @@ function WorkstreamUnifiedMembers({
           <button
             type="button"
             className="ws-agent-title"
-            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}`}
+            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}${agent.effort ? ` · ${effortLabel(agent.effort)}` : ''}`}
             onClick={(event) => { event.stopPropagation(); openEntry(entry); }}
           >
             {agent.title || `@${agent.handle}`}

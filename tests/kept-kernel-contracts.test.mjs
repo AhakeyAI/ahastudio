@@ -529,7 +529,7 @@ test('headless worker control tables and renderer capability mirror stay in step
       supportsSteer: AGENT_DRIVER_CAPABILITIES[driver].supportsSteer,
     }, `renderer mirror for ${driver}`);
   }
-  for (const driver of ['opencode', 'pi', null, 'unknown']) {
+  for (const driver of ['opencode', null, 'unknown']) {
     assert.equal(caps.headlessWorkerControls(driver), null, String(driver));
   }
 });

@@ -850,7 +850,42 @@ export interface DiagnosticsApi {
   onPersistenceFatal: (cb: (state: PersistenceFatalState) => void) => () => void;
 }
 
+export interface WidgetTheme { dark: boolean; vars: Record<string, string> }
+export interface WidgetRecord {
+  id: string; sessionId: string; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
+  errors: { source: string; text: string; at: number }[];
+}
+export interface WidgetWindow {
+  frame: string; version: number; place: 'inline' | 'dialog'; visible: boolean; width: number; height: number; since: number; value: unknown;
+}
+export type WidgetStateSnapshot = { revision: number; value: Record<string, unknown> };
+export type WidgetEvent =
+  | { kind: 'record'; record: WidgetRecord }
+  | { kind: 'removed'; id: string; sessionId: string }
+  | ({ kind: 'state'; id: string } & WidgetStateSnapshot)
+  | { kind: 'windows'; id: string; windows: WidgetWindow[] }
+  | { kind: 'run'; frame: string; call: string; code: string };
+export type WidgetResult<T = void> = Promise<{ ok: true; value: T } | { ok: false; error: string; detail?: string }>;
+export interface WidgetsApi {
+  list: (opts: { sessionId: string }) => WidgetResult<WidgetRecord[]>;
+  get: (opts: { id: string }) => WidgetResult<WidgetRecord | null>;
+  source: (opts: { id: string; version?: number }) => WidgetResult<string>;
+  create: (opts: { sessionId: string; name: string; html: string }) => WidgetResult<WidgetRecord>;
+  remove: (opts: { id: string }) => WidgetResult;
+  setNetwork: (opts: { id: string; on: boolean }) => WidgetResult;
+  open: (opts: { id: string; version?: number; place: 'inline' | 'dialog'; theme: WidgetTheme }) =>
+    WidgetResult<{ frame: string; url: string; version: number; network: boolean; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
+  update: (opts: { frame: string; visible?: boolean; width?: number; height?: number; ready?: true; value?: string }) => WidgetResult<boolean>;
+  close: (opts: { frame: string }) => WidgetResult;
+  change: (opts: { frame: string; ops: unknown[] }) => WidgetResult<{ revision: number }>;
+  error: (opts: { frame: string; source: string; text: string }) => WidgetResult;
+  answer: (opts: { frame: string; call: string; ok: boolean; json?: string; error?: string }) => WidgetResult<boolean>;
+  onEvent: (cb: (event: WidgetEvent) => void) => () => void;
+}
+
 export interface VibeMeetApi {
+  /** HTML widgets agents show in conversations. */
+  widgets?: WidgetsApi;
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
   memory?: MemoryApi;
   pickCwd: () => Promise<string | null>;
@@ -1459,6 +1494,8 @@ export interface OrchestrationSettings {
   swarmAutoCleanup?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
   autoMemoryEnabled?: false;
+  /** Agents may show interactive HTML widgets (default on; `false` when off). */
+  htmlWidgetsEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
   memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
   /** Sub-agent turns running at once (default 4; 0 = no cap). */
@@ -1484,6 +1521,7 @@ export interface OrchestrationSettingsPatch {
   workstreamAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
+  htmlWidgetsEnabled?: boolean;
   memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
   maxRunningAgents?: number;
   maxRunningAgentsPerCli?: number;
@@ -1576,7 +1614,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] } })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] }; widget?: { id: string; name: string; version: number } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';
@@ -2080,6 +2118,16 @@ export interface WorkstreamAgentView {
   effort?: string | null;
   /** What it may do unasked, under the Orchestrator conversation's ceiling; absent for the Orchestrator itself. */
   tier?: SwarmMemberView['tier'];
+  /** What the live process reports; tells what the CLI's own defaults are. */
+  effectiveModel?: string;
+  effectiveEffort?: string;
+  /** The person paused it: messages queue until they resume it. */
+  pausedByPerson?: boolean;
+  /** Stopped together with the objective, and goes on together with it. */
+  pausedWithObjective?: boolean;
+  /** The person picked its model, so the Orchestrator cannot change it. */
+  modelPinned?: boolean;
+  integrationId?: string | null;
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: 'worktree' | 'inherit' | 'none';
@@ -2091,8 +2139,6 @@ export interface WorkstreamAgentView {
   swarmMemberId: string | null;
   lastOutcomeUnknown: boolean;
   hasOutcomeInspection: boolean;
-  /** The person paused it (`objective`: together with the objective); nothing starts it until they resume it or write to it. */
-  paused?: { at: number; by: 'person' | 'objective' } | null;
   lastError: string | null;
   lastTurnText: string | null;
   turnCount: number;
@@ -2222,6 +2268,13 @@ export interface WorkstreamHandoffInput {
   autoStart?: boolean;
 }
 
+export interface WorkstreamAgentModelInput {
+  workstreamId: string;
+  agentId: string;
+  model: string | null;
+  effort: string | null;
+}
+
 export interface WorkstreamHandoffResult {
   agent: WorkstreamAgentView;
   fromCli: string;
@@ -2265,8 +2318,10 @@ export interface WorkstreamApi {
   ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
-  pauseAgent?: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown: boolean }>;
-  resumeAgent?: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ resumed: boolean; lastOutcomeUnknown: boolean }>;
+  pauseAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown?: boolean; agent: WorkstreamAgentView }>;
+  resumeAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ resumed: boolean; agent: WorkstreamAgentView }>;
+  /** Same CLI only: the conversation stays (another CLI goes through `handoffAgent`). */
+  changeAgentModel: (opts: WorkstreamAgentModelInput) => WorkstreamResult<{ changed: boolean; agent: WorkstreamAgentView }>;
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
