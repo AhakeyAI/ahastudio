@@ -271,7 +271,7 @@ export function registerShellPtyIpc(ctx: IpcContext): {
   };
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();
-    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+    if (win && !win.isDestroyed?.() && !win.webContents?.isDestroyed?.()) {
       win.webContents.send(channel, payload);
     }
   };
