@@ -1,0 +1,90 @@
+/* HTML widgets: the timeline card, the bars only the person answers, and the widget dialog. */
+.aha-widget { min-width: 0; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-surface); box-shadow: var(--shadow-xs); color: var(--ink-primary); font-size: var(--fs-dense); }
+/* No line under the head: the page's own content starts right below the name, on the same left edge (16px). */
+.aha-widget-head { display: flex; align-items: center; gap: 7px; min-height: 40px; padding: 6px 8px 4px 16px; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget-head > svg, .aha-widget-line > svg, .aha-widget-row > svg { flex-shrink: 0; }
+.aha-widget-head .aha-ui-btn[data-size="icon"] { width: 26px; height: 26px; }
+.aha-widget-head .aha-ui-btn[data-size="icon"]:not(:hover, :focus-visible, [data-state="open"]) { color: var(--ink-faint); }
+.aha-widget-head .aha-widget-name { font-size: var(--fs-dense); }
+.aha-widget-name { min-width: 0; overflow: hidden; color: var(--ink-strong); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.aha-widget-versions { display: inline-flex; flex-shrink: 0; align-items: center; margin-left: 2px; white-space: nowrap; }
+.aha-widget-versions .aha-ui-btn[data-size="icon"] { width: 20px; height: 20px; }
+.aha-widget-space { flex: 1; min-width: 0; }
+.aha-widget-dim { flex-shrink: 0; color: var(--ink-muted); font-size: var(--fs-meta); white-space: nowrap; }
+.aha-widget-link { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent-text); font: inherit; font-size: var(--fs-meta); white-space: nowrap; cursor: pointer; }
+.aha-widget-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+.aha-widget-flag { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; padding: 2px 8px; border: 0; border-radius: var(--radius-pill); background: var(--bg-hover-subtle); color: var(--ink-muted); font: inherit; white-space: nowrap; }
+.aha-widget-flag.is-error { background: var(--status-danger-soft); color: var(--status-danger-ink); cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
+.aha-widget-flag.is-error:hover { background: color-mix(in srgb, var(--status-danger) 20%, var(--bg-surface)); }
+
+.aha-widget-stage { display: flex; flex-direction: column; min-width: 0; }
+.aha-widget-frame { display: block; width: 100%; border: 0; background: transparent; }
+iframe.aha-widget-frame { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard) backwards; }
+.aha-widget-note { padding: 12px 16px; color: var(--status-danger-ink); font-size: var(--fs-dense); overflow-wrap: anywhere; }
+
+.aha-widget-bar { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; border-block: 1px solid var(--border-subtle); background: var(--bg-hover-subtle); animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.aha-widget-bar-title { color: var(--ink-strong); font-size: var(--fs-dense); font-weight: 500; }
+.aha-widget-bar-text { color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.6; }
+.aha-widget-bar-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* The one thing only the person may do: its own panel, outside the page above it. */
+.aha-widget-ask { display: flex; flex-direction: column; margin: 0 12px 12px; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-canvas); animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo) backwards; }
+.aha-widget-ask > :is(.aha-widget-fields, .aha-widget-value) { max-height: 220px; padding: 12px; overflow: auto; }
+.aha-widget-ask-foot { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; border-top: 1px solid var(--border-subtle); }
+.aha-widget-ask-foot .aha-widget-bar-text { flex: 1; min-width: 0; }
+.aha-widget-value { margin: 0; color: var(--ink-primary); font: var(--fs-meta)/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.aha-widget-value.is-text { color: var(--ink-strong); font: var(--fs-dense)/1.6 var(--font-sans); }
+.aha-widget-fields { display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); gap: 4px 16px; margin: 0; font-size: var(--fs-dense); line-height: 1.6; }
+.aha-widget-fields > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.aha-widget-fields dt { color: var(--ink-muted); overflow-wrap: anywhere; }
+.aha-widget-fields dd { margin: 0; color: var(--ink-strong); font-weight: 500; font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aha-widget-sent { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.aha-widget-sent-from { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget-sent-from > svg { flex-shrink: 0; }
+
+.aha-widget-errors { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-height: 200px; padding: 12px 16px; overflow: auto; border-block: 1px solid var(--border-subtle); background: color-mix(in srgb, var(--status-danger) 4%, transparent); }
+.aha-widget-errors pre { margin: 0; color: var(--status-danger-ink); font: var(--fs-meta)/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.aha-widget-line { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 2px; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget-line.is-button { border: 0; border-radius: var(--radius-sm); background: none; font-family: inherit; text-align: left; cursor: pointer; transition: color var(--dur-fast) var(--ease-standard); }
+.aha-widget-line.is-button:hover { color: var(--ink-primary); }
+.aha-widget-chevron { transition: transform var(--dur-base) var(--ease-out-expo); }
+.aha-widget-chevron.is-open { transform: rotate(90deg); }
+.aha-widget-older { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+
+.aha-ui-dialog.aha-widget-dialog { width: calc(100vw - 48px); max-width: 1180px; height: calc(100vh - 64px); max-height: none; gap: 12px; }
+/* Centred on the dialog's own close button. */
+.aha-widget-dialog-head { display: flex; align-items: center; gap: 8px; min-width: 0; margin-top: -7px; padding-right: 32px; }
+.aha-widget-dialog-head .aha-ui-dialog-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aha-widget-dialog-body { display: flex; flex: 1; flex-direction: column; min-height: 0; padding-top: 10px; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-surface); }
+.aha-widget-dialog-body[hidden] { display: none; }
+.aha-widget-stage.is-dialog { flex: 1; min-height: 0; }
+.aha-widget-stage.is-dialog .aha-widget-frame { flex: 1; min-height: 0; }
+/* The dialog is a portal, outside the session view that defines what its code blocks draw with. */
+.aha-widget-source {
+  --asv-ink: var(--ink-primary); --asv-ink-strong: var(--ink-strong); --asv-ink-2: var(--ink-muted); --asv-line: var(--border-subtle);
+  --asv-tint: var(--bg-code); --asv-hover: var(--bg-hover); --asv-mono: var(--font-mono);
+  display: flex; flex: 1; min-height: 0;
+}
+.aha-widget-source .asv-code { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.aha-widget-source .asv-code-head { flex-shrink: 0; }
+.aha-widget-source .asv-code pre { flex: 1; height: auto; min-height: 0; overflow: auto; color: var(--ink-primary); }
+
+.aha-widget-empty { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 28px 0 24px; color: var(--ink-muted); font-size: var(--fs-dense); text-align: center; }
+.aha-widget-empty strong { color: var(--ink-strong); font-weight: 500; }
+.aha-widget-empty-icon { display: grid; width: 40px; height: 40px; margin-bottom: 8px; place-items: center; border-radius: var(--radius-menu); background: var(--bg-hover-subtle); box-shadow: var(--highlight-top); }
+.aha-widget-list { display: flex; flex-direction: column; gap: 2px; max-height: 50vh; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.aha-widget-list li { display: flex; align-items: center; gap: 4px; }
+.aha-widget-row { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; padding: 8px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink-muted); font: inherit; font-size: var(--fs-dense); text-align: left; cursor: pointer; }
+.aha-widget-row:hover { background: var(--bg-hover); }
+.aha-widget-row .aha-widget-name { flex: 1; }
+.aha-widget-new { display: flex; flex-direction: column; gap: 12px; }
+.aha-widget-new label { display: flex; flex-direction: column; gap: 6px; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget-new textarea { height: 220px; padding: 8px 10px; resize: vertical; font: var(--fs-meta)/1.6 var(--font-mono); }
+
+.aha-widget-link:focus-visible, .aha-widget-flag:focus-visible, .aha-widget-line.is-button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.aha-widget-row:focus-visible, .aha-widget-ask > :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  .aha-widget-bar, .aha-widget-ask, iframe.aha-widget-frame { animation: none; }
+  .aha-widget-chevron { transition: none; }
+}

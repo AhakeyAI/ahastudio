@@ -27,6 +27,7 @@ type Access = { domain: Domain; write: boolean };
 const appWrites = new Set<keyof AppState>([
   'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
   'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
+  'saveWidget', 'saveWidgetState', 'deleteWidgets',
 ]);
 const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
 const orchestrationWrites = new Set<keyof OrchestrationState>([
@@ -234,6 +235,8 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       initializeMemory: operation('initializeMemory'), saveJournal: operation('saveJournal'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       readAgentModels: operation('readAgentModels'), saveAgentModels: operation('saveAgentModels'),
+      readWidgets: operation('readWidgets'), readWidgetHtml: operation('readWidgetHtml'), readWidgetState: operation('readWidgetState'),
+      saveWidget: operation('saveWidget'), saveWidgetState: operation('saveWidgetState'), deleteWidgets: operation('deleteWidgets'),
       clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),
     };
     const runtimeOperation = <K extends keyof HistoryState>(method: K) => (...args: Parameters<HistoryState[K]>) =>

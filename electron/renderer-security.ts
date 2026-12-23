@@ -24,7 +24,7 @@ export function buildRendererSecurityHeaders(
         `font-src 'self' data: ${devOrigin}`,
         `connect-src 'self' ${devOrigin} ${devWsOrigin}`,
         `worker-src 'self' blob:`,
-        `frame-src blob:`,
+        `frame-src aha-widget:`,
         `object-src 'none'`,
         `base-uri 'self'`,
       ].join('; ')
@@ -39,7 +39,7 @@ export function buildRendererSecurityHeaders(
         `font-src 'self' data:`,
         `connect-src 'self'`,
         `worker-src 'self' blob:`,
-        `frame-src blob:`,
+        `frame-src aha-widget:`,
         `object-src 'none'`,
         `base-uri 'self'`,
       ].join('; ');
