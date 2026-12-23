@@ -115,7 +115,7 @@ function NewConversationBody({
 }: NewConversationModalProps & { request: NewConversationRequest }) {
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
   const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const wsState = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const snapshot = wsState.available ? wsState.snapshot : null;
   const workstreams = snapshot?.workstreams ?? [];
   const readOnly = Boolean(snapshot?.readOnly);

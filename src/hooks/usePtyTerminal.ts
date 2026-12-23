@@ -69,7 +69,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
 
     let lastTheme = terminalSessionStore.getTerminalTheme();
     let lastFontSize = terminalSessionStore.getFontSize();
-    const unsubscribeAppearance = terminalSessionStore.subscribe(() => {
+    const unsubscribeAppearance = terminalSessionStore.subscribeAppearance(() => {
       const nextTheme = terminalSessionStore.getTerminalTheme();
       if (nextTheme !== lastTheme) {
         lastTheme = nextTheme;

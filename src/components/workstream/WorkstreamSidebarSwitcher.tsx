@@ -116,7 +116,7 @@ export function WorkstreamSidebarSwitcher({
   /** Sidebar search text; rows whose title does not match are hidden. */
   query?: string;
 }) {
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const state = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());

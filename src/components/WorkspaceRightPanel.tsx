@@ -233,8 +233,13 @@ export function WorkspaceRightPanel({
   const {
     status: targetStatus, loading: targetLoading, token: targetToken, refresh: refreshTarget,
   } = useGitStatus(gitTarget?.worktreePath || undefined);
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
+  const subscribeWs = useCallback((listener: () => void) => {
+    const offIndex = workstreamClient.subscribeIndex(listener);
+    const offSpace = mode === 'workstream' && workstreamId ? workstreamClient.subscribeSpace(workstreamId, listener) : () => {};
+    return () => { offIndex(); offSpace(); };
+  }, [mode, workstreamId]);
+  const wsState = useSyncExternalStore(subscribeWs, workstreamClient.getSnapshot);
   const [detailTabs, setDetailTabs] = useState<RightDetailTab[]>([]);
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null);
   const [requestedSwarm, setRequestedSwarm] = useState<string | null>(null);
@@ -481,31 +486,35 @@ export function WorkspaceRightPanel({
     [wsState.snapshot],
   );
   const standaloneSwarmId = activeSessionId
-    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && !nestedSwarmIds.has(s.id))?.id ?? null
+    ? swarms.find((s) => s.coordinatorSessionId === activeSessionId && !nestedSwarmIds.has(s.id))?.id ?? null
     : null;
   const coordinatedSwarmId = activeSessionId && wsState.snapshot
-    ? swarmState.swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed' && !nestedSwarmIds.has(s.id))?.id ?? null
+    ? swarms.find((s) => s.coordinatorSessionId === activeSessionId && s.phase !== 'completed' && !nestedSwarmIds.has(s.id))?.id ?? null
     : null;
   const hasStandaloneSwarm = mode === 'project' && Boolean(standaloneSwarmId || (requestedSwarm && !nestedSwarmIds.has(requestedSwarm)));
   const watchedDeliverySwarm = focusedDelivery?.kind === 'swarm' ? focusedDelivery.id : coordinatedSwarmId;
   useEffect(() => (watchedDeliverySwarm && tab === 'worktrees' ? swarmClient.watch(watchedDeliverySwarm) : undefined), [watchedDeliverySwarm, tab]);
+  const subscribeDeliverySwarm = useCallback(
+    (listener: () => void) => (watchedDeliverySwarm ? swarmClient.subscribeSwarm(watchedDeliverySwarm, listener) : () => {}),
+    [watchedDeliverySwarm],
+  );
+  const watchedSwarmDetail = useSyncExternalStore(subscribeDeliverySwarm, () => swarmClient.getDetail(watchedDeliverySwarm));
   const swarmMembers = useMemo(() => {
     const out: Record<string, SwarmMemberView[]> = {};
-    if (watchedDeliverySwarm) {
-      const detail = swarmState.details[watchedDeliverySwarm];
-      if (detail) out[watchedDeliverySwarm] = detail.members;
+    if (watchedDeliverySwarm && watchedSwarmDetail) {
+      out[watchedDeliverySwarm] = watchedSwarmDetail.members;
     }
     return out;
-  }, [watchedDeliverySwarm, swarmState.details]);
+  }, [watchedDeliverySwarm, watchedSwarmDetail]);
   const deliveryScope = useMemo(() => deliveryScopeFor({
     coordinatedSwarmId,
     workstreams: wsState.snapshot?.workstreams ?? [],
     activeWorkstreamId: mode === 'workstream' ? targetWorkstreamId : null,
     agents: wsSpace?.agents ?? wsState.snapshot?.agents ?? [],
-    swarms: swarmState.swarms,
+    swarms,
     swarmMembers,
     focus: focusedDelivery,
-  }), [coordinatedSwarmId, mode, targetWorkstreamId, wsSpace, wsState.snapshot, swarmState.swarms, swarmMembers, focusedDelivery]);
+  }), [coordinatedSwarmId, mode, targetWorkstreamId, wsSpace, wsState.snapshot, swarms, swarmMembers, focusedDelivery]);
 
   // Drop stale per-context overrides (requested Swarm, task detail tab) when the person switches
   // to another conversation or Workstream in the left sidebar.

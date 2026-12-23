@@ -55,7 +55,7 @@ export function StageTabBar({
 }: StageTabBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [query, setQuery] = useState('');
-  useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
+  useSyncExternalStore(terminalSessionStore.subscribeOverview, terminalSessionStore.getOverviewSnapshot);
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   // The catalog is cached app-wide, so the menu opens with the last lists while a rescan runs.
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);

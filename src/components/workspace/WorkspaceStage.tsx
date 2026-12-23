@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { StageWindow } from '../../lib/stage-window-store';
 import {
   effectiveStageSplitDirection,
@@ -7,7 +7,7 @@ import {
   type StageSplitDirection,
   type StageSplitSlot,
 } from '../../lib/stage-split-model';
-import type { PaneLayoutNode, SplitDirection, SplitNodePath } from '../../lib/terminal-pane-tree';
+import { collectLayoutLeafIdsInOrder, type PaneLayoutNode, type SplitDirection, type SplitNodePath } from '../../lib/terminal-pane-tree';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { AgentSessionView } from '../AgentSessionView';
 import { SplitPaneContainer } from '../SplitPaneContainer';
@@ -29,7 +29,6 @@ export interface TerminalStageActions {
 }
 
 const EMPTY_PANES: NonNullable<StageWindow['panes']> = {};
-const PAUSED_SUBSCRIPTION = () => () => {};
 
 const RetainedSessionTab = memo(function RetainedSessionTab({
   win, hidden, interactive, onNotify,
@@ -52,10 +51,15 @@ const RetainedTerminalTab = memo(function RetainedTerminalTab({
   searchOpen: boolean;
   actions: TerminalStageActions;
 }) {
-  // Pane headers show each leaf's OSC state; subscribe here so the workspace re-render can skip this tab.
-  // A hidden tab pauses the subscription: swapping back to the real one on reveal makes React read
-  // the latest snapshot and re-render once, so other terminals' heartbeats never wake hidden tabs.
-  useSyncExternalStore(hidden ? PAUSED_SUBSCRIPTION : terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
+  const node: PaneLayoutNode = win.splitTree ?? { type: 'leaf', id: win.id };
+  const leafIdsKey = collectLayoutLeafIdsInOrder(node).join(',');
+  // Pane headers show each leaf's OSC state; subscribe only to this tab's own leaves so other
+  // terminals never wake it, and pause while hidden.
+  const subscribeOwnLeaves = useCallback(
+    (listener: () => void) => (hidden ? () => {} : terminalSessionStore.subscribeTerminals(leafIdsKey.split(','), listener)),
+    [hidden, leafIdsKey],
+  );
+  useSyncExternalStore(subscribeOwnLeaves, terminalSessionStore.getSnapshot);
   const callbacks = useMemo(() => ({
     onFocusPane: (leafId: string) => actions.focusPane(win.id, leafId),
     onSplitPane: (leafId: string, direction: SplitDirection) => actions.splitPane(win.id, leafId, direction),
@@ -66,7 +70,6 @@ const RetainedTerminalTab = memo(function RetainedTerminalTab({
     onCloseSearch: () => actions.closeSearch(),
     onNotify: (message: string) => actions.notify(message),
   }), [actions, win.id]);
-  const node: PaneLayoutNode = win.splitTree ?? { type: 'leaf', id: win.id };
   return (
     <SplitPaneContainer
       node={node}

@@ -147,7 +147,7 @@ export function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string
     [diff.text],
   );
   const stats = useMemo(() => countDiffStats(rows), [rows]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   return (
     <div className="swarm-diff">
       <div className="swarm-diff-head">
@@ -227,7 +227,7 @@ export function SwarmMemberSessionView({
     reloadKey, view === 'timeline',
   );
 
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
   const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null, composerInset: 12 });
   const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);

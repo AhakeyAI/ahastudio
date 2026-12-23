@@ -9,6 +9,7 @@ export const THEME_TRANSITION_DISABLED_CLASS = 'theme-transition-disabled';
 
 interface AppearanceSource {
   subscribe(listener: () => void): () => void;
+  subscribeAppearance?(listener: () => void): () => void;
   getAppearance(): TerminalAppearance;
 }
 
@@ -45,7 +46,7 @@ export function bindDocumentAppearance(source: AppearanceSource): () => void {
     }
   };
   apply();
-  const offAppearance = source.subscribe(apply);
+  const offAppearance = (source.subscribeAppearance ?? source.subscribe)(apply);
   const offStyle = visualStyleStore.subscribe(apply);
   return () => {
     offAppearance();

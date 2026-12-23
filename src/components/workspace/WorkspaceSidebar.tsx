@@ -193,7 +193,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   };
   const shownArchived = archivedWindows;
   const [dropActive, setDropActive] = useState(false);
-  const workstreams = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const workstreams = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const workstreamsShown = workstreams.available && Boolean(workstreams.snapshot);
   // Orchestrator conversations are the rows of the Workstreams list; never list them again under a project.
   const projectLineage = useMemo(

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { SelectBox } from '../ui';
 import {
   AlertTriangle,
@@ -74,10 +74,10 @@ export function WorkstreamTaskDetailTab({
   onClose: () => void;
   onNotify?: (message: string) => void;
 }) {
-  useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribeSpace = useCallback((listener: () => void) => workstreamClient.subscribeSpace(workstreamId, listener), [workstreamId]);
+  const space = useSyncExternalStore(subscribeSpace, () => workstreamClient.spaceSnapshot(workstreamId));
   useEffect(() => workstreamClient.watchSpace(workstreamId), [workstreamId]);
 
-  const space = workstreamClient.spaceSnapshot(workstreamId);
   const workstream = space?.workstreams.find((w) => w.id === workstreamId) ?? null;
   const task = space?.tasks.find((t) => t.id === taskId) ?? null;
   const agents = space?.agents ?? [];

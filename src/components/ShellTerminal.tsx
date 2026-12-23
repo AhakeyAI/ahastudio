@@ -81,9 +81,15 @@ function PersistentShellTerminal({
   const onCwdChangeRef = useRef(onCwdChange);
   onCwdChangeRef.current = onCwdChange;
 
-  useSyncExternalStore(stageHidden ? PAUSED_SUBSCRIPTION : terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
-  const state = terminalSessionStore.getState(terminalId);
-  const appearance = terminalSessionStore.getAppearance();
+  const subscribeOwnTerminal = useCallback(
+    (listener: () => void) => (stageHidden ? () => {} : terminalSessionStore.subscribeTerminal(terminalId, listener)),
+    [stageHidden, terminalId],
+  );
+  const state = useSyncExternalStore(subscribeOwnTerminal, () => terminalSessionStore.getState(terminalId));
+  const appearance = useSyncExternalStore(
+    stageHidden ? PAUSED_SUBSCRIPTION : terminalSessionStore.subscribeAppearance,
+    terminalSessionStore.getAppearance,
+  );
   const isDark = appearance === 'dark';
 
   // Register visibility before mount/attach so hidden retained tabs receive zero live output IPC.

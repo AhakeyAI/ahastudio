@@ -200,11 +200,16 @@ export function SwarmPanel({
   onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribeWs = useCallback((listener: () => void) => {
+    const offIndex = workstreamClient.subscribeIndex(listener);
+    const offSpace = workstreamId ? workstreamClient.subscribeSpace(workstreamId, listener) : () => {};
+    return () => { offIndex(); offSpace(); };
+  }, [workstreamId]);
+  const wsState = useSyncExternalStore(subscribeWs, workstreamClient.getSnapshot);
 
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
-  const selected = swarmState.swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
+  const selected = swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
   if (selected && !nested.has(selected.id)) {
     return (
       <ConversationSwarmPanel
@@ -279,7 +284,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const [internalTab, setInternalTab] = useState<SwarmPanelTab>('overview');
   const tab = activeTab ?? internalTab;
   const setTab = (next: SwarmPanelTab) => {
@@ -400,12 +405,12 @@ function WorkstreamFusedPanel({
     for (const s of Object.values(activeSpace.swarms ?? {})) byId.set(s.id, s);
     for (const id of activeWorkstream.swarmSessionIds) {
       if (!byId.has(id)) {
-        const hit = swarmState.swarms.find((s) => s.id === id);
+        const hit = swarms.find((s) => s.id === id);
         if (hit) byId.set(hit.id, hit);
       }
     }
     return [...byId.values()];
-  }, [activeWorkstream, activeSpace, swarmState.swarms]);
+  }, [activeWorkstream, activeSpace, swarms]);
 
   const currentNestedSwarm = useMemo<SwarmSummaryView | null>(() => {
     if (nestedSwarms.length === 0) return null;
@@ -427,7 +432,14 @@ function WorkstreamFusedPanel({
 
   const nestedSwarmId = currentNestedSwarm?.id ?? null;
   useEffect(() => (nestedSwarmId ? swarmClient.watch(nestedSwarmId) : undefined), [nestedSwarmId]);
-  const swarmDetail = nestedSwarmId ? swarmState.details[nestedSwarmId] ?? null : null;
+  const subscribeNestedSwarm = useCallback(
+    (listener: () => void) => (nestedSwarmId ? swarmClient.subscribeSwarm(nestedSwarmId, listener) : () => {}),
+    [nestedSwarmId],
+  );
+  const swarmDetail = useSyncExternalStore(
+    subscribeNestedSwarm,
+    () => (nestedSwarmId ? swarmClient.getDetail(nestedSwarmId) ?? null : null),
+  );
 
   const tasks = activeSpace?.tasks ?? [];
   const unreadableTasks = activeSpace?.unreadableTasks ?? [];
@@ -645,18 +657,24 @@ function ConversationSwarmPanel({
   onOpenMember: (swarmId: string, memberId: string) => void;
   onNotify?: (message: string) => void;
 }) {
-  const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
+  const loaded = useSyncExternalStore(swarmClient.subscribeList, () => swarmClient.getSnapshot().loaded);
   const [chosen, setChosen] = useState<string | null>(null);
   const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'settings'>>('overview');
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
-  const current = pickSwarm(state.swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
+  const current = pickSwarm(swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
   const swarmId = current?.id ?? null;
   useEffect(() => (swarmId ? swarmClient.watch(swarmId) : undefined), [swarmId]);
-  const detail = swarmId ? state.details[swarmId] : undefined;
+  const subscribeSwarm = useCallback(
+    (listener: () => void) => (swarmId ? swarmClient.subscribeSwarm(swarmId, listener) : () => {}),
+    [swarmId],
+  );
+  const detail = useSyncExternalStore(subscribeSwarm, () => swarmClient.getDetail(swarmId));
+  const detailError = useSyncExternalStore(subscribeSwarm, () => swarmClient.getError(swarmId));
   const live = Boolean(detail && detail.session.phase !== 'completed');
 
-  if (!state.loaded) return <div className="swarm-panel"><div className="swarm-empty">正在加载 Swarm…</div></div>;
+  if (!loaded) return <div className="swarm-panel"><div className="swarm-empty">正在加载 Swarm…</div></div>;
   if (!current) {
     return (
       <div className="swarm-panel">
@@ -674,7 +692,7 @@ function ConversationSwarmPanel({
     );
   }
   if (!detail) {
-    return <div className="swarm-panel"><div className="swarm-empty">{state.errors[current.id] ?? '正在加载 Swarm…'}</div></div>;
+    return <div className="swarm-panel"><div className="swarm-empty">{detailError ?? '正在加载 Swarm…'}</div></div>;
   }
 
   const team = teamMembers(detail.members);
@@ -690,9 +708,9 @@ function ConversationSwarmPanel({
   return (
     <div className="swarm-panel">
       <PanelSubbar tabs={tabs} active={tab} onSelect={setTab} label="Swarm 视图">
-        {state.swarms.length > 1 && (
+        {swarms.length > 1 && (
           <SwarmSwitcher
-            items={state.swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            items={swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
             currentId={current.id}
             onChoose={setChosen}
             label="切换 Swarm"

@@ -77,8 +77,6 @@ import './agent-session-view.css';
 const DOCK_GAP = 16;
 const NO_QUESTIONS: NonNullable<AgentSessionInfo['pendingQuestions']> = [];
 
-const pausedSubscription = () => () => {};
-
 export function AgentSessionView({
   win,
   onNotify,
@@ -128,7 +126,7 @@ export function AgentSessionView({
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
   const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const sessionId = direct ? win.workerId : undefined;
   const composerRef = useRef<ComposerHandle>(null);
   const editMessage = useCallback((text: string) => composerRef.current?.fill(text), []);
@@ -580,7 +578,10 @@ export function AgentSessionView({
 
   // Session ownership does not depend on snapshot availability.
   const orchestratorOf = info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
-  const subscribeSpace = hidden || !info?.workstreamId ? pausedSubscription : workstreamClient.subscribe;
+  const infoWorkstreamId = info?.workstreamId ?? null;
+  const subscribeSpace = useCallback((listener: () => void) =>
+    hidden || !infoWorkstreamId ? () => {} : workstreamClient.subscribeSpace(infoWorkstreamId, listener),
+  [hidden, infoWorkstreamId]);
   const available = useSyncExternalStore(subscribeSpace, () => workstreamClient.getSnapshot().available);
   const orchestratorSpace = useSyncExternalStore(subscribeSpace, () => workstreamClient.spaceSnapshot(orchestratorOf));
   const scopeWorkstreamId = available ? info?.workstreamId ?? null : null;

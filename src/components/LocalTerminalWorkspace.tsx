@@ -255,12 +255,28 @@ export function LocalTerminalWorkspace({
     clampRightPanelWidth(Number(localStorage.getItem('aha.rightPanel.width')) || 360),
   );
 
-  useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
+  // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
+  const watchedTargets = watchedStageTargets(stageTabs);
+  const watchedSwarmKey = watchedTargets.swarmIds.join(',');
+  const watchedWsKey = watchedTargets.workstreamIds.join(',');
+
+  // Overview subscription covers terminal cwd/phase/exit/error without waking on background OSC titles.
+  useSyncExternalStore(terminalSessionStore.subscribeOverview, terminalSessionStore.getOverviewSnapshot);
   const agents = useAgentStatuses();
   const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
-  const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribeWorkspaceWorkstreams = useCallback((listener: () => void) => {
+    const offIndex = workstreamClient.subscribeIndex(listener);
+    const offSpaces = watchedWsKey ? workstreamClient.subscribeSpaces(watchedWsKey.split(','), listener) : () => {};
+    return () => { offIndex(); offSpaces(); };
+  }, [watchedWsKey]);
+  const workstreamState = useSyncExternalStore(subscribeWorkspaceWorkstreams, workstreamClient.getSnapshot);
   const workstreamSnapshot = workstreamState.snapshot;
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const subscribeWorkspaceSwarms = useCallback((listener: () => void) => {
+    const offList = swarmClient.subscribeList(listener);
+    const offDetails = watchedSwarmKey ? swarmClient.subscribeSwarms(watchedSwarmKey.split(','), listener) : () => {};
+    return () => { offList(); offDetails(); };
+  }, [watchedSwarmKey]);
+  const swarmState = useSyncExternalStore(subscribeWorkspaceSwarms, swarmClient.getSnapshot);
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
   const windows = stage.windows.filter((win) => !win.archived && (win.localCliId || isStagePreviewWindow(win)));
@@ -290,6 +306,12 @@ export function LocalTerminalWorkspace({
   // close confirmation) away from conversations and file / diff previews.
   const activeLeafId = active && isPtyStageWindow(active) ? stage.getActiveLeafId(active) : undefined;
   const activeLeafIds = active && isPtyStageWindow(active) ? stage.getWindowLeafIds(active.id) : [];
+  const pendingCloseLeafId = pendingClosePane?.leafId;
+  const subscribeActiveTerminalLeaves = useCallback(
+    (listener: () => void) => terminalSessionStore.subscribeTerminals([activeLeafId, pendingCloseLeafId], listener),
+    [activeLeafId, pendingCloseLeafId],
+  );
+  useSyncExternalStore(subscribeActiveTerminalLeaves, terminalSessionStore.getSnapshot);
   // The tab the main stage shows (the split's primary pane); null shows the landing.
   const stagePrimaryId = active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null;
   // Visited tabs, for the titlebar ‹ › buttons.
@@ -647,10 +669,6 @@ export function LocalTerminalWorkspace({
     toggleRightPanel(true);
   }), [changeRightTab, toggleRightPanel]);
 
-  // Keep the Swarms / Workstreams behind open sub-agent tabs live while their panels are hidden.
-  const watchedTargets = watchedStageTargets(stageTabs);
-  const watchedSwarmKey = watchedTargets.swarmIds.join(',');
-  const watchedWsKey = watchedTargets.workstreamIds.join(',');
   useEffect(() => {
     const offs = watchedSwarmKey ? watchedSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
     return () => offs.forEach((off) => off());

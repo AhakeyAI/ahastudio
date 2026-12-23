@@ -267,14 +267,15 @@ const activate = (open: () => void) => (event: KeyboardEvent) => {
 /** A `TASK-N` chip with the task's status dot; clicking asks the right panel to show the task. */
 function TaskChip({ taskId }: { taskId: string }) {
   // Resolved in the conversation's own Workstream, never in whichever one the sidebar shows.
-  // Value-compared string snapshot avoids re-rendering when unrelated tasks or workstreams update.
+  // Per-task subscription only fires when this task's status or title actually changes.
   const scope = useContext(WorkstreamScopeContext);
+  const subscribeTask = useMemo(
+    () => (scope ? (listener: () => void) => workstreamClient.subscribeTask(scope, taskId, listener) : noopSubscribe),
+    [scope, taskId],
+  );
   const taskMeta = useSyncExternalStore(
-    workstreamClient.subscribe,
-    () => {
-      const found = workstreamClient.findTask(taskId, scope);
-      return found ? `${found.status}\0${found.title}` : '';
-    },
+    subscribeTask,
+    () => workstreamClient.taskMeta(scope, taskId),
     () => '',
   );
   const sep = taskMeta.indexOf('\0');

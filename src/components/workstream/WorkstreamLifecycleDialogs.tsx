@@ -42,7 +42,7 @@ export function WorkstreamLifecycleDialogs({
   onNotify: (message: string) => void;
   onLeft: (event: WorkstreamLeftEvent) => void;
 }) {
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const state = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const [request, setRequest] = useState<{ kind: WorkstreamLifecycleKind; workstreamId: string } | null>(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);

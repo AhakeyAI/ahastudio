@@ -241,7 +241,7 @@ export function QuickStartView({
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
   const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
   const permissions = useSyncExternalStore(agentPermissionsClient.subscribe, agentPermissionsClient.getSnapshot);
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const wsState = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const draft = useSyncExternalStore(quickStartDraft.subscribe, quickStartDraft.getSnapshot);
   const rootRef = useRef<HTMLDivElement>(null);
   const guard = useRef(createStartGuard());

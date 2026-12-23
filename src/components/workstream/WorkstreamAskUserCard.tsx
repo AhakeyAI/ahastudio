@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, MessageCircleQuestion } from 'lucide-react';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
@@ -26,10 +26,10 @@ const EMPTY_DRAFT: AskDraft = { picked: {}, custom: {} };
  * follow `WorkerNativeQuestionCard`'s visual language.
  */
 export function WorkstreamAskUserCard({ workstreamId, onNotify }: { workstreamId: string; onNotify?: (message: string) => void }) {
-  useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribeSpace = useCallback((listener: () => void) => workstreamClient.subscribeSpace(workstreamId, listener), [workstreamId]);
+  const snapshot = useSyncExternalStore(subscribeSpace, () => workstreamClient.spaceSnapshot(workstreamId));
   // The conversation's own Workstream: switching the sidebar never hides these cards.
   useEffect(() => workstreamClient.watchSpace(workstreamId), [workstreamId]);
-  const snapshot = workstreamClient.spaceSnapshot(workstreamId);
   const cards = useMemo(() => pendingAskCards(snapshot?.askUserQueue ?? []), [snapshot?.askUserQueue]);
   const [index, setIndex] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, AskDraft>>({});

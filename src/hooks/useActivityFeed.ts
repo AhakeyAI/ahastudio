@@ -139,7 +139,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const dismissedKeys = useSyncExternalStore(activityDismissals.subscribe, activityDismissals.getSnapshot);
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const gitState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
   const [timelineRev, setTimelineRev] = useState(0);
   const [marksRev, setMarksRev] = useState(0);
@@ -245,13 +245,13 @@ export function useActivityFeed({ expanded, terminals, projects }: {
         list.push({ scope: { kind: 'workstream', id: ws.id }, ref: { kind: 'workstream', workstreamId: ws.id, title: ws.title }, repoRootPath: repo?.rootPath ?? null });
       }
     } else {
-      for (const swarm of swarmState.swarms) {
+      for (const swarm of swarms) {
         if (swarm.phase === 'completed') continue;
         list.push({ scope: { kind: 'swarm', id: swarm.id }, ref: { kind: 'swarm', swarmId: swarm.id, title: swarm.title, workstreamId: null }, repoRootPath: swarm.repoRootPath || null });
       }
     }
     return list;
-  }, [wsState.available, wsState.snapshot?.workstreams, swarmState.swarms]);
+  }, [wsState.available, wsState.snapshot?.workstreams, swarms]);
   const deliveryKey = deliveryScopes.map((d) => gitScopeKey(d.scope)).join(',');
   useEffect(() => {
     gitDeliveryClient.retain(new Set(deliveryKey ? deliveryKey.split(',') : []));
@@ -274,7 +274,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     }, 1_500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wsRev, swarmState.swarms]);
+  }, [wsRev, swarms]);
   const gitDelivery = useMemo(() => deliveryScopes.flatMap((d) => {
     const snapshot = gitState.entries[gitScopeKey(d.scope)]?.snapshot;
     return snapshot ? [{ scope: d.ref, snapshot, repoRootPath: snapshot.integration?.repoRootPath ?? d.repoRootPath }] : [];
