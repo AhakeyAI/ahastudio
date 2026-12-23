@@ -77,6 +77,8 @@ import './agent-session-view.css';
 const DOCK_GAP = 16;
 const NO_QUESTIONS: NonNullable<AgentSessionInfo['pendingQuestions']> = [];
 
+const pausedSubscription = () => () => {};
+
 export function AgentSessionView({
   win,
   onNotify,
@@ -91,12 +93,15 @@ export function AgentSessionView({
   interactive?: boolean;
 }) {
   const [reloadKey, setReloadKey] = useState(0);
-  const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey);
+  const { timeline: liveTimeline, loading, error } = useWorkerTimeline(win.workerId, reloadKey, hidden);
   // A direct session belongs to the person at the keyboard, not a sub-agent or Swarm member.
   const direct = isStandaloneSession(win.workerId);
+  const subscribeSession = useCallback((listener: () => void) =>
+    !hidden && direct && win.workerId ? agentSessionClient.subscribeSession(win.workerId, listener) : () => {},
+  [hidden, direct, win.workerId]);
   const info = useSyncExternalStore(
-    agentSessionClient.subscribe,
-    () => (direct ? agentSessionClient.getSnapshot().find((entry) => entry.id === win.workerId) : undefined),
+    subscribeSession,
+    () => (direct && win.workerId ? agentSessionClient.getSession(win.workerId) : undefined),
     () => undefined,
   );
   const [nextPolicy, setNextPolicy] = useState<AgentSessionPolicy | null>(null);
@@ -180,7 +185,11 @@ export function AgentSessionView({
   const composerInset = dockHeight + DOCK_GAP;
   const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.at(-1)?.key ?? null, composerInset });
   const { scrollToEnd } = scroll;
-  const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
+  useLayoutEffect(() => (!hidden || !scroll.following) && win.workerId
+    ? timelineSnapshotStore.holdAnchor(win.workerId) : undefined, [hidden, scroll.following, win.workerId]);
+  // Following tabs can rebuild the transcript from the live window. Keep the
+  // composer mounted and preserve the DOM of readers scrolled back into history.
+  const history = useTimelineHistory(hidden && scroll.following ? null : liveTimeline, scroll.scrollerRef);
   const { timeline } = history;
 
   const [replyIndex] = useState(createReplyIndex);
@@ -191,7 +200,7 @@ export function AgentSessionView({
 
   const sendMessage = useStableCallback((text: string) => send(text));
   const session = useMemo(() => ({
-    cwd, appearance, onNotify, fileLinkExistence,
+    cwd, appearance, onNotify, fileLinkExistence, hidden,
     scrollElementToTop: scroll.scrollElementToTop,
     ...(sessionId ? {
       sessionId,
@@ -200,7 +209,7 @@ export function AgentSessionView({
           ?? { ok: false, error: '会话接口不可用' },
     } : {}),
     ...(canEdit ? { editMessage, sendMessage } : {}),
-  }), [cwd, appearance, onNotify, fileLinkExistence, scroll.scrollElementToTop, sessionId, canEdit, editMessage, sendMessage]);
+  }), [cwd, appearance, onNotify, fileLinkExistence, hidden, scroll.scrollElementToTop, sessionId, canEdit, editMessage, sendMessage]);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [steering, setSteering] = useState(false);
@@ -465,14 +474,14 @@ export function AgentSessionView({
   const [modelName, setModelName] = useState<string | null>(null);
   useEffect(() => {
     setModelName(null);
-    if (!direct || !headerModelId || !sessionId) return;
+    if (hidden || !direct || !headerModelId || !sessionId) return;
     let live = true;
     codexCatalogClient.sessionModels(sessionId, info?.provider).then((models) => {
       const match = models.find((entry) => entry.id === headerModelId || entry.model === headerModelId);
       if (live && match) setModelName(match.displayName);
     }, () => {});
     return () => { live = false; };
-  }, [direct, headerModelId, sessionId, info?.provider, info?.status]);
+  }, [hidden, direct, headerModelId, sessionId, info?.provider, info?.status]);
   const modelText = headerModelId
     ? `${modelName ?? headerModelId}${direct && info?.effort ? ` · ${effortLabel(info.effort)}` : ''}`
     : null;
@@ -482,7 +491,7 @@ export function AgentSessionView({
   const loadUsage = useRef<(force: boolean) => Promise<UsageSummary | null>>(async () => null);
   const showsUsageLimits = direct && caps.usageLimits;
   useEffect(() => {
-    if (!showsUsageLimits) return;
+    if (hidden || !showsUsageLimits) return;
     let live = true;
     loadUsage.current = async (force) => {
       const limits = await usageLimitsClient.read(force);
@@ -498,7 +507,7 @@ export function AgentSessionView({
       clearInterval(timer);
       loadUsage.current = async () => null;
     };
-  }, [showsUsageLimits]);
+  }, [hidden, showsUsageLimits]);
   const wasRunning = useRef(running);
   useEffect(() => {
     if (wasRunning.current && !running) void loadUsage.current(true);
@@ -570,13 +579,15 @@ export function AgentSessionView({
   }, [sessionId, onNotify]);
 
   // Session ownership does not depend on snapshot availability.
-  const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const orchestratorOf = info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
-  const scopeWorkstreamId = workstreamState.available ? info?.workstreamId ?? null : null;
-  useEffect(() => (scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [scopeWorkstreamId]);
+  const subscribeSpace = hidden || !info?.workstreamId ? pausedSubscription : workstreamClient.subscribe;
+  const available = useSyncExternalStore(subscribeSpace, () => workstreamClient.getSnapshot().available);
+  const orchestratorSpace = useSyncExternalStore(subscribeSpace, () => workstreamClient.spaceSnapshot(orchestratorOf));
+  const scopeWorkstreamId = available ? info?.workstreamId ?? null : null;
+  useEffect(() => (!hidden && scopeWorkstreamId ? workstreamClient.watchSpace(scopeWorkstreamId) : undefined), [hidden, scopeWorkstreamId]);
   // A nested /teamwork blueprint is confirmed in chat through the existing dock (actions stay gated by the host).
-  const nestedSwarmId = orchestratorOf && !workstreamClient.spaceSnapshot(orchestratorOf)?.readOnly
-    ? activeNestedSwarmId(workstreamClient.spaceSnapshot(orchestratorOf)?.swarms)
+  const nestedSwarmId = orchestratorOf && !orchestratorSpace?.readOnly
+    ? activeNestedSwarmId(orchestratorSpace?.swarms)
     : null;
   const runSwarmCommand = useCallback(async (mode: 'swarm' | 'teamwork', objective: string) => {
     if (!sessionId) return false;
@@ -601,7 +612,6 @@ export function AgentSessionView({
     }
   }, [sessionId, orchestratorOf, onNotify, scrollToEnd]);
   const canSwarm = caps.orchestration && Boolean(orchestratorOf ? window.vibeMeet?.workstream : window.vibeMeet?.swarm);
-  const orchestratorSpace = orchestratorOf ? workstreamClient.spaceSnapshot(orchestratorOf) : null;
   const maintenanceBlock = orchestratorOf ? orchestratorMaintenanceBlock({
     running,
     readOnly: Boolean(orchestratorSpace?.readOnly),
@@ -662,7 +672,7 @@ export function AgentSessionView({
 
   // An Orchestrator's model is its Workstream's coordinator setting, so a pick here is saved there. The pick also
   // stays on the next message until the save is confirmed, in case the person sends before that.
-  const coordinatorModels = useWorkstreamAgentModels(orchestratorOf);
+  const coordinatorModels = useWorkstreamAgentModels(hidden ? null : orchestratorOf);
   const coordinatorSetting = coordinatorModels.view?.effective.coordinator.setting;
   const coordinatorChoice = coordinatorSetting && coordinatorSetting.cliId === info?.provider ? coordinatorSetting : null;
   const toolbarModelId = nextModel ?? coordinatorChoice?.model ?? info?.model ?? null;
@@ -790,7 +800,7 @@ export function AgentSessionView({
                 <button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button>
               </div>
             )}
-            {!loading && !error && !timeline?.turns.length && (
+            {!hidden && !loading && !error && !timeline?.turns.length && (
               info && canEdit && info.status !== 'starting'
                 ? (
                   <SessionEmptyState
@@ -840,13 +850,13 @@ export function AgentSessionView({
         {sessionId && widgetsOpen && <WidgetDialog sessionId={sessionId} onClose={closeWidgets} />}
 
         <div className="asv-dock" ref={dockRef}>
-          {direct && sessionId && info?.swarmId && info.status !== 'closed' && (
+          {!hidden && direct && sessionId && info?.swarmId && info.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={info.swarmId} {...(onNotify ? { onNotify } : {})} />
           )}
-          {direct && sessionId && orchestratorOf && nestedSwarmId && info?.status !== 'closed' && (
+          {!hidden && direct && sessionId && orchestratorOf && nestedSwarmId && info?.status !== 'closed' && (
             <SwarmSessionDock sessionId={sessionId} swarmId={nestedSwarmId} {...(onNotify ? { onNotify } : {})} />
           )}
-          {direct && orchestratorOf && info?.status !== 'closed' && (
+          {!hidden && direct && orchestratorOf && info?.status !== 'closed' && (
             <WorkstreamAskUserCard workstreamId={orchestratorOf} {...(onNotify ? { onNotify } : {})} />
           )}
           {direct && handoff && (

@@ -369,3 +369,17 @@ test('every preload invoke/send channel is registered by the main process with t
   const fabricated = registrationDiff(fabricatedUsed, registered);
   assert.ok(fabricated.missing.includes('nope:missing'));
 });
+
+test('split viewers share one watch until the last release and ignore duplicate cleanup', () => {
+  const { api, invocations } = loadPreload();
+  const first = api.agentSessions.watchTimeline('swarm:member');
+  const second = api.agentSessions.watchTimeline('swarm:member');
+  first();
+  first();
+  assert.equal(invocations.length, 1);
+  second();
+  assert.deepEqual(invocations, [
+    ['agent-sessions:watch-timeline', { id: 'swarm:member', visible: true }],
+    ['agent-sessions:watch-timeline', { id: 'swarm:member', visible: false }],
+  ]);
+});

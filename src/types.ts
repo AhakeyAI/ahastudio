@@ -628,11 +628,18 @@ export type AgentTurnAttachment =
   | { type: 'localImage'; path: string; name?: string }
   | { type: 'file'; path: string; name?: string };
 
+export interface AgentSessionChange {
+  revision: number;
+  upsert: AgentSessionInfo[];
+  removed: string[];
+  detailOnly?: boolean;
+}
+
 export interface AgentSessionsApi {
   runtime?: (opts: { id?: string; probe?: boolean }) => AgentSessionResult<{ report: import('../electron/orchestration/codex-runtime-types').CodexRuntimeReport }>;
   revealRuntimeConfig?: () => AgentSessionResult;
   reloadTools?: (opts: { id: string }) => AgentSessionResult;
-  list: () => AgentSessionResult<{ sessions: AgentSessionInfo[] }>;
+  list: () => AgentSessionResult<{ sessions: AgentSessionInfo[]; revision?: number }>;
   create: (opts: {
     cwd?: string; provider?: AgentDriverId; policy: AgentSessionPolicy; permission?: AgentPermissionState;
     model?: string | null; effort?: string | null; network?: boolean;
@@ -704,8 +711,11 @@ export interface AgentSessionsApi {
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
   openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
-  onChanged: (cb: (sessions: AgentSessionInfo[]) => void) => () => void;
+  onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;
   /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */
+  watchTimeline?: (id: string) => () => void;
+  activity?: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  onActivity?: (cb: (timeline: WorkerTimelineSnapshot) => void) => () => void;
   onTimelinePatch?: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
@@ -1587,7 +1597,7 @@ export type WorkerTimelineItem =
       exitCode: number | null;
       durationMs: number | null;
     })
-  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[] })
+  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; activityFileCount?: number })
   | (WorkerTimelineItemBase & {
       kind: 'tool_call';
       status: WorkerTimelineItemStatus;

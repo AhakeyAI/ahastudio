@@ -74,6 +74,7 @@ export interface WorkerTimelineFileChangeItem extends ItemBase {
   kind: 'file_change';
   status: WorkerTimelineItemStatus;
   files: WorkerTimelineFileChange[];
+  activityFileCount?: number;
 }
 
 export interface WorkerTimelineToolCallItem extends ItemBase {
@@ -258,6 +259,7 @@ export const TIMELINE_LIMITS = {
   args: 4 * 1024,
   prompt: 16 * 1024,
   liveBytes: 2 * 1024 * 1024,
+  retainedBytes: 4 * 1024 * 1024,
   archiveBytes: 256 * 1024,
   maxTurns: 200,
   maxItemsPerTurn: 2_000,
@@ -573,6 +575,7 @@ export class WorkerTimeline {
   private readonly turnOrdinals = new Map<string, number>();
   private readonly turnIdentities = new Map<string, { cliId: string; threadId: string }>();
   private readonly itemOrdinals = new Map<string, { next: number; byId: Map<string, number> }>();
+  private readonly retainedSizes = new WeakMap<WorkerTimelineTurn, number>();
   private nextTurnOrdinal = 0;
   private generation = 0;
   private noticeSeq = 0;
@@ -603,6 +606,7 @@ export class WorkerTimeline {
         this.history.turn(turn, meta);
         for (const item of turn.items) this.history.item(turn, item, this.itemOrdinal(turn.key, item.id), meta);
       }
+      this.releaseOlderTurns();
     }
   }
 
@@ -656,7 +660,38 @@ export class WorkerTimeline {
     }
     if (more) this.header.olderHistory = true;
     else delete this.header.olderHistory;
+    this.releaseOlderTurns();
     this.changed(null, null);
+  }
+
+  // Only the durable journal owns the full history. Estimate string storage once per
+  // settled turn, never re-encode logs on each fragment. Keep the latest pair for
+  // late receipts and the activity center. Never discard a pending decision.
+  private releaseOlderTurns(): void {
+    if (!this.history || this.turns.length <= 2) return;
+    let bytes = 0;
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const turn = this.turns[i]!;
+      let size = this.retainedSizes.get(turn);
+      if (size === undefined) {
+        let chars = turn.prompt.length + (turn.error?.length ?? 0);
+        for (const item of turn.items) {
+          for (const value of Object.values(item)) if (typeof value === 'string') chars += value.length;
+          if (item.kind === 'file_change') for (const file of item.files) chars += file.diff.length + file.path.length;
+        }
+        size = chars * 2;
+        if (turn.status !== 'running') this.retainedSizes.set(turn, size);
+      }
+      bytes += size;
+      if (bytes <= TIMELINE_LIMITS.retainedBytes || i >= this.turns.length - 2) continue;
+      let count = 0;
+      while (count <= i && !this.turns[count]!.items.some(item => item.kind === 'approval' && item.status === 'pending')) count++;
+      if (count) {
+        for (const old of this.turns.splice(0, count)) this.forgetTurn(old);
+        this.header.olderHistory = true;
+      }
+      return;
+    }
   }
 
   private seedItemOrdinals(turn: WorkerTimelineTurn): void {
@@ -764,6 +799,7 @@ export class WorkerTimeline {
       this.forgetTurn(this.turns.shift());
       if (this.history) this.header.olderHistory = true;
     }
+    this.releaseOlderTurns();
     this.changed(turn, null);
     if (this.history && prompt.length > TIMELINE_LIMITS.prompt) {
       this.history.text({ turnKey: turn.key, itemId: '', field: 'prompt', start: 0, offset: 0, chunks: splitChunks(prompt), truncate: true });
@@ -863,6 +899,39 @@ export class WorkerTimeline {
       id: `settlement:${turn.key}:${settlement.settlement}`, kind: 'settlement', ...settlement,
       startedAt: now, completedAt: now,
     });
+  }
+
+  /** Compact read model for activity rows. Never merge it into a detail snapshot. */
+  activity(): WorkerTimelineSnapshot {
+    return { ...this.header, turns: this.turns.slice(-2).map(turn => {
+      const items: WorkerTimelineItem[] = [];
+      let events = 0, assistant = false, current = false;
+      for (let i = turn.items.length - 1; i >= 0; i--) {
+        const item = turn.items[i]!;
+        const event = item.kind === 'command' || item.kind === 'tool_call' || item.kind === 'file_change'
+          || item.kind === 'approval' || (item.kind === 'notice' && item.level === 'error');
+        const reply = item.kind === 'message' && item.role === 'assistant' && (turn.status === 'running' || Boolean(item.text.trim()));
+        const step = reply || item.kind === 'reasoning' || item.kind === 'plan' || (event && item.kind !== 'notice');
+        const pending = item.kind === 'approval' && item.status === 'pending';
+        if (!pending && !(event && events < 8) && !(reply && !assistant) && !(step && !current)) continue;
+        if (event) events++;
+        current ||= step;
+        switch (item.kind) {
+          case 'approval': items.push(pending ? structuredClone(item) : { ...item, input: item.input.slice(0, 80), presentation: undefined, reason: null }); break;
+          case 'command': items.push({ ...item, command: item.command.slice(0, 128), output: '', cwd: null }); break;
+          case 'tool_call': items.push({ ...item, tool: item.tool.slice(0, 128), args: '', output: '', error: null, progress: null }); break;
+          case 'file_change': items.push({ ...item, files: [], activityFileCount: item.files.length }); break;
+          case 'message':
+            assistant = true;
+            items.push({ ...item, text: turn.status === 'running' ? '' : item.text.slice(0, 512) });
+            break;
+          case 'notice': items.push({ ...item, memory: undefined, text: item.text.slice(0, 96) }); break;
+          case 'plan': items.push({ ...item, text: '', explanation: null, steps: [] }); break;
+          case 'reasoning': items.push({ ...item, text: '', summary: '' }); break;
+        }
+      }
+      return { ...turn, items: items.reverse(), attachments: undefined, prompt: turn.prompt.slice(0, 128), error: turn.error?.slice(0, 512) ?? null };
+    }) };
   }
 
   snapshot(maxBytes = TIMELINE_LIMITS.liveBytes): WorkerTimelineSnapshot {
@@ -1108,6 +1177,7 @@ export class WorkerTimeline {
 
   private changed(turn: WorkerTimelineTurn | null, item: WorkerTimelineItem | null, removedItem?: WorkerTimelineItem, append?: CommandAppend): void {
     this.header.seq += 1;
+    if (turn && turn.status !== 'running') this.retainedSizes.delete(turn);
     if (this.history) {
       if (turn) {
         const meta = this.turnMeta(turn.key);
@@ -1198,10 +1268,15 @@ export class WorkerTimelinePatchCoalescer {
     private readonly send: (patch: WorkerTimelinePatch) => void,
     private readonly intervalMs = 40,
     private readonly outputs?: LiveCommandOutputs,
+    private readonly watches?: ReadonlySet<string>,
   ) {}
 
-  push(change: WorkerTimelineChange): void {
-    if (this.disposed) return;
+  /** False when there is no detail viewer. The caller may still publish activity. */
+  push(change: WorkerTimelineChange): boolean {
+    if (this.disposed) return false;
+    if (change.removedItem) this.outputs?.forget(change.removedItem);
+    if (change.item?.kind === 'command' && change.item.status !== 'running') this.outputs?.forget(change.item);
+    if (this.watches && !this.watches.has(change.timeline.workerHandle)) return false;
     let entry = this.pending.get(change.timeline.workerHandle);
     if (!entry) {
       entry = { timeline: change.timeline, turns: new Map() };
@@ -1214,7 +1289,6 @@ export class WorkerTimelinePatchCoalescer {
         entry.turns.set(change.turn.key, turnEntry);
       }
       if (change.removedItem) {
-        this.outputs?.forget(change.removedItem);
         // A pending update must not resurrect an item evicted before this flush.
         turnEntry.items.delete(change.removedItem.id);
         (turnEntry.removed ??= new Set()).add(change.removedItem.id);
@@ -1222,6 +1296,7 @@ export class WorkerTimelinePatchCoalescer {
       if (change.item) turnEntry.items.set(change.item.id, change.item);
     }
     this.timer ??= setTimeout(() => this.flush(), this.intervalMs);
+    return true;
   }
 
   flush(): void {
@@ -1230,6 +1305,7 @@ export class WorkerTimelinePatchCoalescer {
     const batches = [...this.pending.values()];
     this.pending.clear();
     for (const { timeline, turns } of batches) {
+      if (this.watches && !this.watches.has(timeline.workerHandle)) continue;
       const header = timeline.getHeader();
       const firstGeneration = timeline.firstGeneration;
       const retained = [...turns.values()].filter(({ turn }) =>

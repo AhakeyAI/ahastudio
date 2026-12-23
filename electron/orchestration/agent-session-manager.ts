@@ -49,6 +49,13 @@ export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文�
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
 
+export interface AgentSessionChange {
+  revision: number;
+  upsert: AgentSessionInfo[];
+  removed: string[];
+  detailOnly?: boolean;
+}
+
 export interface AgentSessionInfo {
   id: string;
   provider: AgentProvider;
@@ -369,6 +376,8 @@ export class AgentSessionManager {
   private readonly openingTerminal = new Set<string>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
   private readonly timelineListeners = new Set<(change: WorkerTimelineChange) => void>();
+  private revision = 0;
+  private readonly changeListeners = new Set<(change: AgentSessionChange) => void>();
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
   private readonly now: () => number;
   private readonly journal: TimelineJournal | null;
@@ -391,13 +400,41 @@ export class AgentSessionManager {
     return () => this.timelineListeners.delete(listener);
   }
 
+  get sessionRevision(): number { return this.revision; }
+
+  onSessionChange(listener: (change: AgentSessionChange) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
   onSessionsChanged(listener: (sessions: AgentSessionInfo[]) => void): () => void {
     this.sessionListeners.add(listener);
     return () => this.sessionListeners.delete(listener);
   }
 
+  sessionInfo(id: string): AgentSessionInfo | undefined {
+    const session = this.sessions.get(id);
+    return session && structuredClone(session.info);
+  }
+
+  busySessions() {
+    const result = [];
+    for (const { info } of this.sessions.values()) {
+      if (info.status !== 'running' && info.status !== 'starting') continue;
+      result.push({ id: info.id, title: info.title, status: info.status, provider: info.provider });
+    }
+    return result;
+  }
+
   list(): AgentSessionInfo[] {
     return [...this.sessions.values()].map((session) => structuredClone(session.info));
+  }
+
+  async activity(id: string): Promise<WorkerTimelineSnapshot | null> {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    await this.loadHistoryPage(session);
+    return this.sessions.get(id)?.timeline.activity() ?? null;
   }
 
   /** What is loaded now; `timeline()` also reads the newest page of durable history first. */
@@ -477,7 +514,7 @@ export class AgentSessionManager {
     this.refuseWithoutStorage();
     const session = this.track(info);
     session.brainPending = 'first';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     if (this.journal) {
       // A conversation exists only once its record is durable.
       try {
@@ -485,7 +522,7 @@ export class AgentSessionManager {
       } catch (error) {
         this.sessions.delete(info.id);
         this.recordSession(session, this.now());
-        this.notifySessions();
+        this.notifySessions(session);
         throw new Error(`会话记录无法保存：${error instanceof Error ? error.message : String(error)}`);
       }
       if (this.disposing) return structuredClone(info);
@@ -520,7 +557,7 @@ export class AgentSessionManager {
     // The stored thread exists at the provider, so it is rejoined even if no turn replayed.
     session.hasTurns = true;
     session.timeline.setMeta({ alive: false, providerSessionId: input.providerSessionId });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return structuredClone(info);
   }
 
@@ -582,7 +619,7 @@ export class AgentSessionManager {
         session.generation++;
         session.driver = null;
         info.status = 'starting';
-        this.sessionsChanged();
+        this.sessionChanged(session);
         await driver.close();
       }
       await this.connect(session, false);
@@ -591,7 +628,7 @@ export class AgentSessionManager {
         info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
       }
     } else if (this.resumable(session)) {
@@ -609,7 +646,7 @@ export class AgentSessionManager {
         info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: session.info.error ?? 'Session did not resume' };
       }
     }
@@ -632,14 +669,14 @@ export class AgentSessionManager {
       session.generation++;
       session.driver = null;
       info.status = 'starting';
-      this.sessionsChanged();
+      this.sessionChanged(session);
       await driver.close();
       await this.connect(session, true);
       // connect() moved the status on; widen the type narrowed by the assignment above.
       if ((info.status as AgentSessionStatus) !== 'idle') {
         info.policy = previous;
         info.permission = previousPermission;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: info.error ?? 'Session did not restart' };
       }
     }
@@ -695,7 +732,7 @@ export class AgentSessionManager {
       ...(input.hostComposed ? { hostComposed: true } : {}),
       queuedAt: input.submittedAt ?? this.now(),
     });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true, queued: true };
   }
 
@@ -763,10 +800,10 @@ export class AgentSessionManager {
       info.effectivePermission = session.driver?.alive
         ? session.driver.runningPermissionMode?.() ?? previous.effectivePermission
         : null;
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return {
       ok: true, permission: { ...info.permission }, pending,
       effective: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
@@ -784,7 +821,7 @@ export class AgentSessionManager {
     if (!approved) return { ok: false, error: 'Codex 未接受这次批准' };
     session.info.autoReviewDenial = null;
     session.autoReviewEvent = null;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true };
   }
 
@@ -794,7 +831,7 @@ export class AgentSessionManager {
     session.generation++;
     session.driver = null;
     session.info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver?.close();
     await this.connect(session, true);
     const replacement = session.driver as AgentSessionDriver | null;
@@ -826,7 +863,7 @@ export class AgentSessionManager {
       merged.keptOut?.length && `拦下 ${merged.keptOut.length} 条`].filter(Boolean);
     session.timeline.noticeOnTurn(turn.key, { id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
     // A receipt on an ended turn is saved now; a running turn's is saved with the turn.
-    if (turn.status !== 'running') this.sessionsChanged();
+    if (turn.status !== 'running') this.sessionChanged(session);
   }
 
   /** Shows a widget version in the running turn, else in the last one; one card per widget and turn. */
@@ -835,7 +872,7 @@ export class AgentSessionManager {
     const turn = session?.timeline.activeTurn ?? session?.timeline.snapshot().turns.at(-1);
     if (!session || !turn) return false;
     const shown = session.timeline.noticeOnTurn(turn.key, { id: `widget:${turn.key}:${widget.id}`, level: 'info', text: `组件「${widget.name}」第 ${widget.version} 版`, widget });
-    if (turn.status !== 'running') this.sessionsChanged();
+    if (turn.status !== 'running') this.sessionChanged(session);
     return shown;
   }
 
@@ -846,7 +883,7 @@ export class AgentSessionManager {
     if (!session || index < 0) return null;
     const [message] = session.info.queued.splice(index, 1);
     if (!session.info.queued.length) session.info.queuePaused = false;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return message!;
   }
 
@@ -855,7 +892,7 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session) return false;
     session.info.queuePaused = false;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     this.drainQueue(session);
     return true;
   }
@@ -870,11 +907,11 @@ export class AgentSessionManager {
     if (unsaved) {
       info.queuePaused = true;
       info.error = unsaved;
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return false;
     }
     const next = info.queued.shift()!;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     const { id: _id, queuedAt, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
@@ -884,7 +921,7 @@ export class AgentSessionManager {
         info.error = delivery.reason;
       }
       info.queuePaused = true;
-      this.sessionsChanged();
+      this.sessionChanged(session);
     });
     return true;
   }
@@ -939,7 +976,7 @@ export class AgentSessionManager {
       const generation = session.generation;
       session.preparingBrain = controller;
       info.status = 'starting';
-      this.sessionsChanged();
+      this.sessionChanged(session);
       if (ending) await settledWithin(ending, this.deps.turnEndWaitMs ?? TURN_END_WAIT_MS);
       const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
       const prepared = budget && brainPrompt ? await loadBrainPrompt(brainPrompt, {
@@ -957,7 +994,7 @@ export class AgentSessionManager {
           ? PERMISSION_CHANGED_BEFORE_SEND : '已取消发送';
         info.error = reason;
         if (info.queued.length) info.queuePaused = true;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason };
       }
       memory = prepared;
@@ -1017,7 +1054,7 @@ export class AgentSessionManager {
     this.claimAttachments(info.id, begun.key, attachments);
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     const refusal = info.workstreamId && this.deps.flushOrchestration
       ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
     if (this.sessions.get(info.id) !== session || session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) {
@@ -1084,7 +1121,7 @@ export class AgentSessionManager {
         info.status = 'idle';
       }
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     if (delivery.status !== 'accepted') this.coordinatorSettled(session);
     return delivery;
   }
@@ -1114,7 +1151,7 @@ export class AgentSessionManager {
     const previousUsage = info.contextUsage;
     info.contextUsage = null;
     timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact', ...(origin ? { origin } : {}) });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     const refusal = info.workstreamId && this.deps.flushOrchestration
       ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
     if (session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) return { status: 'not_accepted', reason: '会话已停止' };
@@ -1130,7 +1167,7 @@ export class AgentSessionManager {
         info.status = 'idle';
       }
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     if (delivery.status !== 'accepted') this.coordinatorSettled(session);
     return delivery;
   }
@@ -1146,7 +1183,7 @@ export class AgentSessionManager {
     if (delivery.status !== 'accepted' || !driver.setGoal) return delivery;
     session.info.goal = await driver.setGoal({ status: 'active' });
     if (session.goalTurnInterrupted) session.info.goal = await driver.setGoal({ status: 'paused' });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return delivery;
   }
 
@@ -1185,25 +1222,25 @@ export class AgentSessionManager {
       if (action.type === 'show') {
         const goal = await driver.getGoal();
         info.goal = goal;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal, message: goal ? describeGoal(goal) : '当前没有设定目标' };
       }
       if (action.type === 'clear') {
         const cleared = await driver.clearGoal();
         info.goal = null;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal: null, message: cleared ? '已清除会话目标' : '当前没有设定目标' };
       }
       if (action.type === 'pause') {
         const current = await driver.getGoal();
         if (!current) {
           info.goal = null;
-          this.sessionsChanged();
+          this.sessionChanged(session);
           return { ok: true, goal: null, message: '当前没有设定目标' };
         }
         const goal = await driver.setGoal({ status: 'paused' });
         info.goal = goal;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal, message: '已暂停目标推进' };
       }
       if (action.type === 'resume') {
@@ -1212,7 +1249,7 @@ export class AgentSessionManager {
         const current = await driver.getGoal();
         if (!current) {
           info.goal = null;
-          this.sessionsChanged();
+          this.sessionChanged(session);
           return { ok: false, error: '当前没有设定目标' };
         }
         if (info.status === 'running' || driver.busy) {
@@ -1236,7 +1273,7 @@ export class AgentSessionManager {
       // Keep paused until our turn starts so Codex does not race an extra turn.
       info.goal = await driver.setGoal({ objective, status: 'paused' });
       if (!info.title) info.title = objective.split('\n')[0]!.slice(0, 60);
-      this.sessionsChanged();
+      this.sessionChanged(session);
       const delivery = await this.startGoalTurn(
         session,
         `This thread's goal is already set. Do not call create_goal. Start working on it now: ${objective}`,
@@ -1445,7 +1482,7 @@ export class AgentSessionManager {
         session.generation++;
         session.driver = null;
         info.status = 'starting';
-        this.sessionsChanged();
+        this.sessionChanged(session);
         await driver.close(Boolean(target));
         if (target && !await waitForProcessExit(driver)) throw new Error('原协调者进程尚未确认退出，没有切换');
       }
@@ -1476,13 +1513,13 @@ export class AgentSessionManager {
         session.appliedModel = undefined;
         session.switching = false;
       }
-      this.sessionsChanged();
+      this.sessionChanged(session);
       if (!this.drainQueue(session)) this.coordinatorSettled(session);
       return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
     }
     if (session.switching) {
       session.switching = false;
-      this.sessionsChanged();
+      this.sessionChanged(session);
       if (!previous.hasTurns) {
         session.brainPending = 'first';
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
@@ -1565,7 +1602,7 @@ export class AgentSessionManager {
     session.generation++;
     session.driver = null;
     session.info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver?.close();
     await this.connect(session, true);
   }
@@ -1611,19 +1648,19 @@ export class AgentSessionManager {
     }
     const driver = session.driver;
     if (!driver?.alive) {
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return { ok: true };
     }
     session.generation++;
     session.driver = null;
     info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver.close();
     await this.connect(session, true);
     if ((info.status as AgentSessionStatus) === 'idle') return { ok: true };
     const error = info.error ?? '会话没有恢复';
     Object.assign(info, previous);
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: false, error };
   }
 
@@ -1653,20 +1690,20 @@ export class AgentSessionManager {
     info.swarmId = swarmId;
     const driver = session.driver;
     if (!driver?.alive || rebindOnly) {
-      this.sessionsChanged();
+      this.sessionChanged(session);
       if (swarmId && driver?.alive && info.status === 'idle') this.coordinatorSettled(session);
       return { ok: true };
     }
     session.generation++;
     session.driver = null;
     info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver.close();
     await this.connect(session, true);
     if ((info.status as AgentSessionStatus) === 'idle') return { ok: true };
     const error = info.error ?? '会话没有恢复';
     info.swarmId = previous.swarmId;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: false, error };
   }
 
@@ -1684,7 +1721,7 @@ export class AgentSessionManager {
     if (!driver.reloadTools) return { ok: false, error: '当前宿主不支持工具热重载，请正常退出后从历史恢复同一会话' };
     session.toolReloading = true;
     info.status = 'starting'; // Blocks concurrent sends, reloads, and coordinator wakes.
-    this.sessionsChanged();
+    this.sessionChanged(session);
     try {
       await driver.reloadTools();
       return { ok: true };
@@ -1693,7 +1730,7 @@ export class AgentSessionManager {
     } finally {
       session.toolReloading = false;
       if (session.driver === driver && info.status === 'starting' && driver.alive) info.status = 'idle';
-      this.sessionsChanged();
+      this.sessionChanged(session);
     }
   }
 
@@ -1727,7 +1764,7 @@ export class AgentSessionManager {
     if (!name) return { ok: false, error: '标题不能为空' };
     session.info.title = name;
     session.unsyncedName = name;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true, synced: await this.syncName(session) };
   }
 
@@ -1786,7 +1823,7 @@ export class AgentSessionManager {
       session.timeline.flushHistory();
       this.recordSession(session, this.now());
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     this.deps.onSessionRemoved?.(id);
   }
 
@@ -1907,7 +1944,7 @@ export class AgentSessionManager {
     info.error = null;
     if (info.queued.length) info.queuePaused = true;
     session.timeline.setMeta({ alive: false });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     // Neither a closed transport nor a timed-out close is evidence of OS exit. Keep the
     // handoff lock through terminal.open and reject reclaim until the pane has been bound.
     try {
@@ -1924,11 +1961,12 @@ export class AgentSessionManager {
 
   /** Records the terminal pane that took the conversation, so reclaiming can check it exited. */
   bindHandoff(id: string, ptyId: string): boolean {
-    const handoff = this.sessions.get(id)?.info.handoff;
-    if (!handoff || handoff.ptyId) return false;
+    const session = this.sessions.get(id);
+    const handoff = session?.info.handoff;
+    if (!session || !handoff || handoff.ptyId) return false;
     this.openingTerminal.delete(id);
     handoff.ptyId = ptyId;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return true;
   }
 
@@ -1952,7 +1990,7 @@ export class AgentSessionManager {
     session.driver = null;
     session.info.handoff = null;
     session.info.status = 'suspended';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true };
   }
 
@@ -1968,7 +2006,7 @@ export class AgentSessionManager {
     info.error = null;
     // A new process confirms its own state; the last one's must not stand in during the handshake.
     info.effectivePermission = null;
-    if (resume) this.sessionsChanged();
+    if (resume) this.sessionChanged(session);
     const generation = ++session.generation;
     const chosen = this.coordinatorModel(info);
     const model = chosen?.model ?? info.model;
@@ -2057,7 +2095,7 @@ export class AgentSessionManager {
       timeline.setMeta({ alive: false });
       await session.driver?.close();
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     this.coordinatorSettled(session);
   }
 
@@ -2125,7 +2163,7 @@ export class AgentSessionManager {
         const usage = contextUsageFromSample(info.provider, info.model, sample, this.now);
         if (!usage) return;
         info.contextUsage = usage;
-        this.notifySessions();
+        this.notifySessions(session, true);
       },
       onContextCompacted: () => {
         if (!current()) return;
@@ -2135,19 +2173,19 @@ export class AgentSessionManager {
       onGoalChanged: (goal) => {
         if (!current()) return;
         info.goal = goal;
-        this.notifySessions();
+        this.notifySessions(session, true);
       },
       onPermissionStateChanged: (state) => {
         if (!current()) return;
         info.effectivePermission = structuredClone(state);
-        this.notifySessions();
+        this.notifySessions(session);
       },
       onAutoReviewDenied: (_turnKey, denial) => {
         if (!current()) return;
         const { event, ...shown } = denial;
         info.autoReviewDenial = { ...shown, id: `ard_${randomUUID().replace(/-/g, '').slice(0, 12)}`, approvable: Boolean(event) };
         session.autoReviewEvent = event;
-        this.notifySessions();
+        this.notifySessions(session);
       },
       onTurnCompleted: (_turnKey, result) => {
         if (!current()) return;
@@ -2197,7 +2235,7 @@ export class AgentSessionManager {
             console.warn('[agent-session] turn end hook failed:', error);
           }
         }
-        this.sessionsChanged();
+        this.sessionChanged(session);
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
       },
       onRequest: (turnKey, request) => {
@@ -2213,7 +2251,7 @@ export class AgentSessionManager {
           request.signal.addEventListener('abort', onAbort, { once: true });
           if (request.kind === 'question') {
             info.pendingQuestions.push({ requestId, questions: request.questions ?? [] });
-            this.sessionsChanged();
+            this.sessionChanged(session);
             return;
           }
           timeline.upsertApproval({
@@ -2236,7 +2274,7 @@ export class AgentSessionManager {
           if (info.status === 'failed') info.error ??= reason;
         }
         if (info.queued.length) info.queuePaused = true;
-        if (this.sessions.has(info.id)) this.sessionsChanged();
+        if (this.sessions.has(info.id)) this.sessionChanged(session);
       },
     };
   }
@@ -2248,7 +2286,7 @@ export class AgentSessionManager {
     if (pending.onAbort) pending.request.signal.removeEventListener('abort', pending.onAbort);
     if (pending.request.kind === 'question') {
       session.info.pendingQuestions = session.info.pendingQuestions.filter((entry) => entry.requestId !== requestId);
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return;
     }
     session.timeline.upsertApproval({
@@ -2395,13 +2433,25 @@ export class AgentSessionManager {
     if (changed) this.notifySessions();
   }
 
-  private sessionsChanged(): void {
-    if (this.journal && !this.disposing) for (const session of this.sessions.values()) this.recordSession(session);
-    this.notifySessions();
+  private sessionChanged(session: Session): void {
+    // Closing a session has already recorded closedAt. A late driver callback must
+    // never republish its open row.
+    if (this.journal && !this.disposing && this.sessions.get(session.info.id) === session) this.recordSession(session);
+    this.notifySessions(session);
   }
 
-  private notifySessions(): void {
-    const sessions = this.list();
-    for (const listener of this.sessionListeners) listener(sessions);
+  private notifySessions(session?: Session, detailOnly = false): void {
+    const revision = ++this.revision;
+    if (this.changeListeners.size) {
+      const removed = session && !this.sessions.has(session.info.id) ? [session.info.id] : [];
+      // Shared storage failure/recovery affects the whole list.
+      const upsert = !session ? this.list() : removed.length ? [] : [structuredClone(session.info)];
+      const change = { revision, upsert, removed, ...(detailOnly ? { detailOnly: true } : {}) };
+      for (const listener of this.changeListeners) listener(change);
+    }
+    if (this.sessionListeners.size) {
+      const sessions = this.list();
+      for (const listener of this.sessionListeners) listener(sessions);
+    }
   }
 }

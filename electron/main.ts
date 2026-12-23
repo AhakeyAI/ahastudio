@@ -248,6 +248,7 @@ async function offerSoftwareRendering(): Promise<void> {
 
 let mainWindow: BrowserWindow | null = null;
 const liveCommandOutputs = new LiveCommandOutputs();
+const timelineWatches = new Set<string>();
 let windowControls: ReturnType<typeof registerWindowControlsIpc> | null = null;
 const canvasColor = (dark: boolean) => windowControls?.canvasColor(dark) ?? themeBackgroundColor(dark);
 let currentCwd: string | undefined;
@@ -375,7 +376,10 @@ function createWindow(): void {
   win.once('closed', () => mainPageGone());
   installWindowRecovery(win);
   // Reloads and renderer crashes can skip React's close callbacks.
-  win.webContents.on('did-navigate', () => liveCommandOutputs.clear());
+  win.webContents.on('did-navigate', () => {
+    liveCommandOutputs.clear();
+    timelineWatches.clear();
+  });
   mainWindow = win;
   windowControls?.attach(win);
 
@@ -745,7 +749,7 @@ async function startApp() {
   }
 
   const ipcCtx: IpcContext = {
-    liveCommandOutputs,
+    liveCommandOutputs, timelineWatches,
     liveWindow: () => (!installingUpdate && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
     getCurrentCwd: () => currentCwd,
     daemon: {
@@ -1555,7 +1559,7 @@ async function startApp() {
   });
   const workstreamSessionSync = new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id));
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
-  const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
+  const offSwarmCeiling = agentSessions.onSessionChange(({ upsert: sessions }) => {
     workstreamSessionSync.onSessionsChanged(sessions);
     for (const info of sessions) {
       // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
@@ -1970,7 +1974,7 @@ async function startApp() {
   });
 
   const inspectUpdaterBusyWork = () => collectBusyWork({
-    agentSessions: () => agentSessions.list(),
+    agentSessions: () => agentSessions.busySessions(),
     workstreamAgents: () => workstreamStore.listWorkstreams()
       .filter((ws) => ws.status !== 'archived')
       .flatMap((ws) => workstreamStore.listAgents(ws.id)),
@@ -2067,7 +2071,9 @@ async function startApp() {
   });
 
   runtimeProbes.updater = () => appUpdater.getSnapshot();
-  const offUpdaterSessions = agentSessions.onSessionsChanged(() => appUpdater.notifyActivityChanged());
+  const offUpdaterSessions = agentSessions.onSessionChange(({ detailOnly }) => {
+    if (!detailOnly) appUpdater.notifyActivityChanged();
+  });
   const offUpdaterWorkstream = workstreamStore.onChanged(() => appUpdater.notifyActivityChanged());
   const offUpdaterPtyExit = shellPtyCtrl.onPtyExit(() => appUpdater.notifyActivityChanged());
   const onUpdaterSwarmChange = () => appUpdater.notifyActivityChanged();

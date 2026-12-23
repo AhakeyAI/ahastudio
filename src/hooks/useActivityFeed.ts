@@ -136,7 +136,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
   terminals: readonly ActivityTerminalInput[];
   projects: readonly string[];
 }): ActivityFeed {
-  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const dismissedKeys = useSyncExternalStore(activityDismissals.subscribe, activityDismissals.getSnapshot);
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
@@ -176,7 +176,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
       opened.current.delete(id);
     }
     for (const id of want) {
-      if (!opened.current.has(id)) opened.current.set(id, timelineSnapshotStore.open(id));
+      if (!opened.current.has(id)) opened.current.set(id, timelineSnapshotStore.openActivity(id));
     }
   }, [trackedKey]);
   useEffect(() => () => {
@@ -284,7 +284,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     const folders = projectsKey ? projectsKey.split('\n') : [];
     return buildActivityItems({
       sessions,
-      timeline: (id) => timelineSnapshotStore.getState(id).timeline,
+      timeline: (id) => timelineSnapshotStore.getActivity(id),
       terminals: stableTerminals,
       workstreams: loadedWorkstreams,
       index: wsState.snapshot,
@@ -306,7 +306,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
     counts,
     unloadedNeeds: build.unloadedNeeds,
     badge: activityBadge(counts, build.unloadedNeeds),
-    timeline: (id) => timelineSnapshotStore.getState(id).timeline,
+    timeline: (id) => timelineSnapshotStore.getActivity(id),
     terminalHistory: (ptyId) => terminalHistory.get(ptyId) ?? [],
     workstreamAgent: (workstreamId, agentId) => {
       const snapshot = loadedWorkstreams.find((snap) => snap.activeWorkstreamId === workstreamId);
@@ -320,7 +320,7 @@ export function useActivityFeed({ expanded, terminals, projects }: {
       for (const id of trackedKey ? trackedKey.split(',') : []) {
         // Reopening re-reads the timeline; the old hold is released right after.
         const release = opened.current.get(id);
-        opened.current.set(id, timelineSnapshotStore.open(id));
+        opened.current.set(id, timelineSnapshotStore.openActivity(id));
         release?.();
       }
     },

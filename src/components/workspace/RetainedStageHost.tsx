@@ -117,6 +117,8 @@ function RetainedStageSlot({
     // React 18 has no `inert` prop; set the attribute directly.
     el.toggleAttribute('inert', hidden);
     if (hidden) {
+      // Transcript rows released on hide must not be retained by scroll bookmarks.
+      for (const target of scrolls.current.keys()) if (!el.contains(target)) scrolls.current.delete(target);
       if (el.contains(document.activeElement) && document.activeElement instanceof HTMLElement) document.activeElement.blur();
       return;
     }

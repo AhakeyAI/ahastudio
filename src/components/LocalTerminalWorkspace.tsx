@@ -257,7 +257,7 @@ export function LocalTerminalWorkspace({
 
   useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
   const agents = useAgentStatuses();
-  const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const agentSessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const workstreamState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
   const workstreamSnapshot = workstreamState.snapshot;
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);

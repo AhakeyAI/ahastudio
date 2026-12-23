@@ -173,7 +173,7 @@ export function registerAgentSessionsIpc(
   const { catalog } = options;
   const fileSearch = new WorkspaceFileSearch();
   const sessionInfo = (sessionId: string) => {
-    const info = manager.list().find((session) => session.id === sessionId);
+    const info = manager.sessionInfo(sessionId);
     if (!info) throw new Error('会话不存在');
     return info;
   };
@@ -255,7 +255,7 @@ export function registerAgentSessionsIpc(
     },
   });
 
-  secure('list', z.object({}).strict(), () => ({ sessions: manager.list() }), true);
+  secure('list', z.object({}).strict(), () => ({ sessions: manager.list(), revision: manager.sessionRevision }), true);
   secure('drivers', z.object({}).strict(), () => ({ drivers: options.drivers?.list() ?? [] }));
   // Read by the settings window (global defaults) and the Workstream settings tab.
   secure('harnesses', z.object({}).strict(), () => ({ harnesses: options.modelSettings?.harnesses() ?? [] }), true);
@@ -455,6 +455,19 @@ export function registerAgentSessionsIpc(
     await requireCatalog().setThreadArchived(input.threadId, input.archived);
     return {};
   });
+  secure('watch-timeline', z.object({ id: timelineHandle, visible: z.boolean() }).strict(), ({ id, visible }) => {
+    if (visible) {
+      background.delete(id);
+      ctx.timelineWatches?.add(id);
+    } else if (ctx.timelineWatches?.delete(id) && AGENT_SESSION_ID.test(id)) {
+      // Preserve the latest decision state even if the full cache is evicted on hide.
+      void manager.activity(id).then(summary => {
+        if (summary) send('agent-sessions:activity', summary);
+      }).catch(() => {});
+    }
+    return {};
+  });
+  secure('activity', targetSchema, async ({ id }) => ({ timeline: await manager.activity(id) }));
   secure('timeline', targetSchema, async (input) => ({ timeline: await manager.timeline(input.id) }));
   secure('live-output', z.object({
     token: z.string().uuid(), action: z.enum(['read', 'open', 'close']),
@@ -471,19 +484,44 @@ export function registerAgentSessionsIpc(
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
   // Session timeline patches share the Worker timeline shape so one renderer model serves both.
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40, ctx.liveCommandOutputs);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40, ctx.liveCommandOutputs, ctx.timelineWatches);
+  // Hidden conversations only need small activity snapshots. Keep approvals and
+  // terminal transitions immediate, and coalesce progress before copying any data.
+  const background = new Map<string, import('../orchestration/worker-timeline.js').WorkerTimeline>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flushActivity = () => {
+    timer = undefined;
+    for (const timeline of background.values()) send('agent-sessions:activity', timeline.activity());
+    background.clear();
+  };
   const offTimeline = manager.onTimelineChange((change) => {
-    if (ctx.liveWindow()) patches.push(change);
+    if (!ctx.liveWindow() || patches.push(change)) return;
+    const { timeline, turn, item } = change;
+    const id = timeline.workerHandle;
+    if (item?.kind === 'approval' || (turn && turn.status !== 'running' && !item)) {
+      background.delete(id);
+      send('agent-sessions:activity', timeline.activity());
+    } else {
+      background.set(id, timeline);
+      timer ??= setTimeout(flushActivity, 150);
+    }
   });
-  const offSessions = manager.onSessionsChanged((sessions) => {
-    send('agent-sessions:changed', sessions);
+  const offSessions = manager.onSessionChange((change) => {
+    for (const id of change.removed) {
+      background.delete(id);
+      ctx.timelineWatches?.delete(id);
+    }
+    send('agent-sessions:changed', change);
     const settingsWin = getSettingsWindow();
-    if (settingsWin) settingsWin.webContents.send('agent-sessions:changed', sessions);
+    if (settingsWin) settingsWin.webContents.send('agent-sessions:changed', change);
   });
 
   return {
     checkAttachments,
     dispose: () => {
+      if (timer) clearTimeout(timer);
+      background.clear();
+      ctx.timelineWatches?.clear();
       offTimeline();
       offSessions();
       ctx.liveCommandOutputs?.clear();

@@ -795,3 +795,39 @@ test('closing a session via IPC flushes queued attachment claims before running 
   await delay(100);
   assert.equal(existsSync(file), true, 'an attachment claimed right before close keeps its 24h post-release grace period');
 });
+
+test('releasing large settled turns from memory preserves every log across a SQLite restart', async t => {
+  const fx = await fixture(t);
+  const journal = fx.journal();
+  const id = 'memory-test';
+  const timeline = timelineFor(journal, id);
+  const volatile = new WorkerTimeline({ workerHandle: 'volatile', cliId: 'codex', model: null, readOnly: false });
+  // Cover inline output at the boundary and paged text above it.
+  const output = n => String(n).padEnd(n % 2 ? 65537 : 65536, 'x');
+  for (let n = 0; n < 48; n++) {
+    for (const tl of [timeline, volatile]) commandTurn(tl, 'd' + n, output(n), { items: 2, chunk: 16384 });
+  }
+  assert.ok(!timeline.turnByKey('d0#1'));
+  assert.equal(timeline.snapshot().olderHistory, true);
+  assert.ok(volatile.turnByKey('d0#1'));
+  await journal.flush();
+  const history = await fx.reopen();
+  const turns = new Map();
+  const keys = [];
+  for (;;) {
+    const page = await history.historyPage({ sessionId: id, beforeTurn: keys[0] ?? null });
+    assert.ok(page.turns.length);
+    for (const turn of page.turns) turns.set(turn.key, turn);
+    keys.unshift(...page.turns.map(turn => turn.key));
+    if (!page.more) break;
+  }
+  assert.deepEqual(keys, Array.from({ length: 48 }, (_, n) => 'd' + n + '#' + (n + 1)));
+  for (const [n, key] of keys.entries()) {
+    const items = turns.get(key).items;
+    assert.deepEqual(items.map(item => item.id), ['cmd-0', 'cmd-1']);
+    for (const item of items) {
+      const actual = item.fullText?.output ? (await readAll(history, id, key, item.id, 'output')).text : item.output;
+      assert.equal(actual, output(n));
+    }
+  }
+});

@@ -69,7 +69,7 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
   className?: string;
 }) {
   const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
-  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const openThreads = useMemo(
     () => new Set(sessions.flatMap((session) => (session.providerSessionId ? [session.providerSessionId] : []))),
     [sessions],

@@ -117,7 +117,7 @@ export function WorkstreamSidebarSwitcher({
   query?: string;
 }) {
   const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [archivedOpen, setArchivedOpen] = useState(readArchivedOpen);

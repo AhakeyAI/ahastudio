@@ -5,6 +5,7 @@ import type { NativeChatFileLinkExistence } from '../../lib/shared/native-chat/n
 export interface AgentSessionContextValue {
   /** Directory that relative file links and changed-file paths resolve against. */
   cwd: string | null;
+  hidden?: boolean;
   /** Picks the syntax theme for code blocks and diffs. */
   appearance: CodeHighlightAppearance;
   onNotify?: (message: string) => void;

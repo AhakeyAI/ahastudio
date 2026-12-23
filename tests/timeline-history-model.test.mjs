@@ -63,3 +63,14 @@ test('earlier items of a large turn are prepended once and the remaining ordinal
   assert.equal('itemsBefore' in merged.turns[0], false);
   assert.equal(m.addItemsPage(state, 'missing', { turns: [], more: false }), state);
 });
+
+test('item pages are freed only when their parent turns leave the live and paged history', () => {
+  let state = m.addOlderPage(m.EMPTY_TIMELINE_HISTORY, { turns: [turn(1)], more: false }, 'd2#2');
+  for (const n of [1, 2, 3]) {
+    state = m.addItemsPage(state, turn(n).key, { turns: [turn(n, [item('large')])], more: false });
+  }
+  assert.equal(m.reconcileTimelineHistory(state, live([turn(2), turn(3)])), state);
+  state = m.reconcileTimelineHistory(state, live([turn(3)]));
+  assert.deepEqual(Object.keys(state.extras), ['d3#3']);
+  assert.deepEqual(m.reconcileTimelineHistory(state, null).extras, {});
+});

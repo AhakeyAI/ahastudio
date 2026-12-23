@@ -102,7 +102,7 @@ function WorkGlyph({ name, size = ICON.size }: { name: WorkIconName; size?: numb
 
 /** Shared visibility-gated second timer; rows only mount it for work that is still running. */
 export function LiveTimer({ startedAt }: { startedAt: number }) {
-  const now = useSharedNow(1_000, true);
+  const now = useSharedNow(1_000, !useAgentSession().hidden);
   return <span className="asv-row-time">{formatElapsed(startedAt, now)}</span>;
 }
 
@@ -228,7 +228,7 @@ async function readCommand(token: string, action: 'read' | 'open') {
 // Mounted only inside an expanded detail. The initial read fills the preview, then normal
 // full patches take over. A late response can never replace a final or newer full patch.
 function useCommandOutput(output: string, liveOutput?: LiveCommand) {
-  const token = liveOutput?.token;
+  const token = useAgentSession().hidden ? undefined : liveOutput?.token;
   const [initial, setInitial] = useState<{ token: string; text: string | null }>();
   const lastFull = useRef<string | null>(null);
   useEffect(() => {

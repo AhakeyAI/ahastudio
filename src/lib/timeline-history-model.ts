@@ -20,8 +20,15 @@ export const EMPTY_TIMELINE_HISTORY: TimelineHistoryState = { older: [], more: n
 
 /** Drops loaded older pages once the live window moved past them, so no gap is shown. */
 export function reconcileTimelineHistory(state: TimelineHistoryState, live: WorkerTimelineSnapshot | null): TimelineHistoryState {
-  if (state.anchor === null || (live?.turns[0]?.key ?? null) === state.anchor) return state;
-  return { ...EMPTY_TIMELINE_HISTORY, extras: state.extras };
+  const moved = state.anchor !== null && (live?.turns[0]?.key ?? null) !== state.anchor;
+  const next = moved ? { ...EMPTY_TIMELINE_HISTORY, extras: state.extras } : state;
+  const keys = Object.keys(next.extras);
+  if (!keys.length) return next;
+  // Extra pages are only useful while their parent turn can still be displayed.
+  const shown = new Set((live?.turns ?? []).map(turn => turn.key));
+  for (const turn of next.older) shown.add(turn.key);
+  if (keys.every(key => shown.has(key))) return next;
+  return { ...next, extras: Object.fromEntries(Object.entries(next.extras).filter(([key]) => shown.has(key))) };
 }
 
 function withExtras(turn: WorkerTimelineTurn, extra: TimelineHistoryState['extras'][string] | undefined): WorkerTimelineTurn {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { agentSessionClient } from '../lib/agent-session-client';
 import { SelectBox } from './ui';
 import type { CodexRuntimeReport, RuntimeState } from '../../electron/orchestration/codex-runtime-types';
 import type { AgentSessionInfo } from '../types';
@@ -49,17 +50,10 @@ export function CodexRuntimePanel({
         return open[0]?.id ?? '';
       });
     };
-    const load = async () => {
-      try {
-        const res = await api.list();
-        if (res.ok) sync(res.sessions);
-      } catch {
-        // Ignore transient list errors; the user can still inspect the default project folder.
-      }
-    };
-    void load();
-    const offChanged = api.onChanged?.(sync);
-    const onFocus = () => { void load(); };
+    const offChanged = agentSessionClient.subscribe(() => sync(agentSessionClient.getSnapshot()));
+    sync(agentSessionClient.getSnapshot());
+    const onFocus = () => { void agentSessionClient.refresh(); };
+    onFocus();
     window.addEventListener('focus', onFocus);
     return () => {
       alive = false;

@@ -9,6 +9,8 @@ import type { WorkstreamService } from '../workstream/workstream-service.js';
 
 export interface IpcContext {
   liveCommandOutputs?: LiveCommandOutputs;
+  /** Active detail views in the main window. Without a registry, send all (standalone hosts). */
+  timelineWatches?: Set<string>;
   liveWindow: () => BrowserWindow | null;
   getCurrentCwd: () => string | undefined;
   daemon?: DaemonSessionConfig;

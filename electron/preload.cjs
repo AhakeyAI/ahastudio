@@ -1,5 +1,26 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// One host subscription per handle even when the split pane and side panel show
+// the same member. Invoke before requesting the snapshot to close the read/subscribe race.
+const timelineViews = new Map();
+function watchTimeline(id) {
+  const count = timelineViews.get(id) ?? 0;
+  timelineViews.set(id, count + 1);
+  const update = visible => ipcRenderer.invoke('agent-sessions:watch-timeline', { id, visible }).catch(() => {});
+  if (!count) update(true);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = timelineViews.get(id) - 1;
+    if (remaining) timelineViews.set(id, remaining);
+    else {
+      timelineViews.delete(id);
+      update(false);
+    }
+  };
+}
+
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
   pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
@@ -482,6 +503,13 @@ const api = {
     answer: (opts) => ipcRenderer.invoke('agent-sessions:answer', opts),
     close: (opts) => ipcRenderer.invoke('agent-sessions:close', opts),
     timeline: (opts) => ipcRenderer.invoke('agent-sessions:timeline', opts),
+    watchTimeline,
+    activity: (opts) => ipcRenderer.invoke('agent-sessions:activity', opts),
+    onActivity: (cb) => {
+      const listener = (_, summary) => cb(summary);
+      ipcRenderer.on('agent-sessions:activity', listener);
+      return () => ipcRenderer.removeListener('agent-sessions:activity', listener);
+    },
     timelinePage: (opts) => ipcRenderer.invoke('agent-sessions:timeline-page', opts),
     liveOutput: (opts) => ipcRenderer.invoke('agent-sessions:live-output', opts),
     timelineText: (opts) => ipcRenderer.invoke('agent-sessions:timeline-text', opts),

@@ -109,6 +109,41 @@ function turnBytes(turn: WorkerTimelineTurn): number {
   return size;
 }
 
+/** Bound the race between subscribing and obtaining the authoritative snapshot.
+ * If a dropped change is newer than the read, request a fresh base before publishing. */
+export function createTimelineReplay() {
+  let patches: WorkerTimelinePatch[] = [];
+  let size = 0, dropped = -1;
+  return {
+    push(patch: WorkerTimelinePatch) {
+      size += bytes({ ...patch, turns: [] });
+      for (const turn of patch.turns) size += turnBytes(turn);
+      if (patches.length >= 128 || size > 4 * 1024 * 1024) {
+        dropped = Math.max(dropped, patch.seq, ...patches.map(p => p.seq));
+        patches = [];
+        size = 0;
+      } else patches.push(patch);
+    },
+    take(seq: number): WorkerTimelinePatch[] | null {
+      const result = seq >= dropped ? patches : null;
+      patches = [];
+      dropped = -1;
+      size = 0;
+      return result;
+    },
+  };
+}
+
+/** Shares the immutable item/turn size cache with patch trimming. */
+export function timelineBytes(snapshot: WorkerTimelineSnapshot): number {
+  const cached = sizes.get(snapshot);
+  if (cached !== undefined) return cached;
+  const size = bytes({ ...snapshot, turns: [] }) +
+    snapshot.turns.reduce((sum, turn, i) => sum + turnBytes(turn) + (i ? 1 : 0), 0);
+  sizes.set(snapshot, size);
+  return size;
+}
+
 // Mirror the host's prompt cap once under pressure, including subsequent full turn headers.
 // Only the new snapshot is mutable. Live work and the latest result may exceed the soft budget.
 function trimLiveHistory(snapshot: WorkerTimelineSnapshot, budget: number): void {
