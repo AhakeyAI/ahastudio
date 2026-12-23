@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import {
   AlertTriangle,
   Bot,
@@ -90,6 +91,7 @@ type TaskGlyphKind = WorkstreamTaskStatus | 'waiting_on_you';
 
 /** 15px Factory-style status glyphs; `in_progress` keeps the live pulse vs. idle half-ring dual state. */
 export function TaskStatusGlyph({ kind, live = false, size = 15 }: { kind: TaskGlyphKind; live?: boolean; size?: number }) {
+  const pulseRef = useOffscreenAnimationRef<HTMLSpanElement>(kind === 'in_progress' && live);
   const common = { width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true as const };
   if (kind === 'waiting_on_you') {
     return (
@@ -100,7 +102,7 @@ export function TaskStatusGlyph({ kind, live = false, size = 15 }: { kind: TaskG
   }
   if (kind === 'in_progress') {
     return live ? (
-      <span className="ws-glyph is-in_progress is-live" title="进行中 · 代理正在运行">
+      <span ref={pulseRef} className="ws-glyph is-in_progress is-live" title="进行中 · 代理正在运行">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" opacity="0.35" /><circle className="ws-glyph-pulse" cx="8" cy="8" r="3.2" fill="currentColor" /></svg>
       </span>
     ) : (
@@ -141,12 +143,13 @@ function TaskRowGlyph({ task, agents }: { task: WorkstreamTask; agents: readonly
   return <TaskStatusGlyph kind={task.status} live={task.status === 'in_progress' && inProgressIconState(task, agents) === 'running'} />;
 }
 function StartingHero({ names, scoping }: { names: string[]; scoping: boolean }) {
+  const heroArtRef = useOffscreenAnimationRef<SVGSVGElement>(true);
   const shown = names.slice(0, 3);
   while (shown.length < 3) shown.push(['frontend', 'backend', 'verifier'][shown.length]!);
   return (
     <div className="swarm-hero">
       <div className="swarm-hero-stage">
-        <svg className="swarm-hero-art" viewBox="0 0 260 130" aria-hidden="true">
+        <svg ref={heroArtRef} className="swarm-hero-art" viewBox="0 0 260 130" aria-hidden="true">
           {[22, 65, 108].map((y, i) => (
             <path key={y} d={`M64 65 C 120 65, 150 ${y}, 214 ${y}`} className={`swarm-hero-path is-${i}`} />
           ))}

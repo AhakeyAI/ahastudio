@@ -3,6 +3,7 @@
 // Swap-lock pattern ported from Orca src/renderer/src/app-shell/appearance/document-theme.ts (MIT).
 
 import type { TerminalAppearance } from './terminal-appearance';
+import { bindDocumentVisibilityPause } from './offscreen-animation-pause';
 import { applySeedsToDocument, canvasColors, resolveSeeds, visualStyleStore } from './visual-style';
 
 export const THEME_TRANSITION_DISABLED_CLASS = 'theme-transition-disabled';
@@ -48,8 +49,10 @@ export function bindDocumentAppearance(source: AppearanceSource): () => void {
   apply();
   const offAppearance = (source.subscribeAppearance ?? source.subscribe)(apply);
   const offStyle = visualStyleStore.subscribe(apply);
+  const offVisibility = bindDocumentVisibilityPause();
   return () => {
     offAppearance();
     offStyle();
+    offVisibility();
   };
 }

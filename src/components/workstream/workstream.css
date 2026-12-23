@@ -210,6 +210,7 @@ button.ws-msgpill:focus-visible { outline: 2px solid var(--focus-ring); outline-
 .ws-create input, .ws-create textarea { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
 .ws-create :is(input, textarea):focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
 .ws-row-glyph.is-live::after, .ws-live-dot { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.ws-row-glyph.is-live[data-animation-offscreen]::after { animation: none; }
 .ws-badge { transition: background-color var(--dur-base) var(--ease-standard), color var(--dur-base) var(--ease-standard); }
 .ws-badge.is-attention { animation: ws-badge-in var(--dur-panel) var(--ease-spring-soft); }
 @keyframes ws-badge-in { from { opacity: 0; transform: scale(0.6); } }

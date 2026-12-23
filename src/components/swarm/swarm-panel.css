@@ -1472,6 +1472,9 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 /* Posts and state dots. */
 .swarm-post { transition: background-color var(--dur-panel) var(--ease-standard); }
 .ws-pulse-dot, .ws-agent-dot.is-working, .ws-link-chip.is-live::after { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.ws-glyph[data-animation-offscreen] .ws-glyph-pulse,
+.swarm-hero-art[data-animation-offscreen] .swarm-hero-path,
+.ws-agent-dot.is-working[data-animation-offscreen] { animation: none; }
 .swarm-empty, .ws-empty { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard); }
 
 @media (prefers-reduced-motion: reduce) {

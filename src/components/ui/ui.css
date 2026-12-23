@@ -1004,6 +1004,13 @@
   .aha-working-spinner { border-top-color: var(--accent); }
 }
 
+/* Pause every CSS animation when the Electron window is minimized or occluded. */
+:root[data-window-hidden] *,
+:root[data-window-hidden] *::before,
+:root[data-window-hidden] *::after {
+  animation-play-state: paused !important;
+}
+
 /* ------------------------------------------------------------------ Select */
 
 .aha-ui-select {

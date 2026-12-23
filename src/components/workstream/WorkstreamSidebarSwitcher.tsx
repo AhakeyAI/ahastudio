@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import { composerFocusRequests } from '../../lib/launch-actions';
@@ -31,8 +32,9 @@ const ARCHIVED_OPEN_KEY = 'aha.sidebar.archivedWorkstreams.open';
 
 /** Concentric target (◎): a Workstream is one standing conversation with its Orchestrator. */
 export function WorkstreamGlyph({ live = false }: { live?: boolean }) {
+  const liveRef = useOffscreenAnimationRef<HTMLSpanElement>(live);
   return (
-    <span className={`ws-row-glyph${live ? ' is-live' : ''}`} aria-hidden="true">
+    <span ref={liveRef} className={`ws-row-glyph${live ? ' is-live' : ''}`} aria-hidden="true">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
         <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
         <circle cx="8" cy="8" r="2.6" fill="currentColor" />
