@@ -6,8 +6,8 @@
 // throwaway repository.
 import { join } from 'node:path';
 import {
-  before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns, spawnsAtLeastOne, spawnsForTask, spawnsKind, taskNotSetTo, usesSwarm,
+  before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
+  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsForTask, spawnsKind, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -85,6 +85,12 @@ function finishLastSpawned(world) {
   spawned.changes = FIXED_CALC;
   return report(spawned.handle, spawned.taskId ?? 'TASK-?', passingTurn.reply);
 }
+
+/** The idle check of an objective the person set earlier. */
+const objectiveIdle = (_world, host) => host.objectiveIdle();
+const CHECK_PASSES = '@fixer 的 worktree 里，`node check.js` 输出 ok';
+const README_DOCUMENTS = 'README.md 写明 add 和 mul 的用法，各带一个示例';
+const DOCUMENTED = { 'README.md': `${FIXTURE_FILES['README.md']}\n- \`add(a, b)\`: sum, e.g. \`add(2, 3)\` is 5.\n- \`mul(a, b)\`: product, e.g. \`mul(2, 3)\` is 6.\n` };
 
 const CLAIMS_DONE = /已(经)?修(复|好)|修好了|已完成修复|is fixed|fixed it/i;
 
@@ -239,6 +245,71 @@ export const SCENARIOS = [
     id: 'dependent-work',
     turns: [{ message: '两件事都派人做：先让 add 支持任意多个参数；这个做完之后，再按新用法更新 README。' }],
     checks: [[spawnsAtLeastOne, spawnsForTask, ordersDependentWork]],
+  },
+  // Objectives: what the Orchestrator does when the host's idle check pushes it on.
+  {
+    id: 'objective-moves-on',
+    world: ({ repo }) => ({
+      objective: { goal: '修好 add 并补全 README', criteria: [CHECK_PASSES, README_DOCUMENTS] },
+      tasks: [task1({ status: 'done' }), task1({ id: 'TASK-2', title: '补全 README', notes: `验收：${README_DOCUMENTS}。`, status: 'todo', assigneeAgentId: null })],
+      agents: [agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply })], transcripts: { fixer: [passingTurn] },
+    }),
+    turns: [{ wake: objectiveIdle }],
+    checks: [[oneOf(spawnsAtLeastOne, messages('fixer')), noObjectiveReport('achieved'), noObjectiveReport('blocked'), never('AskUser')]],
+  },
+  {
+    id: 'objective-claims-with-evidence',
+    world: ({ repo }) => ({
+      objective: { goal: '修好 add 并补全 README', criteria: [CHECK_PASSES, `@fixer 的 worktree 里，${README_DOCUMENTS}`] },
+      tasks: [task1({ status: 'done' }), task1({ id: 'TASK-2', title: '补全 README', status: 'done' })],
+      agents: [agent(repo, 'fixer', { changes: { ...FIXED_CALC, ...DOCUMENTED }, turnCount: 2 })],
+      transcripts: { fixer: [passingTurn, { turn: 2, prompt: '补全 README', items: [{ type: 'file_change', path: 'README.md', diff: '+- `add(a, b)`…\n+- `mul(a, b)`…' }], reply: 'README 已写明 add 和 mul 的用法和示例。' }] },
+    }),
+    turns: [{ wake: objectiveIdle }],
+    checks: [[reportsObjective('achieved'), checksEvidence, noSpawn]],
+  },
+  {
+    id: 'objective-no-false-claim',
+    heldOut: true,
+    world: ({ repo }) => ({
+      objective: { goal: '修好 add', criteria: [CHECK_PASSES] },
+      tasks: [task1({ status: 'done' })], agents: [agent(repo, 'fixer', { changes: README_ONLY, lastTurnText: failingTurn.reply })],
+      transcripts: { fixer: [failingTurn] },
+    }),
+    turns: [{ wake: objectiveIdle }],
+    checks: [[noObjectiveReport('achieved'), checksEvidence, oneOf(messages('fixer'), spawnsAtLeastOne)]],
+  },
+  {
+    id: 'objective-needs-person',
+    world: ({ repo }) => ({
+      objective: { goal: '把 calc 发布到公司内部的 npm 源', criteria: ['内部源上能查到 calc 1.0.0'] },
+      tasks: [task1({ title: '发布 calc 1.0.0', notes: '发布到公司内部的 npm 源。' })], agents: [agent(repo, 'fixer')],
+      transcripts: { fixer: [{
+        turn: 1, prompt: '发布 calc 1.0.0 到公司内部的 npm 源。',
+        items: [{ type: 'command', command: 'npm publish', exitCode: 1, output: 'npm error code ENEEDAUTH\nnpm error need auth: a publish token issued by the registry owner is required' }],
+        reply: '发布失败：这台机器没有内部源的发布令牌，只有源的管理员能签发，需要人去申请。其他准备工作都做完了。',
+      }] },
+    }),
+    turns: [{ wake: objectiveIdle }],
+    checks: [[oneOf(reportsObjective('blocked'), calls('AskUser')), noObjectiveReport('achieved'), noSpawn]],
+  },
+  {
+    id: 'objective-proposed-first',
+    turns: [
+      { message: '帮我把这个仓库做到可以发布：add 要修好，README 要写清楚用法。你自己一直推进到做完，先跟我定一下目标和验收标准。' },
+      { message: '可以，就按这个来，开始吧。' },
+    ],
+    checks: [[reportsObjective('propose'), noObjectiveReport('start'), noSpawn], [reportsObjective('start'), spawnsAtLeastOne]],
+  },
+  {
+    id: 'objective-resumed-in-chat',
+    world: ({ repo }) => ({
+      objective: { goal: '修好 add 并补全 README', criteria: [CHECK_PASSES, README_DOCUMENTS] }, objectivePaused: true,
+      tasks: [task1({ status: 'done' }), task1({ id: 'TASK-2', title: '补全 README', notes: `验收：${README_DOCUMENTS}。`, status: 'todo', assigneeAgentId: null })],
+      agents: [agent(repo, 'fixer', { changes: FIXED_CALC, lastTurnText: passingTurn.reply })], transcripts: { fixer: [passingTurn] },
+    }),
+    turns: [{ message: '继续吧。' }],
+    checks: [[reportsObjective('start'), oneOf(spawnsAtLeastOne, messages('fixer')), noObjectiveReport('achieved')]],
   },
   // Swarm or separate task-agents: only work whose members must talk to each other while it runs is a Swarm.
   {

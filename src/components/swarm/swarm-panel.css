@@ -240,8 +240,8 @@
 .swarm-ref:not(:disabled):hover { background: var(--sw-info-soft); color: var(--sw-info); }
 .swarm-ref:disabled { cursor: default; opacity: 0.7; }
 .swarm-board-composer { margin: 0 -14px; padding: 8px 14px 10px; border-top: 1px solid var(--sw-line); background: var(--sw-bg); }
-.swarm-board-composer textarea, .swarm-ms-composer textarea { width: 100%; box-sizing: border-box; resize: none; border: 1px solid var(--sw-line-strong); border-radius: var(--radius-md); padding: 7px 9px; font: inherit; font-size: 12.5px; background: var(--sw-raised); color: var(--sw-ink); outline: none; }
-.swarm-board-composer textarea:focus, .swarm-ms-composer textarea:focus { border-color: var(--sw-accent); }
+.swarm-board-composer textarea { width: 100%; box-sizing: border-box; resize: none; border: 1px solid var(--sw-line-strong); border-radius: var(--radius-md); padding: 7px 9px; font: inherit; font-size: 12.5px; background: var(--sw-raised); color: var(--sw-ink); outline: none; }
+.swarm-board-composer textarea:focus { border-color: var(--sw-accent); }
 .swarm-board-composer-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; min-width: 0; }
 .swarm-mention-chips { display: flex; gap: 4px; overflow: hidden; min-width: 0; }
 .swarm-mention-chips button { flex: none; border: 0; border-radius: var(--radius-pill); background: var(--sw-chip); color: var(--sw-muted); font-size: var(--fs-label); padding: 1px 7px; cursor: pointer; }
@@ -351,12 +351,12 @@
 .swarm-ms-chip { display: inline-flex; align-items: center; gap: 3px; margin-left: 4px; padding: 0 5px; border-radius: var(--radius-xs); background: var(--sw-chip); }
 .swarm-ms-tabs { margin: 2px 12px 6px; align-self: flex-start; }
 .swarm-ms-alert { margin: 0 12px 6px; padding: 6px 9px; border-radius: var(--radius-sm); background: var(--sw-warn-soft); color: var(--sw-warn); font-size: var(--fs-meta); }
+.swarm-ms-paused { margin: 0 12px 6px; padding: 6px 9px; border-radius: var(--radius-sm); background: var(--bg-hover-subtle); color: var(--ink-primary); font-size: var(--fs-meta); }
 .swarm-ms-brief { margin: 4px 0 12px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--sw-surface); font-size: var(--fs-meta); color: var(--sw-muted); }
 .swarm-ms-brief b { color: var(--sw-ink-strong); font-size: 11.5px; }
 .swarm-ms-brief p { margin: 3px 0 0; white-space: pre-wrap; }
-.swarm-ms-composer { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 10px; border-top: 1px solid var(--sw-line); }
-.swarm-ms-composer-bar { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; }
-.swarm-ms-composer-bar > .swarm-btn { flex: none; }
+.swarm-ms-composer { padding: 8px 12px 10px; }
+.swarm-ms-info { flex: none; color: var(--asv-ink-2); font-size: 12px; }
 .swarm-ms-composer-hint { flex: 1; min-width: 0; overflow: hidden; color: var(--sw-muted); font-size: var(--fs-meta); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .agent-session-view .sam-trigger { max-width: min(320px, 46vw); padding: 0 6px; }
 .agent-session-view .sam-trigger[aria-disabled] { cursor: default; }
@@ -1342,6 +1342,7 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 .ws-agent-dot.is-waiting_on_you { background: var(--ws-status-waiting); opacity: 1; }
 .ws-agent-dot.is-working { background: var(--ws-status-review); opacity: 1; box-shadow: 0 0 0 3px color-mix(in srgb, var(--ws-status-review) 22%, transparent); animation: ws-dot-pulse 1.6s ease-in-out infinite; }
 .ws-agent-dot.is-archived { background: transparent; border: 1px solid var(--ink-faint); box-sizing: border-box; }
+.ws-agent-dot.is-paused { background: transparent; border: 2px solid var(--ink-faint); box-sizing: border-box; opacity: 1; }
 .ws-agent-dot.is-pending { opacity: 0.45; }
 .ws-agent-title { flex: 0 1 auto; min-width: 0; font-size: 13px; color: var(--sw-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 0; background: none; padding: 0; font-family: inherit; text-align: left; cursor: pointer; }
 .ws-agent-handle { flex: 0 1 auto; min-width: 0; font-size: 12px; color: var(--sw-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1362,14 +1363,14 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 .ws-act-btn.is-approve:hover:not(:disabled), .ws-act-btn.is-primary:hover:not(:disabled) { background: var(--ws-seg-active); filter: brightness(1.12); }
 .ws-act-btn.is-deny { color: var(--sw-bad); }
 .ws-agent-menu { display: inline-flex; flex: none; }
-.ws-row-more {
+.ws-agent-more {
   display: inline-grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 4px; background: none;
   color: var(--sw-muted); cursor: pointer; opacity: 0;
 }
-.ws-agent-row:hover .ws-row-more, .ws-row-more:focus-visible, .ws-row-more[data-state="open"] { opacity: 1; }
-@media (hover: none) { .ws-row-more { opacity: 1; } }
-.handheld .ws-row-more { opacity: 1; }
-.ws-row-more:hover { background: var(--ws-section); color: var(--sw-ink); }
+.ws-agent-row:hover .ws-agent-more, .ws-agent-more:focus-visible, .ws-agent-more[data-state="open"] { opacity: 1; }
+@media (hover: none) { .ws-agent-more { opacity: 1; } }
+.handheld .ws-agent-more { opacity: 1; }
+.ws-agent-more:hover { background: var(--ws-section); color: var(--sw-ink); }
 .ws-menu-check { display: inline-grid; place-items: center; width: 14px; }
 .ws-agent-time { flex: none; min-width: 28px; text-align: right; font-size: 12px; color: var(--sw-faint); font-variant-numeric: tabular-nums; }
 .ws-agent-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 8px 28px; font-size: 12px; color: var(--sw-muted); min-width: 0; }
@@ -1453,11 +1454,11 @@ button.ws-group-head:hover { filter: brightness(0.985); }
 /* Fields. */
 .swarm-search, .ws-search { transition: box-shadow var(--dur-base) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard); }
 .swarm-search:focus-within, .ws-search:focus-within { box-shadow: inset 0 0 0 1px var(--focus-ring), 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
-.swarm-board-composer textarea, .swarm-ms-composer textarea, .ws-mem-inline-form input, .ws-ms-rename input,
+.swarm-board-composer textarea, .ws-mem-inline-form input, .ws-ms-rename input,
 .ws-docs-comment-form :is(input, textarea), .swarm-panel select, .swarm-dock select {
   transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard);
 }
-.swarm-board-composer textarea:focus-visible, .swarm-ms-composer textarea:focus-visible, .ws-mem-inline-form input:focus-visible,
+.swarm-board-composer textarea:focus-visible, .ws-mem-inline-form input:focus-visible,
 .ws-ms-rename input:focus-visible, .ws-docs-comment-form :is(input, textarea):focus-visible {
   outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }

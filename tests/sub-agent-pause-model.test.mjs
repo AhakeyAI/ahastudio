@@ -330,6 +330,16 @@ test('composer: running locks the model, paused and idle open it, and every lock
   }
 });
 
+test('composer: 暂停 and 继续 sit where 发送 is, by the same rule as the coordinator', () => {
+  const agent = { role: 'task-agent', status: 'running', waitingOn: null, archived: null, lastOutcomeUnknown: false, pendingMessageCount: 0, workspaceMode: 'none', worktreePath: null, integrationId: null };
+  const buttons = (extra, hasText) => Object.entries(ui.composerButtons(ui.subAgentControls({ ...agent, ...extra }, false), hasText)).filter(([, shown]) => shown).map(([name]) => name).join();
+  assert.deepEqual([buttons({}, false), buttons({}, true), buttons({ status: 'idle' }, false)], ['pause', 'pause,send', 'send']);
+  const paused = { pausedByPerson: true, status: 'pending' };
+  assert.deepEqual([buttons(paused, false), buttons(paused, true), buttons({ ...paused, lastOutcomeUnknown: true }, true)], ['resume', 'send', 'resume']);
+  for (const extra of [{ role: 'swarm-member' }, { role: 'orchestrator' }, { archived: 'computer-kept' }]) assert.equal(buttons(extra, false), 'send');
+  assert.deepEqual(ui.composerButtons(null, false), { pause: false, resume: false, send: true }, 'a Swarm member has no controls');
+});
+
 test('composer: names the model and effort, drops an unsupported effort, and refuses a bad model id', () => {
   assert.deepEqual(ui.runsOnLabel({ cliId: 'codex', model: 'gpt-5.5', effort: 'high' }), { model: 'gpt-5.5', effort: '高' });
   assert.deepEqual(ui.runsOnLabel({ cliId: 'codex', model: null }), { model: '默认模型', effort: '默认' });

@@ -62,6 +62,7 @@ export function SubAgentModelPicker({
     <ComposerPopover
       open={open}
       onClose={close}
+      align="end"
       className="sam-pop"
       trigger={(
         <button

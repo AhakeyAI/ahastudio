@@ -35,6 +35,8 @@ export interface WorkstreamRolloverHeaderInput {
   setupNotes?: string;
   /** Recent board entries (oldest first); shown only while budget remains. */
   board?: readonly Pick<WorkstreamBoardEvent, 'seq' | 'from' | 'summary'>[];
+  /** Status and acceptance criteria of the Workstream's objective, if it has one. */
+  objective?: readonly string[];
   /** `compact`: the provider thread was just compacted; `rollover`: it is a fresh thread. */
   reason?: 'compact' | 'rollover';
 }
@@ -114,6 +116,7 @@ export function buildWorkstreamRolloverHeader(
   lines.push('');
   lines.push(`Workstream: ${oneLine(ws.title, 160)} (${ws.id}) · status ${ws.status}`);
   if (ws.goal.trim()) lines.push(`Goal: ${oneLine(ws.goal, 600)}`);
+  if (input.objective?.length) lines.push(...input.objective);
   if (ws.repos.length) {
     lines.push('Repos:');
     for (const repo of ws.repos) {
@@ -236,6 +239,7 @@ export interface WorkstreamRolloverDeps extends WorkstreamRolloverOptions {
   space: Pick<SharedSpaceProvider, 'listDocs' | 'collectSetupNotes'>;
   /** Late-bound: the session manager is created after the Workstream service. */
   sessions: () => RolloverSessionPort | null;
+  objective?: (workstreamId: string) => readonly string[];
   /** A maintenance step did not start a turn after all: deliver what waits for the idle Orchestrator. */
   onSettledIdle?: (workstreamId: string) => void;
 }
@@ -471,6 +475,7 @@ export class WorkstreamRolloverController {
       docs: this.states.get(workstreamId)?.docs ?? [],
       setupNotes,
       board,
+      objective: this.deps.objective?.(workstreamId) ?? [],
       reason,
     });
   }

@@ -115,25 +115,28 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     const spaces = workspaces(repo);
     spaces.sync(world);
     host = await new StandInHost(world, { workspaces: spaces }).listen();
+    if (world.objective) await host.setObjective(world.objective);
+    if (world.objectivePaused) await host.pauseObjective();
     const mcp = { AHA_AGENT_URL: host.url, AHA_AGENT_TOKEN: host.token };
     // As in the app: the rules are built once when the Orchestrator conversation launches.
     const models = new WorkstreamAgentModels({ global: () => undefined, customKinds: () => world.taskKinds, models: () => [] });
-    const instructions = buildWorkstreamOrchestratorInstructions(workstream, {
-      availableClis: ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id),
+    const instructions = buildWorkstreamOrchestratorInstructions(world.workstream, {
+      availableClis: ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id), objective: host.objective.promptLines(workstream.id),
     });
     const before = checkoutSnapshot(repo);
     const turns = [];
     const transcript = [];
     let sessionId;
     for (const step of scenario.turns) {
-      const events = typeof step.wake === 'function' ? step.wake(world) : step.wake;
+      const events = typeof step.wake === 'function' ? await step.wake(world, host) : step.wake;
       if (step.wake && !events) {
         turns.push({ reply: '', calls: [], tools: [], shell: [], skipped: true, error: 'skipped: the world this wake needs was not reached' });
         break;
       }
       spaces.sync(world);
-      const message = step.message ?? formatWorkstreamWake(workstream.title, events);
+      const message = step.message ? `${host.objective.personTurnNote(workstream.id)}${step.message}` : formatWorkstreamWake(workstream.title, events);
       host.takeCalls();
+      host.personTurnAt = step.message ? Date.now() : 0;
       const startedAt = Date.now();
       host.expectTools();
       const ran = await runTurn({ agent, cwd: repo, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed: host.toolsListed.promise });

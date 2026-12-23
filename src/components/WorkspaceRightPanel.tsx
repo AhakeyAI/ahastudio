@@ -85,7 +85,7 @@ export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swar
 export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; salvage?: true; nonce: number }
 
 export interface WorkstreamRightNavRequest {
-  kind: 'task' | 'doc' | 'agent';
+  kind: 'task' | 'doc' | 'agent' | 'settings';
   workstreamId: string | null;
   taskId?: string;
   path?: string;
@@ -557,6 +557,11 @@ export function WorkspaceRightPanel({
     const targetWorkstreamId = workstreamNavRequest.workstreamId ?? snap?.activeWorkstreamId ?? null;
     if (workstreamNavRequest.workstreamId && snap?.activeWorkstreamId !== workstreamNavRequest.workstreamId) {
       void workstreamClient.setActive(workstreamNavRequest.workstreamId);
+    }
+    if (workstreamNavRequest.kind === 'settings') {
+      setActiveDetailKey(null);
+      setSwarmSubTab('settings');
+      return;
     }
     if (workstreamNavRequest.kind === 'task' && workstreamNavRequest.taskId && targetWorkstreamId) {
       openTaskTab(targetWorkstreamId, workstreamNavRequest.taskId);

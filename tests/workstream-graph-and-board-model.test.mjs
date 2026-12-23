@@ -646,7 +646,7 @@ test('P1-06 & D7: SwarmPanel scopes board events strictly by activeWorkstreamId 
 
 test('Factory list atoms: group labels, Done 5-cap, short dates, compact ages, Idle range, task link chips', () => {
   assert.deepEqual(Object.values(m.TASK_GROUP_LABELS), ['等你处理', '待审核', '进行中', '待办', '已完成', '已取消']);
-  assert.deepEqual(Object.values(m.MEMBER_TIER_LABELS), ['等你处理', '运行中', '空闲', '已归档']);
+  assert.deepEqual(Object.values(m.MEMBER_TIER_LABELS), ['等你处理', '运行中', '已暂停', '空闲', '已归档']);
 
   // Done is expanded by default but caps at 5 rows; the rest sit behind "Show N more".
   const doneTasks = Array.from({ length: 8 }, (_, i) => makeTask(`TASK-${i + 1}`, { status: 'done' }));
@@ -729,4 +729,29 @@ test('W3b handoffChoices: other installed CLIs only, refused with a Chinese reas
   assert.match(m.handoffChoices({ ...agent, lastOutcomeUnknown: true }, ['codex', 'claude'], false).disabledReason, /结果未知/);
   assert.match(m.handoffChoices({ ...agent, role: 'swarm-member' }, ['codex', 'claude'], false).disabledReason, /独立子 Agent/);
   assert.match(m.handoffChoices({ ...agent, archived: 'computer-kept' }, ['codex', 'claude'], false).disabledReason, /归档/);
+});
+
+test('paused sub-agents: tier, actions, and what pausing the objective covers', () => {
+  const pause = (by) => ({ pausedByPerson: true, ...(by === 'objective' ? { pausedWithObjective: true } : {}) });
+  const agents = [
+    makeAgent('orch', 'orchestrator', { role: 'orchestrator', status: 'running' }),
+    makeAgent('run', 'run', { status: 'running' }),
+    makeAgent('mine', 'mine', { status: 'pending', ...pause('person') }),
+    makeAgent('with', 'with', { status: 'idle', ...pause('objective') }),
+    makeAgent('member', 'member', { role: 'swarm-member', status: 'running' }),
+    makeAgent('unknown', 'unknown', { status: 'pending', lastOutcomeUnknown: true }),
+  ];
+  assert.equal(m.classifyMemberTier(agents[2]), 'paused', 'its queue does not make it look like it is running');
+  assert.equal(m.classifyMemberTier({ ...agents[2], lastOutcomeUnknown: true }), 'waiting_on_you');
+  const scope = m.objectivePauseScope(agents);
+  const ids = (list) => list.map((agent) => agent.id);
+  assert.deepEqual([ids(scope.running), scope.swarmRunning, ids(scope.withObjective), ids(scope.byPerson)], [['run'], 1, ['with'], ['mine']]);
+  const entries = m.groupUnifiedMembers(agents, []).flatMap((group) => group.entries);
+  const actions = (id) => { const e = entries.find((entry) => entry.agent.id === id); return [e.canPause, e.canResume, e.canInterrupt]; };
+  assert.deepEqual(actions('run'), [true, false, true]);
+  assert.deepEqual(actions('mine'), [false, true, false]);
+  assert.deepEqual(actions('orch'), [false, false, false]);
+  assert.equal(m.groupUnifiedMembers([{ ...agents[2], lastOutcomeUnknown: true }], [])[0].entries[0].canResume, false, 'confirmed first');
+  assert.match(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: true }), /确认并继续/);
+  assert.equal(m.agentPauseNotice('a', { interrupted: true, lastOutcomeUnknown: false }), '已暂停 @a，当前回合已停下；可以切换模型后再继续');
 });

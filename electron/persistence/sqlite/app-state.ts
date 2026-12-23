@@ -17,6 +17,7 @@ type SalvageWrite = { revision: number; document: Json };
 const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
 const agentModelsPrefix = 'agent-models:';
+const objectivePrefix = 'objective:';
 // One HTML widget: its record, its state, and one document per version (big ones are read alone).
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
@@ -185,6 +186,17 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = agentModelsPrefix + workstreamId;
       immediate(db, () => {
         if (settings) save(domain, read(domain).revision, settings);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readObjectives(): { workstreamId: string; objective: Json }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(objectivePrefix.length, objectivePrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(objectivePrefix.length), objective: parse<Json>(row.payload) }));
+    },
+    saveObjective({ workstreamId, objective }: { workstreamId: string; objective: Json | null }) {
+      const domain = objectivePrefix + workstreamId;
+      immediate(db, () => {
+        if (objective) save(domain, read(domain).revision, objective);
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

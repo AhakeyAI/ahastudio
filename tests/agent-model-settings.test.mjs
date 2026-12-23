@@ -707,6 +707,25 @@ test('coordinator: a change of the sub-agent model settings is told once, on the
   assert.equal(h.launches[2].turns[0].prompt, 'after a break', 'a new process has it in its rules');
 });
 
+test('coordinator: the Workstream note goes only with the person\'s own message and stays out of the conversation', async (t) => {
+  let note = '[Host notice, not from the person] paused\n\n';
+  const h = conversation(t, { deps: { workstreamTurnNote: () => note } });
+  const orch = await h.create();
+  const plain = await h.create({ sessionRole: undefined, workstreamId: undefined });
+  await h.manager.send(orch.id, { text: '继续' });
+  await h.idle(orch.id);
+  await h.manager.send(plain.id, { text: 'hi' });
+  await h.idle(plain.id);
+  await h.manager.wakeSession(orch.id, '[wake]');
+  await h.idle(orch.id);
+  note = '';
+  await h.manager.send(orch.id, { text: '好' });
+  await h.idle(orch.id);
+  assert.deepEqual(h.launches[0].turns.map((turn) => turn.prompt), ['[Host notice, not from the person] paused\n\n继续', '[wake]', '好']);
+  assert.equal(h.launches[1].turns[0].prompt, 'hi');
+  assert.doesNotMatch(JSON.stringify(await h.manager.timeline(orch.id)), /Host notice/);
+});
+
 test('switchProvider: same id and timeline, new CLI after the old exit, briefing as a system turn, stored for the next start', async (t) => {
   const store = await sessionHistory();
   const h = conversation(t, { deps: await store.start() });

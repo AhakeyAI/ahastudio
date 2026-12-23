@@ -1,0 +1,58 @@
+.ams-section-head h3 > .aha-ui-badge { margin-left: 8px; }
+.ams-section + .ams-section { margin-top: 20px; }
+
+.objective-card { display: flex; flex: none; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+.objective-card > p { margin: 0; color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }
+.objective-card > .objective-goal, .ams-form > .objective-goal { margin: 0; color: var(--ink-strong); font-size: var(--fs-dense); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.objective-card > .objective-goal { max-height: 9em; overflow-y: auto; }
+.objective-card > .ams-error { color: var(--status-danger-ink); }
+.objective-criteria { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 20px; color: var(--ink-primary); font-size: var(--fs-dense); line-height: 1.5; overflow-wrap: anywhere; }
+.objective-evidence { margin: 2px 0 0; color: var(--ink-muted); font-size: var(--fs-meta); white-space: pre-wrap; }
+.objective-evidence > span { margin-right: 6px; color: var(--ink-faint); }
+.objective-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.objective-actions > span { flex-basis: 100%; color: var(--ink-primary); font-size: var(--fs-meta); }
+
+.objective-clear { margin-left: auto; }
+
+.objective-pause-menu span { display: flex; flex-direction: column; gap: 2px; padding: 2px 0; }
+.objective-pause-menu small { color: var(--ink-muted); font-size: var(--fs-meta); }
+
+.objective-pause { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-hover-subtle); color: var(--ink-muted); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }
+.objective-pause > p { margin: 0; }
+.objective-pause > p:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.objective-pause strong { color: var(--ink-strong); font-weight: 600; }
+.objective-pause time { flex: none; color: var(--ink-faint); }
+.objective-pause[data-attention] { background: var(--status-warning-soft); color: var(--ink-primary); }
+.objective-pause[data-attention] time { color: var(--ink-muted); }
+.objective-pause[data-attention] strong { color: var(--status-warning-ink); }
+
+.objective-progress { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-meta); line-height: 1.5; }
+.objective-progress > p { display: flex; justify-content: space-between; margin: 0; color: var(--ink-muted); }
+.objective-bar { height: 4px; overflow: hidden; border-radius: 2px; background: var(--border-subtle); }
+.objective-bar > span { display: block; height: 100%; background: var(--status-success-ink); transform-origin: left; transition: transform var(--dur-base) var(--ease-standard); }
+.objective-progress > dl { display: flex; flex-direction: column; gap: 4px; margin: 0; }
+.objective-progress > dl > div { display: grid; grid-template-columns: 48px minmax(0, 1fr); }
+.objective-progress dt { color: var(--ink-muted); }
+.objective-progress dd { grid-column: 2; min-width: 0; margin: 0; overflow: hidden; color: var(--ink-primary); text-overflow: ellipsis; white-space: nowrap; }
+.objective-progress dd.objective-more { color: var(--ink-muted); }
+
+.objective-usage { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 8px 0; border-block: 1px solid var(--border-subtle); font-size: var(--fs-meta); line-height: 1.5; }
+.objective-usage dt { color: var(--ink-muted); }
+.objective-usage dd { margin: 0; color: var(--ink-primary); font-size: var(--fs-dense); }
+.objective-usage dd > span { color: var(--ink-muted); font-size: var(--fs-meta); }
+.objective-usage > [data-spent] dd { color: var(--status-warning-ink); }
+
+.objective-criteria-input { min-height: 104px; }
+.objective-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+
+.objective-restart { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--ink-primary); font-size: var(--fs-dense); }
+
+.objective-line { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; max-width: var(--asv-width); margin: 0 auto 6px; padding: 0 2px; pointer-events: auto; color: var(--asv-ink-2, var(--ink-muted)); font-size: var(--fs-meta); animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.objective-line-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 4px; border: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; font: inherit; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
+.objective-line-main:hover { background: var(--bg-hover-subtle); }
+.objective-line-main:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.objective-line-main > svg { flex: none; }
+.objective-line > .aha-ui-btn { flex: none; }
+.objective-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.objective-line[data-attention] { color: var(--status-warning-ink); }
+@media (prefers-reduced-motion: reduce) { .objective-line { animation: none; } .objective-bar > span { transition: none; } }

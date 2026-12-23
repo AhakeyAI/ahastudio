@@ -1,7 +1,7 @@
 import type { PersistenceHealth } from '../persistence/persistence-health.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { listSwarmSummaries, type SwarmSummaryView } from '../swarm/swarm-view.js';
-import type { PendingPermissionRequest } from './workstream-agent-runner.js';
+import { resolveAgentTier, type PendingPermissionRequest } from './workstream-agent-runner.js';
 import type { WorkstreamService } from './workstream-service.js';
 import type {
   AskUserQueueItem,
@@ -192,7 +192,10 @@ export async function buildWorkstreamSnapshot(
             }
           }
         }
-        return service.agentView(agent, pending);
+        return {
+          ...service.agentView(agent, pending),
+          ...(agent.role === 'orchestrator' ? {} : { tier: resolveAgentTier(active.autonomy, agent) }),
+        };
       }),
     askUserQueue: asks.items,
     docs,

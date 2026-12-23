@@ -38,6 +38,14 @@ export function subAgentControls(agent: ComposerAgent, readOnly: boolean): SubAg
   };
 }
 
+/** The round buttons, by the coordinator's rule: while it works 暂停 takes the place of 发送 until there is text; while paused 继续 does. */
+export function composerButtons(controls: SubAgentControls | null, hasText: boolean): { pause: boolean; resume: boolean; send: boolean } {
+  const pause = Boolean(controls?.canPause);
+  // Sending resumes as well, but nothing can be sent before an unknown outcome is confirmed.
+  const resume = Boolean(controls?.paused) && (!hasText || !controls!.canResume);
+  return { pause, resume, send: !resume && (!pause || hasText) };
+}
+
 /** The one driver that takes no effort at all (`driverCapabilities(...).efforts`). */
 const hasEfforts = (cliId: string) => cliId !== 'opencode';
 

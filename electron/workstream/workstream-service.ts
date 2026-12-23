@@ -49,7 +49,8 @@ import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.j
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
-import type { WorkstreamAgentModels } from './workstream-agent-models.js';
+import type { AgentControl, WorkstreamAgentModels } from './workstream-agent-models.js';
+import { WorkstreamObjectiveLoop, type ObjectiveAction, type ObjectiveInput, type ObjectiveView, type WorkstreamObjectives } from './workstream-objective.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
@@ -106,6 +107,10 @@ export interface WorkstreamServiceDeps {
   availableClis?: () => readonly string[];
   /** The person's CLI / model / effort choices per role; without it the coordinator's values are used as given. */
   agentModels?: WorkstreamAgentModels;
+  /** The person's objectives; without it a Workstream has none and is never pushed on. */
+  objectives?: WorkstreamObjectives;
+  /** How long everything must be quiet before an unfinished objective is pushed on (default 2 min; tests shorten it). */
+  objectiveQuietMs?: number;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
   /** Models reported by a newly opened sub-agent driver, for populating provider model caches. */
@@ -361,6 +366,9 @@ export class WorkstreamService {
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly rollover: WorkstreamRolloverController;
+  /** Null in environments without objectives (tests). */
+  readonly objectives: WorkstreamObjectiveLoop | null;
+  private readonly releaseObjectiveWakes: () => void;
   /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
   readonly git: WorkstreamGitDelivery;
   private readonly ownsSpace: boolean;
@@ -410,10 +418,14 @@ export class WorkstreamService {
       generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
-    this.store.onStandaloneOutcomeUnknown = (agent) => this.notifyOrchestrator(agent.workstreamId, {
-      priority: 'P1', kind: 'notice',
-      text: `[exited] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 本轮结果未知（${excerpt(agent.lastError ?? '', 500)}）。宿主不会重发。${agent.archived === 'computer-deleted' ? '工作区已删除，请核查时间线。' : '先 InspectAgentOutcome 核对改动，再带 ackToken 续做。'}`,
-    });
+    this.store.onStandaloneOutcomeUnknown = (agent) => {
+      // While it is paused only the person can act on it, and they see it on the agent.
+      if (this.isPausedByPerson(agent)) return;
+      this.notifyOrchestrator(agent.workstreamId, {
+        priority: 'P1', kind: 'notice',
+        text: `[exited] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 本轮结果未知（${excerpt(agent.lastError ?? '', 500)}）。宿主不会重发。${agent.archived === 'computer-deleted' ? '工作区已删除，请核查时间线。' : '先 InspectAgentOutcome 核对改动，再带 ackToken 续做。'}`,
+      });
+    };
     this.runner = new WorkstreamAgentRunner({
       brainPrompt: deps.brainPrompt,
       ...(deps.outbox ? { outbox: deps.outbox } : {}),
@@ -491,6 +503,7 @@ export class WorkstreamService {
       ...deps.rollover,
       store: this.store, tasks: this.tasks, askUser: this.askUser, space: this.space,
       sessions: () => deps.orchestratorMaintenance?.() ?? null,
+      objective: (workstreamId) => this.objectives?.promptLines(workstreamId, 200) ?? [],
       onSettledIdle: (workstreamId) => {
         if (!this.closed) this.wakeQueue.notifySessionIdle(workstreamId);
       },
@@ -528,6 +541,9 @@ export class WorkstreamService {
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
     });
+    this.objectives = deps.objectives ? this.objectiveLoop(deps.objectives, now) : null;
+    // The next idle check composes a current one; a wake from before a restart may describe an older objective.
+    this.releaseObjectiveWakes = this.wakeQueue.addReviver((_key, event) => (WorkstreamObjectiveLoop.isObjectiveWake(event) ? null : undefined));
   }
 
   /** An agent as the Orchestrator and the person see it, with what the person decided about it. */
@@ -539,14 +555,19 @@ export class WorkstreamService {
     return {
       ...view,
       ...(control.paused ? { pausedByPerson: true } : {}),
+      ...(control.paused?.withObjective ? { pausedWithObjective: true } : {}),
       ...(control.pinned ? { modelPinned: true } : {}),
       ...(effective?.model ? { effectiveModel: effective.model } : {}),
       ...(effective?.effort ? { effectiveEffort: effective.effort } : {}),
     };
   }
 
+  private pauseOf(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): AgentControl['paused'] {
+    return this.deps.agentModels?.control(agent.workstreamId, agent.id).paused;
+  }
+
   private isPausedByPerson(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): boolean {
-    return Boolean(this.deps.agentModels?.control(agent.workstreamId, agent.id).paused);
+    return Boolean(this.pauseOf(agent));
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -623,6 +644,153 @@ export class WorkstreamService {
   private assertNotArchived(ws: Workstream): void {
     if (ws.status !== 'archived') return;
     throw new WorkstreamError('operation_rejected', `Workstream「${ws.title}」已归档；恢复后才能继续派发工作。`, { reason: 'workstream_archived' });
+  }
+
+  // Objective --------------------------------------------------------------------------------------
+
+  private objectiveLoop(objectives: WorkstreamObjectives, now: () => number): WorkstreamObjectiveLoop {
+    const { store } = this;
+    return new WorkstreamObjectiveLoop(objectives, {
+      now,
+      workstream: (id) => store.getWorkstream(id),
+      available: (id) => !this.closed && store.getWorkstream(id)?.status === 'active' && !store.isWorkstreamReadOnly(id) && !this.isDeleting(id),
+      setGoal: async (id, goal) => {
+        if (store.getWorkstream(id)?.goal !== goal) store.updateWorkstream(id, { goal });
+        await store.flushWorkstreamDurable(id);
+      },
+      agentTurns: (id) => store.listAgents(id, { includeArchived: true })
+        .reduce((sum, agent) => sum + (agent.role === 'orchestrator' ? 0 : agent.turnCount), 0),
+      waitingOn: (id) => this.objectiveWaitingOn(id),
+      stuckAgents: (id) => {
+        const stuck = this.objectiveWorkingAgents(id).map((agent) => ({ agent, minutes: this.runner.strandedMinutes(agent.id) }));
+        if (stuck.length === 0 || stuck.some(({ minutes }) => minutes === null)) return null;
+        return stuck.map(({ agent, minutes }) => `@${agent.handle} 有 ${this.runner.queuedMessages(agent.id)} 条消息已 ${minutes} 分钟送不出去${agent.lastError ? `（${agent.lastError.slice(0, 200)}）` : ''}`).join('；');
+      },
+      orchestratorReady: (id) => {
+        const sessionId = this.deps.orchestratorMaintenance?.()?.sessionFor(id);
+        return Boolean(sessionId) && !store.isWakeSuspended(id) && !this.rollover.inFlight(id)
+          && !(this.deps.isOrchestratorBusy?.(id, sessionId!) ?? false)
+          && !this.wakeQueue.isInFlight(id) && this.wakeQueue.pending(id).length === 0
+          && !this.runner.admission.cooldown(this.orchestratorCli(id));
+      },
+      orchestratorInterrupted: async (id) => {
+        const sessions = this.deps.orchestratorMaintenance?.();
+        const sessionId = sessions?.sessionFor(id);
+        const timeline = sessionId ? await sessions?.timeline?.(sessionId) : null;
+        return timeline?.turns.at(-1)?.status === 'interrupted';
+      },
+      progressSignature: async (id) => createHash('sha256').update(JSON.stringify([
+        this.tasks.listTasks(id).map((task) => [task.id, task.status]),
+        store.listAgents(id, { includeArchived: true }).filter((agent) => agent.role !== 'orchestrator').map((agent) => [agent.id, agent.turnCount]),
+        (await this.space.listDocs(id)).map((doc) => [doc.path, doc.version]),
+      ])).digest('hex'),
+      wake: (id, event) => this.notifyOrchestrator(id, event),
+      record: (id, from, summary) => {
+        store.appendBoardEvent(id, { kind: 'agent-message', from: from === 'orchestrator' ? ORCHESTRATOR_HANDLE : from, to: from === 'orchestrator' ? ['user'] : [ORCHESTRATOR_HANDLE], summary });
+      },
+      changed: (id) => store.notifyChanged(id, 'objective'),
+    }, this.deps.objectiveQuietMs);
+  }
+
+  /** What keeps an active objective from being pushed on: a decision of the person, or agents still at work. */
+  private objectiveWaitingOn(workstreamId: string): 'person' | 'agents' | null {
+    const ws = this.store.getWorkstream(workstreamId);
+    if (!ws) return null;
+    const agents = this.store.listAgents(workstreamId).filter((agent) => agent.role !== 'orchestrator');
+    const planPending = ws.swarmSessionIds.some((id) => {
+      const session = this.bridge.swarm?.store.getSession(id);
+      return session?.phase === 'scoping' && Boolean(session.plan) && !session.plan?.approvedAt;
+    });
+    if (this.askUser.listPending(workstreamId).length > 0 || agents.some((agent) => agent.waitingOn) || planPending
+      || this.git.approvals.list(workstreamId).length > 0 || this.store.getAgent(workstreamId, ws.orchestratorAgentId)?.lastOutcomeUnknown) return 'person';
+    if (this.objectiveWorkingAgents(workstreamId).length > 0) return 'agents';
+    // Everything else is quiet and unfinished work sits behind a pause: only the person can move it.
+    return agents.some((agent) => this.pauseOf(agent)?.interrupted || (this.isPausedByPerson(agent) && this.runner.queuedMessages(agent.id) > 0)) ? 'person' : null;
+  }
+
+  /** A sub-agent with an unknown outcome or paused by the person keeps its queue until someone acts, so it does not count. */
+  private objectiveWorkingAgents(workstreamId: string): WorkstreamAgent[] {
+    return this.store.listAgents(workstreamId).filter((agent) => agent.role !== 'orchestrator' && (this.runner.isRunning(agent.id)
+      || (!agent.lastOutcomeUnknown && !this.isPausedByPerson(agent) && (agent.status !== 'idle' || this.runner.queuedMessages(agent.id) > 0))));
+  }
+
+  private requireObjectives(workstreamId: string): WorkstreamObjectiveLoop {
+    if (!this.objectives) throw new WorkstreamError('operation_rejected', '当前环境不支持目标。');
+    this.requireWorkstream(workstreamId);
+    return this.objectives;
+  }
+
+  objectiveView(workstreamId: string): ObjectiveView {
+    return this.requireObjectives(workstreamId).view(workstreamId);
+  }
+
+  /** The person sets or edits the objective (IPC only). */
+  async setObjective(workstreamId: string, input: ObjectiveInput): Promise<void> {
+    const objectives = this.requireObjectives(workstreamId);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    await objectives.save(workstreamId, input);
+    await this.followObjective(workstreamId);
+  }
+
+  /**
+   * The person pauses, resumes, confirms, sends back or removes the objective (IPC only). `stopAgents`
+   * also pauses the sub-agents that are at work; they go on together with the objective.
+   */
+  async actOnObjective(workstreamId: string, action: ObjectiveAction, note?: string, opts: { stopAgents?: boolean } = {}): Promise<void> {
+    const objectives = this.requireObjectives(workstreamId);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    await objectives.act(workstreamId, action, note);
+    if (action === 'pause' && opts.stopAgents) await this.pauseWorkingAgents(workstreamId);
+    else await this.followObjective(workstreamId);
+  }
+
+  async reportObjective(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const objectives = this.requireObjectives(caller.workstreamId);
+    this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    const sessionId = caller.sessionId ?? this.orchestratorSessionId(caller.workstreamId);
+    const result = await objectives.report(caller.workstreamId, args, (since, action) => this.requirePersonTurnConfirmation(sessionId, new Date(since).toISOString(), action));
+    if (args.status === 'start') await this.followObjective(caller.workstreamId);
+    return result;
+  }
+
+  /** The idle check of every active objective; resolves to the Workstreams that were pushed on. */
+  async sweepObjectives(): Promise<string[]> {
+    return this.closed ? [] : await this.objectives?.sweep() ?? [];
+  }
+
+  /** New sub-agent work the Orchestrator starts outside the person's turns stops with the objective. */
+  private assertObjectiveAllowsDispatch(caller: WorkstreamCaller): void {
+    if (caller.role !== 'orchestrator' || !this.objectives) return;
+    const turn = this.activeTurn(caller.sessionId ?? this.orchestratorSessionId(caller.workstreamId));
+    this.objectives.assertMayDispatch(caller.workstreamId, turn?.origin === 'person');
+  }
+
+  private async pauseWorkingAgents(workstreamId: string): Promise<void> {
+    const agents = this.objectiveWorkingAgents(workstreamId).filter((agent) => (agent.role === 'task-agent' || agent.role === 'listener') && !this.isPausedByPerson(agent));
+    const results = await Promise.allSettled(agents.map((agent) => this.pauseOne(agent, true)));
+    const failed = results.flatMap((result, i) => (result.status === 'rejected'
+      ? [`@${agents[i]!.handle}（${result.reason instanceof Error ? result.reason.message : String(result.reason)}）`] : []));
+    if (failed.length) throw new WorkstreamError('operation_rejected', `目标已暂停，但这些子 Agent 没能停下：${failed.join('；')}`, { reason: 'agents_not_stopped' });
+  }
+
+  /** Sub-agents stopped with the objective go on with it; once it is over they wait for the person one by one. */
+  private async followObjective(workstreamId: string): Promise<void> {
+    const status = this.objectives?.objectives.get(workstreamId)?.status;
+    if (status === 'paused' || status === 'proposed') return;
+    const models = this.deps.agentModels;
+    for (const agentId of models?.pausedWithObjective(workstreamId) ?? []) {
+      const agent = this.store.getAgent(workstreamId, agentId);
+      try {
+        if (status === 'active' && agent && !agent.archived) await this.resumeOne(agent, true);
+        else await this.leavePausedForPerson(workstreamId, agentId);
+      } catch (error) {
+        // The objective itself went on; this agent stays paused where the person can see and resume it.
+        console.warn(`[workstream] could not resume @${agent?.handle ?? agentId} with the objective:`, error);
+        await this.leavePausedForPerson(workstreamId, agentId).catch((failed) => console.warn('[workstream] could not detach a pause from the objective:', failed));
+      }
+    }
   }
 
   // Credentials (256-bit, in memory only, never persisted) ----------------------------------------
@@ -961,6 +1129,7 @@ export class WorkstreamService {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
     this.assertNotArchived(ws);
+    this.assertObjectiveAllowsDispatch(caller);
     const handle = str(args.handle)?.replace(/^@/, '').toLowerCase();
     const brief = str(args.brief);
     if (!handle) throw new WorkstreamError('invalid_argument', 'SpawnAgent 需要 handle。');
@@ -1260,7 +1429,7 @@ export class WorkstreamService {
           // Parked: waiting on the person with its running slot released (not counted in capacity.running).
           ...(this.runner.isParked(a.id) ? { parked: true, runState: '等待审批（已让出运行名额）' } : {}),
           ...(!a.archived && workspacePending(a) ? { workspace: 'preparing', runState: '正在创建独立 worktree，建好后自动开始' } : {}),
-          ...(block ? { queuedFor: describeAdmissionBlock(block) } : {}),
+          ...(this.isPausedByPerson(a) ? { runState: '人已暂停它；排队的消息保留，等人继续' } : block ? { queuedFor: describeAdmissionBlock(block) } : {}),
           ...(stall ? { stall } : {}),
         };
       }),
@@ -1339,6 +1508,7 @@ export class WorkstreamService {
     if (steer && caller.role !== 'orchestrator' && caller.role !== 'user') {
       throw new WorkstreamError('permission_denied', `@${caller.handle} 不能实时引导（steer）其他 Agent。`, { reason: 'permission_denied' });
     }
+    if (target.role !== 'orchestrator') this.assertObjectiveAllowsDispatch(caller);
     // Every attachment is checked and read before anything is published or delivered.
     const prepared = this.prepareAttachments(caller, args.attachments);
 
@@ -1669,6 +1839,7 @@ export class WorkstreamService {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
     this.assertNotArchived(ws);
+    this.assertObjectiveAllowsDispatch(caller);
     const target = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (target.role === 'orchestrator') {
       throw new WorkstreamError('operation_rejected', 'Orchestrator 的 CLI 不能热接力；它的对话就在主对话里。', { reason: 'not_handoffable' });
@@ -2065,6 +2236,7 @@ export class WorkstreamService {
     const agent = this.resolveAgent(workstreamId, agentId);
     // The person asked for this agent directly: do not hold the turn behind a usage-limit cool-down.
     if (agent.role !== 'orchestrator') this.runner.admission.clearCooldown(agent.cliId);
+    const wasPaused = this.isPausedByPerson(agent);
     const result = await this.sendMessage(caller, { sessionId: agent.id, message: text, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
     let stillPaused = false;
     if (this.isPausedByPerson(agent)) {
@@ -2081,7 +2253,7 @@ export class WorkstreamService {
     if (agent.role !== 'orchestrator') {
       this.notifyOrchestrator(workstreamId, {
         priority: 'P1', kind: 'notice',
-        text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」。请据此更新你的计划，不要重复下达冲突的指令。`,
+        text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」${wasPaused && !stillPaused ? '，它不再暂停' : ''}。请据此更新你的计划，不要重复下达冲突的指令。`,
       });
     }
     return stillPaused ? { ...result, pausedByPerson: true } : result;
@@ -2116,21 +2288,41 @@ export class WorkstreamService {
    */
   async personPauseAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
     const { agent, models } = this.controllableAgent(workstreamId, agentId, '暂停');
-    if (models.control(workstreamId, agent.id).paused) return { paused: true, interrupted: false, agent: this.agentView(agent) };
+    if (models.control(workstreamId, agent.id).paused) {
+      await this.leavePausedForPerson(workstreamId, agent.id);
+      return { paused: true, interrupted: false, agent: this.agentView(agent) };
+    }
+    return this.pauseOne(agent);
+  }
+
+  /** Paused on its own after it stopped with the objective: it no longer goes on with it. */
+  private async leavePausedForPerson(workstreamId: string, agentId: string): Promise<void> {
+    const paused = this.pauseOf({ workstreamId, id: agentId });
+    if (!paused?.withObjective) return;
+    await this.deps.agentModels!.setControl(workstreamId, agentId, { paused: { interrupted: paused.interrupted } });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+  }
+
+  private async pauseOne(agent: WorkstreamAgent, withObjective = false): Promise<Record<string, unknown>> {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', '当前环境不支持暂停。');
+    const { workstreamId } = agent;
+    const paused = (interrupted: boolean): AgentControl['paused'] => ({ interrupted, ...(withObjective ? { withObjective } : {}) });
     const result = await this.runner.interrupt(workstreamId, agent.id, {
       reason: 'paused by the person', label: '暂停', keepQueue: true,
-      onHeld: () => models.setControl(workstreamId, agent.id, { paused: { interrupted: this.runner.isRunning(agent.id) } }),
+      onHeld: () => models.setControl(workstreamId, agent.id, { paused: paused(this.runner.isRunning(agent.id)) }),
     });
-    await models.setControl(workstreamId, agent.id, { paused: { interrupted: result.interrupted } });
+    await models.setControl(workstreamId, agent.id, { paused: paused(result.interrupted) });
     const after = this.store.getAgent(workstreamId, agent.id) ?? agent;
     const queued = this.runner.queuedMessages(agent.id);
     const who = `@${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''}`;
     this.store.appendBoardEvent(workstreamId, {
       kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
-      summary: `人暂停了 ${who}${result.interrupted ? '，当前回合已停止' : ''}${queued ? `，${queued} 条消息继续排队` : ''}；会话与工作区保留。`,
+      summary: `人${withObjective ? '暂停目标时一并' : ''}暂停了 ${who}${result.interrupted ? '，当前回合已停止' : ''}${queued ? `，${queued} 条消息继续排队` : ''}；会话与工作区保留。`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
-    this.notifyOrchestrator(workstreamId, {
+    // The Orchestrator stopped with the objective: it learns about this one from ListAgents when it goes on.
+    if (!withObjective) this.notifyOrchestrator(workstreamId, {
       priority: 'P1', kind: 'notice',
       text: `[human-takeover] 人暂停了 ${who}，可能要更换模型，稍后由人继续。不要为它的工作另派 Agent，也不要切换或归档它；发给它的消息会排队，继续后再执行。`,
     });
@@ -2140,8 +2332,12 @@ export class WorkstreamService {
 
   /** The person lets a paused sub-agent go on: queued messages run, an interrupted turn is picked up again. */
   async personResumeAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
-    const { agent, models } = this.controllableAgent(workstreamId, agentId, '继续');
-    const { paused } = models.control(workstreamId, agent.id);
+    return this.resumeOne(this.controllableAgent(workstreamId, agentId, '继续').agent);
+  }
+
+  private async resumeOne(agent: WorkstreamAgent, withObjective = false): Promise<Record<string, unknown>> {
+    const { workstreamId } = agent;
+    const paused = this.pauseOf(agent);
     if (!paused) return { resumed: false, agent: this.agentView(agent) };
     const hold = this.runner.lifecycleHold(agent.id);
     if (hold) throw new WorkstreamError('operation_rejected', `@${agent.handle} 正在${hold}，请稍后再试。`, { reason: 'lifecycle_busy' });
@@ -2154,7 +2350,7 @@ export class WorkstreamService {
       this.runner.enqueueMessage(workstreamId, agent.id,
         '[from @user] 上一轮被人暂停，现在继续。先检查工作区里已经完成的部分，再接着做没有完成的工作；如果本条之外还有新的指令，以新指令为准。');
     }
-    await models.setControl(workstreamId, agent.id, { paused: null });
+    await this.deps.agentModels!.setControl(workstreamId, agent.id, { paused: null });
     this.runner.admission.clearCooldown(agent.cliId);
     this.runner.pump(agent.id);
     const queued = this.runner.queuedMessages(agent.id);
@@ -2162,10 +2358,10 @@ export class WorkstreamService {
     const runsOn = [agent.cliId, agent.model ?? '默认模型', agent.effort].filter(Boolean).join(' · ');
     this.store.appendBoardEvent(workstreamId, {
       kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
-      summary: `人让 ${who} 继续（${runsOn}）${queued ? '' : '；没有待处理的消息，等待下一条指令'}。`,
+      summary: `人让 ${who} ${withObjective ? '和目标一起' : ''}继续（${runsOn}）${queued ? '' : '；没有待处理的消息，等待下一条指令'}。`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
-    this.notifyOrchestrator(workstreamId, {
+    if (!withObjective) this.notifyOrchestrator(workstreamId, {
       priority: 'P1', kind: 'notice',
       text: `[human-takeover] 人让 ${who} 继续（${runsOn}）；${queued ? '它正在接着做，不要重复派发' : '它没有待处理的消息，可以照常给它发消息'}。`,
     });
@@ -2796,6 +2992,7 @@ export class WorkstreamService {
 
   async startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    this.assertObjectiveAllowsDispatch(caller);
     return this.bridge.startTaskSwarm(caller, args);
   }
 
@@ -2818,6 +3015,7 @@ export class WorkstreamService {
           : this.grantAgentPermission(caller.workstreamId, standalone.id, requestId, { via: 'chat', sessionId: caller.sessionId });
       }
     }
+    if (tool === 'post_message' || (tool === 'swarm' && args.action === 'add')) this.assertObjectiveAllowsDispatch(caller);
     return this.bridge.dispatch(caller, tool, args, signal);
   }
 
@@ -3023,6 +3221,7 @@ export class WorkstreamService {
     }
     this.deps.timelineHistory?.confirmDetach(ws.id);
     await this.deps.agentModels?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] model settings of a deleted Workstream were kept:', error));
+    await this.objectives?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] the objective of a deleted Workstream was kept:', error));
     for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);
     for (const agent of agents) {
@@ -3089,6 +3288,7 @@ export class WorkstreamService {
     this.userKeys.clear();
     this.store.onStandaloneOutcomeUnknown = undefined;
     this.releaseWakeTargets();
+    this.releaseObjectiveWakes();
     if (this.ownsWakeQueue) this.wakeQueue.close();
     else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();

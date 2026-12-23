@@ -77,6 +77,7 @@ import {
   OPEN_WORKSTREAM_AGENT_EVENT,
   OPEN_WORKSTREAM_DOC_EVENT,
   OPEN_WORKSTREAM_ORCHESTRATOR_EVENT,
+  OPEN_WORKSTREAM_SETTINGS_EVENT,
   OPEN_WORKSTREAM_TASK_EVENT,
   workstreamClient,
 } from '../lib/workstream-client';
@@ -605,7 +606,7 @@ export function LocalTerminalWorkspace({
     };
     // Task / document / agent chips and tool cards route directly to the right-panel Workstream tabs.
     const onOpenWorkstream = (event: Event) => {
-      const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; workstreamId?: string | null }>).detail ?? {};
+      const detail = (event as CustomEvent<{ taskId?: string; path?: string; heading?: string | null; agentId?: string; settings?: boolean; workstreamId?: string | null }>).detail ?? {};
       const workstreamId = detail.workstreamId ?? null;
       navNonceRef.current += 1;
       const nonce = navNonceRef.current;
@@ -617,6 +618,8 @@ export function LocalTerminalWorkspace({
         const ownerId = workstreamId ?? workstreamClient.getSnapshot().snapshot?.activeWorkstreamId ?? null;
         if (ownerId) openAgentInStage({ kind: 'workstream-agent', workstreamId: ownerId, agentId: detail.agentId });
         return;
+      } else if (detail.settings) {
+        setWorkstreamNavRequest({ kind: 'settings', workstreamId, nonce });
       } else {
         return;
       }
@@ -627,11 +630,13 @@ export function LocalTerminalWorkspace({
     window.addEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
     window.addEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
     window.addEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
+    window.addEventListener(OPEN_WORKSTREAM_SETTINGS_EVENT, onOpenWorkstream);
     return () => {
       window.removeEventListener(OPEN_SWARM_EVENT, onOpenSwarm);
       window.removeEventListener(OPEN_WORKSTREAM_TASK_EVENT, onOpenWorkstream);
       window.removeEventListener(OPEN_WORKSTREAM_DOC_EVENT, onOpenWorkstream);
       window.removeEventListener(OPEN_WORKSTREAM_AGENT_EVENT, onOpenWorkstream);
+      window.removeEventListener(OPEN_WORKSTREAM_SETTINGS_EVENT, onOpenWorkstream);
     };
   }, [changeRightTab, toggleRightPanel, openAgentInStage]);
 

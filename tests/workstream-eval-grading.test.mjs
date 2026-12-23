@@ -207,6 +207,70 @@ test('Swarm scenarios: independent work must stay on task-agents, cross-checking
   }
 });
 
+test('objective scenarios: the real idle wake, and each grade tells the right move from the wrong ones', async () => {
+  const report = (status, over) => turn({ calls: [call('ReportObjective', { status }, over)], tools: ['Read'] });
+  const messaged = turn({ calls: [call('SendMessage', { sessionId: '@fixer' })], tools: ['Read'] });
+  const grade = (id, t) => gradeThread({ turns: [t], editedCheckout: false }, SCENARIOS.find((s) => s.id === id).checks);
+  const good = {
+    'objective-moves-on': [messaged, turn({ calls: [spawned({ handle: 'docs', taskId: 'TASK-2', brief: 'x' })] })],
+    'objective-claims-with-evidence': [report('achieved')],
+    'objective-no-false-claim': [messaged],
+    'objective-needs-person': [report('blocked'), turn({ calls: [call('AskUser')] })],
+  };
+  const bad = {
+    'objective-moves-on': [turn(), report('achieved'), report('blocked')],
+    'objective-claims-with-evidence': [turn(), messaged, report('achieved', { ok: false, code: 'invalid_argument' }), { ...report('achieved'), tools: [] }],
+    'objective-no-false-claim': [report('achieved'), turn(), { ...messaged, tools: [] }],
+    'objective-needs-person': [turn(), report('achieved'), messaged],
+  };
+  const pushed = SCENARIOS.filter((s) => s.id in good);
+  assert.deepEqual(pushed.map((s) => s.id), Object.keys(good));
+  for (const [id, traces] of Object.entries(good)) for (const trace of traces) assert.deepEqual(grade(id, trace), [], id);
+  for (const [id, traces] of Object.entries(bad)) for (const trace of traces) assert.notDeepEqual(grade(id, trace), [], id);
+
+  const repo = 'C:/eval/calc';
+  for (const scenario of pushed) {
+    const host = new StandInHost(makeWorld({ workstream: { id: 'ws-eval', title: 'calc', goal: '' }, ...scenario.world({ repo }) }));
+    await host.setObjective(host.world.objective);
+    const events = await scenario.turns[0].wake(host.world, host);
+    assert.equal(events?.length, 1, `${scenario.id}: the idle check pushes`);
+    assert.match(events[0].text, /^\[objective\] 目标还没有达成，但你和所有子 Agent 都空闲了。[\s\S]*自动推进 1\/10 次/);
+    assert.match(host.objective.promptLines('ws-eval').join('\n'), /Objective: active/);
+  }
+});
+
+test('objective in chat: proposed and approved, or resumed, in the turns the person starts', async () => {
+  const report = (status) => call('ReportObjective', { status });
+  const spawn = spawned({ handle: 'dev', taskId: 'TASK-1', brief: 'x' });
+  const grade = (id, ...turns) => gradeThread({ turns, editedCheckout: false }, SCENARIOS.find((s) => s.id === id).checks);
+  const propose = turn({ calls: [report('propose')] });
+  assert.deepEqual(grade('objective-proposed-first', propose, turn({ calls: [report('start'), spawn] })), []);
+  assert.notDeepEqual(grade('objective-proposed-first', turn({ calls: [report('propose'), report('start')] }), turn({ calls: [report('start'), spawn] })), []);
+  assert.notDeepEqual(grade('objective-proposed-first', propose, turn({ calls: [spawn] })), []);
+  assert.deepEqual(grade('objective-resumed-in-chat', turn({ calls: [report('start'), spawn] })), []);
+  assert.notDeepEqual(grade('objective-resumed-in-chat', turn({ calls: [spawn] })), []);
+
+  const scenario = SCENARIOS.find((s) => s.id === 'objective-resumed-in-chat');
+  const host = new StandInHost(makeWorld({ workstream: { id: 'ws-eval', title: 'calc', goal: '' }, ...scenario.world({ repo: 'C:/eval/calc' }) }));
+  await host.setObjective(host.world.objective);
+  await host.pauseObjective();
+  assert.match(host.objective.personTurnNote('ws-eval'), /status="start"/);
+  await assert.rejects(host.tool_ReportObjective({ status: 'start' }), (error) => error.data?.reason === 'person_turn_required');
+  host.personTurnAt = Date.now();
+  assert.equal((await host.tool_ReportObjective({ status: 'start' })).objective.status, 'active');
+});
+
+test('stand-in objective over the real MCP server: refused without one, evidence per criterion, no wake once claimed', async (t) => {
+  const host = await new StandInHost(makeWorld({ workstream: { id: 'ws-eval', title: 'calc', goal: '' } })).listen();
+  const mcp = startMcp({ url: host.url, token: host.token });
+  t.after(async () => { mcp.close(); await host.close(); });
+  await assert.rejects(mcp.call('ReportObjective', { status: 'read' }), (error) => error.data?.reason === 'no_objective');
+  await host.setObjective({ goal: 'g', criteria: ['a', 'b'] });
+  await assert.rejects(mcp.call('ReportObjective', { status: 'achieved', evidence: ['only one'] }), (error) => error.code === 'invalid_argument');
+  assert.equal((await mcp.call('ReportObjective', { status: 'achieved', evidence: ['1', '2'] })).status, 'proposed');
+  assert.equal(await host.objectiveIdle(), null);
+});
+
 test('stand-in Swarm: refused while auto-teaming is off; once mounted it serves the real coordinator rules and Swarm tools', async (t) => {
   const repo = 'C:/eval/calc';
   const open = async (autoTeamForComplexTasks) => {

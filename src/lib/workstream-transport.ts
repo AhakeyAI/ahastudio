@@ -11,6 +11,9 @@ import type {
   WorkerTimelineSnapshot,
   Workstream,
   WorkstreamAgentModelsView,
+  WorkstreamObjectiveAction,
+  WorkstreamObjectiveLimits,
+  WorkstreamObjectiveView,
   WorkstreamAgentView,
   WorkstreamApi,
   WorkstreamBoardEvent,
@@ -70,6 +73,9 @@ export interface WorkstreamTransport {
   /** Models of the coordinator, task agents and Swarm members in this Workstream only. */
   agentModels(input: { workstreamId: string }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
   setAgentModel(input: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  objective(input: { workstreamId: string }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
+  setObjective(input: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
+  objectiveAction(input: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
   updateTaskStatus(input: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }): Promise<TransportResult<{ task: WorkstreamTask }>>;
   deleteTask(input: { workstreamId: string; taskId: string }): Promise<TransportResult<{ deleted: boolean }>>;
   archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
@@ -142,6 +148,9 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   rolloverOrchestrator: via('rolloverOrchestrator'),
   agentModels: via('agentModels'),
   setAgentModel: via('setAgentModel'),
+  objective: via('objective'),
+  setObjective: via('setObjective'),
+  objectiveAction: via('objectiveAction'),
   updateTaskStatus: via('updateTaskStatus'),
   deleteTask: via('deleteTask'),
   archiveAgent: via('archiveAgent'),

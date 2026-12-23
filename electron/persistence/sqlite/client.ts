@@ -235,6 +235,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       initializeMemory: operation('initializeMemory'), saveJournal: operation('saveJournal'),
       readTidy: operation('readTidy'), saveTidy: operation('saveTidy'), recoverTidy: operation('recoverTidy'),
       readAgentModels: operation('readAgentModels'), saveAgentModels: operation('saveAgentModels'),
+      readObjectives: operation('readObjectives'), saveObjective: operation('saveObjective'),
       readWidgets: operation('readWidgets'), readWidgetHtml: operation('readWidgetHtml'), readWidgetState: operation('readWidgetState'),
       saveWidget: operation('saveWidget'), saveWidgetState: operation('saveWidgetState'), deleteWidgets: operation('deleteWidgets'),
       clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),

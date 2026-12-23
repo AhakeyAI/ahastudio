@@ -869,6 +869,7 @@ async function startApp() {
   const { WorkstreamStore } = await import('./workstream/workstream-store.js');
   const { WorkstreamService } = await import('./workstream/workstream-service.js');
   const { WorkstreamAgentModels } = await import('./workstream/workstream-agent-models.js');
+  const { WorkstreamObjectives } = await import('./workstream/workstream-objective.js');
   const { workstreamControlMount } = await import('./workstream/workstream-http.js');
   const { WORKSTREAM_TOOL_NAMES } = await import('./workstream/workstream-permissions.js');
   const {
@@ -958,8 +959,11 @@ async function startApp() {
     cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });
   await agentModels.load();
+  const objectives = new WorkstreamObjectives(db);
+  await objectives.load();
   const workstreamService = new WorkstreamService({
     agentModels,
+    objectives,
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
@@ -1283,10 +1287,11 @@ async function startApp() {
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
-          memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id),
+          memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id), objective: workstreamService.objectives?.promptLines(ws.id) ?? [],
         }) + widgetRules();
       },
       subAgentModelGuidance: (workstreamId: string) => agentModels.guidance(workstreamId),
+      workstreamTurnNote: (workstreamId: string) => workstreamService.objectives?.personTurnNote(workstreamId) ?? '',
       coordinatorModel: (workstreamId: string, provider: string) => agentModels.coordinator(workstreamId, provider),
     } : {}),
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
@@ -1868,6 +1873,7 @@ async function startApp() {
     } catch (error) {
       console.warn('[wake] stall sweep failed:', error);
     }
+    void workstreamService.sweepObjectives().catch((error) => console.warn('[workstream] objective sweep failed:', error));
   }, 60_000);
   swarmIdleSweep.unref?.();
   stopPlatform = () => {

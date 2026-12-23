@@ -269,6 +269,8 @@ export interface AgentSessionManagerDependencies {
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
   /** What the Orchestrator's rules say about sub-agent models; a change made while it runs is told on its next turn. */
   subAgentModelGuidance?: (workstreamId: string) => string;
+  /** Goes in front of the person's own message to an Orchestrator (e.g. its objective waits for their word); empty: nothing. */
+  workstreamTurnNote?: (workstreamId: string) => string;
   /** The person's model and effort for a Workstream's Orchestrator on this provider; used by every turn that names none. */
   coordinatorModel?: (workstreamId: string, provider: AgentProvider) => { model: string | null; effort: string | null } | null;
   /** Fence the Orchestrator running marker and policy before dispatch. */
@@ -967,6 +969,7 @@ export class AgentSessionManager {
     const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
     if (guidance) memory = `${guidance.text}${memory}`;
     const personTurn = !origin && !display?.commandKind;
+    if (personTurn && session.launchedWorkstreamId) memory += this.deps.workstreamTurnNote?.(session.launchedWorkstreamId) ?? '';
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
     if (personTurn) {
       // A first or post-compaction turn's briefing already recalled for this message: only the save nudge is left.

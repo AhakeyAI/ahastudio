@@ -6,7 +6,10 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_DEFS, buildWorkstreamSwarmInstructions, toolDefsFor, workstreamToolsForCaller } from './dist.mjs';
+import {
+  DEFAULT_OBJECTIVE_LIMITS, WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_DEFS, WorkstreamError, WorkstreamObjectiveLoop, WorkstreamObjectives,
+  buildWorkstreamSwarmInstructions, toolDefsFor, workstreamToolsForCaller,
+} from './dist.mjs';
 
 const OPEN = new Set(['todo', 'in_progress', 'in_review']);
 const STATUS = { invalid_argument: 400, duplicate: 400, not_found: 404, permission_denied: 403 };
@@ -43,6 +46,10 @@ export class StandInHost {
     this.now = opts.now ?? (() => new Date().toISOString());
     /** Real Git worktrees for sub-agents (`create(agent)`, `measure(agent)`); without it outcomes come from `world.outcomes`. */
     this.workspaces = opts.workspaces ?? null;
+    this.objectiveWakes = [];
+    /** When the person sent the message of the running turn; 0 in a turn the host started. */
+    this.personTurnAt = 0;
+    this.objective = this.objectiveLoop();
     this.server = createServer((req, res) => void this.handle(req, res));
   }
 
@@ -95,11 +102,11 @@ export class StandInHost {
       return;
     }
     try {
-      const result = this.dispatch(tool, args);
+      const result = await this.dispatch(tool, args);
       this.calls.push({ tool, args, ok: true, result });
       send(200, { ok: true, result });
     } catch (error) {
-      const coded = error instanceof HostError;
+      const coded = error instanceof HostError || error instanceof WorkstreamError;
       const body = { ok: false, code: coded ? error.code : 'internal_error', error: error.message, ...(coded && error.data ? { data: error.data } : {}) };
       this.calls.push({ tool, args, ok: false, code: body.code, error: body.error });
       send(coded ? (STATUS[error.code] ?? 409) : 500, body);
@@ -353,6 +360,46 @@ export class StandInHost {
     const path = target.replace(/^document:\/\//, '').split('#')[0];
     if (!this.world.docs[path]) fail('not_found', `共享文档 ${path} 不存在。`);
     return { requested: true, target, note };
+  }
+
+  tool_ReportObjective(args) {
+    return this.objective.report(this.world.workstream.id, args, (since, action) => {
+      if (!(this.personTurnAt > since)) fail('operation_rejected', `${action}需要人的确认：只有人在主对话里亲自发来的、晚于该请求的消息这一轮才算数。`, { reason: 'person_turn_required' });
+      return '';
+    });
+  }
+
+  /** The app's own objective loop over the scripted world, so wake text, evidence rules and refusals are the real ones. */
+  objectiveLoop() {
+    const { world } = this;
+    const live = () => world.agents.filter((a) => !a.archived);
+    return new WorkstreamObjectiveLoop(new WorkstreamObjectives({ readObjectives: async () => [], saveObjective: async () => {} }), {
+      now: () => Date.now(), workstream: () => world.workstream, available: () => true,
+      setGoal: async (_id, goal) => { world.workstream.goal = goal; },
+      agentTurns: () => world.agents.reduce((sum, a) => sum + (a.turnCount ?? 0), 0),
+      waitingOn: () => (world.asks.some((ask) => ask.status === 'pending') ? 'person' : live().some((a) => a.status !== 'idle') ? 'agents' : null),
+      stuckAgents: () => null, orchestratorReady: () => true, orchestratorInterrupted: async () => false,
+      progressSignature: async () => JSON.stringify([world.tasks.map((t) => [t.id, t.status]), world.agents.map((a) => [a.id, a.turnCount]), Object.entries(world.docs).map(([path, doc]) => [path, doc.version])]),
+      wake: (_id, event) => this.objectiveWakes.push(event), record: () => {}, changed: () => {},
+    }, 0);
+  }
+
+  /** The person's objective as set in the app; resolves to the wake it causes. */
+  async setObjective({ goal, criteria, limits = DEFAULT_OBJECTIVE_LIMITS }) {
+    await this.objective.save(this.world.workstream.id, { goal, criteria, limits });
+    return this.objectiveWakes.splice(0);
+  }
+
+  /** The person pauses it, a moment before their next message. */
+  async pauseObjective() {
+    await this.objective.act(this.world.workstream.id, 'pause');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+
+  /** The host's idle check; the wake for an unfinished objective, or null when something still holds it. */
+  async objectiveIdle() {
+    await this.objective.sweep();
+    return this.objectiveWakes.length ? this.objectiveWakes.splice(0) : null;
   }
 
   tool_SpaceDoc(args) {

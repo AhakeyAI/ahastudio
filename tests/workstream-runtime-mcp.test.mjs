@@ -52,11 +52,11 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', async (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 28);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 29);
   for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
-  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser', 'RequestAttention']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
+  for (const name of ['ReadAgentTranscript', 'WithdrawAskUser', 'RequestAttention', 'ReportObjective']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   assert.equal(canServeAsOrchestrator('codex'), true);
   assert.equal(canServeAsOrchestrator('claude'), true);
   assert.equal(canServeAsOrchestrator('pi'), true);
@@ -244,7 +244,7 @@ test('the five roles see only their tools, and every out-of-role call is refused
   const expected = {
     orchestrator: [...WORKSTREAM_TOOL_NAMES],
     // The person changes Git delivery through IPC, never through agent tools.
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && !n.startsWith('Git')),
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && n !== 'ReportObjective' && !n.startsWith('Git')),
     'task-agent': [
       'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage', 'AskUser', 'WithdrawAskUser',
       'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',

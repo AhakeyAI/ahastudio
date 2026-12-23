@@ -1439,6 +1439,35 @@ export interface WorkstreamAgentModelsView {
   orchestrator: { cliId: string; sessionId: string | null };
 }
 
+export type WorkstreamObjectiveAction = 'pause' | 'resume' | 'confirm' | 'reject' | 'clear';
+
+export interface WorkstreamObjectiveLimits { maxFollowUps: number; maxHours: number | null; maxAgentTurns: number | null }
+
+/** The goal of one Workstream with its acceptance criteria, limits and where it stands (null objective: none set). */
+export interface WorkstreamObjectiveView {
+  /** The proposed goal while the objective is a draft. */
+  goal: string;
+  objective: {
+    criteria: string[];
+    limits: WorkstreamObjectiveLimits;
+    /** False: after an app restart it waits until the person resumes it. */
+    resumeOnRestart: boolean;
+    status: 'draft' | 'active' | 'proposed' | 'achieved' | 'paused';
+    pauseReason: 'person' | 'interrupted' | 'budget' | 'no-progress' | 'blocked' | 'stuck' | 'restart' | null;
+    note: string | null;
+    createdAt: number;
+    startedAt: number;
+    /** When it stopped being active; null while active. */
+    stoppedAt: number | null;
+    followUps: number;
+    noProgress: number;
+    evidence: string[] | null;
+    updatedAt: number;
+  } | null;
+  usage: { followUps: number; hours: number; agentTurns: number } | null;
+  waiting: 'person' | 'agents' | null;
+}
+
 /** One CLI in the model settings; a null problem means the role may use it. */
 export interface AgentHarness {
   id: AgentDriverId;
@@ -2087,11 +2116,15 @@ export interface WorkstreamAgentView {
   cliId: string;
   model: string | null;
   effort?: string | null;
+  /** What it may do unasked, under the Orchestrator conversation's ceiling; absent for the Orchestrator itself. */
+  tier?: SwarmMemberView['tier'];
   /** What the live process reports; tells what the CLI's own defaults are. */
   effectiveModel?: string;
   effectiveEffort?: string;
   /** The person paused it: messages queue until they resume it. */
   pausedByPerson?: boolean;
+  /** Stopped together with the objective, and goes on together with it. */
+  pausedWithObjective?: boolean;
   /** The person picked its model, so the Orchestrator cannot change it. */
   modelPinned?: boolean;
   integrationId?: string | null;
@@ -2299,6 +2332,9 @@ export interface WorkstreamApi {
   /** The model settings of one Workstream (null setting: inherit the global default). */
   agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
   setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  objective?: (opts: { workstreamId: string }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  setObjective?: (opts: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  objectiveAction?: (opts: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;

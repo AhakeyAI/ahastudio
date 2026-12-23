@@ -15,15 +15,19 @@ export interface AgentModelStorage {
 
 /** What the person decided about one running task agent, apart from its record (kept across restarts). */
 export interface AgentControl {
-  /** Paused: messages queue and no turn starts. `interrupted`: the pause cut a turn short. */
-  paused?: { interrupted: boolean };
+  /**
+   * Paused: messages queue and no turn starts. `interrupted`: the pause cut a turn short.
+   * `withObjective`: stopped together with the objective, so it goes on together with it.
+   */
+  paused?: { interrupted: boolean; withObjective?: true };
   /** The person picked this agent's model; the Orchestrator may no longer change it. */
   pinned?: true;
 }
 
 function parseControl(value: unknown): AgentControl | null {
   const raw = value && typeof value === 'object' ? value as { paused?: unknown; pinned?: unknown } : {};
-  const paused = raw.paused && typeof raw.paused === 'object' ? { interrupted: (raw.paused as { interrupted?: unknown }).interrupted === true } : null;
+  const stored = raw.paused && typeof raw.paused === 'object' ? raw.paused as { interrupted?: unknown; withObjective?: unknown } : null;
+  const paused = stored ? { interrupted: stored.interrupted === true, ...(stored.withObjective === true ? { withObjective: true as const } : {}) } : null;
   return paused || raw.pinned === true ? { ...(paused ? { paused } : {}), ...(raw.pinned === true ? { pinned: true as const } : {}) } : null;
 }
 
@@ -90,6 +94,11 @@ export class WorkstreamAgentModels {
 
   control(workstreamId: string, agentId: string): AgentControl {
     return this.controls.get(workstreamId)?.[agentId] ?? {};
+  }
+
+  /** The agents that stopped together with the objective. */
+  pausedWithObjective(workstreamId: string): string[] {
+    return Object.entries(this.controls.get(workstreamId) ?? {}).filter(([, control]) => control.paused?.withObjective).map(([agentId]) => agentId);
   }
 
   /** Changes one agent's control; it applies once it is durable, so a pause never outlives a failed write. */

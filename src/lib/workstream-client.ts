@@ -326,6 +326,13 @@ export function openWorkstreamAgent(agentId: string, workstreamId: string | null
   window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_AGENT_EVENT, { detail: { agentId, workstreamId } }));
 }
 
+/** Opens a Workstream's settings (objective, models) in the right panel. */
+export const OPEN_WORKSTREAM_SETTINGS_EVENT = 'aha:open-workstream-settings';
+
+export function openWorkstreamSettings(workstreamId: string): void {
+  window.dispatchEvent(new CustomEvent(OPEN_WORKSTREAM_SETTINGS_EVENT, { detail: { workstreamId, settings: true } }));
+}
+
 /** Opens (and if needed starts) a Workstream's Orchestrator conversation as the active tab. */
 export const OPEN_WORKSTREAM_ORCHESTRATOR_EVENT = 'aha:open-workstream-orchestrator';
 
