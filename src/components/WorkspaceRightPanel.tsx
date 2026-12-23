@@ -24,6 +24,9 @@ import { deliveryScopeFor } from '../lib/git-worktrees-outcome-model';
 import { workstreamClient } from '../lib/workstream-client';
 import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
 import {
+  RIGHT_PANEL_MAX_WIDTH,
+  RIGHT_PANEL_MIN_WIDTH,
+  clampRightPanelWidth,
   closeTool,
   isPinnedTool,
   isToolAllowedInMode,
@@ -109,16 +112,8 @@ interface ResolvedDetailTab {
   task: WorkstreamTask | null;
 }
 
-export const RIGHT_PANEL_MIN_WIDTH = 260;
-export const RIGHT_PANEL_MAX_WIDTH = 1100;
+export { RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth };
 const STATUS_POLL_MS = 10_000;
-
-export function clampRightPanelWidth(width: number): number {
-  const viewportMax = typeof window === 'undefined' ? RIGHT_PANEL_MAX_WIDTH : window.innerWidth - 380;
-  return Math.round(
-    Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(width, RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, viewportMax))),
-  );
-}
 
 export function useGitStatus(cwd: string | undefined) {
   const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });

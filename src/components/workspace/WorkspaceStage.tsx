@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { StageWindow } from '../../lib/stage-window-store';
 import {
   effectiveStageSplitDirection,
@@ -13,8 +13,11 @@ import { AgentSessionView } from '../AgentSessionView';
 import { SplitPaneContainer } from '../SplitPaneContainer';
 import type { AgentPromptDelivery, AgentPromptTarget } from '../PanelPreview';
 import { RetainedStageHost } from './RetainedStageHost';
-import { StagePreviewTab } from './StagePreviewTab';
 import { StageSplitHeader } from './StageSplitHeader';
+
+const LazyStagePreviewTab = lazy(() =>
+  import('./StagePreviewTab').then((m) => ({ default: m.StagePreviewTab })),
+);
 
 /** Stable callbacks a terminal tab needs; the workspace keeps one object for its lifetime. */
 export interface TerminalStageActions {
@@ -292,13 +295,15 @@ export function WorkspaceStage({
           renderItem={(win, { hidden, interactive, slot }) => (win.type === 'agent-session'
             ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
             : win.type === 'file' ? (
-              <StagePreviewTab
-                win={win}
-                hidden={hidden}
-                agentTargets={previewActions.agentTargets}
-                onAgentPromptSent={previewActions.onAgentPromptSent}
-                onClose={previewActions.onClose}
-              />
+              <Suspense fallback={null}>
+                <LazyStagePreviewTab
+                  win={win}
+                  hidden={hidden}
+                  agentTargets={previewActions.agentTargets}
+                  onAgentPromptSent={previewActions.onAgentPromptSent}
+                  onClose={previewActions.onClose}
+                />
+              </Suspense>
             ) : (
               <RetainedTerminalTab
                 win={win}

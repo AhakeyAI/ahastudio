@@ -1,7 +1,8 @@
 import { agentSessionClient, isStandaloneSession } from '../lib/agent-session-client';
 import { SESSION_DRIVER_IDS } from '../lib/session-capabilities';
-import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -43,8 +44,9 @@ import { collectSessionTargets, type PtyPromptTarget } from '../lib/agent-prompt
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
-import { clampRightPanelWidth, type BrainPanelRequest, type RightPanelTab, type WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import type { BrainPanelRequest, RightPanelTab, WorkstreamRightNavRequest } from './WorkspaceRightPanel';
 import {
+  clampRightPanelWidth,
   readRightPanelTabForMode,
   sanitizeViewForMode,
   writeRightPanelTabForMode,
@@ -89,10 +91,8 @@ import {
   workstreamFolders,
   workstreamLifecycleActions,
 } from '../lib/workstream-ui-model';
-import { NewConversationModal, lastNewConversationTab } from './launcher/NewConversationModal';
-import { QuickJumpPalette } from './launcher/QuickJumpPalette';
 import { WorkspaceLanding } from './launcher/WorkspaceLanding';
-import { QuickStartView, type QuickStartSettingsFocus } from './onboarding/QuickStartView';
+import type { QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
 import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
@@ -108,7 +108,7 @@ import {
 } from '../lib/sidebar-layout';
 import type { ProjectMenuModel } from './sidebar/ProjectRowMenu';
 import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
-import { uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
+import { lastNewConversationTab, uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
 import type { SettingsSection, Workstream } from '../types';
@@ -134,17 +134,34 @@ import {
 } from '../lib/stage-split-model';
 import { readStageSplit, writeStageSplit } from '../lib/stage-split-store';
 import { WorkspaceTabHeader } from './workspace/WorkspaceTabHeader';
-import { StageAgentView } from './workspace/StageAgentView';
 import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageStripTab } from './workspace/WorkstreamStageStrip';
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
-import { ActivityCenter } from './activity/ActivityCenter';
 import { RecoverableErrorBoundary } from './RecoverableErrorBoundary';
 import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
 import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
 import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
+
+const LazyActivityCenter = lazy(() =>
+  import('./activity/ActivityCenter').then((m) => ({ default: m.ActivityCenter })),
+);
+const LazyNewConversationModal = lazy(() =>
+  import('./launcher/NewConversationModal').then((m) => ({ default: m.NewConversationModal })),
+);
+const LazyQuickJumpPalette = lazy(() =>
+  import('./launcher/QuickJumpPalette').then((m) => ({ default: m.QuickJumpPalette })),
+);
+const LazyQuickStartView = lazy(() =>
+  import('./onboarding/QuickStartView').then((m) => ({ default: m.QuickStartView })),
+);
+const LazySessionHistoryPanel = lazy(() =>
+  import('./agent-session/SessionHistoryPanel').then((m) => ({ default: m.SessionHistoryPanel })),
+);
+const LazyStageAgentView = lazy(() =>
+  import('./workspace/StageAgentView').then((m) => ({ default: m.StageAgentView })),
+);
 
 function readDirectories(): string[] {
   try {
@@ -1680,19 +1697,21 @@ export function LocalTerminalWorkspace({
     actions: splitActions,
   };
   const agentView = stageContext && stageFocus.kind === 'agent' ? (
-    <StageAgentView
-      key={stageFocus.tab.key}
-      target={stageFocus.tab.target}
-      backLabel={stageContext.kind === 'workstream'
-        ? { label: 'Orchestrator', title: '切回 Orchestrator 对话' }
-        : { label: stagePrimaryWindow?.title ?? '协调对话', title: '切回协调对话' }}
-      onBack={() => showStageTab(stageContext.key, null)}
-      onNotify={handleNotify}
-      onUpgrade={(target) => {
-        const fromKey = stageFocus.tab.key;
-        setStageTabs((prev) => upgradeAgentTab(prev, fromKey, target));
-      }}
-    />
+    <Suspense fallback={null}>
+      <LazyStageAgentView
+        key={stageFocus.tab.key}
+        target={stageFocus.tab.target}
+        backLabel={stageContext.kind === 'workstream'
+          ? { label: 'Orchestrator', title: '切回 Orchestrator 对话' }
+          : { label: stagePrimaryWindow?.title ?? '协调对话', title: '切回协调对话' }}
+        onBack={() => showStageTab(stageContext.key, null)}
+        onNotify={handleNotify}
+        onUpgrade={(target) => {
+          const fromKey = stageFocus.tab.key;
+          setStageTabs((prev) => upgradeAgentTab(prev, fromKey, target));
+        }}
+      />
+    </Suspense>
   ) : undefined;
   // The Workstream row stays marked while one of its sub-agent or preview tabs is on screen.
   const switcherSessionId = stageContext?.kind === 'workstream' && stagePrimaryWindow?.workerId ? stagePrimaryWindow.workerId : activeSessionId;
@@ -1863,22 +1882,24 @@ export function LocalTerminalWorkspace({
 
       {quickStart?.open && (
         <div className="workspace-overlay is-quick-start">
-          <QuickStartView
-            firstRun={quickStart.firstRun}
-            hidden={overlayOpen}
-            selectedCwd={quickStartFolder}
-            projectFolders={projectFolders.filter((path) => !isHomeFolder(path))}
-            pickFolder={pickCwd}
-            onClose={quickStart.onClose}
-            onStarted={(outcome, path) => {
-              if (path) selectFolder(path);
-              else if (defaultCwd) setCwd(defaultCwd);
-              quickStart.onFinished(outcome);
-            }}
-            onOpenWorkstream={({ cwd: path, orchestratorCli }) =>
-              openNewConversation('workstream', { cwd: path, orchestratorCli, fromQuickStart: true })}
-            onOpenSettings={quickStart.onOpenSettings}
-          />
+          <Suspense fallback={null}>
+            <LazyQuickStartView
+              firstRun={quickStart.firstRun}
+              hidden={overlayOpen}
+              selectedCwd={quickStartFolder}
+              projectFolders={projectFolders.filter((path) => !isHomeFolder(path))}
+              pickFolder={pickCwd}
+              onClose={quickStart.onClose}
+              onStarted={(outcome, path) => {
+                if (path) selectFolder(path);
+                else if (defaultCwd) setCwd(defaultCwd);
+                quickStart.onFinished(outcome);
+              }}
+              onOpenWorkstream={({ cwd: path, orchestratorCli }) =>
+                openNewConversation('workstream', { cwd: path, orchestratorCli, fromQuickStart: true })}
+              onOpenSettings={quickStart.onOpenSettings}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -1887,13 +1908,15 @@ export function LocalTerminalWorkspace({
       {activityOpen && (
         <div className="workspace-activity">
           <RecoverableErrorBoundary boundaryId="activity-center" title="活动中心出现了问题" className="is-fill">
-          <ActivityCenter
-            feed={activityFeed}
-            onClose={() => setActivityOpen(false)}
-            onOpen={openActivityItem}
-            onNotify={handleNotify}
-            focusRequest={activityFocus}
-          />
+          <Suspense fallback={null}>
+            <LazyActivityCenter
+              feed={activityFeed}
+              onClose={() => setActivityOpen(false)}
+              onOpen={openActivityItem}
+              onNotify={handleNotify}
+              focusRequest={activityFocus}
+            />
+          </Suspense>
           </RecoverableErrorBoundary>
         </div>
       )}
@@ -1926,13 +1949,15 @@ export function LocalTerminalWorkspace({
         )}
       >
         {historyOpen && selectedCwd && (
-          <SessionHistoryPanel
-            className="is-floating"
-            cwd={selectedCwd}
-            onClose={() => setHistoryOpen(false)}
-            onOpened={() => setHistoryOpen(false)}
-            onNotify={handleNotify}
-          />
+          <Suspense fallback={null}>
+            <LazySessionHistoryPanel
+              className="is-floating"
+              cwd={selectedCwd}
+              onClose={() => setHistoryOpen(false)}
+              onOpened={() => setHistoryOpen(false)}
+              onNotify={handleNotify}
+            />
+          </Suspense>
         )}
         {pendingClosePane && (
           <div
@@ -1962,47 +1987,55 @@ export function LocalTerminalWorkspace({
         )}
       </WorkspaceStage>
       </RecoverableErrorBoundary>
-      <NewConversationModal
-        request={newConversation}
-        onClose={() => setNewConversation(null)}
-        knownFolders={projectFolders}
-        {...(selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? { defaultCwd: selectedCwd } : {})}
-        pickFolder={pickCwd}
-        onOpenOrchestrator={openOrchestratorSession}
-        onLaunched={(path) => { if (path) selectFolder(path); }}
-        onWorkstreamCreated={(request) => {
-          if (request.source === 'quick-start' && quickStartOpen) quickStart?.onFinished('workstream');
-        }}
-        onNotify={handleNotify}
-      />
+      {newConversation && (
+        <Suspense fallback={null}>
+          <LazyNewConversationModal
+            request={newConversation}
+            onClose={() => setNewConversation(null)}
+            knownFolders={projectFolders}
+            {...(selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? { defaultCwd: selectedCwd } : {})}
+            pickFolder={pickCwd}
+            onOpenOrchestrator={openOrchestratorSession}
+            onLaunched={(path) => { if (path) selectFolder(path); }}
+            onWorkstreamCreated={(request) => {
+              if (request.source === 'quick-start' && quickStartOpen) quickStart?.onFinished('workstream');
+            }}
+            onNotify={handleNotify}
+          />
+        </Suspense>
+      )}
       <WorkstreamLifecycleDialogs onNotify={handleNotify} onLeft={handleWorkstreamLeft} />
-      <QuickJumpPalette
-        open={quickJumpOpen}
-        onOpenChange={setQuickJumpOpen}
-        workstreams={workstreamSnapshot?.workstreams ?? []}
-        activeWorkstreamId={workstreamSnapshot?.activeWorkstreamId ?? null}
-        folders={projectFolders}
-        tabs={windows}
-        activeTabId={active?.id ?? null}
-        tabFolder={windowFolder}
-        onOpenWorkstream={(ws) => { if (!workstreamSnapshot?.readOnly) void enterOrchestrator(ws); else void workstreamClient.setActive(ws.id); }}
-        onSelectFolder={(path) => {
-          dismissOverlay();
-          selectFolder(path, true);
-        }}
-        onSelectTab={selectTab}
-        onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
-        onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
-        onAddFolder={() => void addFolder()}
-        onToggleRightPanel={() => toggleRightPanel()}
-        sessions={agentSessions}
-        {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
-        onToggleSidebar={toggleSidebar}
-        onToggleActivity={toggleActivity}
-        {...(onOpenSettings ? { onOpenSettings } : {})}
-        onNotify={handleNotify}
-        {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
-      />
+      {quickJumpOpen && (
+        <Suspense fallback={null}>
+          <LazyQuickJumpPalette
+            open={quickJumpOpen}
+            onOpenChange={setQuickJumpOpen}
+            workstreams={workstreamSnapshot?.workstreams ?? []}
+            activeWorkstreamId={workstreamSnapshot?.activeWorkstreamId ?? null}
+            folders={projectFolders}
+            tabs={windows}
+            activeTabId={active?.id ?? null}
+            tabFolder={windowFolder}
+            onOpenWorkstream={(ws) => { if (!workstreamSnapshot?.readOnly) void enterOrchestrator(ws); else void workstreamClient.setActive(ws.id); }}
+            onSelectFolder={(path) => {
+              dismissOverlay();
+              selectFolder(path, true);
+            }}
+            onSelectTab={selectTab}
+            onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
+            onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
+            onAddFolder={() => void addFolder()}
+            onToggleRightPanel={() => toggleRightPanel()}
+            sessions={agentSessions}
+            {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
+            onToggleSidebar={toggleSidebar}
+            onToggleActivity={toggleActivity}
+            {...(onOpenSettings ? { onOpenSettings } : {})}
+            onNotify={handleNotify}
+            {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}
+          />
+        </Suspense>
+      )}
       {pickerModal}
     </div>
   );

@@ -6,7 +6,7 @@ import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel, type CliAgentFocus } from './CliAgentSettingsPanel';
 import { SettingsAppInfo } from './SettingsAppInfo';
-import { SETTINGS_SECTIONS } from './SettingsWindow';
+import { SETTINGS_SECTIONS } from '../lib/settings-sections';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel, type VoiceLockController } from './VoiceInputSettingsPanel';
 import { ShortcutChip } from './ui';

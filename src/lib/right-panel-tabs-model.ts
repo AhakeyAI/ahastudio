@@ -11,6 +11,16 @@ export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'gra
 /** The right panel's persisted top-level tab (`RightPanelTab`). */
 export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
+export const RIGHT_PANEL_MIN_WIDTH = 260;
+export const RIGHT_PANEL_MAX_WIDTH = 1100;
+
+export function clampRightPanelWidth(width: number): number {
+  const viewportMax = typeof window === 'undefined' ? RIGHT_PANEL_MAX_WIDTH : window.innerWidth - 380;
+  return Math.round(
+    Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(width, RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, viewportMax))),
+  );
+}
+
 export const DEFAULT_WORKSTREAM_TOOLS: readonly RightPanelToolId[] = ['agents', 'tasks', 'graph', 'settings'];
 export const DEFAULT_PROJECT_TOOLS: readonly RightPanelToolId[] = ['changes', 'files', 'memory'];
 

@@ -7,6 +7,7 @@ import { collectAttachments, type AttachmentClaimPort } from '../agent-runtime/a
 import type { TimelineHistoryReader } from '../agent-runtime/timeline-journal.js';
 import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
 import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
+import { onGitRefresh } from './git.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
@@ -172,6 +173,7 @@ export function registerAgentSessionsIpc(
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const { catalog } = options;
   const fileSearch = new WorkspaceFileSearch();
+  const offGitRefresh = onGitRefresh((rootPath) => fileSearch.invalidate(rootPath));
   const sessionInfo = (sessionId: string) => {
     const info = manager.sessionInfo(sessionId);
     if (!info) throw new Error('会话不存在');
@@ -524,6 +526,8 @@ export function registerAgentSessionsIpc(
       ctx.timelineWatches?.clear();
       offTimeline();
       offSessions();
+      offGitRefresh();
+      fileSearch.dispose();
       ctx.liveCommandOutputs?.clear();
       patches.dispose();
     },

@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes } from 'react';
 import { Mic, MicOff, RotateCw, Search, Settings, Volume2, VolumeX } from 'lucide-react';
-import { ProfileSearchDialog } from './components/ProfileSearchDialog';
 import { LocalTerminalWorkspace, type QuickStartControl } from './components/LocalTerminalWorkspace';
 import type { CliAgentFocus } from './components/CliAgentSettingsPanel';
 import { onboardingClient } from './lib/onboarding-client';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
-import { EmbeddedSettingsView } from './components/EmbeddedSettingsView';
 import { RecoverableErrorBoundary } from './components/RecoverableErrorBoundary';
 import type { VoiceLockController } from './components/VoiceInputSettingsPanel';
 import { formatShortcut, Tooltip, TooltipContent, TooltipTrigger } from './components/ui';
@@ -18,6 +16,13 @@ import { useSpacebarMute } from './hooks/useSpacebarMute';
 import { useStageWindows } from './hooks/useStageWindows';
 import { useVoiceLock } from './hooks/useVoiceLock';
 import { useVoiceInputPreferences } from './hooks/useVoiceInputPreferences';
+
+const LazyProfileSearchDialog = lazy(() =>
+  import('./components/ProfileSearchDialog').then((m) => ({ default: m.ProfileSearchDialog })),
+);
+const LazyEmbeddedSettingsView = lazy(() =>
+  import('./components/EmbeddedSettingsView').then((m) => ({ default: m.EmbeddedSettingsView })),
+);
 
 function VoiceIconButton({
   label,
@@ -355,7 +360,11 @@ export function App() {
     <>
       <OrchestrationPersistenceBanner />
       <AppUpdateBanner onOpenUpdates={() => setSettingsSection('updates')} />
-      {searchOpen && <ProfileSearchDialog onClose={() => setSearchOpen(false)} />}
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <LazyProfileSearchDialog onClose={() => setSearchOpen(false)} />
+        </Suspense>
+      )}
       <LocalTerminalWorkspace
         sidebarFooter={sidebarFooter}
         toolbarExtra={toolbarExtra}
@@ -364,15 +373,17 @@ export function App() {
         quickStart={quickStart}
         overlay={settingsSection ? (
           <RecoverableErrorBoundary boundaryId="embedded-settings" resetKey={settingsSection} title="设置页面出现了问题" className="is-fill">
-          <EmbeddedSettingsView
-            section={settingsSection}
-            onSectionChange={setSettingsSection}
-            onClose={closeSettings}
-            voiceLock={embeddedVoiceLock}
-            cliFocus={cliFocus}
-            onOpenQuickStart={openQuickStart}
-            {...(quickStartOpen ? { backLabel: '返回快速开始' } : {})}
-          />
+            <Suspense fallback={null}>
+              <LazyEmbeddedSettingsView
+                section={settingsSection}
+                onSectionChange={setSettingsSection}
+                onClose={closeSettings}
+                voiceLock={embeddedVoiceLock}
+                cliFocus={cliFocus}
+                onOpenQuickStart={openQuickStart}
+                {...(quickStartOpen ? { backLabel: '返回快速开始' } : {})}
+              />
+            </Suspense>
           </RecoverableErrorBoundary>
         ) : null}
       />

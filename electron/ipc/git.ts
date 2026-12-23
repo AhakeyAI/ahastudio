@@ -97,7 +97,18 @@ export const gitWorktreeRemoveSchema = z
   })
   .strict();
 
+const gitRefreshListeners = new Set<(rootPath?: string, commonDir?: string) => void>();
+
+/** Subscribes main-process caches (such as `@` file search) to Git refresh notifications. */
+export function onGitRefresh(listener: (rootPath?: string, commonDir?: string) => void): () => void {
+  gitRefreshListeners.add(listener);
+  return () => { gitRefreshListeners.delete(listener); };
+}
+
 export function notifyGitRefresh(ctx: IpcContext, rootPath?: string, commonDir?: string) {
+  for (const listener of [...gitRefreshListeners]) {
+    try { listener(rootPath, commonDir); } catch { /* cache listeners never block IPC */ }
+  }
   const contents = ctx.liveWindow()?.webContents;
   if (contents && !contents.isDestroyed?.()) contents.send('git:changed', { rootPath, commonDir });
 }

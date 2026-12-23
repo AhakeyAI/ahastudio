@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { memoryToolUse } from '../lib/session-work-log-model';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from './ui';
 import { ChevronDown, Folder, History, MoreHorizontal, Square, SquareTerminal } from 'lucide-react';
@@ -58,7 +58,10 @@ import {
   permissionStateFrom, samePermissionState, sessionPermissionState, sessionPermissionSupport, toLegacySessionPolicy,
 } from '../lib/agent-permissions';
 import { agentPermissionsClient } from '../lib/agent-permissions-client';
-import { SessionHistoryPanel } from './agent-session/SessionHistoryPanel';
+
+const LazySessionHistoryPanel = lazy(() =>
+  import('./agent-session/SessionHistoryPanel').then((m) => ({ default: m.SessionHistoryPanel })),
+);
 import { SessionTurnList } from './agent-session/SessionTurnList';
 import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
@@ -953,7 +956,9 @@ export function AgentSessionView({
           />
         </div>
         {historyOpen && direct && cwd && (
-          <SessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
+          <Suspense fallback={null}>
+            <LazySessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
+          </Suspense>
         )}
       </div>
         </TimelineHistoryContext.Provider>

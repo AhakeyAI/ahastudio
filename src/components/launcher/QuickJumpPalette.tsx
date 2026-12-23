@@ -24,7 +24,7 @@ import { folderName } from '../../lib/session-title';
 import { stageWindowStore, type StageWindow } from '../../lib/stage-window-store';
 import { formatRelativeTime } from '../../lib/workstream-ui-model';
 import type { AgentSessionInfo, CodexThreadSummary, SettingsSection, Workstream } from '../../types';
-import { SETTINGS_SECTIONS } from '../SettingsWindow';
+import { SETTINGS_SECTIONS } from '../../lib/settings-sections';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import { StageFileIcon } from '../workspace/StageFileIcon';
 import { Dialog, DialogContent, DialogTitle, Segmented, ShortcutChip } from '../ui';
