@@ -85,6 +85,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
   - `src/lib/turn-changes.ts` (changed-file tree and compact diff counts, adapted from `apps/web/src/lib/turnDiffTree.ts` and `apps/web/src/components/chat/DiffStatLabel.tsx`)
   - `src/lib/markdown-incremental.ts` (incremental streaming remark parser prefix cache, ported and extended from `apps/web/src/markdown-incremental.ts`)
   - `src/lib/offscreen-animation-pause.ts` (document visibility pause integration adapted from `apps/web/src/lib/visibleAnimation.ts`)
+  - `src/lib/document-activity.ts` (shared document visibility/focus activity and return hooks, ported and adapted from `apps/web/src/lib/documentActivity.ts`)
 
 ## 6. Catppuccin (`https://github.com/catppuccin/catppuccin`)
 

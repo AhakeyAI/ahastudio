@@ -82,6 +82,7 @@ import {
   workstreamClient,
 } from '../lib/workstream-client';
 import { gitDeliveryClient } from '../lib/git-delivery-client';
+import { subscribeDocumentReturn } from '../lib/document-activity';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
 import { ORCHESTRATOR_MAINTENANCE_STARTED, orchestratorCompactBlock, orchestratorMaintenanceBlock } from '../lib/context-watermark-model';
 import {
@@ -574,8 +575,7 @@ export function LocalTerminalWorkspace({
       if (document.visibilityState === 'visible' && document.hasFocus()) agentStatusClient.acknowledge(activePtyId);
     };
     ack();
-    window.addEventListener('focus', ack);
-    return () => window.removeEventListener('focus', ack);
+    return subscribeDocumentReturn(ack);
   }, [activePtyId, activeAgent?.unread, activeAgent?.updatedAt]);
 
   const agentEventsRef = useRef<{

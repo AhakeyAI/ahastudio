@@ -8,6 +8,7 @@ import { useTimelineScroll } from '../hooks/useTimelineScroll';
 import { useWorkerTimeline } from '../hooks/useWorkerTimeline';
 import { useShallowStableArray, useStableCallback } from '../hooks/useStableValue';
 import { agentSessionClient, codexCatalogClient, isStandaloneSession, usageLimitsClient } from '../lib/agent-session-client';
+import { getDocumentActivity, subscribeDocumentActivity } from '../lib/document-activity';
 import { DRIVER_LABELS, sessionCapabilities } from '../lib/session-capabilities';
 import { summarizeUsage, type UsageSummary } from '../lib/usage-limits';
 import type { GoalCommandAction } from '../lib/composer-slash-commands';
@@ -497,12 +498,38 @@ export function AgentSessionView({
       if (live) setUsageLimits(summary);
       return summary;
     };
-    void loadUsage.current(false);
-    // Also keeps the "resets in" text current.
-    const timer = setInterval(() => void loadUsage.current(false), 60_000);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && getDocumentActivity().visible) {
+        timer = setInterval(() => void loadUsage.current(false), 60_000);
+      }
+    };
+    if (getDocumentActivity().visible) {
+      void loadUsage.current(false);
+      startTimer();
+    }
+    let lastVisible = getDocumentActivity().visible;
+    const offActivity = subscribeDocumentActivity(() => {
+      const visible = getDocumentActivity().visible;
+      if (visible === lastVisible) return;
+      lastVisible = visible;
+      if (visible) {
+        void loadUsage.current(false);
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    });
     return () => {
       live = false;
-      clearInterval(timer);
+      offActivity();
+      stopTimer();
       loadUsage.current = async () => null;
     };
   }, [hidden, showsUsageLimits]);

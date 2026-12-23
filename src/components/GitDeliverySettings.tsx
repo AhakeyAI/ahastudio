@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Info, ShieldCheck, TriangleAlert, X } from 'lucide-react';
 import {
   CEILING_DESCRIPTIONS,
@@ -16,8 +16,14 @@ import { LoadingSpinner, SelectBox } from './ui';
 
 /** Reads (and keeps fresh) the managed delivery snapshot of a Workstream / Swarm. */
 export function useGitDelivery(scope: GitScopeId | null) {
-  const state = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
   const key = scope ? gitScopeKey(scope) : '';
+  const subscribe = useCallback(
+    (listener: () => void) => (scope ? gitDeliveryClient.subscribeScope(scope, listener) : () => {}),
+    // key stands for scope.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [key],
+  );
+  const entry = useSyncExternalStore(subscribe, () => gitDeliveryClient.entry(scope));
   useEffect(() => {
     if (!scope) return;
     // A scope on screen keeps its entry even after it drops out of the live list (archived / completed).
@@ -27,7 +33,7 @@ export function useGitDelivery(scope: GitScopeId | null) {
     // key stands for scope.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  return key ? state.entries[key] ?? null : null;
+  return entry;
 }
 
 /** Header chip that opens the delivery settings; shows the effective goal. */

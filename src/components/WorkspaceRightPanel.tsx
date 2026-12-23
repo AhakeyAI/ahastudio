@@ -19,6 +19,7 @@ import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
 import { swarmClient } from '../lib/swarm-client';
 import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
+import { subscribeDocumentReturn, useDocumentActivity } from '../lib/document-activity';
 import { deliveryScopeFor } from '../lib/git-worktrees-outcome-model';
 import { workstreamClient } from '../lib/workstream-client';
 import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
@@ -341,32 +342,26 @@ export function WorkspaceRightPanel({
     scheduleRefresh(true);
   }, [commandSignal, scheduleRefresh]);
 
+  const docActivity = useDocumentActivity();
+  const pollsGitStatus = docActivity.visible && docActivity.focused && (tab === 'changes' || tab === 'files' || tab === 'worktrees');
+
+  useEffect(() => subscribeDocumentReturn(() => {
+    scheduleRefresh(true, true);
+    if (tab === 'swarm') {
+      void swarmClient.refreshList();
+      void workstreamClient.refresh();
+    }
+    if (tab === 'memory') refreshBrain();
+  }), [scheduleRefresh, tab, refreshBrain]);
+
   useEffect(() => {
-    const onFocus = () => {
-      scheduleRefresh(true, true);
-      if (tab === 'swarm') {
-        void swarmClient.refreshList();
-        void workstreamClient.refresh();
-      }
-      if (tab === 'memory') refreshBrain();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') onFocus();
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisible);
+    if (!pollsGitStatus) return;
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
-        void refresh({ silent: true });
-        void refreshTarget({ silent: true });
-      }
+      void refresh({ silent: true });
+      void refreshTarget({ silent: true });
     }, STATUS_POLL_MS);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisible);
-      clearInterval(timer);
-    };
-  }, [refresh, refreshTarget, scheduleRefresh, tab, refreshBrain]);
+    return () => clearInterval(timer);
+  }, [pollsGitStatus, refresh, refreshTarget]);
 
   useEffect(() => {
     setPreview(null);
@@ -451,10 +446,9 @@ export function WorkspaceRightPanel({
   }, [onTabChange]);
 
   // Managed Git delivery shown in the Worktrees tab: an Activity Center jump, else the active scope.
-  const gitDeliveryState = useSyncExternalStore(gitDeliveryClient.subscribe, gitDeliveryClient.getSnapshot);
+  const deliveryFocus = useSyncExternalStore(gitDeliveryClient.subscribeFocus, gitDeliveryClient.getFocus);
   const [focusedDelivery, setFocusedDelivery] = useState<GitScopeId | null>(null);
   const lastDeliveryFocusRef = useRef<number | null>(null);
-  const deliveryFocus = gitDeliveryState.focus;
   useEffect(() => {
     if (!deliveryFocus || lastDeliveryFocusRef.current === deliveryFocus.nonce) return;
     lastDeliveryFocusRef.current = deliveryFocus.nonce;

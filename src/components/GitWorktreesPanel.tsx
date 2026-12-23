@@ -22,6 +22,7 @@ import {
   validateBranchName,
 } from '../lib/git-panel-model';
 import { gitDeliveryClient, gitScopeKey, type GitScopeId } from '../lib/git-delivery-client';
+import { getDocumentActivity, subscribeDocumentActivity } from '../lib/document-activity';
 import { shortRef } from '../lib/git-delivery-ui-model';
 import {
   buildOutcomeView,
@@ -197,8 +198,28 @@ export function GitWorktreesPanel({
   const stopping = takeoverInFlight || recordHere?.pauseReason === 'stopping' || Boolean(recordHere?.paused && snapshot?.integrationWritersLive);
   useEffect(() => {
     if (!scope || !stopping) return;
-    const timer = setInterval(() => void gitDeliveryClient.refresh(scope), 3_000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const sync = () => {
+      if (getDocumentActivity().visible) {
+        if (timer === null) timer = setInterval(() => void gitDeliveryClient.refresh(scope), 3_000);
+      } else if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    sync();
+    let lastVisible = getDocumentActivity().visible;
+    const offActivity = subscribeDocumentActivity(() => {
+      const visible = getDocumentActivity().visible;
+      if (visible === lastVisible) return;
+      lastVisible = visible;
+      if (visible) void gitDeliveryClient.refresh(scope);
+      sync();
+    });
+    return () => {
+      offActivity();
+      if (timer !== null) clearInterval(timer);
+    };
   }, [scope?.kind, scope?.id, stopping]);
 
   const mainWorktree = worktrees?.find((w) => w.isMainWorktree) ?? null;

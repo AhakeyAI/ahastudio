@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { agentSessionClient } from '../lib/agent-session-client';
+import { subscribeDocumentReturn } from '../lib/document-activity';
 import { SelectBox } from './ui';
 import type { CodexRuntimeReport, RuntimeState } from '../../electron/orchestration/codex-runtime-types';
 import type { AgentSessionInfo } from '../types';
@@ -54,11 +55,11 @@ export function CodexRuntimePanel({
     sync(agentSessionClient.getSnapshot());
     const onFocus = () => { void agentSessionClient.refresh(); };
     onFocus();
-    window.addEventListener('focus', onFocus);
+    const offReturn = subscribeDocumentReturn(onFocus);
     return () => {
       alive = false;
       offChanged?.();
-      window.removeEventListener('focus', onFocus);
+      offReturn();
     };
   }, [api, sessionId, refreshToken]);
 

@@ -5,8 +5,8 @@
 //   idle (enrolled) → toggle on/off, re-record, clear
 //   recording → cancel → idle (previous enrollment preserved)
 
-import { useEffect, useState } from 'react';
 import { Mic, Lock } from 'lucide-react';
+import { useSharedNow } from '../hooks/useSharedNow';
 
 interface EnrollmentProgress {
   targetSeconds: number;
@@ -60,13 +60,8 @@ export function VoiceLockPanel({
   onClearEnrollment,
 }: VoiceLockPanelProps) {
   const enrolled = enrolledAt != null && modelMatches;
-  // Force a re-render every 30s so the "X min ago" label stays fresh.
-  const [, force] = useState(0);
-  useEffect(() => {
-    if (!enrolled) return;
-    const id = setInterval(() => force((n) => n + 1), 30_000);
-    return () => clearInterval(id);
-  }, [enrolled]);
+  // Shared visibility-gated 30s clock keeps the "X min ago" label fresh while visible.
+  useSharedNow(30_000, enrolled);
 
   if (enrollment) {
     const pct = Math.min(100, (enrollment.capturedSeconds / enrollment.targetSeconds) * 100);

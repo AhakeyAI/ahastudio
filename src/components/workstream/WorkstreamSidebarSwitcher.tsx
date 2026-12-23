@@ -1,5 +1,6 @@
-import { useEffect, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
+import { useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useSharedNow } from '../../hooks/useSharedNow';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { workstreamClient } from '../../lib/workstream-client';
@@ -121,13 +122,8 @@ export function WorkstreamSidebarSwitcher({
   const state = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const now = useSharedNow(AGE_TICK_MS) || Date.now();
   const [archivedOpen, setArchivedOpen] = useState(readArchivedOpen);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), AGE_TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
 
   const snapshot = state.snapshot;
   if (!state.available || !snapshot) return null;
