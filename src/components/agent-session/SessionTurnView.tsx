@@ -60,6 +60,9 @@ import { WorkstreamTaskToolCard } from '../workstream/WorkstreamTaskToolCard';
 import { useAgentSession } from './session-context';
 import { useSessionDisclosure } from './session-disclosure-store';
 import { MemoryUpdatedRow } from './MemoryUpdatedRow';
+import { parseWidgetSend, withoutWidgetIds } from '../../lib/widget-bridge';
+import { WidgetCard } from '../widgets/WidgetCard';
+import { WidgetSentValue } from '../widgets/WidgetValue';
 import { EarlierItemsNote, FullTextLoader, ItemFullTexts } from './timeline-history';
 
 const LONG_PROMPT_CHARS = 1200;
@@ -120,6 +123,7 @@ const UserBubble = memo(function UserBubble({
     () => parts.body.length > LONG_PROMPT_CHARS || exceedsLineLimit(parts.body, LONG_PROMPT_LINES),
     [parts.body],
   );
+  const sent = useMemo(() => parseWidgetSend(parts.body), [parts.body]);
   const [expanded, setExpanded] = useState(false);
   const [showSystem, setShowSystem] = useState(false);
   const origin = parts.system ? (parts.followUp ? '追加派发' : '编排派发') : null;
@@ -132,7 +136,7 @@ const UserBubble = memo(function UserBubble({
     <div className="asv-user" data-asv-row>
       {hasBody && (
         <div className={`asv-bubble${long && !expanded ? ' is-clamped' : ''}`}>
-          <SessionMarkdown text={parts.body} variant="bubble" />
+          {sent ? <WidgetSentValue sent={sent} /> : <SessionMarkdown text={withoutWidgetIds(parts.body)} variant="bubble" />}
         </div>
       )}
       {hasAttachments && (
@@ -482,6 +486,8 @@ export const TurnView = memo(function TurnView({
   const liveReasoningId = activity?.reasoning?.item.id ?? null;
   // A memory receipt sits quietly under the reply, never inside the work log.
   const memoryNotes = useMemo(() => turn.items.flatMap((item) => (item.kind === 'notice' && item.memory ? [{ id: item.id, memory: item.memory }] : [])), [turn.items]);
+  // Widgets stay in view in a folded turn too: they are what the turn made, not a step of it.
+  const widgetNotes = useMemo(() => turn.items.flatMap((item) => (item.kind === 'notice' && item.widget ? [{ key: item.id, ...item.widget }] : [])), [turn.items]);
   const fold = useMemo(
     () => (running || latest ? null : planTurnFold(turn, { hasChangesCard: false, keepItem: keepVisibleInFold })),
     [turn, running, latest],
@@ -489,7 +495,7 @@ export const TurnView = memo(function TurnView({
   const { open: foldOpen, setOpen: setFoldOpen } = useSessionDisclosure(`turn:${turn.key}`, false);
   const folded = Boolean(fold?.foldable) && !foldOpen;
   const visibleItems = useMemo(
-    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && item.memory)
+    () => turn.items.filter((item) => item.id !== liveReasoningId && !(item.kind === 'notice' && (item.memory || item.widget))
       && !(folded && fold!.foldedItemIds.has(item.id))),
     [turn.items, liveReasoningId, folded, fold],
   );
@@ -544,6 +550,7 @@ export const TurnView = memo(function TurnView({
         {!running && turn.error && (
           <SessionNoticeRow level={turn.status === 'failed' ? 'error' : 'warning'} text={turn.error} />
         )}
+        {widgetNotes.map(({ key, ...note }) => <WidgetCard key={key} note={note} />)}
         {memoryNotes.map((note) => <MemoryUpdatedRow key={note.id} note={note.memory} />)}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
         {completedAt !== null && <TurnTimestamp completedAt={completedAt} quiet={quietTime} />}

@@ -17,6 +17,7 @@ export type WorkCategory =
   | 'webSearch'
   | 'mcpToolCall'
   | 'memory'
+  | 'widget'
   | 'subAgentActivity'
   | 'todoList'
   | 'other';
@@ -32,6 +33,7 @@ export type WorkIconName =
   | 'plug'
   | 'bot'
   | 'list-checks'
+  | 'layout-dashboard'
   | 'wrench';
 
 export const WORK_ICON_BY_CATEGORY: Record<WorkCategory, WorkIconName> = {
@@ -44,6 +46,7 @@ export const WORK_ICON_BY_CATEGORY: Record<WorkCategory, WorkIconName> = {
   webSearch: 'globe',
   mcpToolCall: 'plug',
   memory: 'brain',
+  widget: 'layout-dashboard',
   subAgentActivity: 'bot',
   todoList: 'list-checks',
   other: 'wrench',
@@ -53,6 +56,13 @@ const MEMORY_TOOL_VERBS = new Map<string, [done: string, live: string]>([
   ['memoryread', ['Read memory', 'Reading memory']],
   ['memoryremember', ['Saved to memory', 'Saving to memory']],
   ['memoryforget', ['Removed from memory', 'Removing from memory']],
+]);
+const WIDGET_TOOL_VERBS = new Map<string, [done: string, live: string, failed: string]>([
+  ['widgetmake', ['Made a widget', 'Making a widget', 'Tried to make a widget']],
+  ['widgetedit', ['Edited the widget', 'Editing the widget', 'Tried to edit the widget']],
+  ['widgetread', ['Read the widget', 'Reading the widget', 'Tried to read the widget']],
+  ['widgetstate', ['Updated the widget', 'Updating the widget', 'Tried to update the widget']],
+  ['widgetrun', ['Checked the widget', 'Checking the widget', 'Tried to check the widget']],
 ]);
 // Mirrors parseAhaMcpToolName in electron/orchestration/headless-workers.ts: ACP agents (Antigravity, Grok)
 // name the Aha server as `aha_orchestration` and join it with `__`, `/`, `.` or `:`.
@@ -254,6 +264,7 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
     case 'tool_call': {
       const normalized = item.tool.trim().toLowerCase();
       if (MEMORY_TOOL_VERBS.has(memoryToolKey(item.tool))) return 'memory';
+      if (WIDGET_TOOL_VERBS.has(memoryToolKey(item.tool))) return 'widget';
       if (item.toolType === 'search' || WEB_TOOLS.has(normalized)) return 'webSearch';
       if (item.toolType === 'mcp' || Boolean(item.server) || normalized.startsWith('mcp__')) {
         return 'mcpToolCall';
@@ -336,6 +347,7 @@ const SETTLED_CLAUSES: Record<WorkCategory, (count: number) => string> = {
   webSearch: (n) => (n === 1 ? '1 web search' : `${n} web searches`),
   mcpToolCall: (n) => (n === 1 ? '1 integration call' : `${n} integration calls`),
   memory: (n) => (n === 1 ? 'used memory once' : `used memory ${n} times`),
+  widget: (n) => (n === 1 ? '1 widget step' : `${n} widget steps`),
   subAgentActivity: (n) => (n === 1 ? 'ran 1 sub-agent' : `ran ${n} sub-agents`),
   todoList: (n) => (n === 1 ? 'updated the plan' : `updated the plan ${n} times`),
   other: (n) => (n === 1 ? '1 tool call' : `${n} tool calls`),
@@ -351,6 +363,7 @@ const LIVE_CLAUSES: Record<WorkCategory, (count: number) => string> = {
   webSearch: (n) => (n === 1 ? 'searching the web' : `searching the web (${n})`),
   mcpToolCall: (n) => (n === 1 ? 'calling 1 integration' : `calling ${n} integrations`),
   memory: () => 'using memory',
+  widget: () => 'working on a widget',
   subAgentActivity: (n) => (n === 1 ? 'running 1 sub-agent' : `running ${n} sub-agents`),
   todoList: () => 'updating the plan',
   other: (n) => (n === 1 ? 'calling 1 tool' : `calling ${n} tools`),
@@ -624,6 +637,17 @@ export function describeWorkItemLine(
     const args = parseToolArgsObject(item.args);
     const about = [args?.fact, args?.topic, args?.query].find((value): value is string => typeof value === 'string' && value.trim() !== '') ?? '';
     return { icon, verb: live ? running : done, target: about, targetTitle: about, codeStyle: false, fileTarget: null };
+  }
+  if (category === 'widget') {
+    const [done, running, tried] = WIDGET_TOOL_VERBS.get(memoryToolKey(item.tool))!;
+    const args = parseToolArgsObject(item.args);
+    const guide = args?.what === 'guide';
+    const about = typeof args?.name === 'string' ? args.name.trim() : !guide && typeof args?.what === 'string' ? args.what : '';
+    return {
+      icon,
+      verb: guide ? (live ? 'Reading the widget guide' : 'Read the widget guide') : live ? running : failed ? tried : done,
+      target: about, targetTitle: about, codeStyle: false, fileTarget: null,
+    };
   }
   if (category === 'mcpToolCall') {
     const label = item.server ? `${item.server} · ${item.tool}` : item.tool;

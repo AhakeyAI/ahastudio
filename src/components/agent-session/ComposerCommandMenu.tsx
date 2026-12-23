@@ -10,6 +10,7 @@ import {
   Folder,
   Gauge,
   History,
+  LayoutDashboard,
   Layers,
   MessageSquareWarning,
   Minimize2,
@@ -28,19 +29,20 @@ import {
   type SlashCommandItem,
 } from '../../lib/composer-slash-commands';
 import type { ComposerTrigger } from '../../lib/composer-tokens';
-import type { CodexFileMatch, CodexSkillOption } from '../../types';
+import type { CodexFileMatch, CodexSkillOption, WidgetRecord } from '../../types';
 
 export type ComposerSuggestion =
   | { kind: 'slash'; id: string; item: SlashCommandItem }
   | { kind: 'skill'; id: string; skill: CodexSkillOption; sourceKind: SkillSourceKind }
-  | { kind: 'file'; id: string; file: CodexFileMatch };
+  | { kind: 'file'; id: string; file: CodexFileMatch }
+  | { kind: 'widget'; id: string; widget: WidgetRecord };
 
 type MenuKind = ComposerTrigger['kind'];
 
 const MENU_HEADINGS: Record<MenuKind, string> = {
   slash: '斜杠命令',
   skill: '技能',
-  file: '文件',
+  file: '文件和组件',
 };
 
 const MENU_LOADING: Record<MenuKind, string> = {
@@ -52,7 +54,7 @@ const MENU_LOADING: Record<MenuKind, string> = {
 const MENU_EMPTY: Record<MenuKind, string> = {
   slash: '没有匹配的命令',
   skill: '没有匹配的技能，可输入 / 浏览命令',
-  file: '没有匹配的文件',
+  file: '没有匹配的文件或组件',
 };
 
 function SlashIcon({ item }: { item: SlashCommandItem }) {
@@ -66,6 +68,7 @@ function SlashIcon({ item }: { item: SlashCommandItem }) {
     case 'feedback': return <MessageSquareWarning size={13} aria-hidden="true" />;
     case 'history': return <History size={13} aria-hidden="true" />;
     case 'brain': return <Blocks size={13} aria-hidden="true" />;
+    case 'widget': return <LayoutDashboard size={13} aria-hidden="true" />;
     case 'rename': return <PencilLine size={13} aria-hidden="true" />;
   }
 }
@@ -100,7 +103,7 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
     ? suggestion.item.description
     : suggestion.kind === 'skill'
       ? suggestion.skill.description || SKILL_SOURCE_LABELS[suggestion.sourceKind].skillLabel
-      : suggestion.file.path;
+      : suggestion.kind === 'widget' ? `组件 · 第 ${suggestion.widget.latest} 版` : suggestion.file.path;
   const hint = suggestion.kind === 'slash' && suggestion.item.type !== 'skill' ? suggestion.item.hint : undefined;
   const sourceKind = suggestion.kind === 'slash' && suggestion.item.type === 'skill'
     ? suggestion.item.sourceKind
@@ -125,6 +128,8 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
         <SlashIcon item={suggestion.item} />
       ) : suggestion.kind === 'skill' ? (
         <Sparkles size={13} aria-hidden="true" />
+      ) : suggestion.kind === 'widget' ? (
+        <LayoutDashboard size={13} aria-hidden="true" />
       ) : (
         <FileText size={13} aria-hidden="true" />
       )}
@@ -138,6 +143,8 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
           suggestion.item.label
         ) : suggestion.kind === 'skill' ? (
           suggestion.skill.name
+        ) : suggestion.kind === 'widget' ? (
+          suggestion.widget.name
         ) : (
           suggestion.file.fileName
         )}

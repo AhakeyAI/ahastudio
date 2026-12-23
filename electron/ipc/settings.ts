@@ -93,6 +93,7 @@ export interface OrchestrationSettingsPatch {
   workstreamAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
   autoMemoryEnabled?: boolean;
+  htmlWidgetsEnabled?: boolean;
   memoryTidyUp?: Partial<MemoryTidyUpSettings>;
   maxRunningAgents?: number;
   maxRunningAgentsPerCli?: number;
@@ -108,6 +109,7 @@ const ORCHESTRATION_SETTING_KEYS = new Set([
   'workstreamAutoTeam',
   'swarmAutoCleanup',
   'autoMemoryEnabled',
+  'htmlWidgetsEnabled',
   'memoryTidyUp',
   'agentModels',
   'taskKinds',
@@ -130,7 +132,7 @@ export function buildOrchestrationSettingsUpdate(
 
   const next = normalizeOrchestrationSettings(current);
 
-  for (const key of ['swarmAutoTeam', 'workstreamAutoTeam', 'swarmAutoCleanup', 'autoMemoryEnabled'] as const) {
+  for (const key of ['swarmAutoTeam', 'workstreamAutoTeam', 'swarmAutoCleanup', 'autoMemoryEnabled', 'htmlWidgetsEnabled'] as const) {
     if (!Object.prototype.hasOwnProperty.call(patchObj, key)) continue;
     if (typeof patchObj[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
     // swarmAutoTeam defaults off, so only turning it on is stored; the others default on.

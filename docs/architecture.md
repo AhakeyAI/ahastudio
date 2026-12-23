@@ -4,6 +4,7 @@
 
 - 持久化、全文检索与升级恢复：[SQLite 存储与恢复契约](./sqlite-storage.md)
 - 自动记忆与后台整理：[Auto Memory 自动记忆](./auto-memory.md)
+- 对话里的生成式界面：[HTML 组件](./html-widgets.md)
 - 多 Agent 受控 Git 交付：[ADR D7.1: Person-scoped managed Git delivery](./adr-d7-1-managed-git-delivery.md)
 - 视觉与交互规范：[AhaStudio UI 规范](./UI-STYLEGUIDE.md)
 

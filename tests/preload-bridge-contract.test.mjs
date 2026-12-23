@@ -10,6 +10,7 @@ function loadPreload(options = {}) {
   const ons = [];
   const removals = [];
   const exposures = [];
+  const mainWorldScripts = [];
   const ipcRenderer = {
     invoke: (...args) => { invocations.push(args); return Promise.resolve({ ok: true }); },
     send: (...args) => { sends.push(args); },
@@ -18,6 +19,7 @@ function loadPreload(options = {}) {
   };
   const contextBridge = {
     exposeInMainWorld: (name, api) => exposures.push({ name, api }),
+    executeInMainWorld: ({ func }) => { mainWorldScripts.push(func); },
   };
   const webUtils = {
     getPathForFile: options.getPathForFile ?? ((file) => file?.path ?? ''),
@@ -26,8 +28,8 @@ function loadPreload(options = {}) {
     if (name === 'electron') return { contextBridge, ipcRenderer, webUtils };
     throw new Error(`unexpected require ${name}`);
   };
-  new Function('require', 'process', preloadSource)(requireStub, process);
-  return { api: exposures[0]?.api, exposures, invocations, sends, ons, removals };
+  new Function('require', 'process', preloadSource)(requireStub, { platform: process.platform, isMainFrame: options.isMainFrame ?? true });
+  return { api: exposures[0]?.api, exposures, mainWorldScripts, invocations, sends, ons, removals };
 }
 
 function walkFunctions(value, path = [], out = []) {
@@ -48,6 +50,13 @@ test('preload exposes the bridge exactly once as vibeMeet', () => {
   assert.equal(harness.exposures.length, 1);
   assert.equal(harness.exposures[0].name, 'vibeMeet');
   assert.equal(typeof harness.api, 'object');
+});
+
+test('a subframe gets no bridge and only loses WebRTC', () => {
+  const harness = loadPreload({ isMainFrame: false });
+  assert.deepEqual(harness.exposures, []);
+  assert.equal(harness.mainWorldScripts.length, 1);
+  assert.match(String(harness.mainWorldScripts[0]), /RTC/);
 });
 
 test('preload routes payload-shaping methods with exact positional and object contracts', async () => {
@@ -112,6 +121,7 @@ const routedNamespaces = {
   appUpdate: 'app-update',
   windowControls: 'window',
   diagnostics: 'diagnostics',
+  widgets: 'widgets',
 };
 const channelSuffixOverrides = {
   git: {
@@ -318,6 +328,7 @@ function collectMainProcessChannels() {
       }
     }
     for (const match of source.matchAll(/\bhandle\(\s*'(memory:[^']+)'/g)) invoke.add(match[1]);
+    for (const match of source.matchAll(/\bon\(\s*'(widgets:[^']+)'/g)) invoke.add(match[1]);
     if (file === 'asr.ts') {
       // asr.ts registers through local wrappers delegating to the guard or ipcMain.
       for (const match of source.matchAll(/\bhandle\(\s*'(asr:[^']+)'/g)) invoke.add(match[1]);

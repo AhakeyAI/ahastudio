@@ -254,6 +254,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   (offline by default; `--live codex|claude` uses CLI quota).
   Visual harness: `screenshot/brain-preview.html` (mocked bridge, `?view=facts|edit|history|user|review|receipt|empty&w=340&theme=dark`)
   with `ASV_URL` / `ASV_SHOTS` pointing `screenshot/capture.cjs` at it; its CSS imports must match `src/main.tsx`.
+- `electron/widgets/` — HTML widgets, generative UI in the person's own conversations (`docs/html-widgets.md`), adapted from Pi Roam:
+  `widget-frame.ts` (page, script bridge, CSP), `widget-base-style.ts` (the default look and `aha-` classes; every rule in `:where()`), `widget-ops.ts` (state ops; its source text also runs in the frame, so it stays
+  self-contained), `widget-store.ts` (versions / state / errors in `app-state.db` `state_documents`, domains `widget:*`,
+  `widget-state:*`, `widget-html:*`), `widget-frames.ts` (open windows, `aha-widget:` pages, code runs), `widget-mcp.ts` (`WidgetMake` /
+  `WidgetEdit` / `WidgetRead` / `WidgetState` / `WidgetRun` on all three planes; never for sub-agents or Swarm members). IPC `widgets:*` in
+  `electron/ipc/widgets.ts`. A widget is untrusted: `aha.send` and network access need the person's click outside the iframe, the
+  preload bridge is exposed only in the main frame, and in subframes `preload.cjs` only removes WebRTC. Switch `htmlWidgetsEnabled` (default on), independent
+  of memory. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
+  `tests/e2e-ui/06-html-widgets.spec.mjs`; after touching the frame, CSP or preload run `node scripts/widget-sandbox-smoke.cjs`; real CLI:
+  `scripts/widget-acceptance.mjs` (uses quota).
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,
   conversation `DiffBlock`, member `WorktreeDiff`); its model is `src/lib/unified-diff-model.ts`. Code
   review context goes to conversations / the Orchestrator / PTYs via `src/lib/agent-prompt-targets.ts`
