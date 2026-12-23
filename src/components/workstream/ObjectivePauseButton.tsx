@@ -1,11 +1,15 @@
-import { useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 import { workstreamClient } from '../../lib/workstream-client';
 import { objectivePauseScope } from '../../lib/workstream-panel-model';
 import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui';
 
 export function usePauseScope(workstreamId: string) {
-  const { spaces, snapshot } = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
-  const agents = (spaces[workstreamId] ?? snapshot)?.agents;
+  const subscribe = useCallback(
+    (listener: () => void) => workstreamClient.subscribeSpace(workstreamId, listener),
+    [workstreamId],
+  );
+  const space = useSyncExternalStore(subscribe, () => workstreamClient.spaceSnapshot(workstreamId));
+  const agents = space?.agents;
   return useMemo(() => objectivePauseScope(agents?.filter((agent) => agent.workstreamId === workstreamId) ?? []), [agents, workstreamId]);
 }
 

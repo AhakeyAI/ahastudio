@@ -65,7 +65,10 @@ const LazySessionHistoryPanel = lazy(() =>
 import { SessionTurnList } from './agent-session/SessionTurnList';
 import { TimelineHistoryContext, TimelineOlderSlot } from './agent-session/timeline-history';
 import { AgentSessionContext } from './agent-session/session-context';
-import { WidgetDialog } from './widgets/WidgetDialog';
+
+const LazyWidgetDialog = lazy(() =>
+  import('./widgets/WidgetDialog').then((m) => ({ default: m.WidgetDialog })),
+);
 import {
   SessionDisclosureContext,
   SessionReplyRevealsContext,
@@ -878,7 +881,11 @@ export function AgentSessionView({
           </button>
         )}
 
-        {sessionId && widgetsOpen && <WidgetDialog sessionId={sessionId} onClose={closeWidgets} />}
+        {sessionId && widgetsOpen && (
+          <Suspense fallback={null}>
+            <LazyWidgetDialog sessionId={sessionId} onClose={closeWidgets} />
+          </Suspense>
+        )}
 
         <div className="asv-dock" ref={dockRef}>
           {!hidden && direct && sessionId && info?.swarmId && info.status !== 'closed' && (
@@ -910,7 +917,7 @@ export function AgentSessionView({
           )}
           {direct && sessionId && <TidyUpLine target={{ kind: 'session', id: sessionId }} />}
           {direct && sessionId && <SalvageLine target={{ kind: 'session', id: sessionId }} />}
-          {direct && orchestratorOf && info?.status !== 'closed' && (
+          {!hidden && direct && orchestratorOf && info?.status !== 'closed' && (
             <ObjectiveLine
               key={orchestratorOf}
               workstreamId={orchestratorOf}

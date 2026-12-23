@@ -925,7 +925,7 @@ export class WorkerTimeline {
             assistant = true;
             items.push({ ...item, text: turn.status === 'running' ? '' : item.text.slice(0, 512) });
             break;
-          case 'notice': items.push({ ...item, memory: undefined, text: item.text.slice(0, 96) }); break;
+          case 'notice': items.push({ ...item, memory: undefined, widget: undefined, text: item.text.slice(0, 96) }); break;
           case 'plan': items.push({ ...item, text: '', explanation: null, steps: [] }); break;
           case 'reasoning': items.push({ ...item, text: '', summary: '' }); break;
         }

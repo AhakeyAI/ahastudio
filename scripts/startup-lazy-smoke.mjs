@@ -338,6 +338,7 @@ try {
       'SessionHistoryPanel-',
       'StageAgentView-',
       'StagePreviewTab-',
+      'WidgetDialog-',
     ]) {
       assert.ok(!mainFiles.includes(forbidden), `main window eagerly loaded deferred chunk ${forbidden}: ${mainFiles}`);
     }
