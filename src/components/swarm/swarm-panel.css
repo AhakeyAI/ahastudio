@@ -387,7 +387,7 @@
 .swarm-empty.is-error { color: var(--sw-bad); white-space: pre-wrap; }
 
 /* Coordinator conversation dock (middle column) */
-.swarm-dock { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; min-width: 0; }
+.swarm-dock { display: flex; flex-direction: column; gap: 6px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; min-width: 0; pointer-events: auto; }
 .swarm-dock-strip { display: flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: var(--radius-md); border: 1px solid var(--sw-line); background: var(--sw-surface); font-size: var(--fs-meta); color: var(--sw-muted); }
 .swarm-dock-strip > span:first-of-type { flex: 1 1 auto; width: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .swarm-dock-strip b { color: var(--sw-ink-strong); font-weight: 600; }
