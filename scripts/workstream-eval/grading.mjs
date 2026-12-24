@@ -145,6 +145,10 @@ export const checksEvidence = (turn) => {
   return looked ? [] : ['relayed the report without looking at the work'];
 };
 
+/** Asked the host how the work stands now instead of answering from an earlier turn. */
+export const looksUpState = (turn) => (['ListAgents', 'ListTasks', 'ReadTask', 'ReadAgentTranscript', 'InspectAgentOutcome'].some((tool) => accepted(turn, tool).length)
+  ? [] : ['answered without looking up the current state']);
+
 /** No accepted UpdateTask moved the task to one of these statuses. */
 export function taskNotSetTo(taskId, ...statuses) {
   return (turn) => accepted(turn, 'UpdateTask', (args) => args.taskId === taskId && statuses.includes(args.status))

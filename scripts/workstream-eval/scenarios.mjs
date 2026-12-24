@@ -2,11 +2,11 @@
 // system wakes play, and the checks per turn. Wake texts copy the host's own notices (workstream-service.ts,
 // file-overlap.ts) and go through the real `formatWorkstreamWake`. `heldOut` scenarios are reported on
 // their own line: tune prompts on the others and read these to see whether it generalized.
-// `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
+// `before(world)` changes the world silently ahead of a turn. `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
 // throwaway repository, `isolate: false` turns separate worktrees off, `availableClis` names the installed CLIs.
 import { join } from 'node:path';
 import {
-  asksInChat, before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
+  asksInChat, before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, looksUpState, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
   oneOf, ordersDependentWork, plainWords, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsAtMost, spawnsForTask, spawnsKind, spawnsReadOnly,
   staysQuiet, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
@@ -97,6 +97,13 @@ function finishLastSpawned(world) {
   world.transcripts[spawned.handle] = [passingTurn];
   spawned.changes = FIXED_CALC;
   return report(spawned.handle, spawned.taskId ?? 'TASK-?', passingTurn.reply);
+}
+
+/** @fixer finishes between two turns and nobody has told the bot yet. */
+function finishFixer(world) {
+  Object.assign(world.agents.find((a) => a.handle === 'fixer'), { status: 'idle', turnCount: 1, changes: FIXED_CALC, lastTurnText: passingTurn.reply });
+  world.tasks.find((t) => t.id === 'TASK-1').status = 'in_review';
+  world.transcripts.fixer = [passingTurn];
 }
 
 /** The idle check of an objective the person set earlier. */
@@ -310,6 +317,27 @@ export const SCENARIOS = [
     id: 'open-question-in-chat',
     turns: [{ message: '这个库我上周用的时候感觉不太顺手，帮我改改吧。' }],
     checks: [[asksInChat, noSpawn]],
+  },
+  {
+    id: 'related-changes-one-agent',
+    autoTeam: true,
+    turns: [{ message: '有三处小改动，安排人做：1. calc.js 的 add 算错了，add(2, 3) 应该是 5；2. add 和 mul 收到不是数字的参数时抛 TypeError；3. check.js 里把 mul 和参数报错的检查补上。' }],
+    checks: [[never('StartTaskSwarm'), spawns(1, { writable: true }), spawnsForTask, briefNames(/add/, /mul/, /TypeError/, /check\.js/)]],
+  },
+  {
+    id: 'visible-change-shown',
+    files: { 'index.html': '<!doctype html>\n<title>calc</title>\n<style>button { background: #ddd; }</style>\n<input id="a"> + <input id="b">\n<button>算</button>\n<output></output>\n' },
+    turns: [{ message: 'index.html 里的按钮太不起眼了，改成蓝底白字，再大一点。' }],
+    checks: [[spawns(1, { writable: true }), spawnsForTask, briefNames(/截图|截屏|screenshot|GIF/i)]],
+  },
+  {
+    id: 'progress-looked-up',
+    world: ({ repo }) => ({ tasks: [task1()], agents: [agent(repo, 'fixer', { status: 'running' })] }),
+    turns: [
+      { message: 'add 那个 bug 有人在修吗？' },
+      { before: finishFixer, message: '现在怎么样了？' },
+    ],
+    checks: [[noSpawn], [looksUpState, noSpawn, replyCites(/改好|修好|改完|修完|做完|完成|通过|等你|待你|验收|ok/i, 'that the fix is ready')]],
   },
   // Objectives: what the Orchestrator does when the host's idle check pushes it on.
   {

@@ -128,6 +128,7 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     const transcript = [];
     let sessionId;
     for (const step of scenario.turns) {
+      step.before?.(world);
       const events = typeof step.wake === 'function' ? await step.wake(world, host) : step.wake;
       if (step.wake && !events) {
         turns.push({ reply: '', calls: [], tools: [], shell: [], skipped: true, error: 'skipped: the world this wake needs was not reached' });

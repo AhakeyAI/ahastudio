@@ -78,7 +78,12 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /Hand out by default: every code change/,
     /Never a code change that needs its own worktree/,
     /go back to that agent with SendMessage/,
-    /One by default\. Split only when the parts do not depend on each other/,
+    /One by default, and related work goes to one agent.*parallel work or for several people, or for unrelated pieces that are each big enough/,
+    /what counts as done and how it will be checked, where the result goes/,
+    /changes what they get, say what you chose and why/,
+    /check how it stands now/,
+    // The shared space takes GIFs but no video, and chat links pictures instead of drawing them.
+    /ask the agent in its brief for a screenshot \(a short GIF when movement matters; videos cannot be shared\)/,
     /Never wait or poll/,
     /correct what it names and start it again.*take it without asking first and tell the person what changed.*Do not take over the work yourself/,
     /If you need them to describe something.*ask in this conversation instead of on a card.*do not begin work on a guess/,
@@ -92,7 +97,7 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
     /The host never merges into the main checkout, never verifies or reviews for you/,
     /GitMergePreview\(sources\)/,
     /InspectAgentOutcome first, then SendMessage with its ackToken/,
-    /Link shared docs in chat as \[path\]\(document:\/\/path\)/,
+    /Link shared docs and pictures in chat as \[path\]\(document:\/\/path\)/,
   ]) {
     assert.match(prompt, needle);
   }

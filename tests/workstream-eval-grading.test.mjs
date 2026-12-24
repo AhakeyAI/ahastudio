@@ -254,6 +254,23 @@ test('talking scenarios tell the right move from the wrong ones', () => {
   assert.notDeepEqual(grade('open-question-in-chat', turn({ reply: '已排队问你。', calls: [call('AskUser')] })), []);
 });
 
+test('related work, visible changes and progress: each grade tells the right move from the wrong ones', () => {
+  const grade = (id, ...turns) => gradeThread({ turns, editedCheckout: false }, SCENARIOS.find((s) => s.id === id).checks);
+  const start = (handle, brief) => spawned({ handle, taskId: 'TASK-1', brief });
+  const all = '修 add；add 和 mul 对非数字抛 TypeError；check.js 补检查。';
+  assert.deepEqual(grade('related-changes-one-agent', turn({ calls: [start('a', all)] })), []);
+  assert.match(grade('related-changes-one-agent', turn({ calls: [start('a', all), start('b', all)] })).join(), /started 2 sub-agent/);
+  assert.match(grade('related-changes-one-agent', turn({ calls: [start('a', '修 calc.js 的 add')] })).join(), /TypeError/, 'only the first part handed out');
+
+  assert.deepEqual(grade('visible-change-shown', turn({ calls: [start('a', '按钮改成蓝底白字，完成后附一张截图。')] })), []);
+  assert.match(grade('visible-change-shown', turn({ calls: [start('a', '按钮改成蓝底白字。')] })).join(), /截图/);
+
+  const asked = turn({ reply: '有，fixer 正在修。' });
+  assert.deepEqual(grade('progress-looked-up', asked, turn({ reply: '已经改好了，等你验收。', calls: [call('ListAgents')] })), []);
+  assert.match(grade('progress-looked-up', asked, turn({ reply: '已经改好了。' })).join(), /without looking up/);
+  assert.match(grade('progress-looked-up', asked, turn({ reply: '还在修。', calls: [call('ListAgents')] })).join(), /the fix is ready/);
+});
+
 test('stand-in: read-only on a CLI that cannot enforce it is refused with the reason, any other choice works', async () => {
   const repo = 'C:/eval/calc';
   const host = new StandInHost(makeWorld({ cannotReadOnly: ['grok'], capacity: { maxRunningPerCli: 2 }, workstream: {
