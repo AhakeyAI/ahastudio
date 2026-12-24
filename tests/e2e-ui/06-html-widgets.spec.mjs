@@ -99,6 +99,12 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   const card = page.locator('.aha-widget');
   const frame = card.frameLocator('iframe');
   const realm = async () => (await card.locator('iframe').elementHandle()).contentFrame();
+  // A frame that just loaded can be on screen before the browser routes the mouse to it, and a click sent then is lost.
+  const reachable = (button) => waitFor('the mouse reaches the widget', async () => {
+    await page.mouse.move(0, 0);
+    await button.hover();
+    return button.evaluate((one) => one.matches(':hover'));
+  });
   await frame.getByText('次数 0').waitFor();
   await shot(page, '01-card');
   assert.deepEqual(await (await realm()).evaluate(() => ({
@@ -112,9 +118,14 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await card.getByText('可联网').waitFor();
   await frame.getByText('次数 0').waitFor();
   assert.equal(await card.getByRole('button', { name: /个错误/ }).count(), 0);
+  const online = await card.locator('iframe').getAttribute('src');
   await card.getByRole('button', { name: '组件操作' }).click();
   await page.getByRole('menuitem', { name: '不再允许联网' }).click();
   await card.getByText('可联网').waitFor({ state: 'hidden' });
+  await page.getByRole('menu').waitFor({ state: 'hidden' });
+  await waitFor('the widget loaded again', async () => (await card.locator('iframe').getAttribute('src')) !== online);
+  await frame.getByText('次数 0').waitFor();
+  await reachable(frame.getByRole('button', { name: '加一' }));
 
   await frame.getByRole('button', { name: '加一' }).click();
   await frame.getByText('次数 1').waitFor();
@@ -163,6 +174,7 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await card.getByRole('button', { name: '放大' }).click();
   const large = dialog.frameLocator('iframe');
   await large.getByText('次数 2').waitFor();
+  await reachable(large.getByRole('button', { name: '加一' }));
   await large.getByRole('button', { name: '加一' }).click();
   await large.getByText('次数 3').waitFor();
   await shot(page, '04-enlarged');
