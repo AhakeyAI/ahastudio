@@ -21,7 +21,7 @@ import type {
   TurnDelivery,
 } from '../orchestration/agent-session-driver.js';
 import { EXIT_CONFIRM_MS } from '../orchestration/agent-session-driver.js';
-import { approvalToolName, headlessWorkerSupportError } from '../orchestration/headless-workers.js';
+import { approvalToolName, headlessWorkerSupportError, headlessWorkerSupports, isHeadlessWorkerDriver } from '../orchestration/headless-workers.js';
 import {
   confinedWriteProblem,
   evaluatePermissionRequest,
@@ -49,7 +49,7 @@ import { deliverSteer, HostTimeoutError, resolveSteerTurn, startTurnClassified, 
 import { buildMemoryProtocol, loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader } from '../agent-runtime/brain-prompt.js';
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
-import { AgentAdmission } from '../agent-runtime/admission.js';
+import { AgentAdmission, type AdmissionForecast } from '../agent-runtime/admission.js';
 import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn-failure.js';
 import { changedFilesSince, type FileOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
@@ -590,14 +590,30 @@ export class WorkstreamAgentRunner {
   /**
    * The synchronous half of `prepareAgent`: every validation, and the worktree still to create. A
    * worktree agent is recorded with `worktreePath: null` (see `workspacePending`) until it exists.
+   * `inspectOnly`: read-only was asked for on a CLI that cannot enforce it, so the agent is recorded as
+   * writable in its own worktree and has to be told not to edit.
    */
-  planAgent(workstream: Workstream, input: SpawnPlanInput): { agent: NewAgentInput; worktree: WorktreeFactoryInput | null } {
-    const policyCap = input.policyCap;
+  planAgent(workstream: Workstream, input: SpawnPlanInput): { agent: NewAgentInput; worktree: WorktreeFactoryInput | null; inspectOnly: boolean } {
+    let policyCap = input.policyCap;
     if (policyCap !== undefined && !isWorkerPolicyCap(policyCap)) {
       throw new WorkstreamError('invalid_argument', `无效的 policyCap：${String(policyCap)}`);
     }
-    const readOnly = input.role === 'listener' || input.readOnly === true || policyCap === 'read-only';
+    let readOnly = input.role === 'listener' || input.readOnly === true || policyCap === 'read-only';
     const cliId = String(input.cliId ?? '').trim();
+    const inspectOnly = input.role === 'task-agent' && readOnly && isHeadlessWorkerDriver(cliId) && !headlessWorkerSupports(cliId, 'read-only');
+    if (inspectOnly) {
+      // The main checkout is out of the question; its own worktree is the only place it may run.
+      const obstacle = resolveAgentPolicy(workstream.autonomy, { readOnly: false }) === 'read-only' ? '这个 Workstream 的权限天花板是只读'
+        : !workstream.autonomy.isolateWritableTasks ? '这个 Workstream 关闭了独立 worktree 隔离'
+          : !(input.repoId === undefined ? workstream.primaryRepoId : input.repoId) ? '没有绑定仓库' : null;
+      if (obstacle) {
+        throw new WorkstreamError('invalid_argument',
+          `${cliId} 不能强制只读，只能改在独立 worktree 里运行；但${obstacle}，所以无法派发。请换用 codex、claude 或 pi；如果 CLI 是人在设置里固定的，请告诉人。`,
+          { reason: 'read_only_unsupported' });
+      }
+      readOnly = false;
+      if (policyCap === 'read-only') policyCap = undefined;
+    }
     const policy = resolveAgentPolicy(workstream.autonomy, { readOnly, policyCap });
     if (!readOnly && policy === 'read-only') {
       throw new WorkstreamError('operation_rejected', '这个 Workstream 的权限天花板是只读，只能派发只读 Agent（readOnly=true）。');
@@ -611,14 +627,15 @@ export class WorkstreamAgentRunner {
       readOnly, repoId: repo?.repoId ?? null, taskId: input.taskId ?? null, cwd: repo?.rootPath ?? workstream.orchestratorCwd,
       workspaceMode: 'inherit', ...(policyCap ? { policyCap } : {}),
     };
-    if (readOnly) return { agent: base, worktree: null };
+    if (readOnly) return { agent: base, worktree: null, inspectOnly };
     if (!repo) {
       throw new WorkstreamError('invalid_argument', '可写 task-agent 需要绑定仓库（repoId）；只产出共享文档的任务请用 readOnly=true。');
     }
-    if (!workstream.autonomy.isolateWritableTasks) return { agent: base, worktree: null };
+    if (!workstream.autonomy.isolateWritableTasks) return { agent: base, worktree: null, inspectOnly };
     return {
       agent: { ...base, workspaceMode: 'worktree', worktreePath: null },
       worktree: { repoRootPath: repo.rootPath, handle: input.handle, taskId: input.taskId ?? null },
+      inspectOnly,
     };
   }
 
@@ -703,6 +720,23 @@ export class WorkstreamAgentRunner {
 
   isRunning(agentId: string): boolean {
     return this.delivering.has(agentId) || Boolean(this.runtimes.get(agentId)?.turnKey);
+  }
+
+  /** The key of the turn running now, or null (also while the host is stopping the process). */
+  currentTurn(agentId: string): string | null {
+    const rt = this.runtimes.get(agentId);
+    return rt && !rt.stopping ? rt.turnKey : null;
+  }
+
+  /** Why this agent's queued work would have to wait, counting agents that are still being prepared. */
+  queueForecast(agent: WorkstreamAgent): AdmissionForecast | null {
+    const priorityOf = (candidate: WorkstreamAgent) => this.deps.turnPriority?.(candidate);
+    const others = [...this.queues].flatMap(([id, queue]) => {
+      if (id === agent.id || !(this.wantsTurn(id) || this.delivering.has(id)) || this.isParked(id) || this.runtimes.get(id)?.turnKey) return [];
+      const other = this.deps.store.getAgent(queue.workstreamId, id);
+      return other ? [{ id, cliId: other.cliId, priority: priorityOf(other) }] : [];
+    });
+    return this.admission.forecast({ id: agent.id, cliId: agent.cliId, priority: priorityOf(agent) }, others);
   }
 
   hasRuntime(agentId: string): boolean {
@@ -948,6 +982,13 @@ export class WorkstreamAgentRunner {
 
   /** Whether a queued turn may start now: not closed, not held, and the agent is live and gate-free. */
   private mayStart(agentId: string): boolean {
+    if (!this.wantsTurn(agentId) || this.preparing.has(agentId)) return false;
+    const agent = this.deps.store.getAgent(this.queues.get(agentId)!.workstreamId, agentId);
+    return Boolean(agent && !workspacePending(agent));
+  }
+
+  /** `mayStart` apart from a workspace that is still being created. */
+  private wantsTurn(agentId: string): boolean {
     const queue = this.queues.get(agentId);
     if (queue && this.deps.isPaused?.(queue.workstreamId, agentId)) return false;
     if (this.closed || this.holds.has(agentId) || !queue || queue.messages.length === 0 || this.deps.store.isWorkstreamReadOnly(queue.workstreamId)) return false;
@@ -955,8 +996,7 @@ export class WorkstreamAgentRunner {
     // Archived or unknown-outcome agents, and every agent of an archived Workstream, never start a
     // turn; the service gates before queueing, this is the last chokepoint.
     const workstream = this.deps.store.getWorkstream(queue.workstreamId);
-    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown
-      && !this.preparing.has(agentId) && !workspacePending(agent));
+    return Boolean(workstream && workstream.status !== 'archived' && agent && !agent.archived && !agent.lastOutcomeUnknown);
   }
 
   private async settleStop(agentId: string): Promise<void> {
@@ -2395,21 +2435,21 @@ function setupNotesSection(notes: string | undefined): string[] {
 
 /** The brief a standalone task-agent or listener gets on its first turn (rules only; the host enforces them). */
 export function buildTaskAgentPreamble(
-  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string,
+  workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string, opts: { inspectOnly?: boolean } = {},
 ): string {
   const listener = agent.role === 'listener';
   const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : '';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
     ...(task ?? agent.taskId ? [`Your task: ${task ? `${task.id} — ${task.title}` : agent.taskId}. Read it with ReadTask; keep its notes current with UpdateTask.`] : []),
-    `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : isolation}`,
+    `Workspace: ${agent.cwd}${agent.readOnly ? ' — read-only: inspect and report, never edit files.' : isolation}${opts.inspectOnly ? ' You were asked for as a read-only agent: inspect and report, do not edit files (your CLI cannot enforce it). It is a copy of the committed code, so uncommitted changes in the main checkout are not visible here.' : ''}`,
     '',
     'How to work:',
     '- Work silently. Report to @orchestrator with SendMessage only when you are done, blocked, or produced something others depend on; include evidence (what changed, how you checked it).',
     ...(listener ? [
       '- You may only create new proposal/alert tasks and append notes, fields or links to existing ones; never close or reassign tasks. Record an alert level as fields.severity: fields.priority and fields.blockedBy are reserved for the orchestrator\'s scheduling and are refused.',
     ] : [
-      '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask and tell @orchestrator. Only the orchestrator marks tasks done.',
+      '- When your work is ready for review, publish deliverables with SpaceDoc, set your task to in_review with UpdateTask, then send @orchestrator one final report with the result in the same turn (the host delivers the two together). Only the orchestrator marks tasks done.',
     ]),
     ...(agent.readOnly ? [] : [
       ...(agent.integrationId ? [

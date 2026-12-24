@@ -112,7 +112,7 @@ flowchart LR
 `electron/orchestration/agent-permissions.ts` 与 `electron/agent-runtime/autonomy.ts` 实现两层权限治理：
 
 - **直接对话（Direct）**：支持 `own`（沿用 CLI 自身配置）、`ask`、`accept-edits`、`auto`、`full-access` 五档，配合独立 `readOnly` 开关。启动参数与用户自定义参数经词法防冲突解析，避免静默覆盖。
-- **编排子 Agent（Workstream `task-agent` / Swarm `member`）**：有效权限取协调者天花板、角色上限与只读标记的交集，永远不授予无沙箱的 `full-access`；`full-auto` 下仅自动放行工作树内的常规读写/检查，越界写入、主检出/兄弟工作树写入及原生 Git 写命令一律由宿主硬拦截（Codex 保持 OS 沙箱开启，无沙箱 CLI 降为 `workspace-write` 并由宿主代答合规请求）。
+- **编排子 Agent（Workstream `task-agent` / Swarm `member`）**：有效权限取协调者天花板、角色上限与只读标记的交集，永远不授予无沙箱的 `full-access`；`full-auto` 下仅自动放行工作树内的常规读写/检查，越界写入、主检出/兄弟工作树写入及原生 Git 写命令一律由宿主硬拦截（Codex 保持 OS 沙箱开启，无沙箱 CLI 降为 `workspace-write` 并由宿主代答合规请求）。对不能强制只读的 CLI（Grok、Antigravity）请求只读 Task agent 时，宿主改为在独立 worktree 里运行并要求它只检查不改文件（`inspectOnly`，存于 `agentControls`），绝不放进主检出；隔离关闭、天花板只读、没有仓库或角色是 listener 时拒绝。
 
 ---
 
@@ -126,8 +126,8 @@ Workstream 与 Swarm 共享同一套执行底座，避免双份状态机漂移�
 | `driver-launcher.ts` + `agent-process.ts` | 统一子 Agent 进程启动、先恢复原会话失败后起新进程的重试策略、单一存活判定与传输断开保留栅栏 |
 | `writer-fence.ts` | 单写者槽位管理、有界停机、未确认退出（`stop_unconfirmed`）保持栅栏、OS 退出确认后补投挂起消息 |
 | `turn-delivery.ts` + `turn-failure.ts` | I4 投递结果分类（`accepted` / `not_accepted` / `unknown`）、`steer` 实时注入路由，以及仅依据驱动 `stopReason` / `error` 的失败分类（识别限额错误） |
-| `wake-queue.ts` | 全应用唯一的 `SystemWakeQueue`：Workstream Orchestrator 以 `workstreamId` 为键，普通对话的 Swarm 协调者以 `swarm-coordinator:<sessionId>` 为键；统一单飞投递、2 秒聚合窗、字节预算与无损溢出、90 秒投递上限、`target.prepare`（5 分钟）与拒绝退避重试（5s / 30s / 2m / 10m） |
-| `admission.ts` + `file-overlap.ts` | 跨 Workstream 与 Swarm 的全局并发准入控制（默认全局最多 4 个运行中子 Agent、单 CLI 最多 2 个，均可在设置中配置，0 为关闭）、按任务优先级与等待老化（5 分钟升一档）调度、限额冷却期、审批等待停泊与答复后高优回队列（优先级 `-1`）；`FileOverlapTracker` 在两名活写者改到同一文件后发出非阻塞 `[overlap]` 提示 |
+| `wake-queue.ts` | 全应用唯一的 `SystemWakeQueue`：Workstream Orchestrator 以 `workstreamId` 为键，普通对话的 Swarm 协调者以 `swarm-coordinator:<sessionId>` 为键；统一单飞投递、2 秒聚合窗、字节预算与无损溢出、90 秒投递上限、`target.prepare`（5 分钟）与拒绝退避重试（5s / 30s / 2m / 10m）。事件可带 `stale`（投递前已不成立就丢弃）与 `held`（等同一回合里紧随其后的汇报：任务 `in_review` 后等子 Agent 的报告或回合结束再合并为一次唤醒；重启后不再等待） |
+| `admission.ts` + `file-overlap.ts` | 跨 Workstream 与 Swarm 的全局并发准入控制（默认全局最多 4 个运行中子 Agent、单 CLI 最多 4 个，均可在设置中配置，0 为关闭）、按任务优先级与等待老化（5 分钟升一档）调度、只读的排队预测（`forecast`，`SpawnAgent` 用它返回 `queuedFor`）、限额冷却期、审批等待停泊与答复后高优回队列（优先级 `-1`）；`FileOverlapTracker` 在两名活写者改到同一文件后发出非阻塞 `[overlap]` 提示 |
 | `mutation-guard.ts` + `delivery-ports.ts` | MCP 写调用幂等重放、异参拒绝（409）与未完成调用 `unknown` 拦截 |
 | `timeline-journal.ts` + `attachment-gc.ts` | 统一批量落盘时间线（100ms / 512 项 / 4 MiB 合批，8 MiB 暂停 / 4 MiB 恢复 CLI stdout 背压）与基于引用声明的附件回收 |
 | `git-delivery-policy.ts` + `git-delivery-tools.ts` + `git-delivery-approvals.ts` + `worktree.ts` | D7.1 权限交集、5 个受管 Git 工具引擎、人工 ASK 审批/会话信任与统一工作树安全清理证明（`git-merge-proof.ts`） |

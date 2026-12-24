@@ -583,7 +583,8 @@ export function parseMessageToolCard(item: TaskToolItemLike, context: MessageCar
         hint: handle ? `@${handle} · 打开这个 Agent` : known.hint,
       };
   const cli = str(result?.cliId) ?? str(args.cli);
-  const readOnly = result?.readOnly === true || args.readOnly === true;
+  // The host may have changed what was asked for (a CLI that cannot enforce read-only).
+  const readOnly = typeof result?.readOnly === 'boolean' ? result.readOnly : args.readOnly === true;
   const meta = [
     ...(cli ? [cli] : []),
     ...(args.role === 'listener' || result?.role === 'listener' ? ['监听'] : []),
@@ -658,7 +659,8 @@ export interface ParsedWorkstreamWake {
 // One wake format for Workstream Orchestrators and conversations coordinating a Swarm (agent-runtime/wake-queue.ts).
 const WAKE_TITLE_RE = /^\[(?:Workstream|Swarm) (.+) · system wake\]$/;
 const WAKE_EVENT_RE = /^- \[(P\d)\]\[([\w-]+)\] ?(.*)$/;
-const WAKE_FOOTER_RE = /^Act on what concerns you with the (?:Workstream|Swarm) tools, then give the person a one-line status here\.$/;
+/** Also the wording of wakes stored before it changed. */
+const WAKE_FOOTER_RE = /^Act on what concerns you with the (?:Workstream|Swarm) tools, then (?:give the person a one-line status here|tell the person only what is new to them: the result and what it means\. If nothing is new, end the turn without a message)\.$/;
 const WAKE_HOST_HEADER_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake (agent-runtime/wake-queue.ts `formatSystemWake`) into its events. */

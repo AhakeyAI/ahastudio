@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import ts from 'typescript';
 
+import { formatSystemWake } from '../dist-electron/agent-runtime/wake-queue.js';
+
 const dir = mkdtempSync(join(tmpdir(), 'aha-ws-ui-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -471,6 +473,8 @@ test('message cards: SpawnAgent shows the brief, CLI / read-only meta, task and 
   assert.deepEqual([card.target.label, card.target.agentId, card.taskId], ['Security audit', 'wsa_new', 'TASK-4']);
   assert.deepEqual(card.meta, ['claude', '只读']);
   assert.equal(card.body, '## Goal\nAudit it');
+  const writable = m.parseMessageToolCard(toolItem('SpawnAgent', { handle: 'auditor', brief: 'b', readOnly: true }, { output: JSON.stringify({ handle: 'auditor', cliId: 'grok', readOnly: false }) }), msgCtx);
+  assert.deepEqual(writable.meta, ['grok'], 'the host could not make it read-only');
   const running = m.parseMessageToolCard(toolItem('SpawnAgent', { handle: 'x', brief: 'b' }, { status: 'running' }), msgCtx);
   assert.equal(running.running, true);
   assert.equal(running.target.label, '@x');
@@ -518,6 +522,11 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.equal(swarmWake.title, 'login refactor');
   assert.deepEqual(swarmWake.events.map((e) => [e.kind, e.text]), [['swarm-post', '#4 [main] @writer: [done] tests pass']]);
   assert.deepEqual(swarmWake.notes, []);
+  // The footer the host writes today is an instruction too, never part of the last event.
+  for (const scope of ['Workstream', 'Swarm']) {
+    const current = m.parseWorkstreamWake(formatSystemWake('Core', [{ priority: 'P1', kind: 'notice', text: 'news' }], 0, { scope }));
+    assert.deepEqual([current.events.map((e) => e.text), current.notes], [['news'], []]);
+  }
 });
 
 test('system wake: one summary line with senders, flat rows, raw fallback for other wakes', () => {

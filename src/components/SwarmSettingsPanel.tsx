@@ -78,13 +78,13 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
         <label className="settings-row" htmlFor="max-running-agents-per-cli">
           <div>
             <h3>每个 CLI 同时运行</h3>
-            <p>同一个 CLI 同时执行的回合数（默认 2），用来避开单家的用量限额。某个 CLI 报告限额后，宿主会暂停给它开新回合，冷却结束后自动继续。</p>
+            <p>同一个 CLI 同时执行的回合数（默认 4），用来避开单家的用量限额。某个 CLI 报告限额后，宿主会暂停给它开新回合，冷却结束后自动继续。</p>
           </div>
           <SelectBox
             id="max-running-agents-per-cli"
             className="settings-select"
             disabled={saving}
-            value={settings.maxRunningAgentsPerCli ?? 2}
+            value={settings.maxRunningAgentsPerCli ?? 4}
             onChange={(e) => void onSave({ maxRunningAgentsPerCli: Number(e.target.value) })}
           >
             {[1, 2, 3, 4, 6, 8].map((n) => <option key={n} value={n}>{n}</option>)}

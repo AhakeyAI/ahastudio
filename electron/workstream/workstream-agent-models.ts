@@ -22,13 +22,18 @@ export interface AgentControl {
   paused?: { interrupted: boolean; withObjective?: true };
   /** The person picked this agent's model; the Orchestrator may no longer change it. */
   pinned?: true;
+  /** Asked for as read-only on a CLI that cannot enforce it: it runs in its own worktree and is told not to edit. */
+  inspectOnly?: true;
 }
 
 function parseControl(value: unknown): AgentControl | null {
-  const raw = value && typeof value === 'object' ? value as { paused?: unknown; pinned?: unknown } : {};
+  const raw = value && typeof value === 'object' ? value as { paused?: unknown; pinned?: unknown; inspectOnly?: unknown } : {};
   const stored = raw.paused && typeof raw.paused === 'object' ? raw.paused as { interrupted?: unknown; withObjective?: unknown } : null;
   const paused = stored ? { interrupted: stored.interrupted === true, ...(stored.withObjective === true ? { withObjective: true as const } : {}) } : null;
-  return paused || raw.pinned === true ? { ...(paused ? { paused } : {}), ...(raw.pinned === true ? { pinned: true as const } : {}) } : null;
+  const control: AgentControl = {
+    ...(paused ? { paused } : {}), ...(raw.pinned === true ? { pinned: true as const } : {}), ...(raw.inspectOnly === true ? { inspectOnly: true as const } : {}),
+  };
+  return Object.keys(control).length ? control : null;
 }
 
 export interface WorkstreamAgentModelsDeps {
@@ -102,13 +107,14 @@ export class WorkstreamAgentModels {
   }
 
   /** Changes one agent's control; it applies once it is durable, so a pause never outlives a failed write. */
-  setControl(workstreamId: string, agentId: string, patch: { paused?: AgentControl['paused'] | null; pinned?: boolean }): Promise<void> {
+  setControl(workstreamId: string, agentId: string, patch: { paused?: AgentControl['paused'] | null; pinned?: boolean; inspectOnly?: boolean }): Promise<void> {
     const run = this.writes.then(async () => {
       const controls = { ...this.controls.get(workstreamId) };
       const current = controls[agentId] ?? {};
       const next = parseControl({
         paused: patch.paused === undefined ? current.paused : patch.paused,
         pinned: patch.pinned === undefined ? current.pinned : patch.pinned,
+        inspectOnly: patch.inspectOnly === undefined ? current.inspectOnly : patch.inspectOnly,
       });
       if (JSON.stringify(next ?? {}) === JSON.stringify(current)) return;
       if (next) controls[agentId] = next;

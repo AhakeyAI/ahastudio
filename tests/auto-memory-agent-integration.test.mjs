@@ -353,14 +353,14 @@ test('Workstream & Swarm prompts, UpdateTask brainNote, AskUser tidy-up suppleme
   assert.match(buildMemberPreamble(fakeSession, fakeMember, [fakeMember]), /MemoryRead/)
   assert.match(buildMemberPreamble(fakeSession, fakeMember, [fakeMember]), /Memory candidates:/)
 
-  // 2. UpdateTask returns brainNote on in_review (task-agent) and done (orchestrator).
+  // 2. UpdateTask returns brainNote on in_review (task-agent), never when the Orchestrator closes a task.
   const orch = { workstreamId: ws.id, agentId: ws.orchestratorAgentId, orchestratorAgentId: ws.orchestratorAgentId, role: 'orchestrator', handle: 'orchestrator', taskId: null }
   const created = service.createTask(orch, { title: '修复重连', notes: '初始排查' })
   const devCaller = { workstreamId: ws.id, agentId: taskAgent.id, orchestratorAgentId: ws.orchestratorAgentId, role: 'task-agent', handle: 'dev', taskId: created.id }
   const inReview = service.updateTaskReply(devCaller, { taskId: created.id, status: 'in_review', appendNotes: '根因是旧 token 未刷新，已加回归测试' })
   assert.match(inReview.brainNote ?? '', /MemoryRemember/)
   const doneReply = service.updateTaskReply(orch, { taskId: created.id, status: 'done' })
-  assert.match(doneReply.brainNote ?? '', /MemoryRemember/)
+  assert.equal(doneReply.brainNote, undefined)
   const sameStatus = service.updateTaskReply(orch, { taskId: created.id, appendNotes: '补充说明' })
   assert.equal(sameStatus.brainNote, undefined)
 
@@ -371,13 +371,17 @@ test('Workstream & Swarm prompts, UpdateTask brainNote, AskUser tidy-up suppleme
   assert.match(jLines[0], /根因是旧 token 未刷新/)
   assert.equal(workstreamTaskClose(ws, { ...doneReply.task, notes: '' }).summary, undefined)
 
-  // 4. AskUser answer carries memory hint and feeds into tidyUpChats via askUserTidySupplements.
+  // 4. An AskUser answer reaches the Orchestrator without a memory hint and feeds into tidyUpChats via askUserTidySupplements.
   const asked = service.askUserQuestions(orch, {
     taskId: created.id,
     questions: [{ header: '缓存策略', question: '缓存默认用内存还是 SQLite？', context: '决定长期架构', multiSelect: false, options: [{ label: 'SQLite', description: '持久化' }, { label: '内存', description: '轻量' }] }],
   })
   const answered = service.answerAskUser(ws.id, asked.askId, { 0: { selectedLabels: ['SQLite'], customText: '今后一律持久化到 SQLite' } })
   assert.equal(answered.item.status, 'answered')
+  for (let i = 0; i < 100 && !wakes.some(w => w.includes('人答复了问题')); i += 1) await new Promise(r => setTimeout(r, 20))
+  const wakeText = wakes.find(w => w.includes('人答复了问题')) ?? ''
+  assert.match(wakeText, /今后一律持久化到 SQLite/)
+  assert.doesNotMatch(wakeText, /MemoryRemember/)
   const supplements = askUserTidySupplements(ws, [answered.item], 0)
   assert.equal(supplements.length, 1)
   const chats = await tidyUpChats({

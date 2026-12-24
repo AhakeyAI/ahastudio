@@ -5,6 +5,7 @@ import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
 import * as localCli from '../dist-electron/local-cli.js';
+import { agentScheduling } from '../dist-electron/orchestration/orchestration-settings.js';
 
 test('agent permission IPC denies every sender when no trust callback is configured', async () => {
   const handlers = new Map();
@@ -104,6 +105,11 @@ test('agent scheduling settings accept bounded integers and store only non-defau
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, { maxRunningAgents: 8, maxRunningAgentsPerCli: 0 });
   assert.deepEqual(build({ maxRunningAgents: 4 }, updated.settings).settings, { maxRunningAgentsPerCli: 0 });
+  // Four per CLI is the default; two is a choice of the person's own and is kept.
+  assert.equal(agentScheduling({}).maxRunningAgentsPerCli, 4);
+  assert.deepEqual(build({ maxRunningAgentsPerCli: 4 }).settings, {});
+  assert.deepEqual(build({ maxRunningAgentsPerCli: 2 }).settings, { maxRunningAgentsPerCli: 2 });
+  assert.equal(agentScheduling({ maxRunningAgentsPerCli: 2 }).maxRunningAgentsPerCli, 2);
   for (const patch of [{ maxRunningAgents: -1 }, { maxRunningAgents: 1.5 }, { maxRunningAgentsPerCli: 99 }, { agentStallWarningMinutes: '10' }]) {
     assert.equal(build(patch).ok, false);
   }

@@ -742,16 +742,14 @@ test('review: non-ASCII and spaced untracked files change dirtyHash, so a stale 
   assert.notEqual(after.snapshot.dirtyHash, before.snapshot.dirtyHash);
 });
 
-test('review: a read-only agent needs a CLI that enforces read-only itself', async (t) => {
+test('review: only a CLI that enforces read-only itself reads in the main checkout', async (t) => {
   const root = tmpDir(t);
   const { service, ws } = await makeRuntime(t, { root, repo: makeRepo(root), availableClis: ['codex', 'claude', 'grok', 'antigravity'] });
   const caller = userCaller(service, ws.id);
   for (const cli of ['grok', 'antigravity']) {
-    await assert.rejects(service.spawnAgent(caller, { handle: `ro-${cli}`, cli, readOnly: true, brief: 'look' }), (error) => {
-      assert.equal(error.code, 'invalid_argument');
-      assert.match(error.message, /不能强制只读/);
-      return true;
-    });
+    const spawned = await service.spawnAgent(caller, { handle: `ro-${cli}`, cli, readOnly: true, brief: 'look' });
+    assert.deepEqual([spawned.readOnly, spawned.workspaceMode], [false, 'worktree'], 'never in the main checkout');
+    await service.runner.workspacePreparation(spawned.agentId);
     await assert.rejects(service.spawnAgent(caller, { handle: `listen-${cli}`, cli, role: 'listener', brief: 'watch' }), /不能强制只读/);
   }
   assert.equal((await service.spawnAgent(caller, { handle: 'ro-claude', cli: 'claude', readOnly: true, brief: 'look' })).policy, 'read-only');
