@@ -11,7 +11,7 @@ export interface AdmissionLimits {
   maxRunningPerCli: number;
 }
 
-export const DEFAULT_ADMISSION_LIMITS: AdmissionLimits = { maxRunning: 4, maxRunningPerCli: 2 };
+export const DEFAULT_ADMISSION_LIMITS: AdmissionLimits = { maxRunning: 4, maxRunningPerCli: 4 };
 export const DEFAULT_TASK_PRIORITY = 2;
 /** A waiter gains one priority step for every this long it has waited (never past urgent). */
 export const DEFAULT_ADMISSION_AGING_MS = 5 * 60_000;
@@ -58,6 +58,26 @@ export interface AdmissionSnapshot {
   runningByCli: Record<string, number>;
   waiting: Array<{ id: string; cliId: string; block: AdmissionBlock }>;
   cooldowns: AdmissionCooldown[];
+}
+
+/** An agent with work that the table may not know yet (e.g. its worktree is still being created). */
+export interface AdmissionCandidate {
+  id: string;
+  cliId: string;
+  priority?: number;
+}
+
+/** Why a turn would not start now (`forecast`), with the numbers behind it. */
+export interface AdmissionForecast {
+  block: Exclude<AdmissionBlock, 'queue'>;
+  /** Turns running now, on every CLI and on this one. */
+  running: number;
+  runningOnCli: number;
+  /** Agents that get a slot first, counted within the cap that blocks. */
+  ahead: number;
+  limit: number;
+  /** End of the usage-limit cool-down, when that is the reason. */
+  until: number | null;
 }
 
 function cap(value: number): number {
@@ -270,6 +290,43 @@ export class AgentAdmission {
     return this.blockFor(waiter.cliId, id) ?? waiter.block;
   }
 
+  /**
+   * Whether a turn of this agent would have to wait, without asking for one: the free slots go to
+   * `others` and the known waiters first, in the order they would be admitted. Changes nothing.
+   */
+  forecast(request: AdmissionCandidate, others: readonly AdmissionCandidate[] = []): AdmissionForecast | null {
+    this.prune();
+    if (this.closed || this.active.has(request.id)) return null;
+    const limits = this.limits();
+    const known = this.waiting.get(request.id);
+    const mine = this.effective(request.priority ?? known?.priority ?? DEFAULT_TASK_PRIORITY, known?.since ?? this.now());
+    const running = this.active.size;
+    const runningOnCli = [...this.active.values()].filter((entry) => entry.cliId === request.cliId).length;
+    const cooldown = this.cooldowns.get(request.cliId);
+    if (cooldown) return { block: 'cooldown', running, runningOnCli, ahead: 0, limit: 0, until: cooldown.until };
+    const queue = new Map(others.map((other) => [other.id, { cliId: other.cliId, rank: other.priority ?? DEFAULT_TASK_PRIORITY, since: this.now() }]));
+    for (const waiter of this.waiting.values()) queue.set(waiter.id, { cliId: waiter.cliId, rank: this.effective(waiter.priority, waiter.since), since: waiter.since });
+    const ahead = [...queue].filter(([id, other]) => id !== request.id && !this.active.has(id)
+      && (other.rank < mine || (other.rank === mine && (!known || other.since <= known.since)))).map(([, other]) => other)
+      .sort((a, b) => a.rank - b.rank || a.since - b.since);
+    let total = running;
+    let started = 0;
+    const byCli = new Map<string, number>();
+    for (const entry of this.active.values()) byCli.set(entry.cliId, (byCli.get(entry.cliId) ?? 0) + 1);
+    for (const other of ahead) {
+      const sameCli = byCli.get(other.cliId) ?? 0;
+      if (this.cooldowns.has(other.cliId) || (limits.maxRunning && total >= limits.maxRunning) || (limits.maxRunningPerCli && sameCli >= limits.maxRunningPerCli)) continue;
+      total += 1;
+      started += 1;
+      byCli.set(other.cliId, sameCli + 1);
+    }
+    const base = { running, runningOnCli, until: null };
+    if (limits.maxRunning && total >= limits.maxRunning) return { ...base, block: 'capacity', ahead: started, limit: limits.maxRunning };
+    const onCli = byCli.get(request.cliId) ?? 0;
+    if (limits.maxRunningPerCli && onCli >= limits.maxRunningPerCli) return { ...base, block: 'cli-capacity', ahead: onCli - runningOnCli, limit: limits.maxRunningPerCli };
+    return null;
+  }
+
   /** A CLI reported a usage limit: no new turn starts on it until `until`. */
   noteLimit(cliId: string, until: number, reason: string): void {
     if (this.closed || until <= this.now()) return;
@@ -345,4 +402,15 @@ const BLOCK_TEXT: Record<AdmissionBlock, string> = {
 
 export function describeAdmissionBlock(block: AdmissionBlock): string {
   return BLOCK_TEXT[block];
+}
+
+/** The same reason with its numbers, for the result of a spawn. */
+export function describeAdmissionForecast(forecast: AdmissionForecast, cliId: string, now: number): string {
+  if (forecast.block === 'cooldown') {
+    return `${cliId} 刚报告用量限额，正在冷却（约 ${Math.max(1, Math.ceil(((forecast.until ?? now) - now) / 60_000))} 分钟后继续）`;
+  }
+  const ahead = forecast.ahead ? `，排在前面 ${forecast.ahead} 个` : '';
+  return forecast.block === 'capacity'
+    ? `${BLOCK_TEXT.capacity}（运行中 ${forecast.running} 个${ahead}，上限 ${forecast.limit}）`
+    : `${cliId} 同时运行的子 Agent 已达上限（运行中 ${forecast.runningOnCli} 个${ahead}，上限 ${forecast.limit}）`;
 }

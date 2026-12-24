@@ -182,9 +182,14 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   2x, and never stops anything; `sweepStalledWakes` reports wakes stuck in flight. Tests:
   `tests/workstream-stuck-recovery.test.mjs`. Task order lives in two reserved task fields, `blockedBy` and
   `priority` (`workstream/workstream-task-deps.ts`, no schema change): a blocked task cannot be dispatched and
-  closing a blocker wakes the Orchestrator (`[unblocked]` / `[blocked]`). An Orchestrator coordinating several
+  closing a blocker wakes the Orchestrator (`[unblocked]` / `[blocked]`). Those
+  notices and `[task-in-review]` carry a parseable `dedupeKey` and are dropped at delivery once no longer true
+  (`taskWakeStale`, re-attached after a restart). An agent's in_review wake is `held` until its report or the end of that
+  turn, so finishing makes one wake. `SpawnAgent` returns `queuedFor` from the read-only `AgentAdmission.forecast`. Read-only
+  on a CLI that cannot enforce it runs in the agent's own worktree (`inspectOnly` in `agentControls`), never in the main
+  checkout; listeners and handoffs stay refused. Tests: `tests/orchestrator-wakes.test.mjs`. An Orchestrator coordinating several
   unfinished nested Swarms must pass `swarmId` to the Swarm tools. Settings: `maxRunningAgents` (4),
-  `maxRunningAgentsPerCli` (2), `agentStallWarningMinutes` (10); 0 turns each off. Services built without an
+  `maxRunningAgentsPerCli` (4), `agentStallWarningMinutes` (10); 0 turns each off. Services built without an
   admission table (tests) have no cap. Tests: `tests/agent-scheduling.test.mjs`.
 - `electron/swarm/` — Swarm 2.0 kernel (`swarm-service.ts`, `swarm-store.ts`, `swarm-board.ts`,
   `swarm-drivers.ts`, `swarm-coordinator.ts`, `swarm-git-delivery.ts`, `swarm-http.ts`,

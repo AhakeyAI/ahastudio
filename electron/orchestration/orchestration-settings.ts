@@ -59,7 +59,7 @@ export interface OrchestrationSettings {
   taskKinds?: CustomTaskKind[];
 }
 
-export const AGENT_SCHEDULING_DEFAULTS = { maxRunningAgents: 4, maxRunningAgentsPerCli: 2, agentStallWarningMinutes: 10 } as const;
+export const AGENT_SCHEDULING_DEFAULTS = { maxRunningAgents: 4, maxRunningAgentsPerCli: 4, agentStallWarningMinutes: 10 } as const;
 export const AGENT_SCHEDULING_MAX = { maxRunningAgents: 32, maxRunningAgentsPerCli: 32, agentStallWarningMinutes: 240 } as const;
 export type AgentSchedulingKey = keyof typeof AGENT_SCHEDULING_DEFAULTS;
 export const AGENT_SCHEDULING_KEYS = Object.keys(AGENT_SCHEDULING_DEFAULTS) as AgentSchedulingKey[];

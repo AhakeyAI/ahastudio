@@ -160,7 +160,7 @@ export function draftEfforts(harness: AgentHarness | null, provider: ProviderMod
 export function readOnlyWarning(role: AgentModelRole, harness: AgentHarness | null, fallback: boolean): string | null {
   if ((role !== 'task:research' && role !== 'task:review') || !harness || harness.agentProblem || harness.readOnly) return null;
   const name = cliLabel(harness.id);
-  return `${name} 不能强制只读，而这类 Agent 通常以只读方式派发。${fallback ? '只读的 Agent 不会用到这个备用。' : `派发只读的 Agent 时 ${name} 会报错，建议选 Codex 或 Claude Code。`}`;
+  return `${name} 不能强制只读，而这类 Agent 通常以只读方式派发。${fallback ? '只读的 Agent 不会用到这个备用。' : `派发时它会改在自己的独立 worktree 里运行，并被要求只检查、不改文件；它看不到主检出里未提交的改动。需要强制只读请选 Codex 或 Claude Code。`}`;
 }
 
 /** The first reason a draft cannot be saved, or null. */

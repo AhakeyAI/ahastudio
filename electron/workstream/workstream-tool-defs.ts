@@ -93,7 +93,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
   },
   SpawnAgent: {
-    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you. The result returns the cliId / model / effort actually used: the person\'s model settings win over yours, and modelNotes says what was ignored.',
+    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you. The result returns the cliId / model / effort actually used: the person\'s model settings win over yours, and modelNotes says what was ignored. `queuedFor` says why it cannot start yet; it starts on its own. readOnly on a CLI that cannot enforce it runs in a separate worktree of the committed code instead (inspectOnly).',
     inputSchema: {
       type: 'object',
       properties: {

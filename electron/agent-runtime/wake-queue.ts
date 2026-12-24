@@ -36,6 +36,11 @@ export interface WakeEvent {
   consume?: () => void;
   /** Dropped at flush time when true (e.g. the Orchestrator already read that Swarm post itself). */
   stale?: () => boolean;
+  /**
+   * While true the event stays queued (and journaled) because a related one is expected right behind it.
+   * Not kept across a restart: a restored event is delivered at once.
+   */
+  held?: () => boolean;
 }
 
 export type WakeDeliveryResult =
@@ -84,6 +89,9 @@ export const DEFAULT_WAKE_DELIVER_TIMEOUT_MS = 90_000;
  */
 export const DEFAULT_WAKE_DELIVERY_BACKOFF_MS: readonly number[] = [5_000, 30_000, 120_000, 600_000];
 
+/** Safety net for held events: how often they are checked when nobody calls `recheck`. */
+export const DEFAULT_WAKE_HOLD_RECHECK_MS = 5_000;
+
 /** How long `target.prepare` (resuming a stopped conversation) may take before the batch is retried later. */
 export const DEFAULT_WAKE_PREPARE_TIMEOUT_MS = 5 * 60_000;
 
@@ -98,6 +106,8 @@ export interface WakeInFlightStall {
 interface QueueState {
   events: WakeEvent[];
   timer: ReturnType<typeof setTimeout> | null;
+  /** Re-checks held events; apart from `timer`, so a new event still gets the normal window. */
+  holdTimer: ReturnType<typeof setTimeout> | null;
   inFlight: WakeEvent[] | null;
   /** When the batch in flight was taken off the queue (stall sweep). */
   inFlightAt: number;
@@ -189,7 +199,8 @@ function wakeHeader(scope: WakeScope, title: string): string {
 }
 
 function wakeFooter(scope: WakeScope): string {
-  return `Act on what concerns you with the ${scope} tools, then give the person a one-line status here.`;
+  // Read back by `WAKE_FOOTER_RE` in src/lib/workstream-ui-model.ts.
+  return `Act on what concerns you with the ${scope} tools, then tell the person only what is new to them: the result and what it means. If nothing is new, end the turn without a message.`;
 }
 
 /** Full uncompressed batch text (used when checking the 16 KiB budget and saving to `system/overflow/`). */
@@ -342,6 +353,8 @@ export interface SystemWakeQueueOptions {
   journal?: WakeJournal;
   /** Host-side bound on one `target.deliver` (default 90s; 0 = none). A timeout settles as `unknown_acceptance`. */
   deliverTimeoutMs?: number;
+  /** Interval of the held-event safety check (default 5s). */
+  holdRecheckMs?: number;
   now?: () => number;
 }
 
@@ -441,7 +454,7 @@ export class SystemWakeQueue {
   private state(key: string): QueueState {
     let state = this.queues.get(key);
     if (!state) {
-      state = { events: [], timer: null, inFlight: null, inFlightAt: 0, retryTimer: null, overflowFailures: 0, deliveryFailures: 0, idleDuringDelivery: false };
+      state = { events: [], timer: null, holdTimer: null, inFlight: null, inFlightAt: 0, retryTimer: null, overflowFailures: 0, deliveryFailures: 0, idleDuringDelivery: false };
       this.queues.set(key, state);
     }
     return state;
@@ -534,6 +547,29 @@ export class SystemWakeQueue {
     }, this.opts.windowMs ?? COORDINATOR_WAKE_WINDOW_MS);
   }
 
+  /** What held an event back may be over: gives the queue the normal window, then delivers what is no longer held. */
+  recheck(key: string): void {
+    if (!this.closed && this.queues.get(key)?.events.length) this.schedule(key);
+  }
+
+  private isHeld(event: WakeEvent): boolean {
+    try {
+      return event.held?.() ?? false;
+    } catch (error) {
+      console.warn('[wake] hold check failed:', error);
+      return false;
+    }
+  }
+
+  private armHoldTimer(key: string, state: QueueState): void {
+    if (state.holdTimer) return;
+    state.holdTimer = setTimeout(() => {
+      state.holdTimer = null;
+      void this.flush(key);
+    }, this.opts.holdRecheckMs ?? DEFAULT_WAKE_HOLD_RECHECK_MS);
+    state.holdTimer.unref?.();
+  }
+
   /** The target became idle (or its unknown outcome was cleared): deliver what is waiting. */
   notifySessionIdle(key: string): void {
     if (!this.closed && this.journal) {
@@ -585,19 +621,28 @@ export class SystemWakeQueue {
     state.timer = null;
     if (state.retryTimer) clearTimeout(state.retryTimer);
     state.retryTimer = null;
+    const held = state.events.filter((event) => this.isHeld(event));
+    if (state.holdTimer) clearTimeout(state.holdTimer);
+    state.holdTimer = null;
+    if (held.length) this.armHoldTimer(key, state);
+    if (held.length === state.events.length) return { status: 'empty' };
     const ordered = state.events
+      .filter((event) => !held.includes(event))
       .map((event, index) => ({ event, index }))
       .sort((a, b) => PRIORITY_ORDER[a.event.priority] - PRIORITY_ORDER[b.event.priority] || a.index - b.index)
       .map((entry) => entry.event);
     // Only what the prompt shows counts as handed over; the rest waits for the next wake.
     const batch = ordered.slice(0, MAX_WAKE_EVENTS);
-    state.events = ordered.slice(MAX_WAKE_EVENTS);
+    const overflowed = ordered.slice(MAX_WAKE_EVENTS);
+    // Held ones are not announced as "queued for the next wake": they may still turn stale.
+    const remaining = overflowed.length;
+    state.events = [...overflowed, ...held];
     state.inFlight = batch;
     state.inFlightAt = this.now();
     const { scope, title } = target;
     const maxBatchBytes = Math.max(256, target.maxBatchBytes ?? this.opts.maxBatchBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES);
     const maxEventBytes = Math.max(256, target.maxEventBytes ?? this.opts.maxEventBytes ?? DEFAULT_WAKE_EVENT_MAX_BYTES);
-    const rawPrompt = buildRawWake(scope, title, batch, state.events.length, true, maxEventBytes);
+    const rawPrompt = buildRawWake(scope, title, batch, remaining, true, maxEventBytes);
     let overflowPath: string | null = null;
     let formattedEvents: readonly WakeEvent[] = batch;
     const batchOverBudget = Buffer.byteLength(rawPrompt, 'utf8') > maxBatchBytes;
@@ -668,7 +713,7 @@ export class SystemWakeQueue {
       state.events = [...batch, ...state.events];
       return { status: 'busy' };
     }
-    const prompt = formatSystemWake(title, formattedEvents, state.events.length, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath, scope });
+    const prompt = formatSystemWake(title, formattedEvents, remaining, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath, scope });
     const deliveryId = randomUUID();
     const journal = this.journal;
     if (journal) {
@@ -812,6 +857,7 @@ export class SystemWakeQueue {
     const state = this.queues.get(key);
     if (!state) return;
     if (state.timer) clearTimeout(state.timer);
+    if (state.holdTimer) clearTimeout(state.holdTimer);
     if (state.retryTimer) clearTimeout(state.retryTimer);
     this.queues.delete(key);
   }
@@ -821,6 +867,8 @@ export class SystemWakeQueue {
     for (const state of this.queues.values()) {
       if (state.timer) clearTimeout(state.timer);
       state.timer = null;
+      if (state.holdTimer) clearTimeout(state.holdTimer);
+      state.holdTimer = null;
       if (state.retryTimer) clearTimeout(state.retryTimer);
       state.retryTimer = null;
     }

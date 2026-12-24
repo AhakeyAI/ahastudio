@@ -3,7 +3,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync 
 import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
-import { describeAdmissionBlock, type AgentAdmission } from '../agent-runtime/admission.js';
+import { describeAdmissionBlock, describeAdmissionForecast, type AgentAdmission } from '../agent-runtime/admission.js';
 import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, PRIORITY_FIELD, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
@@ -369,6 +369,9 @@ export class WorkstreamService {
   /** Null in environments without objectives (tests). */
   readonly objectives: WorkstreamObjectiveLoop | null;
   private readonly releaseObjectiveWakes: () => void;
+  private readonly releaseTaskWakes: () => void;
+  /** Agents whose in_review wake waits for the report of the same turn (agent id -> turn key). */
+  private readonly awaitingReport = new Map<string, string>();
   /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
   readonly git: WorkstreamGitDelivery;
   private readonly ownsSpace: boolean;
@@ -462,12 +465,15 @@ export class WorkstreamService {
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
       buildPreamble: (ws, agent, policy) =>
-        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id)),
+        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id),
+          { inspectOnly: Boolean(this.deps.agentModels?.control(ws.id, agent.id).inspectOnly) }),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
       ...(deps.onDriverModels ? { onDriverModels: deps.onDriverModels } : {}),
       ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
       onTurnEnded: (agent, result, reported, hostInterrupted) => {
+        // Its in_review wake waited for a report that did not come: it goes out now, with a failure notice if there is one.
+        if (this.awaitingReport.delete(agent.id)) this.wakeQueue.recheck(agent.workstreamId);
         const interrupted = result.stopReason === 'interrupted' && !result.error;
         const failed = !interrupted && (result.stopReason !== 'completed' || Boolean(result.error));
         // Whoever asked the host to interrupt already knows; the person's interrupt sends its own note.
@@ -544,6 +550,10 @@ export class WorkstreamService {
     this.objectives = deps.objectives ? this.objectiveLoop(deps.objectives, now) : null;
     // The next idle check composes a current one; a wake from before a restart may describe an older objective.
     this.releaseObjectiveWakes = this.wakeQueue.addReviver((_key, event) => (WorkstreamObjectiveLoop.isObjectiveWake(event) ? null : undefined));
+    this.releaseTaskWakes = this.wakeQueue.addReviver((workstreamId, event) => {
+      const stale = this.taskWakeStale(workstreamId, event.dedupeKey);
+      return stale ? { ...event, stale } : undefined;
+    });
   }
 
   /** An agent as the Orchestrator and the person see it, with what the person decided about it. */
@@ -557,6 +567,7 @@ export class WorkstreamService {
       ...(control.paused ? { pausedByPerson: true } : {}),
       ...(control.paused?.withObjective ? { pausedWithObjective: true } : {}),
       ...(control.pinned ? { modelPinned: true } : {}),
+      ...(control.inspectOnly ? { inspectOnly: true } : {}),
       ...(effective?.model ? { effectiveModel: effective.model } : {}),
       ...(effective?.effort ? { effectiveEffort: effective.effort } : {}),
     };
@@ -1157,6 +1168,9 @@ export class WorkstreamService {
       ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
       taskId,
     });
+    const inspectNote = plan.inspectOnly
+      ? `${cliId} 不能强制只读，所以它改在自己的独立 worktree 里运行，并已要求它只检查、不改文件；那里只有已提交的代码，看不到主检出里未提交的改动。`
+      : null;
     // The worktree is created in the background after the record is durable: no turn starts before it exists.
     const agent = this.store.insertAgent(ws.id, plan.agent);
     if (task) {
@@ -1181,7 +1195,7 @@ export class WorkstreamService {
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${inspectNote ? `[要求只读] ${inspectNote} ` : ''}${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -1190,20 +1204,44 @@ export class WorkstreamService {
         summary: `[风险提示] @${agent.handle} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`,
       });
     }
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, plan.inspectOnly
+      ? `[host] This is a read-only assignment: inspect and report, do not edit files. You work in your own worktree of the committed code; uncommitted changes in the main checkout are not visible there, so say so if they matter.\n\n${brief}`
+      : brief);
     await this.store.flushWorkstreamDurable(ws.id);
+    if (plan.inspectOnly) {
+      await this.deps.agentModels?.setControl(ws.id, agent.id, { inspectOnly: true })
+        .catch((error: unknown) => console.warn('[workstream] the read-only request of a new agent was not stored:', error));
+    }
     if (kind) {
       await this.deps.agentModels?.noteKind(ws.id, agent.id, kind)
         .catch((error: unknown) => console.warn('[workstream] the kind of a new agent was not stored:', error));
     }
     if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
+    const queue = this.queueNotice(ws.id, agent.id);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, kind: (isCustomTaskKindId(kind) ? kindName : kind) ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
       readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
       ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
-      note: plan.worktree
-        ? '已派发并立即返回；它的独立 worktree 正在后台创建，建好后自动开始。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。'
-        : '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+      ...(plan.inspectOnly ? { inspectOnly: true } : {}),
+      ...queue.fields,
+      note: [
+        ...(inspectNote ? [inspectNote] : []),
+        plan.worktree
+          ? `已派发并立即返回；它的独立 worktree 正在后台创建，建好后${queue.fields.queuedFor ? '排队等空位' : '自动开始'}。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。`
+          : '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+        ...queue.notes,
+      ].join(''),
+    };
+  }
+
+  /** Why a freshly dispatched agent will not start yet, for the tool result; empty when it can. */
+  private queueNotice(workstreamId: string, agentId: string): { fields: { queuedFor?: string }; notes: string[] } {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    const forecast = agent ? this.runner.queueForecast(agent) : null;
+    if (!agent || !forecast) return { fields: {}, notes: [] };
+    return {
+      fields: { queuedFor: describeAdmissionForecast(forecast, agent.cliId, this.deps.now?.() ?? Date.now()) },
+      notes: ['它现在要排队（原因见 queuedFor），轮到时宿主会自动开始：不要重发或改派，告诉人它在排队和原因即可。'],
     };
   }
 
@@ -1317,10 +1355,12 @@ export class WorkstreamService {
       summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}${fallbackMark(input.chosen)}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
     });
     const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
+    const queue = this.queueNotice(ws.id, agent.id);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, input.chosen), policy, integrationId: record.id,
       cwd: agent.cwd, worktreePath: agent.worktreePath,
-      note: '它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。',
+      ...queue.fields,
+      note: ['它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。', ...queue.notes].join(''),
     };
   }
 
@@ -1560,6 +1600,7 @@ export class WorkstreamService {
         kind: 'agent-message', from, to: [ORCHESTRATOR_HANDLE], taskId: caller.taskId,
         summary: excerpt(`${wakeBody}${sent.length ? ` [附件 ${sent.length} 个：${sent.map((a) => a.name).join('、')}]` : ''}`, 8_000), refs,
       });
+      if (caller.agentId) this.awaitingReport.delete(caller.agentId);
       this.notifyOrchestrator(ws.id, {
         priority: caller.role === 'user' ? 'P0' : 'P1', kind: 'agent-message',
         text: `${senderPrefix}${wakeBody}${block}`,
@@ -1982,7 +2023,7 @@ export class WorkstreamService {
       this.runner.releaseAgentTimeline(agent.id);
       return { archived, state, warning };
     });
-    await this.deps.agentModels?.setControl(ws.id, agent.id, { paused: null, ...(state === 'computer-deleted' ? { pinned: false } : {}) })
+    await this.deps.agentModels?.setControl(ws.id, agent.id, { paused: null, ...(state === 'computer-deleted' ? { pinned: false, inspectOnly: false } : {}) })
       .catch((error: unknown) => console.warn('[workstream] could not clear the pause of an archived agent:', error));
     this.git.pruneAgentApprovals(ws.id, agent.id, `@${agent.handle} 已归档`);
     this.store.appendBoardEvent(ws.id, {
@@ -2086,8 +2127,34 @@ export class WorkstreamService {
       this.store.appendBoardEvent(closed.workstreamId, {
         kind: 'task-transition', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: task.id, summary: text, refs: [{ type: 'task', value: task.id }],
       });
-      this.notifyOrchestrator(closed.workstreamId, { priority: 'P1', kind: 'notice', text });
+      const kind = closed.status === 'canceled' ? 'blocked' : task.status === 'todo' ? 'ready' : 'unblocked';
+      this.notifyTask(closed.workstreamId, `task-dep:${task.id}:${closed.id}:${kind}:${closed.updatedAt}`, { priority: 'P1', kind: 'notice', text });
     }
+  }
+
+  private notifyTask(workstreamId: string, dedupeKey: string, event: WorkstreamWakeEvent): void {
+    const stale = this.taskWakeStale(workstreamId, dedupeKey);
+    this.notifyOrchestrator(workstreamId, { ...event, dedupeKey, ...(stale ? { stale } : {}) });
+  }
+
+  /**
+   * When a queued task notice no longer tells anything true: its task was closed meanwhile, or the
+   * dependency it is about changed again. The facts come from the key, so it also works after a restart.
+   */
+  private taskWakeStale(workstreamId: string, dedupeKey: string | undefined): (() => boolean) | null {
+    const read = (id: string) => this.tasks.readTask(workstreamId, id);
+    const closed = (task: WorkstreamTask | null | undefined) => !task || task.status === 'done' || task.status === 'canceled';
+    const review = /^task-in-review:([^:]+):/.exec(dedupeKey ?? '');
+    if (review) return () => closed(read(review[1]!));
+    const dep = /^task-dep:([^:]+):([^:]+):(blocked|unblocked|ready):/.exec(dedupeKey ?? '');
+    if (!dep) return null;
+    return () => {
+      const task = read(dep[1]!);
+      if (!task || closed(task) || !taskBlockerIds(task).includes(dep[2]!)) return true;
+      if (dep[3] === 'blocked') return read(dep[2]!)?.status !== 'canceled';
+      // "Ready to dispatch" is old news once it was dispatched.
+      return openBlockers(task, read).length > 0 || (dep[3] === 'ready' && task.status !== 'todo');
+    };
   }
 
   createTask(caller: WorkstreamCaller, args: Record<string, unknown>): WorkstreamTask {
@@ -2417,7 +2484,7 @@ export class WorkstreamService {
     return this.updateTaskReply(caller, args).task;
   }
 
-  /** `UpdateTask` as an agent sees it: the task, plus a project-memory hint for the Orchestrator that just closed it. */
+  /** `UpdateTask` as an agent sees it: the task, plus a project-memory hint for the task agent that just handed it in. */
   updateTaskReply(caller: WorkstreamCaller, args: Record<string, unknown>): { task: WorkstreamTask; brainNote?: string } {
     const taskId = String(args.taskId ?? '');
     const current = this.readTask(caller, { taskId });
@@ -2448,18 +2515,19 @@ export class WorkstreamService {
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
       // The in_review wake is the agent's report for this turn: no extra [silent] notice when it ends.
       if (caller.agentId) this.runner.reportReceipt(caller.agentId)();
-      this.notifyOrchestrator(caller.workstreamId, {
+      // The report usually follows seconds to minutes later in the same turn: both make one wake.
+      const { agentId } = caller;
+      const turn = agentId ? this.runner.currentTurn(agentId) : null;
+      if (agentId && turn) this.awaitingReport.set(agentId, turn);
+      this.notifyTask(caller.workstreamId, `task-in-review:${updated.id}:${updated.updatedAt}`, {
+        ...(agentId && turn ? { held: () => this.awaitingReport.get(agentId) === turn && this.runner.currentTurn(agentId) === turn && !this.runner.isParked(agentId) } : {}),
         priority: 'P1', kind: 'task-in-review',
         text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。`,
       });
     }
     let brainNote: string | undefined;
-    if (this.deps.brainPrompt && updated.status !== current.status) {
-      if (updated.status === 'done' && caller.role === 'orchestrator') {
-        brainNote = '任务已完成。如果本次产生了值得跨会话复用的架构决策、规则偏好或高代价教训（尚无记录），请顺手用 MemoryRemember 记一条；没有则略过。';
-      } else if (updated.status === 'in_review' && caller.role === 'task-agent') {
-        brainNote = '任务已进入评审。如果实现或排查中踩到了值得跨任务复用的隐蔽坑或代码约束（已验证），可用 MemoryRemember 记一条 Lesson/Fact（可附 ref）；不要记进度。';
-      }
+    if (this.deps.brainPrompt && updated.status !== current.status && updated.status === 'in_review' && caller.role === 'task-agent') {
+      brainNote = '任务已进入评审。如果实现或排查中踩到了值得跨任务复用的隐蔽坑或代码约束（已验证），可用 MemoryRemember 记一条 Lesson/Fact（可附 ref）；不要记进度。';
     }
     return brainNote ? { task: updated, brainNote } : { task: updated };
   }
@@ -2531,10 +2599,9 @@ export class WorkstreamService {
       const a = item.answers?.[i];
       return `${q.header}：${[...(a?.selectedLabels ?? []), a?.customText].filter(Boolean).join('、')}`;
     });
-    const memoryHint = this.deps.brainPrompt ? '（若此答复属于长期规则、偏好或架构决策而非一次性选择，请顺手用 MemoryRemember 记一条）' : '';
     const routed = this.routeAskUserOutcome(workstreamId, item, {
       priority: 'P0', kind: 'ask-user-answer', verb: '答复',
-      text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}${memoryHint}`,
+      text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}`,
     });
     return { item, ...routed };
   }
@@ -3295,6 +3362,7 @@ export class WorkstreamService {
     this.store.onStandaloneOutcomeUnknown = undefined;
     this.releaseWakeTargets();
     this.releaseObjectiveWakes();
+    this.releaseTaskWakes();
     if (this.ownsWakeQueue) this.wakeQueue.close();
     else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();
