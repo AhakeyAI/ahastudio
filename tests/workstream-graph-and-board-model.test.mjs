@@ -403,9 +403,9 @@ test('WorkstreamDocsTab model: directory tree grouping, CJK/English heading anch
     tree.map((g) => [g.kind, g.label, g.taskStatus ?? null, g.items.map((i) => [i.name, i.openComments, i.totalComments])]),
     [
       ['root', '根文档', null, [['README.md', 0, 0]]],
-      ['setup-notes', 'setup-notes/', null, [['conventions.md', 0, 0]]],
-      ['task', 'tasks/TASK-2/', 'in_review', [['spec.md', 1, 2]]],
-      ['overflow', 'system/overflow/（宿主溢出附件）', null, [['2026-dev.md', 0, 0]]],
+      ['setup-notes', 'setup-notes', null, [['conventions.md', 0, 0]]],
+      ['task', 'TASK-2', 'in_review', [['spec.md', 1, 2]]],
+      ['overflow', '系统转存', null, [['2026-dev.md', 0, 0]]],
     ],
   );
 
@@ -429,6 +429,69 @@ test('WorkstreamDocsTab model: directory tree grouping, CJK/English heading anch
   assert.equal(bigDiff.filter((l) => l.kind === 'del').length, 1);
   assert.equal(bigDiff.filter((l) => l.kind === 'add').length, 1);
   assert.equal(bigDiff.filter((l) => l.kind === 'same').length, 619);
+});
+
+test('WorkstreamDocsTab model: subfolders, host folders, search and recency', () => {
+  const doc = (path, updatedAt = at) => ({ id: path, workstreamId: 'ws_1', path, mime: 'text/markdown', sizeBytes: 1, sha256: 'a', version: 1, updatedByAgentId: 'user', createdAt: at, updatedAt });
+  const docs = [
+    doc('tasks/TASK-3/reviews/round-1/notes.md'), doc('tasks/TASK-3/notes.md'), doc('Research/notes.md'), doc('plan.md', '2026-12-06T11:00:00.000Z'),
+    doc('system/attachments/20261206-dev-ab/shot.png', '2026-12-06T12:00:00.000Z'), doc('system/overflow/long.md'),
+  ];
+  const tasks = [makeTask('TASK-3', { title: '登录页改版' })];
+  const tree = m.buildDocTreeGroups(docs, [], tasks);
+  assert.deepEqual(tree.map((g) => [g.kind, g.defaultCollapsed, g.items.map((i) => [i.dir, i.name])]), [
+    ['root', false, [['', 'plan.md'], ['Research', 'notes.md']]],
+    ['task', false, [['', 'notes.md'], ['reviews/round-1', 'notes.md']]],
+    ['attachments', true, [['20261206-dev-ab', 'shot.png']]],
+    ['overflow', true, [['', 'long.md']]],
+  ]);
+  const found = (query) => m.buildDocTreeGroups(docs, [], tasks, query).flatMap((g) => g.items.map((i) => i.doc.path));
+  assert.deepEqual(found('NOTES research'), ['Research/notes.md']);
+  assert.equal(found('登录').length, 2, 'the task title finds its documents');
+  assert.deepEqual(found('nothing-like-this'), []);
+
+  assert.equal(m.sortDocsByRecent(docs)[0].path, 'system/attachments/20261206-dev-ab/shot.png');
+  assert.equal(m.defaultDocPath(docs), 'plan.md', 'a newer attachment is never opened on its own');
+  assert.equal(m.defaultDocPath([]), null);
+});
+
+test('WorkstreamDocsTab diff: long documents show only what changed, as numbered hunks', () => {
+  const rebuild = (lines, side) => lines.filter((l) => l.kind !== side).map((l) => l.text).join('\n');
+  const long = Array.from({ length: 700 }, (_, i) => (i % 5 === 0 ? '' : `line ${i}`));
+  const edited = [...long];
+  edited[11] = 'first change';
+  edited[692] = 'second change';
+  const [a, b] = [long.join('\n'), edited.join('\n')];
+  const diff = m.computeSimpleLineDiff(a, b);
+  assert.deepEqual(diff.filter((l) => l.kind !== 'same').map((l) => [l.kind, l.text]), [
+    ['del', 'line 11'], ['add', 'first change'], ['del', 'line 692'], ['add', 'second change'],
+  ]);
+  assert.equal(rebuild(diff, 'add'), a);
+  assert.equal(rebuild(diff, 'del'), b);
+
+  const rows = m.docDiffRows(a, b);
+  assert.deepEqual(rows.filter((r) => r.kind === 'hunk').map((r) => r.text), ['@@ -9,7 +9,7 @@', '@@ -690,7 +690,7 @@']);
+  assert.equal(rows.length, 18);
+  assert.deepEqual(rows.find((r) => r.kind === 'add'), { kind: 'add', text: 'first change', oldLine: null, newLine: 12 });
+  assert.deepEqual(m.docDiffRows(a, a), []);
+  assert.equal(m.docDiffRows('a\nb\nc\nd\ne\nf\ng\nh', 'A\nb\nc\nd\ne\nf\ng\nH').filter((r) => r.kind === 'hunk').length, 1, 'touching contexts share a hunk');
+  assert.equal(m.docDiffRows('', 'new').at(0).text, '@@ -0,0 +1,1 @@');
+
+  // Moved blocks, no shared unique line at all, and random edits must still rebuild both sides.
+  let seed = 7;
+  const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const cases = [
+    [[...long.slice(350), ...long.slice(0, 350)].join('\n'), a],
+    [Array(700).fill('x').join('\n'), Array(650).fill('y').join('\n')],
+    ...Array.from({ length: 20 }, () => [a, long.flatMap((l) => (random(6) === 0 ? [] : random(6) === 0 ? [l, `new ${random(40)}`] : [l])).join('\n')]),
+  ];
+  for (const [from, to] of cases) {
+    const lines = m.computeSimpleLineDiff(from, to);
+    assert.equal(rebuild(lines, 'add'), from);
+    assert.equal(rebuild(lines, 'del'), to);
+    assert.deepEqual(lines.filter((l) => l.oldLine).map((l) => l.oldLine), from.split('\n').map((_, i) => i + 1));
+    assert.deepEqual(lines.filter((l) => l.newLine).map((l) => l.newLine), to.split('\n').map((_, i) => i + 1));
+  }
 });
 
 test('SwarmGraph projection: star task-agents + nested Swarm sub-hive + taskFilter + hideArchived', () => {
@@ -604,16 +667,6 @@ test('W2b review regressions (round 2): requestedDoc consume-once and Swarm chan
   // A newer nonce must not be clobbered by a stale consume callback.
   const req2 = { workstreamId: 'ws_1', path: 'README.md', heading: null, nonce: 2 };
   assert.deepEqual(m.consumeRequestedDoc(req2, 1), req2);
-  // After consuming req1 and selecting another doc, remounting Docs tab stays on the user-selected doc.
-  const docs = [{ path: 'README.md' }, { path: 'setup-notes/env.md' }, { path: 'tasks/TASK-1/spec.md' }];
-  assert.equal(
-    m.resolveInitialDocPath({ requestedPath: afterConsume?.path ?? null, rememberedPath: 'tasks/TASK-1/spec.md', docs }),
-    'tasks/TASK-1/spec.md',
-  );
-  assert.equal(
-    m.resolveInitialDocPath({ requestedPath: null, rememberedPath: 'deleted.md', docs }),
-    'README.md',
-  );
 
   // 2. Switching nested Swarms resets composer channel when the new Swarm lacks the previous channel.
   assert.equal(m.resolveComposerChannel('frontend', ['main', 'backend']), 'main');

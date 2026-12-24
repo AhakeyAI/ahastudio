@@ -1,40 +1,47 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SelectBox } from '../ui';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ArrowLeft, Copy, Download, ExternalLink, FileArchive, FolderOpen, MessageSquare, MoreHorizontal, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { terminalSessionStore } from '../../lib/terminal-session-store';
+import { WorkstreamScopeContext } from '../../lib/workstream-client';
+import { docsViewStore, type DocsViewMode } from '../../lib/workstream-docs-state';
 import {
-  Check,
-  Code2,
-  Copy,
-  Download,
-  ExternalLink,
-  FileArchive,
-  FileImage,
-  FileText,
-  FolderOpen,
-  GitCompare,
-  MessageSquare,
-  Send,
-  ZoomIn,
-  ZoomOut,
-} from 'lucide-react';
-import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
-import { getWorkstreamTransport } from '../../lib/workstream-transport';
-import {
-  buildDocTreeGroups,
-  computeSimpleLineDiff,
+  defaultDocPath,
+  docDiffRows,
+  formatCompactRelativeTime,
   formatSpaceActorLabel,
   matchHeadingAnchor,
-  resolveInitialDocPath,
 } from '../../lib/workstream-panel-model';
-import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
+import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import type { SharedDocComment, SharedSpaceDocument, WorkstreamAgentView, WorkstreamTask } from '../../types';
 import { SessionMarkdown } from '../agent-session/SessionMarkdown';
+import { UnifiedDiffView } from '../diff/UnifiedDiffView';
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  LoadingSpinner,
+  Segmented,
+  SelectBox,
+  type SegmentedOption,
+} from '../ui';
+import { WorkstreamDocComments } from './WorkstreamDocComments';
+import { WorkstreamDocsList } from './WorkstreamDocsList';
+import './workstream-docs.css';
+
+/** From here the list stays beside the document; below it they are two steps. */
+const SPLIT_MIN_WIDTH = 540;
+/** From here comments get their own column instead of taking the document's place. */
+const COMMENT_COLUMN_MIN_WIDTH = 860;
 
 interface LoadedDoc {
+  /** The path that was asked for: the host may answer with another casing. */
+  requested: string;
   doc: SharedSpaceDocument;
   text?: string;
   dataUrl?: string;
   localPath?: string | null;
-  versions?: Array<{ version: number; text: string }>;
+  versions: Array<{ version: number; text: string }>;
 }
 
 function formatBytes(bytes: number): string {
@@ -43,10 +50,22 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-function docIcon(mime: string) {
-  if (mime.startsWith('image/')) return <FileImage size={13} />;
-  if (mime === 'application/zip' || mime === 'application/pdf') return <FileArchive size={13} />;
-  return <FileText size={13} />;
+const samePath = (a: string | null | undefined, b: string | null | undefined) =>
+  a != null && b != null && a.toLowerCase() === b.toLowerCase();
+
+function usePanelWidth(): [(node: HTMLElement | null) => void, number] {
+  const [node, setNode] = useState<HTMLElement | null>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    if (!node) return;
+    // A retained panel that is hidden measures 0; keep the last real layout then.
+    const measure = () => { if (node.clientWidth > 0) setWidth(node.clientWidth); };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [node]);
+  return [setNode, width];
 }
 
 export function WorkstreamDocsTab({
@@ -58,8 +77,6 @@ export function WorkstreamDocsTab({
   readOnly,
   requestedDoc,
   onConsumeRequestedDoc,
-  initialSelectedPath,
-  onSelectPath,
   onOpenTask,
   onNotify,
 }: {
@@ -73,552 +90,373 @@ export function WorkstreamDocsTab({
   requestedDoc?: { path: string; heading: string | null; nonce: number } | null;
   /** Called once `requestedDoc` has been consumed so remounts never replay stale links. */
   onConsumeRequestedDoc?: (nonce: number) => void;
-  /** Remembered selection for this Workstream across tab switches. */
-  initialSelectedPath?: string | null;
-  onSelectPath?: (path: string | null) => void;
   onOpenTask?: (taskId: string) => void;
   onNotify?: (message: string) => void;
 }) {
-  const groups = useMemo(() => buildDocTreeGroups(docs, comments, tasks), [docs, comments, tasks]);
-  const [selectedPath, setSelectedPath] = useState<string | null>(() =>
-    resolveInitialDocPath({ requestedPath: requestedDoc?.path, rememberedPath: initialSelectedPath, docs }),
-  );
-  const [activeAnchor, setActiveAnchor] = useState<string | null>(() => requestedDoc?.heading ?? null);
-  const [loaded, setLoaded] = useState<LoadedDoc | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [previewMode, setPreviewMode] = useState<'render' | 'raw' | 'diff'>('render');
-  const [diffBaseVersion, setDiffBaseVersion] = useState<number | null>(null);
-  const [zoom, setZoom] = useState(1);
-  const [commentsOpen, setCommentsOpen] = useState(false);
-  const [commentBody, setCommentBody] = useState('');
-  const [commentAnchor, setCommentAnchor] = useState('');
-  const [commentBusy, setCommentBusy] = useState(false);
-  const [dispatchingId, setDispatchingId] = useState<string | null>(null);
-  const previewRef = useRef<HTMLDivElement>(null);
-  const loadSeqRef = useRef(0);
-  const pendingExternalPathRef = useRef<string | null>(requestedDoc?.path ?? null);
-  const onSelectPathRef = useRef(onSelectPath);
-  onSelectPathRef.current = onSelectPath;
+  const view = useSyncExternalStore(docsViewStore.subscribe, () => docsViewStore.get(workstreamId));
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
+  const [rootRef, width] = usePanelWidth();
+  const split = width >= SPLIT_MIN_WIDTH;
+  const commentColumn = width >= COMMENT_COLUMN_MIN_WIDTH;
+  const { selectedPath } = view;
 
-  // Follow external `document://path#heading` navigation requests and immediately mark consumed.
+  const [loaded, setLoaded] = useState<LoadedDoc | null>(null);
+  const [loadError, setLoadError] = useState<{ path: string; message: string } | null>(null);
+  const [activeAnchor, setActiveAnchor] = useState<string | null>(null);
+  const [baseVersion, setBaseVersion] = useState<number | null>(null);
+  const [update, setUpdate] = useState<{ from: number; to: number; by: string } | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
+  const loadedRef = useRef<LoadedDoc | null>(null);
+  loadedRef.current = loaded;
+
+  const openDoc = useCallback((path: string | null) => {
+    setActiveAnchor(null);
+    setBaseVersion(null);
+    setUpdate(null);
+    setZoom(1);
+    docsViewStore.update(workstreamId, {
+      selectedPath: path,
+      mode: 'render',
+      ...(commentColumn ? {} : { commentsOpen: false }),
+    });
+  }, [workstreamId, commentColumn]);
+
+  const openDocRef = useRef(openDoc);
+  openDocRef.current = openDoc;
   useEffect(() => {
     if (!requestedDoc?.path) return;
-    pendingExternalPathRef.current = requestedDoc.path;
-    setSelectedPath(requestedDoc.path);
+    openDocRef.current(requestedDoc.path);
     setActiveAnchor(requestedDoc.heading ?? null);
-    setPreviewMode('render');
     onConsumeRequestedDoc?.(requestedDoc.nonce);
   }, [requestedDoc?.nonce, onConsumeRequestedDoc]);
 
+  // Beside the list there is room for a document, so an untouched panel opens the latest one.
   useEffect(() => {
-    onSelectPathRef.current?.(selectedPath);
-  }, [selectedPath]);
+    if (!split || selectedPath || requestedDoc) return;
+    const path = defaultDocPath(docs);
+    if (path) openDocRef.current(path);
+  }, [split, selectedPath, requestedDoc, docs]);
 
-  // Keep a valid document selected when switching Workstreams or adding first doc,
-  // without clobbering an explicit external `document://` target before docs refresh.
-  useEffect(() => {
-    if (selectedPath && docs.some((d) => d.path.toLowerCase() === selectedPath.toLowerCase())) {
-      if (pendingExternalPathRef.current?.toLowerCase() === selectedPath.toLowerCase()) {
-        pendingExternalPathRef.current = null;
-      }
-      return;
-    }
-    if (
-      selectedPath &&
-      pendingExternalPathRef.current &&
-      selectedPath.toLowerCase() === pendingExternalPathRef.current.toLowerCase()
-    ) {
-      return;
-    }
-    setSelectedPath(docs[0]?.path ?? null);
-  }, [docs, selectedPath]);
+  // Null for a linked document this snapshot does not list yet, and for one that was deleted.
+  const meta = useMemo(() => docs.find((d) => samePath(d.path, selectedPath)) ?? null, [docs, selectedPath]);
 
-  const currentDocMeta = useMemo(
-    () => (selectedPath ? docs.find((d) => d.path.toLowerCase() === selectedPath.toLowerCase()) ?? null : null),
-    [docs, selectedPath],
-  );
-
-  const loadSelected = useCallback(async (path: string) => {
+  const load = useCallback(async (path: string) => {
     const seq = ++loadSeqRef.current;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const res = await getWorkstreamTransport().readDoc({ workstreamId, path });
-      if (loadSeqRef.current !== seq) return;
-      if (!res.ok) {
-        setLoaded(null);
-        setLoadError(res.error);
-        return;
-      }
-      setLoaded({
-        doc: res.doc,
-        text: res.text,
-        dataUrl: res.dataUrl,
-        localPath: res.localPath,
-        versions: res.versions,
-      });
-      if (res.text !== undefined && res.doc.mime !== 'text/markdown') {
-        setPreviewMode((mode) => (mode === 'render' ? 'raw' : mode));
-      }
-      setDiffBaseVersion((prev) => {
-        if (prev && res.versions?.some((v) => v.version === prev)) return prev;
-        return res.versions?.at(-1)?.version ?? null;
-      });
-    } finally {
-      if (loadSeqRef.current === seq) setLoading(false);
+    const res = await getWorkstreamTransport().readDoc({ workstreamId, path });
+    if (loadSeqRef.current !== seq) return;
+    if (!res.ok) {
+      setLoaded(null);
+      setLoadError({ path, message: res.error });
+      return;
     }
+    const before = samePath(loadedRef.current?.requested, path) ? loadedRef.current!.doc : null;
+    if (before && res.doc.version > before.version && res.doc.updatedByAgentId !== 'user') {
+      setUpdate((prev) => ({ from: prev?.from ?? before.version, to: res.doc.version, by: res.doc.updatedByAgentId }));
+    }
+    setLoadError(null);
+    setLoaded({
+      requested: path,
+      doc: res.doc,
+      text: res.text,
+      dataUrl: res.dataUrl,
+      localPath: res.localPath,
+      versions: res.versions ?? [],
+    });
   }, [workstreamId]);
 
   useEffect(() => {
-    if (!selectedPath) {
-      loadSeqRef.current += 1;
-      setLoaded(null);
-      setLoadError(null);
-      setLoading(false);
-      return;
-    }
-    setZoom(1);
-    void loadSelected(selectedPath);
-  }, [selectedPath, currentDocMeta?.version, loadSelected]);
+    if (selectedPath) void load(selectedPath);
+    return () => { loadSeqRef.current += 1; };
+  }, [selectedPath, meta?.version, load]);
 
-  // Smoothly scroll to `#heading` anchor once the target Markdown document actually finishes loading.
+  // What was loaded for this path stays up while a newer version is read, so the reader keeps their place.
+  const current = samePath(loaded?.requested, selectedPath) ? loaded : null;
+  const error = !current && samePath(loadError?.path, selectedPath) ? loadError!.message : null;
+  const doc = current?.doc ?? meta;
+  const isMarkdown = current?.doc.mime === 'text/markdown';
+  const isText = current?.text !== undefined;
+  const isImage = Boolean(current?.doc.mime.startsWith('image/') && current.dataUrl);
+  const canDiff = isText && current!.versions.length > 0;
+  const mode: DocsViewMode = view.mode === 'diff' && canDiff ? 'diff' : isText && (!isMarkdown || view.mode === 'raw') ? 'raw' : 'render';
+  const commentsReplaceDoc = view.commentsOpen && !commentColumn;
+
+  const docPath = doc?.path ?? selectedPath;
+  const docComments = useMemo(() => comments.filter((c) => samePath(c.docPath, docPath)), [comments, docPath]);
+  const openCommentCount = docComments.filter((c) => c.status === 'open').length;
+  const commentLabel = openCommentCount > 0 ? `评论 ${openCommentCount}` : '评论';
+
   useEffect(() => {
-    if (!activeAnchor || loading || previewMode !== 'render' || !loaded?.text) return;
-    if (!selectedPath || loaded.doc.path.toLowerCase() !== selectedPath.toLowerCase()) return;
-    const container = previewRef.current;
+    if (!activeAnchor || commentsReplaceDoc || mode !== 'render' || !isMarkdown) return;
+    const container = viewportRef.current;
     if (!container) return;
     const frame = requestAnimationFrame(() => {
       const headings = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-      const idx = matchHeadingAnchor(headings.map((el) => el.textContent ?? ''), activeAnchor);
-      if (idx >= 0) {
-        const el = headings[idx]!;
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        el.classList.add('ws-doc-anchor-flash');
-        window.setTimeout(() => el.classList.remove('ws-doc-anchor-flash'), 1_800);
+      const hit = headings[matchHeadingAnchor(headings.map((el) => el.textContent ?? ''), activeAnchor)];
+      if (hit) {
+        hit.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        hit.classList.add('ws-doc-anchor-flash');
+        window.setTimeout(() => hit.classList.remove('ws-doc-anchor-flash'), 1_800);
       }
       setActiveAnchor(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [activeAnchor, loading, previewMode, selectedPath, loaded?.doc.path, loaded?.text]);
+  }, [activeAnchor, commentsReplaceDoc, mode, isMarkdown, current?.text]);
 
-  const docComments = useMemo(
-    () => (currentDocMeta
-      ? comments.filter((c) => c.docPath.toLowerCase() === currentDocMeta.path.toLowerCase())
-      : []),
-    [comments, currentDocMeta],
-  );
-  const openComments = useMemo(() => docComments.filter((c) => c.status === 'open'), [docComments]);
-  const resolvedComments = useMemo(() => docComments.filter((c) => c.status === 'resolved'), [docComments]);
+  const diff = useMemo(() => {
+    if (mode !== 'diff' || current?.text === undefined) return null;
+    const base = current.versions.find((v) => v.version === baseVersion) ?? current.versions.at(-1)!;
+    const rows = docDiffRows(base.text, current.text);
+    const count = (kind: 'add' | 'del') => rows.filter((row) => row.kind === kind).length;
+    return { base: base.version, rows, added: count('add'), removed: count('del') };
+  }, [mode, current, baseVersion]);
 
-  const diffLines = useMemo(() => {
-    if (previewMode !== 'diff' || loaded?.text === undefined || !loaded.versions?.length) return null;
-    const base = loaded.versions.find((v) => v.version === diffBaseVersion) ?? loaded.versions.at(-1)!;
-    return { baseVersion: base.version, lines: computeSimpleLineDiff(base.text, loaded.text) };
-  }, [previewMode, loaded, diffBaseVersion]);
-
-  const handleAddComment = async (dispatch: boolean) => {
-    if (!currentDocMeta || readOnly || commentBusy) return;
-    const body = commentBody.trim();
-    if (!body) return;
-    setCommentBusy(true);
-    try {
-      const res = await getWorkstreamTransport().addDocComment({
-        workstreamId,
-        path: currentDocMeta.path,
-        body,
-        ...(commentAnchor.trim() ? { anchorText: commentAnchor.trim() } : {}),
-        dispatch,
-      });
-      if (!res.ok) {
-        onNotify?.(res.error);
-        return;
-      }
-      setCommentBody('');
-      setCommentAnchor('');
-      onNotify?.(dispatch ? 'Comment added and sent to the orchestrator (P0 wake)' : 'Comment added');
-      void workstreamClient.refreshSpace(workstreamId);
-      void workstreamClient.refresh();
-    } finally {
-      setCommentBusy(false);
-    }
-  };
-
-  const handleResolveComment = async (commentId: string) => {
-    if (readOnly) return;
-    const res = await getWorkstreamTransport().resolveDocComment({ workstreamId, commentId });
-    if (!res.ok) onNotify?.(res.error);
-    else {
-      onNotify?.('Comment resolved');
-      void workstreamClient.refreshSpace(workstreamId);
-      void workstreamClient.refresh();
-    }
-  };
-
-  const handleDispatchComments = async (commentId?: string) => {
-    if (!currentDocMeta || readOnly || dispatchingId) return;
-    setDispatchingId(commentId ?? '__all__');
-    try {
-      const res = await getWorkstreamTransport().dispatchDocComment({
-        workstreamId,
-        path: currentDocMeta.path,
-        ...(commentId ? { commentId } : {}),
-      });
-      if (!res.ok) onNotify?.(res.error);
-      else onNotify?.(`Sent ${res.dispatched} comment${res.dispatched === 1 ? '' : 's'} to the orchestrator (P0 wake)`);
-    } finally {
-      setDispatchingId(null);
-    }
-  };
-
+  const viewportHidden = (commentsReplaceDoc && !error) || diff !== null;
+  // The diff covers this pane, which keeps showing the preview (or the source of a plain text file) underneath.
+  const pane = isText && (!isMarkdown || mode === 'raw') ? 'raw' : 'render';
+  // Scroll anchoring stays on so text added above does not move the reader, but it also shifts the
+  // offset when the pane is hidden or its content swapped; put back the last position seen instead.
+  const readingPosRef = useRef({ path: docPath, render: 0, raw: 0 });
+  if (readingPosRef.current.path !== docPath) readingPosRef.current = { path: docPath, render: 0, raw: 0 };
+  useLayoutEffect(() => {
+    if (!viewportHidden && viewportRef.current) viewportRef.current.scrollTop = readingPosRef.current[pane];
+  }, [viewportHidden, pane]);
   const handleOpenLocal = async () => {
-    if (!loaded?.localPath) return;
-    const res = await window.vibeMeet?.shellPty?.openLink?.({ target: loaded.localPath });
-    if (res && !res.ok) onNotify?.(res.error || 'Could not open the local file');
+    if (!current?.localPath) return;
+    const res = await window.vibeMeet?.shellPty?.openLink?.({ target: current.localPath });
+    if (res && !res.ok) onNotify?.(res.error || '无法打开本地文件');
   };
 
   const handleCopyPath = async () => {
-    const target = loaded?.localPath ?? currentDocMeta?.path;
+    const target = current?.localPath ?? docPath;
     if (!target) return;
     await window.vibeMeet?.writeClipboardText?.(target);
-    onNotify?.('Path copied');
+    onNotify?.('路径已复制');
   };
 
   const handleExport = () => {
-    if (!loaded) return;
-    const filename = loaded.doc.path.split('/').pop() || 'document';
-    let href: string | null = null;
-    let revoke = false;
-    if (loaded.dataUrl) {
-      href = loaded.dataUrl;
-    } else if (loaded.text !== undefined) {
-      href = URL.createObjectURL(new Blob([loaded.text], { type: loaded.doc.mime }));
-      revoke = true;
-    }
+    if (!current) return;
+    const blobUrl = !current.dataUrl && current.text !== undefined
+      ? URL.createObjectURL(new Blob([current.text], { type: current.doc.mime }))
+      : null;
+    const href = current.dataUrl ?? blobUrl;
     if (!href) {
-      handleOpenLocal();
+      void handleOpenLocal();
       return;
     }
     const a = document.createElement('a');
     a.href = href;
-    a.download = filename;
+    a.download = current.doc.path.split('/').pop() || 'document';
     a.click();
-    if (revoke) {
-      const blobUrl = href;
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
-    }
+    if (blobUrl) window.setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
   };
 
-  if (docs.length === 0) {
+  if (docs.length === 0 && !selectedPath && !requestedDoc) {
     return (
       <div className="ws-docs-empty">
-        <FolderOpen size={24} />
-        <h3>The Shared File Space is empty</h3>
-        <p>Plans, reports, screenshots, and attachments that the orchestrator or agents publish with <code>SpaceDoc</code> collect here.</p>
+        <FolderOpen size={24} aria-hidden />
+        <h3>还没有共享文档</h3>
+        <p>协调者和子 Agent 用 <code>SpaceDoc</code> 发布的方案、报告、截图和附件会集中在这里。</p>
       </div>
     );
   }
 
-  const isMarkdown = loaded?.doc.mime === 'text/markdown';
-  const isText = loaded?.text !== undefined;
-  const isImage = Boolean(loaded?.doc.mime.startsWith('image/') && loaded.dataUrl);
-  const hasVersions = Boolean(loaded?.versions && loaded.versions.length > 0);
+  type ScreenView = DocsViewMode | 'comments';
+  const viewOptions: SegmentedOption<ScreenView>[] = [
+    ...(isMarkdown || !isText ? [{ value: 'render' as const, label: '预览' }] : []),
+    ...(isText ? [{ value: 'raw' as const, label: '源码' }] : []),
+    ...(canDiff ? [{ value: 'diff' as const, label: '差异' }] : []),
+    ...(commentColumn ? [] : [{ value: 'comments' as const, label: commentLabel }]),
+  ];
+  const chooseView = (next: ScreenView) => {
+    if (next === 'comments') docsViewStore.update(workstreamId, { commentsOpen: true });
+    else docsViewStore.update(workstreamId, { mode: next, ...(commentColumn ? {} : { commentsOpen: false }) });
+  };
+  const name = docPath?.split('/').pop() ?? '';
+
+  const documentBody = () => {
+    if (error) {
+      return (
+        <div className="ws-docs-state">
+          <p>{error}</p>
+          {!split && <Button size="sm" variant="outline" onClick={() => openDoc(null)}>返回列表</Button>}
+        </div>
+      );
+    }
+    if (!current) return <div className="ws-docs-state is-loading"><LoadingSpinner size={16} label="正在打开文档" /></div>;
+    if (pane === 'raw') return <pre className="ws-docs-raw">{current.text}</pre>;
+    if (isMarkdown) return <div className="ws-docs-markdown"><SessionMarkdown text={current.text ?? ''} variant="prose" /></div>;
+    if (isImage) {
+      return (
+        <img
+          className="ws-docs-image"
+          src={current.dataUrl}
+          alt={current.doc.path}
+          style={zoom === 1 ? undefined : { width: `${Math.round(zoom * 100)}%`, maxWidth: 'none' }}
+        />
+      );
+    }
+    return (
+      <div className="ws-docs-state">
+        <FileArchive size={24} aria-hidden />
+        <p>这种文件不能在这里预览。</p>
+        <dl className="ws-td-props">
+          <div><dt>类型</dt><dd>{current.doc.mime}</dd></div>
+          <div><dt>大小</dt><dd className="swarm-tnum">{formatBytes(current.doc.sizeBytes)}</dd></div>
+          <div><dt>SHA-256</dt><dd>{current.doc.sha256.slice(0, 16)}…</dd></div>
+          <div><dt>更新时间</dt><dd className="swarm-tnum">{new Date(current.doc.updatedAt).toLocaleString()}</dd></div>
+        </dl>
+        {current.localPath && (
+          <Button size="sm" variant="outline" onClick={() => void handleOpenLocal()}><ExternalLink size={12} aria-hidden /> 用默认程序打开</Button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <WorkstreamScopeContext.Provider value={workstreamId}>
-      <div className="ws-docs">
-        {/* Light directory tree */}
-        <aside className="ws-docs-tree" aria-label="Shared documents">
-          {groups.map((group) => (
-            <div key={group.key} className="ws-docs-group">
-              <div className="ws-docs-group-head">
-                <FolderOpen size={12} />
-                <span title={group.taskTitle ? `${group.label} · ${group.taskTitle}` : group.label}>{group.label}</span>
-                {group.taskId && group.taskStatus && (
-                  <button
-                    type="button"
-                    className={`ws-status ws-tone-${TASK_STATUS_TONES[group.taskStatus]} ws-docs-task-pill`}
-                    onClick={() => onOpenTask?.(group.taskId!)}
-                    title={group.taskTitle ?? group.taskId}
-                  >
-                    <span className="ws-dot" aria-hidden="true" />
-                    {TASK_STATUS_LABELS[group.taskStatus]}
-                  </button>
-                )}
-              </div>
-              <ul className="ws-docs-list">
-                {group.items.map((item) => {
-                  const active = currentDocMeta?.path === item.doc.path;
-                  const updater = formatSpaceActorLabel(item.doc.updatedByAgentId, agents);
-                  return (
-                    <li key={item.doc.id}>
-                      <button
-                        type="button"
-                        className={`ws-docs-item${active ? ' is-active' : ''}`}
-                        onClick={() => {
-                          pendingExternalPathRef.current = null;
-                          setActiveAnchor(null);
-                          setSelectedPath(item.doc.path);
-                          setPreviewMode('render');
-                        }}
-                        title={`${item.doc.path} · v${item.doc.version} · updated by ${updater}`}
-                      >
-                        <span className="ws-docs-item-icon">{docIcon(item.doc.mime)}</span>
-                        <span className="ws-docs-item-body">
-                          <span className="ws-docs-item-top">
-                            <span className="ws-docs-item-name">{item.name}</span>
-                          </span>
-                          <span className="ws-docs-item-meta">
-                            <span className="swarm-chip swarm-tnum">v{item.doc.version}</span>
-                            <span className="ws-docs-item-updater">{updater}</span>
-                            {item.openComments > 0 && (
-                              <span className="swarm-chip is-warn swarm-tnum" title={`${item.openComments} open comment${item.openComments === 1 ? '' : 's'}`}>
-                                <MessageSquare size={9} /> {item.openComments}
-                              </span>
-                            )}
-                          </span>
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
-        </aside>
+      <div className={`ws-docs${split ? ' is-split' : ''}`} ref={rootRef}>
+        <WorkstreamDocsList
+          workstreamId={workstreamId}
+          docs={docs}
+          comments={comments}
+          tasks={tasks}
+          agents={agents}
+          activePath={meta?.path ?? null}
+          view={view}
+          hidden={!split && selectedPath !== null}
+          onSelect={openDoc}
+          onOpenTask={onOpenTask}
+        />
 
-        {/* Main previewer + comment drawer */}
-        <div className="ws-docs-main">
-          {currentDocMeta && (
+        {selectedPath && (
+          <div className="ws-docs-main">
             <header className="ws-docs-toolbar">
-              <div className="ws-docs-meta">
-                <b title={currentDocMeta.path}>{currentDocMeta.path}</b>
-                <span className="swarm-muted swarm-tnum">
-                  v{currentDocMeta.version} · {formatBytes(currentDocMeta.sizeBytes)} · updated by {formatSpaceActorLabel(currentDocMeta.updatedByAgentId, agents)}
-                </span>
+              <div className="ws-docs-title">
+                {!split && (
+                  <Button variant="ghost" size="icon" aria-label="返回文档列表" title="返回文档列表" onClick={() => openDoc(null)}><ArrowLeft size={15} /></Button>
+                )}
+                <b title={docPath ?? undefined}>{name}</b>
+                {commentColumn && (
+                  <Button
+                    size="sm"
+                    variant={view.commentsOpen ? 'secondary' : 'ghost'}
+                    aria-pressed={view.commentsOpen}
+                    onClick={() => docsViewStore.update(workstreamId, { commentsOpen: !view.commentsOpen })}
+                  >
+                    <MessageSquare size={13} aria-hidden /> {commentLabel}
+                  </Button>
+                )}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="ghost" size="icon" aria-label="文档操作" title="文档操作"><MoreHorizontal size={15} /></Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem disabled={!current?.localPath} onSelect={() => void handleOpenLocal()}><ExternalLink size={13} /> 用默认程序打开</DropdownMenuItem>
+                    <DropdownMenuItem disabled={!current} onSelect={handleExport}><Download size={13} /> 导出副本</DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => void handleCopyPath()}><Copy size={13} /> 复制路径</DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </div>
-              <div className="ws-docs-actions">
-                {isText && (
-                  <div className="swarm-segmented" role="tablist" aria-label="Document view">
-                    {isMarkdown && (
-                      <button type="button" role="tab" aria-selected={previewMode === 'render'} className={previewMode === 'render' ? 'is-active' : ''} onClick={() => setPreviewMode('render')}>
-                        Preview
-                      </button>
-                    )}
-                    <button type="button" role="tab" aria-selected={previewMode === 'raw'} className={previewMode === 'raw' ? 'is-active' : ''} onClick={() => setPreviewMode('raw')}>
-                      <Code2 size={11} /> Source
-                    </button>
-                    {hasVersions && (
-                      <button type="button" role="tab" aria-selected={previewMode === 'diff'} className={previewMode === 'diff' ? 'is-active' : ''} onClick={() => setPreviewMode('diff')}>
-                        <GitCompare size={11} /> Diff
-                      </button>
-                    )}
-                  </div>
+              <div className="ws-docs-subline">
+                {viewOptions.length > 1 && !error && (
+                  <Segmented<ScreenView>
+                    size="sm"
+                    aria-label="文档视图"
+                    value={commentsReplaceDoc ? 'comments' : mode}
+                    options={viewOptions}
+                    onValueChange={chooseView}
+                  />
                 )}
-                {isImage && (
-                  <div className="ws-docs-zoom">
-                    <button type="button" className="swarm-mini-btn" aria-label="Zoom out" onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}><ZoomOut size={11} /></button>
-                    <button type="button" className="swarm-mini-btn swarm-tnum" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-                    <button type="button" className="swarm-mini-btn" aria-label="Zoom in" onClick={() => setZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}><ZoomIn size={11} /></button>
-                  </div>
+                {doc && (
+                  <span
+                    className="ws-docs-meta swarm-tnum"
+                    title={`${doc.path}\nv${doc.version} · ${formatBytes(doc.sizeBytes)}\n${formatSpaceActorLabel(doc.updatedByAgentId, agents)} 更新于 ${new Date(doc.updatedAt).toLocaleString()}`}
+                  >
+                    v{doc.version} · {formatSpaceActorLabel(doc.updatedByAgentId, agents)} · {formatCompactRelativeTime(doc.updatedAt)}
+                  </span>
                 )}
-                <button
-                  type="button"
-                  className={`swarm-mini-btn${commentsOpen ? ' is-active' : ''}`}
-                  aria-expanded={commentsOpen}
-                  onClick={() => setCommentsOpen((v) => !v)}
-                >
-                  <MessageSquare size={11} /> Comments {openComments.length > 0 ? `(${openComments.length})` : docComments.length > 0 ? `(${docComments.length})` : ''}
-                </button>
-                {loaded?.localPath && (
-                  <button type="button" className="swarm-mini-btn" onClick={handleOpenLocal} title="Open with the default app">
-                    <ExternalLink size={11} /> Open
-                  </button>
+                {isImage && !commentsReplaceDoc && (
+                  <span className="ws-docs-zoom">
+                    <button type="button" className="swarm-mini-btn" aria-label="缩小" onClick={() => setZoom((z) => Math.max(0.25, z - 0.25))}><ZoomOut size={11} /></button>
+                    <button type="button" className="swarm-mini-btn swarm-tnum" aria-label="恢复原始缩放" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+                    <button type="button" className="swarm-mini-btn" aria-label="放大" onClick={() => setZoom((z) => Math.min(3, z + 0.25))}><ZoomIn size={11} /></button>
+                  </span>
                 )}
-                <button type="button" className="swarm-mini-btn" onClick={handleExport} title="Export file">
-                  <Download size={11} />
-                </button>
               </div>
             </header>
-          )}
 
-          <div className="ws-docs-viewport" ref={previewRef}>
-            {loading && <div className="swarm-empty">Loading document…</div>}
-            {!loading && loadError && <div className="swarm-banner">{loadError}</div>}
-            {!loading && !loadError && loaded && (
-              <>
-                {isText && previewMode === 'diff' && diffLines ? (
-                  <div className="ws-docs-diff-wrap">
-                    <div className="ws-docs-diff-bar">
-                      <span>Compare with version:</span>
-                      <SelectBox
-                        aria-label="Choose a previous version"
-                        value={diffLines.baseVersion}
-                        onChange={(e) => setDiffBaseVersion(Number(e.target.value))}
-                      >
-                        {loaded.versions!.map((v) => (
-                          <option key={v.version} value={v.version}>v{v.version} → current v{loaded.doc.version}</option>
-                        ))}
-                      </SelectBox>
-                    </div>
-                    <pre className="swarm-diff-body ws-docs-diff-pre">
-                      {diffLines.lines.map((line, i) => (
-                        <span key={i} className={line.kind === 'add' ? 'is-add' : line.kind === 'del' ? 'is-del' : ''}>
-                          {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '} {line.text}{'\n'}
-                        </span>
-                      ))}
-                    </pre>
-                  </div>
-                ) : isMarkdown && previewMode === 'render' ? (
-                  <div className="ws-docs-markdown">
-                    <SessionMarkdown text={loaded.text ?? ''} variant="prose" />
-                  </div>
-                ) : isText ? (
-                  <pre className="ws-docs-raw">{loaded.text}</pre>
-                ) : isImage ? (
-                  <div className="ws-docs-image-stage">
-                    <img
-                      src={loaded.dataUrl}
-                      alt={loaded.doc.path}
-                      style={zoom === 1 ? undefined : { width: `${Math.round(zoom * 100)}%`, maxWidth: zoom > 1 ? 'none' : '100%' }}
-                    />
-                  </div>
-                ) : (
-                  <div className="ws-docs-binary-card">
-                    <FileArchive size={28} />
-                    <h4>{loaded.doc.path}</h4>
-                    <dl className="ws-td-props">
-                      <div><dt>Type</dt><dd><code>{loaded.doc.mime}</code></dd></div>
-                      <div><dt>Size</dt><dd className="swarm-tnum">{formatBytes(loaded.doc.sizeBytes)}</dd></div>
-                      <div><dt>Version</dt><dd className="swarm-tnum">v{loaded.doc.version}</dd></div>
-                      <div><dt>SHA-256</dt><dd><code>{loaded.doc.sha256.slice(0, 16)}…</code></dd></div>
-                      <div><dt>Updated by</dt><dd>{formatSpaceActorLabel(loaded.doc.updatedByAgentId, agents)}</dd></div>
-                      <div><dt>Updated</dt><dd className="swarm-tnum">{new Date(loaded.doc.updatedAt).toLocaleString()}</dd></div>
-                    </dl>
-                    <div className="ws-docs-binary-actions">
-                      {loaded.localPath && (
-                        <button type="button" className="swarm-btn is-primary" onClick={handleOpenLocal}>
-                          <ExternalLink size={12} /> Open locally
-                        </button>
-                      )}
-                      <button type="button" className="swarm-btn" onClick={handleExport}>
-                        <Download size={12} /> Export a copy
-                      </button>
-                      <button type="button" className="swarm-btn" onClick={() => void handleCopyPath()}>
-                        <Copy size={12} /> Copy path
-                      </button>
-                    </div>
-                  </div>
+            {update && current && !commentsReplaceDoc && (
+              <div className="ws-docs-update" role="status">
+                <span>{formatSpaceActorLabel(update.by, agents)} 更新到了 v{update.to}</span>
+                {current.versions.some((v) => v.version === update.from) && (
+                  <button
+                    type="button"
+                    className="ws-text-btn"
+                    onClick={() => {
+                      setBaseVersion(update.from);
+                      setUpdate(null);
+                      chooseView('diff');
+                    }}
+                  >
+                    查看改动
+                  </button>
                 )}
-              </>
-            )}
-          </div>
-
-          {/* Comment drawer */}
-          {commentsOpen && currentDocMeta && (
-            <section className="ws-docs-comments" aria-label="Document comments">
-              <header className="ws-docs-comments-head">
-                <b>Comments ({openComments.length} open / {docComments.length} total)</b>
                 <span className="swarm-spacer" />
-                {openComments.length > 0 && (
-                  <button
-                    type="button"
-                    className="swarm-btn is-primary"
-                    disabled={readOnly || dispatchingId !== null}
-                    onClick={() => void handleDispatchComments()}
-                    title="Wake the orchestrator at P0 priority to handle every open comment on this document"
-                  >
-                    <Send size={11} /> {dispatchingId === '__all__' ? 'Sending…' : 'Send open comments to the orchestrator'}
-                  </button>
-                )}
-              </header>
-
-              <div className="ws-docs-comment-list">
-                {docComments.length === 0 && <p className="swarm-muted ws-td-hint">No comments yet. Add one below.</p>}
-                {openComments.map((c) => (
-                  <article key={c.id} className="ws-docs-comment">
-                    <header>
-                      <b>{c.author === 'user' ? 'You' : `@${c.author}`}</b>
-                      {c.anchorText && <span className="swarm-chip">「{c.anchorText}」</span>}
-                      <span className="swarm-spacer" />
-                      <span className="swarm-muted swarm-tnum">{new Date(c.createdAt).toLocaleString()}</span>
-                    </header>
-                    <p>{c.body}</p>
-                    <footer>
-                      <button
-                        type="button"
-                        className="swarm-mini-btn"
-                        disabled={readOnly}
-                        onClick={() => void handleResolveComment(c.id)}
-                      >
-                        <Check size={11} /> Resolve
-                      </button>
-                      <button
-                        type="button"
-                        className="swarm-mini-btn"
-                        disabled={readOnly || dispatchingId !== null}
-                        onClick={() => void handleDispatchComments(c.id)}
-                      >
-                        <Send size={11} /> Send to orchestrator
-                      </button>
-                    </footer>
-                  </article>
-                ))}
-                {resolvedComments.length > 0 && (
-                  <details className="ws-docs-resolved">
-                    <summary className="swarm-muted">Resolved comments ({resolvedComments.length})</summary>
-                    {resolvedComments.map((c) => (
-                      <article key={c.id} className="ws-docs-comment is-resolved">
-                        <header>
-                          <b>{c.author === 'user' ? 'You' : `@${c.author}`}</b>
-                          {c.anchorText && <span className="swarm-chip">「{c.anchorText}」</span>}
-                          <span className="swarm-spacer" />
-                          <span className="swarm-chip is-auto">Resolved</span>
-                        </header>
-                        <p>{c.body}</p>
-                      </article>
-                    ))}
-                  </details>
-                )}
+                <button type="button" className="ws-docs-update-close" aria-label="关闭更新提示" onClick={() => setUpdate(null)}><X size={12} /></button>
               </div>
+            )}
 
-              <div className="ws-docs-comment-form">
-                <input
-                  value={commentAnchor}
-                  disabled={readOnly}
-                  placeholder="Optional: quote a passage or heading anchor"
-                  onChange={(e) => setCommentAnchor(e.target.value)}
-                />
-                <textarea
-                  rows={2}
-                  value={commentBody}
-                  disabled={readOnly}
-                  placeholder={readOnly ? 'This snapshot is read-only, so comments are disabled' : 'Add a comment or suggested change…'}
-                  onChange={(e) => setCommentBody(e.target.value)}
-                />
-                <div className="ws-docs-comment-form-actions">
-                  <span className="swarm-spacer" />
-                  <button
-                    type="button"
-                    className="swarm-btn"
-                    disabled={readOnly || commentBusy || !commentBody.trim()}
-                    onClick={() => void handleAddComment(false)}
-                  >
-                    Save comment
-                  </button>
-                  <button
-                    type="button"
-                    className="swarm-btn is-primary"
-                    disabled={readOnly || commentBusy || !commentBody.trim()}
-                    onClick={() => void handleAddComment(true)}
-                  >
-                    <Send size={11} /> Add and send to orchestrator
-                  </button>
+            <div className="ws-docs-content">
+              {diff && (
+                <div className="ws-docs-diff" hidden={commentsReplaceDoc}>
+                  <UnifiedDiffView
+                    key={docPath}
+                    rows={diff.rows}
+                    path={docPath}
+                    layout="fill"
+                    appearance={appearance}
+                    ariaLabel={`${name} 的版本差异`}
+                    header={(
+                      <div className="udiff-stats">
+                        <SelectBox size="sm" aria-label="对比哪个旧版本" value={diff.base} onChange={(e) => setBaseVersion(Number(e.target.value))}>
+                          {[...current!.versions].reverse().map((v) => (
+                            <option key={v.version} value={v.version}>{`v${v.version} → v${current!.doc.version}`}</option>
+                          ))}
+                        </SelectBox>
+                        <span className="is-add">+{diff.added}</span>
+                        <span className="is-del">−{diff.removed}</span>
+                      </div>
+                    )}
+                    footer={diff.rows.length === 0 ? <p className="udiff-note">这两个版本内容相同。</p> : null}
+                  />
                 </div>
+              )}
+              {/* Stays mounted under the diff and the comments so the reader comes back to the same place. */}
+              <div
+                className="ws-docs-viewport"
+                key={`${pane}:${docPath}`}
+                ref={viewportRef}
+                hidden={viewportHidden}
+                onScroll={(e) => { if (!viewportHidden) readingPosRef.current[pane] = e.currentTarget.scrollTop; }}
+              >
+                {documentBody()}
               </div>
-            </section>
-          )}
-        </div>
+              {view.commentsOpen && docPath && !error && (
+                <WorkstreamDocComments
+                  key={`comments:${docPath}`}
+                  workstreamId={workstreamId}
+                  path={docPath}
+                  comments={docComments}
+                  view={view}
+                  readOnly={readOnly}
+                  onNotify={onNotify}
+                />
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </WorkstreamScopeContext.Provider>
   );

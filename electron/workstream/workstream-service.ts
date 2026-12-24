@@ -2874,6 +2874,7 @@ export class WorkstreamService {
           docPath: path, author: from, body: String(args.body ?? ''),
           ...(str(args.anchorText) ? { anchorText: str(args.anchorText) } : {}),
         });
+        this.store.notifyChanged(workstreamId, 'doc:comment', comment.docPath);
         return { comment };
       }
       default:
@@ -2962,11 +2963,12 @@ export class WorkstreamService {
     return { comment };
   }
 
-  /** Dispatches one open comment (or all open comments on `docPath`) to the Orchestrator as a P0 wake. */
-  async dispatchExistingDocComments(workstreamId: string, input: { docPath: string; commentId?: string }): Promise<{ dispatched: number }> {
+  /** Dispatches one open comment, the named ones, or every open comment on `docPath` to the Orchestrator as a P0 wake. */
+  async dispatchExistingDocComments(workstreamId: string, input: { docPath: string; commentId?: string; commentIds?: readonly string[] }): Promise<{ dispatched: number; commentIds: string[] }> {
     this.store.assertWritable(workstreamId);
     const comments = await this.space.listComments(workstreamId, input.docPath);
-    const open = comments.filter((c) => c.status === 'open' && (!input.commentId || c.id === input.commentId));
+    const wanted = input.commentIds ? new Set(input.commentIds) : null;
+    const open = comments.filter((c) => c.status === 'open' && (!input.commentId || c.id === input.commentId) && (!wanted || wanted.has(c.id)));
     if (open.length === 0) {
       throw new WorkstreamError('not_found', input.commentId ? `未找到未解决评论：${input.commentId}` : `${input.docPath} 没有未解决的评论。`);
     }
@@ -2976,6 +2978,10 @@ export class WorkstreamService {
     this.notifyOrchestrator(workstreamId, {
       priority: 'P0',
       kind: 'doc-comment',
+      // The queue drops an event whose key is still waiting, so a double click never wakes the Orchestrator twice.
+      dedupeKey: open.length === 1
+        ? `comment:${open[0]!.id}`
+        : `comments:${createHash('sha256').update(open.map((c) => c.id).sort().join('\n')).digest('hex').slice(0, 32)}`,
       text: `人要求处理文档 ${input.docPath} 的 ${open.length} 条未解决评论：\n${digest}\n请根据评论更新文档或给出回复。`,
     });
     this.store.appendBoardEvent(workstreamId, {
@@ -2985,7 +2991,7 @@ export class WorkstreamService {
       summary: `派发 ${input.docPath} 的 ${open.length} 条文档评论给 @${ORCHESTRATOR_HANDLE} 处理`,
       refs: [{ type: 'doc', value: input.docPath }],
     });
-    return { dispatched: open.length };
+    return { dispatched: open.length, commentIds: open.map((c) => c.id) };
   }
 
   // Nested Swarm --------------------------------------------------------------------------------------

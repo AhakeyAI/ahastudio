@@ -183,8 +183,12 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
     assert.match(error.data.conflictCopyPath, /\.conflicts/);
     return true;
   });
+  const commentChanges = [];
+  const stopWatching = store.onChanged((id, reason, path) => { if (reason === 'doc:comment') commentChanges.push([id, path]); });
   const commented = await orch.call('SpaceDoc', { action: 'comment', path: 'docs/env.md', body: 'Mention Git Bash.', anchorText: 'Environment' });
   assert.equal(commented.comment.author, 'orchestrator');
+  stopWatching();
+  assert.deepEqual(commentChanges, [[ws.id, 'docs/env.md']], 'an agent comment reaches the open panel at once');
 
   // The writer finishes: in_review + its report coalesce into one P1 wake.
   const wakesBefore = wakes.length;

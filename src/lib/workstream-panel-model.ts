@@ -13,6 +13,7 @@ import type {
   WorkstreamTask,
   WorkstreamTaskStatus,
 } from '../types';
+import type { DiffLine } from './git-panel-model';
 
 // 1. Overview: Workstream Tasks grouping, dual icons, filters & persistence ----------------------
 
@@ -755,23 +756,30 @@ export function consumeRequestedDoc(
   return null;
 }
 
-/** Resolves the initial Docs tab selection on mount: explicit request > remembered doc (if present) > first doc. */
-export function resolveInitialDocPath(opts: {
-  requestedPath?: string | null;
-  rememberedPath?: string | null;
-  docs: readonly Pick<SharedSpaceDocument, 'path'>[];
-}): string | null {
-  if (opts.requestedPath) return opts.requestedPath;
-  if (opts.rememberedPath) {
-    const match = opts.docs.find((d) => d.path.toLowerCase() === opts.rememberedPath!.toLowerCase());
-    if (match) return match.path;
-  }
-  return opts.docs[0]?.path ?? null;
+/** Folders the host fills on its own (overflowed messages, message attachments). */
+const SYSTEM_DOC_FOLDERS = ['system/overflow/', 'system/attachments/'] as const;
+
+export function isSystemDocPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return SYSTEM_DOC_FOLDERS.some((folder) => lower.startsWith(folder));
+}
+
+/** Newest first; ties keep a stable path order. */
+export function sortDocsByRecent<T extends Pick<SharedSpaceDocument, 'path' | 'updatedAt'>>(docs: readonly T[]): T[] {
+  return [...docs].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) || a.path.localeCompare(b.path));
+}
+
+/** What a wide panel opens when nothing was chosen yet: the latest document somebody wrote on purpose. */
+export function defaultDocPath(docs: readonly Pick<SharedSpaceDocument, 'path' | 'updatedAt'>[]): string | null {
+  const recent = sortDocsByRecent(docs);
+  return (recent.find((doc) => !isSystemDocPath(doc.path)) ?? recent[0])?.path ?? null;
 }
 
 export interface DocTreeItem {
   doc: SharedSpaceDocument;
   name: string;
+  /** Folder below the group's own one ('' at its top level), which tells same-named files apart. */
+  dir: string;
   openComments: number;
   totalComments: number;
 }
@@ -779,18 +787,27 @@ export interface DocTreeItem {
 export interface DocTreeGroup {
   key: string;
   label: string;
-  kind: 'setup-notes' | 'task' | 'overflow' | 'root';
+  kind: 'setup-notes' | 'task' | 'overflow' | 'attachments' | 'root';
   taskId?: string;
   taskTitle?: string;
   taskStatus?: WorkstreamTaskStatus;
+  defaultCollapsed: boolean;
   items: DocTreeItem[];
+}
+
+/** Space-separated terms must all appear in the path or the title of the task the document belongs to. */
+function matchesDocQuery(doc: SharedSpaceDocument, taskTitle: string | undefined, terms: readonly string[]): boolean {
+  const haystack = `${doc.path}\n${taskTitle ?? ''}`.toLowerCase();
+  return terms.every((term) => haystack.includes(term));
 }
 
 export function buildDocTreeGroups(
   docs: readonly SharedSpaceDocument[],
   comments: readonly SharedDocComment[],
   tasks: readonly WorkstreamTask[],
+  query = '',
 ): DocTreeGroup[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const openCount = new Map<string, number>();
   const totalCount = new Map<string, number>();
   for (const c of comments) {
@@ -802,45 +819,57 @@ export function buildDocTreeGroups(
   const setup: DocTreeItem[] = [];
   const byTask = new Map<string, DocTreeItem[]>();
   const overflow: DocTreeItem[] = [];
+  const attachments: DocTreeItem[] = [];
   const root: DocTreeItem[] = [];
 
   for (const doc of [...docs].sort((a, b) => a.path.localeCompare(b.path))) {
     const key = doc.path.toLowerCase();
+    const taskMatch = /^tasks\/(TASK-[1-9]\d{0,8})\//i.exec(doc.path);
+    const taskId = taskMatch?.[1]!.toUpperCase();
+    if (terms.length > 0 && !matchesDocQuery(doc, taskId ? taskMap.get(taskId)?.title : undefined, terms)) continue;
+    const base = taskMatch?.[0]
+      ?? ['setup-notes/', ...SYSTEM_DOC_FOLDERS].find((folder) => key.startsWith(folder))
+      ?? '';
+    const rest = doc.path.slice(base.length);
+    const slash = rest.lastIndexOf('/');
     const item: DocTreeItem = {
       doc,
-      name: doc.path.split('/').pop() ?? doc.path,
+      name: rest.slice(slash + 1),
+      dir: slash < 0 ? '' : rest.slice(0, slash),
       openComments: openCount.get(key) ?? 0,
       totalComments: totalCount.get(key) ?? 0,
     };
-    const taskMatch = /^tasks\/(TASK-[1-9]\d{0,8})\//i.exec(doc.path);
-    if (doc.path.toLowerCase().startsWith('setup-notes/')) {
-      setup.push(item);
-    } else if (taskMatch) {
-      const taskId = taskMatch[1]!.toUpperCase();
-      byTask.set(taskId, [...(byTask.get(taskId) ?? []), item]);
-    } else if (doc.path.toLowerCase().startsWith('system/overflow/')) {
-      overflow.push(item);
-    } else {
-      root.push(item);
-    }
+    if (taskId) byTask.set(taskId, [...(byTask.get(taskId) ?? []), item]);
+    else if (base === 'setup-notes/') setup.push(item);
+    else if (base === 'system/overflow/') overflow.push(item);
+    else if (base === 'system/attachments/') attachments.push(item);
+    else root.push(item);
   }
 
+  // Files directly in the group come first, then each subfolder as one run.
+  const ordered = (items: DocTreeItem[]) => items.sort((a, b) =>
+    (a.dir === '' ? 0 : 1) - (b.dir === '' ? 0 : 1) || a.dir.localeCompare(b.dir) || a.name.localeCompare(b.name));
+
   const groups: DocTreeGroup[] = [];
-  if (root.length > 0) groups.push({ key: 'root', label: '根文档', kind: 'root', items: root });
-  if (setup.length > 0) groups.push({ key: 'setup-notes', label: 'setup-notes/', kind: 'setup-notes', items: setup });
+  if (root.length > 0) groups.push({ key: 'root', label: '根文档', kind: 'root', defaultCollapsed: false, items: ordered(root) });
+  if (setup.length > 0) groups.push({ key: 'setup-notes', label: 'setup-notes', kind: 'setup-notes', defaultCollapsed: false, items: ordered(setup) });
   for (const taskId of [...byTask.keys()].sort((a, b) => taskNumberOf(a) - taskNumberOf(b))) {
     const task = taskMap.get(taskId);
     groups.push({
       key: `task:${taskId}`,
-      label: `tasks/${taskId}/`,
+      label: taskId,
       kind: 'task',
       taskId,
       ...(task ? { taskTitle: task.title, taskStatus: task.status } : {}),
-      items: byTask.get(taskId)!,
+      defaultCollapsed: false,
+      items: ordered(byTask.get(taskId)!),
     });
   }
+  if (attachments.length > 0) {
+    groups.push({ key: 'system/attachments', label: '消息附件', kind: 'attachments', defaultCollapsed: true, items: ordered(attachments) });
+  }
   if (overflow.length > 0) {
-    groups.push({ key: 'system/overflow', label: 'system/overflow/（宿主溢出附件）', kind: 'overflow', items: overflow });
+    groups.push({ key: 'system/overflow', label: '系统转存', kind: 'overflow', defaultCollapsed: true, items: ordered(overflow) });
   }
   return groups;
 }
@@ -900,68 +929,129 @@ export interface TextDiffLine {
   newLine?: number;
 }
 
-/** Simple LCS line diff for Shared File Space text version comparison (capped for very large files). */
+/** Cells of the largest LCS table one gap may build; bigger gaps are split on lines both sides have once. */
+const MAX_LCS_CELLS = 360_000;
+
+/** Line diff for Shared File Space text versions. Long documents are split on common unique lines first. */
 export function computeSimpleLineDiff(oldText: string, newText: string): TextDiffLine[] {
   const a = oldText === '' ? [] : oldText.split(/\r?\n/);
   const b = newText === '' ? [] : newText.split(/\r?\n/);
-  const MAX_MATRIX = 600;
-  if (a.length > MAX_MATRIX || b.length > MAX_MATRIX) {
-    // Fallback for huge files: prefix/suffix trim + linear replacement block.
-    let prefix = 0;
-    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
-    let suffix = 0;
-    while (
-      suffix < a.length - prefix &&
-      suffix < b.length - prefix &&
-      a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-    ) {
-      suffix += 1;
+  const out: TextDiffLine[] = [];
+  diffLineRange(a, 0, a.length, b, 0, b.length, out);
+  return out;
+}
+
+function diffLineRange(a: readonly string[], aFrom: number, aTo: number, b: readonly string[], bFrom: number, bTo: number, out: TextDiffLine[]): void {
+  const same = (i: number, j: number) => out.push({ kind: 'same', text: a[i]!, oldLine: i + 1, newLine: j + 1 });
+  const del = (i: number) => out.push({ kind: 'del', text: a[i]!, oldLine: i + 1 });
+  const add = (j: number) => out.push({ kind: 'add', text: b[j]!, newLine: j + 1 });
+
+  while (aFrom < aTo && bFrom < bTo && a[aFrom] === b[bFrom]) same(aFrom++, bFrom++);
+  let suffix = 0;
+  while (aTo - suffix > aFrom && bTo - suffix > bFrom && a[aTo - 1 - suffix] === b[bTo - 1 - suffix]) suffix += 1;
+  const aEnd = aTo - suffix;
+  const bEnd = bTo - suffix;
+  const m = aEnd - aFrom;
+  const n = bEnd - bFrom;
+
+  if (m > 0 && n > 0 && m * n > MAX_LCS_CELLS) {
+    const anchors = uniqueCommonLines(a, aFrom, aEnd, b, bFrom, bEnd);
+    if (anchors.length > 0) {
+      let i = aFrom;
+      let j = bFrom;
+      for (const [ai, bj] of anchors) {
+        diffLineRange(a, i, ai, b, j, bj, out);
+        same(ai, bj);
+        i = ai + 1;
+        j = bj + 1;
+      }
+      diffLineRange(a, i, aEnd, b, j, bEnd, out);
+    } else {
+      for (let i = aFrom; i < aEnd; i += 1) del(i);
+      for (let j = bFrom; j < bEnd; j += 1) add(j);
     }
-    const out: TextDiffLine[] = [];
-    for (let i = 0; i < prefix; i += 1) out.push({ kind: 'same', text: a[i]!, oldLine: i + 1, newLine: i + 1 });
-    for (let i = prefix; i < a.length - suffix; i += 1) out.push({ kind: 'del', text: a[i]!, oldLine: i + 1 });
-    for (let j = prefix; j < b.length - suffix; j += 1) out.push({ kind: 'add', text: b[j]!, newLine: j + 1 });
-    for (let k = 0; k < suffix; k += 1) {
-      const ai = a.length - suffix + k;
-      const bi = b.length - suffix + k;
-      out.push({ kind: 'same', text: a[ai]!, oldLine: ai + 1, newLine: bi + 1 });
+  } else {
+    const width = n + 1;
+    const lcs = new Uint32Array((m + 1) * width);
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        lcs[i * width + j] = a[aFrom + i] === b[bFrom + j]
+          ? lcs[(i + 1) * width + j + 1]! + 1
+          : Math.max(lcs[(i + 1) * width + j]!, lcs[i * width + j + 1]!);
+      }
     }
-    return out;
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (a[aFrom + i] === b[bFrom + j]) same(aFrom + i++, bFrom + j++);
+      else if (lcs[(i + 1) * width + j]! >= lcs[i * width + j + 1]!) del(aFrom + i++);
+      else add(bFrom + j++);
+    }
+    while (i < m) del(aFrom + i++);
+    while (j < n) add(bFrom + j++);
   }
 
-  const m = a.length;
-  const n = b.length;
-  const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+  for (let k = 0; k < suffix; k += 1) same(aEnd + k, bEnd + k);
+}
+
+/** Lines that occur exactly once on both sides, as the longest run of pairs whose order agrees (patience diff). */
+function uniqueCommonLines(a: readonly string[], aFrom: number, aTo: number, b: readonly string[], bFrom: number, bTo: number): Array<[number, number]> {
+  const onlyIndex = (lines: readonly string[], from: number, to: number) => {
+    const seen = new Map<string, number>();
+    for (let i = from; i < to; i += 1) seen.set(lines[i]!, seen.has(lines[i]!) ? -1 : i);
+    return seen;
+  };
+  const inB = onlyIndex(b, bFrom, bTo);
+  const pairs: Array<[number, number]> = [];
+  for (const [line, i] of onlyIndex(a, aFrom, aTo)) {
+    const j = inB.get(line);
+    if (i >= 0 && j !== undefined && j >= 0) pairs.push([i, j]);
+  }
+  pairs.sort((x, y) => x[0] - y[0]);
+
+  const tails: number[] = [];
+  const previous = new Array<number>(pairs.length).fill(-1);
+  for (let p = 0; p < pairs.length; p += 1) {
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]!]![1] < pairs[p]![1]) lo = mid + 1;
+      else hi = mid;
     }
+    if (lo > 0) previous[p] = tails[lo - 1]!;
+    tails[lo] = p;
   }
-  const out: TextDiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push({ kind: 'same', text: a[i]!, oldLine: i + 1, newLine: j + 1 });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: 'del', text: a[i]!, oldLine: i + 1 });
-      i += 1;
-    } else {
-      out.push({ kind: 'add', text: b[j]!, newLine: j + 1 });
-      j += 1;
+  const run: Array<[number, number]> = [];
+  for (let p = tails.at(-1) ?? -1; p >= 0; p = previous[p]!) run.push(pairs[p]!);
+  return run.reverse();
+}
+
+/** Rows for UnifiedDiffView: the changed lines with `context` lines around them, one `@@` row per hunk. */
+export function docDiffRows(oldText: string, newText: string, context = 3): DiffLine[] {
+  const lines = computeSimpleLineDiff(oldText, newText);
+  const rows: DiffLine[] = [];
+  let at = 0;
+  while (at < lines.length) {
+    let first = at;
+    while (first < lines.length && lines[first]!.kind === 'same') first += 1;
+    if (first === lines.length) break;
+    let last = first;
+    for (let i = first + 1; i < lines.length && i - last <= context * 2 + 1; i += 1) if (lines[i]!.kind !== 'same') last = i;
+    const from = Math.max(at, first - context);
+    const to = Math.min(lines.length, last + 1 + context);
+    const hunk = lines.slice(from, to);
+    const span = (key: 'oldLine' | 'newLine') => {
+      const numbered = hunk.filter((line) => line[key] !== undefined);
+      return `${numbered[0]?.[key] ?? 0},${numbered.length}`;
+    };
+    rows.push({ kind: 'hunk', text: `@@ -${span('oldLine')} +${span('newLine')} @@`, oldLine: null, newLine: null });
+    for (const line of hunk) {
+      rows.push({ kind: line.kind === 'same' ? 'context' : line.kind, text: line.text, oldLine: line.oldLine ?? null, newLine: line.newLine ?? null });
     }
+    at = to;
   }
-  while (i < m) {
-    out.push({ kind: 'del', text: a[i]!, oldLine: i + 1 });
-    i += 1;
-  }
-  while (j < n) {
-    out.push({ kind: 'add', text: b[j]!, newLine: j + 1 });
-    j += 1;
-  }
-  return out;
+  return rows;
 }
 
 // 5. Unified Graph: Star (Orchestrator + task-agents) + Nested Swarm Sub-Hive --------------------

@@ -352,6 +352,22 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment and SQLite hi
   assert.equal(dispatched.dispatched, 1);
   await waitFor(() => wakes.length > wakesBefore, { timeoutMs: 2_000, label: 'P0 doc comment wake' });
 
+  // Named comments only; resolved ones are skipped and the ids that really went out come back.
+  const add = async (body) => (await invoke('add-doc-comment', { workstreamId: ws.id, path: 'design.md', body, dispatch: false })).comment.id;
+  const [first, second, third] = [await add('Alpha note'), await add('Beta note'), await add('Gamma note')];
+  await invoke('resolve-doc-comment', { workstreamId: ws.id, commentId: third });
+  const beforeNamed = wakes.length;
+  const named = await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [first, second, third] });
+  assert.equal(named.ok, true);
+  assert.equal(named.dispatched, 2);
+  assert.deepEqual([...named.commentIds].sort(), [first, second].sort());
+  await waitFor(() => wakes.length > beforeNamed, { timeoutMs: 2_000, label: 'named doc comments wake' });
+  assert.match(wakes.at(-1), /Alpha note/);
+  assert.match(wakes.at(-1), /Beta note/);
+  assert.doesNotMatch(wakes.at(-1), /Gamma note|Need diagrams/);
+  assert.equal((await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [third] })).ok, false);
+  assert.equal((await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [] })).ok, false);
+
   const board = await invoke('board-since', { workstreamId: ws.id, limit: 1 });
   assert.equal(board.events.length, 1);
   const older = await invoke('board-since', { workstreamId: ws.id, before: board.cursor, limit: 1 });
