@@ -423,11 +423,12 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     service.store.notifyChanged(input.workstreamId, 'doc:comment');
     return res;
   });
-  secure('dispatch-doc-comment', z.object({ workstreamId, path: docPath, commentId: z.string().min(1).max(64).optional() }).strict(), async (input) => {
+  secure('dispatch-doc-comment', z.object({ workstreamId, path: docPath, commentId: z.string().min(1).max(64).optional(), commentIds: z.array(z.string().min(1).max(64)).min(1).max(500).optional() }).strict(), async (input) => {
     writable(input.workstreamId);
     return service.dispatchExistingDocComments(input.workstreamId, {
       docPath: input.path,
       ...(input.commentId ? { commentId: input.commentId } : {}),
+      ...(input.commentIds ? { commentIds: input.commentIds } : {}),
     });
   });
   secure('resolve-doc-comment', z.object({ workstreamId, commentId: z.string().min(1).max(64) }).strict(), async (input) => {

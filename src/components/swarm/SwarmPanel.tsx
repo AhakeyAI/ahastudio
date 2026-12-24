@@ -305,7 +305,6 @@ function WorkstreamFusedPanel({
   const lastConsumedReqNonceRef = useRef<number | null>(null);
   const onConsumeWorkstreamRequestRef = useRef(onConsumeWorkstreamRequest);
   onConsumeWorkstreamRequestRef.current = onConsumeWorkstreamRequest;
-  const lastSelectedDocByWsRef = useRef<Record<string, string>>({});
 
   const handleConsumeRequestedDoc = useCallback((nonce: number) => {
     setRequestedDoc((prev) => consumeRequestedDoc(prev, nonce));
@@ -612,11 +611,6 @@ function WorkstreamFusedPanel({
             readOnly={readOnly}
             requestedDoc={matchRequestedDocForWorkstream(requestedDoc, activeWorkstream.id)}
             onConsumeRequestedDoc={handleConsumeRequestedDoc}
-            initialSelectedPath={lastSelectedDocByWsRef.current[activeWorkstream.id] ?? null}
-            onSelectPath={(path) => {
-              if (path) lastSelectedDocByWsRef.current[activeWorkstream.id] = path;
-              else delete lastSelectedDocByWsRef.current[activeWorkstream.id];
-            }}
             onOpenTask={handleOpenTask}
             onNotify={onNotify}
           />

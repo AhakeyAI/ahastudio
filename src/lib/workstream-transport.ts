@@ -90,7 +90,7 @@ export interface WorkstreamTransport {
   }>>;
   writeDoc(input: { workstreamId: string; path: string; text: string; expectedVersion?: number }): Promise<TransportResult<{ doc: SharedSpaceDocument }>>;
   addDocComment(input: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }): Promise<TransportResult<{ comment: SharedDocComment }>>;
-  dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string }): Promise<TransportResult<{ dispatched: number }>>;
+  dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string; commentIds?: string[] }): Promise<TransportResult<{ dispatched: number; commentIds: string[] }>>;
   resolveDocComment(input: { workstreamId: string; commentId: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
 
   // Nested Swarm
