@@ -93,7 +93,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
   },
   SpawnAgent: {
-    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you. The result returns the cliId / model / effort actually used: the person\'s model settings win over yours, and modelNotes says what was ignored. `queuedFor` says why it cannot start yet; it starts on its own. readOnly on a CLI that cannot enforce it runs in a separate worktree of the committed code instead (inspectOnly).',
+    description: 'Start a standalone task agent (or a read-only listener) with a brief. Returns immediately; the agent reports back with SendMessage when done or blocked. Writable code agents get their own Git worktree, created in the background (workspace: "preparing"); the brief starts once it exists, and a failure is reported to you. The result returns the cliId / model / effort actually used: the person\'s model settings win over yours, and modelNotes says what was ignored. `queuedFor` says why it cannot start yet; it starts on its own. readOnly on a CLI that cannot enforce it runs in a separate worktree of the committed code instead (inspectOnly). A blocked task (open blockedBy) is refused.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,11 +122,11 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   ListAgents: {
-    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags. `queuedFor` says why a pending agent has not started; `capacity` shows the running-turn caps, what is running per CLI and CLIs cooling down after a usage limit.',
+    description: 'List the Workstream agents with their status, waitingOn, turnCount, pending permission requests and unknown-outcome flags. `queuedFor` says why a pending agent has not started; `capacity` shows the running-turn caps, what is running per CLI and CLIs cooling down after a usage limit. `pausedByPerson`: until the person resumes it, SendMessage only queues and HandoffAgent, InterruptAgent and ArchiveAgent are refused (`paused_by_person`); keep the other work moving, and if they ask you to continue it, tell them to press 继续 on that agent or message it directly.',
     inputSchema: { type: 'object', properties: { includeArchived: { type: 'boolean' } } },
   },
   ReadAgentTranscript: {
-    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it. Pages by turn within a 24 KiB budget. Omit turnOffset for the latest turns: the page always ends with the newest turn, and hasOlder / prevTurnOffset page backwards. With turnOffset it reads forward from that turn; follow hasMore / nextTurnOffset. Works after a restart from the saved transcript.',
+    description: 'Read a sub-agent\'s recent turns (prompts, commands, tool calls, file changes, replies) to see what it did or where it is stuck, without messaging it: read it before you interrupt a silent agent, and instead of asking for progress. Pages by turn within a 24 KiB budget. Omit turnOffset for the latest turns: the page always ends with the newest turn, and hasOlder / prevTurnOffset page backwards. With turnOffset it reads forward from that turn; follow hasMore / nextTurnOffset. Works after a restart from the saved transcript.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,7 +140,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   InspectAgentOutcome: {
-    description: 'After a crash or a lost delivery, measure an agent\'s worktree diff and timeline and get a one-time ackToken bound to that snapshot. Never for the orchestrator itself.',
+    description: 'After a crash or a lost delivery, measure an agent\'s worktree diff and timeline and get a one-time ackToken bound to that snapshot. Review the returned diff and timeline, then SendMessage with acknowledgeUnknownOutcome=<ackToken> and a real instruction. Never for the orchestrator itself: only the person can clear your own unknown outcome.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
   },
   SendMessage: {
@@ -153,17 +153,17 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         taskId: { type: 'string', description: 'Orchestrator only: hand this idle agent another open task (binds it and moves todo to in_progress).' },
         acknowledgeUnknownOutcome: { type: 'string' },
         attachments: { type: 'array', items: { type: 'string' }, description: 'Absolute local file paths to attach (max 8).' },
-        steer: { type: 'boolean', description: 'Orchestrator only: inject the message into the target sub-agent\'s running turn without interrupting it (returns delivered="steered"). If the agent is idle it starts normally; if its CLI cannot take a live steer right now the message is queued for its next turn (steerFallbackReason). delivered="steer_unknown" means it may already have arrived and was not re-sent; check with ReadAgentTranscript.' },
+        steer: { type: 'boolean', description: 'Orchestrator only: inject the message into the target sub-agent\'s running turn without interrupting it (returns delivered="steered"); use it when a running agent heads the wrong way. If the agent is idle it starts normally; if its CLI cannot take a live steer right now the message is queued for its next turn (steerFallbackReason). delivered="steer_unknown" means it may already have arrived and was not re-sent; check with ReadAgentTranscript.' },
       },
       required: ['sessionId', 'message'],
     },
   },
   InterruptAgent: {
-    description: 'Soft-interrupt the running turn of a sub-agent (drops its queued messages). Its conversation, worktree and credentials stay; it falls back to idle so you can redirect it with SendMessage right away. A no-op when it is idle.',
+    description: 'Soft-interrupt the running turn of a sub-agent (drops its queued messages). Its conversation, worktree and credentials stay; it falls back to idle so you can redirect it with SendMessage right away. Only when the current turn must stop; otherwise correct it with SendMessage(steer=true). A no-op when it is idle.',
     inputSchema: { type: 'object', properties: { sessionId: { type: 'string', description: 'Agent id or @handle.' } }, required: ['sessionId'] },
   },
   HandoffAgent: {
-    description: 'Hand an idle sub-agent over to another installed CLI on the same worktree and branch (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). Uncommitted changes, task, handle and timeline are kept; the host stops the old process, waits for its OS exit, and starts the new CLI in a fresh conversation with a handoff brief (task, git status / diff --stat, last 3 turns, reason, queued messages). Interrupt a running agent first.',
+    description: 'Hand an idle sub-agent over to another installed CLI on the same worktree and branch (e.g. its CLI hit a usage limit, keeps stalling, or lacks a capability). Uncommitted changes, task, handle and timeline are kept; the host stops the old process, waits for its OS exit, and starts the new CLI in a fresh conversation with a handoff brief (task, git status / diff --stat, last 3 turns, reason, queued messages). Interrupt a running agent first; an unknown outcome needs acknowledgeUnknownOutcome from InspectAgentOutcome.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,7 +195,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   AskUser: {
-    description: 'Queue 1-4 decision questions for the person and return immediately (non-blocking). Keep working; the answer arrives as a high-priority wake (task agents: as a message on their own task). Ask only what the person alone can decide.',
+    description: 'Queue 1-4 decision questions for the person and return immediately (non-blocking). Keep working; the answer arrives as a high-priority wake (task agents: as a message on their own task; the Orchestrator then gets a short note, or the answer itself if it could not reach them). Ask only what the person alone can decide, and only when clear options exist: an open question belongs in the conversation (task agents: SendMessage to the Orchestrator). Put related decisions on one card with your recommendation, and take back a card you no longer need with WithdrawAskUser.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -236,7 +236,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   ReportObjective: {
-    description: 'The objective of this Workstream. status: "read" returns goal, criteria, limits and usage. "propose" suggests one (goal, criteria); nothing starts before the person approves, so show it in your reply and end the turn. "start" when the person approved your proposal, told you to go on with a paused objective, or said what is missing from a claimed one; accepted only in a turn their own later message started. "achieved" claims completion: one evidence entry per criterion, in order, saying what you checked yourself and what it showed; the person confirms or sends it back. "blocked" pauses it when nothing can go on without the person (reason: what is stuck and what you need); for a single decision use AskUser and keep working.',
+    description: 'The objective of this Workstream. status: "read" returns goal, criteria, limits and usage. "propose" suggests one (goal, criteria); nothing starts before the person approves, so show it in your reply and end the turn. "start" when the person approved your proposal, told you to go on with a paused objective, or said what is missing from a claimed one; accepted only in a turn their own later message started. "achieved" claims completion: one evidence entry per criterion, in order, saying what you checked yourself and what it showed; the person confirms or sends it back. "blocked" pauses it when nothing can go on without the person (reason: what is stuck and what you need); for a single decision use AskUser and keep working. While it is paused or out of budget, new sub-agent work is refused outside the person\'s own turns. After "achieved" stop and wait: only the person confirms it. Ordinary requests need no objective.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,7 +261,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
     },
   },
   SpaceDoc: {
-    description: 'Shared File Space. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | delete (path, expectedVersion? — refused when the doc changed since that version; sub-agents cannot delete setup-notes/ or system/) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
+    description: 'Shared File Space. Prefer edit for small changes; publish a local image, PDF or ZIP with filePath, not base64. action: list (prefix?; Orchestrator: also localMirrorDir) | read (path, offsetLine?, offsetByte?, limitLines?; reads over 24 KiB return head/tail preview, totalLines and pagination guidance; Orchestrator: also localPath) | write (path, exactly one of content / contentBase64 / filePath, mime?, expectedVersion required when the doc exists) | edit (path, oldText, newText, baseVersion?) | delete (path, expectedVersion? — refused when the doc changed since that version; sub-agents cannot delete setup-notes/ or system/) | comment (path, body, anchorText?). filePath publishes a local file (image, PDF, ZIP, text; up to 50 MiB) from your own workspace. localMirrorDir / localPath (Orchestrator only) are a read-only copy for viewing images or PDFs with your own file tools: never edit them, always write through SpaceDoc. Sub-agents read shared docs with SpaceDoc(read).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -291,7 +291,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       type: 'object',
       properties: {
         taskId: { type: 'string' },
-        mode: { type: 'string', enum: ['swarm', 'teamwork'] },
+        mode: { type: 'string', enum: ['swarm', 'teamwork'], description: 'swarm (default): add members right away. teamwork: no work starts until the person approves a blueprint; only when they asked for /teamwork or to approve the plan first.' },
         objective: { type: 'string' },
         title: { type: 'string' },
         repoId: { type: 'string' },

@@ -1302,6 +1302,7 @@ async function startApp() {
         return buildWorkstreamOrchestratorInstructions(ws, {
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
           memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id), objective: workstreamService.objectives?.promptLines(ws.id) ?? [],
+          widgetTools: widgetsEnabled() ? WIDGET_TOOL_NAMES : [],
         }) + widgetRules();
       },
       subAgentModelGuidance: (workstreamId: string) => agentModels.guidance(workstreamId),

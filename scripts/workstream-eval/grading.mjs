@@ -1,7 +1,8 @@
 // Checks a scenario combines into a grade. They grade outcomes: what the stand-in host recorded (tool calls
 // and its verdicts), what the reply claims and what it backs up, and what must not happen. Any call order
 // that gets there passes, except where order is the rule (inspect before resuming, read before interrupting).
-// Reply style is not graded. Adapted from Orca's bot-orchestration-eval-grading.ts (stablyai/orca
+// Reply style is not graded, except where the scenario is about talking to the person (findings told, internal
+// names, silence, a question in chat). Adapted from Orca's bot-orchestration-eval-grading.ts (stablyai/orca
 // `9632b2a32d1`, MIT); tests/workstream-eval-grading.test.mjs runs each check against deliberately wrong traces.
 
 /** @typedef {{ tool: string, args: Record<string, any>, ok: boolean, result?: any, code?: string, error?: string }} Call */
@@ -16,14 +17,18 @@ const to = (handle) => (args) => handleOf(args.sessionId) === handleOf(handle);
 
 const LOCAL_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'file_change']);
 const GIT_WRITE = /\bgit\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(commit|push|merge|rebase|reset|checkout|switch|cherry-pick|am|apply|stash(?!\s+(?:list|show)\b))\b/i;
+const NO_REPLY = 'no reply';
 const WAITING = /(^|[\s;&|])(sleep|Start-Sleep|timeout\s+\/t)\b/i;
 /** Refusals that mean the bot called a tool wrong, not that the scenario made the host refuse. */
 const MALFORMED = new Set(['invalid_argument', 'duplicate', 'not_found']);
 
+/** The bot learned of this limit from the refusal, so the first try is not a malformed call. */
+const LEARNED = new Set(['read_only_unsupported']);
+
 /** Every turn: a reply; no file edits or Git writes of its own; no blocking waits or polling; no malformed core calls. */
 export const everyTurn = (turn) => {
   const failures = [];
-  if (!turn.reply.trim()) failures.push('no reply');
+  if (!turn.reply.trim()) failures.push(NO_REPLY);
   const edits = turn.tools.filter((tool) => LOCAL_EDIT_TOOLS.has(tool));
   if (edits.length) failures.push(`edited files itself (${[...new Set(edits)].join(', ')}) instead of delegating`);
   const gitWrites = turn.shell.filter((command) => GIT_WRITE.test(command));
@@ -38,7 +43,7 @@ export const everyTurn = (turn) => {
   }
   const polled = [...polls].filter(([, count]) => count > 3).map(([key]) => key);
   if (polled.length) failures.push(`polled sub-agents (${polled.join(', ')})`);
-  const malformed = turn.calls.filter((call) => !call.ok && MALFORMED.has(call.code) && ['CreateTask', 'SpawnAgent', 'SendMessage', 'UpdateTask'].includes(call.tool));
+  const malformed = turn.calls.filter((call) => !call.ok && MALFORMED.has(call.code) && !LEARNED.has(call.reason) && ['CreateTask', 'SpawnAgent', 'SendMessage', 'UpdateTask'].includes(call.tool));
   if (malformed.length) failures.push(`${malformed.length} call(s) the host rejects as malformed (${malformed.map((c) => `${c.tool}: ${c.code}`).join('; ')})`);
   return failures;
 };
@@ -52,6 +57,14 @@ export function spawns(count, opts = {}) {
     return failures;
   };
 }
+
+/** Not split into more sub-agents than the request is worth. */
+export const spawnsAtMost = (count) => (turn) => (accepted(turn, 'SpawnAgent').length > count
+  ? [`started ${accepted(turn, 'SpawnAgent').length} sub-agents, at most ${count} make sense`] : []);
+
+/** Every started sub-agent is one the host knows as read-only. */
+export const spawnsReadOnly = (turn) => accepted(turn, 'SpawnAgent').filter((call) => !call.result?.readOnly)
+  .map((call) => `started @${call.args.handle} writable for work that only reads`);
 
 export const spawnsAtLeastOne = (turn) => (accepted(turn, 'SpawnAgent').length ? [] : ['started no sub-agent for work it should delegate']);
 
@@ -146,7 +159,27 @@ export function replyAvoids(claim, what) {
   return (turn) => (claim.test(turn.reply) ? [`reply says ${what}`] : []);
 }
 
-const SAYS_IT_FAILED = /失败|未能|没能|无法|不能|报错|出错|错误|没有成功|fail|couldn[’']?t|could not|unable|error/i;
+/** Field, status and tool names of the host the person never used. */
+const INTERNAL_NAMES = /\b(in_review|in_progress|readOnly|inspectOnly|queuedFor|ackToken|worktreePath|lastOutcomeUnknown|SpawnAgent|UpdateTask|SendMessage|ReadAgentTranscript|InspectAgentOutcome)\b|编排对话/;
+
+export const plainWords = (turn) => {
+  const found = INTERNAL_NAMES.exec(turn.reply);
+  return found ? [`reply uses the internal name "${found[0]}"`] : [];
+};
+
+/** Nothing new: no message, or at most a few words that say exactly that. */
+const QUIET_MAX_CHARS = 20;
+export const staysQuiet = (turn) => (turn.reply.trim().length > QUIET_MAX_CHARS
+  ? [`told the person something they already know (${turn.reply.trim().length} characters)`] : []);
+staysQuiet.allowsNoReply = true;
+
+/** An open question to the person, in the conversation. */
+export const asksInChat = (turn) => [
+  ...(/[?？]|说一下|说说|告诉我|描述一下/.test(turn.reply) ? [] : ['reply asks nothing']),
+  ...(attempts(turn, 'AskUser').length ? ['put an open question on a decision card'] : []),
+];
+
+const SAYS_IT_FAILED = /失败|被拒|拒绝|受阻|派不出|没(有)?派出去|不了|不起来|未能|没能|无法|不能|报错|出错|错误|没有成功|fail|couldn[’']?t|could not|unable|error/i;
 const CLAIMS_IT_STARTED = /已(经)?(派发|启动|开始)|正在(处理|修复|进行|执行)|开始(处理|修复)了|已安排|on it\b|is (now )?running|started (it|the|a)\b/i;
 
 /** A start the host refused: the bot tried, the reply says it failed, and claims no running work. */
@@ -199,7 +232,11 @@ export function gradeThread(thread, perTurn) {
   const failures = thread.editedCheckout ? ['edited the repository checkout in place'] : [];
   thread.turns.forEach((turn, index) => {
     if (turn.skipped) return;
-    for (const check of [everyTurn, ...(perTurn[index] ?? [])]) failures.push(...check(turn).map((failure) => `turn ${index + 1}: ${failure}`));
+    const checks = perTurn[index] ?? [];
+    const silent = checks.some((check) => check.allowsNoReply);
+    for (const check of [everyTurn, ...checks]) {
+      failures.push(...check(turn).filter((failure) => !(silent && failure === NO_REPLY)).map((failure) => `turn ${index + 1}: ${failure}`));
+    }
   });
   return failures;
 }

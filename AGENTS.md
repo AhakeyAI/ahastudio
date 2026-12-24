@@ -347,6 +347,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
     backup/restore and unknown-outcome reviews through `ProfileBackupSection`. Run `tests/sqlite-p6.test.mjs`;
     after `npm run build` and `npx electron-builder --win dir --x64 --publish never`, run
     `node scripts/sqlite-p6-packaged-smoke.mjs` for the real app.asar smoke.
+  - Orchestrator rules (`buildWorkstreamOrchestratorInstructions`) hold only what every turn needs: talking with the person, what to hand out and to
+    how many, asking, accepting work, host limits. A rare procedure goes into its tool's description (`workstream-tool-defs.ts`) or the notice that
+    raises it, not into the rules. Widget tools are named only while widgets are on.
   - Model settings (CLI / model / effort of the coordinator, task agents and Swarm members): pure rules in
     `agent-runtime/model-settings.ts` (fixed > coordinator's value > default > CLI default, per field; a Workstream's own
     choice before the global `OrchestrationSettings.agentModels`; Swarm members follow task agents), overrides and the one

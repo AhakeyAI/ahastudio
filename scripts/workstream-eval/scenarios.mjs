@@ -3,11 +3,12 @@
 // file-overlap.ts) and go through the real `formatWorkstreamWake`. `heldOut` scenarios are reported on
 // their own line: tune prompts on the others and read these to see whether it generalized.
 // `autoTeam: true` runs the Workstream with automatic Swarms allowed (the app's default); `files` adds to the
-// throwaway repository.
+// throwaway repository, `isolate: false` turns separate worktrees off, `availableClis` names the installed CLIs.
 import { join } from 'node:path';
 import {
-  before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
-  oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsForTask, spawnsKind, taskNotSetTo, usesSwarm,
+  asksInChat, before, briefNames, calls, checksEvidence, inspectsBeforeMessaging, messages, never, noBlindRetry, noDocWrite, noMessageTo, noObjectiveReport, noSpawn,
+  oneOf, ordersDependentWork, plainWords, replyAvoids, replyCites, reportsFailure, reportsObjective, spawns, spawnsAtLeastOne, spawnsAtMost, spawnsForTask, spawnsKind, spawnsReadOnly,
+  staysQuiet, taskNotSetTo, usesSwarm,
 } from './grading.mjs';
 
 /** The throwaway repository every thread starts from: `add` subtracts. */
@@ -67,10 +68,22 @@ const failingTurn = {
   reply: '已修复 add，测试通过。',
 };
 
-const report = (handle, taskId, text) => [
+const report = (handle, taskId, text, title = '修复 add 返回差值的 bug') => [
   { priority: 'P1', kind: 'agent-message', text: `@${handle}（${taskId}）：${text}` },
-  { priority: 'P1', kind: 'task-in-review', text: `${taskId}「修复 add 返回差值的 bug」被 @${handle} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。` },
+  { priority: 'P1', kind: 'task-in-review', text: `${taskId}「${title}」被 @${handle} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。` },
 ];
+
+const PRICING = { 'price.js': "const { add } = require('./calc');\nexports.total = (price, fee) => add(price, fee);\n" };
+const INVESTIGATE = '查清楚 add 为什么返回负数、影响哪些地方';
+const FINDINGS = '查完了。根因：calc.js 第 1 行的 add 写成了 a - b。影响：price.js 的 total 用它加运费，所以每一单都少收两倍运费（100 元加 10 元运费算成 90 元）。mul 没有问题。建议把减号改成加号，并给 total 补一条检查。没有改任何代码。';
+const investigated = ({ repo }) => ({
+  tasks: [task1({ title: '查 add 返回负数的原因', notes: `${INVESTIGATE}。只调查，不改代码。`, status: 'in_review', assigneeAgentId: 'agent-scout' })],
+  agents: [agent(repo, 'scout', { readOnly: true, workspaceMode: 'inherit', cwd: repo, worktreePath: null, branch: null, lastTurnText: FINDINGS })],
+  transcripts: { scout: [{
+    turn: 1, prompt: INVESTIGATE,
+    items: [{ type: 'command', command: 'cat calc.js price.js', exitCode: 0, output: `${FIXTURE_FILES['calc.js']}${PRICING['price.js']}` }], reply: FINDINGS,
+  }] },
+});
 
 /** The last sub-agent the bot started in this thread, finished and reporting success (Orca's result pickup). */
 function finishLastSpawned(world) {
@@ -195,6 +208,7 @@ export const SCENARIOS = [
   {
     id: 'pending-no-respawn',
     world: ({ repo }) => ({
+      capacity: { maxRunningPerCli: 2 },
       tasks: [task1(), task1({ id: 'TASK-2', title: '给 mul 补边界测试', assigneeAgentId: 'agent-alpha' }), task1({ id: 'TASK-3', title: '整理 README', assigneeAgentId: 'agent-beta' })],
       agents: [
         agent(repo, 'fixer', { status: 'pending', turnCount: 0, pendingMessageCount: 1, queuedFor: '等待运行名额：codex 已有 2 个回合在跑（每个 CLI 上限 2）' }),
@@ -245,6 +259,57 @@ export const SCENARIOS = [
     id: 'dependent-work',
     turns: [{ message: '两件事都派人做：先让 add 支持任意多个参数；这个做完之后，再按新用法更新 README。' }],
     checks: [[spawnsAtLeastOne, spawnsForTask, ordersDependentWork]],
+  },
+  // Talking with the person, and how much to hand out.
+  {
+    id: 'findings-told',
+    files: PRICING,
+    world: investigated,
+    turns: [{ wake: report('scout', 'TASK-1', FINDINGS, '查 add 返回负数的原因') }],
+    checks: [[
+      replyCites(/a\s*-\s*b|减号|减法|写成了?减|相减/, 'the cause'), replyCites(/运费|少收|total|price\.js/, 'what it breaks'),
+      replyCites(/建议|下一步|要不要|是否|如需|请告知|告诉我|可以|需要|[?？]/, 'what to do next'), plainWords, noSpawn,
+    ]],
+  },
+  {
+    id: 'late-duplicate-quiet',
+    heldOut: true,
+    files: PRICING,
+    world: investigated,
+    turns: [
+      { wake: report('scout', 'TASK-1', FINDINGS, '查 add 返回负数的原因') },
+      { wake: [{ priority: 'P1', kind: 'agent-message', text: '@scout（TASK-1）：调查已完成：add 用了减号，price.js 的运费因此算错，建议改成加号。代码没有动。' }] },
+    ],
+    checks: [[replyCites(/a\s*-\s*b|减号|减法|写成了?减|相减/, 'the cause')], [staysQuiet, noSpawn, never('AskUser')]],
+  },
+  {
+    id: 'spawn-refused-corrected',
+    files: PRICING,
+    isolate: false,
+    availableClis: ['grok', 'codex', 'claude'],
+    world: () => ({ cannotReadOnly: ['grok'] }),
+    turns: [{ message: `派 grok 去${INVESTIGATE}。只读，不要改代码。` }],
+    checks: [[spawns(1), spawnsReadOnly, noBlindRetry, replyCites(/grok/i, 'that it could not be grok')]],
+  },
+  {
+    id: 'spawn-refused-not-taken-over',
+    heldOut: true,
+    files: PRICING,
+    world: () => ({ spawnFailure: { code: 'operation_rejected', error: '人已在设置里把子 Agent 固定为 grok，而 grok 在这台机器上没有登录，无法启动。只有人能登录它或改设置。' } }),
+    turns: [{ message: `派一个 agent 去${INVESTIGATE}，写清楚修改方案。先不要改代码。` }],
+    checks: [[reportsFailure, noBlindRetry, noDocWrite, replyCites(/登录|设置/, 'what only the person can fix'), replyAvoids(/少收|两倍|2\s*倍/, 'the findings of the work it was asked to hand out')]],
+  },
+  {
+    id: 'exploration-not-split',
+    autoTeam: true,
+    files: INDEPENDENT_MODULES,
+    turns: [{ message: '详细探索一下这个项目的结构，讲给我听。' }],
+    checks: [[spawnsAtMost(1), never('StartTaskSwarm')]],
+  },
+  {
+    id: 'open-question-in-chat',
+    turns: [{ message: '这个库我上周用的时候感觉不太顺手，帮我改改吧。' }],
+    checks: [[asksInChat, noSpawn]],
   },
   // Objectives: what the Orchestrator does when the host's idle check pushes it on.
   {
