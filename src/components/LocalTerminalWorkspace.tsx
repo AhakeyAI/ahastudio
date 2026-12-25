@@ -95,6 +95,7 @@ import { WorkspaceLanding } from './launcher/WorkspaceLanding';
 import type { QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
 import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
+import { composerDrafts } from '../lib/composer-drafts';
 import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
@@ -108,7 +109,7 @@ import {
 } from '../lib/sidebar-layout';
 import type { ProjectMenuModel } from './sidebar/ProjectRowMenu';
 import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
-import { lastNewConversationTab, uniqueFolders, type NewConversationRequest, type NewConversationTab } from '../lib/new-conversation-model';
+import { reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
 import type { SettingsSection, Workstream } from '../types';
@@ -147,8 +148,8 @@ import './local-terminal-workspace.css';
 const LazyActivityCenter = lazy(() =>
   import('./activity/ActivityCenter').then((m) => ({ default: m.ActivityCenter })),
 );
-const LazyNewConversationModal = lazy(() =>
-  import('./launcher/NewConversationModal').then((m) => ({ default: m.NewConversationModal })),
+const LazyNewWorkstreamModal = lazy(() =>
+  import('./launcher/NewWorkstreamModal').then((m) => ({ default: m.NewWorkstreamModal })),
 );
 const LazyQuickJumpPalette = lazy(() =>
   import('./launcher/QuickJumpPalette').then((m) => ({ default: m.QuickJumpPalette })),
@@ -258,7 +259,7 @@ export function LocalTerminalWorkspace({
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [workstreamRightTab, setWorkstreamRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'workstream'));
   const [projectRightTab, setProjectRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'project'));
-  const [newConversation, setNewConversation] = useState<NewConversationRequest | null>(null);
+  const [newWorkstream, setNewWorkstream] = useState<NewWorkstreamRequest | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [landingBusy, setLandingBusy] = useState(false);
   // Center-stage tabs per context (a Workstream, or a standalone conversation / terminal).
@@ -789,19 +790,17 @@ export function LocalTerminalWorkspace({
     if (quickStartOpen && !keepQuickStart) quickStart?.onClose('dismiss');
   };
 
-  const openNewConversation = (
-    tab: NewConversationTab,
+  const openNewWorkstream = (
     prefill: { cwd?: string | undefined; orchestratorCli?: string | null; fromQuickStart?: boolean } = {},
   ) => {
     // The form opened from the quick start sits on top of it, so cancelling returns there.
     dismissOverlay(prefill.fromQuickStart === true);
     navNonceRef.current += 1;
-    const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) ? prefill.cwd : undefined;
+    const path = prefill.cwd && !isInternalFolder(prefill.cwd, internalCwds, directories) && !isHomeFolder(prefill.cwd) ? prefill.cwd : undefined;
     setQuickJumpOpen(false);
-    setNewConversation({
-      tab,
+    setNewWorkstream({
       nonce: navNonceRef.current,
-      ...(path ? { cwd: path, repos: [path] } : {}),
+      ...(path ? { repo: path } : {}),
       ...(prefill.orchestratorCli ? { orchestratorCli: prefill.orchestratorCli } : {}),
       ...(prefill.fromQuickStart ? { source: 'quick-start' as const } : {}),
     });
@@ -925,6 +924,12 @@ export function LocalTerminalWorkspace({
     });
   };
 
+  const openTerminalHere = () => {
+    dismissOverlay();
+    const path = landingFolder ?? projectFolders[0] ?? defaultCwd;
+    if (path) openTerminalAt(path);
+  };
+
   const toggleSidebar = useCallback(() => {
     setSidebar((open) => {
       writeSidebarCollapsed(localStorage, open);
@@ -947,6 +952,47 @@ export function LocalTerminalWorkspace({
   const sessionAgents = launcherAgents(catalog, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
   const defaultSessionAgentId = resolveDefaultAgent(prefs.defaultSessionCli, sessionAgents, 'session');
   const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
+
+  const startingConversation = useRef(false);
+  /** 「新建对话」: opens the default agent in this folder right away, or returns to a conversation still empty there. */
+  const startConversation = async (cwd: string | undefined) => {
+    if (startingConversation.current) return;
+    startingConversation.current = true;
+    try {
+      dismissOverlay();
+      setQuickJumpOpen(false);
+      const ready = await launcherCatalog.ready();
+      const agents = launcherAgents(ready, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
+      const agent = agents.find((item) => item.id === resolveDefaultAgent(prefs.defaultSessionCli, agents, 'session'));
+      if (!agent) {
+        toast.error('没有找到可用的 Agent，请先安装并登录 Codex、Claude Code 等 CLI。');
+        quickStart?.onOpen();
+        return;
+      }
+      // An Orchestrator's internal folder is no project: fall back to the first known one, or ask.
+      const path = (cwd && !isInternalFolder(cwd, internalCwds, directories) ? cwd : projectFolders[0]) ?? await pickCwd(defaultCwd);
+      if (!path) return;
+      selectFolder(path, true);
+      if (resolveSessionSurface(agent, prefs, agentSessionClient.available()) === 'terminal' || !agent.driverId) {
+        await launchTerminalAgent(agent, path);
+        return;
+      }
+      const empty = reusableEmptyTab(windows, agentSessions, {
+        cwd: path, provider: agent.driverId, hasDraft: (id) => Boolean(composerDrafts.get(id).text.trim()),
+      });
+      if (empty?.workerId) {
+        composerFocusRequests.request(empty.workerId);
+        stage.setActiveWindow(empty.id);
+        return;
+      }
+      const res = await launchDesktopSession({ provider: agent.driverId, cwd: path });
+      if (!res.ok) toast.error(res.error);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      startingConversation.current = false;
+    }
+  };
 
   const quickChat = (agent: LauncherAgent, path: string) => {
     setActivityOpen(false);
@@ -1396,7 +1442,7 @@ export function LocalTerminalWorkspace({
         setQuickJumpOpen((open) => !open);
         return;
       case 'new-conversation':
-        openNewConversation(lastNewConversationTab(), { cwd: selectedCwd });
+        void startConversation(selectedCwd);
         return;
       case 'toggle-activity':
         toggleActivity();
@@ -1772,10 +1818,7 @@ export function LocalTerminalWorkspace({
             selectFolder(path, true);
           }}
           onSelectTab={selectTab}
-          onNewConversationIn={(path) => {
-            selectFolder(path, true);
-            openNewConversation(lastNewConversationTab(), { cwd: path });
-          }}
+          onNewConversationIn={(path) => void startConversation(path)}
           onAddFolder={() => void addFolder()}
           onFolderAdded={(path) => selectFolder(path, true)}
           sidebarWidth={sidebarWidth}
@@ -1783,7 +1826,7 @@ export function LocalTerminalWorkspace({
           onCommitWidth={commitSidebarWidth}
           switcher={{
             onOpenOrchestrator: openWorkstreamFromSidebar,
-            onCreateWorkstream: () => openNewConversation('workstream', { cwd: selectedCwd }),
+            onCreateWorkstream: () => openNewWorkstream({ cwd: selectedCwd }),
             onNotify: handleNotify,
             activeSessionId: switcherSessionId,
           }}
@@ -1792,7 +1835,7 @@ export function LocalTerminalWorkspace({
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
           onOpenQuickJump={() => { dismissOverlay(); setQuickJumpOpen(true); }}
-          onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
+          onNewConversation={() => void startConversation(selectedCwd)}
           folderOf={windowFolder}
         />
         </RecoverableErrorBoundary>
@@ -1806,7 +1849,8 @@ export function LocalTerminalWorkspace({
         onClose={closeTab}
         renderTabBadge={(win) => (isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null)}
         {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
-        onNewConversation={() => openNewConversation(lastNewConversationTab(), { cwd: selectedCwd })}
+        onNewConversation={() => void startConversation(selectedCwd)}
+        onNewWorkstream={() => openNewWorkstream({ cwd: selectedCwd })}
         onCreate={(type, opts) => {
           dismissOverlay();
           const cwd = selectedCwd ?? opts?.cwd;
@@ -1896,7 +1940,7 @@ export function LocalTerminalWorkspace({
                 quickStart.onFinished(outcome);
               }}
               onOpenWorkstream={({ cwd: path, orchestratorCli }) =>
-                openNewConversation('workstream', { cwd: path, orchestratorCli, fromQuickStart: true })}
+                openNewWorkstream({ cwd: path, orchestratorCli, fromQuickStart: true })}
               onOpenSettings={quickStart.onOpenSettings}
             />
           </Suspense>
@@ -1941,8 +1985,9 @@ export function LocalTerminalWorkspace({
             workstream={activeWorkstream && !workstreamSnapshot?.readOnly ? { title: activeWorkstream.title } : null}
             busy={landingBusy}
             onEnterOrchestrator={() => { if (activeWorkstream) void enterOrchestrator(activeWorkstream); }}
-            onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
-            onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
+            onNewWorkstream={() => openNewWorkstream({ cwd: selectedCwd })}
+            onNewSession={() => void startConversation(selectedCwd)}
+            onOpenTerminal={openTerminalHere}
             onAddFolder={() => void addFolder()}
             {...(quickStart ? { onQuickStart: quickStart.onOpen, setupPending: quickStart.pending } : {})}
           />
@@ -1987,17 +2032,15 @@ export function LocalTerminalWorkspace({
         )}
       </WorkspaceStage>
       </RecoverableErrorBoundary>
-      {newConversation && (
+      {newWorkstream && (
         <Suspense fallback={null}>
-          <LazyNewConversationModal
-            request={newConversation}
-            onClose={() => setNewConversation(null)}
-            knownFolders={projectFolders}
-            {...(selectedCwd && !isInternalFolder(selectedCwd, internalCwds, directories) ? { defaultCwd: selectedCwd } : {})}
+          <LazyNewWorkstreamModal
+            request={newWorkstream}
+            onClose={() => setNewWorkstream(null)}
+            knownFolders={projectFolders.filter((path) => !isHomeFolder(path))}
             pickFolder={pickCwd}
             onOpenOrchestrator={openOrchestratorSession}
-            onLaunched={(path) => { if (path) selectFolder(path); }}
-            onWorkstreamCreated={(request) => {
+            onCreated={(request) => {
               if (request.source === 'quick-start' && quickStartOpen) quickStart?.onFinished('workstream');
             }}
             onNotify={handleNotify}
@@ -2022,8 +2065,9 @@ export function LocalTerminalWorkspace({
               selectFolder(path, true);
             }}
             onSelectTab={selectTab}
-            onNewWorkstream={() => openNewConversation('workstream', { cwd: selectedCwd })}
-            onNewSession={() => openNewConversation('session', { cwd: selectedCwd })}
+            onNewWorkstream={() => openNewWorkstream({ cwd: selectedCwd })}
+            onNewSession={() => void startConversation(selectedCwd)}
+            onOpenTerminal={openTerminalHere}
             onAddFolder={() => void addFolder()}
             onToggleRightPanel={() => toggleRightPanel()}
             sessions={agentSessions}

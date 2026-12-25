@@ -2321,7 +2321,7 @@ export interface WorkstreamApi {
   boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
   askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
-  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string }) => WorkstreamResult<{ workstream: Workstream }>;
+  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }) => WorkstreamResult<{ workstream: Workstream }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
   archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
   restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;

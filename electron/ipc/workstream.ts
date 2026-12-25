@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
+import { AGENT_PERMISSION_CHOICES, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, snapshotRunningPermission } from '../orchestration/agent-permissions.js';
+import { normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
@@ -189,6 +191,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('create', z.object({
     title: z.string().trim().min(1).max(200), goal: z.string().max(4_000), repoPaths: z.array(absolutePath).min(1).max(12),
     cliId: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/).optional(),
+    permission: z.object({ permissionMode: z.enum(AGENT_PERMISSION_CHOICES), readOnly: z.boolean() }).strict().optional(),
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
@@ -196,8 +199,13 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
+    // The person's pick replaces the default ceiling, limited to what this CLI enforces.
+    const memberCeiling = input.permission && snapshotRunningPermission({
+      permission: clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[normalizeDriverId(cliId)], input.permission).state, network: false,
+    });
     const workstream = service.store.createWorkstream({
-      title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}), autonomy: host.defaultAutonomy?.(cliId) ?? {},
+      title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}),
+      autonomy: { ...host.defaultAutonomy?.(cliId), ...(memberCeiling ? { memberCeiling } : {}) },
     });
     service.store.setActiveWorkstream(workstream.id);
     return { workstream: service.store.getWorkstream(workstream.id) };

@@ -16,6 +16,7 @@ export interface WorkspaceTabHeaderProps {
   renderTabBadge: (win: StageWindow) => ReactNode;
   onOpenHistory?: () => void;
   onNewConversation: () => void;
+  onNewWorkstream: () => void;
   /** Terminal-only controls, shown while a terminal tab is active and no overlay covers it. */
   terminal: null | {
     searchOpen: boolean;
@@ -44,7 +45,7 @@ export interface WorkspaceTabHeaderProps {
 
 /** Title-bar row: the folder's tabs, terminal split/search actions, the right-panel toggle and window controls. */
 export function WorkspaceTabHeader({
-  windows, activeWindowId, splitWindowId = null, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation,
+  windows, activeWindowId, splitWindowId = null, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation, onNewWorkstream,
   terminal, stageSplit, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick, customStrip,
 }: WorkspaceTabHeaderProps) {
   return (
@@ -59,6 +60,7 @@ export function WorkspaceTabHeader({
         renderTabBadge={renderTabBadge}
         {...(onOpenHistory ? { onOpenHistory } : {})}
         onNewConversation={onNewConversation}
+        onNewWorkstream={onNewWorkstream}
         onCreate={onCreate}
       />}
       <div className="terminal-tab-actions">

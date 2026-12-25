@@ -1,36 +1,16 @@
-import type { Workstream } from '../types';
+import type { AgentDriverId, AgentSessionInfo, Workstream } from '../types';
 import { isSamePath } from './git-panel-model';
 
-/** Which tab the new-conversation dialog opens on, plus anything an entry point already knows. */
-export type NewConversationTab = 'workstream' | 'session';
-
-let lastTab: NewConversationTab = 'workstream';
-
-/** The tab Ctrl/Cmd+N opens on: whichever the person used last. */
-export function lastNewConversationTab(): NewConversationTab {
-  return lastTab;
-}
-
-export function rememberNewConversationTab(tab: NewConversationTab): void {
-  lastTab = tab;
-}
-
-export interface NewConversationRequest {
-  tab: NewConversationTab;
-  /** Repositories preselected on the Workstream tab. */
-  repos?: readonly string[];
-  /** Working folder preselected on the single-agent tab. */
-  cwd?: string;
-  /** Orchestrator preselected on the Workstream tab (still only a starting pick). */
+/** What an entry point already knows when it opens the new-Workstream dialog. */
+export interface NewWorkstreamRequest {
+  /** Repository preselected in the form. */
+  repo?: string;
+  /** Orchestrator preselected in the form (still only a starting pick). */
   orchestratorCli?: string;
   /** Opened from the quick start, which records a successful creation. */
   source?: 'quick-start';
   nonce: number;
 }
-
-export type SessionSurfaceChoice = 'desktop' | 'terminal' | 'shell';
-
-const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
 /** Unique folders in first-seen order (case-insensitive on Windows paths). */
 export function uniqueFolders(...lists: ReadonlyArray<readonly string[]>): string[] {
@@ -39,16 +19,39 @@ export function uniqueFolders(...lists: ReadonlyArray<readonly string[]>): strin
   return out;
 }
 
+type EmptyCheck = Pick<AgentSessionInfo, 'title' | 'status' | 'sessionRole' | 'swarmId' | 'handoff' | 'queued'>;
+
+/**
+ * A person's own conversation nothing was said in yet. The host names a conversation with its first
+ * message, so an untitled one is still empty; a running, ended or handed-over one never counts.
+ */
+export function isEmptySession(session: EmptyCheck): boolean {
+  return !session.title
+    && (session.status === 'idle' || session.status === 'starting' || session.status === 'suspended')
+    && session.sessionRole !== 'orchestrator' && session.sessionRole !== 'member'
+    && !session.swarmId && !session.handoff && !session.queued?.length;
+}
+
+/** The open tab 「新建对话」 returns to instead of stacking up blank conversations in one folder. */
+export function reusableEmptyTab<W extends { id: string; type: string; workerId?: string | undefined }>(
+  windows: readonly W[],
+  sessions: readonly (EmptyCheck & Pick<AgentSessionInfo, 'id' | 'cwd' | 'provider'>)[],
+  opts: { cwd: string | undefined; provider: AgentDriverId; hasDraft: (sessionId: string) => boolean },
+): W | null {
+  if (!opts.cwd) return null;
+  for (const win of windows) {
+    if (win.type !== 'agent-session' || !win.workerId) continue;
+    const session = sessions.find((item) => item.id === win.workerId);
+    if (session && session.provider === opts.provider && isEmptySession(session)
+      && isSamePath(session.cwd, opts.cwd) && !opts.hasDraft(session.id)) return win;
+  }
+  return null;
+}
+
 /** Workstreams for Ctrl/Cmd+K: archived ones hidden, the built-in default after the person's own. */
 export function quickJumpWorkstreams<T extends Pick<Workstream, 'status' | 'isDefault'>>(list: readonly T[]): T[] {
   const open = list.filter((ws) => ws.status !== 'archived');
   return [...open.filter((ws) => !ws.isDefault), ...open.filter((ws) => ws.isDefault)];
-}
-
-export function filterFolders(folders: readonly string[], query: string): string[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return [...folders];
-  return folders.filter((path) => path.toLowerCase().includes(q));
 }
 
 /**
@@ -72,20 +75,4 @@ export function repoConflicts(selected: readonly string[], workstreams: readonly
     if (owner) out.push({ path, workstream: owner });
   }
   return out;
-}
-
-/** A Workstream without a typed title is named after its first (primary) repository. */
-export function workstreamTitle(typed: string, repos: readonly string[]): string {
-  return typed.trim() || (repos[0] ? folderName(repos[0]) : '');
-}
-
-/** Keeps the wanted surface when the agent supports it; otherwise the closest one it does. */
-export function resolveSessionSurface(
-  agent: { desktop: boolean; terminal: boolean } | null | undefined,
-  wanted: SessionSurfaceChoice,
-): SessionSurfaceChoice {
-  if (wanted === 'shell' || !agent) return wanted;
-  if (wanted === 'desktop' && !agent.desktop) return agent.terminal ? 'terminal' : 'desktop';
-  if (wanted === 'terminal' && !agent.terminal) return agent.desktop ? 'desktop' : 'terminal';
-  return wanted;
 }

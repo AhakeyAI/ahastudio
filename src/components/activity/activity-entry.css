@@ -1,0 +1,51 @@
+/* The center's entry points live in the sidebar and title bar, which show before the lazy ActivityCenter loads. */
+
+@keyframes activity-spin { to { transform: rotate(360deg); } }
+
+/* ---- Sidebar entry ---- */
+.activity-entry {
+  display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; margin: 0; padding: 0 6px 0 9px;
+  border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--workspace-ink); cursor: pointer; text-align: left;
+}
+.activity-entry > svg { flex: none; color: var(--workspace-muted); }
+.activity-entry:hover { background: var(--workspace-hover-subtle); }
+.activity-entry.is-active { background: var(--workspace-selected); color: var(--workspace-ink-strong); }
+.activity-entry > span:first-of-type { flex: 1; min-width: 0; }
+.activity-entry-badge {
+  min-width: 18px; padding: 0 6px; border-radius: var(--radius-pill); font-size: 11px; line-height: 18px; text-align: center;
+  font-variant-numeric: tabular-nums; font-weight: 600;
+}
+.activity-entry-badge.is-needs { background: var(--accent); color: var(--accent-ink); }
+.activity-entry-badge { position: relative; }
+.activity-entry-subdot {
+  position: absolute; top: -2px; right: -2px; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--status-danger); box-shadow: 0 0 0 1.5px var(--workspace-sidebar);
+}
+.activity-entry-dot { width: 8px; height: 8px; margin-right: 5px; border-radius: 50%; }
+.activity-entry-dot.is-error { background: var(--status-danger); }
+.activity-entry-running { display: inline-flex; color: var(--workspace-muted); margin-right: 3px; }
+.activity-entry-running svg { animation: activity-spin 1.2s linear infinite; }
+.activity-entry-running[data-animation-offscreen] svg { animation: none; }
+.activity-toolbar-btn { position: relative; }
+.activity-toolbar-btn.is-active { color: var(--accent-text); }
+.activity-toolbar-dot { position: absolute; top: 4px; right: 4px; width: 7px; height: 7px; border-radius: 50%; box-shadow: 0 0 0 2px var(--workspace-chrome); }
+.activity-toolbar-dot.is-needs { background: var(--accent); }
+.activity-toolbar-dot.is-error { background: var(--status-danger); }
+@media (prefers-reduced-motion: reduce) { .activity-entry-running svg { animation: none; } }
+
+/* ---- Title-bar way back to the center after jumping to a row's conversation ---- */
+.activity-return { display: inline-flex; align-items: center; gap: 0; margin-right: 4px; animation: activity-return-in var(--dur-base) var(--ease-out-expo); }
+.terminal-workspace-toolbar-extra .activity-return button.activity-return-main {
+  width: auto; gap: 5px; padding: 0 4px 0 8px; border-radius: var(--radius-xs) 0 0 var(--radius-xs);
+  background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.terminal-workspace-toolbar-extra .activity-return button.activity-return-close {
+  width: 20px; border-radius: 0 var(--radius-xs) var(--radius-xs) 0; background: var(--accent-soft); color: var(--accent-text);
+}
+.terminal-workspace-toolbar-extra .activity-return button:hover { background: color-mix(in srgb, var(--accent) 20%, var(--workspace-chrome)); color: var(--accent-text); }
+.activity-return-count {
+  min-width: 16px; padding: 0 4px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-ink);
+  font-size: 10.5px; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
+}
+@keyframes activity-return-in { from { opacity: 0; transform: translateX(6px); } }
+@media (prefers-reduced-motion: reduce) { .activity-return { animation: none; } }

@@ -1,6 +1,7 @@
 import type {
   AgentModelRole,
   AgentModelSetting,
+  AgentPermissionState,
   AgentTurnAttachment,
   AskUserQueueItem,
   OrchestratorRolloverMode,
@@ -46,7 +47,7 @@ export interface WorkstreamTransport {
 
   // Workstreams and repositories
   setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
-  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string }): Promise<TransportResult<{ workstream: Workstream }>>;
+  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }): Promise<TransportResult<{ workstream: Workstream }>>;
   renameWorkstream(input: { workstreamId: string; title: string }): Promise<TransportResult<{ workstream: Workstream }>>;
   /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
   archiveWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;

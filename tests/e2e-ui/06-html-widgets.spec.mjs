@@ -2,10 +2,10 @@
 // kept across a relaunch, sending only after the person's own click, network off, errors, enlarge, source, mention, delete.
 
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { addFolderViaUi, dialogs, git, launchApp, leakCheck, quitApp, REPO_ROOT, spec, waitFor } from './support/harness.mjs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { addFolderViaUi, dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { installMockCodex } from './support/mock-codex.mjs';
 import { initProfile } from './support/profile.mjs';
 
 const HTML = `<!doctype html><meta charset="utf-8">
@@ -20,30 +20,6 @@ document.querySelector('#pick').onsubmit = (e) => { e.preventDefault(); aha.send
 document.querySelector('#fill').onclick = () => aha.fill('请解释方案 B');
 document.querySelector('#break').onclick = () => { throw new Error('widget broke'); };
 </script>`;
-
-/** A `codex` on the isolated PATH that speaks the app-server protocol from the shared mock. */
-function installMockCodex(ctx) {
-  const bin = join(ctx.root, 'bin');
-  const entry = join(bin, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-  const trace = join(ctx.root, 'codex-trace.jsonl');
-  mkdirSync(dirname(entry), { recursive: true });
-  writeFileSync(join(bin, 'node_modules', '@openai', 'codex', 'package.json'), '{"name":"@openai/codex","version":"0.150.0","type":"module"}');
-  writeFileSync(trace, '');
-  const mock = pathToFileURL(join(REPO_ROOT, 'tests', 'fixtures', 'mock-codex-app-server.mjs')).href;
-  writeFileSync(entry, `#!/usr/bin/env node
-const args = process.argv.slice(2);
-if (args.includes('--version')) console.log('codex-cli 0.150.0');
-else if (args.includes('app-server')) { process.argv.splice(2, Infinity, 'normal', ${JSON.stringify(trace)}); await import(${JSON.stringify(mock)}); }
-`);
-  if (process.platform === 'win32') writeFileSync(join(bin, 'codex.cmd'), '@"node" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
-  else {
-    writeFileSync(join(bin, 'codex'), `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`);
-    chmodSync(join(bin, 'codex'), 0o755);
-  }
-  const key = process.platform === 'win32' ? 'Path' : 'PATH';
-  ctx.env[key] = [bin, dirname(process.execPath), ctx.env[key]].join(delimiter);
-  return () => readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-}
 
 spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the person sends', async (t, ctx) => {
   const turns = installMockCodex(ctx);
@@ -70,11 +46,6 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await page.locator('.terminal-directory-row.is-selected', { hasText: 'repo' }).waitFor();
 
   await page.keyboard.press('ControlOrMeta+n');
-  const modal = page.locator('.ncm');
-  await modal.getByRole('tab', { name: '单 Agent 对话' }).click();
-  await modal.getByRole('option', { name: /Codex/ }).first().click();
-  await shot(page, '00-new');
-  await modal.getByRole('button', { name: /^(打开|创建|开始|新建)/ }).last().click();
   const composer = page.getByRole('textbox', { name: '消息', exact: true });
   await composer.waitFor({ state: 'visible', timeout: 30_000 });
   const say = async (text) => {

@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { Command } from 'cmdk';
-import { Activity, FolderOpen, FolderPlus, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings } from 'lucide-react';
+import { Activity, FolderOpen, FolderPlus, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings, SquareTerminal } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { quickJumpWorkstreams } from '../../lib/new-conversation-model';
 import {
@@ -48,6 +48,7 @@ export interface QuickJumpPaletteProps {
   onSelectTab: (id: string) => void;
   onNewWorkstream: () => void;
   onNewSession: () => void;
+  onOpenTerminal: () => void;
   onAddFolder: () => void;
   onToggleRightPanel: () => void;
   onToggleSidebar?: () => void;
@@ -85,6 +86,7 @@ export function QuickJumpPalette({
   onSelectTab,
   onNewWorkstream,
   onNewSession,
+  onOpenTerminal,
   onAddFolder,
   onToggleRightPanel,
   onToggleSidebar,
@@ -290,14 +292,19 @@ export function QuickJumpPalette({
               )}
               {shows('actions') && (
                 <Command.Group heading="操作">
-                  <Command.Item value="command:new-session" keywords={['新建单聊', '新建对话', '新建会话', 'agent', 'session']} onSelect={run(onNewSession)} className="qjp-item">
+                  <Command.Item value="command:new-session" keywords={['新建单聊', '新建会话', 'agent', 'session']} onSelect={run(onNewSession)} className="qjp-item">
                     <MessageSquarePlus size={14} aria-hidden="true" />
-                    <span className="qjp-item-label">新建单 Agent 对话</span>
+                    <span className="qjp-item-label">新建对话</span>
                     <ShortcutChip keys={['Mod', 'N']} />
                   </Command.Item>
-                  <Command.Item value="command:new-workstream" keywords={['新建编排', 'workstream', 'orchestrator']} onSelect={run(onNewWorkstream)} className="qjp-item">
+                  <Command.Item value="command:new-workstream" keywords={['新建编排', '模板', 'workstream', 'orchestrator']} onSelect={run(onNewWorkstream)} className="qjp-item">
                     <Layers size={14} aria-hidden="true" />
-                    <span className="qjp-item-label">新建 Workstream 编排</span>
+                    <span className="qjp-item-label">新建 Workstream</span>
+                    <EnterHint />
+                  </Command.Item>
+                  <Command.Item value="command:open-terminal" keywords={['终端', 'shell', 'terminal']} onSelect={run(onOpenTerminal)} className="qjp-item">
+                    <SquareTerminal size={14} aria-hidden="true" />
+                    <span className="qjp-item-label">打开终端</span>
                     <EnterHint />
                   </Command.Item>
                   <Command.Item value="command:add-folder" keywords={['添加目录', '项目', 'folder']} onSelect={run(onAddFolder)} className="qjp-item">

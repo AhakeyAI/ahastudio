@@ -275,12 +275,13 @@ test('sidebar recency groups: buckets by local day, newest first, unknown time c
   const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
   const day = 86_400_000;
   const items = [
-    { id: 'old', at: now - 40 * day }, { id: 'week', at: now - 3 * day }, { id: 'today-early', at: now - 3 * 3_600_000 },
+    { id: 'old', at: now - 40 * day }, { id: 'recent', at: now - 2 * day }, { id: 'week', at: now - 3 * day }, { id: 'today-early', at: now - 3 * 3_600_000 },
     { id: 'month', at: now - 20 * day }, { id: 'today-late', at: now - 60_000 }, { id: 'unknown', at: null },
   ];
   const groups = layout.groupByRecency(items, (item) => item.at, now);
   assert.deepEqual(groups.map((g) => [g.label, g.items.map((i) => i.id)]), [
     ['今天', ['unknown', 'today-late', 'today-early']],
+    ['近 3 天', ['recent']],
     ['近 7 天', ['week']],
     ['近 30 天', ['month']],
     ['更早', ['old']],

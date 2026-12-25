@@ -4,7 +4,7 @@
 // (MIT, Copyright (c) 2026 Lovecast Inc.; see THIRD_PARTY_NOTICES.md).
 
 import type { ReactNode } from 'react';
-import { ArrowRight, FolderPlus, Layers, MessageSquarePlus } from 'lucide-react';
+import { ArrowRight, FolderPlus, Layers, MessageSquarePlus, SquareTerminal } from 'lucide-react';
 import { Button, ShortcutChip } from '../ui';
 import './launcher.css';
 
@@ -17,6 +17,7 @@ export interface WorkspaceLandingProps {
   onEnterOrchestrator: () => void;
   onNewWorkstream: () => void;
   onNewSession: () => void;
+  onOpenTerminal: () => void;
   onAddFolder: () => void;
   /** Reopens the quick start; absent where there is none. */
   onQuickStart?: () => void;
@@ -56,6 +57,7 @@ export function WorkspaceLanding({
   onEnterOrchestrator,
   onNewWorkstream,
   onNewSession,
+  onOpenTerminal,
   onAddFolder,
   onQuickStart,
   setupPending = false,
@@ -66,7 +68,7 @@ export function WorkspaceLanding({
         <div className="wl-brand">
           <span className="wl-brand-mark" aria-hidden="true"><Layers size={20} /></span>
           <h1 className="wl-title">{folder ? <>在 <span className="wl-folder">{folder}</span> 开始工作</> : '开始工作'}</h1>
-          <p className="wl-subtitle">用编排对话统筹多个仓库和子 Agent，或者直接开一个单 Agent 对话。</p>
+          <p className="wl-subtitle">直接和一个 Agent 对话，或者用 Workstream 让多个 Agent 分工。</p>
         </div>
 
         {workstream && (
@@ -79,16 +81,22 @@ export function WorkspaceLanding({
 
         <div className="wl-actions">
           <LandingAction
+            icon={<MessageSquarePlus size={16} />}
+            title="新建对话"
+            detail="用默认 Agent 直接开始"
+            onClick={onNewSession}
+          />
+          <LandingAction
             icon={<Layers size={16} />}
-            title="新建 Workstream 编排"
-            detail="选择仓库和编排 Agent，由 Orchestrator 拆分任务"
+            title="新建 Workstream"
+            detail="按工作类型选模板，由协调者拆分任务"
             onClick={onNewWorkstream}
           />
           <LandingAction
-            icon={<MessageSquarePlus size={16} />}
-            title="新建单 Agent 对话"
-            detail="桌面对话、终端 CLI 或本地 Shell"
-            onClick={onNewSession}
+            icon={<SquareTerminal size={16} />}
+            title="打开终端"
+            detail="在当前文件夹打开本地 Shell"
+            onClick={onOpenTerminal}
           />
           <LandingAction
             icon={<FolderPlus size={16} />}

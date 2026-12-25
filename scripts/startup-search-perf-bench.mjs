@@ -81,7 +81,7 @@ function inspectRendererBundle(distDir) {
   const sumKB = (iter) => round([...iter].reduce((a, b) => a + b, 0) / 1024, 1);
 
   const lazyChunks = allFiles
-    .filter((f) => /^(WorkspaceRightPanel|LocalToolsPage|settings-window|ActivityCenter|QuickStartView|AgentModelEditor|QuickJumpPalette|StageAgentView|workspace-right-panel|NewConversationModal|GitDeliveryBars|ProfileSearchDialog|SessionHistoryPanel|local-tools-store|EmbeddedSettingsView|SettingsWindow|StagePreviewTab)-[^.]+\.js$/.test(f))
+    .filter((f) => /^(WorkspaceRightPanel|LocalToolsPage|settings-window|ActivityCenter|QuickStartView|AgentModelEditor|QuickJumpPalette|StageAgentView|workspace-right-panel|NewWorkstreamModal|GitDeliveryBars|ProfileSearchDialog|SessionHistoryPanel|local-tools-store|EmbeddedSettingsView|SettingsWindow|StagePreviewTab)-[^.]+\.js$/.test(f))
     .map((name) => ({ name, kb: round(statSync(join(assetsDir, name)).size / 1024, 1) }))
     .sort((a, b) => b.kb - a.kb);
 

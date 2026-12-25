@@ -323,7 +323,7 @@ test('offscreen-animation-pause reacts to document.visibilityState and bindDocum
     readFile(new URL('../src/components/ui/ui.css', import.meta.url), 'utf8'),
     readFile(new URL('../src/components/workstream/workstream.css', import.meta.url), 'utf8'),
     readFile(new URL('../src/components/local-terminal-workspace.css', import.meta.url), 'utf8'),
-    readFile(new URL('../src/components/activity/activity-center.css', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/activity/activity-entry.css', import.meta.url), 'utf8'),
     readFile(new URL('../src/components/swarm/swarm-panel.css', import.meta.url), 'utf8'),
   ]);
   assert.match(uiCss, /:root\[data-window-hidden\] \*[\s\S]*animation-play-state:\s*paused !important/);

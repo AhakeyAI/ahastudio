@@ -276,6 +276,13 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   and `composerTargets.deliver`; main-stage file / diff tabs encode their target in `filePath`
   (`src/lib/stage-preview.ts`, no persisted-schema change). Tests: `tests/ui-phase4-right-panel-diff.test.mjs`.
   Visual harness: `screenshot/phase4-preview.html` (mocked bridge) + `screenshot/make-shots.py`.
+- Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
+  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
+  「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
+  (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy (`permission` of `workstream:create`).
+  The models and the playbook (`setup-notes/playbook.md`) are saved before the Orchestrator starts, which reads both only at launch; all
+  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`.
+  Tests: `tests/launch-flow-models.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,
