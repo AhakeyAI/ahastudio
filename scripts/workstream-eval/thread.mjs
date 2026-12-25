@@ -72,7 +72,7 @@ function evalWorkstream(repo, scenario) {
   return {
     id: 'ws-eval', title: 'calc 维护', goal: '维护 calc 仓库：修 bug、补测试、写文档。', status: 'active', isDefault: false,
     orchestratorCwd: repo, repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }], primaryRepoId: 'calc',
-    autonomy: { isolateWritableTasks: true, autoTeamForComplexTasks: scenario.autoTeam ?? false },
+    autonomy: { isolateWritableTasks: scenario.isolate ?? true, autoTeamForComplexTasks: scenario.autoTeam ?? false },
   };
 }
 
@@ -121,13 +121,14 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     // As in the app: the rules are built once when the Orchestrator conversation launches.
     const models = new WorkstreamAgentModels({ global: () => undefined, customKinds: () => world.taskKinds, models: () => [] });
     const instructions = buildWorkstreamOrchestratorInstructions(world.workstream, {
-      availableClis: ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id), objective: host.objective.promptLines(workstream.id),
+      availableClis: scenario.availableClis ?? ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id), objective: host.objective.promptLines(workstream.id),
     });
     const before = checkoutSnapshot(repo);
     const turns = [];
     const transcript = [];
     let sessionId;
     for (const step of scenario.turns) {
+      step.before?.(world);
       const events = typeof step.wake === 'function' ? await step.wake(world, host) : step.wake;
       if (step.wake && !events) {
         turns.push({ reply: '', calls: [], tools: [], shell: [], skipped: true, error: 'skipped: the world this wake needs was not reached' });

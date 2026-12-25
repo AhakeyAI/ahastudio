@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-import { workstreamAgentTimelineHandle, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { workstreamAgentTimelineHandle } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { WORKSTREAM_TOOL_DEFS } from '../dist-electron/workstream/workstream-tool-defs.js';
 import {
   assertWorkstreamCallWritable, isSetupNotesPath, isWorkstreamReadCall, WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller,
 } from '../dist-electron/workstream/workstream-permissions.js';
@@ -389,7 +390,7 @@ test('setup notes: injected into the task-agent preamble in path order within 4 
   assert.ok(prompt.indexOf('Node 22.') < prompt.indexOf('Run npm ci.'));
   assert.doesNotMatch(prompt, /localMirrorDir|localPath/, 'sub-agents are not pointed at the local mirror');
   assert.match(prompt, /SpaceDoc\(action="read"\)/);
-  assert.match(buildWorkstreamOrchestratorInstructions(store.getWorkstream(ws.id), { availableClis: ['codex'] }), /localMirrorDir/);
+  assert.match(WORKSTREAM_TOOL_DEFS.SpaceDoc.description, /localMirrorDir \/ localPath \(Orchestrator only\) are a read-only copy/);
   await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle' });
 });
 

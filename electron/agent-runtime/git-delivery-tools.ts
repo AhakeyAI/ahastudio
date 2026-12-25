@@ -96,7 +96,7 @@ export const GIT_DELIVERY_TOOL_DEFS: Record<GitDeliveryToolName, AgentToolDef> =
     },
   },
   GitMerge: {
-    description: 'Coordinator only. Integrates agents\' branches in a host-owned `aha/integration/<id>` worktree, never in the main checkout. action: prepare (targetRef?) | merge (source, expectedSourceOid = the sourceOid GitMergePreview reported, strategy?) | continue (resolvedFiles) | abort | finalize (verifiedOid, expectedTargetOid?; needs deliver-target). On conflict, spawn a temporary integration agent in the integration worktree to resolve it, stop it, then continue or abort.',
+    description: 'Coordinator only. Integrates agents\' branches in a host-owned `aha/integration/<id>` worktree, never in the main checkout. action: prepare (targetRef?) | merge (source, expectedSourceOid = the sourceOid GitMergePreview reported, strategy?) | continue (resolvedFiles) | abort | finalize (verifiedOid, expectedTargetOid?; needs deliver-target). On conflict, spawn a temporary integration agent in the integration worktree to resolve it (SpawnAgent integration=true), stop it (ArchiveAgent), then continue or abort. Merge one source at a time; finalize with the integration HEAD you checked. A paused or person-taken-over integration waits for the person.',
     inputSchema: {
       type: 'object',
       properties: {

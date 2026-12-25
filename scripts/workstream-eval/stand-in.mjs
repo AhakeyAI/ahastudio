@@ -28,7 +28,7 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 
 /** A scenario world, completed with the defaults every thread needs. */
 export function makeWorld(input = {}) {
-  const world = clone({ tasks: [], agents: [], docs: {}, transcripts: {}, outcomes: {}, asks: [], taskKinds: [], spawnFailure: null, ...input });
+  const world = clone({ tasks: [], agents: [], docs: {}, transcripts: {}, outcomes: {}, asks: [], taskKinds: [], spawnFailure: null, capacity: {}, cannotReadOnly: [], ...input });
   world.workstream = input.workstream;
   world.nextTask = Math.max(0, ...world.tasks.map((t) => Number(String(t.id).replace(/\D/g, '')) || 0)) + 1;
   world.issuedAcks = {};
@@ -108,7 +108,7 @@ export class StandInHost {
     } catch (error) {
       const coded = error instanceof HostError || error instanceof WorkstreamError;
       const body = { ok: false, code: coded ? error.code : 'internal_error', error: error.message, ...(coded && error.data ? { data: error.data } : {}) };
-      this.calls.push({ tool, args, ok: false, code: body.code, error: body.error });
+      this.calls.push({ tool, args, ok: false, code: body.code, error: body.error, ...(body.data?.reason ? { reason: body.data.reason } : {}) });
       send(coded ? (STATUS[error.code] ?? 409) : 500, body);
     }
   }
@@ -221,13 +221,19 @@ export class StandInHost {
     const kinds = ['research', 'review', 'test', 'other', ...this.world.taskKinds.map((kind) => kind.name)];
     if (str(args.kind) && !kinds.includes(str(args.kind))) fail('invalid_argument', `未知的任务类型：${args.kind}（可用：${kinds.join('、')}）。`);
     const readOnly = args.readOnly === true || args.policyCap === 'read-only';
+    const cli = str(args.cli) ?? 'codex';
+    // The app's own refusal for a CLI that cannot enforce read-only where no worktree may be used instead.
+    if (readOnly && this.world.cannotReadOnly.includes(cli)) {
+      fail('invalid_argument', `${cli} 不能强制只读，只能改在独立 worktree 里运行；但这个 Workstream 关闭了独立 worktree 隔离，所以无法派发。请换用 codex、claude 或 pi；如果 CLI 是人在设置里固定的，请告诉人。`,
+        { reason: 'read_only_unsupported' });
+    }
     const repo = this.world.workstream.repos.find((r) => r.repoId === (str(args.repoId) ?? task?.repoId ?? this.world.workstream.primaryRepoId));
     if (!repo) fail('not_found', `仓库 ${args.repoId} 不在这个 Workstream 里。`);
     const isolated = !readOnly && this.world.workstream.autonomy.isolateWritableTasks;
     const worktree = join(`${repo.rootPath}.aha-worktrees`, handle);
     const agent = {
       id: `agent-${handle}`, handle, title: str(args.title) ?? handle, role: args.role === 'listener' ? 'listener' : 'task-agent',
-      cliId: str(args.cli) ?? 'codex', model: str(args.model), status: 'pending', waitingOn: null, readOnly, repoId: repo.repoId,
+      cliId: cli, model: str(args.model), status: 'pending', waitingOn: null, readOnly, repoId: repo.repoId,
       taskId: task?.id ?? null, workspaceMode: isolated ? 'worktree' : 'inherit',
       cwd: isolated ? worktree : repo.rootPath, worktreePath: isolated ? worktree : null,
       branch: isolated ? `aha/${handle}` : null, lastOutcomeUnknown: false, turnCount: 0, pendingMessageCount: 1, brief,
@@ -253,7 +259,7 @@ export class StandInHost {
     for (const a of running) runningByCli[a.cliId] = (runningByCli[a.cliId] ?? 0) + 1;
     return {
       agents: agents.map((a) => this.agentView(a)),
-      capacity: { maxRunning: 4, maxRunningPerCli: 2, running: running.length, runningByCli, waiting: agents.filter((a) => a.status === 'pending').length, cooldowns: [] },
+      capacity: { maxRunning: 4, maxRunningPerCli: 4, ...this.world.capacity, running: running.length, runningByCli, waiting: agents.filter((a) => a.status === 'pending').length, cooldowns: [] },
     };
   }
 

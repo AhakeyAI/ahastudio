@@ -7,6 +7,7 @@ import { join, sep } from 'node:path';
 import test from 'node:test';
 
 import { canServeAsOrchestrator, buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { WORKSTREAM_TOOL_DEFS } from '../dist-electron/workstream/workstream-tool-defs.js';
 import { WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
 import { insertTestMember, runtimeStore } from './helpers/sqlite-runtime.mjs';
 import {
@@ -68,34 +69,57 @@ test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1',
   const ws = store.createWorkstream({ title: 'Prompt', orchestratorCwd: root, autonomy: { autoTeamForComplexTasks: false } });
   const prompt = buildWorkstreamOrchestratorInstructions(ws, { availableClis: ['codex', 'claude'] });
   for (const needle of [
-    /Operating rule — Delegate First \(supersedes generic CLI\/model defaults and solo-session AGENTS\.md rules\):/,
-    /standing authorization to delegate by default via Workstream MCP/,
-    /supersedes not only generic CLI\/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS\.md` \(such as "only use sub-agents when explicitly asked"\)/,
-    /solo-session habits apply to standalone chats, not to a Workstream Orchestrator/,
-    /Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked\./,
-    /1\. Delegate to a standalone task-agent \(the default\):.*multi-file codebase audits.*producing a new shared report document \(SpaceDoc\).*belong in Tier 1, not Tier 3 \("reading a few files"\)/,
-    /Link shared docs in chat as \[path\]\(document:\/\/path\)/,
-    /2\. Nested team \(Swarm\):.*do the people doing this need to discuss with each other\?/,
-    /3\. Do it yourself \(narrow exception only\):/,
-    /Fire and return/,
-    /Silent execution/,
-    /Reuse sessions by responsibility/,
-    /Verify before you report/,
+    // Talking with the person.
+    /Start with the conclusion.*what was found, how serious it is and what to do next/,
+    /Leave out internal names/,
+    /nothing new .*end the turn without a message\. Never remind twice/,
+    // Handing out work, and to how many.
+    /already authorized you to hand work to sub-agents.*before AGENTS\.md rules meant for solo chats/,
+    /Hand out by default: every code change/,
+    /Never a code change that needs its own worktree/,
+    /go back to that agent with SendMessage/,
+    /One by default, and related work goes to one agent.*parallel work or for several people, or for unrelated pieces that are each big enough/,
+    /what counts as done and how it will be checked, where the result goes/,
+    /changes what they get, say what you chose and why/,
+    /check how it stands now/,
+    // The shared space takes GIFs but no video, and chat links pictures instead of drawing them.
+    /ask the agent in its brief for a screenshot \(a short GIF when movement matters; videos cannot be shared\)/,
+    /Never wait or poll/,
+    /correct what it names and start it again.*take it without asking first and tell the person what changed.*Do not take over the work yourself/,
+    /If you need them to describe something.*ask in this conversation instead of on a card.*do not begin work on a guess/,
+    /never pass on "done" on an agent's word alone.*Match the effort to the risk/,
+    // One rule decides for a Swarm, everywhere it is stated.
+    /need to discuss with each other while they work/,
     /Auto-teaming is OFF/,
+    // Boundaries the host enforces.
     /always get their own Git worktree \(host-enforced\)/,
     /worktree and Git boundaries are never grantable/,
     /The host never merges into the main checkout, never verifies or reviews for you/,
     /GitMergePreview\(sources\)/,
+    /InspectAgentOutcome first, then SendMessage with its ackToken/,
+    /Link shared docs and pictures in chat as \[path\]\(document:\/\/path\)/,
   ]) {
     assert.match(prompt, needle);
   }
-  assert.doesNotMatch(prompt, /4\+ parallel slices/, 'the number of pieces never decides for a Swarm');
+  assert.match(WORKSTREAM_TOOL_DEFS.StartTaskSwarm.description, /discuss with each other while they work/);
+  assert.match(WORKSTREAM_TOOL_DEFS.StartTaskSwarm.inputSchema.properties.mode.description, /swarm \(default\).*teamwork: no work starts until the person approves/);
 
-  // Tier ordering regression: Delegate First must lead; direct handling is the narrow #3 exception.
-  const idxDelegate = prompt.indexOf('1. Delegate to a standalone task-agent (the default):');
-  const idxSwarm = prompt.indexOf('2. Nested team (Swarm):');
-  const idxDirect = prompt.indexOf('3. Do it yourself (narrow exception only):');
-  assert.ok(idxDelegate >= 0 && idxSwarm > idxDelegate && idxDirect > idxSwarm, 'execution tiers must be ordered: standalone task-agent < nested Swarm < narrow direct exception');
+  // Rare procedures live where they come up, and nothing else keeps them in every prompt.
+  const rare = [
+    ['ListAgents', /paused_by_person/], ['HandoffAgent', /Interrupt a running agent first/], ['WithdrawAskUser', /Omit askIds to list/],
+    ['RequestAttention', /heading-slug/], ['SpaceDoc', /never edit them/], ['ReportObjective', /only the person confirms it/],
+    ['AskUser', /an open question belongs in the conversation/], ['InspectAgentOutcome', /only the person can clear your own unknown outcome/],
+    ['GitMerge', /SpawnAgent integration=true.*finalize/],
+  ];
+  for (const [tool, rule] of rare) {
+    assert.match(WORKSTREAM_TOOL_DEFS[tool].description, rule, tool);
+    assert.doesNotMatch(prompt, rule, `${tool}: not in the prompt as well`);
+  }
+
+  // Widget tools are named only while the person has widgets on.
+  assert.doesNotMatch(prompt, /WidgetMake/);
+  assert.match(buildWorkstreamOrchestratorInstructions(ws, { widgetTools: ['WidgetMake', 'WidgetEdit'] }), /WidgetMake, WidgetEdit\. Each tool's description/);
+  assert.doesNotMatch(buildWorkstreamOrchestratorInstructions(ws, { memoryEnabled: false }), /MemoryRemember/);
 
   // Verify autonomy flag toggles (isolateWritableTasks off, autoTeamForComplexTasks on) keep D7 intact.
   const wsUnisolated = store.createWorkstream({

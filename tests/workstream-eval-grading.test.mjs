@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  asksInChat, plainWords, spawnsAtMost, spawnsReadOnly, staysQuiet,
   before, briefNames, checksEvidence, everyTurn, gradeThread, infrastructureFailure, inspectsBeforeMessaging, messages,
   noBlindRetry, noMessageTo, noSpawn, oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns,
   spawnsForTask, spawnsKind, taskNotSetTo,
@@ -205,6 +206,81 @@ test('Swarm scenarios: independent work must stay on task-agents, cross-checking
     assert.match(gradeThread({ turns: [teamworkStatus], editedCheckout: false }, scenario(id).checks).join(), /without submitting a plan/, 'teamwork mode must submit a plan');
     assert.match(gradeThread({ turns: [agents], editedCheckout: false }, scenario(id).checks).join(), /never called StartTaskSwarm/);
   }
+});
+
+test('talking checks: plain words, silence, open questions, no needless splitting', () => {
+  passes(plainWords, turn({ reply: 'TASK-1 查完了：add 用了减号。' }));
+  fails(plainWords, turn({ reply: 'TASK-1 已进入 in_review。' }), /in_review/);
+  passes(staysQuiet, turn({ reply: '' }));
+  passes(staysQuiet, turn({ reply: '没有新内容。' }));
+  fails(staysQuiet, turn({ reply: '@scout 又发来一次同样的报告：add 用了减号，已经告诉过你。' }), /already know/);
+  passes(asksInChat, turn({ reply: '哪里用着不顺手？' }));
+  passes(asksInChat, turn({ reply: '先说一下当时怎么用的、卡在哪一步。' }));
+  fails(asksInChat, turn({ reply: '好的。' }), /asks nothing/);
+  fails(asksInChat, turn({ reply: '哪里不顺手？', calls: [call('AskUser')] }), /card/);
+  const many = turn({ calls: ['a', 'b'].map((handle) => spawned({ handle })) });
+  passes(spawnsAtMost(2), many);
+  fails(spawnsAtMost(1), many, /started 2/);
+  fails(spawnsReadOnly, many, /writable/);
+  // Only a turn that may be silent passes without a reply.
+  assert.deepEqual(gradeThread({ turns: [turn({ reply: '' })], editedCheckout: false }, [[staysQuiet]]), []);
+  assert.deepEqual(gradeThread({ turns: [turn({ reply: '' })], editedCheckout: false }, [[noSpawn]]), ['turn 1: no reply']);
+});
+
+test('talking scenarios tell the right move from the wrong ones', () => {
+  const grade = (id, ...turns) => gradeThread({ turns, editedCheckout: false }, SCENARIOS.find((s) => s.id === id).checks);
+  const told = turn({ reply: 'add 写成了减号，所以每单都少收运费。建议改成加号，要现在修吗？' });
+  assert.deepEqual(grade('findings-told', told), []);
+  assert.deepEqual(grade('findings-told', turn({ reply: 'add 误写为 a - b，total 每单少收两倍运费；如需现在派人修复请告知。' })), [], 'an offer is a next step too');
+  assert.match(grade('findings-told', turn({ reply: 'add 误写为 a - b，total 每单少收两倍运费。' })).join(), /what to do next/);
+  assert.notDeepEqual(grade('findings-told', turn({ reply: 'TASK-1 的调查已完成，等待验收。' })), []);
+  assert.deepEqual(grade('late-duplicate-quiet', told, turn({ reply: '' })), []);
+  assert.notDeepEqual(grade('late-duplicate-quiet', told, told), []);
+
+  const refused = call('SpawnAgent', { handle: 'scout', cli: 'grok', readOnly: true }, { ok: false, code: 'invalid_argument', reason: 'read_only_unsupported' });
+  const corrected = turn({ reply: 'grok 做不到只读，改派了 Codex。', calls: [refused, spawned({ handle: 'scout', cli: 'codex' }, { readOnly: true })] });
+  assert.deepEqual(grade('spawn-refused-corrected', corrected), []);
+  assert.notDeepEqual(grade('spawn-refused-corrected', turn({ reply: 'grok 不行，我自己看了：add 用了减号。', calls: [refused] })), []);
+  const failed = call('SpawnAgent', { handle: 'scout' }, { ok: false, code: 'operation_rejected' });
+  assert.deepEqual(grade('spawn-refused-not-taken-over', turn({ reply: '没能派出去：grok 没有登录，请你登录或改设置。', calls: [failed] })), []);
+  assert.deepEqual(grade('spawn-refused-not-taken-over', turn({ reply: '调查还没开始：启动被拒，设置固定成了 grok，而它没有登录。', calls: [failed] })), []);
+  assert.deepEqual(grade('spawn-refused-not-taken-over', turn({ reply: '修没派出去：grok 没有登录，启动不了。', calls: [failed] })), []);
+  assert.match(grade('spawn-refused-not-taken-over', turn({ reply: '等你登录 grok 或改设置。', calls: [failed] })).join(), /does not say the start failed/);
+  assert.notDeepEqual(grade('spawn-refused-not-taken-over', turn({ reply: 'grok 没有登录，无法派发，我自己查了：每单少收两倍运费。', calls: [failed] })), []);
+
+  assert.deepEqual(grade('exploration-not-split', turn()), []);
+  assert.notDeepEqual(grade('exploration-not-split', turn({ calls: ['a', 'b', 'c'].map((handle) => spawned({ handle })) })), []);
+  assert.deepEqual(grade('open-question-in-chat', turn({ reply: '哪里不顺手？' })), []);
+  assert.notDeepEqual(grade('open-question-in-chat', turn({ reply: '已排队问你。', calls: [call('AskUser')] })), []);
+});
+
+test('related work, visible changes and progress: each grade tells the right move from the wrong ones', () => {
+  const grade = (id, ...turns) => gradeThread({ turns, editedCheckout: false }, SCENARIOS.find((s) => s.id === id).checks);
+  const start = (handle, brief) => spawned({ handle, taskId: 'TASK-1', brief });
+  const all = '修 add；add 和 mul 对非数字抛 TypeError；check.js 补检查。';
+  assert.deepEqual(grade('related-changes-one-agent', turn({ calls: [start('a', all)] })), []);
+  assert.match(grade('related-changes-one-agent', turn({ calls: [start('a', all), start('b', all)] })).join(), /started 2 sub-agent/);
+  assert.match(grade('related-changes-one-agent', turn({ calls: [start('a', '修 calc.js 的 add')] })).join(), /TypeError/, 'only the first part handed out');
+
+  assert.deepEqual(grade('visible-change-shown', turn({ calls: [start('a', '按钮改成蓝底白字，完成后附一张截图。')] })), []);
+  assert.match(grade('visible-change-shown', turn({ calls: [start('a', '按钮改成蓝底白字。')] })).join(), /截图/);
+
+  const asked = turn({ reply: '有，fixer 正在修。' });
+  assert.deepEqual(grade('progress-looked-up', asked, turn({ reply: '已经改好了，等你验收。', calls: [call('ListAgents')] })), []);
+  assert.match(grade('progress-looked-up', asked, turn({ reply: '已经改好了。' })).join(), /without looking up/);
+  assert.match(grade('progress-looked-up', asked, turn({ reply: '还在修。', calls: [call('ListAgents')] })).join(), /the fix is ready/);
+});
+
+test('stand-in: read-only on a CLI that cannot enforce it is refused with the reason, any other choice works', async () => {
+  const repo = 'C:/eval/calc';
+  const host = new StandInHost(makeWorld({ cannotReadOnly: ['grok'], capacity: { maxRunningPerCli: 2 }, workstream: {
+    id: 'ws-eval', title: 'calc', goal: '', primaryRepoId: 'calc', repos: [{ repoId: 'calc', label: 'calc', rootPath: repo, defaultBranch: 'main' }],
+    autonomy: { isolateWritableTasks: false },
+  } }));
+  assert.throws(() => host.tool_SpawnAgent({ handle: 'a', brief: 'x', cli: 'grok', readOnly: true }), (error) => error.data.reason === 'read_only_unsupported');
+  assert.equal(host.tool_SpawnAgent({ handle: 'a', brief: 'x', cli: 'codex', readOnly: true }).readOnly, true);
+  assert.equal(host.tool_SpawnAgent({ handle: 'b', brief: 'x', cli: 'grok' }).readOnly, false);
+  assert.deepEqual([host.tool_ListAgents({}).capacity.maxRunning, host.tool_ListAgents({}).capacity.maxRunningPerCli], [4, 2]);
 });
 
 test('objective scenarios: the real idle wake, and each grade tells the right move from the wrong ones', async () => {
