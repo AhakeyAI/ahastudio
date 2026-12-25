@@ -510,6 +510,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [trigger, setTriggerState] = useState<ComposerTrigger | null>(null);
   const activeTriggerRef = useRef<ComposerTrigger | null>(null);
   const dismissedTriggerRef = useRef<ComposerTrigger | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
   const [files, setFiles] = useState<CodexFileMatch[]>([]);
   const [fileSearching, setFileSearching] = useState(false);
   const [highlight, setHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
@@ -791,16 +792,22 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     });
   }, [props.running, catalog.models.length, catalog.reloadModels, toolbar]);
 
+  // Placed in the same commit as the text: a frame later, keys typed meanwhile would end up out of order.
+  useLayoutEffect(() => {
+    const caret = pendingCaretRef.current;
+    if (caret === null) return;
+    pendingCaretRef.current = null;
+    inputRef.current?.focus();
+    inputRef.current?.setSelectionRange(caret, caret);
+  });
+
   const replaceTrigger = (insertion: string) => {
     if (!trigger) return;
     const next = applyCompletion(draft, trigger, insertion);
     setDraft(next.text);
     resetTrigger(null);
     setHighlight({ itemId: null, searchKey: null });
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(next.caret, next.caret);
-    });
+    pendingCaretRef.current = next.caret;
   };
 
   const stripTrigger = (focusAfter = true) => {
@@ -809,12 +816,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     setDraft(next.text);
     resetTrigger(null);
     setHighlight({ itemId: null, searchKey: null });
-    if (focusAfter) {
-      requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.setSelectionRange(next.caret, next.caret);
-      });
-    }
+    if (focusAfter) pendingCaretRef.current = next.caret;
   };
 
   const choose = useCallback((item: ComposerSuggestion) => {

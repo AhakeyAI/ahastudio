@@ -160,8 +160,16 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await page.keyboard.type('@方案');
   await page.getByRole('option', { name: /方案对比/ }).waitFor();
   await shot(page, '05-mention');
+  // Late frames, as on a busy machine: text typed right after picking still lands behind the mention.
+  await page.evaluate(() => {
+    const frame = window.requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => window.setTimeout(() => frame.call(window, callback), 60);
+    window.restoreFrames = () => { window.requestAnimationFrame = frame; };
+  });
   await page.keyboard.press('Enter');
-  await page.keyboard.type(' 怎么样');
+  await page.keyboard.type(' 怎么样', { delay: 25 });
+  await page.evaluate(() => window.restoreFrames());
+  assert.match(await composer.inputValue(), /\)  怎么样$/, 'typed in order behind the mention');
   await page.keyboard.press('Enter');
   await waitFor('the mention names the widget', () => /widget:w[0-9a-f]{12}.*怎么样/.test(prompts().at(-1)));
   await page.getByText(/模拟输出 3/).first().waitFor({ timeout: 30_000 });
