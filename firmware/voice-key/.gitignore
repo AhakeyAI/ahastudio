@@ -1,0 +1,9 @@
+.deps/
+.test_button
+*.elf
+*.bin
+*.hex
+*.lst
+*.map
+generated_*.ld
+__pycache__/
