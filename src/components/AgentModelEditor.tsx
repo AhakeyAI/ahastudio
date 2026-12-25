@@ -5,6 +5,7 @@ import {
   readOnlyWarning, roleMeta, roleName, sameKind, settingFromDraft, sourceOptions, withCli,
   type AgentModelDraft, type AgentModelRow, type DraftSource, type ModelChoice, type ModelScope,
 } from '../lib/agent-model-settings';
+import { useAgentHarnesses } from '../hooks/useAgentHarnesses';
 import { useProviderModels } from '../hooks/useProviderModels';
 import { effortLabel } from '../lib/composer-tokens';
 import type { AgentDriverId, AgentHarness, AgentModelRole, AgentModelSetting, CustomTaskKind, CustomTaskKindId } from '../types';
@@ -77,7 +78,7 @@ export function AgentModelRows({ rows, kindRows, disabled, onEdit, onAddKind, ca
 }
 
 /** CLI, model and effort of one configuration; with `fallbackFor` it is optional and must be another CLI. */
-function ModelFields({
+export function ModelFields({
   role, value, fallbackFor, harnesses, disabled, onChange,
 }: {
   role: AgentModelRole;
@@ -223,27 +224,9 @@ export function AgentModelDialog({
   const deleteRef = useRef<HTMLDivElement>(null);
   // The dialog scrolls in a short window, and the text grows once the Workstreams are known.
   useEffect(() => { if (deleting) deleteRef.current?.scrollIntoView({ block: 'nearest' }); }, [deleting]);
-  const [harnesses, setHarnesses] = useState<AgentHarness[] | null>(null);
+  const { harnesses, error: harnessError } = useAgentHarnesses();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let live = true;
-    const load = window.vibeMeet?.agentSessions?.harnesses;
-    void (async () => {
-      try {
-        const res = load ? await load() : { ok: false as const, error: '当前环境不能读取 CLI 列表' };
-        if (!live) return;
-        setHarnesses(res.ok ? res.harnesses : []);
-        if (!res.ok) setError(res.error);
-      } catch (cause) {
-        if (!live) return;
-        setHarnesses([]);
-        setError(cause instanceof Error ? cause.message : String(cause));
-      }
-    })();
-    return () => { live = false; };
-  }, []);
 
   const allKinds = [
     ...kinds.map((kind) => kindDrafts.find((entry) => entry.id === kind.id) ?? kind),
@@ -332,7 +315,7 @@ export function AgentModelDialog({
 
   // A new kind starts empty; its fields and the disabled button say enough until something is typed.
   const untouched = isNewKind && !editedKind!.name && !editedKind!.description && ownProblem?.entry === role;
-  const message = error ?? (ownProblem && !untouched ? `${ownProblem.entry === role ? '' : `${roleTitle(ownProblem.entry)}：`}${ownProblem.text}` : null);
+  const message = error ?? harnessError ?? (ownProblem && !untouched ? `${ownProblem.entry === role ? '' : `${roleTitle(ownProblem.entry)}：`}${ownProblem.text}` : null);
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
       <DialogContent busy={saving} className="ams-dialog">

@@ -506,26 +506,17 @@ export async function typeInTerminal(page, command) {
 }
 
 /**
- * Opens a terminal through the real UI: the new-conversation dialog, the 「本地 Shell」 surface,
- * 「打开 Shell」. Click-only entry points (the keyboard shortcut is platform-dependent and dead
- * while a terminal has focus): the landing action on the landing page, otherwise the folder row's
- * own 「在 … 新建对话」 action in the sidebar. Waits for the xterm to render.
+ * Opens a terminal through the real UI: 「打开终端」 on the landing page, otherwise 「在此打开终端」
+ * in the selected folder row's menu. Waits for the xterm to render.
  */
 export async function openTerminalTab(page) {
-  const landingAction = page.getByRole('button', { name: /新建单 Agent 对话/ });
+  const landingAction = page.getByRole('button', { name: /^打开终端/ });
   if (await landingAction.isVisible().catch(() => false)) {
     await landingAction.click();
   } else {
-    const folderAction = page.getByRole('button', { name: /在 .+ 新建对话/ }).first();
-    if (!(await folderAction.isVisible().catch(() => false))) {
-      throw new Error('openTerminalTab: neither the landing action nor a folder 「新建对话」 row action is visible');
-    }
-    await folderAction.click();
+    await page.locator('.terminal-directory-row.is-selected').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '在此打开终端' }).click();
   }
-  const dialog = page.locator('.ncm');
-  await dialog.waitFor({ state: 'visible', timeout: 15_000 });
-  await dialog.getByRole('radio', { name: '本地 Shell' }).click();
-  await dialog.getByRole('button', { name: '打开 Shell' }).click();
   await page.locator('.xterm:visible').first().waitFor({ state: 'visible', timeout: 30_000 });
 }
 

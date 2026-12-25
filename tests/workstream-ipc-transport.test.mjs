@@ -259,6 +259,12 @@ test('IPC: the full transport surface acts as the person (AskUser, permissions, 
   assert.equal(created.ok, true);
   assert.equal(store.getActiveWorkstreamId(), created.workstream.id);
   assert.equal(created.workstream.repos[0].rootPath.toLowerCase(), repo.toLowerCase());
+  // The autonomy picked in the form is the ceiling, limited to what the CLI enforces (Codex has no accept-edits).
+  const ceiling = async (permission) => (await invoke('create', { title: 'x', goal: '', repoPaths: [repo], cliId: 'codex', permission })).workstream?.autonomy.memberCeiling;
+  assert.deepEqual((await ceiling({ permissionMode: 'full-access', readOnly: false })).permission, { permissionMode: 'full-access', readOnly: false });
+  assert.deepEqual((await ceiling({ permissionMode: 'accept-edits', readOnly: false })).permission, { permissionMode: 'ask', readOnly: false });
+  assert.equal(await ceiling({ permissionMode: 'root', readOnly: false }), undefined);
+  store.setActiveWorkstream(created.workstream.id);
 });
 
 // ---------------------------------------------------------------------------------------------

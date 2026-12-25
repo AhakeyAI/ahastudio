@@ -1,0 +1,150 @@
+// Golden path 7: starting work. 「新建对话」 opens the default agent at once and returns to a conversation still empty;
+// 「新建 Workstream」 picks a template, then its name, models and autonomy, which the Orchestrator starts with together with the playbook.
+
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { addFolderViaUi, dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
+import { installMockCodex } from './support/mock-codex.mjs';
+import { initProfile } from './support/profile.mjs';
+
+spec('07-start-work', 'one click starts a conversation; a template starts a Workstream', async (t, ctx) => {
+  const trace = installMockCodex(ctx);
+  const threads = () => trace().filter((one) => one.method === 'thread/start');
+  const prompts = () => trace().filter((one) => one.method === 'turn/start').map((one) => JSON.stringify(one.params.input));
+  const repo = join(ctx.root, 'demo-app');
+  mkdirSync(repo);
+  writeFileSync(join(repo, 'README.md'), '# demo\n');
+  await git(ctx, ['init', '-b', 'main'], repo);
+  await git(ctx, ['add', '.'], repo);
+  await git(ctx, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-m', 'init'], repo);
+  await initProfile(ctx.userData);
+
+  const app = await launchApp(ctx);
+  const page = app.page;
+  page.setDefaultTimeout(20_000);
+  const shot = async (name) => {
+    if (!process.env.AHA_E2E_SHOTS) return;
+    mkdirSync(process.env.AHA_E2E_SHOTS, { recursive: true });
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: join(process.env.AHA_E2E_SHOTS, `${name}.png`) });
+  };
+  await page.locator('.wl').waitFor({ state: 'visible', timeout: 30_000 });
+  const native = dialogs(app);
+  await native.nextOpenDialog({ filePaths: [repo] });
+  await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
+  await addFolderViaUi(page);
+  await page.locator('.terminal-directory-row.is-selected', { hasText: 'demo-app' }).waitFor();
+  await shot('01-landing');
+
+  // Its styles must not wait for the lazily loaded activity center.
+  assert.equal(await page.locator('.activity-entry').evaluate((node) => getComputedStyle(node).display), 'flex');
+
+  // One click, no dialog, keyboard already in the composer.
+  const sidebar = page.locator('.terminal-workspace-sidebar');
+  const newChat = sidebar.getByRole('button', { name: /^新建对话/ });
+  const composer = page.getByRole('textbox', { name: '消息', exact: true });
+  await newChat.click();
+  await composer.waitFor({ state: 'visible', timeout: 30_000 });
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  await waitFor('composer focused', () => composer.evaluate((node) => node.contains(document.activeElement)));
+  const rows = sidebar.locator('.terminal-directory-session.is-two-line');
+  await rows.filter({ hasText: '新对话' }).waitFor();
+  await shot('02-new-chat');
+  await newChat.click();
+  await page.waitForTimeout(1_000);
+  assert.equal(await rows.count(), 1, 'an empty conversation is reused');
+  await composer.click();
+  await composer.fill('整理登录流程');
+  await page.keyboard.press('Enter');
+  await page.getByText(/模拟输出 1/).first().waitFor({ timeout: 30_000 });
+  await rows.filter({ hasText: '整理登录流程' }).waitFor();
+  await rows.filter({ hasText: 'main' }).first().waitFor();
+  await newChat.click();
+  await waitFor('a second conversation once the first was used', async () => (await rows.count()) === 2);
+
+  // Template step: the role changes the cards, arrows move the pick.
+  await sidebar.getByRole('button', { name: '新建 Workstream' }).first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('radio', { name: /日常开发/ }).waitFor();
+  assert.equal(await dialog.getByRole('radio').count(), 5);
+  await shot('03-template-engineering');
+  for (const [label, first] of [['通用', /通用工作/], ['数据', /日常数据/], ['产品', /日常产品/], ['设计', /日常设计/], ['安全', /日常安全/]]) {
+    await dialog.getByRole('button', { name: /^角色：/ }).click();
+    await page.getByRole('menuitemradio', { name: label }).click();
+    await dialog.getByRole('radio', { name: first }).waitFor();
+    await shot(`04-template-${label}`);
+  }
+  await dialog.getByRole('radio', { name: /日常安全/ }).focus();
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await dialog.getByRole('radio', { name: /漏洞发现与修复/ }).getAttribute('aria-checked'), 'true');
+  await dialog.getByRole('button', { name: '继续' }).click();
+  const name = dialog.getByRole('textbox', { name: '名称' });
+  assert.equal(await name.inputValue(), '漏洞发现与修复');
+  assert.equal(await name.evaluate((node) => document.activeElement === node && node.selectionEnd - node.selectionStart), 7, 'the name is ready to be replaced');
+  await shot('05-setup');
+  await dialog.getByRole('button', { name: '返回' }).click();
+  assert.equal(await dialog.getByRole('radio', { name: /漏洞发现与修复/ }).getAttribute('aria-checked'), 'true');
+  await dialog.getByRole('button', { name: '继续' }).click();
+  await name.fill('上传接口安全检查');
+  assert.match(await dialog.getByRole('button', { name: /^仓库/ }).innerText(), /demo-app/);
+
+  // The coordinator's model carries over to the agents until they get their own.
+  const agentModel = dialog.getByRole('button', { name: /^子 Agent 模型/ });
+  await dialog.getByRole('button', { name: /^协调者模型/ }).click();
+  const models = page.getByRole('dialog', { name: '协调者模型' });
+  await models.getByRole('button', { name: '模型', exact: true }).click();
+  await page.getByRole('menuitemradio', { name: 'Mock Large' }).click();
+  await shot('06-model');
+  // Escape goes to the model menu while it is still closing, and would leave the popover open.
+  await page.getByRole('menu').waitFor({ state: 'detached' });
+  await page.keyboard.press('Escape');
+  await models.waitFor({ state: 'hidden' });
+  assert.ok(await agentModel.isDisabled());
+  assert.match(await agentModel.innerText(), /Mock Large/);
+  await dialog.getByRole('checkbox', { name: /相同的模型/ }).uncheck();
+  assert.match(await agentModel.innerText(), /由协调者决定/);
+  await dialog.getByRole('checkbox', { name: /相同的模型/ }).check();
+  await dialog.getByRole('button', { name: /^自主程度/ }).click();
+  await page.getByRole('menuitemradio', { name: /智能代审/ }).click();
+  await shot('07-setup-done');
+
+  const before = threads().length;
+  await dialog.getByRole('button', { name: '启动 Workstream' }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 60_000 });
+  const started = await waitFor('the Orchestrator started', () => threads()[before]);
+  assert.match(JSON.stringify(started), /漏洞发现与修复：工作方式/);
+  assert.match(JSON.stringify(started), /不对线上系统或第三方服务发起攻击/);
+  await sidebar.getByRole('region', { name: 'Workstreams' }).getByText('上传接口安全检查').waitFor();
+  await waitFor('composer focused', () => composer.evaluate((node) => node.contains(document.activeElement)));
+  const saved = await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    const id = snapshot.activeWorkstreamId;
+    return {
+      ceiling: snapshot.workstreams.find((one) => one.id === id).autonomy.memberCeiling.permission.permissionMode,
+      models: (await window.vibeMeet.workstream.agentModels({ workstreamId: id })).agentModels.override,
+    };
+  });
+  assert.equal(saved.ceiling, 'auto');
+  assert.equal(saved.models.coordinator.model, saved.models.task.model);
+  assert.equal(started.params.model, saved.models.coordinator.model, 'the Orchestrator was started on the picked model');
+  await composer.click();
+  await composer.fill('检查上传接口有没有漏洞');
+  await page.keyboard.press('Enter');
+  await waitFor('the first message reached the Orchestrator', () => prompts().some((text) => text.includes('检查上传接口有没有漏洞')));
+  await shot('08-workstream');
+
+  const docs = await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    const res = await window.vibeMeet.workstream.readDoc({ workstreamId: snapshot.activeWorkstreamId, path: 'setup-notes/playbook.md' });
+    return res.text;
+  });
+  assert.match(docs, /怎样算完成/);
+
+  // The other way in stays reachable with every tab open.
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByRole('option', { name: /打开终端/ }).waitFor();
+  await page.keyboard.press('Escape');
+  await quitApp(app);
+  await leakCheck(ctx);
+});

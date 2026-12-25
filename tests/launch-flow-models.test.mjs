@@ -1,6 +1,6 @@
 // Phase 1 launch flow (transpiled from src/lib directly): the launcher catalog cache and launch
 // preferences, driver-legal starting tiers, sidebar project order and internal Orchestrator folders,
-// workspace shortcut routing, spacebar mute gating, the new-conversation dialog model and tab dots.
+// workspace shortcut routing, spacebar mute gating, the new-conversation and Workstream template models and tab dots.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,8 @@ const dirs = await import(emit('project-directories'));
 const keys = await import(emit('workspace-shortcuts'));
 const space = await import(emit('spacebar-mute'));
 const ncm = await import(emit('new-conversation-model'));
+const templates = await import(emit('workstream-templates'));
+const setupModel = await import(emit('new-workstream-setup'));
 const tabStatus = await import(emit('session-tab-status'));
 
 const cli = (id, label = id) => ({ id, label, command: id, binaryPath: `C:/bin/${id}.exe` });
@@ -275,7 +277,7 @@ test('spacebar mute: only with the microphone on and never where space already a
   assert.equal(space.shouldHandleSpacebar(ev('a'), true, null), false);
 });
 
-test('new conversation: repo conflicts skip the default Workstream; title falls back to the primary repo', () => {
+test('new Workstream: repo conflicts skip the default Workstream', () => {
   const ws = (id, title, repos, extra = {}) => ({ id, title, isDefault: false, status: 'active', repos: repos.map((rootPath) => ({ rootPath })), ...extra });
   const all = [
     ws('def', '未分类', ['D:/app'], { isDefault: true }),
@@ -283,18 +285,74 @@ test('new conversation: repo conflicts skip the default Workstream; title falls 
     ws('w2', '旧项目', ['D:/app'], { status: 'archived' }),
   ];
   assert.deepEqual(ncm.repoConflicts(['D:/app', 'd:\\docs'], all).map((c) => [c.path, c.workstream.id]), [['d:\\docs', 'w1']]);
-  assert.equal(ncm.workstreamTitle('  ', ['D:/work/site/']), 'site');
-  assert.equal(ncm.workstreamTitle(' 重写 ', ['D:/site']), '重写');
-  assert.equal(ncm.workstreamTitle('', []), '');
   assert.deepEqual(ncm.uniqueFolders(['D:/a'], ['d:\\a', 'D:/b'], ['', 'D:/B']), ['D:/a', 'D:/b']);
-  assert.deepEqual(ncm.filterFolders(['D:/alpha', 'D:/beta'], 'ALP'), ['D:/alpha']);
-
-  assert.equal(ncm.resolveSessionSurface({ desktop: false, terminal: true }, 'desktop'), 'terminal');
-  assert.equal(ncm.resolveSessionSurface({ desktop: true, terminal: false }, 'terminal'), 'desktop');
-  assert.equal(ncm.resolveSessionSurface({ desktop: true, terminal: true }, 'terminal'), 'terminal');
-  assert.equal(ncm.resolveSessionSurface(null, 'shell'), 'shell');
-
   assert.deepEqual(ncm.quickJumpWorkstreams(all).map((w) => w.id), ['w1', 'def']);
+});
+
+test('new conversation: returns to an empty conversation of the same folder and agent, never to a used one', () => {
+  const session = (id, extra = {}) => ({ id, title: '', cwd: 'D:/app', provider: 'codex', status: 'idle', queued: [], ...extra });
+  const win = (id) => ({ id: `w-${id}`, type: 'agent-session', workerId: id });
+  const pick = (list, opts = {}) => ncm.reusableEmptyTab(list.map((s) => win(s.id)), list, { cwd: 'd:\\app', provider: 'codex', hasDraft: () => false, ...opts })?.id ?? null;
+  assert.equal(pick([session('a')]), 'w-a');
+  assert.equal(pick([session('a', { status: 'starting' })]), 'w-a');
+  for (const used of [
+    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' },
+    { handoff: { ptyId: 'p', at: 1 } }, { sessionRole: 'orchestrator' }, { cwd: 'D:/other' }, { provider: 'claude' },
+  ]) assert.equal(pick([session('a', used)]), null, JSON.stringify(used));
+  assert.equal(pick([session('a')], { hasDraft: () => true }), null);
+  assert.equal(pick([session('a')], { cwd: undefined }), null);
+  assert.equal(ncm.reusableEmptyTab([], [session('a')], { cwd: 'D:/app', provider: 'codex', hasDraft: () => false }), null, 'a closed tab is not reused');
+});
+
+test('Workstream templates: every role offers five, playbooks are complete and fit the setup-notes budget', () => {
+  const all = templates.WORKSTREAM_CATEGORIES.flatMap((category) => {
+    assert.equal(category.templates.length, 5, category.id);
+    assert.equal(category.templates.at(-1).title, '自定义');
+    return category.templates;
+  });
+  assert.equal(all.length, 30);
+  assert.equal(new Set(all.map((item) => item.id)).size, all.length, 'ids are unique');
+  for (const item of all) {
+    assert.ok(item.summary, item.id);
+    const text = templates.workstreamPlaybook(item);
+    if (item.title === '自定义') {
+      assert.equal(text, null);
+      continue;
+    }
+    for (const line of [...item.steps, ...item.rules, ...item.done]) assert.ok(text.includes(line), item.id);
+    assert.ok(item.steps.length >= 3 && item.rules.length && item.done.length, item.id);
+    assert.ok(Buffer.byteLength(text) <= templates.PLAYBOOK_MAX_BYTES, `${item.id}: ${Buffer.byteLength(text)} bytes`);
+  }
+});
+
+test('new Workstream name: the template, or the project for a blank one', () => {
+  const list = templates.workstreamCategory('engineering').templates;
+  assert.equal(templates.defaultWorkstreamName(list[0], 'site'), '日常开发');
+  assert.equal(templates.defaultWorkstreamName(list.at(-1), 'site'), 'site');
+  assert.equal(templates.defaultWorkstreamName(list.at(-1), null), '自定义');
+  assert.equal(templates.workstreamCategory('nope').id, templates.DEFAULT_CATEGORY_ID);
+});
+
+test('new Workstream models: one shared model unless agents have their own default; only differences are stored', () => {
+  const pick = (cliId, model = '', effort = null) => ({ cliId, model, effort });
+  const plain = setupModel.initialModelSetup({}, 'codex');
+  assert.deepEqual(plain, { coordinator: pick('codex'), sameForAgents: true, agent: pick(null) });
+  assert.deepEqual(setupModel.modelSetupChanges(plain, {}), [{ role: 'task', setting: { cliId: 'codex', model: null, effort: null, mode: 'fixed' } }]);
+  assert.deepEqual(setupModel.modelSetupChanges({ ...plain, sameForAgents: false }, {}), [], 'left to the coordinator, as without a setting');
+
+  const global = {
+    coordinator: { cliId: 'claude', model: 'opus', effort: 'high', mode: 'fixed' },
+    task: { cliId: 'codex', model: 'gpt', effort: null, mode: 'default', fallback: { cliId: 'claude', model: null, effort: null } },
+  };
+  const own = setupModel.initialModelSetup(global, 'claude');
+  assert.deepEqual(own, { coordinator: pick('claude', 'opus', 'high'), sameForAgents: false, agent: pick('codex', 'gpt') });
+  assert.deepEqual(setupModel.modelSetupChanges(own, global), [], 'inherited choices keep following the global settings');
+  assert.deepEqual(setupModel.initialModelSetup(global, 'codex').coordinator, pick('codex'), 'a model of another CLI never carries over');
+  assert.deepEqual(setupModel.modelSetupChanges({ coordinator: pick('claude', ' sonnet '), sameForAgents: false, agent: pick(null) }, global), [
+    { role: 'coordinator', setting: { cliId: 'claude', model: 'sonnet', effort: null, mode: 'fixed' } },
+    { role: 'task', setting: { cliId: null, model: null, effort: null, mode: 'default' } },
+  ]);
+  assert.equal(setupModel.initialModelSetup({ 'task:review': global.task }, 'codex').sameForAgents, false, 'a model set for one kind of work is not shadowed');
 });
 
 test('session tab dot: shows the real run state, nothing while idle', () => {

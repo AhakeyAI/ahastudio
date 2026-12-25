@@ -1,8 +1,10 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { useFolderBranches } from '../../hooks/useFolderBranches';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
-import { groupByRecency, isProjectCollapsed, readSidebarGrouping, writeSidebarGrouping, type SidebarGrouping } from '../../lib/sidebar-layout';
+import { groupByRecency, isProjectCollapsed, projectKey, readSidebarGrouping, writeSidebarGrouping, type SidebarGrouping } from '../../lib/sidebar-layout';
+import { DRIVER_LABELS } from '../../lib/session-capabilities';
 import type { StageWindow } from '../../lib/stage-window-store';
 import { filterLineageForFolder, type SidebarWindowLineageItem } from '../../lib/terminal-lineage';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
@@ -254,6 +256,15 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const recencyBuckets = grouping === 'time'
     ? groupByRecency(projectLineage, ({ win }) => (win.type === 'agent-session' ? sessionOf(win)?.createdAt : null), now)
     : [];
+  const branches = useFolderBranches(
+    grouping === 'time' ? projectLineage.flatMap(({ win }) => folderOf(win) ?? []) : [],
+  );
+  /** Second line of a time-grouped row: what kind of tab, then branch (or folder) it works in. */
+  const rowDetail = (win: StageWindow, folder: string | undefined) => {
+    const branch = folder ? branches.get(projectKey(folder)) : undefined;
+    const place = [visibleFolders.length > 1 || !branch ? folder && folderName(folder) : '', branch].filter(Boolean).join(' · ');
+    return win.type === 'agent-session' ? place : [windowKindLabel(win), place].filter(Boolean).join(' · ');
+  };
   const listTools = (
     <span className="terminal-directory-heading-tools">
       <DropdownMenu>
@@ -289,6 +300,9 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     const directSession = isSession ? sessionOf(win) : undefined;
     const folder = twoLine ? folderOf(win) : undefined;
     const age = twoLine && directSession ? formatRelativeTime(directSession.createdAt, now) : '';
+    // The tab keeps its launch name until renamed; the conversation's own title says what it is about.
+    const launchName = directSession ? `${DRIVER_LABELS[directSession.provider]} 会话` : null;
+    const title = directSession && win.title === launchName ? directSession.title || '新对话' : win.title;
     const status = (() => {
       if (isSession) {
         if (directSession && (directSession.status === 'running' || directSession.status === 'starting')) return <small className="is-agent">运行中</small>;
@@ -321,21 +335,21 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
         className={`terminal-directory-session ${twoLine ? 'is-two-line' : ''} ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
         style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
         onClick={() => onSelectTab(win.id)}
-        title={(isSession ? undefined : state.error) ?? win.title}
+        title={(isSession ? undefined : state.error) ?? [title, directSession && DRIVER_LABELS[directSession.provider], folder].filter(Boolean).join('\n')}
       >
         {depth > 0 && (
           <span className="terminal-lineage-connector" aria-hidden="true">
             └
           </span>
         )}
-        {isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />}
+        {!twoLine && (isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />)}
         {twoLine ? (
           <span className="sidebar-session-text">
-            <span className="sidebar-session-title">{win.title}</span>
-            {folder && <span className="sidebar-session-sub">{folderName(folder)}</span>}
+            <span className="sidebar-session-title">{title}</span>
+            <span className="sidebar-session-sub">{rowDetail(win, folder)}</span>
           </span>
         ) : (
-          <span>{win.title}</span>
+          <span>{title}</span>
         )}
         {status}
       </button>
@@ -349,7 +363,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
             {row}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`}>
+                <button type="button" className="terminal-session-more" aria-label={`${title} 的更多操作`}>
                   <MoreHorizontal size={14} aria-hidden="true" />
                 </button>
               </DropdownMenuTrigger>
@@ -384,7 +398,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
       <div className="sidebar-quick">
         <button type="button" className="sidebar-quick-item" onClick={onNewConversation}>
           <Plus size={15} aria-hidden="true" />
-          <span>新建会话</span>
+          <span>新建对话</span>
           <ShortcutChip keys={['Mod', 'N']} />
         </button>
         {activity && <ActivityEntry {...activity} />}

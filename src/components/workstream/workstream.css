@@ -37,6 +37,8 @@
 .ws-list-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; margin: 14px 2px 2px 9px; color: var(--workspace-muted, var(--ws-muted)); font-size: var(--fs-meta); }
 .ws-list-add { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--workspace-muted, var(--ws-muted)); cursor: pointer; flex: none; }
 .ws-list-add:hover:not(:disabled) { background: var(--workspace-hover, var(--bg-hover)); color: var(--workspace-ink-strong, var(--ink-strong)); }
+.ws-list-add[data-on] { color: var(--accent-text); }
+.ws-list-tools { display: inline-flex; align-items: center; gap: 1px; }
 .ws-list-add:disabled { opacity: 0.4; cursor: default; }
 .ws-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px 0 9px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--workspace-ink, var(--ws-ink)); font: inherit; font-size: var(--fs-dense); text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
 .ws-row:hover:not(:disabled) { background: var(--workspace-hover-subtle, var(--bg-hover-subtle)); }

@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, ListFilter, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
@@ -22,6 +22,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../ui';
@@ -111,7 +113,7 @@ export function WorkstreamSidebarSwitcher({
   query = '',
 }: {
   onOpenOrchestrator: (sessionId: string, cwd: string, cliId?: string, workstreamId?: string) => void;
-  /** Opens the new-conversation dialog on its Workstream tab. */
+  /** Opens the Workstream template dialog. */
   onCreateWorkstream: () => void;
   onNotify?: (message: string) => void;
   /** Session shown by the active tab, to mark its Workstream row as current. */
@@ -123,11 +125,13 @@ export function WorkstreamSidebarSwitcher({
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const [busyId, setBusyId] = useState<string | null>(null);
   const now = useSharedNow(AGE_TICK_MS) || Date.now();
+  const [filter, setFilter] = useState<'all' | 'attention' | 'live'>('all');
   const [archivedOpen, setArchivedOpen] = useState(readArchivedOpen);
 
   const snapshot = state.snapshot;
   if (!state.available || !snapshot) return null;
-  const rows = sidebarWorkstreamRows(snapshot, sessions, { query, activeSessionId, now });
+  const rows = sidebarWorkstreamRows(snapshot, sessions, { query, activeSessionId, now })
+    .filter((row) => filter === 'all' || (filter === 'attention' ? row.attention > 0 : row.live));
   const archived = archivedWorkstreamRows(snapshot.workstreams, { query, now });
   const total = snapshot.workstreams.filter((ws) => ws.status !== 'archived').length;
   const notify = (message: string) => onNotify?.(message);
@@ -178,6 +182,21 @@ export function WorkstreamSidebarSwitcher({
     <section className="ws-ui ws-list" aria-label="Workstreams">
       <div className="ws-list-heading">
         <span>Workstreams</span>
+        <span className="ws-list-tools">
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" className="ws-list-add" data-on={filter !== 'all' || undefined} aria-label="筛选 Workstream" title="筛选 Workstream">
+              <ListFilter size={14} aria-hidden="true" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuRadioGroup value={filter} onValueChange={(value) => setFilter(value as typeof filter)}>
+              <DropdownMenuRadioItem value="all">全部</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="attention">等我处理</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="live">正在运行</DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <button
           type="button"
           className="ws-list-add"
@@ -188,6 +207,7 @@ export function WorkstreamSidebarSwitcher({
         >
           <Plus size={15} aria-hidden="true" />
         </button>
+        </span>
       </div>
       {rows.map((row) => {
         const ws = snapshot.workstreams.find((item) => item.id === row.id);
@@ -234,6 +254,11 @@ export function WorkstreamSidebarSwitcher({
           </ContextMenu>
         );
       })}
+      {total > 0 && rows.length === 0 && (
+        <button type="button" className="ws-row is-empty" onClick={() => setFilter('all')}>
+          <span className="ws-row-title">没有符合的，显示全部</span>
+        </button>
+      )}
       {total === 0 && (
         <button type="button" className="ws-row is-empty" disabled={snapshot.readOnly} onClick={onCreateWorkstream}>
           <Plus size={14} aria-hidden="true" />

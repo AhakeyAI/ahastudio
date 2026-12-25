@@ -3,6 +3,7 @@ import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import type { ActivityBadge } from '../../lib/activity-center-model';
 import { formatShortcut } from '../ui';
 import { TipButton } from '../workspace/TipButton';
+import './activity-entry.css';
 
 export interface ActivityEntryProps {
   open: boolean;

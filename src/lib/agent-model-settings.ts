@@ -173,7 +173,7 @@ export function draftProblem(role: AgentModelRole, draft: AgentModelDraft, harne
   return problem && `备用配置：${problem}`;
 }
 
-function choiceProblem(role: AgentModelRole, choice: ModelChoice, harnesses: readonly AgentHarness[]): string | null {
+export function choiceProblem(role: AgentModelRole, choice: ModelChoice, harnesses: readonly AgentHarness[]): string | null {
   const harness = harnesses.find((entry) => entry.id === choice.cliId);
   if (!harness) return choice.cliId ? `${cliLabel(choice.cliId)} 不在可用的 CLI 列表里。` : '请选择一个 CLI。';
   const problem = harnessProblem(harness, role);

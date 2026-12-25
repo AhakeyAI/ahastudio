@@ -333,7 +333,7 @@ try {
       'ActivityCenter-',
       'QuickStartView-',
       'QuickJumpPalette-',
-      'NewConversationModal-',
+      'NewWorkstreamModal-',
       'ProfileSearchDialog-',
       'SessionHistoryPanel-',
       'StageAgentView-',

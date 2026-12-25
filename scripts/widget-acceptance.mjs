@@ -49,11 +49,9 @@ try {
   await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await addFolderViaUi(page);
   await page.locator('.terminal-directory-row.is-selected', { hasText: 'repo' }).waitFor();
-  await page.keyboard.press('ControlOrMeta+n');
-  const modal = page.locator('.ncm');
-  await modal.getByRole('tab', { name: '单 Agent 对话' }).click();
-  await modal.getByRole('option', { name: cli === 'claude' ? /Claude/ : /Codex/ }).first().click({ timeout: 60_000 });
-  await modal.getByRole('button', { name: /^(打开|创建|开始|新建)/ }).last().click();
+  await page.locator('.terminal-directory-row.is-selected').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '选择 Agent 对话' }).hover();
+  await page.getByRole('menuitem', { name: cli === 'claude' ? /Claude/ : /Codex/ }).last().click({ timeout: 60_000 });
   const composer = page.getByRole('textbox', { name: '消息', exact: true });
   await composer.waitFor({ state: 'visible', timeout: 90_000 });
 
