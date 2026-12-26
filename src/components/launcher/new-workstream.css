@@ -92,6 +92,11 @@
 .nws-name-field input:hover:not(:disabled) { border-color: var(--border-subtle); }
 
 .nws-section { margin: 0 0 8px; color: var(--ink-strong); font-size: var(--fs-dense); font-weight: 500; }
+.nws-section small { margin-left: 8px; color: var(--ink-muted); font-size: var(--fs-meta); font-weight: 400; }
+.nws-brief { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; }
+.nws-brief > .nws-section { margin: 0; }
+.nws-brief > .nws-error { margin: 0; }
+.nws-answer { height: auto; min-height: 34px; max-height: 140px; padding: 6px 10px; line-height: 20px; resize: none; field-sizing: content; }
 .nws-where { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .nws-advanced { display: inline-flex; align-self: flex-start; align-items: center; gap: 6px; margin: 20px 0 10px; border-radius: var(--radius-xs); color: var(--ink-muted); font-size: var(--fs-dense); }
 .nws-advanced:hover { color: var(--ink-strong); }
@@ -142,7 +147,8 @@ button.nws-select:hover:not(:disabled) { border-color: var(--border-strong); }
 .nws-note { background: var(--status-warning-soft); color: var(--status-warning-ink); }
 .nws-error { background: var(--status-danger-soft); color: var(--status-danger-ink); }
 
-.nws-foot { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 10px; margin-top: auto; padding-top: 18px; }
+/* Stays in view while a long form scrolls; the negative offsets cover the padding of .nws-main. */
+.nws-foot { position: sticky; z-index: 1; bottom: -24px; display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 10px; margin: auto 0 -24px; padding: 18px 0 24px; background: var(--bg-popover); }
 
 .nws-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 

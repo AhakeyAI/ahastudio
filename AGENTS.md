@@ -281,8 +281,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
   (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy (`permission` of `workstream:create`).
   The models and the playbook (`setup-notes/playbook.md`) are saved before the Orchestrator starts, which reads both only at launch; all
-  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`.
-  Tests: `tests/launch-flow-models.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
+  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`, the person's answers on top of it under `ANSWERS_MAX_BYTES`.
+  A template may ask `questions` (optional; answers go into the playbook, the first is also `Workstream.goal` and never starts an objective) and name a
+  `skill` (`workstream:skill-status`, `electron/local-tools/cli-skills.ts`: only the person's Codex / Claude folders; a hint in the playbook, never
+  enforced or installed). Raise a template's `version` when its playbook changes; its id and version are kept in `state_documents`, domain `workstream-template:<workstreamId>`.
+  Tests: `tests/launch-flow-models.test.mjs`, `tests/workstream-template-origin.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,
