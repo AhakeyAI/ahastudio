@@ -19,6 +19,60 @@ import { CollaborationState } from '../dist-electron/collaboration/state.js';
 import { registerPrivateRepositoryIpc } from '../dist-electron/ipc/collaboration.js';
 import { runGitCommand } from '../dist-electron/git/git-exec.js';
 
+for (const [action, status, code, rejection] of [
+  ['peer.signal', 403, 'STREAM_FORBIDDEN', null],
+  ['stream.unsubscribe', 403, 'STREAM_FORBIDDEN', 'identity-rejected'],
+  ['peer.signal', 401, 'STREAM_FORBIDDEN', 'identity-rejected'],
+  ['peer.signal', 403, undefined, 'identity-rejected'],
+  ['peer.signal', 403, 'OTHER_FORBIDDEN', 'identity-rejected'],
+  ['peer.signal', 400, 'AUTH_INVALID', 'identity-rejected'],
+  ['peer.signal', 426, 'STREAM_FORBIDDEN', 'upgrade-required'],
+]) test(`${action} HTTP ${status} ${code} -> ${rejection ?? 'peer only'}`, { timeout: 8000 }, async t => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(wss, 'listening');
+  wss.on('connection', socket => socket.send(JSON.stringify({ protocol: 2, type: 'ready', generation: 1 })));
+  const ready = Promise.withResolvers();
+  const rejected = [];
+  const connection = new HubConnection({
+    url: 'http://127.0.0.1:' + wss.address().port, token: 'fixture', deviceId: 'B',
+    async fetch(_url, { body }) {
+      const { toDeviceId } = JSON.parse(body).payload;
+      return toDeviceId === 'C' ? Response.json({ ok: true }) : Response.json({ detail: { code } }, { status });
+    },
+    async onReady() {},
+    async onChanged() {},
+    onStatus(online, _generation, reason) {
+      if (online) ready.resolve();
+      if (reason) rejected.push(reason);
+    },
+  });
+  t.after(async () => {
+    connection.stop();
+    for (const socket of wss.clients) socket.terminate();
+    await new Promise(resolve => wss.close(resolve));
+  });
+  connection.start();
+  await ready.promise;
+  const link = connection.connectedLink;
+  const signal = toDeviceId => ({ protocol: 2, requestId: 'signal-' + toDeviceId, action: 'peer.signal',
+    payload: { sessionId: 'link-' + 'a'.repeat(32), toDeviceId, providerId: 'fixture', signal: 'YQ==' } });
+  const command = action === 'peer.signal' ? signal('A') :
+    { protocol: 2, requestId: 'unsubscribe', action, payload: { subscriptionId: 'a'.repeat(32) } };
+  await assert.rejects(connection.command(command), error =>
+    error instanceof HubHttpError && error.status === status && error.code === code);
+  assert.deepEqual(rejected, rejection ? [rejection] : []);
+  assert.equal(link.signal.aborted, Boolean(rejection));
+  assert.equal(connection.connectedLink, rejection ? undefined : link);
+  if (!rejection) {
+    assert.deepEqual(await connection.command(signal('C')), { ok: true });
+    const revoked = once(link.signal, 'abort');
+    for (const socket of wss.clients) socket.close(4401);
+    await revoked;
+    assert.deepEqual(rejected, ['identity-rejected']);
+    assert.equal(connection.connectedLink, undefined);
+  }
+});
+
 for (const route of ['peer.signal', 'mailbox/ack', 'bundleChunk']) test(route + ' generation conflict discards the stale station', { timeout: 8000 }, async t => {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(wss, 'listening');

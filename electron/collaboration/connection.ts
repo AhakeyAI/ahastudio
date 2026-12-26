@@ -176,7 +176,7 @@ export class HubConnection {
   command(command: HubCommand, link: HubLink | undefined = this.link, signal?: AbortSignal): Promise<unknown> {
     assertHubCommand(command);
     if (!link) return Promise.reject(new Error('Hub 尚未连接'));
-    return this.request(link, 'commands', command, signal);
+    return this.request(link, 'commands', command, signal, command.action);
   }
 
   async snapshot(link: HubLink) {
@@ -268,7 +268,7 @@ export class HubConnection {
     return this.relay.acquire(streamId);
   }
 
-  private async request(link: HubLink, route: string, body?: unknown, signal?: AbortSignal) {
+  private async request(link: HubLink, route: string, body?: unknown, signal?: AbortSignal, action?: HubCommand['action']) {
     if (!link.current()) throw new Error('Hub 连接代次已变化');
     try {
       const value = await hubRequest(this.options.url, `${API}/${route}`, this.options.fetch, {
@@ -278,13 +278,15 @@ export class HubConnection {
       if (!link.current()) throw new Error('Hub 连接代次已变化');
       return value;
     } catch (error) {
-      if (error instanceof HubHttpError) this.recoverStationRequest(link, error);
+      if (error instanceof HubHttpError) this.recoverStationRequest(link, error, action);
       throw error;
     }
   }
 
-  private recoverStationRequest(link: HubLink, error: HubHttpError) {
+  private recoverStationRequest(link: HubLink, error: HubHttpError, action?: HubCommand['action']) {
     if (this.link !== link || !link.current()) return;
+    // A peer may have gone offline before its presence update arrived. The caller handles this refusal.
+    if (action === 'peer.signal' && error.status === 403 && error.code === 'STREAM_FORBIDDEN') return;
     if ([401, 403, 426].includes(error.status) || error.code === 'AUTH_INVALID') {
       this.stop(error.status === 426 ? 'upgrade-required' : 'identity-rejected');
     }
