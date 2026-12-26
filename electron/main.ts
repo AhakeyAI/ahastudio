@@ -1,5 +1,7 @@
 import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
+import { WorkstreamDeliveries } from './workstream/workstream-deliveries.js';
+import { PersonTrust, installPersonTrust } from './shared/person-trust.js';
 import { randomUUID } from 'node:crypto';
 import { LiveCommandOutputs } from './orchestration/worker-timeline.js';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -765,15 +767,20 @@ async function startApp() {
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
 
-  const setup = new WorktreeSetup(db, async (message, detail, action) => {
+  const setup = new WorktreeSetup(db, async (message, detail, action, { always, signal }) => {
+    // Interrupted spawns resume before the window is up; refusing them there would retire the agent.
+    for (let waited = 0; !ipcCtx.liveWindow() && waited < 60_000 && !signal.aborted; waited += 250) await new Promise((resolve) => setTimeout(resolve, 250));
     const win = ipcCtx.liveWindow();
-    if (!win) return false;
+    if (!win || signal.aborted) return false;
     const answer = await dialog.showMessageBox(win, {
-      type: 'warning', message, detail, buttons: ['取消', action], defaultId: 0, cancelId: 0,
+      type: 'warning', message, detail, buttons: ['取消', action, ...(always ? [always] : [])], defaultId: 0, cancelId: 0, signal,
     });
-    return answer.response === 1;
+    return answer.response === 2 ? 'always' : answer.response === 1;
   });
   installWorktreeSetup(setup);
+  const trust = new PersonTrust(db);
+  await trust.load();
+  installPersonTrust(trust);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
   resetPtyWatches = shellPtyCtrl.resetWatches;
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
@@ -974,10 +981,13 @@ async function startApp() {
   });
   await agentModels.load();
   const objectives = new WorkstreamObjectives(db);
+  const deliveries = new WorkstreamDeliveries(db);
+  await deliveries.load();
   await objectives.load();
   const workstreamService = new WorkstreamService({
     agentModels,
     objectives,
+    deliveries,
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,

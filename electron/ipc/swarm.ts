@@ -6,6 +6,7 @@ import { buildSwarmSnapshot, listSwarmSummaries } from '../swarm/swarm-view.js';
 import type { IpcContext } from './context.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { GIT_APPROVAL_DECISIONS, GIT_APPROVAL_ID } from '../agent-runtime/git-delivery-approvals.js';
+import { GIT_PUSH_APPROVALS } from '../agent-runtime/git-delivery-policy.js';
 
 const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
@@ -18,12 +19,12 @@ const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set([
 ]);
 /** An ASK approval id (`gap_` + 16 hex), shared with the Workstream channel. */
 export const gitApprovalId = z.string().regex(GIT_APPROVAL_ID);
-const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
+export const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
 const gitNames = z.array(z.string().trim().min(1).max(256)).max(32);
 /** The person's D7.1 delivery settings (agents never reach this channel). */
 export const gitDeliveryConfigSchema = z.object({
   ceiling: gitCeiling.optional(), allowedRepos: gitNames.optional(), allowedRemotes: gitNames.optional(),
-  allowedTargetBranches: gitNames.optional(), protectedBranches: gitNames.optional(),
+  allowedTargetBranches: gitNames.optional(), protectedBranches: gitNames.optional(), pushApproval: z.enum(GIT_PUSH_APPROVALS).optional(),
 }).strict();
 
 export interface SwarmIpcHost {

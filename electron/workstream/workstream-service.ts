@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
+import type { WorkstreamDeliveries } from './workstream-deliveries.js';
+import { personTrust, workstreamCommandScope } from '../shared/person-trust.js';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
@@ -165,6 +167,8 @@ export interface WorkstreamServiceDeps {
   gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
   /** Person terminals open in a directory (cleanup keeps such worktrees). */
   terminalsAt?: (path: string) => boolean;
+  /** Merges into target branches the person made; in memory without it. */
+  deliveries?: WorkstreamDeliveries;
   now?: () => number;
 }
 
@@ -316,6 +320,8 @@ function describeStall(agent: WorkstreamAgent, ageMs: number, info?: AgentStallI
   switch (info?.phase) {
     case 'delivering':
       return `[stalled] ${who} 的消息投递（启动进程 / 开启回合）已持续 ${minutes} 分钟仍未完成，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+    case 'preparing':
+      return `[stalled] ${who} 的独立 worktree 已准备 ${minutes} 分钟仍未完成。常见原因是初始化命令还在运行，或者应用窗口里的初始化确认框没有人回答。请在主对话里提醒人查看，其余工作照常推进。`;
     case 'queued':
       return `[stalled] ${who} 有 ${agent.pendingMessageCount} 条消息已排队 ${minutes} 分钟，但上次投递失败（${excerpt(agent.lastError ?? '未知原因', 300)}）且自动重试已用完，宿主不会再自己投递。再次 SendMessage 会连同排队消息一起重新投递；CLI 持续失败可 HandoffAgent 换一个。`;
     case 'approval':
@@ -325,12 +331,23 @@ function describeStall(agent: WorkstreamAgent, ageMs: number, info?: AgentStallI
   }
 }
 
+/** One decision of the whole Workstream that waits for the person. */
+export interface WorkstreamAttention {
+  kind: 'objective-draft' | 'objective-review' | 'objective-paused' | 'plan' | 'deliver';
+  /** Changes with what is asked, so a new request is never hidden by an old answer. */
+  id: string;
+  text: string;
+  note: string | null;
+  at: string;
+  swarmId?: string;
+}
+
 export function workstreamAgentView(agent: WorkstreamAgent, pendingPermissions: PendingPermissionRequest[] = []): Record<string, unknown> {
   const { outcomeInspection, ...rest } = agent;
   return {
     ...rest,
     hasOutcomeInspection: Boolean(outcomeInspection),
-    pendingPermissions: pendingPermissions.map((p) => ({ id: p.id, summary: p.summary, reason: p.reason, at: p.at })),
+    pendingPermissions: pendingPermissions.map((p) => ({ id: p.id, summary: p.summary, reason: p.reason, at: p.at, ...(p.rememberable ? { rememberable: true } : {}) })),
   };
 }
 
@@ -528,6 +545,7 @@ export class WorkstreamService {
       ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
       notifyAgent: (workstreamId, agentId, text) => this.deliverGitApprovalNotice(workstreamId, agentId, text),
+      notifyOrchestrator: (workstreamId, text) => this.notifyOrchestrator(workstreamId, { priority: 'P0', kind: 'agent-message', text }),
       approvalsChanged: (workstreamId) => {
         const swarm = this.bridge?.swarm;
         const ws = this.store.getWorkstream(workstreamId);
@@ -535,7 +553,7 @@ export class WorkstreamService {
         for (const swarmId of this.ownedSwarmIds(ws)) swarm.changed(swarmId, 'swarm:git-approval');
       },
       now: () => new Date(now()).toISOString(),
-    });
+    }, deps.deliveries);
     this.bridge = new WorkstreamSwarmBridge({
       gitIssueSink: (workstreamId) => this.git.issueSink(workstreamId),
       gitApprovals: () => this.git.approvals,
@@ -684,6 +702,10 @@ export class WorkstreamService {
           && !this.wakeQueue.isInFlight(id) && this.wakeQueue.pending(id).length === 0
           && !this.runner.admission.cooldown(this.orchestratorCli(id));
       },
+      resumeByDefault: (id) => {
+        const ws = store.getWorkstream(id);
+        return Boolean(ws) && resolveAgentTier(ws!.autonomy, { readOnly: false }) === 'autonomous';
+      },
       orchestratorInterrupted: async (id) => {
         const sessions = this.deps.orchestratorMaintenance?.();
         const sessionId = sessions?.sessionFor(id);
@@ -723,6 +745,45 @@ export class WorkstreamService {
   private objectiveWorkingAgents(workstreamId: string): WorkstreamAgent[] {
     return this.store.listAgents(workstreamId).filter((agent) => agent.role !== 'orchestrator' && (this.runner.isRunning(agent.id)
       || (!agent.lastOutcomeUnknown && !this.isPausedByPerson(agent) && (agent.status !== 'idle' || this.runner.queuedMessages(agent.id) > 0))));
+  }
+
+  /** Decisions of the whole Workstream that wait for the person, beyond permission requests, asks and unknown outcomes. */
+  attention(workstreamId: string): WorkstreamAttention[] {
+    const ws = this.store.getWorkstream(workstreamId);
+    if (!ws || ws.status === 'archived') return [];
+    const items: WorkstreamAttention[] = [];
+    const view = this.objectives?.view(workstreamId);
+    const objective = view?.objective ?? null;
+    if (view && objective) {
+      const kind = objective.status === 'draft' ? 'objective-draft' : objective.status === 'proposed' ? 'objective-review'
+        : objective.status === 'paused' && objective.pauseReason !== 'person' ? 'objective-paused' : null;
+      if (kind) items.push({ kind, id: `${kind}:${objective.stoppedAt ?? objective.updatedAt}`, text: view.goal, note: objective.note, at: new Date(objective.stoppedAt ?? objective.updatedAt).toISOString() });
+    }
+    for (const swarmId of this.ownedSwarmIds(ws)) {
+      const session = this.bridge?.swarm?.store.getSession(swarmId);
+      if (session?.phase === 'scoping' && session.plan && !session.plan.approvedAt) {
+        items.push({ kind: 'plan', id: `plan:${swarmId}:${session.plan.proposedAt}`, text: session.title, note: session.plan.summary ?? null, at: session.plan.proposedAt, swarmId });
+      }
+    }
+    const settled = !objective || objective.status === 'achieved';
+    const sessionId = this.deps.orchestratorMaintenance?.()?.sessionFor(workstreamId);
+    if (settled && this.git.readyToDeliver(ws) && this.objectiveWorkingAgents(workstreamId).length === 0
+      && !(sessionId && this.deps.isOrchestratorBusy?.(workstreamId, sessionId))) {
+      const record = ws.gitIntegration!;
+      items.push({ kind: 'deliver', id: `deliver:${record.headOid}`, text: ws.title, note: null, at: record.updatedAt });
+    }
+    return items;
+  }
+
+  /** The person turns the sub-agents' network on or off (IPC only), for an Orchestrator CLI without its own switch. */
+  setNetwork(workstreamId: string, network: boolean): void {
+    const ws = this.requireWorkstream(workstreamId);
+    this.assertNotArchived(ws);
+    const memberCeiling = { ...ws.autonomy.memberCeiling, network };
+    this.store.updateWorkstream(workstreamId, { autonomy: { memberCeiling } });
+    for (const swarmId of this.ownedSwarmIds(ws)) {
+      if (this.bridge?.swarm?.store.getSession(swarmId)?.phase !== 'completed') this.bridge?.swarm?.setMemberCeiling(swarmId, memberCeiling);
+    }
   }
 
   private requireObjectives(workstreamId: string): WorkstreamObjectiveLoop {
@@ -1251,7 +1312,7 @@ export class WorkstreamService {
    * and tells the Orchestrator. A worktree that could not be recorded is removed again.
    */
   private prepareWorkspace(workstreamId: string, agentId: string, input: WorktreeFactoryInput): void {
-    this.runner.trackWorkspacePreparation(agentId, (async () => {
+    this.runner.trackWorkspacePreparation(agentId, workstreamId, (async () => {
       let placed: PreparedWorktree;
       try {
         placed = await this.runner.createAgentWorktree(input);
@@ -1312,7 +1373,7 @@ export class WorkstreamService {
         const repo = ws.repos.find((r) => r.repoId === agent.repoId);
         resumed += 1;
         if (!repo) {
-          this.runner.trackWorkspacePreparation(agent.id, this.workspaceFailed(ws.id, agent.id, new Error('仓库已解绑')));
+          this.runner.trackWorkspacePreparation(agent.id, ws.id, this.workspaceFailed(ws.id, agent.id, new Error('仓库已解绑')));
           continue;
         }
         this.prepareWorkspace(ws.id, agent.id, { repoRootPath: repo.rootPath, handle: agent.handle, taskId: agent.taskId });
@@ -2076,6 +2137,22 @@ export class WorkstreamService {
     const result = swarm.respondGrantRequest(member.swarmId, member.id, requestId, allow, reason);
     this.bridge.sync(member.swarmId);
     return result;
+  }
+
+  /** The person allows this exact command for the whole Workstream (IPC only), then this request. */
+  async rememberAgentCommand(workstreamId: string, agentId: string, requestId: string): Promise<void> {
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    if (requestId.startsWith('g')) {
+      const memberId = this.store.getAgent(workstreamId, agentId)?.swarmMemberId;
+      if (!memberId || !this.bridge.swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+      await this.bridge.swarm.trustHeldCommand(memberId, requestId);
+      return;
+    }
+    const found = this.runner.findPermissionRequest(requestId);
+    if (!found?.pending || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) {
+      throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    }
+    await this.runner.trustHeldCommand(requestId);
   }
 
   denyAgentPermission(workstreamId: string, agentId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {
@@ -3294,6 +3371,8 @@ export class WorkstreamService {
     }
     this.deps.timelineHistory?.confirmDetach(ws.id);
     await this.deps.agentModels?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] model settings of a deleted Workstream were kept:', error));
+    await this.git.deliveries.forget(ws.id).catch((error: unknown) => console.warn('[workstream] deliveries of a deleted Workstream were kept:', error));
+    await personTrust.clear(workstreamCommandScope(ws.id)).catch((error: unknown) => console.warn('[workstream] trusted commands of a deleted Workstream were kept:', error));
     await this.objectives?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] the objective of a deleted Workstream was kept:', error));
     for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);

@@ -632,6 +632,7 @@ function WorkstreamFusedPanel({
           <WorkstreamSettingsTab
             key={activeWorkstream.id}
             workstreamId={activeWorkstream.id}
+            network={activeWorkstream.autonomy.memberCeiling.network}
             locked={readOnly || activeWorkstream.status === 'archived'}
             onNotify={onNotify}
           />

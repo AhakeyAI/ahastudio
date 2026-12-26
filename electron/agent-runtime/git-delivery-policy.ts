@@ -17,6 +17,14 @@ export const LEGACY_GIT_DELIVERY_CEILING: GitDeliveryCeiling = 'keep-changes';
 /** Ceiling a newly created project starts with. */
 export const NEW_PROJECT_GIT_DELIVERY_CEILING: GitDeliveryCeiling = 'local-commit';
 
+/**
+ * Which managed pushes ask the person first. `sub-agents` (records without the field): those of agents
+ * whose CLI's isolation is unverified. `always`: also the coordinator's. `never`: the person lets pushes
+ * to `allowedRemotes` go ahead.
+ */
+export const GIT_PUSH_APPROVALS = ['sub-agents', 'always', 'never'] as const;
+export type GitPushApproval = typeof GIT_PUSH_APPROVALS[number];
+
 export function isGitDeliveryCeiling(value: unknown): value is GitDeliveryCeiling {
   return typeof value === 'string' && (GIT_DELIVERY_CEILINGS as readonly string[]).includes(value);
 }
@@ -47,6 +55,7 @@ export interface GitDeliveryTargetConfig {
    * `allowedTargetBranches` entry that is not listed here.
    */
   protectedBranches: string[];
+  pushApproval: GitPushApproval;
 }
 
 function stringList(value: unknown): string[] {
@@ -70,12 +79,19 @@ export function readGitDeliveryConfig(raw: unknown): GitDeliveryTargetConfig {
     allowedRemotes: stringList(record.allowedRemotes),
     allowedTargetBranches: branchList(record.allowedTargetBranches),
     protectedBranches: branchList(record.protectedBranches),
+    pushApproval: GIT_PUSH_APPROVALS.find((value) => value === record.pushApproval) ?? 'sub-agents',
   };
 }
 
 /** The config a newly created project starts with (`local-commit`). */
 export function newProjectGitDeliveryConfig(partial: Partial<GitDeliveryTargetConfig> = {}): GitDeliveryTargetConfig {
   return readGitDeliveryConfig({ ...partial, ceiling: partial.ceiling ?? NEW_PROJECT_GIT_DELIVERY_CEILING });
+}
+
+/** Whether finished work is to be committed on the agent's own branch, or left uncommitted for the person. */
+export function expectsAgentCommits(config: GitDeliveryTargetConfig | null | undefined, goal?: GitDeliveryCeiling | null): boolean {
+  const ceiling = readGitDeliveryConfig(config).ceiling;
+  return lowerGitDelivery(ceiling, goal ?? ceiling) !== 'keep-changes';
 }
 
 export type GitDeliveryRole =
@@ -215,7 +231,9 @@ export function evaluateGitDeliveryAccess(input: GitDeliveryAccessInput): GitDel
     limits.push({ source: 'role', level: 'push-branch', reason: 'sub-agents never move the final delivery target' });
     const iso = input.isolation;
     const verified = !!iso && iso.isolatedIndex === true && iso.sharedRefsGuarded === true && iso.siblingWorktreesGuarded === true;
-    if (!verified) limits.push({ source: 'isolation', level: 'keep-changes', reason: 'driver isolation not verified' });
+    // A commit on the agent's own branch stays on this computer and can be undone, so it needs no
+    // verified isolation. A push leaves the computer: it does, or the person's standing permission.
+    if (!verified && config?.pushApproval !== 'never') limits.push({ source: 'isolation', level: 'local-commit', reason: 'driver isolation not verified' });
   } else {
     limits.push({ source: 'role', level: 'keep-changes', reason: `${role} callers never commit or push` });
   }

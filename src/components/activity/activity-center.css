@@ -204,6 +204,8 @@
 }
 .activity-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .activity-actions:has(> :only-child) { grid-template-columns: 1fr; }
+.activity-actions.has-standing { grid-template-columns: repeat(3, 1fr); }
+.activity-actions.has-standing .activity-btn { padding: 0 6px; }
 .activity-btn {
   height: 34px; padding: 0 12px; border: 1px solid var(--workspace-line); border-radius: var(--radius-sm);
   background: var(--workspace-surface); color: var(--workspace-ink-strong); font-weight: 500; cursor: pointer;
@@ -230,7 +232,7 @@
 .activity-link.is-muted { color: var(--workspace-muted); font-weight: 400; }
 
 .activity-facts { margin: 6px 0 0; padding: 12px 0 0; border-top: 1px solid var(--workspace-line-subtle); display: flex; flex-direction: column; gap: 8px; }
-.activity-fact { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; }
+.activity-fact { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; }
 .activity-fact dt { color: var(--workspace-muted); }
 .activity-fact dd { margin: 0; min-width: 0; color: var(--workspace-ink-strong); word-break: break-word; }
 .activity-fact code { font-family: var(--font-mono); font-size: 12px; }
@@ -263,7 +265,8 @@
 
 .activity-git-files { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; }
 .activity-git-files code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; }
-.activity-git-approval-actions { grid-template-columns: 1fr 1fr 1fr; }
+.activity-git-approval-actions { display: flex; flex-wrap: wrap; }
+.activity-git-approval-actions .activity-btn { flex: 1 1 auto; white-space: nowrap; }
 .activity-btn kbd {
   margin-left: 4px; padding: 0 4px; border: 1px solid currentColor; border-radius: var(--radius-xs);
   font: inherit; font-family: var(--font-mono); font-size: 10.5px; opacity: 0.6;

@@ -2,14 +2,15 @@ import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import { AGENT_PERMISSION_CHOICES, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, snapshotRunningPermission } from '../orchestration/agent-permissions.js';
-import { normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
+import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
 import { AGENT_MODEL_ROLES, isAgentModelRole, taskModelRole, type AgentModelRole } from '../agent-runtime/model-settings.js';
 import type { IpcContext } from './context.js';
-import { gitApprovalId, gitDeliveryConfigSchema } from './swarm.js';
+import { forgetCommand, trustedCommands, workstreamCommandScope } from '../shared/person-trust.js';
+import { gitApprovalId, gitCeiling, gitDeliveryConfigSchema } from './swarm.js';
 import { GIT_APPROVAL_DECISIONS } from '../agent-runtime/git-delivery-approvals.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
@@ -144,7 +145,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   secure('git-delivery-update', z.object({
     workstreamId,
     config: gitDeliveryConfigSchema.nullable().optional(),
-    goal: z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']).nullable().optional(),
+    goal: gitCeiling.nullable().optional(),
   }).strict(), async (input) => {
     writable(input.workstreamId);
     const ws = await service.updateGitDelivery(input.workstreamId, {
@@ -192,6 +193,8 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     title: z.string().trim().min(1).max(200), goal: z.string().max(4_000), repoPaths: z.array(absolutePath).min(1).max(12),
     cliId: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/).optional(),
     permission: z.object({ permissionMode: z.enum(AGENT_PERMISSION_CHOICES), readOnly: z.boolean() }).strict().optional(),
+    network: z.boolean().optional(),
+    gitDelivery: z.object({ config: gitDeliveryConfigSchema, goal: gitCeiling }).strict().optional(),
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
@@ -201,18 +204,28 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
     // The person's pick replaces the default ceiling, limited to what this CLI enforces.
     const memberCeiling = input.permission && snapshotRunningPermission({
-      permission: clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[normalizeDriverId(cliId)], input.permission).state, network: false,
+      permission: clampPermissionChoice(DRIVER_PERMISSION_SUPPORT[normalizeDriverId(cliId)], input.permission).state, network: input.network === true,
     });
     const workstream = service.store.createWorkstream({
       title: input.title, goal: input.goal, repos, ...(cliId ? { cliId } : {}),
       autonomy: { ...host.defaultAutonomy?.(cliId), ...(memberCeiling ? { memberCeiling } : {}) },
     });
+    if (input.gitDelivery) await service.updateGitDelivery(workstream.id, input.gitDelivery);
     service.store.setActiveWorkstream(workstream.id);
     return { workstream: service.store.getWorkstream(workstream.id) };
   });
   secure('rename', z.object({ workstreamId, title: z.string().trim().min(1).max(200) }).strict(), (input) => {
     writable(input.workstreamId);
     return { workstream: service.store.updateWorkstream(input.workstreamId, { title: input.title }) };
+  });
+  secure('set-network', z.object({ workstreamId, network: z.boolean() }).strict(), (input) => {
+    writable(input.workstreamId);
+    const orchestrator = service.store.getAgent(input.workstreamId, service.store.getWorkstream(input.workstreamId)!.orchestratorAgentId);
+    if (driverCapabilities(normalizeDriverId(orchestrator?.cliId)).network) {
+      throw new WorkstreamError('operation_rejected', '这个协调者有自己的联网开关，请在对话输入框里切换。');
+    }
+    service.setNetwork(input.workstreamId, input.network);
+    return {};
   });
   secure('archive', z.object({ workstreamId }).strict(), async (input) => {
     writable(input.workstreamId);
@@ -331,13 +344,39 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   ));
   secure('respond-permission', z.object({
     workstreamId, agentId, requestId: z.string().regex(/^(perm_[a-f0-9]{4,32}|g[a-f0-9]{6})$/), allow: z.boolean(), reason: z.string().max(1_000).optional(),
-  }).strict(), (input) => {
+    remember: z.boolean().optional(),
+  }).strict(), async (input) => {
     writable(input.workstreamId);
+    if (input.allow && input.remember) await service.rememberAgentCommand(input.workstreamId, input.agentId, input.requestId);
     if (input.requestId.startsWith('g')) {
       return { resolved: true, result: service.respondSwarmGrantRequest(input.workstreamId, input.agentId, input.requestId, input.allow, input.reason) };
     }
     if (input.allow) return { resolved: true, result: service.grantAgentPermission(input.workstreamId, input.agentId, input.requestId, { via: 'ui' }) };
     return { resolved: service.denyAgentPermission(input.workstreamId, input.agentId, input.requestId, input.reason) };
+  });
+  // The person's review card: what would go into the target branch, merging it, and taking that back.
+  const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i);
+  secure('delivery-review', z.object({ workstreamId }).strict(), (input) => service.git.deliveryReview(input.workstreamId));
+  secure('deliver', z.object({ workstreamId, headOid: oid, targetOid: oid }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { delivery: await service.git.deliverToTarget(input.workstreamId, input) };
+  });
+  secure('undo-delivery', z.object({ workstreamId, deliveryId: z.string().uuid() }).strict(), async (input) => {
+    writable(input.workstreamId);
+    return { delivery: await service.git.undoDelivery(input.workstreamId, input.deliveryId) };
+  });
+  secure('request-target-update', z.object({ workstreamId }).strict(), async (input) => {
+    writable(input.workstreamId);
+    await host.ensureOrchestratorSession(input.workstreamId);
+    service.git.requestTargetUpdate(input.workstreamId);
+    return {};
+  });
+  const trusted = (id: string) => ({ commands: trustedCommands(workstreamCommandScope(id)) });
+  secure('trusted-commands', z.object({ workstreamId }).strict(), (input) => trusted(input.workstreamId));
+  secure('forget-trusted-command', z.object({ workstreamId, id: z.string().regex(/^[a-f0-9]{64}$/) }).strict(), async (input) => {
+    writable(input.workstreamId);
+    await forgetCommand(workstreamCommandScope(input.workstreamId), input.id);
+    return trusted(input.workstreamId);
   });
   // W3a: compact the Orchestrator's context, or roll it over onto a fresh thread with the host briefing.
   secure('rollover-orchestrator', z.object({ workstreamId, mode: z.enum(['compact', 'rollover']) }).strict(), async (input) => {

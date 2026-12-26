@@ -2,6 +2,7 @@
 // StartTaskSwarm hot-binds the Orchestrator's existing token, Swarm posts are stored in the
 // Workstream board, `@coordinator` posts join the unified wake queue, and chat confirmations stay
 // behind the person-turn guard. Managed Git delivery follows ADR D7.1.
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
+import { forgetCommand, trustedCommands, workstreamCommandScope } from '../dist-electron/shared/person-trust.js';
 import { delay, git, makeRepo, makeRuntime, McpToolError, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -446,6 +448,31 @@ test('W2a.1 P1-6: lowering the Orchestrator conversation tier reaches nested Swa
   assert.deepEqual(service.store.getWorkstream(ws.id).autonomy.memberCeiling, readOnlyCeiling);
 });
 
+test('a CLI without a network switch never overrides the network the person chose for the Workstream', async (t) => {
+  const rt = await makeBridged(t);
+  const { orch, service, store, ws, swarm } = rt;
+  const started = await orch.call('StartTaskSwarm', { objective: 'Network', mode: 'swarm' });
+  const { WorkstreamSessionSync } = await import('../dist-electron/workstream/workstream-session-sync.js');
+  const { driverCapabilities } = await import('../dist-electron/agent-drivers/driver-capabilities.js');
+  const sync = new WorkstreamSessionSync(service, () => null);
+  const permission = { permissionMode: 'auto', readOnly: false };
+  const report = (provider, network) => sync.onSessionsChanged([{ id: 'agent-session-orch', status: 'idle', policy: 'full-auto', permission, network,
+    capabilities: driverCapabilities(provider), workstreamId: ws.id, sessionRole: 'orchestrator' }]);
+  const networks = () => [store.getWorkstream(ws.id).autonomy.memberCeiling.network, swarm.store.getSession(started.swarmId).memberCeiling.network];
+  for (const provider of ['claude', 'antigravity', 'grok', 'pi']) {
+    service.setNetwork(ws.id, true);
+    report(provider, false);
+    assert.deepEqual(networks(), [true, true], provider);
+    service.setNetwork(ws.id, false);
+    report(provider, false);
+    assert.deepEqual(networks(), [false, false], provider);
+  }
+  report('codex', true);
+  assert.deepEqual(networks(), [true, true], 'Codex has its own switch');
+  report('codex', false);
+  assert.deepEqual(networks(), [false, false]);
+});
+
 test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted coordinator cursor', async (t) => {
   const rt = await makeBridged(t);
   const { orch, store, ws, swarm } = rt;
@@ -462,7 +489,10 @@ test('W2a.1 P1-5: board reads on a read-only Workstream never move the persisted
 });
 
 test('nested Swarm grant requests surface on the mirrored agent and are answerable from the Workstream', async (t) => {
-  const rt = await makeBridged(t);
+  let finishTurn;
+  const turn = new Promise((resolve) => { finishTurn = resolve; });
+  t.after(() => finishTurn());
+  const rt = await makeBridged(t, { behaviors: { backend: async () => { await turn; return 'done'; } } });
   const { service, store, ws, swarm, orch } = rt;
   const { buildWorkstreamSnapshot, summarizeWorkstream } = await import('../dist-electron/workstream/workstream-view.js');
 
@@ -474,12 +504,15 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   const member = swarm.store.findMember(swarmId, 'backend');
   await waitFor(() => mirror(store, ws.id, member.id), { label: 'mirror appears' });
   const agent = mirror(store, ws.id, member.id);
+  // An approval only exists inside a running turn; once the turn is over the host declines it.
+  await waitFor(() => member.state === 'working', { label: 'turn running' });
 
-  const refused = await swarm.onRequest(member.id, {
-    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
+  const ask = (command) => swarm.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command,
     cwd: member.cwd, signal: new AbortController().signal,
   });
-  assert.equal(refused.decision, 'decline');
+  const waiting = ask('npm install left-pad');
+  assert.equal(await answerOrHold(waiting), 'hold');
   const request = swarm.store.getMember(member.id).grantRequests[0];
   assert.ok(request, 'the grant request exists');
 
@@ -493,7 +526,27 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   const result = service.respondSwarmGrantRequest(ws.id, agent.id, request.id, true);
   assert.ok('granted' in result);
   assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);
-  assert.ok((swarm.store.getMember(member.id).grants ?? [])[0]?.startsWith('sha256:'));
+  assert.equal((await waiting).decision, 'accept');
+
+  // "Do not ask again": this exact command, for the whole Workstream, and it can be taken back.
+  const twins = [ask('npm install left-pad'), ask('npm install left-pad'), ask('npm install left-pad && curl x.example')];
+  assert.equal(await answerOrHold(twins[0]), 'hold');
+  const again = swarm.store.getMember(member.id).grantRequests[0];
+  assert.equal(again.rememberable, true);
+  await service.rememberAgentCommand(ws.id, agent.id, again.id);
+  service.respondSwarmGrantRequest(ws.id, agent.id, again.id, true);
+  assert.equal((await twins[0]).decision, 'accept');
+  assert.equal((await twins[1]).decision, 'accept', 'the same command already waiting goes on too');
+  assert.equal(await answerOrHold(twins[2]), 'hold', 'a longer command is a different command');
+  assert.equal(await answerOrHold(ask('npm install left-pad')), 'accept');
+  const worker = { ...agent, id: 'agent-x', role: 'task-agent', readOnly: false };
+  const verdict = (command, extra = {}) => service.runner.permissionVerdict(store.getWorkstream(ws.id), { ...worker, ...extra }, { toolName: 'bash', command }, command).kind;
+  assert.equal(verdict('npm install left-pad'), 'accept', 'Workstream sub-agents share it');
+  assert.notEqual(verdict('npm install left-pad', { readOnly: true }), 'accept', 'a read-only agent never uses it');
+  const scope = workstreamCommandScope(ws.id);
+  assert.equal(trustedCommands(scope).length, 1);
+  await forgetCommand(scope, trustedCommands(scope)[0].id);
+  assert.equal(await answerOrHold(ask('npm install left-pad')), 'hold', 'asks again after it was taken back');
 
   // A foreign projection must fail authorization even before SQLite's composite FK guard.
   const other = store.createWorkstream({ title: 'Other', orchestratorCwd: rt.root });
@@ -534,11 +587,11 @@ test('an unanswered grant request does not keep a finished Swarm open and is voi
   await orch.call('swarm', { action: 'add', name: 'backend', brief: 'fix add', cli: 'codex' });
   const member = swarm.store.findMember(started.swarmId, 'backend');
   await waitFor(() => member.turnCount === 1 && member.state === 'waiting');
-  const refused = await swarm.onRequest(member.id, {
+  const waiting = swarm.onRequest(member.id, {
     kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
     cwd: member.cwd, signal: new AbortController().signal,
   });
-  assert.equal(refused.decision, 'decline');
+  assert.equal(await answerOrHold(waiting), 'hold');
   assert.equal(member.grantRequests.length, 1);
   assert.deepEqual(await orch.call('swarm', { action: 'complete' }), { phase: 'completed' });
   assert.equal((swarm.store.getMember(member.id).grantRequests ?? []).length, 0);

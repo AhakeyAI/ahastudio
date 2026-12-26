@@ -5,10 +5,14 @@ import type { AgentModelRole } from '../../types';
 import { AgentModelDialog, AgentModelRows } from '../AgentModelEditor';
 import { Button } from '../ui';
 import { ObjectiveSection } from './ObjectiveSection';
+import { DeliveriesSection } from './DeliveriesSection';
+import { NetworkSection } from './NetworkSection';
+import { TrustedCommandsSection } from './TrustedCommandsSection';
 
 /** Settings of one Workstream; nothing here touches another Workstream or the global defaults. */
-export function WorkstreamSettingsTab({ workstreamId, locked, onNotify }: {
+export function WorkstreamSettingsTab({ workstreamId, network, locked, onNotify }: {
   workstreamId: string;
+  network: boolean;
   /** Archived or read-only: shown, not editable. */
   locked: boolean;
   onNotify?: (message: string) => void;
@@ -42,6 +46,9 @@ export function WorkstreamSettingsTab({ workstreamId, locked, onNotify }: {
           />
         )}
       </section>
+      {view && view.orchestrator.cliId !== 'codex' && <NetworkSection workstreamId={workstreamId} network={network} locked={locked} />}
+      <DeliveriesSection key={`deliveries:${workstreamId}`} workstreamId={workstreamId} locked={locked} onNotify={onNotify} />
+      <TrustedCommandsSection key={`commands:${workstreamId}`} workstreamId={workstreamId} locked={locked} />
     </>
   );
 }

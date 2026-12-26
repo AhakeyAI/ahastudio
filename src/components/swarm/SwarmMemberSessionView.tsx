@@ -397,7 +397,7 @@ export function SwarmMemberSessionView({
     }
   };
 
-  const handlePermission = async (requestId: string, allow: boolean) => {
+  const handlePermission = async (requestId: string, allow: boolean, remember = false) => {
     if (readOnly || busyAction) return;
     setBusyAction(true);
     try {
@@ -407,6 +407,7 @@ export function SwarmMemberSessionView({
           agentId: workstreamAgent.agent.id,
           requestId,
           allow,
+          ...(remember ? { remember } : {}),
         });
         if (!res.ok) onNotify?.(res.error);
         else {
@@ -549,6 +550,9 @@ export function SwarmMemberSessionView({
                     </div>
                     <div className="ws-mem-perm-actions">
                       <button type="button" className="swarm-mini-btn is-approve" disabled={readOnly || busyAction} onClick={() => void handlePermission(req.id, true)}><Check size={11} /> 批准</button>
+                      {workstreamAgent && req.rememberable && (
+                        <button type="button" className="swarm-mini-btn" disabled={readOnly || busyAction} title="以后这个 Workstream 里的 Agent 运行完全相同的命令时不再询问，可以在 Workstream 设置里撤销" onClick={() => void handlePermission(req.id, true, true)}>不再询问</button>
+                      )}
                       <button type="button" className="swarm-mini-btn is-danger" disabled={readOnly || busyAction} onClick={() => void handlePermission(req.id, false)}><X size={11} /> 拒绝</button>
                     </div>
                   </div>

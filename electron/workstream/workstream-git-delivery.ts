@@ -1,4 +1,9 @@
 import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { ORCHESTRATOR_HANDLE } from './workstream-store.js';
+import { WorkstreamDeliveries, type WorkstreamDelivery } from './workstream-deliveries.js';
+import { compareBranches } from '../git/git-compare.js';
+import { undoIntegrationTarget } from '../git/git-merge.js';
 import {
   driverIsolationFor,
   GitDeliveryBoard,
@@ -63,6 +68,8 @@ export interface WorkstreamGitHost {
   changed?(workstreamId: string, reason: string): void;
   /** Delivers a host message to a sub-agent (the outcome of its Git approval request). */
   notifyAgent?(workstreamId: string, agentId: string, text: string): void;
+  /** Wakes the Orchestrator with the outcome of its own Git approval request. */
+  notifyOrchestrator?(workstreamId: string, text: string): void;
   /** The Workstream's approval queue or trust changed: nested Swarms that show it refresh too. */
   approvalsChanged?(workstreamId: string): void;
   now?(): string;
@@ -138,6 +145,22 @@ export async function cleanupWorkstreamAgent(input: {
   });
 }
 
+export interface WorkstreamDeliveryReview {
+  integrationId: string;
+  branch: string;
+  targetBranch: string;
+  headOid: string;
+  targetOid: string;
+  sources: string[];
+  commits: string[];
+  commitCount: number;
+  files: { status: string; path: string }[];
+  fileCount: number;
+  blocked: string | null;
+  /** Only the target's newer commits are in the way: the Orchestrator can bring them in. */
+  needsUpdate: boolean;
+}
+
 /** The person's update of a Workstream's delivery settings (validated here, never from an agent). */
 export interface WorkstreamGitConfigUpdate {
   config?: Partial<GitDeliveryTargetConfig> | null;
@@ -155,7 +178,7 @@ export class WorkstreamGitDelivery {
   /** Person-only ASK approvals and session trust per Workstream (in memory; nested Swarms share it). */
   readonly approvals: GitDeliveryApprovals;
 
-  constructor(private readonly host: WorkstreamGitHost) {
+  constructor(private readonly host: WorkstreamGitHost, readonly deliveries: WorkstreamDeliveries = new WorkstreamDeliveries()) {
     this.board = new GitDeliveryBoard((workstreamId) => this.host.changed?.(workstreamId, 'workstream:git-delivery'));
     this.approvals = new GitDeliveryApprovals((scope) => {
       if (!scope.startsWith(WORKSTREAM_SCOPE_PREFIX)) return;
@@ -242,7 +265,8 @@ export class WorkstreamGitDelivery {
   /** Agents whose directory is `path` and that may still be running there. */
   private busyAt(ws: Workstream, path: string): boolean {
     if (this.host.terminalsAt?.(path)) return true;
-    return this.store.listAgents(ws.id, { includeArchived: true }).some((a) =>
+    // The Orchestrator sits in the main checkout and is the one asking (or is not asked at all when the person delivers).
+    return this.store.listAgents(ws.id, { includeArchived: true }).some((a) => a.role !== 'orchestrator' &&
       (samePath(a.cwd, path) || samePath(a.worktreePath, path)) && (this.host.hasLiveWriter(a) || this.host.isAgentActive(a)));
   }
 
@@ -284,8 +308,10 @@ export class WorkstreamGitDelivery {
             if (ws.status === 'archived') throw new GitDeliveryRefusal('operation_rejected', 'Workstream 已归档，不再执行托管 Git 操作。');
             return input.execute();
           },
+          ...(input.remember ? { remember: input.remember } : {}),
           notify: (text) => {
-            if (caller.agentId) this.host.notifyAgent?.(workstreamId, caller.agentId, text);
+            if (caller.role === 'orchestrator') this.host.notifyOrchestrator?.(workstreamId, text);
+            else if (caller.agentId) this.host.notifyAgent?.(workstreamId, caller.agentId, text);
           },
         }),
       },
@@ -405,6 +431,115 @@ export class WorkstreamGitDelivery {
   /** Archive / delete: pending approvals and trust of the Workstream disappear without running. */
   clearApprovals(workstreamId: string): void {
     this.approvals.clear(gitScopeKey('workstream', workstreamId));
+  }
+
+  /** The integration holds finished work that is not in the target yet and nothing is in its way (no Git read). */
+  readyToDeliver(ws: Workstream): boolean {
+    const record = ws.gitIntegration;
+    return Boolean(record?.worktreePath && record.headOid && record.headOid !== record.targetOid && record.finalizedOid !== record.headOid
+      && !record.pendingAction && !record.paused && !record.takenOverByPerson && record.sources.some((s) => s.status === 'in_integration')
+      && !this.integrationWritersLive(ws.id, record.id));
+  }
+
+  /** What the person would merge into the target now; `blocked` says why they cannot yet. */
+  async deliveryReview(workstreamId: string): Promise<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }> {
+    const ws = this.requireWorkstream(workstreamId);
+    const deliveries = this.deliveries.list(ws.id);
+    const record = ws.gitIntegration;
+    const target = shortBranchName(record?.targetRef);
+    if (!record?.worktreePath || !record.headOid || !target || record.finalizedOid === record.headOid) return { review: null, deliveries };
+    const base = {
+      integrationId: record.id, branch: record.integrationBranch, targetBranch: target, headOid: record.headOid,
+      sources: record.sources.map((s) => s.label),
+    };
+    const compared = await compareBranches({ cwd: record.repoRootPath, sourceRef: record.integrationBranch, targetRef: target });
+    if (!compared.ok) return { review: { ...base, targetOid: record.targetOid, commits: [], commitCount: 0, files: [], fileCount: 0, blocked: compared.error, needsUpdate: false }, deliveries };
+    if (!compared.uniqueCommits.length) return { review: null, deliveries };
+    const needsUpdate = compared.mergeBase !== compared.targetOid;
+    const blocked = this.store.isWorkstreamReadOnly(ws.id) ? '这个 Workstream 当前只读。'
+      : record.paused || record.takenOverByPerson ? '整合已暂停或由你接管，恢复后才能合入。'
+        : record.pendingAction || this.integrationWritersLive(ws.id, record.id) ? '整合还没有结束，等它完成后再合入。'
+          : ws.gitDeliveryConfig?.protectedBranches.includes(target) ? `${target} 是受保护分支，请用你平时的流程合入。`
+            : compared.sourceOid !== record.headOid ? '整合分支和记录不一致，请先让协调者重新核对。'
+              : needsUpdate ? `${target} 上有整合之后的新提交，需要先合进整合结果并重新检查。` : null;
+    return {
+      review: {
+        ...base, targetOid: compared.targetOid, blocked, needsUpdate: needsUpdate && !record.paused && !record.takenOverByPerson,
+        commits: compared.uniqueCommits.slice(0, 20).map((c) => c.subject), commitCount: compared.uniqueCommits.length,
+        files: compared.outcomeFiles.slice(0, 100).map((f) => ({ status: f.status, path: f.path })), fileCount: compared.outcomeFiles.length,
+      },
+      deliveries,
+    };
+  }
+
+  /** The person merges exactly the reviewed integration result into the target (IPC only). Never pushes. */
+  async deliverToTarget(workstreamId: string, input: { headOid: string; targetOid: string }): Promise<WorkstreamDelivery> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    const { review } = await this.deliveryReview(ws.id);
+    if (!review) throw new WorkstreamError('not_found', '没有等待合入的整合结果。');
+    if (review.blocked) throw new WorkstreamError('operation_rejected', review.blocked, { reason: 'not_deliverable' });
+    if (review.headOid !== input.headOid || review.targetOid !== input.targetOid) throw new WorkstreamError('operation_rejected', '内容在你审查期间变化了，请重新核对。', { reason: 'stale_review' });
+    const repoRootPath = ws.gitIntegration!.repoRootPath;
+    let result: Record<string, unknown>;
+    try {
+      const caller = { workstreamId: ws.id, role: 'orchestrator', handle: ORCHESTRATOR_HANDLE, agentId: ws.orchestratorAgentId, sessionId: null, swarmId: null } as WorkstreamCaller;
+      result = await new GitDeliveryEngine(this.ports(ws.id, caller)).finalizeByPerson({ verifiedOid: review.headOid, expectedTargetOid: review.targetOid });
+    } catch (error) {
+      throw workstreamGitError(error);
+    }
+    if (!result.ok) {
+      const paths = Array.isArray(result.paths) ? result.paths.map(String) : [];
+      throw new WorkstreamError('operation_rejected', `没有合入：${String(result.error)}${paths.length ? `（${paths.slice(0, 5).join('、')}${paths.length > 5 ? ` 等 ${paths.length} 个` : ''}）` : ''}`, { reason: result.status });
+    }
+    const delivery: WorkstreamDelivery = {
+      id: randomUUID(), integrationId: review.integrationId, repoRootPath, targetBranch: review.targetBranch,
+      beforeOid: review.targetOid, afterOid: review.headOid, commits: review.commitCount, at: this.now(), undoneAt: null,
+    };
+    // The merge is done either way; without the record only the undo button is missing.
+    await this.deliveries.save(ws.id, delivery).catch((error: unknown) => console.warn('[workstream] could not record a delivery:', error));
+    await this.noteForBoard(ws.id, `人把 ${review.commitCount} 个提交合入了 ${review.targetBranch}（${review.headOid.slice(0, 7)}），没有推送。`);
+    return delivery;
+  }
+
+  /** The person takes one delivery back (IPC only); the integration result can be delivered again afterwards. */
+  async undoDelivery(workstreamId: string, deliveryId: string): Promise<WorkstreamDelivery> {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    const delivery = this.deliveries.list(ws.id).find((one) => one.id === deliveryId);
+    if (!delivery || delivery.undoneAt) throw new WorkstreamError('not_found', '找不到这次合入，或者已经撤销。');
+    return withGitScopeLock(gitScopeKey('workstream', ws.id), async () => {
+      const result = await undoIntegrationTarget({ cwd: delivery.repoRootPath, targetBranch: delivery.targetBranch, beforeOid: delivery.beforeOid, afterOid: delivery.afterOid });
+      if (!result.ok) throw new WorkstreamError('operation_rejected', `没有撤销：${result.error}。`, { reason: result.status });
+      const record = this.requireWorkstream(ws.id).gitIntegration;
+      if (record?.id === delivery.integrationId && record.finalizedOid === delivery.afterOid) {
+        this.store.updateWorkstreamGit(ws.id, {
+          gitIntegration: {
+            ...record, finalizedOid: null, targetOid: delivery.beforeOid, updatedAt: this.now(),
+            sources: record.sources.map((s) => (s.status === 'merged_target' ? { ...s, status: 'in_integration' as const } : s)),
+          },
+        });
+      }
+      const undone = { ...delivery, undoneAt: this.now() };
+      await this.deliveries.save(ws.id, undone).catch((error: unknown) => console.warn('[workstream] could not record an undone delivery:', error));
+      await this.noteForBoard(ws.id, `人撤销了合入 ${delivery.targetBranch} 的 ${delivery.commits} 个提交，${delivery.targetBranch} 回到 ${delivery.beforeOid.slice(0, 7)}。`);
+      return undone;
+    });
+  }
+
+  private async noteForBoard(workstreamId: string, summary: string): Promise<void> {
+    this.store.appendBoardEvent(workstreamId, { kind: 'agent-outcome', from: 'user', to: [ORCHESTRATOR_HANDLE], taskId: null, summary });
+    await this.store.flushWorkstreamDurable(workstreamId);
+    this.host.changed?.(workstreamId, 'workstream:git-delivery');
+  }
+
+  /** The person asks the Orchestrator to bring the target's newer commits into the integration. */
+  requestTargetUpdate(workstreamId: string): void {
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    const target = shortBranchName(ws.gitIntegration?.targetRef);
+    if (!target) throw new WorkstreamError('not_found', '没有等待合入的整合结果。');
+    this.host.notifyOrchestrator?.(ws.id, `[deliver] 人准备合入，但 ${target} 上有整合之后的新提交。请用 GitMerge(action="merge", source="${target}") 把它合进整合工作树，重新检查结果，再告诉人可以合入（有目标时重新 ReportObjective(status="achieved")）。`);
   }
 
   /** Read-only snapshot for the person: config, integration record and every agent's pending Git step. */
