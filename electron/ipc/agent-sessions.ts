@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { AGENT_DRIVER_IDS, type AgentDriverCapabilities } from '../agent-drivers/driver-capabilities.js';
+import { AGENT_DRIVER_IDS, type AgentDriverCapabilities, type AgentDriverId } from '../agent-drivers/driver-capabilities.js';
+import { collectAttachments, type AttachmentClaimPort } from '../agent-runtime/attachment-gc.js';
+import type { TimelineHistoryReader } from '../agent-runtime/timeline-journal.js';
 import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
 import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
+import { onGitRefresh } from './git.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
-import type { CodexCatalog } from '../orchestration/codex-catalog.js';
+import type { CodexCatalog, CodexModelOption } from '../orchestration/codex-catalog.js';
 import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnostics.js';
 import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
 import { WorkerTimelinePatchCoalescer } from '../orchestration/worker-timeline.js';
@@ -49,7 +52,7 @@ const createSchema = z.object({
   network: z.boolean().optional(),
 }).strict().refine((input) => input.policy || input.permission, 'policy or permission is required');
 const sendSchema = z.object({
-  brainQuote: z.object({ id: z.uuid(), revision: z.int().positive(), projectId: z.uuid(), sessionId: id }).strict().optional(),
+  hostComposed: z.literal(true).optional(),
   id, text: z.string().max(512_000), policy: policy.optional(), permission: permission.optional(), model: optionalName, effort: optionalName,
   network: z.boolean().optional(), freshContext: z.boolean().optional(),
   attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(),
@@ -96,9 +99,21 @@ const openHistorySchema = z.object({ threadId, policy }).strict();
 const archiveSchema = z.object({ threadId, archived: z.boolean() }).strict();
 const setPermissionSchema = z.object({ id, permission }).strict();
 const approveDenialSchema = z.object({ id, denialId: z.string().min(1).max(64) }).strict();
+// Any durable timeline by its `workerHandle`: a conversation, a Workstream sub-agent or a Swarm member.
+const timelineHandle = z.string().max(160).regex(/^(?:agent-session-[a-f0-9-]{36}|workstream:[\w-]{1,96}|swarm:[\w-]{1,128})$/u);
+const pageSchema = z.object({
+  id: timelineHandle, beforeTurn: z.string().min(1).max(512).nullish(), beforeItem: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullish(),
+}).strict().refine((input) => input.beforeItem === undefined || input.beforeItem === null || input.beforeTurn, 'beforeItem needs beforeTurn');
+const textSchema = z.object({
+  id: timelineHandle, turnKey: z.string().min(1).max(512), itemId: z.string().max(512), field: z.string().regex(/^[A-Za-z]+(\.\d{1,5}\.[A-Za-z]+)?$/u).max(64),
+  offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), limit: z.number().int().min(1).max(256 * 1024).optional(),
+}).strict();
 const respondSchema = z.object({
   id, requestId: z.string().min(1).max(64), allow: z.boolean(), reason: z.string().max(2_000).optional(),
 }).strict();
+
+/** One CLI as the model settings show it; a null reason means the role may use it. */
+export interface AgentHarness { id: AgentDriverId; coordinatorProblem: string | null; agentProblem: string | null; efforts: boolean; readOnly: boolean }
 
 const fail = (error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) });
 
@@ -113,6 +128,10 @@ const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
   'set-permission', 'approve-auto-review-denial',
 ]);
+/** Bounded local state mutations drained by `stopStateIpc()` on quit (never long-running CLI handshakes). */
+const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'close', 'rename', 'unqueue', 'resume-queue', 'respond', 'answer', 'reclaim', 'set-permission', 'approve-auto-review-denial',
+]);
 
 export function registerAgentSessionsIpc(
   ctx: IpcContext,
@@ -125,6 +144,13 @@ export function registerAgentSessionsIpc(
     revealRuntimeConfig?: () => void;
     /** Where pasted images are kept, one folder per session; without it images cannot be attached. */
     attachmentsDir?: () => string;
+    /**
+     * Durable attachment claims: files of closed sessions are then removed only after every claim was
+     * released for a grace period. Without it they are removed at once.
+     */
+    attachmentClaims?: AttachmentClaimPort;
+    /** Durable history of every timeline, for older pages and full output; without it only conversations page. */
+    history?: TimelineHistoryReader;
     /** Native drivers the person can start sessions with. */
     drivers?: Pick<DriverRegistry, 'list'>;
     /** Opens the terminal pane that continues a handed-off conversation, and tells whether it still runs. */
@@ -137,13 +163,19 @@ export function registerAgentSessionsIpc(
      * Workstream snapshot is from a newer version and opens read-only (I10).
      */
     assertWritable?: (sessionId: string | null) => void;
+    /** What the model settings can offer: which CLIs each role may use, and a CLI's models. */
+    modelSettings?: {
+      harnesses: () => AgentHarness[];
+      models: (provider: AgentDriverId) => Promise<{ models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
+    };
   } = {},
 ): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const { catalog } = options;
   const fileSearch = new WorkspaceFileSearch();
+  const offGitRefresh = onGitRefresh((rootPath) => fileSearch.invalidate(rootPath));
   const sessionInfo = (sessionId: string) => {
-    const info = manager.list().find((session) => session.id === sessionId);
+    const info = manager.sessionInfo(sessionId);
     if (!info) throw new Error('会话不存在');
     return info;
   };
@@ -176,8 +208,21 @@ export function registerAgentSessionsIpc(
     }
   };
 
+  const collect = () => {
+    if (!options.attachmentsDir || !options.attachmentClaims) return;
+    void (async () => {
+      // Wait for queued attachment claims and close timestamps to commit; if writes are failing,
+      // skip GC rather than deleting files whose claims have not reached SQLite yet.
+      if (options.history) await options.history.journal.flush();
+      await collectAttachments({
+        root: options.attachmentsDir!(), openSessions: new Set(manager.list().map((session) => session.id)),
+        claims: options.attachmentClaims!, now: Date.now(),
+      });
+    })().catch((error) => console.warn('[agent-sessions] attachment cleanup skipped:', error));
+  };
   // Images of sessions that no longer exist (closed, or dropped from history) are removed at start.
-  if (options.attachmentsDir) {
+  if (options.attachmentClaims) collect();
+  else if (options.attachmentsDir) {
     try {
       const known = new Set(manager.list().map((session) => session.id));
       for (const entry of readdirSync(options.attachmentsDir(), { withFileTypes: true })) {
@@ -192,6 +237,7 @@ export function registerAgentSessionsIpc(
   const secure = <T extends z.ZodTypeAny>(
     channel: string, schema: T, handler: (input: z.infer<T>) => Promise<Record<string, unknown>> | Record<string, unknown>, settings = false,
   ) => handleSecure(`agent-sessions:${channel}`, {
+    stateWrite: STATE_WRITE_CHANNELS.has(channel),
     schema, authorize: settings ? (event) => authorize(event) === true || event.sender.id === settingsWindowSenderId() : authorize,
     authorizeError: 'Sender is not an authorized application window',
     handler: async (input) => {
@@ -211,8 +257,13 @@ export function registerAgentSessionsIpc(
     },
   });
 
-  secure('list', z.object({}).strict(), () => ({ sessions: manager.list() }), true);
+  secure('list', z.object({}).strict(), () => ({ sessions: manager.list(), revision: manager.sessionRevision }), true);
   secure('drivers', z.object({}).strict(), () => ({ drivers: options.drivers?.list() ?? [] }));
+  // Read by the settings window (global defaults) and the Workstream settings tab.
+  secure('harnesses', z.object({}).strict(), () => ({ harnesses: options.modelSettings?.harnesses() ?? [] }), true);
+  secure('provider-models', z.object({ provider: z.enum(AGENT_DRIVER_IDS) }).strict(), async (input) => (
+    options.modelSettings ? { ...await options.modelSettings.models(input.provider) } : { models: [], suggestions: [], efforts: [] }
+  ), true);
   let inspecting = false;
   secure('runtime', z.object({ id: id.optional(), probe: z.boolean().optional() }).strict(), async (input) => {
     if (!options.inspectRuntime) throw new Error('当前客户端不支持运行环境检查');
@@ -241,7 +292,7 @@ export function registerAgentSessionsIpc(
       throw new Error('这台电脑没有安装对应的 CLI');
     }
     return {
-      session: await manager.create({
+      session: await manager.createReady({
         cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
         ...(input.permission ? { permission: input.permission } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
@@ -339,7 +390,8 @@ export function registerAgentSessionsIpc(
   });
   secure('close', targetSchema, async (input) => {
     await manager.close(input.id);
-    if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
+    if (options.attachmentClaims) collect();
+    else if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
     return {};
   });
   secure('rename', renameSchema, async (input) => {
@@ -357,14 +409,14 @@ export function registerAgentSessionsIpc(
       pane = await terminal.open({ cliId: handoff.cliId, args: handoff.args, cwd: handoff.cwd, notice: handoff.notice });
     } catch (error) {
       // Nothing took the conversation, so it stays here.
-      manager.reclaim(input.id, () => false);
+      manager.cancelTerminalOpen(input.id);
       throw error;
     }
     manager.bindHandoff(input.id, pane.ptyId);
     return { ptyId: pane.ptyId, cliId: handoff.cliId, cwd: pane.cwd ?? handoff.cwd };
   });
   secure('reclaim', targetSchema, (input) => {
-    const result = manager.reclaim(input.id, (ptyId) => options.terminal?.isAlive(ptyId) ?? false);
+    const result = manager.reclaim(input.id, (ptyId) => options.terminal?.isAlive(ptyId) ?? true);
     if (!result.ok) throw new Error(result.error);
     return {};
   });
@@ -405,28 +457,78 @@ export function registerAgentSessionsIpc(
     await requireCatalog().setThreadArchived(input.threadId, input.archived);
     return {};
   });
-  secure('timeline', targetSchema, (input) => ({ timeline: manager.getTimeline(input.id) }));
+  secure('watch-timeline', z.object({ id: timelineHandle, visible: z.boolean() }).strict(), ({ id, visible }) => {
+    if (visible) {
+      background.delete(id);
+      ctx.timelineWatches?.add(id);
+    } else if (ctx.timelineWatches?.delete(id) && AGENT_SESSION_ID.test(id)) {
+      // Preserve the latest decision state even if the full cache is evicted on hide.
+      void manager.activity(id).then(summary => {
+        if (summary) send('agent-sessions:activity', summary);
+      }).catch(() => {});
+    }
+    return {};
+  });
+  secure('activity', targetSchema, async ({ id }) => ({ timeline: await manager.activity(id) }));
+  secure('timeline', targetSchema, async (input) => ({ timeline: await manager.timeline(input.id) }));
+  secure('live-output', z.object({
+    token: z.string().uuid(), action: z.enum(['read', 'open', 'close']),
+  }).strict(), ({ token, action }) => ({ output: ctx.liveCommandOutputs?.read(token, action) ?? null }));
+  secure('timeline-page', pageSchema, async ({ id: handle, ...input }) => ({
+    page: options.history ? await options.history.page(handle, input) : await manager.timelinePage(handle, input),
+  }));
+  secure('timeline-text', textSchema, async ({ id: handle, ...input }) => ({
+    text: options.history ? await options.history.text(handle, input) : await manager.timelineText(handle, input),
+  }));
 
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
   // Session timeline patches share the Worker timeline shape so one renderer model serves both.
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40, ctx.liveCommandOutputs, ctx.timelineWatches);
+  // Hidden conversations only need small activity snapshots. Keep approvals and
+  // terminal transitions immediate, and coalesce progress before copying any data.
+  const background = new Map<string, import('../orchestration/worker-timeline.js').WorkerTimeline>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flushActivity = () => {
+    timer = undefined;
+    for (const timeline of background.values()) send('agent-sessions:activity', timeline.activity());
+    background.clear();
+  };
   const offTimeline = manager.onTimelineChange((change) => {
-    if (ctx.liveWindow()) patches.push(change);
+    if (!ctx.liveWindow() || patches.push(change)) return;
+    const { timeline, turn, item } = change;
+    const id = timeline.workerHandle;
+    if (item?.kind === 'approval' || (turn && turn.status !== 'running' && !item)) {
+      background.delete(id);
+      send('agent-sessions:activity', timeline.activity());
+    } else {
+      background.set(id, timeline);
+      timer ??= setTimeout(flushActivity, 150);
+    }
   });
-  const offSessions = manager.onSessionsChanged((sessions) => {
-    send('agent-sessions:changed', sessions);
+  const offSessions = manager.onSessionChange((change) => {
+    for (const id of change.removed) {
+      background.delete(id);
+      ctx.timelineWatches?.delete(id);
+    }
+    send('agent-sessions:changed', change);
     const settingsWin = getSettingsWindow();
-    if (settingsWin) settingsWin.webContents.send('agent-sessions:changed', sessions);
+    if (settingsWin) settingsWin.webContents.send('agent-sessions:changed', change);
   });
 
   return {
     checkAttachments,
     dispose: () => {
+      if (timer) clearTimeout(timer);
+      background.clear();
+      ctx.timelineWatches?.clear();
       offTimeline();
       offSessions();
+      offGitRefresh();
+      fileSearch.dispose();
+      ctx.liveCommandOutputs?.clear();
       patches.dispose();
     },
   };

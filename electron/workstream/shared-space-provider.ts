@@ -16,10 +16,15 @@ export type SharedDocWriteResult =
       message: string;
     };
 
+export type SharedDocDeleteResult =
+  | { ok: true; doc: SharedSpaceDocument }
+  | { ok: false; code: 'version_conflict'; currentVersion: number; message: string }
+  | { ok: false; code: 'invalid_path' | 'not_found' | 'read_only' | 'busy'; message: string };
+
 /**
- * Shared File Space contract (docs/workstreams-plan-a-architecture.md §4.3). The local provider
- * stores files under `<userData>/workstreams/<id>/space/` (D3); a remote-synced provider can replace
- * it later without touching callers. Every write is version-checked (I8).
+ * Shared File Space contract (docs/architecture.md, docs/sqlite-storage.md). The local provider
+ * stores bodies under `<profile>/shared-space/<workstreamId>/` with metadata in `runtime.db`; a
+ * remote-synced provider can replace it later without touching callers. Every write is version-checked.
  */
 export interface SharedSpaceProvider {
   readonly kind: 'local' | 'remote-synced';
@@ -43,6 +48,8 @@ export interface SharedSpaceProvider {
     actor: string;
     baseVersion?: number;
   }): Promise<SharedDocWriteResult>;
+  /** Deletes a document and its comments; `expectedVersion` (optional) must match the current version. */
+  deleteDoc?(input: { workstreamId: string; path: string; actor: string; expectedVersion?: number }): Promise<SharedDocDeleteResult>;
   listComments(workstreamId: string, docPath?: string): Promise<SharedDocComment[]>;
   addComment(
     workstreamId: string,
@@ -55,6 +62,11 @@ export interface SharedSpaceProvider {
   collectSetupNotes?(workstreamId: string, maxBytes?: number): string;
   /** Drops cached state of a deleted Workstream so nothing is written for it again. */
   forget?(workstreamId: string): Promise<void>;
+  /**
+   * Monotonic marker of the Workstream's documents and comments: it moves before and after every
+   * write, edit, delete, comment, observed disk edit and recovery. Read caches keyed by it are exact.
+   */
+  changeRevision?(workstreamId: string): number;
 }
 
 /** Shared-space folder whose Markdown notes are injected into every agent's instructions. */

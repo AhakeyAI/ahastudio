@@ -10,6 +10,7 @@ export interface SnapshotCache<T> {
   /** Replaces an existing entry in place (no LRU bump); returns false when `key` is not cached. */
   update(key: string, value: T): boolean;
   delete(key: string): void;
+  trim(): void;
   clear(): void;
   /** Keys from least to most recently used. */
   keys(): string[];
@@ -26,18 +27,32 @@ export function createSnapshotCache<T>(
   limit: number,
   isPinned: (key: string) => boolean = () => false,
   onEvict?: (key: string) => void,
+  budget?: { max: number; weight: (value: T) => number },
 ): SnapshotCache<T> {
   const entries = new Map<string, T>();
-  // The entry just written is the most recently used one and is never the eviction victim.
-  const evict = (keep: string) => {
-    if (entries.size <= Math.max(1, limit)) return;
+  const weights = new Map<string, number>();
+  let total = 0;
+  const remove = (key: string) => {
+    entries.delete(key);
+    total -= weights.get(key) ?? 0;
+    weights.delete(key);
+  };
+  const over = () => entries.size > Math.max(1, limit) || (budget && total > budget.max);
+  const evict = (keep?: string) => {
+    if (!over()) return;
     for (const key of [...entries.keys()]) {
-      if (entries.size <= Math.max(1, limit)) return;
+      if (!over()) break;
       if (key !== keep && !isPinned(key)) {
-        entries.delete(key);
+        remove(key);
         onEvict?.(key);
       }
     }
+  };
+  const weigh = (key: string, value: T) => {
+    if (!budget) return;
+    const weight = budget.weight(value);
+    total += weight - (weights.get(key) ?? 0);
+    weights.set(key, weight);
   };
   return {
     get(key) {
@@ -53,18 +68,22 @@ export function createSnapshotCache<T>(
     set(key, value) {
       entries.delete(key);
       entries.set(key, value);
+      weigh(key, value);
       evict(key);
     },
     update(key, value) {
       if (!entries.has(key)) return false;
       entries.set(key, value);
+      weigh(key, value);
+      evict();
       return true;
     },
-    delete(key) {
-      entries.delete(key);
-    },
+    delete: remove,
+    trim: () => evict(),
     clear() {
       entries.clear();
+      weights.clear();
+      total = 0;
     },
     keys() {
       return [...entries.keys()];

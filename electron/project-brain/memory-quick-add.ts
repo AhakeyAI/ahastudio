@@ -14,9 +14,9 @@ export function memoryFactHasWords(text: string): boolean {
 
 /** What a Quick add of `fact` asks of MEMORY.md (`file`): the new line, and whether the file
  *  already states the fact (`stated`). Throws when the add has no words or would save nothing. */
-export function quickAddMemoryChange(file: string, fact: string, date: string | null): { change: MemoryChange; stated: boolean } {
+export function quickAddMemoryChange(file: string, fact: string, date: string | null, source: string | null = null): { change: MemoryChange; stated: boolean } {
   if (!memoryFactHasWords(fact)) throw new Error(MEMORY_NO_FACT)
-  const next = addMemoryFact(file, fact, date)
+  const next = addMemoryFact(file, fact, date, source)
   if (next === file) return { change: { added: [], removed: [] }, stated: true }
   const added = memoryChange(file, next)
   if (isEmptyMemoryChange(added)) throw new Error('memory_not_saved')

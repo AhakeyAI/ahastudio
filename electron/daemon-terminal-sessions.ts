@@ -22,7 +22,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export function toDaemonUuid(rawId: string): string {
   if (UUID_RE.test(rawId)) return rawId.toLowerCase();
   const bytes = Buffer.from(
-    createHash('sha256').update(`ahastation-terminal:${rawId}`).digest().subarray(0, 16)
+    createHash('sha256').update(`ahastudio-terminal:${rawId}`).digest().subarray(0, 16)
   );
   // Set RFC 4122 version 5 + variant 1 bits so Zod z.string().uuid() always accepts it.
   bytes[6] = (bytes[6]! & 0x0f) | 0x50;
@@ -308,6 +308,20 @@ export class DaemonTerminalSessions {
       console.log(`[shell-pty] AUDIT daemon-create: ptyId=${ptyId} daemonId=${daemonId} cwd=${cwd} shell=${file}`);
       return { ...attached, ptyId };
     });
+  }
+
+  /** Reads a fresh bounded screen snapshot without replacing the active controller lease. */
+  async snapshot(ptyId: string): Promise<Snapshot | null> {
+    const daemonId = this.ptyToDaemonId.get(ptyId);
+    if (!daemonId) return null;
+    try {
+      const snap = await this.withClient((client) => client.attach(daemonId, false), daemonId);
+      return { ...snap, ptyId };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('Unknown terminal')) return null;
+      throw error;
+    }
   }
 
   async input(ptyId: string, data: string): Promise<{ ok: boolean; error?: string }> {

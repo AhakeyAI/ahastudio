@@ -4,8 +4,10 @@ import { requestHideBrowser } from '../lib/browser-store';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
-import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
-import { SETTINGS_SECTIONS } from './SettingsWindow';
+import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
+import { CliAgentSettingsPanel, type CliAgentFocus } from './CliAgentSettingsPanel';
+import { SettingsAppInfo } from './SettingsAppInfo';
+import { SETTINGS_SECTIONS } from '../lib/settings-sections';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel, type VoiceLockController } from './VoiceInputSettingsPanel';
 import { ShortcutChip } from './ui';
@@ -20,11 +22,19 @@ export function EmbeddedSettingsView({
   onSectionChange,
   onClose,
   voiceLock,
+  backLabel = '返回工作区',
+  cliFocus = null,
+  onOpenQuickStart,
 }: {
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
   onClose: () => void;
   voiceLock: VoiceLockController;
+  /** Where the back button (and Esc) returns to. */
+  backLabel?: string;
+  /** Opens CLI 与 Agent on a tab, optionally with one tool expanded. */
+  cliFocus?: CliAgentFocus | null;
+  onOpenQuickStart?: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -56,7 +66,7 @@ export function EmbeddedSettingsView({
       <nav className="settings-nav" aria-label="设置分区">
         <button type="button" className="settings-back" onClick={onClose}>
           <ArrowLeft size={14} aria-hidden="true" />
-          <span>返回工作区</span>
+          <span>{backLabel}</span>
           <ShortcutChip keys={['Esc']} />
         </button>
         <h1 className="settings-nav-title">设置</h1>
@@ -71,12 +81,20 @@ export function EmbeddedSettingsView({
             {item.label}
           </button>
         ))}
+        <SettingsAppInfo onOpenUpdates={() => onSectionChange('updates')} />
       </nav>
       <main className="settings-content scrollbar-editor">
         {section === 'appearance' && <AppearanceSettingsPanel />}
         {section === 'terminal' && <TerminalSettingsPanel />}
         {section === 'voice-input' && <VoiceInputSettingsPanel voiceLock={voiceLock} />}
-        {section === 'cli-agents' && <CliAgentSettingsPanel />}
+        {section === 'cli-agents' && (
+          <CliAgentSettingsPanel
+            key={cliFocus?.nonce ?? 'default'}
+            {...(cliFocus ? { initialTab: cliFocus.tab, ...(cliFocus.toolId ? { focusTool: cliFocus.toolId } : {}) } : {})}
+            {...(onOpenQuickStart ? { onOpenQuickStart } : {})}
+          />
+        )}
+        {section === 'updates' && <AppUpdateSettingsPanel />}
         {section === 'collaboration' && <CollaborationSettingsPanel />}
       </main>
     </div>

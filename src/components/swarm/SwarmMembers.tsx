@@ -1,7 +1,9 @@
 import { useRemoteTasks } from '../../hooks/useStageWindows';
 import { finished, HistoryActions, historyKey, RemoteLocation, RemoteRow, useAgentHistory } from '../RemoteTaskList';
 import { useMemo, useState } from 'react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
+import { effortLabel } from '../../lib/composer-tokens';
 import {
   Check,
   ChevronDown,
@@ -11,7 +13,9 @@ import {
   ListTodo,
   MoreHorizontal,
   PanelRightOpen,
+  Pause,
   Pencil,
+  Play,
   Repeat2,
   RotateCcw,
   Search,
@@ -28,6 +32,7 @@ import {
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
+  agentPauseNotice,
   AGENT_TIME_RANGES,
   AGENT_TIME_RANGE_LABELS,
   filterEntriesByTimeRange,
@@ -39,7 +44,7 @@ import {
 } from '../../lib/workstream-panel-model';
 import type { SwarmMemberView, WorkstreamAgentView } from '../../types';
 import { SwarmAvatar } from './SwarmAvatar';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, SelectBox } from '../ui';
 
 export interface WorkstreamMembersContext {
   workstreamId: string;
@@ -49,6 +54,11 @@ export interface WorkstreamMembersContext {
   availableClis?: readonly string[];
   onOpenWorkstreamAgent: (agent: WorkstreamAgentView) => void;
   onOpenTask?: (taskId: string) => void;
+}
+
+function WorkstreamAgentDot({ tier, pending = false }: { tier: string; pending?: boolean }) {
+  const pulseRef = useOffscreenAnimationRef<HTMLSpanElement>(tier === 'working');
+  return <span ref={pulseRef} className={`ws-agent-dot is-${tier}${pending ? ' is-pending' : ''}`} aria-hidden="true" />;
 }
 
 function folder(path: string | null): string {
@@ -171,6 +181,24 @@ function WorkstreamUnifiedMembers({
     }
   };
 
+  const handlePause = async (agent: WorkstreamAgentView, pause: boolean) => {
+    if (readOnly) return;
+    setBusy(`pause:${agent.id}`);
+    try {
+      const target = { workstreamId: ws.workstreamId, agentId: agent.id };
+      if (pause) {
+        const res = await getWorkstreamTransport().pauseAgent(target);
+        onNotify?.(res.ok ? agentPauseNotice(agent.handle, res) : res.error);
+      } else {
+        const res = await getWorkstreamTransport().resumeAgent(target);
+        onNotify?.(res.ok ? `@${agent.handle} 继续工作` : res.error);
+      }
+      refreshWs();
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleRenameSubmit = async (agent: WorkstreamAgentView) => {
     const title = renameText.trim();
     if (!title || readOnly) return;
@@ -268,22 +296,23 @@ function WorkstreamUnifiedMembers({
     const [firstPerm, ...morePerms] = archived ? [] : agent.pendingPermissions;
     const killArmed = Boolean(swarmMember && confirmKill === swarmMember.id);
     const statusText = archived
-      ? (agent.archived === 'computer-kept' ? 'Archived · can be revived' : 'Archived · workspace deleted')
+      ? (agent.archived === 'computer-kept' ? '已归档 · 可以恢复' : '已归档 · 工作区已删除')
       : tier === 'waiting_on_you'
-        ? (firstPerm ? 'Waiting on your approval' : agent.lastOutcomeUnknown ? 'Outcome unknown, needs your check' : 'Waiting on you')
+        ? (firstPerm ? '等你授权' : agent.lastOutcomeUnknown ? '结果未知，需要你确认' : '等你处理')
         : tier === 'working'
-          ? (agent.status === 'pending' ? 'Queued' : 'Running')
-          : 'Idle';
+          ? (agent.status === 'pending' ? '排队中' : '运行中')
+          : tier === 'paused' ? (agent.pausedWithObjective ? '已和目标一起暂停' : '已暂停')
+          : '空闲';
     const time = formatCompactRelativeTime(agent.updatedAt, now);
 
     return (
       <li key={agent.id} className={`ws-agent-row is-${tier}${archived ? ' is-archived' : ''}`}>
         <div className="ws-agent-line" onClick={() => openEntry(entry)}>
-          <span className={`ws-agent-dot is-${tier}${agent.status === 'pending' ? ' is-pending' : ''}`} aria-hidden="true" />
+          <WorkstreamAgentDot tier={tier} pending={agent.status === 'pending' && tier === 'working'} />
           <button
             type="button"
             className="ws-agent-title"
-            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}`}
+            title={`${agent.title} (@${agent.handle}) · ${statusText}\n${agent.cliId}${agent.model ? ` · ${agent.model}` : ''}${agent.effort ? ` · ${effortLabel(agent.effort)}` : ''}`}
             onClick={(event) => { event.stopPropagation(); openEntry(entry); }}
           >
             {agent.title || `@${agent.handle}`}
@@ -302,7 +331,7 @@ function WorkstreamUnifiedMembers({
             </button>
           )}
           {agent.readOnly && <span className="ws-agent-flag">read-only</span>}
-          {agent.pendingMessageCount > 0 && <span className="ws-agent-flag" title="Messages waiting for delivery">{agent.pendingMessageCount} queued</span>}
+          {agent.pendingMessageCount > 0 && <span className="ws-agent-flag" title="等待送达的消息">{agent.pendingMessageCount} queued</span>}
           <span className="swarm-spacer" />
           {firstPerm && (
             <span className="ws-agent-actions" onClick={(event) => event.stopPropagation()}>
@@ -321,10 +350,17 @@ function WorkstreamUnifiedMembers({
               </button>
             </span>
           )}
+          {entry.canResume && tier === 'paused' && (
+            <span className="ws-agent-actions" onClick={(event) => event.stopPropagation()}>
+              <button type="button" className="ws-act-btn" disabled={busyOrReadOnly} title={`${statusText}；从停下的地方继续`} onClick={() => void handlePause(agent, false)}>
+                <Play size={11} /> 继续
+              </button>
+            </span>
+          )}
           <span className="ws-agent-menu" onClick={(event) => event.stopPropagation()}>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="ws-agent-more" aria-label={`Actions for @${agent.handle}`} title="Actions">
+                <button type="button" className="ws-agent-more" aria-label={`Actions for @${agent.handle}`} title="操作">
                   <MoreHorizontal size={14} />
                 </button>
               </DropdownMenuTrigger>
@@ -341,6 +377,11 @@ function WorkstreamUnifiedMembers({
                 {entry.canRename && (
                   <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => { setRenamingId(agent.id); setRenameText(agent.title); }}>
                     <Pencil size={13} /> Rename
+                  </DropdownMenuItem>
+                )}
+                {!agent.remoteDeviceId && !agent.remoteTaskId && (entry.canPause || entry.canResume) && (
+                  <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => void handlePause(agent, entry.canPause)}>
+                    {entry.canPause ? <><Pause size={12} /> 暂停</> : <><Play size={12} /> 继续</>}
                   </DropdownMenuItem>
                 )}
                 {!agent.remoteTaskId && entry.canInterrupt && (
@@ -389,8 +430,8 @@ function WorkstreamUnifiedMembers({
             <ShieldAlert size={12} />
             <span><b>{req.summary}</b> · {req.reason}</span>
             <span className="swarm-spacer" />
-            <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, true)}><Check size={11} /> Approve</button>
-            <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, false)}><X size={11} /> Deny</button>
+            <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, true)}><Check size={11} /> 允许</button>
+            <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, false)}><X size={11} /> 拒绝</button>
           </div>
         ))}
         {!firstPerm && agent.lastOutcomeUnknown && (
@@ -405,7 +446,7 @@ function WorkstreamUnifiedMembers({
             <input
               autoFocus
               value={renameText}
-              placeholder="New name"
+              placeholder="新名称"
               aria-label={`Rename @${agent.handle}`}
               onChange={(e) => setRenameText(e.target.value)}
               onKeyDown={(e) => {
@@ -413,8 +454,8 @@ function WorkstreamUnifiedMembers({
                 if (e.key === 'Escape') setRenamingId(null);
               }}
             />
-            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !renameText.trim() || busy !== null} onClick={() => void handleRenameSubmit(agent)}>Save</button>
-            <button type="button" className="ws-act-btn" onClick={() => setRenamingId(null)}>Cancel</button>
+            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !renameText.trim() || busy !== null} onClick={() => void handleRenameSubmit(agent)}>保存</button>
+            <button type="button" className="ws-act-btn" onClick={() => setRenamingId(null)}>取消</button>
           </div>
         )}
         {isReviving && (
@@ -430,21 +471,21 @@ function WorkstreamUnifiedMembers({
                 if (e.key === 'Escape') setRevivingId(null);
               }}
             />
-            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !reviveText.trim() || busy !== null} onClick={() => void handleReviveSubmit(agent)}>Send</button>
-            <button type="button" className="ws-act-btn" onClick={() => setRevivingId(null)}>Cancel</button>
+            <button type="button" className="ws-act-btn is-primary" disabled={readOnly || !reviveText.trim() || busy !== null} onClick={() => void handleReviveSubmit(agent)}>发送</button>
+            <button type="button" className="ws-act-btn" onClick={() => setRevivingId(null)}>取消</button>
           </div>
         )}
         {isHandingOff && handoff && (
           <div className="ws-agent-form is-handoff">
             <span className="ws-handoff-from" title="当前 CLI">{agent.cliId} →</span>
-            <select
+            <SelectBox
               autoFocus
               value={handoffCli}
               aria-label={`@${agent.handle} 的目标 CLI`}
               onChange={(e) => setHandoffCli(e.target.value)}
             >
               {handoff.targets.map((cli) => <option key={cli} value={cli}>{cli}</option>)}
-            </select>
+            </SelectBox>
             <input
               value={handoffReason}
               maxLength={4000}
@@ -475,7 +516,7 @@ function WorkstreamUnifiedMembers({
             <button type="button" className="ws-act-btn is-deny" disabled={busy !== null || readOnly || Boolean(detail?.readOnly)} onClick={() => void actSwarm(swarmMember, 'kill')}>
               <Skull size={11} /> Kill
             </button>
-            <button type="button" className="ws-act-btn" onClick={() => setConfirmKill(null)}>Cancel</button>
+            <button type="button" className="ws-act-btn" onClick={() => setConfirmKill(null)}>取消</button>
           </div>
         )}
       </li>
@@ -486,14 +527,14 @@ function WorkstreamUnifiedMembers({
     <div className="ws-agents">
       <label className="ws-search is-wide">
         <Search size={14} />
-        <input value={query} aria-label="Search agents" placeholder="Search agents..." onChange={(e) => setQuery(e.target.value)} />
-        {query && <button type="button" aria-label="Clear search" onClick={() => setQuery('')}><X size={12} /></button>}
+        <input value={query} aria-label="搜索代理" placeholder="搜索代理…" onChange={(e) => setQuery(e.target.value)} />
+        {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}><X size={12} /></button>}
       </label>
 
       {agents.some(record) && history.toggle}
       {groups.length === 0 && (
         <div className="ws-empty">
-          <p>{query ? 'No matching agents' : 'No agents yet'}</p>
+          <p>{query ? '没有匹配的代理' : '还没有代理'}</p>
           {!query && <small>Agents appear here when the orchestrator delegates a task.</small>}
         </div>
       )}
@@ -511,7 +552,7 @@ function WorkstreamUnifiedMembers({
                 onClick={() => setCollapsed((prev) => ({ ...prev, [group.tier]: !isCollapsed }))}
               >
                 {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                {group.tier === 'working' && <span className="ws-agent-dot is-working" aria-hidden="true" />}
+                {group.tier === 'working' && <WorkstreamAgentDot tier="working" />}
                 <span className="ws-group-label">{group.label}</span>
                 <span className="ws-group-count">{entries.length}</span>
               </button>
@@ -528,7 +569,7 @@ function WorkstreamUnifiedMembers({
                     {AGENT_TIME_RANGES.map((range) => (
                       <DropdownMenuItem key={range} onSelect={() => setIdleRange(range)}>
                         <span className="ws-menu-check">{range === idleRange ? <Check size={13} /> : null}</span>
-                        {range === 'all' ? 'All time' : `Last ${AGENT_TIME_RANGE_LABELS[range]}`}
+                        {range === 'all' ? '全部时间' : `Last ${AGENT_TIME_RANGE_LABELS[range]}`}
                       </DropdownMenuItem>
                     ))}
                   </DropdownMenuContent>

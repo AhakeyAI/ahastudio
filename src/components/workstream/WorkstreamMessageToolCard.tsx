@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Bot, ChevronDown, ChevronRight, Flag, UserRound } from 'lucide-react';
 import {
   openWorkstreamAgent,
@@ -21,17 +21,24 @@ import './workstream.css';
 /** Workstream title and agents of the conversation's own Workstream, for pill labels and links. */
 function useMessageContext(): { context: MessageCardContext; scope: string | null } {
   const scope = useContext(WorkstreamScopeContext);
-  const state = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribe = useCallback(
+    (listener: () => void) => (scope ? workstreamClient.subscribeSpace(scope, listener) : workstreamClient.subscribeIndex(listener)),
+    [scope],
+  );
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    () => (scope ? workstreamClient.spaceSnapshot(scope) : null) ?? workstreamClient.getSnapshot().snapshot,
+  );
   const context = useMemo<MessageCardContext>(() => {
-    const snapshot = (scope ? state.spaces[scope] : null) ?? state.snapshot;
+    const indexSnapshot = workstreamClient.getSnapshot().snapshot;
     const wsId = scope ?? snapshot?.activeWorkstreamId ?? null;
     const workstream = snapshot?.workstreams.find((ws) => ws.id === wsId)
-      ?? state.snapshot?.workstreams.find((ws) => ws.id === wsId);
+      ?? indexSnapshot?.workstreams.find((ws) => ws.id === wsId);
     return {
       workstreamTitle: workstream?.title ?? null,
       agents: (snapshot?.agents ?? []).filter((agent) => !wsId || agent.workstreamId === wsId),
     };
-  }, [scope, state]);
+  }, [scope, snapshot]);
   return { context, scope };
 }
 
@@ -68,6 +75,7 @@ function MessageCardShell({
   body,
   error,
   label,
+  defaultOpen = true,
 }: {
   verb: string;
   verbAfter?: string;
@@ -79,9 +87,12 @@ function MessageCardShell({
   body: string;
   error?: string | null;
   label: string;
+  /** Outgoing tool cards start folded to a one-line preview; incoming messages start open. */
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
   const hasBody = body.trim().length > 0;
+  const preview = hasBody && !open ? body.split('\n').find((line) => line.trim())?.trim() ?? '' : '';
   return (
     <div className="ws-ui ws-msgcard" data-asv-row role="group" aria-label={label}>
       <div className="ws-msgcard-head">
@@ -93,6 +104,7 @@ function MessageCardShell({
         )}
         {meta && meta.length > 0 && <span className="ws-msgcard-meta">{meta.join(' · ')}</span>}
         {state}
+        {preview && <span className="ws-msgcard-preview">{preview}</span>}
         {hasBody && (
           <button
             type="button"
@@ -134,6 +146,7 @@ export const WorkstreamMessageToolCard = memo(function WorkstreamMessageToolCard
       body={card.body}
       error={card.error}
       label={`${card.verb} ${card.target.label}`}
+      defaultOpen={false}
     />
   );
 });
@@ -154,4 +167,15 @@ export const WorkstreamIncomingMessageCard = memo(function WorkstreamIncomingMes
       label={`收到 ${party.label} 的消息`}
     />
   );
+});
+
+/** `@handle` of a wake event's sender as a plain inline link that opens the agent or Orchestrator. */
+export const WorkstreamSenderLink = memo(function WorkstreamSenderLink({ from }: { from: string }) {
+  const { context, scope } = useMessageContext();
+  const party = useMemo(() => resolveMessageParty(from, context), [from, context]);
+  const open = party.kind === 'orchestrator'
+    ? (scope ? () => openWorkstreamOrchestrator(scope) : null)
+    : party.agentId ? () => openWorkstreamAgent(party.agentId!, scope) : null;
+  if (!open) return <span className="asv-wake-from" title={party.hint || undefined}>{party.label}</span>;
+  return <button type="button" className="asv-wake-from" title={party.hint} onClick={open}>{party.label}</button>;
 });

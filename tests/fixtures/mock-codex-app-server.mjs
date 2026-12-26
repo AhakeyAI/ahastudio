@@ -104,7 +104,7 @@ for await (const line of history) {
     assert.equal(params.serverName, 'aha');
     if (scenario === 'catalog-wait') await delay(250);
     send({ id, result: { data: [{ name: 'aha', tools: {
-      report_done: { name: 'report_done' }, delegate_task: { name: 'delegate_task' },
+      SendMessage: { name: 'SendMessage' }, CreateTask: { name: 'CreateTask' },
     } }] } });
   } else if (method === 'model/list') {
     send({ id, result: { nextCursor: params.cursor ? null : 'page-2', data: params.cursor
@@ -216,6 +216,10 @@ for await (const line of history) {
     if (prompt.includes('CRASH_LATER')) {
       notify('item/agentMessage/delta', { turnId, itemId: 'answer', delta: 'output before process crash' });
       setTimeout(() => process.exit(19), 120);
+    } else if (prompt.includes('FAIL_LATER')) {
+      const failedTurnId = turnId;
+      notify('item/agentMessage/delta', { turnId: failedTurnId, itemId: 'answer', delta: '⚠ INVALID_ARGUMENT (code 400): bad request' });
+      setTimeout(() => notify('turn/completed', { turn: { id: failedTurnId, status: 'failed', error: { message: 'INVALID_ARGUMENT (code 400): bad request' }, items: [] } }), 120);
     } else if (prompt.includes('WAIT_FOR_INTERRUPT')) {
       notify('item/agentMessage/delta', { turnId, itemId: 'answer', delta: 'output before cancel' });
     } else if (prompt.includes('RICH_TIMELINE')) {

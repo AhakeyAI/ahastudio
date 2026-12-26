@@ -87,6 +87,8 @@ test('visual style: persisted JSON round-trips; corrupt, unknown, or invalid val
   const { mod } = await loadVisualStyle('-parse');
   const state = { preset: 'orca', overrides: { light: { bg: '#FFFFFF' }, dark: { accent: '#112233', fg: '#EEEEEE' } } };
   assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(state)), state);
+  const graphite = { preset: 'graphite', overrides: { light: {}, dark: {} } };
+  assert.deepEqual(mod.parseVisualStyle(mod.serializeVisualStyle(graphite)), graphite);
   for (const raw of [null, undefined, '', '{', '[]', '42', 'null']) {
     assert.deepEqual(mod.parseVisualStyle(raw), mod.DEFAULT_VISUAL_STYLE, `fallback for ${String(raw)}`);
   }
@@ -207,7 +209,7 @@ test('composer targets: the latest registration wins and a stale unregister leav
 
 test('shortcuts with embedded settings open: Mod+, returns to the workspace, openers dismiss it, stage keys are blocked', () => {
   assert.equal(keys.overlayShortcutAction('open-settings'), 'close-overlay');
-  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel']) {
+  for (const shortcut of ['quick-jump', 'new-conversation', 'toggle-right-panel', 'toggle-activity']) {
     assert.equal(keys.overlayShortcutAction(shortcut), 'dismiss-and-run', shortcut);
   }
   for (const shortcut of ['toggle-sidebar', 'prev-tab', 'next-tab', 'close-tab', 'split-horizontal', 'split-vertical', 'prev-pane', 'next-pane']) {
@@ -227,4 +229,82 @@ test('visual style: live preview needs a full #RRGGBB, so typing a 6-digit color
   assert.equal(mod.isFullHexColor('1e1e2e'), true);
   assert.equal(mod.isFullHexColor('#abc'), false);
   assert.equal(mod.normalizeHexColor('#abc'), '#AABBCC', 'short form still expands on blur / Enter');
+});
+
+test('collapsed sidebar titlebar: draggable tab bar clears the toggle button with margin-left, not overlapping padding-left', () => {
+  const css = readFileSync(new URL('../src/components/local-terminal-workspace.css', import.meta.url), 'utf8');
+  const collapsedTabsRules = [...css.matchAll(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-tabs\s*\{([^}]+)\}/g)];
+  assert.ok(collapsedTabsRules.length >= 2, 'expected desktop and handheld collapsed tab bar rules');
+  for (const [, body] of collapsedTabsRules) {
+    assert.match(body, /margin-left:\s*calc\(var\(--titlebar-leading-inset\)\s*\+\s*(?:36|52)px\)/);
+    assert.doesNotMatch(body, /padding-left:/, 'padding-left lets -webkit-app-region: drag overlap the expand button');
+  }
+  const collapsedToolbar = css.match(/\.local-terminal-workspace\[data-sidebar="false"\]\s+\.terminal-workspace-toolbar\s*\{([^}]+)\}/);
+  assert.ok(collapsedToolbar, 'expected collapsed toolbar rule');
+  assert.match(collapsedToolbar[1], /background:\s*var\(--workspace-chrome\)/);
+});
+
+const nav = await import(emit('nav-history'));
+const jump = await import(emit('quick-jump-model'));
+
+test('nav history: a new visit drops the forward branch; stepping skips closed tabs and the current one', () => {
+  let h = nav.EMPTY_NAV_HISTORY;
+  for (const id of ['a', 'b', 'b', 'c']) h = nav.navVisit(h, id);
+  assert.deepEqual([...h.entries], ['a', 'b', 'c'], 'revisiting the current tab records nothing');
+  const alive = (id) => id !== 'b';
+  const back = nav.navStep(h, -1, alive);
+  assert.equal(back.id, 'a', 'the closed tab b is skipped');
+  assert.equal(nav.navStep(back.history, -1, alive), null);
+  assert.equal(nav.navStep(back.history, 1, alive).id, 'c');
+  const branched = nav.navVisit(back.history, 'd');
+  assert.deepEqual([...branched.entries], ['a', 'd']);
+  assert.equal(nav.navTarget(branched, 1, () => true), -1);
+});
+
+test('nav shortcuts: Mod+[ / Mod+] outside a shell; Ctrl+[ stays Escape inside a terminal', () => {
+  const ctx = (extra = {}) => ({ mac: false, inTerminal: false, inTextField: false, inDialog: false, activeKind: 'session', ...extra });
+  const ev = (key, extra = {}) => ({ key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...extra });
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { ctrlKey: true }), ctx()), 'nav-back');
+  assert.equal(keys.resolveWorkspaceShortcut(ev(']', { ctrlKey: true }), ctx()), 'nav-forward');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { ctrlKey: true }), ctx({ inTerminal: true, activeKind: 'terminal' })), null);
+  assert.equal(keys.resolveWorkspaceShortcut(ev('[', { metaKey: true }), ctx({ mac: true, inTerminal: true, activeKind: 'terminal' })), 'nav-back');
+  assert.equal(keys.overlayShortcutAction('nav-back'), 'blocked');
+});
+
+test('sidebar recency groups: buckets by local day, newest first, unknown time counts as current', () => {
+  const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const day = 86_400_000;
+  const items = [
+    { id: 'old', at: now - 40 * day }, { id: 'recent', at: now - 2 * day }, { id: 'week', at: now - 3 * day }, { id: 'today-early', at: now - 3 * 3_600_000 },
+    { id: 'month', at: now - 20 * day }, { id: 'today-late', at: now - 60_000 }, { id: 'unknown', at: null },
+  ];
+  const groups = layout.groupByRecency(items, (item) => item.at, now);
+  assert.deepEqual(groups.map((g) => [g.label, g.items.map((i) => i.id)]), [
+    ['今天', ['unknown', 'today-late', 'today-early']],
+    ['近 3 天', ['recent']],
+    ['近 7 天', ['week']],
+    ['近 30 天', ['month']],
+    ['更早', ['old']],
+  ]);
+  assert.deepEqual(layout.groupByRecency([], () => 0, now), []);
+  const storage = memoryStorage();
+  assert.equal(layout.readSidebarGrouping(storage), 'time');
+  layout.writeSidebarGrouping(storage, 'project');
+  assert.equal(layout.readSidebarGrouping(storage), 'project');
+});
+
+test('quick jump: Tab cycles categories both ways; the range hides only dated, older entries', () => {
+  assert.equal(jump.nextQuickJumpCategory('all', 1), 'sessions');
+  assert.equal(jump.nextQuickJumpCategory('all', -1), 'actions');
+  assert.equal(jump.nextQuickJumpCategory('actions', 1), 'all');
+  assert.equal(jump.showsQuickJumpCategory('all', 'settings'), true);
+  assert.equal(jump.showsQuickJumpCategory('pages', 'settings'), false);
+  const now = 1_000 * 86_400_000;
+  assert.equal(jump.withinQuickJumpRange(now - 8 * 86_400_000, '7', now), false);
+  assert.equal(jump.withinQuickJumpRange(now - 8 * 86_400_000, '30', now), true);
+  assert.equal(jump.withinQuickJumpRange(null, '7', now), true, 'a live tab with no timestamp is never hidden');
+  assert.equal(jump.withinQuickJumpRange(0, 'all', now), true);
+  assert.equal(jump.readQuickJumpRange(memoryStorage()), '30');
+  assert.equal(jump.readQuickJumpRange(memoryStorage({ [jump.QUICK_JUMP_RANGE_KEY]: '90' })), '90');
+  assert.equal(jump.readQuickJumpRange(memoryStorage({ [jump.QUICK_JUMP_RANGE_KEY]: 'bogus' })), '30');
 });

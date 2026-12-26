@@ -39,5 +39,5 @@ export function useBrainReceipt(target: BrainTarget | null, onFill?: (text: stri
       <div className="brain-result" role="status">{result.text}</div>
     </section>
   )
-  return { card, run, dismissQuote: () => {}, clear: () => { if (!busy.current) setResult(null) }, isBusy: () => busy.current }
+  return { card, run, clear: () => { if (!busy.current) setResult(null) }, isBusy: () => busy.current }
 }

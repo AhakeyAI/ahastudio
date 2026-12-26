@@ -66,6 +66,15 @@ export interface CodexRateLimits {
   reached: boolean;
 }
 
+/** Who Codex is signed in as, from `account/read`; the email is the only personal field kept. */
+export interface CodexAccount {
+  type: 'chatgpt' | 'apiKey' | 'amazonBedrock' | 'gcp' | 'none' | 'other';
+  email: string | null;
+  planType: string | null;
+  workspaceName: string | null;
+  requiresOpenaiAuth: boolean;
+}
+
 const MODEL_TTL_MS = 10 * 60_000;
 const LIST_TTL_MS = 60_000;
 const MAX_MODEL_PAGES = 5;
@@ -218,6 +227,22 @@ export class CodexCatalog {
       .filter((file) => text(file.path))
       .slice(0, MAX_FILE_MATCHES)
       .map((file) => ({ path: text(file.path).replace(/\\/g, '/'), fileName: text(file.file_name) }));
+  }
+
+  /** The signed-in account as Codex reports it, without asking it to refresh tokens. */
+  async readAccount(): Promise<CodexAccount> {
+    const result = object(await this.query('account/read', { refreshToken: false }));
+    const account = result.account && typeof result.account === 'object' ? object(result.account) : null;
+    const kind = text(account?.type);
+    const type: CodexAccount['type'] = !account ? 'none'
+      : kind === 'chatgpt' || kind === 'apiKey' || kind === 'amazonBedrock' || kind === 'gcp' ? kind : 'other';
+    return {
+      type,
+      email: account ? textOrNull(account.email) : null,
+      planType: account ? textOrNull(account.planType) : null,
+      workspaceName: account ? textOrNull(account.workspaceName) : null,
+      requiresOpenaiAuth: result.requiresOpenaiAuth === true,
+    };
   }
 
   /**

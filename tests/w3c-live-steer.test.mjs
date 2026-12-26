@@ -229,8 +229,9 @@ test('the Orchestrator instructions and SendMessage schema teach steer', async (
   const tools = (await rt.orch.rpc('tools/list')).result.tools;
   const send = tools.find((tool) => tool.name === 'SendMessage');
   assert.equal(send.inputSchema.properties.steer.type, 'boolean');
-  const { buildWorkstreamOrchestratorInstructions } = await import('../dist-electron/workstream/workstream-agent-runner.js');
-  assert.match(buildWorkstreamOrchestratorInstructions(rt.store.getWorkstream(rt.ws.id), {}), /SendMessage\(sessionId, message, steer=true\)/);
+  const { WORKSTREAM_TOOL_DEFS } = await import('../dist-electron/workstream/workstream-tool-defs.js');
+  assert.match(WORKSTREAM_TOOL_DEFS.InterruptAgent.description, /correct it with SendMessage\(steer=true\)/);
+  assert.match(WORKSTREAM_TOOL_DEFS.SendMessage.inputSchema.properties.steer.description, /when a running agent heads the wrong way/);
 });
 
 test('isSteerDeliveryUnknown: typed certainty first, wording fallback for untyped errors', () => {
@@ -457,8 +458,9 @@ test('nested Workstream Swarm: the Orchestrator steers a running member through 
   const repo = makeRepo(root);
   const rt = await makeRuntime(t, { root, repo });
   const drivers = [];
-  const swarmStore = new SwarmStore();
-  swarmStore.load();
+  const { RuntimeSwarms } = await import('../dist-electron/workstream/runtime-swarms.js');
+  const swarmStore = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.ws.id });
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarm = new SwarmService({
     store: swarmStore,

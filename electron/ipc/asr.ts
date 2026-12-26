@@ -16,8 +16,24 @@ import { errorMessage } from '../format-error.js';
 import { getSettings } from '../store.js';
 import { XfyunIatSession, type AsrLanguage, type XfyunCredentials } from '../asr/xfyun-iat.js';
 import { createWsWebSocketFactory } from '../asr/ws-transport.js';
+import type { HardenedChannel } from './ipc-schemas.js';
+import type { IpcGuard } from './validators.js';
 
-export function registerAsrIpc(): void {
+/**
+ * @param guard Sender, schema and shutdown checks for the asr:* channels (main window only). The
+ *   guard is injected rather than imported so this module keeps no runtime IPC dependencies.
+ */
+export function registerAsrIpc(guard?: IpcGuard): void {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const handle = (channel: HardenedChannel, handler: (event: any, ...args: any[]) => unknown) => {
+    if (guard) guard.handle(channel, handler);
+    else ipcMain.handle(channel, handler);
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const on = (channel: HardenedChannel, listener: (event: any, ...args: any[]) => void) => {
+    if (guard) guard.on(channel, listener);
+    else ipcMain.on(channel, listener);
+  };
   const MAX_POLISH_CHARS = 20_000;
   const MAX_STREAM_FRAME_SAMPLES = 4_096;
   const PRE_ROLL_FRAMES = 8; // 8 × 512 samples = 256 ms at 16 kHz.
@@ -26,7 +42,7 @@ export function registerAsrIpc(): void {
   // off, pause, renderer crash), the stream is a leak - cancel it so the
   // WebSocket closes instead of uploading silence indefinitely.
   const STREAM_IDLE_TIMEOUT_MS =
-    Number.parseInt(process.env.AHASTATION_ASR_STREAM_IDLE_TIMEOUT_MS ?? '', 10) || 5_000;
+    Number.parseInt(process.env.AHASTUDIO_ASR_STREAM_IDLE_TIMEOUT_MS ?? '', 10) || 5_000;
   let activeStream: {
     session: XfyunIatSession;
     accepting: boolean;
@@ -65,7 +81,7 @@ export function registerAsrIpc(): void {
     }
   };
 
-  ipcMain.handle('asr:available', async () => {
+  handle('asr:available', async () => {
     return {
       ok: true,
       available: readXfyunCredentials() !== null,
@@ -73,7 +89,7 @@ export function registerAsrIpc(): void {
     };
   });
 
-  ipcMain.on('asr:stream-frame', (_event, pcmBuffer: ArrayBuffer, live = false) => {
+  on('asr:stream-frame', (_event, pcmBuffer: ArrayBuffer, live = false) => {
     if (!(pcmBuffer instanceof ArrayBuffer)) return;
     if (
       pcmBuffer.byteLength === 0
@@ -89,8 +105,8 @@ export function registerAsrIpc(): void {
     }
   });
 
-  ipcMain.handle('asr:stream-start', async (
-    _event,
+  handle('asr:stream-start', async (
+    _event: unknown,
     options?: { lang?: AsrLanguage; includePreRoll?: boolean },
   ) => {
     try {
@@ -142,7 +158,7 @@ export function registerAsrIpc(): void {
     }
   });
 
-  ipcMain.handle('asr:stream-finish', async (_event, sessionId: string) => {
+  handle('asr:stream-finish', async (_event, sessionId: string) => {
     const current = activeStream;
     if (!current || current.session.id !== sessionId) {
       return { ok: false, error: 'Xunfei stream is not active' };
@@ -158,7 +174,7 @@ export function registerAsrIpc(): void {
     }
   });
 
-  ipcMain.handle('asr:stream-cancel', async (_event, sessionId?: string) => {
+  handle('asr:stream-cancel', async (_event, sessionId?: string) => {
     const current = activeStream;
     if (!current) {
       preRollFrames = [];
@@ -171,7 +187,7 @@ export function registerAsrIpc(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('asr:polish-text', async (_e, rawText: string) => {
+  handle('asr:polish-text', async (_e, rawText: string) => {
     try {
       if (typeof rawText !== 'string') return { ok: false, error: 'text must be a string', text: '' };
       if (rawText.length > MAX_POLISH_CHARS) return { ok: false, error: 'text is too large', text: rawText.slice(0, MAX_POLISH_CHARS) };

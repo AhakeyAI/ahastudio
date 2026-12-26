@@ -1,8 +1,19 @@
-import { memo, useEffect, useId, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import type { BundledLanguage } from 'shiki/langs';
 import { detectCodeLanguage } from '../../lib/code-language';
 import type { CodeHighlightAppearance } from '../../lib/code-syntax-highlight';
-import { requestCodeHighlight, type CodeHighlightTokens } from '../../lib/code-syntax-highlight-client';
+import {
+  cancelCodeHighlight,
+  peekCachedCodeHighlight,
+  requestCodeHighlight,
+  type CodeHighlightTokens,
+} from '../../lib/code-syntax-highlight-client';
+import {
+  startProgressiveDiffHighlight,
+  type HighlightableDiffSegment,
+  type ProgressiveDiffHighlightRun,
+  type RowRange,
+} from '../../lib/diff-highlight-queue';
 import type { DiffLine } from '../../lib/git-panel-model';
 import { DIFF_SIGN, diffFileSegments, diffSizer, isPickableRow, type DiffLineSelection } from '../../lib/unified-diff-model';
 import { selectionBounds } from '../../lib/virtual-list';
@@ -14,40 +25,79 @@ import './unified-diff.css';
 const MAX_HIGHLIGHT_SEGMENTS = 48;
 
 /**
- * Shiki tokens for every row. Rows are split at file headers, so a multi-file worktree diff colours
- * each file with its own grammar; a single-file diff uses `fallbackPath`.
+ * Progressive, viewport-prioritized Shiki tokens per file segment. Cached segments paint on
+ * frame 0; visible segments color first without waiting for offscreen files, and scrolling
+ * re-prioritizes remaining segments on the fly.
  */
-function useDiffHighlight(rows: readonly DiffLine[], fallbackPath: string | null, appearance: CodeHighlightAppearance): CodeHighlightTokens {
+function useDiffHighlight(
+  rows: readonly DiffLine[],
+  fallbackPath: string | null,
+  appearance: CodeHighlightAppearance,
+  visibleRange: RowRange | null,
+): CodeHighlightTokens {
   const consumer = useId();
-  const segments = useMemo(
+  const segments = useMemo<HighlightableDiffSegment[]>(
     () => diffFileSegments(rows, fallbackPath)
       .slice(0, MAX_HIGHLIGHT_SEGMENTS)
       .flatMap((seg) => {
         const lang = seg.path ? detectCodeLanguage(seg.path) : null;
-        return lang ? [{ ...seg, lang }] : [];
+        return lang ? [{ start: seg.start, end: seg.end, lang: lang as BundledLanguage }] : [];
       }),
     [rows, fallbackPath],
   );
+  const visibleRangeRef = useRef<RowRange | null>(visibleRange);
+  visibleRangeRef.current = visibleRange;
+
+  // Frame-0 synchronous cache hydration avoids monochrome flash on reopen or cached segments.
+  const cachedTokens = useMemo<CodeHighlightTokens>(() => {
+    if (!segments.length) return null;
+    let hits = 0;
+    const out: NonNullable<CodeHighlightTokens> = new Array(rows.length).fill(null);
+    for (const seg of segments) {
+      const cached = peekCachedCodeHighlight(
+        { kind: 'diff', rows: rows.slice(seg.start, seg.end) },
+        seg.lang,
+        appearance,
+      );
+      if (!cached) continue;
+      hits += 1;
+      for (let j = 0; j < cached.length; j += 1) out[seg.start + j] = cached[j] ?? null;
+    }
+    return hits > 0 ? out : null;
+  }, [rows, segments, appearance]);
+
   const [result, setResult] = useState<{ rows: readonly DiffLine[]; appearance: CodeHighlightAppearance; tokens: CodeHighlightTokens } | null>(null);
+  const runRef = useRef<ProgressiveDiffHighlightRun | null>(null);
+
   useEffect(() => {
     if (!segments.length) return;
-    let cancelled = false;
-    void Promise.all(segments.map((seg, i) => requestCodeHighlight(
-      `${consumer}:${i}`,
-      { kind: 'diff', rows: rows.slice(seg.start, seg.end) },
-      seg.lang as BundledLanguage,
+    const run = startProgressiveDiffHighlight({
+      consumer,
+      rows,
+      segments,
       appearance,
-    ))).then((parts) => {
-      if (cancelled) return;
-      const tokens: NonNullable<CodeHighlightTokens> = new Array(rows.length).fill(null);
-      parts.forEach((part, i) => part?.forEach((line, j) => { tokens[segments[i]!.start + j] = line; }));
-      setResult({ rows, appearance, tokens });
+      getVisibleRange: () => visibleRangeRef.current,
+      peek: peekCachedCodeHighlight,
+      request: requestCodeHighlight,
+      cancel: (segConsumer) => cancelCodeHighlight(segConsumer, 'diff'),
+      onUpdate: (tokens) => setResult({ rows, appearance, tokens }),
     });
+    runRef.current = run;
     return () => {
-      cancelled = true;
+      run.dispose();
+      if (runRef.current === run) runRef.current = null;
     };
   }, [consumer, rows, segments, appearance]);
-  return result && result.rows === rows && result.appearance === appearance ? result.tokens : null;
+
+  const visibleKey = visibleRange ? `${visibleRange.start}:${visibleRange.end}` : '';
+  useEffect(() => {
+    if (visibleKey) runRef.current?.notifyScroll();
+  }, [visibleKey]);
+
+  if (result && result.rows === rows && result.appearance === appearance) {
+    return result.tokens;
+  }
+  return cachedTokens;
 }
 
 export interface UnifiedDiffViewProps {
@@ -75,10 +125,11 @@ export interface UnifiedDiffViewProps {
 export const UnifiedDiffView = memo(function UnifiedDiffView({
   rows, path = null, layout, selection = null, onPickLine, header, footer, appearance, ariaLabel, className,
 }: UnifiedDiffViewProps) {
-  const tokens = useDiffHighlight(rows, path, appearance);
   const sizer = useMemo(() => diffSizer(rows), [rows]);
   const { lo, hi } = selectionBounds(selection, rows.length);
   const { scrollRef, contentRef, items, pad, windowed } = useFixedLineWindow(rows.length);
+  const visibleRange = items.length > 0 ? { start: items[0]!, end: items[items.length - 1]! } : null;
+  const tokens = useDiffHighlight(rows, path, appearance, visibleRange);
   const pick = onPickLine
     ? (index: number) => (event: MouseEvent) => {
       event.preventDefault();

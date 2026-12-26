@@ -244,6 +244,31 @@ test('kill removes a clean member worktree; a dirty one survives unless forced (
   assert.ok(!existsSync(dirty.worktreePath), 'forced kill discards the worktree');
 });
 
+test('kill stops an actively working member and removes its clean worktree', async (t) => {
+  const repo = makeRepo(t);
+  let turnStarted;
+  const started = new Promise((resolve) => { turnStarted = resolve; });
+  class HangingTurnDriver extends IdleDriver {
+    async startTurn() {
+      this.busy = true;
+      turnStarted();
+      return { status: 'accepted' };
+    }
+  }
+  const { service } = await makeService(t, { launchDriver: (spec) => new HangingTurnDriver(spec) });
+  const swarm = await service.createSwarm({ title: 'w', objective: 'o', repoPath: repo });
+  const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
+  const worker = await service.addMember(coordinator, { name: 'busy', cli: 'codex', brief: 'stay working' });
+  await started;
+  await waitFor(() => service.store.getMember(worker.id)?.state === 'working', 'member working');
+
+  const { existsSync } = await import('node:fs');
+  assert.ok(existsSync(worker.worktreePath));
+  await service.killMember(swarm.id, 'busy');
+  assert.equal(service.store.getMember(worker.id).state, 'killed');
+  assert.ok(!existsSync(worker.worktreePath), 'clean worktree of a stopped working member is removed on kill');
+});
+
 test('plain conversations mount only the project memory tools, and never beside a lobby', async (t) => {
   const cwd = process.cwd();
   const dir = mkdtempSync(join(cwd, '.agent-session-test-'));

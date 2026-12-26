@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
+import type { AppState } from '../persistence/sqlite/client.js';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { validateLocalDirectoryPath } from '../git/git-exec.js';
@@ -46,21 +47,25 @@ async function measure(path: string): Promise<number> {
 
 // New allocations switch at restart. Bindings and execution claims stay on the control disk.
 export class CollaborationStorage {
-  readonly defaultRoot = join(homedir(), 'AhaStation');
+  readonly defaultRoot = join(homedir(), 'AhaStudio-Projects');
   readonly active: string;
-  private readonly file: string;
   private data: Registry;
   private error?: string;
-  private readonly legacy: Record<Area, string>;
+  private pending = Promise.resolve();
 
-  constructor(private readonly userData: string, private readonly program = dirname(process.execPath)) {
-    this.file = join(userData, 'collaboration', 'storage.json');
-    this.legacy = { repos: join(this.defaultRoot, 'repos'), workers: join(userData, 'remote-worker-intents'),
-      reviews: join(userData, 'remote-review') };
+  static async openRegistry(userData: string, db: AppState, program = dirname(process.execPath)) {
+    const { document, revision } = await db.readCollaboration('storage');
+    const { count } = await db.readCollaborationRecovery();
+    return new CollaborationStorage(userData, db, program, revision, document, count);
+  }
+
+  private constructor(private readonly userData: string, private readonly db: AppState,
+    private readonly program: string, private revision: number, document: Record<string, unknown> | null,
+    private readonly recoveryCount: number) {
     this.data = { selected: this.defaultRoot, roots: {}, bindings: {}, pendingRepos: [] };
     try {
-      if (stat(this.file)) {
-        const saved: Registry = JSON.parse(readFileSync(this.file, 'utf8'));
+      if (document) {
+        const saved = document as Registry;
         const roots = Object.keys(saved.roots);
         if (!Array.isArray(saved.pendingRepos) || !saved.pendingRepos.every(name =>
             typeof name === 'string' && saved.bindings['repos/' + name]) ||
@@ -69,23 +74,27 @@ export class CollaborationStorage {
             !Object.entries(saved.bindings).every(([key, dir]) => {
               const area = key.split('/')[0] as Area;
               if (key.startsWith('github/')) return roots.includes(dir);
-              return areas.includes(area) && (dir === this.legacy[area] || roots.some(root => join(root, area) === dir));
+              return areas.includes(area) && roots.some(root => join(root, area) === dir);
             })) throw new Error();
         this.data = saved;
       }
     } catch {
-      this.error = '协作位置登记损坏，已暂停文件操作。请恢复原 storage.json 后重启，切勿删除执行记录。';
+      this.error = '协作位置登记损坏，已暂停文件操作。请恢复原配置后重启，切勿删除执行记录。';
     }
     this.active = this.data.selected;
   }
 
   private save(next: Registry) {
     if (this.error) throw new Error(this.error);
-    mkdirSync(dirname(this.file), { recursive: true });
-    const tmp = this.file + '.' + randomUUID();
-    writeFileSync(tmp, JSON.stringify(next), { flag: 'wx', mode: 0o600, flush: true });
-    renameSync(tmp, this.file);
     this.data = next;
+    this.pending = this.pending.then(async () => {
+      this.revision = await this.db.saveCollaboration('storage', this.revision, next);
+    });
+    void this.pending.catch(() => { this.error = '协作位置写入失败，已暂停文件操作。'; });
+  }
+
+  flush() {
+    return this.pending;
   }
 
   private check(root: string) {
@@ -141,13 +150,10 @@ export class CollaborationStorage {
     if (this.error) throw new Error(this.error);
     const key = area + '/' + name;
     const bound = this.data.bindings[key];
-    const legacy = this.legacy[area];
-    const dir = bound ?? (stat(join(legacy, name)) ? legacy : join(this.active, area));
+    const dir = bound ?? join(this.active, area);
     const root = dirname(dir);
-    if (dir !== legacy || area === 'repos') {
-      if (claim && !bound) this.partition(root, area);
-      else this.check(root);
-    }
+    if (claim && !bound) this.partition(root, area);
+    else this.check(root);
     if (stat(dir)) {
       plain(dir);
       checkPath(dir);
@@ -172,7 +178,7 @@ export class CollaborationStorage {
     if (claim && area === 'workers' && (bound || exists)) throw new Error('此任务尝试已有执行记录，禁止重派。');
     if (!bound && (claim || exists)) {
       const pendingRepos = area === 'repos' && !exists ? [...this.data.pendingRepos, name] : this.data.pendingRepos;
-      const roots = dir !== legacy && !this.data.roots[root] ? { ...this.data.roots, [root]: plain(root) } : this.data.roots;
+      const roots = !this.data.roots[root] ? { ...this.data.roots, [root]: plain(root) } : this.data.roots;
       this.save({ ...this.data, roots, pendingRepos, bindings: { ...this.data.bindings, [key]: dir } });
     } else if (area === 'repos' && exists && this.data.pendingRepos.includes(name)) {
       this.save({ ...this.data, pendingRepos: this.data.pendingRepos.filter(item => item !== name) });
@@ -185,7 +191,7 @@ export class CollaborationStorage {
   }
 
   knownReview(handle: string) {
-    return join(this.data.bindings['reviews/' + handle] ?? this.legacy.reviews, handle);
+    return join(this.data.bindings['reviews/' + handle] ?? join(this.active, 'reviews'), handle);
   }
 
   checkManaged(projectId: string, path: string) {
@@ -204,7 +210,7 @@ export class CollaborationStorage {
   }
 
   reviewRoots() {
-    return [this.legacy.reviews, ...Array.from(new Set([this.active, ...Object.keys(this.data.roots)]), root => join(root, 'reviews'))];
+    return Array.from(new Set([this.active, ...Object.keys(this.data.roots)]), root => join(root, 'reviews'));
   }
 
   view() {
@@ -213,24 +219,22 @@ export class CollaborationStorage {
     };
     const previous = [...new Set([this.defaultRoot, ...Object.keys(this.data.roots)])]
       .filter(root => root !== this.data.selected && (this.data.roots[root] || available(root)));
-    for (const dir of [this.legacy.workers, this.legacy.reviews]) if (available(dir)) previous.push(dir);
-    return { error: this.error, selected: this.data.selected, active: this.active, defaultRoot: this.defaultRoot, previous };
+    return { error: this.error, recoveryCount: this.recoveryCount, selected: this.data.selected, active: this.active, defaultRoot: this.defaultRoot, previous };
   }
 
   open(index?: number) {
     if (this.error) throw new Error(this.error);
     const root = index === undefined ? this.data.selected : this.view().previous[index];
     if (!root) throw new Error('位置已变化。');
-    if (root !== this.legacy.workers && root !== this.legacy.reviews) {
-      this.check(root);
-      if (!this.data.roots[root] && root === this.data.selected) this.select(root);
-    }
+    this.check(root);
+    if (!this.data.roots[root] && root === this.data.selected) this.select(root);
     plain(root);
     return root;
   }
 
   async usage() {
     const root = this.open();
+    await this.flush();
     const sizes: Record<string, number> = {};
     for (const area of areas) {
       const dir = join(root, area);

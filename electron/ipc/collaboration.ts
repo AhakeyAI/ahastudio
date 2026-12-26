@@ -88,7 +88,9 @@ export function registerCollaborationIpc(
     }).strict().parse(raw);
     if (action === 'usage') return storage.usage();
     if (action === 'open') {
-      const error = await shell.openPath(storage.open(index));
+      const path = storage.open(index);
+      await storage.flush();
+      const error = await shell.openPath(path);
       if (error) throw new Error(error);
       return;
     }
@@ -100,7 +102,10 @@ export function registerCollaborationIpc(
       type: 'question', message: '更改本机协作文件位置？', defaultId: 0, cancelId: 0, buttons: ['取消', '确认更改'],
       detail: path + '\n重启后用于新数据。已有任务、仓库和成果继续使用原位置，请保留原磁盘。',
     });
-    if (answer.response === 1) storage.select(path);
+    if (answer.response === 1) {
+      storage.select(path);
+      await storage.flush();
+    }
   });
   ipcMain.handle('collaboration:get-state', event => {
     if (!authorizeSettingsAction(event)) throw new Error('Unauthorized IPC sender');
@@ -114,7 +119,7 @@ export function registerCollaborationIpc(
     return view();
   });
   ipcMain.handle('collaboration:register-account', async (event, value: unknown) => {
-    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口注册协作账号。');
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStudio 的设置窗口注册协作账号。');
     const input = signInInput.parse(value);
     const { status, recoveryCode, connectionError } = await service.registerAccount(input.hubUrl, input.login, input.password);
     try {
@@ -132,20 +137,20 @@ export function registerCollaborationIpc(
     return view();
   });
   ipcMain.handle('collaboration:configure-device', async (event, value: unknown) => {
-    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口设置远端接单。');
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStudio 的设置窗口设置远端接单。');
     const input = deviceInput.parse(value);
     await service.configuration.configureDevice(input.acceptingTasks, input.maxConcurrency);
     return view();
   });
   ipcMain.handle('collaboration:configure-auto-prepare', async (event, value: unknown) => {
     if (!authorizeSettingsAction(event)) {
-      throw new Error('请在 AhaStation 的设置窗口设置自动准备仓库。');
+      throw new Error('请在 AhaStudio 的设置窗口设置自动准备仓库。');
     }
     await service.configuration.configureAutoPrepare(repositoryPreparationInput.parse(value));
     return view();
   });
   ipcMain.handle('collaboration:authorize-project', async (event, value: unknown) => {
-    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口授权协作项目。');
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStudio 的设置窗口授权协作项目。');
     const { projectId, allowRemotePush, allowOriginApproval, useExisting } = authorizationInput.parse(value);
     const before = service.getStatus();
     const project = service.configuration.listProjects().find(project => project.projectId === projectId);
@@ -230,7 +235,7 @@ export function registerCollaborationIpc(
     return view();
   });
   ipcMain.handle('collaboration:revoke-project', async (event, value: unknown) => {
-    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStation 的设置窗口撤销协作项目。');
+    if (!authorizeSettingsAction(event)) throw new Error('请在 AhaStudio 的设置窗口撤销协作项目。');
     await service.configuration.revokeProject(projectIdInput.parse(value));
     return view();
   });
@@ -383,17 +388,24 @@ export function registerRemoteTerminalIpc(
   handleSecure('collaboration:review-root', {
     authorize: authorizeMetrics, handler: () => service.configuration.storage?.reviewRoots() ?? [reviews?.reviewRoot].filter(Boolean),
   });
+  const cleaning = new Set<string>();
   handleSecure('collaboration:clean-reviews', {
     authorize: manage,
     schema: z.object({ dispatchId, attemptId: dispatchId, oid: z.string().regex(/^[a-f0-9]{40,64}$/) }).strict(),
-    async handler({ dispatchId, attemptId, oid }) {
+    async handler({ dispatchId, attemptId, oid }, event) {
       if (!reviews) throw new Error('当前无法清理审查目录。');
-      const answer = await dialog.showMessageBox({ type: 'warning', defaultId: 0, cancelId: 0,
-        buttons: ['取消', '清理旧目录'], message: '移除此任务的旧审查工作树？',
-        detail: '请先关闭相关页签和外部编辑器。仅移除核验通过的旧目录，保留所有成果分支和本轮审查目录。',
-      });
-      if (!answer.response) return;
-      return reviews.cleanReviews(dispatchId, attemptId, oid);
+      if (cleaning.has(dispatchId)) throw new Error('该任务的审查目录正在清理。');
+      cleaning.add(dispatchId);
+      try {
+        const answer = await dialog.showMessageBox({ type: 'warning', defaultId: 0, cancelId: 0,
+          buttons: ['取消', '清理旧目录'], message: '移除此任务的旧审查工作树？',
+          detail: '请先关闭相关页签和外部编辑器。仅移除核验通过的旧目录，保留所有成果分支和本轮审查目录。',
+        });
+        if (!answer.response || manage(event) !== true) return;
+        return await reviews.cleanReviews(dispatchId, attemptId, oid);
+      } finally {
+        cleaning.delete(dispatchId);
+      }
     },
   });
   handleSecure('collaboration:resolve-review', {
@@ -433,7 +445,7 @@ export function registerRemoteTerminalIpc(
   });
   const workerTask = (id: string) => {
     const proxy = getProxy(id);
-    const task = proxy?.hubTaskId ? service.getTask(proxy.hubTaskId) : undefined;
+    const task = proxy?.hubTaskId ? outgoingTask(service, proxy.hubTaskId) : undefined;
     if (!service.getStatus().connected) throw new Error('正在等待 Hub 重新连接…');
     if (!task || !service.configuration.getProjectGrant(String(task.projectId))?.authorized ||
         task.transport !== 'peer' || task.attemptId !== proxy?.attemptId ||

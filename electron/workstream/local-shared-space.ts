@@ -2,15 +2,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { durableWriteTempPath, writeFileDurableSync } from '../persistence/durable-file-write.js';
-import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';
+import { sqliteSharedSpace } from '../persistence/sqlite-shared-space.js';
+import type { OrchestrationState, SharedDocRecord, SharedCommentRecord } from '../persistence/sqlite/client.js';
 import {
   checkSharedSpacePath,
   SHARED_SPACE_CONFLICTS_DIRNAME,
-  SHARED_SPACE_MANIFEST_FILENAME,
   SHARED_SPACE_MAX_DOC_BYTES,
   SHARED_SPACE_VERSIONS_DIRNAME,
   SETUP_NOTES_MAX_BYTES,
   SETUP_NOTES_PREFIX,
+  type SharedDocDeleteResult,
   type SharedDocWriteResult,
   type SharedSpaceProvider,
 } from './shared-space-provider.js';
@@ -24,11 +25,9 @@ import {
   type SharedSpaceDocument,
 } from './workstream-types.js';
 
-export const SHARED_SPACE_DIRNAME = 'space';
-export const SHARED_SPACE_MANIFEST_VERSION = 1;
 const MAX_VERSION_SNAPSHOT_BYTES = 512 * 1024;
 const MAX_STORED_VERSIONS = 10;
-/** Default single-read text budget for MCP `SpaceDoc(read)` (§5.2.2: 24 KiB). */
+/** Default single-read text budget for MCP `SpaceDoc(read)` (24 KiB). */
 export const DEFAULT_SPACE_DOC_READ_MAX_BYTES = 24 * 1024;
 
 export interface SpaceDocTextReadOptions {
@@ -145,7 +144,7 @@ function sliceUtf8LineFromOffset(
 }
 
 /**
- * Formats a Shared File Space text document read under the §5.2.2 context budget:
+ * Formats a Shared File Space text document read under the single-read context budget:
  * - small documents (≤ 24 KiB) without line range return full `content`;
  * - documents > 24 KiB without line range return a head/tail preview, `totalLines`, and
  *   `offsetLine` / `limitLines` segmented-reading guidance instead of flooding the context;
@@ -290,20 +289,7 @@ export function formatSpaceDocTextRead(text: string, opts: SpaceDocTextReadOptio
   };
 }
 
-interface SpaceManifestState {
-  version: number;
-  docs: SharedSpaceDocument[];
-  comments: SharedDocComment[];
-}
-
-interface SpaceEntry {
-  root: string;
-  parentReadOnly: boolean;
-  repo: VersionedSnapshotRepository<SpaceManifestState>;
-  docs: Map<string, SharedSpaceDocument>;
-  comments: SharedDocComment[];
-}
-
+interface SpaceEntry { root: string; docs: Map<string, SharedSpaceDocument> }
 type Failure = Extract<SharedDocWriteResult, { ok: false }>;
 
 function sha256(content: Buffer): string {
@@ -313,10 +299,6 @@ function sha256(content: Buffer): string {
 function docKey(path: string): string {
   // One logical doc per file even on case-insensitive filesystems.
   return path.toLowerCase();
-}
-
-function clone<T>(value: T): T {
-  return structuredClone(value);
 }
 
 /** A non-ENOENT read failure (EBUSY / EACCES / EPERM ...) as a retryable result, never a throw. */
@@ -331,7 +313,10 @@ function isInside(root: string, target: string): boolean {
 }
 
 export interface LocalSharedSpaceOptions {
-  /** Directory holding one folder per Workstream (`<userData>/workstreams`). */
+  db: OrchestrationState;
+  flush?: () => Promise<void>;
+  /** Drains pending runtime commits without throwing historical write failures (read paths). */
+  settleForRead?: () => Promise<void>;
   workstreamsRoot: () => string;
   /** Optional host gate, e.g. `WorkstreamStore.assertWritable`; a throw maps to `read_only`. */
   assertWritable?: (workstreamId: string) => void;
@@ -340,147 +325,92 @@ export interface LocalSharedSpaceOptions {
   readFile?: (file: string) => Buffer;
 }
 
-/**
- * Local Shared File Space under `<workstreamsRoot>/<id>/space/` (D3). Content is published with a
- * durable temp+fsync+rename. New documents reserve their manifest entry before publication;
- * updates publish content first. On open, reconciliation drops missing reservations and
- * advances versions for content changed since the last manifest commit.
- */
+function document(row: SharedDocRecord): SharedSpaceDocument {
+  return { ...row, mime: row.mime as SharedDocMime, createdAt: new Date(row.createdAt).toISOString(), updatedAt: new Date(row.updatedAt).toISOString() };
+}
+function commentView(row: SharedCommentRecord): SharedDocComment {
+  return { id: row.id, docPath: row.docPath, author: row.author, body: row.body, status: row.status,
+    ...(row.anchorText ? { anchorText: row.anchorText } : {}), createdAt: new Date(row.createdAt).toISOString(),
+    resolvedAt: row.resolvedAt === null ? null : new Date(row.resolvedAt).toISOString() };
+}
 export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   readonly kind = 'local' as const;
   private readonly spaces = new Map<string, SpaceEntry>();
   private readonly now: () => number;
   private readonly readFile: (file: string) => Buffer;
 
+  private coordinator?: ReturnType<typeof sqliteSharedSpace>;
+  private readonly active = new Map<string, Set<Promise<unknown>>>();
+  private readonly removing = new Set<string>();
+  private readonly revisions = new Map<string, number>();
+  private revisionSeq = 0;
+  private bump(id: string): void {
+    this.revisions.set(id, ++this.revisionSeq);
+  }
+  changeRevision(workstreamId: string): number {
+    return this.revisions.get(workstreamId) ?? 0;
+  }
+  private get db(): OrchestrationState {
+    return this.options.db;
+  }
+  private get files() {
+    return this.coordinator ??= sqliteSharedSpace(this.db, this.options.workstreamsRoot(), { now: this.now });
+  }
+  async recover(): Promise<void> {
+    await this.files.recover();
+    for (const ws of await this.db.listWorkstreams()) {
+      this.bump(ws.id);
+      await this.listDocs(ws.id);
+    }
+  }
   constructor(private readonly options: LocalSharedSpaceOptions) {
     this.now = options.now ?? (() => Date.now());
     this.readFile = options.readFile ?? ((file) => readFileSync(file));
-  }
-
-  private nowIso(): string {
-    return new Date(this.now()).toISOString();
   }
 
   spaceRoot(workstreamId: string): string {
     if (!isWorkstreamId(workstreamId)) {
       throw new WorkstreamError('invalid_argument', `无效的 Workstream id：${String(workstreamId)}`);
     }
-    return join(this.options.workstreamsRoot(), workstreamId, SHARED_SPACE_DIRNAME);
+    return join(this.options.workstreamsRoot(), workstreamId);
   }
-
-  private safeStorageRoot(root: string): boolean {
-    // The configured workstreams directory is the trust anchor. Never follow a linked
-    // Workstream, space, manifest or backup location during load, recovery or shutdown.
-    const metadata = join(root, SHARED_SPACE_MANIFEST_FILENAME);
-    for (const path of [dirname(root), root, metadata, metadata + '.bak', join(root, '.space-manifest-backups')]) {
-      const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat?.isSymbolicLink()) return false;
+  private open(id: string): SpaceEntry {
+    const root = this.spaceRoot(id);
+    if ([dirname(root), root].some(path => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())) {
+      throw new WorkstreamError('invalid_argument', '共享空间路径不能经过符号链接。');
     }
-    return true;
-  }
-
-  private parentReadOnly(workstreamId: string): boolean {
-    try {
-      this.options.assertWritable?.(workstreamId);
-      return false;
-    } catch {
-      return true;
-    }
-  }
-
-  private open(workstreamId: string): SpaceEntry {
-    const existing = this.spaces.get(workstreamId);
-
-    // Reads never create `space/`; the folder appears with the first accepted write.
-    const root = this.spaceRoot(workstreamId);
-    if (!this.safeStorageRoot(root)) throw new WorkstreamError('invalid_argument', '共享空间或其索引经过符号链接。');
-    const parentReadOnly = this.parentReadOnly(workstreamId);
-    if (existing && existing.parentReadOnly === parentReadOnly) return existing;
-    const entry: SpaceEntry = {
-      root,
-      parentReadOnly,
-      docs: new Map(),
-      comments: [],
-      repo: null as unknown as VersionedSnapshotRepository<SpaceManifestState>,
-    };
-    entry.repo = new VersionedSnapshotRepository<SpaceManifestState>({
-      resolveFile: () => join(root, SHARED_SPACE_MANIFEST_FILENAME),
-      version: SHARED_SPACE_MANIFEST_VERSION,
-      exportSnapshot: () => ({
-        version: SHARED_SPACE_MANIFEST_VERSION,
-        docs: [...entry.docs.values()],
-        comments: entry.comments,
-      }),
-      resetState: () => {
-        entry.docs.clear();
-        entry.comments = [];
-      },
-      backupDirName: '.space-manifest-backups',
-      backupFilePrefix: 'space-manifest-',
-      logPrefix: `[workstream-space ${workstreamId}]`,
-      migrationLabel: 'shared space manifest',
-      unreadableMessage: `Shared space manifest for ${workstreamId} and its backups are unreadable; original files preserved`,
-    });
-    entry.repo.load((parsed) => {
-      entry.docs.clear();
-      for (const doc of Array.isArray(parsed.docs) ? parsed.docs : []) {
-        if (doc && typeof doc.path === 'string') entry.docs.set(docKey(doc.path), doc);
-      }
-      entry.comments = Array.isArray(parsed.comments) ? parsed.comments : [];
-    }, { readOnly: parentReadOnly });
-    this.spaces.set(workstreamId, entry);
-    if (!entry.repo.isReadOnly()) this.reconcile(workstreamId, entry);
+    const entry = this.spaces.get(id) ?? { root, docs: new Map<string, SharedSpaceDocument>() };
+    this.spaces.set(id, entry);
     return entry;
   }
-
-  /** Re-aligns the manifest with the bytes on disk after a crash between content and manifest writes. */
-  private reconcile(workstreamId: string, entry: SpaceEntry): void {
-    let changed = false;
-    for (const [key, doc] of [...entry.docs]) {
-      const file = this.safeFile(entry, doc.path);
-      if (!file) {
-        console.warn(`[workstream-space ${workstreamId}] ${doc.path} now resolves through a link or outside the space; kept in manifest, not read`);
-        continue;
-      }
-      let content: Buffer;
-      try {
-        content = this.readFile(file);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          console.warn(`[workstream-space ${workstreamId}] ${doc.path} is missing on disk; dropped from manifest`);
-          entry.docs.delete(key);
-          changed = true;
-        } else {
-          // EBUSY / EACCES / EPERM (antivirus, sync clients, locks): never drop an index entry for a file that may exist.
-          console.warn(`[workstream-space ${workstreamId}] could not read ${doc.path} (${code ?? 'error'}); kept in manifest`);
-        }
-        continue;
-      }
-      const digest = sha256(content);
-      if (digest !== doc.sha256) {
-        entry.docs.set(key, {
-          ...doc,
-          version: doc.version + 1,
-          sha256: digest,
-          sizeBytes: content.length,
-          updatedByAgentId: 'host-recovery',
-          updatedAt: this.nowIso(),
-        });
-        changed = true;
-      }
+  private isWritable(id: string): boolean {
+    try { this.options.assertWritable?.(id); return true; }
+    catch { return false; }
+  }
+  private async flushForRead(): Promise<void> {
+    if (this.options.settleForRead) {
+      await this.options.settleForRead();
+    } else if (this.options.flush) {
+      await this.options.flush().catch(() => undefined);
     }
-    if (changed) this.commitManifest(entry);
   }
-
-  private commitManifest(entry: SpaceEntry): void {
-    entry.repo.flushSync();
+  private openForWrite(id: string): SpaceEntry | Failure {
+    try { this.options.assertWritable?.(id); } catch { return { ok: false, code: 'read_only', message: '共享空间不可写。' }; }
+    try { return this.open(id); } catch { return { ok: false, code: 'invalid_path', message: '共享空间路径无效。' }; }
   }
-
-  /**
-   * Resolves a validated logical path to an absolute file path, refusing any symlink or junction on
-   * the way and any real path that lands outside the space root. Returns null when unsafe.
-   */
+  private async track<T>(id: string, work: () => Promise<T>, mode: 'read' | 'write' = 'write'): Promise<T> {
+    if (this.removing.has(id)) throw new WorkstreamError('state_read_only', '共享空间正在删除。');
+    const active = this.active.get(id) ?? new Set<Promise<unknown>>();
+    this.active.set(id, active);
+    const drain = mode === 'read' ? () => this.flushForRead() : this.options.flush;
+    if (mode === 'write') this.bump(id);
+    const pending = Promise.resolve().then(drain).then(work);
+    active.add(pending);
+    try { return await pending; } finally {
+      active.delete(pending);
+      if (mode === 'write') this.bump(id);
+    }
+  }
   private safeFile(entry: SpaceEntry, logicalPath: string): string | null {
     const check = checkSharedSpacePath(logicalPath);
     return check.ok ? this.safeSegments(entry, check.segments) : null;
@@ -516,30 +446,6 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     return join(entry.root, ...segments);
   }
 
-  private openForWrite(workstreamId: string): SpaceEntry | Failure {
-    try {
-      return this.open(workstreamId);
-    } catch (error) {
-      if (error instanceof WorkstreamError && error.code === 'invalid_argument') {
-        return { ok: false, code: 'invalid_path', message: error.message };
-      }
-      throw error;
-    }
-  }
-
-  private writableFailure(workstreamId: string, entry: SpaceEntry): Failure | null {
-    if (entry.repo.isReadOnly()) {
-      return { ok: false, code: 'read_only', message: '共享空间索引为只读（来自更新版本或无法读取），不能写入。' };
-    }
-    try {
-      this.options.assertWritable?.(workstreamId);
-    } catch (error) {
-      return { ok: false, code: 'read_only', message: error instanceof Error ? error.message : String(error) };
-    }
-    return null;
-  }
-
-  /** Call only after `writableFailure` passed: it creates `space/` on the first write. */
   private resolveForWrite(entry: SpaceEntry, path: string): { file: string } | Failure {
     const check = checkSharedSpacePath(path);
     if (!check.ok) return { ok: false, code: 'invalid_path', message: check.message };
@@ -569,32 +475,6 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     mkdirSync(dirname(file), { recursive: true });
     writeFileDurableSync(durableWriteTempPath(file), file, content);
     return rel;
-  }
-
-  private document(
-    workstreamId: string,
-    path: string,
-    content: Buffer,
-    mime: SharedDocMime,
-    actor: string,
-    previous: SharedSpaceDocument | undefined,
-  ): SharedSpaceDocument {
-    const at = this.nowIso();
-    return previous
-      ? { ...previous, mime, sizeBytes: content.length, version: previous.version + 1, sha256: sha256(content), updatedByAgentId: actor, updatedAt: at }
-      : {
-          id: `doc_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          workstreamId,
-          path,
-          mime,
-          sizeBytes: content.length,
-          version: 1,
-          sha256: sha256(content),
-          createdByAgentId: actor,
-          updatedByAgentId: actor,
-          createdAt: at,
-          updatedAt: at,
-        };
   }
 
   /** Saves a lightweight snapshot of the prior text version under `.versions/<docId>/v<N>.txt` for UI diffing. */
@@ -647,62 +527,48 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     }
   }
 
-  private publish(
-    workstreamId: string, entry: SpaceEntry, file: string, path: string, content: Buffer,
-    mime: SharedDocMime, actor: string, previous: SharedSpaceDocument | undefined,
-  ): SharedSpaceDocument {
-    const doc = this.document(workstreamId, path, content, mime, actor, previous);
-    const key = docKey(path);
-    mkdirSync(dirname(file), { recursive: true });
-    if (!previous) {
-      // Reserve metadata first. After a crash, reconcile either finds the published bytes or
-      // drops this reservation on ENOENT. A successful first publication is always discoverable.
-      entry.docs.set(key, doc);
-      try {
-        this.commitManifest(entry);
-        writeFileDurableSync(durableWriteTempPath(file), file, content);
-      } catch (error) {
-        entry.docs.delete(key);
+  async listDocs(workstreamId: string, prefix = ''): Promise<SharedSpaceDocument[]> {
+    await this.flushForRead();
+    const entry = this.open(workstreamId);
+    const rows = await this.db.listSharedDocs({ workstreamId, prefix });
+    const docs = rows.map(document);
+    for (const doc of docs) entry.docs.set(docKey(doc.path), doc);
+    return structuredClone(docs);
+  }
+  async getDoc(workstreamId: string, path: string): Promise<{ doc: SharedSpaceDocument; content: Buffer } | null> {
+    if (!checkSharedSpacePath(path).ok) return null;
+    return this.track(workstreamId, async () => {
+      const found = await this.files.read({ workstreamId, path }).catch(error => {
+        if (error.code === 'PERMISSION') return null;
         throw error;
+      });
+      if (!found?.content) return null;
+      let row: SharedDocRecord | null = found.doc;
+      if (!found.matches && this.isWritable(workstreamId)) {
+        row = await this.observe(found.doc, found.content);
+        if (!row) throw new WorkstreamError('operation_rejected', '共享文档正在变更，请重试。');
       }
-    } else {
-      this.archivePreviousTextVersion(entry, previous, file);
-      writeFileDurableSync(durableWriteTempPath(file), file, content);
-      entry.docs.set(key, doc);
-      this.commitManifest(entry);
-    }
-    return clone(doc);
+      const doc = document(row);
+      this.open(workstreamId).docs.set(docKey(doc.path), doc);
+      return { doc: structuredClone(doc), content: found.content };
+    }, 'read');
   }
-
-  async listDocs(workstreamId: string, prefix?: string): Promise<SharedSpaceDocument[]> {
-    const entry = this.open(workstreamId);
-    const normalized = prefix ? prefix.replace(/^\/+/, '') : '';
-    return [...entry.docs.values()]
-      .filter((d) => !normalized || d.path.startsWith(normalized))
-      .sort((a, b) => a.path.localeCompare(b.path))
-      .map(clone);
-  }
-
-  async getDoc(workstreamId: string, docPath: string): Promise<{ doc: SharedSpaceDocument; content: Buffer } | null> {
-    const entry = this.open(workstreamId);
-    const doc = entry.docs.get(docKey(String(docPath)));
-    const file = doc ? this.safeFile(entry, doc.path) : null;
-    if (!doc || !file) return null;
-    let content: Buffer;
+  private async observe(row: SharedDocRecord, bytes: Buffer) {
+    this.options.assertWritable?.(row.workstreamId);
+    this.bump(row.workstreamId);
     try {
-      content = this.readFile(file);
-    } catch {
-      return null;
+      return await this.db.observeSharedEdit({ workstreamId: row.workstreamId, id: row.id, version: row.version,
+        sha256: sha256(bytes), sizeBytes: bytes.length, at: this.now() });
+    } finally {
+      this.bump(row.workstreamId);
     }
-    if (sha256(content) !== doc.sha256 && !entry.repo.isReadOnly()) {
-      this.reconcile(workstreamId, entry);
-      const current = entry.docs.get(docKey(doc.path));
-      return current ? { doc: clone(current), content } : null;
-    }
-    return { doc: clone(doc), content };
   }
-
-  async writeDoc(input: {
+  writeDoc(input: Parameters<SharedSpaceProvider['writeDoc']>[0]): Promise<SharedDocWriteResult> {
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve(entry);
+    return this.track(input.workstreamId, () => this.write(input), 'write');
+  }
+  private async write(input: {
     workstreamId: string;
     path: string;
     content: Buffer;
@@ -721,51 +587,36 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     if (content.length > SHARED_SPACE_MAX_DOC_BYTES) {
       return { ok: false, code: 'too_large', message: `文件超过 50 MiB 上限（${content.length} 字节）。` };
     }
-    const readOnly = this.writableFailure(input.workstreamId, entry);
-    if (readOnly) return readOnly;
-
-    let existing = entry.docs.get(docKey(input.path));
-    // Re-resolve the stored name: on case-sensitive filesystems `existing.path` may be a different
-    // directory than `input.path`, so its own link/escape walk is what guards the real target.
-    const resolved = this.resolveForWrite(entry, existing?.path ?? input.path);
+    const previous = await this.db.getSharedDoc({ workstreamId: input.workstreamId, path: input.path });
+    const path = previous?.path ?? input.path;
+    const resolved = this.resolveForWrite(entry, path);
     if ('ok' in resolved) return resolved;
-    // The manifest can lag behind an external editor or a pre-upgrade interrupted create.
-    let disk: Buffer | undefined;
-    try {
-      disk = this.readFile(resolved.file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return busyFailure(existing?.path ?? input.path, error);
+    if (previous && previous.version === input.expectedVersion) {
+      try {
+        const bytes = this.readFile(resolved.file);
+        if (sha256(bytes) === previous.sha256) this.archivePreviousTextVersion(entry, document(previous), resolved.file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return busyFailure(path, error);
+      }
     }
-    let changedOnDisk = false;
-    if (disk && (!existing || sha256(disk) !== existing.sha256)) {
-      existing = this.document(input.workstreamId, existing?.path ?? input.path, disk, existing?.mime ?? input.mime, 'host-recovery', existing);
-      entry.docs.set(docKey(existing.path), existing);
-      this.commitManifest(entry);
-      changedOnDisk = true;
-    } else if (!disk && existing) {
-      return { ok: false, code: 'not_found', message: '文档已从磁盘移除，请重新读取。' };
+    const result = await this.files.write({ ...input, path, content });
+    if (!result.ok) {
+      if (result.code === 'conflict' && result.doc) entry.docs.set(docKey(path), document(result.doc));
+      const saved = result.code === 'conflict' ? result.conflictCopy : null;
+      const conflictCopyPath = saved ?? this.saveConflictCopy(entry, path, content);
+      return { ok: false, code: 'version_conflict', currentVersion: result.currentVersion, conflictCopyPath,
+        message: path + ' 版本冲突，未覆盖；副本已保存到 ' + conflictCopyPath };
     }
-    const currentVersion = existing?.version ?? 0;
-    const expected = input.expectedVersion;
-    const conflict = existing ? expected !== existing.version : expected !== undefined && expected !== 0;
-    if (changedOnDisk || conflict) {
-      const conflictCopyPath = this.saveConflictCopy(entry, existing?.path ?? input.path, content);
-      return {
-        ok: false,
-        code: 'version_conflict',
-        currentVersion,
-        conflictCopyPath,
-        message: existing && expected === undefined
-          ? `${existing.path} 已存在（v${currentVersion}）；整篇覆盖必须携带 expectedVersion。你的内容已保存到 ${conflictCopyPath}。`
-          : `${input.path} 当前是 v${currentVersion}，与 expectedVersion=${String(expected)} 不符；未覆盖，你的内容已保存到 ${conflictCopyPath}。`,
-      };
-    }
-    // An existing doc keeps its original path casing so one file never has two names.
-    const doc = this.publish(input.workstreamId, entry, resolved.file, existing?.path ?? input.path, content, input.mime, input.actor, existing);
-    return { ok: true, doc };
+    const doc = document(result.doc);
+    entry.docs.set(docKey(path), doc);
+    return { ok: true, doc: structuredClone(doc) };
   }
-
-  async editTextDoc(input: {
+  editTextDoc(input: Parameters<SharedSpaceProvider['editTextDoc']>[0]): Promise<SharedDocWriteResult> {
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve(entry);
+    return this.track(input.workstreamId, () => this.edit(input), 'write');
+  }
+  private async edit(input: {
     workstreamId: string;
     path: string;
     oldText: string;
@@ -777,16 +628,15 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     if ('ok' in entry) return entry;
     const check = checkSharedSpacePath(input.path);
     if (!check.ok) return { ok: false, code: 'invalid_path', message: check.message };
-    let existing = entry.docs.get(docKey(input.path));
-    if (!existing) return { ok: false, code: 'not_found', message: `文档不存在：${input.path}` };
+    const row = await this.db.getSharedDoc({ workstreamId: input.workstreamId, path: input.path });
+    if (!row) return { ok: false, code: 'not_found', message: `文档不存在：${input.path}` };
+    let existing = document(row);
     if (!SHARED_DOC_TEXT_MIMES.has(existing.mime)) {
       return { ok: false, code: 'unsupported_mime', message: `${existing.path} 不是文本文档，不能局部编辑。` };
     }
     if (typeof input.oldText !== 'string' || !input.oldText || typeof input.newText !== 'string') {
       return { ok: false, code: 'edit_no_match', message: 'oldText 不能为空。' };
     }
-    const readOnly = this.writableFailure(input.workstreamId, entry);
-    if (readOnly) return readOnly;
     const resolved = this.resolveForWrite(entry, existing.path);
     if ('ok' in resolved) return resolved;
     const file = resolved.file;
@@ -800,11 +650,10 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
       return busyFailure(existing.path, error);
     }
     if (sha256(disk) !== existing.sha256) {
-      // Bytes changed outside the provider: record them as their own version first, so the
-      // caller's baseVersion is judged against what is really on disk (stale -> replay or conflict).
-      existing = this.document(input.workstreamId, existing.path, disk, existing.mime, 'host-recovery', existing);
+      const observed = await this.observe(row, disk);
+      if (!observed) return this.editConflict(entry, existing, input, '磁盘文件已在外部修改，请重新核对');
+      existing = document(observed);
       entry.docs.set(docKey(existing.path), existing);
-      this.commitManifest(entry);
     }
     const current = disk.toString('utf8');
     const base = input.baseVersion;
@@ -828,8 +677,36 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     if (next.length > SHARED_SPACE_MAX_DOC_BYTES) {
       return { ok: false, code: 'too_large', message: '编辑后文件超过 50 MiB 上限。' };
     }
-    const doc = this.publish(input.workstreamId, entry, file, existing.path, next, existing.mime, input.actor, existing);
-    return { ok: true, doc };
+    return this.write({ workstreamId: input.workstreamId, path: existing.path, content: next, mime: existing.mime, actor: input.actor, expectedVersion: existing.version });
+  }
+
+  deleteDoc(input: { workstreamId: string; path: string; actor: string; expectedVersion?: number }): Promise<SharedDocDeleteResult> {
+    const entry = this.openForWrite(input.workstreamId);
+    if ('ok' in entry) return Promise.resolve({ ok: false, code: entry.code === 'read_only' ? 'read_only' : 'invalid_path', message: entry.message });
+    const check = checkSharedSpacePath(input.path);
+    if (!check.ok) return Promise.resolve({ ok: false, code: 'invalid_path', message: check.message });
+    return this.track(input.workstreamId, async () => {
+      let removed: Awaited<ReturnType<ReturnType<typeof sqliteSharedSpace>['remove']>>;
+      try {
+        removed = await this.files.remove({ workstreamId: input.workstreamId, path: input.path,
+          ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}) });
+      } catch (error) {
+        if ((error as { code?: string }).code === 'CONFLICT') {
+          return { ok: false, code: 'busy', message: `${input.path} 有尚未完成的写入，未删除；请稍后重试。` };
+        }
+        if ((error as { code?: string }).code === 'PERMISSION') {
+          return { ok: false, code: 'invalid_path', message: `路径越出共享空间或经过符号链接：${input.path}` };
+        }
+        throw error;
+      }
+      if (!removed.ok) {
+        if (removed.code === 'not_found') return { ok: false, code: 'not_found', message: `文档不存在：${input.path}` };
+        return { ok: false, code: 'version_conflict', currentVersion: removed.currentVersion,
+          message: `${input.path} 当前是 v${removed.currentVersion}，与 expectedVersion=${String(input.expectedVersion)} 不符，未删除；请重新读取后再决定。` };
+      }
+      entry.docs.delete(docKey(removed.doc.path));
+      return { ok: true, doc: document(removed.doc) };
+    }, 'write');
   }
 
   private editConflict(
@@ -850,54 +727,36 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
   }
 
   async listComments(workstreamId: string, docPath?: string): Promise<SharedDocComment[]> {
-    const entry = this.open(workstreamId);
-    const key = docPath === undefined ? null : docKey(docPath);
-    return entry.comments.filter((c) => key === null || docKey(c.docPath) === key).map(clone);
+    await this.flushForRead();
+    return (await this.db.listSharedComments({ workstreamId, docPath })).map(commentView);
   }
-
   async addComment(
     workstreamId: string,
     comment: Omit<SharedDocComment, 'id' | 'status' | 'createdAt' | 'resolvedAt'>,
   ): Promise<SharedDocComment> {
-    const entry = this.open(workstreamId);
-    const doc = entry.docs.get(docKey(String(comment.docPath)));
-    if (!doc) throw new WorkstreamError('not_found', `文档不存在：${String(comment.docPath)}`);
+    this.options.assertWritable?.(workstreamId);
     if (typeof comment.body !== 'string' || !comment.body.trim() || comment.body.length > 8_000) {
       throw new WorkstreamError('invalid_argument', '评论内容不能为空且不超过 8000 字符。');
     }
     if (typeof comment.author !== 'string' || !comment.author.trim()) {
       throw new WorkstreamError('invalid_argument', '评论作者不能为空。');
     }
-    const failure = this.writableFailure(workstreamId, entry);
-    if (failure) throw new WorkstreamError('state_read_only', failure.message);
-    const record: SharedDocComment = {
-      id: `cmt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      docPath: doc.path,
-      ...(comment.anchorText ? { anchorText: String(comment.anchorText).slice(0, 500) } : {}),
-      author: comment.author.trim(),
-      body: comment.body.trim(),
-      status: 'open',
-      createdAt: this.nowIso(),
-      resolvedAt: null,
-    };
-    entry.comments.push(record);
-    this.commitManifest(entry);
-    return clone(record);
+    return this.track(workstreamId, async () => {
+      const doc = await this.db.getSharedDoc({ workstreamId, path: comment.docPath });
+      if (!doc) throw new WorkstreamError('not_found', `文档不存在：${comment.docPath}`);
+      return commentView((await this.db.addSharedComment({ workstreamId,
+        id: `cmt_${randomUUID().slice(0, 12)}`, docPath: doc.path, anchorText: comment.anchorText?.slice(0, 500),
+        author: comment.author.trim(), body: comment.body.trim(), at: this.now() })).comment);
+    });
   }
-
-  async resolveComment(workstreamId: string, commentId: string): Promise<SharedDocComment | null> {
-    const entry = this.open(workstreamId);
-    const comment = entry.comments.find((c) => c.id === commentId);
-    if (!comment) return null;
-    if (comment.status === 'resolved') return clone(comment);
-    const failure = this.writableFailure(workstreamId, entry);
-    if (failure) throw new WorkstreamError('state_read_only', failure.message);
-    comment.status = 'resolved';
-    comment.resolvedAt = this.nowIso();
-    this.commitManifest(entry);
-    return clone(comment);
+  async resolveComment(workstreamId: string, id: string): Promise<SharedDocComment | null> {
+    this.options.assertWritable?.(workstreamId);
+    return this.track(workstreamId, async () => {
+      const current = await this.db.sharedComment({ id });
+      if (current?.workstreamId !== workstreamId) return null;
+      return commentView((await this.db.resolveSharedComment({ workstreamId, id, at: this.now() })).comment);
+    });
   }
-
   resolveReadableLocalPath(workstreamId: string, docPath: string): string | null {
     if (!isWorkstreamId(workstreamId)) return null;
     const entry = this.open(workstreamId);
@@ -953,18 +812,25 @@ export class LocalSharedSpaceProvider implements SharedSpaceProvider {
     return Buffer.byteLength(out, 'utf8') <= maxBytes ? out : sliceUtf8Prefix(out, maxBytes);
   }
 
-  /** Forgets a deleted Workstream's space without writing its manifest again. */
-  async forget(workstreamId: string): Promise<void> {
-    const entry = this.spaces.get(workstreamId);
-    this.spaces.delete(workstreamId);
-    await entry?.repo.discard();
+  async forget(id: string): Promise<void> {
+    this.bump(id);
+    this.removing.add(id);
+    await Promise.allSettled(this.active.get(id) ?? []);
+    this.active.delete(id);
   }
-
-  close(): void {
-    for (const [workstreamId, entry] of this.spaces) {
-      // A space that was only read has no folder yet; closing must not create one with an empty manifest.
-      if (!this.parentReadOnly(workstreamId) && !entry.repo.isReadOnly() && this.safeStorageRoot(entry.root) && existsSync(entry.root)) entry.repo.close();
-    }
+  cancelRemoval(id: string): void {
+    this.removing.delete(id);
+    this.bump(id);
+  }
+  removeBodies(id: string): void {
+    this.bump(id);
+    const root = this.open(id).root;
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    this.spaces.delete(id);
+    this.removing.delete(id);
+  }
+  async close(): Promise<void> {
+    for (const id of this.active.keys()) await this.forget(id);
     this.spaces.clear();
   }
 }

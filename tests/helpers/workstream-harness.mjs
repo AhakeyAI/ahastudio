@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { WorkstreamHttpServer } from '../../dist-electron/workstream/workstream-http.js';
 import { WorkstreamService } from '../../dist-electron/workstream/workstream-service.js';
-import { WorkstreamStore } from '../../dist-electron/workstream/workstream-store.js';
+import { runtimeStore, runtimeTimelines } from './sqlite-runtime.mjs';
 
 export const WS_MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
 
@@ -195,19 +195,22 @@ export class FakeTaskDriver {
 export async function makeRuntime(t, {
   root, repo, behaviors = {}, autonomy, workstreamId, extra = {}, availableClis = ['codex', 'claude', 'grok'],
 } = {}) {
-  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  store.load();
+  const store = await runtimeStore(t, root);
   const ws = workstreamId
     ? store.getWorkstream(workstreamId)
     : store.createWorkstream({ title: 'Core Dev', goal: 'Ship W1b', repos: [{ rootPath: repo, label: 'app' }], ...(autonomy ? { autonomy } : {}) });
+  store.setActiveWorkstream(ws.id);
+  await store.flushDurable();
   const turn = { value: null };
   const busy = { value: false };
   const wakes = [];
   const wakeResult = { value: { status: 'accepted' } };
   const drivers = [];
   let http;
+  const { journal, history, timelineHistory } = await runtimeTimelines(root);
   const service = new WorkstreamService({
-    store,
+    store, timelineHistory,
+    drainTimelines: async (id) => { await journal.flush(); timelineHistory.detachWorkstream(id); },
     endpointUrl: () => http.url,
     getActiveTurnOrigin: () => turn.value,
     isOrchestratorBusy: () => busy.value,
@@ -219,18 +222,21 @@ export async function makeRuntime(t, {
     availableClis: () => availableClis,
     ...extra,
   });
+  await service.recoverSpace();
   http = new WorkstreamHttpServer(service);
   await http.listen();
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
-    await service.close();
-    await http.close();
-    store.close();
+    try { await service.close(); } finally {
+      await http.close();
+      store.close();
+      await journal.close();
+    }
   };
   t.after(close);
   const personTurn = (prompt = '好的，继续') => { turn.value = { origin: 'person', startedAt: Date.now() + 5, prompt }; };
   const systemTurn = () => { turn.value = { origin: 'system', startedAt: Date.now() + 5, prompt: '[Workstream · system wake]' }; };
-  return { store, ws, service, http, turn, busy, wakes, wakeResult, drivers, personTurn, systemTurn, close };
+  return { store, ws, service, http, turn, busy, wakes, wakeResult, drivers, personTurn, systemTurn, close, journal, history };
 }

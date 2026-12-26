@@ -309,6 +309,22 @@ const savedWorkspace = {
 };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test('standalone CLI settings never read or overwrite the main window layout', async () => {
+  const calls = [];
+  globalThis.window = { location: { search: '?view=settings&focus=cli-agents' }, vibeMeet: { workspaceState: {
+    get: async () => { calls.push('read'); return { ok: true, state: savedWorkspace }; },
+    set: async () => { calls.push('write'); return { ok: true }; },
+  } } };
+  try {
+    const store = await loadFreshStageStore('standalone-cli-settings');
+    await tick();
+    assert.equal(store.isHydrated(), true);
+    await store.createWindow('terminal', { localCliId: 'shell', title: 'temporary' });
+    await tick();
+    assert.deepEqual(calls, []);
+  } finally { delete globalThis.window; }
+});
+
 test('saved tabs are restored without rewriting the file', async () => {
   const get = deferred();
   const sets = [];
@@ -472,5 +488,31 @@ test('terminal responds to OSC 10/11/12 and CSI ?996n, suppresses snapshot repla
   assert.deepEqual(f.calls.input, []);
 
   await session.close();
+  await f.session.close();
+});
+
+test('binary Uint8Array onData payloads bypass base64, preserve split UTF-8 OSC and bound pending bytes', async () => {
+  const f = fixture();
+  const emitBytes = (bytes, sequence) => {
+    for (const cb of f.data) cb({ ptyId: 'local-a', data: bytes, sequence });
+  };
+  f.session.mount(host);
+  const osc = new TextEncoder().encode('\x1b]7;file://localhost/tmp/%E4%BD%A0%E5%A5%BD\x07');
+  const greeting = new TextEncoder().encode('你好');
+  // Split a 3-byte UTF-8 sequence inside OSC payload / text across two binary packets before connect.
+  const combined = new Uint8Array(osc.length + greeting.length);
+  combined.set(osc, 0);
+  combined.set(greeting, osc.length);
+  const splitAt = osc.length - 4;
+  emitBytes(combined.subarray(0, splitAt), 2);
+  emitBytes(combined.subarray(splitAt), 3);
+  assert.equal(f.session.pendingSize, combined.byteLength);
+  await f.ready({ replay: '', sequence: 1 });
+  assert.equal(f.session.getSnapshot().cwd, '/tmp/你好');
+  assert.equal(f.session.terminal.writes.length, 2);
+  // Stale sequence is ignored; newer binary frame writes cleanly.
+  emitBytes(new TextEncoder().encode('stale'), 3);
+  emitBytes(new TextEncoder().encode('!'), 4);
+  assert.equal(f.session.terminal.writes.at(-1), '!');
   await f.session.close();
 });

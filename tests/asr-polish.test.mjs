@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { polishAsrText } from '../dist-electron/asr-polish.js';
-import { updateSettings } from '../dist-electron/store.js';
+import { listenSafeLoopback } from '../dist-electron/shared/loopback-port.js';
+import { installSettings, updateSettings } from '../dist-electron/store.js';
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
+
+const dir = mkdtempSync(join(tmpdir(), 'aha-asr-polish-'));
+const profile = await openProfile(join(dir, 'profile'));
+await installSettings(profile.appState);
+test.after(async () => {
+  await profile.close();
+  rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+});
 
 test('voice polish uses its dedicated settings and returns the polished response', async (t) => {
   const requests = [];
@@ -15,10 +28,10 @@ test('voice polish uses its dedicated settings and returns the polished response
       res.end(JSON.stringify({ content: [{ type: 'text', text: '整理后的文本' }] }));
     });
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenSafeLoopback(server);
   t.after(() => new Promise(resolve => server.close(resolve)));
   const address = server.address();
-  updateSettings({
+  await updateSettings({
     voicePolishEnabled: true,
     voicePolishApiKey: 'local-test-key',
     voicePolishBaseUrl: `http://127.0.0.1:${address.port}`,
@@ -43,9 +56,9 @@ test('a polish deadline aborts the local HTTP request and returns the transcript
     res.once('close', disconnected);
     deadline.abort(new Error('fixture deadline'));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenSafeLoopback(server);
   t.after(() => { server.closeAllConnections(); server.close(); });
-  updateSettings({ voicePolishEnabled: true, voicePolishApiKey: 'local-test-key',
+  await updateSettings({ voicePolishEnabled: true, voicePolishApiKey: 'local-test-key',
     voicePolishBaseUrl: 'http://127.0.0.1:' + server.address().port });
   assert.equal(await polishAsrText('原文'), '原文');
   await closed;

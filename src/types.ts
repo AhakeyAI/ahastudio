@@ -38,7 +38,145 @@ export interface CollaborationSettingsView {
   }[];
 }
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration' | 'updates';
+
+export type AppUpdateChannel = 'stable' | 'beta';
+
+export interface AppUpdateSettings {
+  channel: AppUpdateChannel;
+  autoCheck: boolean;
+  autoDownload: boolean;
+}
+
+export interface AppUpdateSettingsPatch {
+  channel?: AppUpdateChannel;
+  autoCheck?: boolean;
+  autoDownload?: boolean;
+}
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'unsupported'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'verifying'
+  | 'downloaded'
+  | 'waiting-for-idle'
+  | 'installing'
+  | 'error';
+
+export type AppUpdateErrorPhase = 'check' | 'download' | 'verify' | 'backup' | 'install';
+
+export interface AppUpdateReleaseInfo {
+  version: string;
+  channel: AppUpdateChannel;
+  isPrerelease: boolean;
+  releaseName: string | null;
+  releaseDate: string | null;
+  releaseNotes: string | null;
+  sha512: string | null;
+  sizeBytes: number | null;
+  sourceUrl: string | null;
+  verified: boolean;
+  signatureStatus: 'verified' | 'unsigned-local' | 'unverified';
+}
+
+export interface AppUpdateProgress {
+  percent: number;
+  bytesPerSecond: number;
+  transferred: number;
+  total: number;
+}
+
+export interface AppUpdateBusyWorkItem {
+  kind: 'agent-session' | 'workstream-agent' | 'swarm-member' | 'terminal' | 'workstream-task' | 'background-job';
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+export interface AppUpdateBusyWorkSummary {
+  unavailable?: boolean;
+  busy: boolean;
+  agents: number;
+  terminals: number;
+  tasks: number;
+  backgroundJobs: number;
+  items: AppUpdateBusyWorkItem[];
+}
+
+export interface AppUpdateBackupInfo {
+  id: string;
+  createdAt: number;
+  complete: boolean;
+}
+
+export interface AppUpdateErrorInfo {
+  phase: AppUpdateErrorPhase;
+  message: string;
+  retryable: boolean;
+  at: number;
+}
+
+export interface AppUpdateRecoveryNotice {
+  kind: 'install-failed-reverted' | 'upgraded';
+  fromVersion: string;
+  toVersion: string;
+  channel: AppUpdateChannel;
+  backupId: string | null;
+  backupCreatedAt: number | null;
+  at: number;
+  message: string;
+  detail: string;
+}
+
+export interface AppUpdateSnapshot {
+  supported: boolean;
+  unsupportedReason: string | null;
+  currentVersion: string;
+  currentChannel: AppUpdateChannel;
+  settings: AppUpdateSettings;
+  status: AppUpdateStatus;
+  availableUpdate: AppUpdateReleaseInfo | null;
+  progress: AppUpdateProgress | null;
+  busyWork: AppUpdateBusyWorkSummary;
+  deferredInstall: boolean;
+  lastCheckedAt: number | null;
+  lastError: AppUpdateErrorInfo | null;
+  preUpdateBackup: AppUpdateBackupInfo | null;
+  recoveryNotice: AppUpdateRecoveryNotice | null;
+  feedSourceLabel: string;
+}
+
+export type AppUpdateInstallResult =
+  | { ok: true; installing: true; backup: AppUpdateBackupInfo }
+  | { ok: false; blockedByBusy: true; busyWork: AppUpdateBusyWorkSummary; error: string }
+  | { ok: false; canceled: true; error: string }
+  | { ok: false; error: string };
+
+export interface AppUpdateApi {
+  getState: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  check: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  download: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  cancelDownload: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  install: (opts?: { force?: boolean }) => Promise<AppUpdateInstallResult>;
+  scheduleInstallWhenIdle: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  cancelDeferredInstall: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  dismissRecovery: () => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  setSettings: (patch: AppUpdateSettingsPatch) => Promise<{ ok: true; snapshot: AppUpdateSnapshot } | { ok: false; error: string }>;
+  onChanged: (cb: (snapshot: AppUpdateSnapshot) => void) => () => void;
+}
+
+/** Mirrors electron/onboarding.ts. */
+export type OnboardingStatus = 'pending' | 'skipped' | 'completed';
+export type OnboardingOutcome = 'skipped' | 'chat' | 'workstream' | 'terminal';
+export type OnboardingReport = OnboardingOutcome | 'dismissed';
+export interface OnboardingSnapshot {
+  autoShow: boolean;
+  status: OnboardingStatus | null;
+}
 
 export interface VoiceInputPreferences {
   voicePolishEnabled: boolean;
@@ -74,6 +212,145 @@ export interface LocalCliInfo {
   label: string;
   command: string;
   binaryPath: string;
+}
+
+// Mirrors LocalToolSummary in electron/ipc/local-tools.ts.
+export type LocalToolSource = 'auto' | 'chosen';
+export type LocalToolProblem = 'not-found' | 'chosen-missing' | 'node-missing' | 'launcher-unsupported';
+
+export interface LocalToolUse {
+  ok: boolean;
+  reason: string | null;
+}
+
+export interface LocalToolSummary {
+  id: string;
+  kind: 'cli' | 'runtime';
+  label: string;
+  command: string;
+  path: string | null;
+  source: LocalToolSource;
+  chosenPath: string | null;
+  foundBy: 'path' | 'known-location' | 'chosen' | null;
+  launch: { file: string; args: string[] } | null;
+  problem: LocalToolProblem | null;
+  problemText: string | null;
+  checkedAt: number;
+  uses: { terminal: LocalToolUse; desktop: LocalToolUse; orchestration: LocalToolUse } | null;
+  /** What AhaStudio supports for this CLI at all, regardless of the local install; null for runtimes. */
+  supports?: { desktop: boolean; orchestration: boolean } | null;
+}
+
+export type LocalToolsResult = { ok: true; tools: LocalToolSummary[] } | { ok: false; error: string };
+export type LocalToolsFail = { ok: false; error: string };
+
+// Mirrors electron/local-tools/cli-adapters.ts and cli-checks.ts.
+export type CliAuthState = 'signed-in' | 'other-auth' | 'signed-out' | 'expired' | 'unknown' | 'unsupported';
+export type CliAuthMethod = 'subscription' | 'api-key' | 'token' | 'cloud' | 'providers' | 'other';
+export type CliCheckIssue = 'timeout' | 'network' | 'version-unsupported' | 'quota' | 'output-too-large' | 'not-started' | 'failed';
+export type CliCheckPhase = 'idle' | 'checking' | 'done';
+export type CliTerminalAction = 'open' | 'login' | 'logout' | 'switch-account' | 'usage';
+
+export interface CliAuthFinding {
+  state: CliAuthState;
+  method: CliAuthMethod | null;
+  detail: string;
+  account: string | null;
+  plan: string | null;
+  providers: { name: string; via: 'login' | 'api-key' | 'env' | 'other' }[] | null;
+  issue: CliCheckIssue | null;
+}
+
+export interface CliVersionCheck {
+  phase: CliCheckPhase;
+  version: string | null;
+  issue: CliCheckIssue | null;
+  detail: string | null;
+  checkedAt: number | null;
+  durationMs: number | null;
+  command: string;
+}
+
+export interface CliAuthCheck {
+  phase: CliCheckPhase;
+  supported: boolean;
+  auto: boolean;
+  note: string | null;
+  unsupportedReason: string | null;
+  finding: CliAuthFinding | null;
+  checkedAt: number | null;
+  durationMs: number | null;
+  command: string | null;
+}
+
+export interface LocalToolChecks {
+  id: string;
+  version: CliVersionCheck;
+  auth: CliAuthCheck | null;
+}
+
+export type CliUpdateStatus = 'idle' | 'checking' | 'latest' | 'outdated' | 'unknown';
+
+export interface CliUpdateCheck {
+  id: string;
+  phase: CliCheckPhase;
+  status: CliUpdateStatus;
+  latestVersion: string | null;
+  checkedAt: number | null;
+  source: string | null;
+  error: string | null;
+}
+
+export interface CliGuideCommand {
+  command: string;
+  kind: 'package' | 'script' | 'self';
+  label: string;
+}
+
+// Mirrors LocalCliMeta in electron/ipc/local-tools.ts.
+export interface LocalCliMeta {
+  id: string;
+  docsUrl: string;
+  installUrl: string;
+  updateUrl: string | null;
+  install: CliGuideCommand[];
+  update: CliGuideCommand[];
+  guideNote: string | null;
+  terminalActions: CliTerminalAction[];
+  loginHint: string | null;
+  accountModel: 'single' | 'providers';
+  appUsage: boolean;
+}
+
+export interface LocalToolsMeta {
+  platform: 'win32' | 'darwin' | 'linux';
+  clis: LocalCliMeta[];
+  runtimes: { git: { url: string; label: string }; node: { url: string; label: string } };
+}
+
+// Mirrors electron/local-tools/environment.ts.
+export type EnvironmentItemId = 'git' | 'node' | 'shell' | 'mcp';
+export interface EnvironmentItem {
+  id: EnvironmentItemId;
+  label: string;
+  state: 'ok' | 'missing' | 'problem';
+  version: string | null;
+  versionPhase: CliCheckPhase | null;
+  path: string | null;
+  source: 'auto' | 'chosen' | null;
+  problem: string | null;
+  affects: string | null;
+  fix: string | null;
+  guideUrl: string | null;
+  choosable: boolean;
+}
+
+export interface CodexAccountSummary {
+  account: { type: 'chatgpt' | 'apiKey' | 'amazonBedrock' | 'gcp' | 'none' | 'other'; email: string | null; planType: string | null; workspaceName: string | null } | null;
+  accountError: string | null;
+  limits: CodexRateLimits | null;
+  limitsError: string | null;
+  checkedAt: number;
 }
 
 export interface DirListEntry {
@@ -146,6 +423,15 @@ export interface AgentPermissionsApi {
   get: () => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
   set: (settings: AgentPermissionsSettings) => Promise<{ ok: true; settings: AgentPermissionsSettings } | { ok: false; error: string }>;
   onChanged: (cb: (settings: AgentPermissionsSettings) => void) => () => void;
+}
+
+export type CliEnvMap = Record<string, string>;
+export type CliEnvSettings = Record<string, CliEnvMap>;
+
+export interface CliEnvApi {
+  get: () => Promise<{ ok: true; settings: CliEnvSettings } | { ok: false; error: string }>;
+  set: (settings: CliEnvSettings) => Promise<{ ok: true; settings: CliEnvSettings } | { ok: false; error: string }>;
+  onChanged: (cb: (settings: CliEnvSettings) => void) => () => void;
 }
 
 export type AgentGoalStatus = 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
@@ -244,15 +530,14 @@ export interface AgentSessionInfo {
   contextUsage?: SessionContextUsage | null;
   /** Project memory the latest memory-loading turn carried (runtime only, never sent to the model). */
   brainContext?: SessionBrainContext | null;
+  /** Its history cannot be saved right now; writes are retried and new messages are refused (runtime only). */
+  storageError?: { code: string; message: string; at: number } | null;
   createdAt: number;
 }
-export interface SessionBrainItem { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+export interface SessionBrainItem { id: string; title: string; note?: string; lines?: string[] }
 export interface SessionBrainContext {
   at: number;
   included: SessionBrainItem[];
-  /** Relevant entries held back because their evidence needs review or is unknown (first rows only). */
-  withheld: SessionBrainItem[];
-  withheldTotal: number;
 }
 
 // Mirrors SessionContextUsage in electron/orchestration/agent-session-driver.ts.
@@ -270,8 +555,6 @@ export type OrchestratorRolloverMode = 'compact' | 'rollover';
 
 // Mirrors QueuedMessage in electron/orchestration/agent-session-manager.ts.
 export interface AgentQueuedMessage {
-  brainQuote?: BrainQuote;
-  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -368,11 +651,18 @@ export type AgentTurnAttachment =
   | { type: 'localImage'; path: string; name?: string }
   | { type: 'file'; path: string; name?: string };
 
+export interface AgentSessionChange {
+  revision: number;
+  upsert: AgentSessionInfo[];
+  removed: string[];
+  detailOnly?: boolean;
+}
+
 export interface AgentSessionsApi {
   runtime?: (opts: { id?: string; probe?: boolean }) => AgentSessionResult<{ report: import('../electron/orchestration/codex-runtime-types').CodexRuntimeReport }>;
   revealRuntimeConfig?: () => AgentSessionResult;
   reloadTools?: (opts: { id: string }) => AgentSessionResult;
-  list: () => AgentSessionResult<{ sessions: AgentSessionInfo[] }>;
+  list: () => AgentSessionResult<{ sessions: AgentSessionInfo[]; revision?: number }>;
   create: (opts: {
     cwd?: string; provider?: AgentDriverId; policy: AgentSessionPolicy; permission?: AgentPermissionState;
     model?: string | null; effort?: string | null; network?: boolean;
@@ -384,18 +674,23 @@ export interface AgentSessionsApi {
   approveAutoReviewDenial?: (opts: { id: string; denialId: string }) => AgentSessionResult;
   /** Native drivers and whether their CLI is installed. */
   drivers?: () => AgentSessionResult<{ drivers: AgentDriverSummary[] }>;
+  /** Which CLIs each role of the model settings may use. */
+  harnesses?: () => AgentSessionResult<{ harnesses: AgentHarness[] }>;
+  /** A CLI's models without opening a conversation. */
+  providerModels?: (opts: { provider: AgentDriverId }) => AgentSessionResult<ProviderModels>;
   /** Suspends the session and continues it in a new terminal pane with the CLI's resume flags. */
   handoff?: (opts: { id: string }) => AgentSessionResult<{ ptyId: string; cliId: AgentDriverId; cwd: string }>;
   /** Takes a handed-off session back once its terminal has exited. */
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
+    hostComposed?: true;
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
-    freshContext?: boolean; attachments?: AgentTurnAttachment[]; brainQuote?: BrainQuote;
+    freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult<{ queued: boolean }>;
   unqueue?: (opts: { id: string; messageId: string }) => AgentSessionResult<{ message: AgentQueuedMessage }>;
   resumeQueue?: (opts: { id: string }) => AgentSessionResult;
@@ -416,6 +711,16 @@ export interface AgentSessionsApi {
   respond: (opts: { id: string; requestId: string; allow: boolean; reason?: string }) => AgentSessionResult;
   close: (opts: { id: string }) => AgentSessionResult;
   timeline: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  /**
+   * An older page of any durable timeline by its `workerHandle` (≤ 50 turns / 1 MiB): turns before
+   * `beforeTurn`, or with `beforeItem` that turn's items before that ordinal.
+   */
+  timelinePage?: (opts: { id: string; beforeTurn?: string | null; beforeItem?: number | null }) =>
+    AgentSessionResult<{ page: { turns: WorkerTimelineTurn[]; more: boolean; bytes: number } }>;
+  /** A slice (≤ 256K characters) of a field's full text kept in durable history; `itemId` is '' for the prompt. */
+  liveOutput?: (opts: { token: string; action: 'read' | 'open' | 'close' }) => AgentSessionResult<{ output: string | null }>;
+  timelineText?: (opts: { id: string; turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) =>
+    AgentSessionResult<{ text: { text: string; offset: number; total: number; done: boolean } }>;
   setOrchestration: (opts: { id: string; enabled: boolean }) => AgentSessionResult;
   /** `synced` is false when Codex was not running; it is renamed there once the session resumes. */
   rename: (opts: { id: string; title: string }) => AgentSessionResult<{ synced: boolean }>;
@@ -429,8 +734,11 @@ export interface AgentSessionsApi {
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
   openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
-  onChanged: (cb: (sessions: AgentSessionInfo[]) => void) => () => void;
+  onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;
   /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */
+  watchTimeline?: (id: string) => () => void;
+  activity?: (opts: { id: string }) => AgentSessionResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  onActivity?: (cb: (timeline: WorkerTimelineSnapshot) => void) => () => void;
   onTimelinePatch?: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
 
@@ -447,13 +755,8 @@ export interface WindowControlsApi {
 
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
-export interface BrainInvalidation { projectId?: string; id?: string }
-export interface BrainQuote {
-  id: string;
-  revision: number;
-  projectId: string;
-  sessionId: string;
-}
+/** A memory read or quick add may also name a Swarm, resolved to the repository it runs in. */
+export type MemoryRepoTarget = BrainTarget | { kind: 'swarm'; id: string };
 export type MemoryScope = 'project' | 'user';
 export type MemoryKind = 'rule' | 'preference' | 'decision' | 'lesson' | 'fact';
 /** One MEMORY.md line as the panel shows it. `protected`: undated or the person's rule/preference/decision. */
@@ -501,15 +804,23 @@ export interface MemoryOverview {
   project: MemoryFileView | null;
   user: MemoryFileView;
   tidyUp: MemoryTidyUpView | null;
+  /** Status lines a tidy-up moved out that read as the person's decisions, offered back. */
+  salvage?: MemorySalvageView | null;
 }
+export interface MemorySalvageView {
+  id: string;
+  at: number;
+  expiresAt: number;
+  lines: { n: number; line: string; note: string | null }[];
+}
+export interface MemorySalvageAnswer { kept: number; already: number; declined: number; unrestorable: number }
 export type MemoryAuthor =
   | { kind: 'chat'; sessionId: string; source: string | null }
   | { kind: 'kept'; sessionId: string }
   | { kind: 'person' }
   | { kind: 'agent'; sessionId: string }
   | { kind: 'undo'; of: string }
-  | { kind: 'tidy-up' }
-  | { kind: 'import' };
+  | { kind: 'tidy-up' };
 export interface MemoryLineChange { line: string; after: string | null }
 export interface MemoryHistoryRow {
   id: string;
@@ -522,20 +833,93 @@ export interface MemoryHistoryRow {
 }
 type MemoryResult<T = object> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 export interface MemoryApi {
-  overview: (opts: { target: BrainTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
+  overview: (opts: { target: MemoryRepoTarget | null }) => MemoryResult<{ overview: MemoryOverview }>;
   history: (opts: { target: BrainTarget | null; scope: MemoryScope }) => MemoryResult<{ rows: MemoryHistoryRow[] }>;
-  quickAdd: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
+  quickAdd: (opts: { target: MemoryRepoTarget | null; scope: MemoryScope; fact: string; dated?: boolean }) => MemoryResult<{ stated: boolean }>;
   edit: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'>; text: string }) => MemoryResult;
   forget: (opts: { target: BrainTarget | null; scope: MemoryScope; fact: Pick<MemoryFactView, 'line' | 'date' | 'text'> }) => MemoryResult;
   undo: (opts: { target: BrainTarget | null; scope: MemoryScope; rowId: string }) => MemoryResult<{ undone: boolean }>;
   open: (opts: { target: BrainTarget | null; scope: MemoryScope; topic?: string }) => MemoryResult<{ path: string }>;
-  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' }>;
+  tidyNow: (opts: { target: BrainTarget }) => MemoryResult<{ started?: true; refused?: 'running' | 'busy' | 'closing' }>;
   command: (opts: { target: BrainTarget; text: string }) => MemoryResult<{ text: string; openPanel?: boolean }>;
+  salvageAnswer: (opts: { target: BrainTarget; id: string; text: string }) => MemoryResult<{ answered: MemorySalvageAnswer }>;
   onChanged: (cb: (change: { key?: string }) => void) => () => void;
   onTidied: (cb: (note: { key: string; at: number; rowId: string | null }) => void) => () => void;
 }
 
+/** Product and runtime versions shown at the bottom of Settings and copied for bug reports. */
+export interface AppInfo {
+  name: string;
+  version: string;
+  electron: string;
+  chrome: string;
+  node: string;
+  /** `<platform> <release> <arch>`. */
+  os: string;
+}
+
+/** A render error caught by an error boundary; redacted and rate-limited by the main process. */
+export interface RendererErrorReport {
+  boundaryId: string;
+  name?: string;
+  message: string;
+  stack?: string;
+  componentStack?: string;
+  url?: string;
+}
+
+/** Set once the Profile's storage worker failed; writes fail until the app restarts. */
+export interface PersistenceFatalState {
+  at: number;
+  code: string;
+  message: string;
+}
+
+export interface DiagnosticsApi {
+  reportRendererError: (report: RendererErrorReport) => Promise<{ ok: boolean; logged?: boolean; error?: string }>;
+  /** Asks for a folder, writes a redacted bundle and reveals it. */
+  exportBundle: () => Promise<{ ok: true; dir: string } | { ok: false; error: string; cancelled?: boolean }>;
+  openLogsDir: () => Promise<{ ok: true; dir: string } | { ok: false; error: string }>;
+  persistenceState: () => Promise<PersistenceFatalState | null>;
+  onPersistenceFatal: (cb: (state: PersistenceFatalState) => void) => () => void;
+}
+
+export interface WidgetTheme { dark: boolean; vars: Record<string, string> }
+export interface WidgetRecord {
+  id: string; sessionId: string; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
+  errors: { source: string; text: string; at: number }[];
+}
+export interface WidgetWindow {
+  frame: string; version: number; place: 'inline' | 'dialog'; visible: boolean; width: number; height: number; since: number; value: unknown;
+}
+export type WidgetStateSnapshot = { revision: number; value: Record<string, unknown> };
+export type WidgetEvent =
+  | { kind: 'record'; record: WidgetRecord }
+  | { kind: 'removed'; id: string; sessionId: string }
+  | ({ kind: 'state'; id: string } & WidgetStateSnapshot)
+  | { kind: 'windows'; id: string; windows: WidgetWindow[] }
+  | { kind: 'run'; frame: string; call: string; code: string };
+export type WidgetResult<T = void> = Promise<{ ok: true; value: T } | { ok: false; error: string; detail?: string }>;
+export interface WidgetsApi {
+  list: (opts: { sessionId: string }) => WidgetResult<WidgetRecord[]>;
+  get: (opts: { id: string }) => WidgetResult<WidgetRecord | null>;
+  source: (opts: { id: string; version?: number }) => WidgetResult<string>;
+  create: (opts: { sessionId: string; name: string; html: string }) => WidgetResult<WidgetRecord>;
+  remove: (opts: { id: string }) => WidgetResult;
+  setNetwork: (opts: { id: string; on: boolean }) => WidgetResult;
+  open: (opts: { id: string; version?: number; place: 'inline' | 'dialog'; theme: WidgetTheme }) =>
+    WidgetResult<{ frame: string; url: string; version: number; network: boolean; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
+  update: (opts: { frame: string; visible?: boolean; width?: number; height?: number; ready?: true; value?: string }) => WidgetResult<boolean>;
+  close: (opts: { frame: string }) => WidgetResult;
+  change: (opts: { frame: string; ops: unknown[] }) => WidgetResult<{ revision: number }>;
+  error: (opts: { frame: string; source: string; text: string }) => WidgetResult;
+  answer: (opts: { frame: string; call: string; ok: boolean; json?: string; error?: string }) => WidgetResult<boolean>;
+  onEvent: (cb: (event: WidgetEvent) => void) => () => void;
+}
+
 export interface VibeMeetApi {
+  /** HTML widgets agents show in conversations. */
+  widgets?: WidgetsApi;
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
   memory?: MemoryApi;
   pickCwd: () => Promise<string | null>;
@@ -575,6 +959,26 @@ export interface VibeMeetApi {
 
   cliInventory: {
     list: () => Promise<{ ok: true; clis: LocalCliInventoryEntry[] } | { ok: false; error: string }>;
+  };
+
+  /** Where each local CLI / runtime is and what it can be used for; the person may choose a program. */
+  localTools?: {
+    list: () => Promise<LocalToolsResult>;
+    refresh: (ids?: string[]) => Promise<LocalToolsResult>;
+    choose: (id: string) => Promise<({ ok: true; canceled: boolean; tools: LocalToolSummary[] }) | { ok: false; error: string }>;
+    reset: (id: string) => Promise<LocalToolsResult>;
+    onChanged: (cb: (tools: LocalToolSummary[]) => void) => () => void;
+    meta?: () => Promise<({ ok: true } & LocalToolsMeta) | LocalToolsFail>;
+    checks?: (opts?: { ids?: string[]; kinds?: ('version' | 'auth')[]; force?: boolean; manual?: boolean }) => Promise<{ ok: true; checks: LocalToolChecks[]; revision?: number } | LocalToolsFail>;
+    environment?: (opts?: { refresh?: boolean }) => Promise<{ ok: true; environment: EnvironmentItem[]; revision?: number } | LocalToolsFail>;
+    updates?: () => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
+    checkUpdates?: (opts?: { ids?: string[]; force?: boolean }) => Promise<{ ok: true; updates: CliUpdateCheck[] } | LocalToolsFail>;
+    openTerminal?: (opts: { id: string; action: CliTerminalAction; confirmed?: boolean }) => Promise<{ ok: true; tracksClose: boolean } | LocalToolsFail>;
+    openGuide?: (opts: { id: string; link: 'docs' | 'install' | 'update' }) => Promise<{ ok: true } | LocalToolsFail>;
+    copy?: (opts: { id: string; what: 'path' } | { id: string; what: 'install' | 'update'; index: number }) => Promise<{ ok: true } | LocalToolsFail>;
+    codexAccount?: () => Promise<{ ok: true; summary: CodexAccountSummary } | LocalToolsFail>;
+    onChecksChanged?: (cb: (payload: { checks: LocalToolChecks[]; environment: EnvironmentItem[]; revision?: number }) => void) => () => void;
+    onTerminal?: (cb: (event: { id: string; action: CliTerminalAction; state: 'opened' | 'closed' | 'manual' }) => void) => () => void;
   };
 
   asrAvailable: () => Promise<{ ok: boolean; available: boolean; error?: string; reason?: string }>;
@@ -651,6 +1055,10 @@ export interface VibeMeetApi {
   };
 
   appVersion: () => Promise<string>;
+  appInfo?: () => Promise<AppInfo>;
+  /** Runtime logs, renderer error reports and the redacted diagnostics bundle. */
+  diagnostics?: DiagnosticsApi;
+  appUpdate?: AppUpdateApi;
   readClipboard?: () => Promise<{ text: string; hasImage: boolean }>;
   writeClipboardText?: (text: string) => Promise<void>;
   relaunchApp: () => Promise<void>;
@@ -687,6 +1095,7 @@ export interface VibeMeetApi {
     input: (ptyId: string, data: string) => Promise<{ ok: boolean; error?: string; dropped?: boolean }>;
     resize: (ptyId: string, rows: number, cols: number) => Promise<{ ok: boolean; error?: string }>;
     kill: (ptyId: string) => Promise<{ ok: boolean; error?: string }>;
+    watch?: (ptyId: string) => () => void;
     openLink?: (opts: {
       target: string;
       cwd?: string;
@@ -701,9 +1110,25 @@ export interface VibeMeetApi {
       | { ok: true; existing: Record<string, { path: string; isDirectory: boolean }> }
       | { ok: false; error?: string }
     >;
-    onData: (cb: (e: { ptyId: string; data: string; sequence: number }) => void) => () => void;
+    onData: (cb: (e: { ptyId: string; data: string | Uint8Array; sequence: number }) => void) => () => void;
     onRestore: (cb: (snapshot: TerminalRestoreEvent) => void) => () => void;
     onExit: (cb: (e: { ptyId: string; exitCode: number | null }) => void) => () => void;
+  };
+
+  profileSearch?: {
+    query(text: string): Promise<IpcResult<ProfileSearchResult>>;
+    cancel(): Promise<IpcResult<boolean>>;
+    usage(): Promise<IpcResult<ProfileUsage>>;
+    maintain(action: 'rebuild' | 'clear-cache'): Promise<IpcResult<ProfileUsage>>;
+  };
+
+  /** Whole-Profile backup / restore and review of unknown external outcomes (P4, person only). */
+  profileBackup?: {
+    create: () => Promise<IpcResult<ProfileBackupSummary>>;
+    list: () => Promise<IpcResult<ProfileBackupSummary[]>>;
+    restore: (id: string) => Promise<IpcResult<{ scheduled: boolean }>>;
+    reviews: () => Promise<IpcResult<DeliveryReviewSummary[]>>;
+    resolveReview: (id: string, note?: string | null) => Promise<IpcResult<{ resolved: true }>>;
   };
 
   workspaceState?: {
@@ -714,19 +1139,29 @@ export interface VibeMeetApi {
   git?: GitApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
+  activity?: ActivityApi;
   agentHooks?: AgentHooksApi;
+  onboarding?: {
+    get: () => Promise<({ ok: true } & OnboardingSnapshot) | { ok: false; error: string }>;
+    report: (outcome: OnboardingReport) => Promise<({ ok: true } & OnboardingSnapshot) | { ok: false; error: string }>;
+    onChanged: (cb: (snapshot: OnboardingSnapshot) => void) => () => void;
+  };
   orchestrationSettings?: {
     get: () => Promise<OrchestrationSettings>;
     set: (
       patch: OrchestrationSettingsPatch,
     ) => Promise<{ ok: true; settings: OrchestrationSettings } | { ok: false; error: string }>;
+    /** Titles of the Workstreams with their own setting for a custom kind. */
+    taskKindUsage?: (kind: CustomTaskKindId) => Promise<{ ok: true; workstreams: string[] } | { ok: false; error: string }>;
     onChanged: (cb: () => void) => () => void;
   };
   agentSessions?: AgentSessionsApi;
   /** Settings > Agent permissions; absent in older preloads. */
   agentPermissions?: AgentPermissionsApi;
+  /** Settings > Per-CLI default environment variables; absent in older preloads. */
+  cliEnv?: CliEnvApi;
   swarm?: SwarmApi;
-  /** Workstreams platform (W2a); absent when disabled or in older preloads. */
+  /** Workstreams platform; absent in older preloads. */
   workstream?: WorkstreamApi;
 
   browser?: BrowserApi;
@@ -777,7 +1212,7 @@ export type GitInspectResult =
       head: string | null;
       branch: string | null;
     }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: string };
 
 export type GitStatusResult =
   | {
@@ -790,6 +1225,10 @@ export type GitStatusResult =
       behind: number;
       detached: boolean;
       head: string | null;
+      identity?: string;
+      stagedHash?: string;
+      commonDir?: string;
+      upstreamGone?: boolean;
       entries: GitStatusFileEntry[];
     }
   | { ok: false; error: string };
@@ -805,6 +1244,22 @@ export type GitDiffResult =
   | { ok: false; error: string };
 
 export type GitMutationResult = { ok: true } | { ok: false; error: string };
+
+/** Mirrors `BranchComparison` in electron/git/git-compare.ts. */
+export interface GitBranchComparison {
+  repoIdentity: string;
+  sourceRef: string;
+  sourceOid: string;
+  targetRef: string;
+  targetOid: string;
+  mergeBase: string | null;
+  uniqueCommits: Array<{ oid: string; subject: string }>;
+  uniqueCommitsTruncated: boolean;
+  outcomeFiles: Array<{ status: string; path: string; origPath: string | null }>;
+  outcomeTruncated: boolean;
+  uncommitted: GitStatusFileEntry[] | null;
+}
+export type GitBranchComparisonResult = ({ ok: true } & GitBranchComparison) | { ok: false; error: string; code?: string };
 
 export type GitDiscardResult =
   | { ok: true; restored: string[]; removed: string[] }
@@ -833,9 +1288,32 @@ export type GitWorktreeListResult =
 
 export type GitWorktreePathResult =
   | { ok: true; path: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; setupFailed?: true };
 
+export type GitSyncAction = 'fetch' | 'pull' | 'push' | 'publishBranch';
+export type GitSelection = { cwd: string; identity: string; remote?: string };
+export interface GitTargets {
+  remotes: string[];
+  push?: string;
+  fetch?: string;
+  target?: string | null;
+  tracking?: string;
+  upstream?: string | null;
+  pushUrl: string;
+  fetchUrl: string;
+  pushIssue: string;
+  fetchIssue: string;
+  stamp: string;
+}
+type GitReply<T> = ({ ok: true } & T) | { ok: false; error: string; code?: string };
 export interface GitApi {
+  onChanged: (callback: (change: { rootPath?: string; commonDir?: string }) => void) => () => void;
+  capabilities: (opts: { cwd: string; identity: string }) => Promise<GitReply<{ version: string; mergeTree: boolean }>>;
+  targets: (opts: GitSelection) => Promise<GitReply<GitTargets>>;
+  sync: (opts: GitSelection & { action: GitSyncAction; stamp: string; requestId: string }) => Promise<GitMutationResult>;
+  deleteBranch: (opts: { cwd: string; identity: string; branch: string; oid: string }) => Promise<GitMutationResult>;
+  commitMessage: (opts: { cwd: string; identity: string; stagedHash: string; cli: 'codex' | 'claude'; requestId: string }) => Promise<GitReply<{ message: string }>>;
+  cancel: (opts: { requestId: string }) => Promise<GitMutationResult>;
   inspect: (opts: { cwd: string }) => Promise<GitInspectResult>;
   status: (opts: { cwd: string }) => Promise<GitStatusResult>;
   diff: (opts: {
@@ -844,18 +1322,24 @@ export interface GitApi {
     staged?: boolean;
     contextLines?: number;
   }) => Promise<GitDiffResult>;
-  stage: (opts: { cwd: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
-  unstage: (opts: { cwd: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
-  discard: (opts: { cwd: string; paths: string[] }) => Promise<GitDiscardResult>;
-  commit: (opts: { cwd: string; message: string; amend?: boolean }) => Promise<GitCommitResult>;
+  stage: (opts: { cwd: string; identity?: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
+  unstage: (opts: { cwd: string; identity?: string; paths?: string[]; all?: boolean }) => Promise<GitMutationResult>;
+  discard: (opts: { cwd: string; identity?: string; paths: string[] }) => Promise<GitDiscardResult>;
+  commit: (opts: { cwd: string; identity?: string; stagedHash?: string; message: string; amend?: boolean }) => Promise<GitCommitResult>;
   branches: (opts: { cwd: string }) => Promise<GitBranchesResult>;
   checkout: (opts: {
     cwd: string;
+    identity?: string;
     branch: string;
     create?: boolean;
     startPoint?: string;
   }) => Promise<GitMutationResult>;
   listWorktrees: (opts: { cwd: string }) => Promise<GitWorktreeListResult>;
+  /** Read-only branch comparison (`target..source` commits, `merge-base..source` outcome files). */
+  compare: (opts: { cwd: string; sourceRef: string; targetRef: string; sourceWorktreePath?: string }) => Promise<GitBranchComparisonResult>;
+  /** One file's diff between two pinned commits (branch outcome: `merge-base..branch`). */
+  rangeDiff: (opts: { cwd: string; base: string; head: string; path: string; contextLines?: number }) => Promise<GitDiffResult>;
+  worktreeSetup: (opts: { cwd: string; command?: string }) => Promise<{ ok: true; command: string } | { ok: false; error: string }>;
   addWorktree: (opts: {
     cwd: string;
     worktreePath: string;
@@ -991,215 +1475,125 @@ export interface AgentApi {
   onStatusChanged: (cb: (status: AgentPaneStatus) => void) => () => void;
   /** Fired when the user clicks a system notification for a pane. */
   onFocusPane?: (cb: (payload: { ptyId: string }) => void) => () => void;
+  /** The last lines a terminal pane printed (plain text). */
+  readTail?: (opts: { ptyId: string }) => Promise<{ ok: true; text: string } | { ok: false; error: string }>;
 }
 
-export type OrchestrationDispatchStatus =
-  | 'pending'
-  | 'dispatched'
-  | 'completed'
-  | 'failed'
-  | 'circuit_broken';
-
-export type OrchestrationStartObservation =
-  | 'pending'
-  | 'observed'
-  | 'queued'
-  | 'permission'
-  | 'unobserved'
-  | 'unsupported';
-
-export type OrchestrationDispatchStage =
-  | 'starting'
-  | 'working'
-  | 'waiting_permission'
-  | 'waiting_input'
-  | 'needs_reconciliation'
-  | 'awaiting_review'
-  | 'done'
-  | 'failed'
-  | 'released'
-  | 'stopped';
-
-export type WorkerApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
-
-export type WorkerNativeQuestionStatus = 'pending' | 'answered' | 'skipped' | 'expired';
-
-/** A structured question a headless Worker's own agent asked through its native protocol. */
-export interface WorkerNativeQuestionPayload {
-  requestId: string;
-  dispatchId: string;
-  taskId: string;
-  runId: string;
-  workerHandle: string;
-  /** The driver that asked (codex, claude, antigravity, grok). */
-  provider: string;
-  method: string;
-  questions: AgentSessionQuestion[];
-  status: WorkerNativeQuestionStatus;
-  createdAt: string;
-  resolvedAt?: string | null;
-  resolvedBy?: string | null;
-  answers?: Record<string, string[]> | null;
-  reason?: string | null;
+/** The activity center's taskbar / dock badge and background notifications. */
+export interface ActivityApi {
+  setBadge: (opts: { count: number; overlay?: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
+  notify: (opts: { title: string; body: string; itemId: string }) => Promise<{ ok: true; shown: boolean } | { ok: false; error: string }>;
+  /** Fired when the person clicks an activity notification. */
+  onOpenItem: (cb: (payload: { itemId: string }) => void) => () => void;
 }
 
-export interface WorkerApprovalPayload {
-  approvalId: string;
-  dispatchId: string;
-  taskId: string;
-  runId: string;
-  workerHandle: string;
-  ptyId: string;
-  provider: string;
-  eventName: string;
-  toolName: string;
-  toolInput?: string;
-  message?: string;
-  status: WorkerApprovalStatus;
-  createdAt: string;
-  resolvedAt?: string | null;
-  resolvedBy?: string | null;
-  reason?: string | null;
+// Mirrors electron/agent-runtime/model-settings.ts.
+export type CustomTaskKindId = `custom-${string}`;
+export type TaskKind = 'research' | 'review' | 'test' | 'integration' | CustomTaskKindId;
+/** A kind of work the person added; all Workstreams share it. */
+export interface CustomTaskKind { id: CustomTaskKindId; name: string; description: string }
+/** `task:<kind>` narrows the task agents' setting to one kind of work. */
+export type AgentModelRole = 'coordinator' | 'task' | `task:${TaskKind}` | 'swarm';
+
+export interface AgentModelFallback { cliId: AgentDriverId; model: string | null; effort: string | null }
+
+export interface AgentModelSetting {
+  /** Null leaves the choice to the coordinator. */
+  cliId: AgentDriverId | null;
+  model: string | null;
+  effort: string | null;
+  mode: 'fixed' | 'default';
+  /** Swarm members only: use the task agents' setting. */
+  follow?: 'task';
+  /** Task agents and Swarm members: another CLI for new agents while this one is out of quota. */
+  fallback?: AgentModelFallback;
 }
 
-export type OrchestrationReviewSeverity = 'P0' | 'P1' | 'P2';
-export type OrchestrationReviewStatus = 'none' | 'pending' | 'passed' | 'rejected' | 'escalated';
-export type OrchestrationIntegrationStatus = 'none' | 'checked' | 'merged' | 'conflict' | 'skipped';
-export interface OrchestrationReviewFinding {
-  severity: OrchestrationReviewSeverity;
-  location: string;
-  title: string;
-  evidence: string;
-  fix?: string;
+export type AgentModelSettings = Partial<Record<AgentModelRole, AgentModelSetting>>;
+
+export interface EffectiveAgentModel {
+  setting: AgentModelSetting | null;
+  source: 'workstream' | 'global' | 'none';
+  followsTask: boolean;
 }
 
-export interface OrchestrationDispatchRecord {
-  executionMode?: 'codex-app-server';
-  providerSessionId?: string;
-  /** Headless Workers only: permission tier, network access, and sub-Worker opt-in. */
-  workerPolicy?: AgentSessionPolicy;
-  /** Whether the Worker's launch mode enforces a read-only sandbox (headless read-only or sandboxed Codex PTY). */
-  readOnly?: boolean;
-  /** True when a Worker in this unmerged wave had write capability before its permission tier was lowered to read-only. */
-  hadWriteAccess?: boolean;
-  workerNetwork?: boolean;
-  allowSubWorkers?: boolean;
-  /**
-   * Snapshot only, never stored: whether a headless Worker's process is alive and a turn is running,
-   * and whether a Worker without a process can be woken in place from its provider conversation.
-   */
-  headlessLive?: { alive: boolean; busy: boolean; dormant?: boolean };
-  /** Integrated Worker kept alive for its next wave until retired or the run is finalized. */
-  residentAfterIntegration?: { targetBranch: string; integratedBranchOid?: string | null; integratedSnapshotOid?: string | null } | null;
-  /** Latest `manage_worker action="sync_base"` outcome (PR 7C). */
-  baseSync?: {
-    status: 'synced' | 'conflict';
-    at: string;
-    targetRef: string;
-    targetCommit: string;
-    previousBaseCommit: string | null;
-    snapshotOid: string;
-    previousSnapshotOid: string | null;
-    conflictFiles: string[];
-  };
-  codexTurn?: {
-    turnId: string;
-    stopReason: string;
-    finalText: string;
-    diff: string | null;
-    usage: Record<string, number> | null;
-    error: string | null;
-  };
-  codexDeliveryFailure?: 'unknown_acceptance' | 'not_accepted';
-  id: string;
-  taskId: string;
-  runId: string;
-  creator: string;
-  creatorRunId: string | null;
-  creatorDispatchId?: string | null;
-  parentPaneId?: string | null;
-  depth: number;
-  assigneeHandle: string;
-  assigneePaneId: string | null;
-  processIncarnation: string | null;
-  worktreePath?: string | null;
-  branch?: string | null;
-  baseCommit?: string | null;
-  repoRootPath?: string | null;
-  briefFilePath?: string | null;
-  ownsWorktree?: boolean;
-  ownsBranch?: boolean;
-  isDetachedReviewWorktree?: boolean;
-  reviewOfDispatchId?: string | null;
-  reviewOfRunId?: string | null;
-  reviewFocus?: string | null;
-  reviewBatchId?: string | null;
-  reviewSnapshotOid?: string | null;
-  reviewStatus?: OrchestrationReviewStatus;
-  reviewRound?: number;
-  reviewFindings?: OrchestrationReviewFinding[];
-  reviewMutatedWorkspace?: boolean;
-  integrationStatus?: OrchestrationIntegrationStatus;
-  integratedCommit?: string | null;
-  noChanges?: boolean;
-  reconciliationDiff?: string | null;
-  taskKind?: OrchestrationTaskKind;
-  integratedTargetBranch?: string | null;
-  authorCliIds?: string[];
-  ownsPane?: boolean;
-  cliId?: string | null;
-  model?: string | null;
-  effort?: string | null;
-  processGeneration?: number;
-  stage?: OrchestrationDispatchStage;
-  turnStopReportedGeneration?: number | null;
-  followUpMessageId?: string;
-  followUpOfDispatchId?: string | null;
-  retained?: boolean;
-  releasedAt?: string | null;
-  archivedOutput?: string | null;
-  hasArchivedTimeline?: boolean;
-  status: OrchestrationDispatchStatus;
-  failureCount: number;
-  lastFailureReason: string | null;
-  failureSummary: string | null;
-  lastHeartbeatAt: string | null;
-  consumerGeneration: number;
-  createdAt: string;
-  updatedAt: string;
-  completedAt: string | null;
-  startObservation?: OrchestrationStartObservation;
-  startObservationReason?: string | null;
-  turnStartedAt?: string | null;
-  promptSentAt?: string | null;
-  queuedWorkingBaseline?: number | null;
-  staleWarningAt?: string | null;
+export interface WorkstreamAgentModelsView {
+  override: AgentModelSettings;
+  global: AgentModelSettings;
+  effective: Record<AgentModelRole, EffectiveAgentModel>;
+  kinds: CustomTaskKind[];
+  orchestrator: { cliId: string; sessionId: string | null };
 }
 
-export type OrchestrationTaskKind =
-  | 'architecture'
-  | 'implementation'
-  | 'debug'
-  | 'tests'
-  | 'review'
-  | 'research'
-  | 'docs';
+export type WorkstreamObjectiveAction = 'pause' | 'resume' | 'confirm' | 'reject' | 'clear';
+
+export interface WorkstreamObjectiveLimits { maxFollowUps: number; maxHours: number | null; maxAgentTurns: number | null }
+
+/** The goal of one Workstream with its acceptance criteria, limits and where it stands (null objective: none set). */
+export interface WorkstreamObjectiveView {
+  /** The proposed goal while the objective is a draft. */
+  goal: string;
+  objective: {
+    criteria: string[];
+    limits: WorkstreamObjectiveLimits;
+    /** False: after an app restart it waits until the person resumes it. */
+    resumeOnRestart: boolean;
+    status: 'draft' | 'active' | 'proposed' | 'achieved' | 'paused';
+    pauseReason: 'person' | 'interrupted' | 'budget' | 'no-progress' | 'blocked' | 'stuck' | 'restart' | null;
+    note: string | null;
+    createdAt: number;
+    startedAt: number;
+    /** When it stopped being active; null while active. */
+    stoppedAt: number | null;
+    followUps: number;
+    noProgress: number;
+    evidence: string[] | null;
+    updatedAt: number;
+  } | null;
+  usage: { followUps: number; hours: number; agentTurns: number } | null;
+  waiting: 'person' | 'agents' | null;
+}
+
+/** One CLI in the model settings; a null problem means the role may use it. */
+export interface AgentHarness {
+  id: AgentDriverId;
+  coordinatorProblem: string | null;
+  agentProblem: string | null;
+  efforts: boolean;
+  /** Whether it can be held to read-only; read-only agents run on no other CLI. */
+  readOnly: boolean;
+}
+
+export interface ProviderModels {
+  models: CodexModelOption[];
+  /** Known model ids while the CLI has not reported its own list. */
+  suggestions: string[];
+  efforts: string[];
+}
 
 export interface OrchestrationSettings {
-  /**
-   * Swarm: plain conversations start teams on their own only when `true` (default off). Workstream
-   * auto-teaming stays on unless this is explicitly `false`.
-   */
-  swarmAutoTeam?: boolean;
+  /** Plain conversations start a Swarm on their own (default off; `true` when on). */
+  swarmAutoTeam?: true;
+  /** A Workstream's Orchestrator starts nested Swarms on its own (default on; `false` when off). */
+  workstreamAutoTeam?: false;
   defaultCrossDevice?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when done (default on; `false` when off). */
   swarmAutoCleanup?: false;
-  /** Workstreams platform (default on; `false` falls back to plain S2 conversations after a restart). */
-  workstreamsEnabled?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; `false` when off). */
   autoMemoryEnabled?: false;
+  /** Agents may show interactive HTML widgets (default on; `false` when off). */
+  htmlWidgetsEnabled?: false;
   /** Background memory tidy-up (default on, each night at 03:00). */
-  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' };
+  memoryTidyUp?: { on: boolean; every: 'night' | 'week'; at: string; cli?: 'codex' | 'claude' | 'pi' };
+  /** Sub-agent turns running at once (default 4; 0 = no cap). */
+  maxRunningAgents?: number;
+  /** Sub-agent turns running at once on one CLI (default 2; 0 = no cap). */
+  maxRunningAgentsPerCli?: number;
+  /** Minutes a running sub-agent turn may stay silent before its coordinator is told (default 10; 0 = never). */
+  agentStallWarningMinutes?: number;
+  /** Global model defaults per role; a Workstream's own setting wins. */
+  agentModels?: AgentModelSettings;
+  taskKinds?: CustomTaskKind[];
 }
 
 export interface PermissionPolicySettings {
@@ -1212,10 +1606,18 @@ export interface PermissionPolicySettings {
 export interface OrchestrationSettingsPatch {
   defaultCrossDevice?: boolean;
   swarmAutoTeam?: boolean;
+  workstreamAutoTeam?: boolean;
   swarmAutoCleanup?: boolean;
-  workstreamsEnabled?: boolean;
   autoMemoryEnabled?: boolean;
-  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' }>;
+  htmlWidgetsEnabled?: boolean;
+  memoryTidyUp?: Partial<{ on: boolean; every: 'night' | 'week'; at: string; cli: 'codex' | 'claude' | 'pi' }>;
+  maxRunningAgents?: number;
+  maxRunningAgentsPerCli?: number;
+  agentStallWarningMinutes?: number;
+  /** One entry per role to change; null removes it. */
+  agentModels?: Partial<Record<AgentModelRole, AgentModelSetting | null>>;
+  /** One entry per custom kind to add or change; null deletes it. */
+  taskKinds?: Partial<Record<CustomTaskKindId, { name: string; description: string } | null>>;
 }
 
 export type OrchestrationPersistenceStatus = 'ok' | 'write_failed' | 'recovered_from_backup' | 'state_unreadable' | 'read_only';
@@ -1238,6 +1640,8 @@ interface WorkerTimelineItemBase {
   id: string;
   startedAt: number | null;
   completedAt: number | null;
+  /** Fields whose full text outgrew the live copy and is kept in durable history → total characters. */
+  fullText?: Record<string, number>;
 }
 
 export interface WorkerTimelineFileChange {
@@ -1266,10 +1670,11 @@ export type WorkerTimelineItem =
       cwd: string | null;
       output: string;
       outputTruncated: boolean;
+      liveOutput?: { token: string; preview: boolean };
       exitCode: number | null;
       durationMs: number | null;
     })
-  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[] })
+  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; activityFileCount?: number })
   | (WorkerTimelineItemBase & {
       kind: 'tool_call';
       status: WorkerTimelineItemStatus;
@@ -1298,7 +1703,7 @@ export type WorkerTimelineItem =
       };
     })
   | (WorkerTimelineItemBase & { kind: 'message'; status: WorkerTimelineItemStatus; role: 'assistant' | 'user'; text: string })
-  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[] } })
+  | (WorkerTimelineItemBase & { kind: 'notice'; level: 'info' | 'warning' | 'error'; text: string; memory?: { added: string[]; removed: string[]; topics: string[]; restored?: string[]; keptOut?: string[] }; widget?: { id: string; name: string; version: number } })
   | (WorkerTimelineItemBase & {
       kind: 'settlement';
       settlement: 'turn_pending_confirmation' | 'report_done';
@@ -1317,7 +1722,7 @@ export interface WorkerTimelineTurn {
   turnId: string | null;
   generation: number;
   prompt: string;
-  /** `system`: AhaStation started the turn (a wake-up), not the person or a dispatch brief. */
+  /** `system`: AhaStudio started the turn (a wake-up), not the person or a dispatch brief. */
   origin?: 'system';
   /** True when `/clear` started a fresh provider thread before this turn. */
   freshContext?: boolean;
@@ -1332,6 +1737,10 @@ export interface WorkerTimelineTurn {
   usage: Record<string, number> | null;
   error: string | null;
   itemsTrimmed?: boolean;
+  /** Durable history holds earlier items of this turn, before this item ordinal. */
+  itemsBefore?: number;
+  /** Turn fields kept in full only in durable history (`prompt`) → total characters. */
+  fullText?: Record<string, number>;
   items: WorkerTimelineItem[];
 }
 
@@ -1346,6 +1755,8 @@ export interface WorkerTimelineSnapshot {
   network?: boolean;
   alive: boolean;
   seq: number;
+  /** Durable history holds turns older than the oldest one here. */
+  olderHistory?: boolean;
   turns: WorkerTimelineTurn[];
 }
 
@@ -1429,6 +1840,139 @@ export interface PersistedWorkspaceState {
 // ---------------------------------------------------------------------------------------------
 // Swarm 2.0 — mirrors electron/swarm/swarm-types.ts and electron/swarm/swarm-view.ts.
 
+/** D7.1 managed Git delivery (mirrors `electron/agent-runtime/git-delivery-{policy,tools}.ts`). */
+export type GitDeliveryCeiling = 'keep-changes' | 'local-commit' | 'push-branch' | 'deliver-target';
+export interface GitDeliveryTargetConfig {
+  ceiling: GitDeliveryCeiling;
+  allowedRepos: string[];
+  allowedRemotes: string[];
+  allowedTargetBranches: string[];
+  protectedBranches: string[];
+}
+export interface GitPendingAction {
+  operationId: string;
+  kind: 'commit' | 'push' | 'merge' | 'continue' | 'abort' | 'finalize';
+  expectedSourceOid: string | null;
+  expectedTargetOid: string | null;
+  headOid: string | null;
+  mergeHeadOid: string | null;
+  startedAt: string;
+  paths?: string[];
+  sourceAgentId?: string | null;
+  branch?: string | null;
+  worktreePath?: string | null;
+  remote?: string | null;
+  destinationRef?: string | null;
+  remoteUrl?: string | null;
+}
+export interface GitIntegrationRecord {
+  id: string;
+  repoIdentity: string;
+  repoRootPath: string;
+  integrationBranch: string;
+  worktreePath: string | null;
+  targetRef: string;
+  targetOid: string;
+  remoteIdentity: { name: string; url: string | null } | null;
+  sources: Array<{ agentId: string; label: string; branch: string; expectedCommitOid: string; status: 'pending' | 'in_integration' | 'merged_target' | 'pushed'; updatedAt: string }>;
+  ceilingSnapshot: GitDeliveryCeiling;
+  headOid: string | null;
+  conflictFiles: string[];
+  verifiedIntegrationOid: string | null;
+  finalizedOid: string | null;
+  paused: boolean;
+  takenOverByPerson: boolean;
+  pauseReason: string | null;
+  pendingAction: GitPendingAction | null;
+  createdAt: string;
+  updatedAt: string;
+  /** The last startup recovery threw; kept until a resume, settle or completed reconcile. */
+  recoveryError?: { message: string; operationId: string | null; at: string } | null;
+}
+/** How the person settles a stuck pending managed Git step. */
+export type GitSettleMode = 'reconcile' | 'discard';
+export interface GitSettleResult {
+  outcome: 'none' | 'discarded' | 'completed' | 'not_started' | 'not_applicable' | 'diverged' | 'unknown' | 'conflicted' | 'taken_over' | string;
+  pendingAction?: GitPendingAction | null;
+  integration?: GitIntegrationRecord;
+  agentId?: string;
+  handle?: string;
+  memberId?: string;
+  name?: string;
+}
+/** Read-only snapshot of a Workstream's or Swarm's managed Git delivery. */
+export interface GitDeliverySnapshot {
+  readOnly: boolean;
+  /** No persisted config (saved before D7.1): keep-changes. */
+  legacy: boolean;
+  config: GitDeliveryTargetConfig | null;
+  goal: GitDeliveryCeiling | null;
+  integration: GitIntegrationRecord | null;
+  integrationWritersLive: boolean;
+  workstreamId?: string;
+  swarmId?: string;
+  ownedByWorkstream?: boolean;
+  agents?: Array<{ agentId: string; handle: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
+  members?: Array<{ memberId: string; name: string; pendingAction: GitPendingAction | null; integrationId: string | null }>;
+  /** Actionable delivery problems a host reports (auth, setup trust, recovery); older hosts omit it. */
+  issues?: GitDeliveryIssue[];
+  /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
+  recentActivity?: GitDeliveryActivity[];
+  /** Sub-agent GitCommit / GitPush requests waiting for the person (blocked only by unverified isolation). */
+  approvals?: GitDeliveryApprovalView[];
+  /** The person trusted managed commits / pushes for this session (in memory; ends on restart). */
+  sessionTrusted?: boolean;
+  sessionTrustedAt?: number | null;
+}
+export type GitApprovalDecision = 'allow-once' | 'allow-session' | 'deny';
+/** One pending ASK approval: the exact operation the person allows or denies. */
+export interface GitDeliveryApprovalView {
+  id: string;
+  tool: 'GitCommit' | 'GitPush';
+  actorId: string | null;
+  actorLabel: string;
+  role: string;
+  plane: 'workstream' | 'swarm';
+  swarmId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  headOid: string | null;
+  paths: string[];
+  message: string | null;
+  sourceOid: string | null;
+  remote: string | null;
+  remoteUrl: string | null;
+  targetRef: string | null;
+  payloadHash: string;
+  requiredLevel: GitDeliveryCeiling;
+  driver: { cliId: string; platform: string; mode?: string | null } | null;
+  reason: string;
+  requestedAt: string;
+}
+export interface GitApprovalOutcome {
+  approvalId: string;
+  decision: GitApprovalDecision;
+  result: Record<string, unknown> | null;
+}
+export interface GitDeliveryIssue {
+  kind: 'auth_failed' | 'setup_trust' | 'recovery_failed' | string;
+  message: string;
+  operationId?: string | null;
+  at?: string;
+  agentId?: string | null;
+  memberId?: string | null;
+  integrationId?: string | null;
+}
+export interface GitDeliveryActivity {
+  kind: 'commit' | 'push';
+  label: string;
+  branch: string | null;
+  oid: string;
+  destinationRef?: string | null;
+  at: string;
+  agentId?: string | null;
+  memberId?: string | null;
+}
 export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
@@ -1479,6 +2023,7 @@ export interface SwarmSessionView {
 
 export interface SwarmMemberView {
   remoteTaskId?: string;
+  remoteAttemptId?: string;
   id: string;
   name: string;
   roleKind: 'member';
@@ -1559,6 +2104,14 @@ export interface SwarmApi {
   memberAction: (opts: { swarmId: string; name: string; action: 'kill'; force?: boolean }) => SwarmResult<{ result: Record<string, unknown> }>;
   respondGrant: (opts: { swarmId: string; memberId: string; requestId: string; allow: boolean; reason?: string }) => SwarmResult<{ result: { granted: string } | { declined: string } }>;
   memberTimeline: (opts: { swarmId: string; memberId: string }) => SwarmResult<{ timeline: WorkerTimelineSnapshot | null }>;
+  /** D7.1 managed Git delivery (person only). */
+  gitDeliverySnapshot: (opts: { swarmId: string }) => SwarmResult<{ git: GitDeliverySnapshot }>;
+  updateGitDelivery: (opts: { swarmId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => SwarmResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
+  takeoverIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
+  resumeIntegration: (opts: { swarmId: string }) => SwarmResult<{ integration: GitIntegrationRecord }>;
+  settlePendingGitAction: (opts: { swarmId: string; memberId?: string; mode: GitSettleMode }) => SwarmResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { swarmId: string; approvalId: string; decision: GitApprovalDecision }) => SwarmResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { swarmId: string }) => SwarmResult<{ revoked: boolean }>;
   onChanged: (cb: (event: { swarmId: string; reason: string }) => void) => () => void;
   onMemberTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1644,7 +2197,9 @@ export interface UnreadableWorkstreamTask {
 
 /** Host view of an agent: the one-time `ackToken` never reaches the renderer. */
 export interface WorkstreamAgentView {
+  remoteDeviceId?: string;
   remoteTaskId?: string;
+  remoteAttemptId?: string;
   id: string;
   workstreamId: string;
   role: WorkstreamAgentRole;
@@ -1656,6 +2211,19 @@ export interface WorkstreamAgentView {
   archived?: 'computer-kept' | 'computer-deleted';
   cliId: string;
   model: string | null;
+  effort?: string | null;
+  /** What it may do unasked, under the Orchestrator conversation's ceiling; absent for the Orchestrator itself. */
+  tier?: SwarmMemberView['tier'];
+  /** What the live process reports; tells what the CLI's own defaults are. */
+  effectiveModel?: string;
+  effectiveEffort?: string;
+  /** The person paused it: messages queue until they resume it. */
+  pausedByPerson?: boolean;
+  /** Stopped together with the objective, and goes on together with it. */
+  pausedWithObjective?: boolean;
+  /** The person picked its model, so the Orchestrator cannot change it. */
+  modelPinned?: boolean;
+  integrationId?: string | null;
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: 'worktree' | 'inherit' | 'none';
@@ -1685,6 +2253,8 @@ export interface AskUserQuestionItem {
   header: string;
   question: string;
   context: string;
+  /** Optional Markdown shown collapsed under the question; absent on older cards. */
+  detailedContext?: string;
   multiSelect: boolean;
   options: AskUserOption[];
 }
@@ -1736,6 +2306,7 @@ export interface WorkstreamBoardEvent {
   taskId: string | null;
   swarmSessionId: string | null;
   swarmSeq?: number;
+  post?: { text: string };
   channel: string;
   from: string;
   to?: string[];
@@ -1793,6 +2364,13 @@ export interface WorkstreamHandoffInput {
   autoStart?: boolean;
 }
 
+export interface WorkstreamAgentModelInput {
+  workstreamId: string;
+  agentId: string;
+  model: string | null;
+  effort: string | null;
+}
+
 export interface WorkstreamHandoffResult {
   agent: WorkstreamAgentView;
   fromCli: string;
@@ -1802,34 +2380,45 @@ export interface WorkstreamHandoffResult {
 
 export interface WorkstreamEvent {
   workstreamId: string;
+  /** The last reason of the throttle window (kept for older listeners). */
   reason: string;
+  /** Every reason of the throttle window (`workstream:*` ones change the list itself). */
+  reasons?: string[];
   seq?: number;
   entityId?: string;
+  /** The Workstream's record and counters as of the push (absent once it is gone). */
+  workstream?: Workstream;
+  summary?: WorkstreamSummaryCounts;
 }
 
 /** `workstream:delete`: a refusal keeps its code and data (`dirty_worktrees` lists the paths). */
 export type WorkstreamDeleteResult =
   | { ok: true; deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }
-  | { ok: false; error: string; disabled?: boolean; code?: string; data?: { reason?: string; count?: number; paths?: string[] } & Record<string, unknown> };
+  | { ok: false; error: string; code?: string; data?: { reason?: string; count?: number; paths?: string[] } & Record<string, unknown> };
 
-export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string; disabled?: boolean }>;
+export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
   setActive: (opts: { workstreamId: string }) => WorkstreamResult;
-  boardSince: (opts: { workstreamId: string; since: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>;
+  boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
+  askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
-  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string }) => WorkstreamResult<{ workstream: Workstream }>;
+  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }) => WorkstreamResult<{ workstream: Workstream }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
   archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
   restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
+  deletionBlockers?: (opts: { workstreamId: string }) => WorkstreamResult<{ blockers: string[] }>;
   deleteWorkstream?: (opts: { workstreamId: string; force?: boolean }) => Promise<WorkstreamDeleteResult>;
   bindRepo: (opts: { workstreamId: string; repoPath: string; label?: string }) => WorkstreamResult<{ repo: WorkstreamRepoBinding }>;
   unbindRepo: (opts: { workstreamId: string; repoId: string }) => WorkstreamResult<{ removed: boolean }>;
-  importLegacy: (opts: { directories: string[] }) => WorkstreamResult<{ workstreamId: string; imported: string[]; skipped: string[] }>;
   ensureOrchestrator: (opts: { workstreamId: string }) => WorkstreamResult<{ sessionId: string }>;
   sendToAgent: (opts: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }) => WorkstreamResult<{ accepted: boolean }>;
   interruptAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ interrupted: boolean }>;
+  pauseAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown?: boolean; agent: WorkstreamAgentView }>;
+  resumeAgent: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ resumed: boolean; agent: WorkstreamAgentView }>;
+  /** Same CLI only: the conversation stays (another CLI goes through `handoffAgent`). */
+  changeAgentModel: (opts: WorkstreamAgentModelInput) => WorkstreamResult<{ changed: boolean; agent: WorkstreamAgentView }>;
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
@@ -1837,6 +2426,12 @@ export interface WorkstreamApi {
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator?: (opts: { workstreamId: string; mode: OrchestratorRolloverMode }) => WorkstreamResult<{ mode: OrchestratorRolloverMode; accepted: true }>;
+  /** The model settings of one Workstream (null setting: inherit the global default). */
+  agentModels?: (opts: { workstreamId: string }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  setAgentModel?: (opts: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }) => WorkstreamResult<{ agentModels: WorkstreamAgentModelsView }>;
+  objective?: (opts: { workstreamId: string }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  setObjective?: (opts: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
+  objectiveAction?: (opts: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }) => WorkstreamResult<{ objective: WorkstreamObjectiveView }>;
   updateTaskStatus: (opts: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }) => WorkstreamResult<{ task: WorkstreamTask }>;
   deleteTask: (opts: { workstreamId: string; taskId: string }) => WorkstreamResult<{ deleted: boolean }>;
   archiveAgent: (opts: { workstreamId: string; agentId: string; keepWorkspace: boolean; force?: boolean }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
@@ -1849,10 +2444,18 @@ export interface WorkstreamApi {
   }>;
   writeDoc: (opts: { workstreamId: string; path: string; text: string; expectedVersion?: number }) => WorkstreamResult<{ doc: SharedSpaceDocument }>;
   addDocComment: (opts: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }) => WorkstreamResult<{ comment: SharedDocComment }>;
-  dispatchDocComment?: (opts: { workstreamId: string; path: string; commentId?: string }) => WorkstreamResult<{ dispatched: number }>;
+  dispatchDocComment?: (opts: { workstreamId: string; path: string; commentId?: string; commentIds?: string[] }) => WorkstreamResult<{ dispatched: number; commentIds: string[] }>;
   resolveDocComment: (opts: { workstreamId: string; commentId: string }) => WorkstreamResult<{ comment: SharedDocComment }>;
   startSwarm: (opts: { workstreamId: string; taskId?: string; mode: SwarmMode; repoId?: string; objective: string }) => WorkstreamResult<{ swarmId: string; taskId: string }>;
   postBoardMessage: (opts: { workstreamId: string; swarmId?: string; channel?: string; text: string }) => WorkstreamResult<{ seq: number | null }>;
+  /** D7.1 managed Git delivery (person only). */
+  gitDeliverySnapshot: (opts: { workstreamId: string }) => WorkstreamResult<{ git: GitDeliverySnapshot }>;
+  updateGitDelivery: (opts: { workstreamId: string; config?: Partial<GitDeliveryTargetConfig> | null; goal?: GitDeliveryCeiling | null }) => WorkstreamResult<{ gitDeliveryConfig: GitDeliveryTargetConfig | null; gitDeliveryGoal: GitDeliveryCeiling | null }>;
+  takeoverIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
+  resumeIntegration: (opts: { workstreamId: string }) => WorkstreamResult<{ integration: GitIntegrationRecord }>;
+  settlePendingGitAction: (opts: { workstreamId: string; agentId?: string; mode: GitSettleMode }) => WorkstreamResult<{ result: GitSettleResult }>;
+  respondGitApproval: (opts: { workstreamId: string; approvalId: string; decision: GitApprovalDecision }) => WorkstreamResult<{ outcome: GitApprovalOutcome }>;
+  revokeGitSessionTrust: (opts: { workstreamId: string }) => WorkstreamResult<{ revoked: boolean }>;
   onEvent: (cb: (event: WorkstreamEvent) => void) => () => void;
   onAgentTimelinePatch: (cb: (patch: WorkerTimelinePatch) => void) => () => void;
 }
@@ -1861,4 +2464,34 @@ declare global {
   interface Window {
     vibeMeet: VibeMeetApi;
   }
+}
+
+export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+export interface ProfileUsage {
+  app: number; runtime: number; wal: number; search: number; memory: number; shared: number;
+  attachments: number; caches: number; backups: number; free: number;
+  ready: boolean; rebuilding: boolean; rebuilds: number; warning: string;
+}
+
+export interface ProfileSearchResult {
+  hits: { label: string; snippet: string }[]; truncated: boolean; dbMs: number; waitMs: number;
+}
+
+export interface ProfileBackupSummary {
+  id: string;
+  createdAt: number;
+  complete: boolean;
+  assets: number;
+  missing: Array<{ kind: string; path: string; reason: string }>;
+}
+
+export interface DeliveryReviewSummary {
+  id: string;
+  kind: string;
+  workstreamId: string | null;
+  agentId: string | null;
+  target: string;
+  reason: string | null;
+  createdAt: number;
 }

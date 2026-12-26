@@ -95,7 +95,7 @@ test('workspace keeps released tabs on idle access checks until revocation', asy
   assert.match(sync, /setRemoteAvailability\(id, row\?\.revoked \? 'revoked' : 'waiting'\)/);
   assert.match(sync, /tasks.some\(row => !row.revoked && !row.released\)/);
   assert.match(sync, /needsFastRefresh \? 800 : 3_000/);
-  assert.match(sync, /listRemoteTasks\(\)[\s\S]*?setRemoteStatus\(row\)/);
+  assert.match(sync, /listRemoteTasks\?\.\(\)[\s\S]*?setRemoteStatus\(row\)/);
   assert.match(sidebar, /status: task.status, released: task.released/);
   assert.doesNotMatch(sidebar, /setRemoteStatus/);
 });
@@ -161,11 +161,24 @@ test('an explicit standalone Swarm renders its members from the Workstream Agent
   } };
   const workstream = { loaded: true, available: true, snapshot: { workstreams: [] } };
   const modules = {
-    '../../lib/swarm-client': { swarmClient: { subscribe: () => () => {}, getSnapshot: () => swarm } },
-    '../../lib/workstream-client': { workstreamClient: { subscribe: () => () => {}, getSnapshot: () => workstream } },
+    '../../lib/swarm-client': { swarmClient: {
+      subscribeList: () => () => {},
+      subscribeSwarm: () => () => {},
+      getSnapshot: () => swarm,
+      getSwarms: () => swarm.swarms,
+      getDetail: id => swarm.details[id],
+      getError: () => undefined,
+    } },
+    '../../lib/workstream-client': { workstreamClient: {
+      subscribeIndex: () => () => {},
+      subscribeSpace: () => () => {},
+      getSnapshot: () => workstream,
+    } },
     '../../lib/swarm-view-model': { teamMembers: members => members },
     '../ui': { Tooltip: ({ children }) => children, TooltipTrigger: ({ children }) => children,
       TooltipContent: ({ children }) => children },
+    '../GitDeliverySettings': { GitDeliveryChip: () => createElement('span', null, 'Git') },
+    './SwarmOverview': { SwarmOverview: ({ detail }) => createElement('p', null, detail.session.title + ' overview') },
     './SwarmMembers': { SwarmMembers: ({ detail }) => createElement('p', null, detail.session.title + ' members') },
   };
   const react = await import('react');
@@ -175,17 +188,18 @@ test('an explicit standalone Swarm renders its members from the Workstream Agent
   new Function('require', 'exports', outputText)(name =>
     modules[name] ?? (name.startsWith('.') ? {} : require(name)), exports);
   const html = renderToStaticMarkup(createElement(exports.SwarmPanel, {
-    activeTab: 'members', requestedSwarmId: 'selected', cwd: 'C:/selected', onBackToWorkstreams() {}, onOpenMember() {},
+    activeTab: 'members', requestedSwarmId: 'selected', cwd: 'C:/selected', mode: 'workstream', onOpenMember() {},
   }));
   assert.match(html, /Standalone members/);
   assert.doesNotMatch(html, /Swarm 视图|看板/);
   workstream.available = false;
-  const legacy = renderToStaticMarkup(createElement(exports.SwarmPanel, {
+  const project = renderToStaticMarkup(createElement(exports.SwarmPanel, {
+    mode: 'project',
     requestedSwarmId: 'selected', cwd: 'C:/selected', onOpenMember() {},
   }));
-  assert.match(legacy, /看板/);
-  assert.match(legacy, /Standalone members/);
-  assert.match(html, />Workstream</);
+  assert.match(project, /看板/);
+  assert.match(project, /Standalone overview/);
+  assert.match(project, /Git/);
 });
 
 test('remote worker view pauses polling while disconnected, resumes, and stops on revocation', async t => {

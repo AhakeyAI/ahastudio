@@ -13,17 +13,93 @@
 
 @keyframes aha-ui-fade-in {
   from { opacity: 0; }
-  to { opacity: 1; }
 }
 
+@keyframes aha-ui-fade-out {
+  to { opacity: 0; }
+}
+
+/* Floating surfaces grow out of their trigger: --pop-x / --pop-y point back at it (set per data-side). */
 @keyframes aha-ui-pop-in {
-  from { opacity: 0; transform: scale(0.98); }
-  to { opacity: 1; transform: scale(1); }
+  from { opacity: 0; transform: translate(var(--pop-x, 0), var(--pop-y, 0)) scale(0.96); }
+}
+
+@keyframes aha-ui-pop-out {
+  to { opacity: 0; transform: translate(var(--pop-x, 0), var(--pop-y, 0)) scale(0.97); }
 }
 
 @keyframes aha-ui-dialog-in {
-  from { opacity: 0; transform: translate(-50%, -50%) scale(0.97); }
-  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)) scale(0.97); }
+}
+
+@keyframes aha-ui-dialog-out {
+  to { opacity: 0; transform: translate(-50%, calc(-50% + 4px)) scale(0.98); }
+}
+
+@keyframes aha-ui-toast-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+}
+
+@keyframes aha-ui-toast-out {
+  to { opacity: 0; transform: translateX(12px) scale(0.98); }
+}
+
+@keyframes aha-ui-rise-in {
+  from { opacity: 0; transform: translateY(4px); }
+}
+
+@keyframes aha-ui-breathe {
+  50% { opacity: 0.45; }
+}
+
+@keyframes aha-ui-shimmer {
+  to { background-position: -200% 0; }
+}
+
+[data-side="top"] { --pop-x: 0px; --pop-y: var(--pop-offset); }
+[data-side="bottom"] { --pop-x: 0px; --pop-y: calc(var(--pop-offset) * -1); }
+[data-side="left"] { --pop-x: var(--pop-offset); --pop-y: 0px; }
+[data-side="right"] { --pop-x: calc(var(--pop-offset) * -1); --pop-y: 0px; }
+
+/* ------------------------------------------------------- Motion utilities */
+
+/* Disclosure: a grid row that eases between 0fr and 1fr. The child clips and fades. */
+.aha-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--dur-base) var(--ease-out-expo);
+}
+
+.aha-collapse[data-open="true"] { grid-template-rows: 1fr; }
+
+.aha-collapse > * {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity var(--dur-fast) var(--ease-standard),
+    visibility 0s linear var(--dur-base);
+}
+
+.aha-collapse[data-open="true"] > * {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity var(--dur-base) var(--ease-standard) 40ms,
+    visibility 0s;
+}
+
+/* Freshly mounted content settles in instead of snapping. */
+.aha-rise-in { animation: aha-ui-rise-in var(--dur-base) var(--ease-out-expo) backwards; }
+
+/* Skeleton shimmer, revealed only for loads that outlast --loading-reveal-delay. */
+.aha-skeleton {
+  border-radius: var(--radius-sm);
+  background: linear-gradient(90deg, var(--bg-hover-subtle) 25%, var(--bg-hover) 50%, var(--bg-hover-subtle) 75%) 0 0 / 200% 100%;
+  animation:
+    aha-ui-fade-in var(--dur-base) var(--ease-standard) var(--loading-reveal-delay) backwards,
+    aha-ui-shimmer 1.6s linear infinite;
 }
 
 /* ------------------------------------------------------------------ Button */
@@ -51,10 +127,16 @@
   transition:
     background-color var(--dur-fast) var(--ease-standard),
     border-color var(--dur-fast) var(--ease-standard),
-    color var(--dur-fast) var(--ease-standard);
+    color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
 
 .aha-ui-btn svg { flex-shrink: 0; pointer-events: none; }
+
+.aha-ui-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(var(--press-scale)); }
+.aha-ui-btn[data-size="icon"]:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.92); }
 
 .aha-ui-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -84,13 +166,23 @@
   border-radius: var(--radius-sm);
 }
 
+/* Filled buttons: a lit top edge and a tight contact shadow instead of a gradient. */
 .aha-ui-btn[data-variant="default"] {
   background: var(--accent);
   color: var(--accent-ink);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.22),
+    inset 0 -1px 0 rgb(0 0 0 / 0.08),
+    0 1px 2px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .aha-ui-btn[data-variant="default"]:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, var(--ink-strong));
+}
+
+.aha-ui-btn[data-variant="default"]:active:not(:disabled),
+.aha-ui-btn[data-variant="destructive"]:active:not(:disabled) {
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.16);
 }
 
 .aha-ui-btn[data-variant="secondary"] {
@@ -136,6 +228,10 @@
 .aha-ui-btn[data-variant="destructive"] {
   background: var(--status-danger);
   color: var(--accent-ink);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.22),
+    inset 0 -1px 0 rgb(0 0 0 / 0.08),
+    0 1px 2px color-mix(in srgb, var(--status-danger) 28%, transparent);
 }
 
 .aha-ui-btn[data-variant="destructive"]:hover:not(:disabled) {
@@ -159,7 +255,10 @@
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: var(--fs-dense);
-  transition: border-color var(--dur-fast) var(--ease-standard);
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--seed-fg) 4%, transparent);
+  transition:
+    border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-base) var(--ease-standard);
 }
 
 .aha-ui-input[data-size="sm"] {
@@ -173,15 +272,19 @@
 
 .aha-ui-input:hover:not(:disabled) { border-color: var(--border-strong); }
 
+/* Focus is a crisp accent hairline plus a soft halo that eases in (no hard outline jump). */
 .aha-ui-input:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -1px;
-  border-color: transparent;
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .aha-ui-input[aria-invalid="true"] { border-color: var(--status-danger); }
 
-.aha-ui-input[aria-invalid="true"]:focus-visible { outline-color: var(--status-danger); }
+.aha-ui-input[aria-invalid="true"]:focus-visible {
+  border-color: var(--status-danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-danger) 18%, transparent);
+}
 
 .aha-ui-input:disabled {
   opacity: 0.5;
@@ -278,8 +381,9 @@
   border: none;
   border-radius: var(--radius-pill);
   background: var(--border-strong);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--seed-fg) 10%, transparent);
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-standard);
+  transition: background-color var(--dur-base) var(--ease-standard);
 }
 
 .aha-ui-switch[data-state="checked"] { background: var(--accent); }
@@ -302,7 +406,7 @@
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
   pointer-events: none;
-  transition: transform var(--dur-fast) var(--ease-standard);
+  transition: transform var(--dur-base) var(--ease-spring-soft);
 }
 
 .aha-ui-switch[data-state="checked"] .aha-ui-switch-thumb { transform: translateX(14px); }
@@ -317,6 +421,7 @@
 .aha-ui-tabs[data-orientation="vertical"] { flex-direction: row; }
 
 .aha-ui-tabs-list {
+  position: relative;
   display: flex;
   align-items: stretch;
   gap: 2px;
@@ -341,6 +446,8 @@
 
 .aha-ui-tabs-trigger {
   appearance: none;
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -373,8 +480,10 @@
 
 .aha-ui-tabs-list[data-variant="underline"] .aha-ui-tabs-trigger { margin-bottom: -1px; }
 
-.aha-ui-tabs-list[data-variant="underline"] .aha-ui-tabs-trigger[data-state="active"] {
-  color: var(--ink-strong);
+.aha-ui-tabs-list[data-variant="underline"] .aha-ui-tabs-trigger[data-state="active"] { color: var(--ink-strong); }
+
+/* Until the indicator has measured the active tab, the tab draws its own mark. */
+.aha-ui-tabs-list[data-variant="underline"]:not([data-indicator]) .aha-ui-tabs-trigger[data-state="active"] {
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 
@@ -383,7 +492,7 @@
   margin: 0 -1px 0 0;
 }
 
-.aha-ui-tabs-list[data-variant="underline"][aria-orientation="vertical"] .aha-ui-tabs-trigger[data-state="active"] {
+.aha-ui-tabs-list[data-variant="underline"][aria-orientation="vertical"]:not([data-indicator]) .aha-ui-tabs-trigger[data-state="active"] {
   box-shadow: inset -2px 0 0 var(--accent);
 }
 
@@ -392,10 +501,53 @@
   border-radius: var(--radius-sm);
 }
 
-.aha-ui-tabs-list[data-variant="pill"] .aha-ui-tabs-trigger[data-state="active"] {
+.aha-ui-tabs-list[data-variant="pill"] .aha-ui-tabs-trigger[data-state="active"] { color: var(--ink-strong); }
+
+.aha-ui-tabs-list[data-variant="pill"]:not([data-indicator]) .aha-ui-tabs-trigger[data-state="active"] {
   background: var(--bg-surface);
-  color: var(--ink-strong);
   box-shadow: var(--shadow-xs);
+}
+
+/* One indicator slides between tabs. Position and size come from Tabs.tsx as --tab-x/y/w/h. */
+.aha-ui-tabs-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--tab-w, 0);
+  height: var(--tab-h, 0);
+  pointer-events: none;
+  transform: translate3d(var(--tab-x, 0), var(--tab-y, 0), 0);
+}
+
+.aha-ui-tabs-list:not([data-indicator]) > .aha-ui-tabs-indicator { display: none; }
+
+.aha-ui-tabs-list[data-indicator="ready"] > .aha-ui-tabs-indicator {
+  transition:
+    transform var(--dur-base) var(--ease-out-expo),
+    width var(--dur-base) var(--ease-out-expo),
+    height var(--dur-base) var(--ease-out-expo);
+}
+
+.aha-ui-tabs-list[data-variant="pill"] > .aha-ui-tabs-indicator {
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.aha-ui-tabs-list[data-variant="underline"] > .aha-ui-tabs-indicator::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+
+.aha-ui-tabs-list[data-variant="underline"][aria-orientation="vertical"] > .aha-ui-tabs-indicator::after {
+  inset: 0 0 0 auto;
+  width: 2px;
+  height: auto;
+  border-radius: 2px 0 0 2px;
 }
 
 .aha-ui-tabs-content { flex: 1; min-width: 0; min-height: 0; }
@@ -413,8 +565,9 @@
   height: 18px;
   padding: 0 5px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   background: var(--bg-surface);
+  box-shadow: 0 1px 0 var(--border-subtle);
   color: var(--ink-muted);
   font-family: var(--font-sans);
   font-size: var(--fs-label);
@@ -445,11 +598,19 @@
   padding: 12px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  background: var(--bg-popover);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-dense);
   transform-origin: var(--radix-popover-content-transform-origin);
-  animation: aha-ui-pop-in var(--dur-fast) var(--ease-standard);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
+}
+
+.aha-ui-popover[data-state="closed"],
+.aha-ui-menu[data-state="closed"] {
+  animation: aha-ui-pop-out var(--dur-fast) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .aha-ui-popover[data-flush] { padding: 0; }
@@ -467,12 +628,14 @@
   overflow-y: auto;
   padding: 4px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-popover);
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-dense);
   transform-origin: var(--radix-dropdown-menu-content-transform-origin, var(--radix-context-menu-content-transform-origin));
-  animation: aha-ui-pop-in var(--dur-fast) var(--ease-standard);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
 }
 
 .aha-ui-menu:focus-visible { outline: none; }
@@ -490,9 +653,12 @@
   cursor: default;
   user-select: none;
   outline: none;
+  transition: background-color var(--dur-micro) var(--ease-standard), color var(--dur-micro) var(--ease-standard);
 }
 
 .aha-ui-menu-item[data-inset] { padding-left: 28px; }
+
+.aha-ui-menu-item:active:not([data-disabled]) { background: var(--bg-selected); }
 
 .aha-ui-menu-item svg { flex-shrink: 0; color: var(--ink-muted); }
 
@@ -565,13 +731,16 @@
   border-radius: var(--radius-sm);
   background: var(--bg-popover);
   color: var(--ink-strong);
-  box-shadow: var(--shadow-floating);
+  box-shadow: var(--shadow-tooltip);
   font-size: var(--fs-meta);
   line-height: 1.4;
   pointer-events: none;
   transform-origin: var(--radix-tooltip-content-transform-origin);
-  animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard);
+  --pop-offset: 2px;
+  animation: aha-ui-pop-in var(--dur-fast) var(--ease-out-expo);
 }
+
+.aha-ui-tooltip[data-state="closed"] { animation: aha-ui-fade-out var(--dur-micro) var(--ease-exit) forwards; }
 
 .aha-ui-tooltip .aha-ui-shortcut { margin-left: 6px; height: 16px; }
 
@@ -581,9 +750,13 @@
   position: fixed;
   inset: 0;
   z-index: 2000;
-  background: color-mix(in srgb, var(--seed-bg) 35%, rgb(0 0 0 / 0.45));
-  animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard);
+  background: var(--overlay-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
 }
+
+.aha-ui-dialog-overlay[data-state="closed"] { animation: aha-ui-fade-out var(--dur-fast) var(--ease-exit) forwards; }
 
 .aha-ui-dialog {
   position: fixed;
@@ -604,7 +777,12 @@
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-body);
   transform: translate(-50%, -50%);
-  animation: aha-ui-dialog-in var(--dur-fast) var(--ease-standard);
+  animation: aha-ui-dialog-in var(--dur-panel) var(--ease-out-expo);
+}
+
+.aha-ui-dialog[data-state="closed"] {
+  animation: aha-ui-dialog-out var(--dur-fast) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .aha-ui-dialog[data-size="sm"] { max-width: 400px; }
@@ -659,10 +837,14 @@
   background: transparent;
   color: var(--ink-muted);
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-standard);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
 
 .aha-ui-dialog-close:hover { background: var(--bg-hover); color: var(--ink-strong); }
+.aha-ui-dialog-close:active { transform: scale(0.92); }
 
 .aha-ui-dialog-close:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -682,14 +864,22 @@
   max-width: 100%;
   padding: 9px 10px 9px 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-popover);
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
   color: var(--ink-primary);
   box-shadow: var(--shadow-floating);
   font-family: var(--font-sans);
   font-size: var(--fs-meta);
   line-height: 1.45;
-  animation: aha-ui-pop-in var(--dur-fast) var(--ease-standard);
+  transform-origin: 100% 100%;
+  animation: aha-ui-toast-in var(--dur-panel) var(--ease-out-expo);
+}
+
+.aha-ui-toast[data-leaving] {
+  animation: aha-ui-toast-out var(--dur-fast) var(--ease-exit) forwards;
+  pointer-events: none;
 }
 
 .aha-ui-toast[data-kind="error"] { border-color: color-mix(in srgb, var(--status-danger) 45%, transparent); }
@@ -716,6 +906,7 @@
   background: transparent;
   color: var(--ink-faint);
   cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 
 .aha-ui-toast-close:hover { background: var(--bg-hover); color: var(--ink-strong); }
@@ -733,9 +924,19 @@
   .aha-ui-switch,
   .aha-ui-switch-thumb,
   .aha-ui-tabs-trigger,
-  .aha-ui-dialog-close {
-    transition: none;
+  .aha-ui-tabs-indicator,
+  .aha-ui-menu-item,
+  .aha-ui-dialog-close,
+  .aha-collapse,
+  .aha-collapse > * {
+    transition: none !important;
   }
+
+  .aha-ui-btn:active,
+  .aha-ui-dialog-close:active { transform: none !important; }
+
+  .aha-rise-in,
+  .aha-skeleton { animation: none; }
 
   .aha-ui-popover,
   .aha-ui-menu,
@@ -790,7 +991,7 @@
   box-sizing: border-box;
   width: var(--aha-spinner-size, 12px);
   height: var(--aha-spinner-size, 12px);
-  border: 2px solid var(--aha-accent);
+  border: 2px solid var(--accent);
   border-top-color: transparent;
   border-radius: 50%;
 }
@@ -800,5 +1001,79 @@
   .aha-working-spinner { animation: none; }
   .aha-loading-spinner-motion { display: none; }
   .aha-loading-spinner-still { display: inline-block; }
-  .aha-working-spinner { border-top-color: var(--aha-accent); }
+  .aha-working-spinner { border-top-color: var(--accent); }
 }
+
+/* Pause every CSS animation when the Electron window is minimized or occluded. */
+:root[data-window-hidden] *,
+:root[data-window-hidden] *::before,
+:root[data-window-hidden] *::after {
+  animation-play-state: paused !important;
+}
+
+/* ------------------------------------------------------------------ Select */
+
+.aha-ui-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--ink-primary);
+  font-size: var(--fs-dense);
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+.aha-ui-select[data-size="sm"] { height: 26px; padding: 0 6px 0 8px; border-radius: var(--radius-sm); font-size: var(--fs-meta); }
+.aha-ui-select:hover:not(:disabled) { border-color: color-mix(in srgb, var(--ink-primary) 34%, transparent); }
+.aha-ui-select[data-state="open"] { border-color: var(--focus-ring); }
+.aha-ui-select:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.aha-ui-select:disabled { opacity: 0.5; cursor: not-allowed; }
+.aha-ui-select > svg { flex: none; color: var(--ink-faint); transition: transform var(--dur-base) var(--ease-standard); }
+.aha-ui-select[data-state="open"] > svg { transform: rotate(180deg); }
+.aha-ui-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aha-ui-select-value[data-placeholder] { color: var(--ink-faint); }
+.aha-ui-select-menu { min-width: max(140px, var(--radix-dropdown-menu-trigger-width)); max-height: min(320px, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; }
+
+/* --------------------------------------------------------------- Segmented */
+
+.aha-ui-segmented {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  height: 28px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  overflow: hidden;
+}
+.aha-ui-segmented[data-size="sm"] { height: 22px; }
+.aha-ui-segmented > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 10px;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.aha-ui-segmented[data-size="sm"] > button { padding: 0 7px; font-size: var(--fs-label); }
+.aha-ui-segmented > button + button { border-left: 1px solid var(--border-subtle); }
+.aha-ui-segmented > button:hover:not(:disabled):not([aria-checked="true"]) { background: var(--bg-hover); color: var(--ink-strong); }
+.aha-ui-segmented > button[aria-checked="true"] { background: var(--ink-primary); color: var(--bg-canvas); }
+.aha-ui-segmented > button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
+/* -------------------------------------------- Tooltip for native `title` */
+
+.aha-ui-title-tip { max-width: min(420px, calc(100vw - 16px)); white-space: pre-line; overflow-wrap: anywhere; animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }

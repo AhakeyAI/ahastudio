@@ -1,15 +1,17 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { deriveSessionStageBadge } from '../../lib/worker-timeline-model';
+import { useFolderBranches } from '../../hooks/useFolderBranches';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
-import { isProjectCollapsed } from '../../lib/sidebar-layout';
+import { groupByRecency, isProjectCollapsed, projectKey, readSidebarGrouping, writeSidebarGrouping, type SidebarGrouping } from '../../lib/sidebar-layout';
+import { DRIVER_LABELS } from '../../lib/session-capabilities';
 import type { StageWindow } from '../../lib/stage-window-store';
 import { filterLineageForFolder, type SidebarWindowLineageItem } from '../../lib/terminal-lineage';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { toast } from '../../lib/toast';
 import { workstreamClient } from '../../lib/workstream-client';
-import { filterNonOrchestratorLineage, orchestratorSessionIds } from '../../lib/workstream-ui-model';
+import { filterNonOrchestratorLineage, formatRelativeTime, orchestratorSessionIds } from '../../lib/workstream-ui-model';
 import type { AgentPaneStatus, AgentSessionInfo } from '../../types';
 import { AgentStatusBadge } from '../AgentStatusBadge';
 import { SidebarResizeHandle } from '../sidebar/SidebarResizeHandle';
@@ -31,15 +33,21 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   Input,
+  ShortcutChip,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
+  Collapse,
 } from '../ui';
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
+import { ActivityEntry, type ActivityEntryProps } from '../activity/ActivityEntry';
 import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
@@ -141,30 +149,35 @@ export interface WorkspaceSidebarProps {
     onNotify: (message: string) => void;
     activeSessionId: string | undefined;
   };
-  legacyImport: {
-    error: string | null;
-    busy: boolean;
-    visible: boolean;
-    onRetry: () => void;
-    onDismiss: () => void;
-  };
   /** Bottom-left utility bar (settings and voice controls). */
   footer?: ReactNode;
   /** Archived standalone conversations / terminals, listed in the collapsible 「已归档」 section. */
   archivedWindows?: readonly StageWindow[];
   windowActions?: SidebarWindowActions;
+  /** Global activity & to-do center entry; the badge counts work waiting on the person. */
+  activity?: ActivityEntryProps;
+  /** Opens the Mod+K palette (the sidebar search bar is its trigger). */
+  onOpenQuickJump: () => void;
+  onNewConversation: () => void;
+  /** The project folder a tab belongs to (shown under its title when grouped by time). */
+  folderOf: (win: StageWindow) => string | undefined;
 }
 
-/** Left column: search, the flat Workstreams list, then project folders and the tabs opened under each. */
+/** Left column: search trigger, quick entries, the flat Workstreams list, then conversations (by time or by project) and project folders. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const {
     windowLineage, visibleFolders, reviews = [], selectedCwd, activeWindowId, collapsedProjects, agentSessions,
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
-    sidebarWidth, resizeTarget, onCommitWidth, switcher, legacyImport, footer,
-    archivedWindows = [], windowActions,
+    sidebarWidth, resizeTarget, onCommitWidth, switcher, footer,
+    archivedWindows = [], windowActions, activity, onOpenQuickJump, onNewConversation, folderOf,
   } = props;
-  const [query, setQuery] = useState('');
+  const [grouping, setGrouping] = useState<SidebarGrouping>(() => readSidebarGrouping(localStorage));
+  const changeGrouping = (next: string) => {
+    const value: SidebarGrouping = next === 'project' ? 'project' : 'time';
+    writeSidebarGrouping(localStorage, value);
+    setGrouping(value);
+  };
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; draft: string } | null>(null);
   const [deleting, setDeleting] = useState<StageWindow | null>(null);
@@ -182,9 +195,9 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     if (title) windowActions?.rename(renaming.id, title.slice(0, 120));
     setRenaming(null);
   };
-  const shownArchived = archivedWindows.filter((win) => !query || win.title.toLowerCase().includes(query.toLowerCase()));
+  const shownArchived = archivedWindows;
   const [dropActive, setDropActive] = useState(false);
-  const workstreams = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const workstreams = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
   const workstreamsShown = workstreams.available && Boolean(workstreams.snapshot);
   // Orchestrator conversations are the rows of the Workstreams list; never list them again under a project.
   const projectLineage = useMemo(
@@ -240,6 +253,136 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     })();
   };
 
+  const now = Date.now();
+  const sessionOf = (win: StageWindow) => (win.workerId ? agentSessions.find((item) => item.id === win.workerId) : undefined);
+  const recencyBuckets = grouping === 'time'
+    ? groupByRecency(projectLineage, ({ win }) => (win.type === 'agent-session' ? sessionOf(win)?.createdAt : null), now)
+    : [];
+  const branches = useFolderBranches(
+    grouping === 'time' ? projectLineage.flatMap(({ win }) => folderOf(win) ?? []) : [],
+  );
+  /** Second line of a time-grouped row: what kind of tab, then branch (or folder) it works in. */
+  const rowDetail = (win: StageWindow, folder: string | undefined) => {
+    const branch = folder ? branches.get(projectKey(folder)) : undefined;
+    const place = [visibleFolders.length > 1 || !branch ? folder && folderName(folder) : '', branch].filter(Boolean).join(' · ');
+    return win.type === 'agent-session' ? place : [windowKindLabel(win), place].filter(Boolean).join(' · ');
+  };
+  const listTools = (
+    <span className="terminal-directory-heading-tools">
+      <DropdownMenu>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <button type="button" aria-label="会话分组方式">
+                <ListFilter size={14} />
+              </button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">分组方式</TooltipContent>
+        </Tooltip>
+        <DropdownMenuContent align="end">
+          <DropdownMenuLabel>会话分组</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={grouping} onValueChange={changeGrouping}>
+            <DropdownMenuRadioItem value="time">按时间</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="project">按项目</DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <TipButton label="添加项目目录" onClick={onAddFolder}>
+        <FolderPlus size={14} />
+      </TipButton>
+    </span>
+  );
+  const renderWindowRow = (win: StageWindow, depth: number, twoLine: boolean) => {
+    const isSession = win.type === 'agent-session' || win.type === 'file';
+    const isPreview = win.type === 'file';
+    const winLeafId = getActiveLeafId(win);
+    const winLeafCount = getWindowLeafIds(win.id).length;
+    const state = terminalSessionStore.getState(winLeafId);
+    const directSession = isSession ? sessionOf(win) : undefined;
+    const folder = twoLine ? folderOf(win) : undefined;
+    const age = twoLine && directSession ? formatRelativeTime(directSession.createdAt, now) : '';
+    // The tab keeps its launch name until renamed; the conversation's own title says what it is about.
+    const launchName = directSession ? `${DRIVER_LABELS[directSession.provider]} 会话` : null;
+    const title = directSession && win.title === launchName ? directSession.title || '新对话' : win.title;
+    const status = (() => {
+      if (win.remote) return <small title={win.remote.detail}>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</small>;
+      if (isSession) {
+        if (directSession && (directSession.status === 'running' || directSession.status === 'starting')) return <small className="is-agent">运行中</small>;
+        if (directSession?.status === 'failed') return <small>错误</small>;
+        return age ? <small className="tnum">{age}</small> : null;
+      }
+      const agentStatus = windowAgentStatus(win);
+      if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {
+        return (
+          <small className="is-agent">
+            {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
+            <AgentStatusBadge status={agentStatus} size={11} />
+            {agentStatusLabel(agentStatus)}
+          </small>
+        );
+      }
+      // A healthy idle terminal needs no status word; only splits and problems are worth the space.
+      if (twoLine && !state.error && state.phase === 'running') return winLeafCount > 1 ? <small>{winLeafCount}分屏</small> : null;
+      return (
+        <small>
+          {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
+          {state.error ? '错误' : phaseLabels[state.phase]}
+        </small>
+      );
+    })();
+    const row = (
+      <button
+        type="button"
+        data-lineage-depth={depth > 0 ? depth : undefined}
+        className={`terminal-directory-session ${twoLine ? 'is-two-line' : ''} ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
+        style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
+        onClick={() => onSelectTab(win.id)}
+        title={(isSession ? undefined : state.error) ?? [title, directSession && DRIVER_LABELS[directSession.provider], folder].filter(Boolean).join('\n')}
+      >
+        {depth > 0 && (
+          <span className="terminal-lineage-connector" aria-hidden="true">
+            └
+          </span>
+        )}
+        {!twoLine && (isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />)}
+        {twoLine ? (
+          <span className="sidebar-session-text">
+            <span className="sidebar-session-title">{title}</span>
+            <span className="sidebar-session-sub">{rowDetail(win, folder)}</span>
+          </span>
+        ) : (
+          <span>{title}</span>
+        )}
+        {status}
+      </button>
+    );
+    if (!windowActions) return <div key={win.id} className="terminal-session-wrap">{row}</div>;
+    const menu = menuFor(win, false);
+    return (
+      <ContextMenu key={win.id}>
+        <ContextMenuTrigger asChild>
+          <div className="terminal-session-wrap">
+            {row}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" className="terminal-session-more" aria-label={`${title} 的更多操作`}>
+                  <MoreHorizontal size={14} aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="terminal-project-menu">
+                <WindowMenuItems kit="dropdown" {...menu} />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="terminal-project-menu">
+          <WindowMenuItems kit="context" {...menu} />
+        </ContextMenuContent>
+      </ContextMenu>
+    );
+  };
+
   return (
     <aside
       className="terminal-workspace-sidebar"
@@ -250,51 +393,45 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
-      <label className="terminal-directory-search">
-        <Search size={14} />
-        <input
-          aria-label="搜索 Workstream、目录和终端"
-          placeholder="搜索 Workstream、目录和终端"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </label>
+      <button type="button" className="sidebar-search-trigger" onClick={onOpenQuickJump}>
+        <Search size={14} aria-hidden="true" />
+        <span>搜索或跳转…</span>
+        <ShortcutChip keys={['Mod', 'K']} />
+      </button>
+      <div className="sidebar-quick">
+        <button type="button" className="sidebar-quick-item" onClick={onNewConversation}>
+          <Plus size={15} aria-hidden="true" />
+          <span>新建对话</span>
+          <ShortcutChip keys={['Mod', 'N']} />
+        </button>
+        {activity && <ActivityEntry {...activity} />}
+      </div>
       <WorkstreamSidebarSwitcher
         onOpenOrchestrator={switcher.onOpenOrchestrator}
         onCreateWorkstream={switcher.onCreateWorkstream}
         onNotify={switcher.onNotify}
         activeSessionId={switcher.activeSessionId}
-        query={query}
       />
-      {legacyImport.visible && legacyImport.error && (
-        <div className="ws-ui ws-legacy-retry" role="status">
-          <span title={legacyImport.error}>旧目录导入失败：{legacyImport.error}</span>
-          <div className="ws-legacy-retry-actions">
-            <button type="button" className="ws-btn" disabled={legacyImport.busy} onClick={legacyImport.onRetry}>
-              {legacyImport.busy ? '重试中…' : '重试导入'}
-            </button>
-            <button type="button" className="ws-btn is-ghost" aria-label="忽略提示" onClick={legacyImport.onDismiss}>忽略</button>
-          </div>
-        </div>
-      )}
-      <div className="terminal-directory-heading">
-        <span>项目</span>
-        <TipButton label="添加项目目录" onClick={onAddFolder}>
-          <FolderPlus size={15} />
-        </TipButton>
-      </div>
       <div className="terminal-directory-list scrollbar-sidebar">
+        {grouping === 'time' && recencyBuckets.map((bucket, index) => (
+          <div className="sidebar-time-group" key={bucket.key}>
+            <div className="terminal-directory-heading">
+              <span>{bucket.label}</span>
+              {index === 0 && listTools}
+            </div>
+            {bucket.items.map(({ win }) => renderWindowRow(win, 0, true))}
+          </div>
+        ))}
+        {(grouping === 'project' || recencyBuckets.length === 0 || visibleFolders.length > 0) && (
+          <div className="terminal-directory-heading">
+            <span>项目</span>
+            {(grouping === 'project' || recencyBuckets.length === 0) && listTools}
+          </div>
+        )}
         {[...visibleFolders, ...reviews].map((path) => {
-          const lineageItems = filterLineageForFolder(projectLineage, path);
-          const tabs = lineageItems.map((item) => item.win);
-          const matchingLineage = lineageItems.filter((item) =>
-            item.win.title.toLowerCase().includes(query.toLowerCase()),
-          );
-          if (query && !path.toLowerCase().includes(query.toLowerCase()) && !matchingLineage.length) {
-            return null;
-          }
-          // A search match always shows its sessions, even inside a collapsed project.
-          const collapsed = !query && isProjectCollapsed(collapsedProjects, path);
+          const lineageItems = grouping === 'project' ? filterLineageForFolder(projectLineage, path) : [];
+          const tabs = filterLineageForFolder(projectLineage, path).map((item) => item.win);
+          const collapsed = isProjectCollapsed(collapsedProjects, path);
           const name = reviews.includes(path) ? '成果审查 · ' + folderName(path).slice(0, 7) : folderName(path);
           const menu = projectMenuModel(path);
           const unread = tabs.reduce(
@@ -313,7 +450,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                       className="terminal-directory-chevron"
                       aria-label={collapsed ? `展开 ${name}` : `折叠 ${name}`}
                       aria-expanded={!collapsed}
-                      disabled={!tabs.length}
+                      disabled={!lineageItems.length}
                       onClick={() => onToggleProject(path)}
                     >
                       <ChevronRight size={13} aria-hidden="true" />
@@ -357,88 +494,11 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                   <ProjectContextItems model={menu} />
                 </ContextMenuContent>
               </ContextMenu>
-              {!collapsed && (query && !path.toLowerCase().includes(query.toLowerCase())
-                ? matchingLineage
-                : lineageItems
-              ).map(({ win, depth }) => {
-                const isSession = win.type === 'agent-session' || win.type === 'file';
-                const isPreview = win.type === 'file';
-                const winLeafId = getActiveLeafId(win);
-                const winLeafCount = getWindowLeafIds(win.id).length;
-                const state = terminalSessionStore.getState(winLeafId);
-                const row = (
-                  <button
-                    type="button"
-                    data-lineage-depth={depth > 0 ? depth : undefined}
-                    className={`terminal-directory-session ${depth > 0 ? 'is-child-worker' : ''} ${activeWindowId === win.id ? 'is-active' : ''}`}
-                    style={depth > 0 ? ({ paddingLeft: `${12 + depth * 14}px` } as CSSProperties) : undefined}
-                    onClick={() => onSelectTab(win.id)}
-                    title={(isSession || win.remote ? undefined : state.error) ?? win.title}
-                  >
-                    {depth > 0 && (
-                      <span className="terminal-lineage-connector" aria-hidden="true">
-                        └
-                      </span>
-                    )}
-                    {isPreview ? <StageFileIcon win={win} /> : <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />}
-                    <span>{win.title}</span>
-                    {(() => {
-                      if (win.remote) return <small>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</small>;
-                      if (isSession) {
-                        const directSession = win.workerId
-                          ? agentSessions.find((item) => item.id === win.workerId)
-                          : undefined;
-                        const live = directSession
-                          ? directSession.status === 'running' || directSession.status === 'starting'
-                          : false;
-                        if (live) return <small className="is-agent">运行中</small>;
-                        if (directSession?.status === 'failed') return <small>错误</small>;
-                        return null;
-                      }
-                      const agentStatus = windowAgentStatus(win);
-                      if (isAgentStatusVisible(agentStatus) && state.phase === 'running' && !state.error) {
-                        return (
-                          <small className="is-agent">
-                            {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
-                            <AgentStatusBadge status={agentStatus} size={11} />
-                            {agentStatusLabel(agentStatus)}
-                          </small>
-                        );
-                      }
-                      return (
-                        <small>
-                          {winLeafCount > 1 ? `${winLeafCount}分屏 · ` : ''}
-                          {state.error ? '错误' : phaseLabels[state.phase]}
-                        </small>
-                      );
-                    })()}
-                  </button>
-                );
-                if (!windowActions) return <div key={win.id} className="terminal-session-wrap">{row}</div>;
-                const menu = menuFor(win, false);
-                return (
-                  <ContextMenu key={win.id}>
-                    <ContextMenuTrigger asChild>
-                      <div className="terminal-session-wrap">
-                        {row}
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`} title="更多操作">
-                              <MoreHorizontal size={14} aria-hidden="true" />
-                            </button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="start" className="terminal-project-menu">
-                            <WindowMenuItems kit="dropdown" {...menu} />
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                    </ContextMenuTrigger>
-                    <ContextMenuContent className="terminal-project-menu">
-                      <WindowMenuItems kit="context" {...menu} />
-                    </ContextMenuContent>
-                  </ContextMenu>
-                );
-              })}
+              {lineageItems.length > 0 && (
+                <Collapse open={!collapsed}>
+                  {lineageItems.map(({ win, depth }) => renderWindowRow(win, depth, false))}
+                </Collapse>
+              )}
             </div>
           );
         })}
@@ -451,7 +511,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
               <ChevronRight size={12} aria-hidden="true" />
               <span>已归档 ({shownArchived.length})</span>
             </button>
-            {archivedOpen && shownArchived.map((win) => {
+            <Collapse open={archivedOpen}>
+            {shownArchived.map((win) => {
               const menu = menuFor(win, true);
               return (
                 <ContextMenu key={win.id}>
@@ -464,7 +525,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                       <button type="button" className="terminal-session-more is-text" onClick={() => windowActions.restore(win.id)}>恢复</button>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`} title="更多操作">
+                          <button type="button" className="terminal-session-more" aria-label={`${win.title} 的更多操作`}>
                             <MoreHorizontal size={14} aria-hidden="true" />
                           </button>
                         </DropdownMenuTrigger>
@@ -480,6 +541,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
                 </ContextMenu>
               );
             })}
+            </Collapse>
           </div>
         )}
       </div>

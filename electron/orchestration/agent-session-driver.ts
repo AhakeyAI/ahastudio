@@ -162,6 +162,8 @@ export interface AgentSessionEvents {
   onTimeline?: (turnKey: string, event: WorkerTimelineEvent) => void;
   /** The conversation's current context-window occupancy changed (see `ContextUsageSample`). */
   onContextUsage?: (sample: ContextUsageSample) => void;
+  /** Emitted when the provider compacted the conversation's context window (manual or automatic). */
+  onContextCompacted?: () => void;
   /** Emitted when the provider updates or clears the thread's goal. */
   onGoalChanged?: (goal: AgentSessionGoal | null) => void;
   /** The driver's requested / effective / running permission changed (picks, fallbacks, reports). */
@@ -221,6 +223,8 @@ export interface AgentSessionDriver {
   /** Model and reasoning effort the provider reported for the conversation, once `open` resolved. */
   readonly effectiveModel?: string | null;
   readonly effectiveEffort?: string | null;
+  /** Whether an optional Aha MCP server (project memory) was listed during `open`; a late one still serves its tools. */
+  readonly optionalMcpReady?: boolean;
   readonly latestTurnKey: string | null;
 
   /**
@@ -255,7 +259,7 @@ export interface AgentSessionDriver {
   interrupt(): Promise<boolean>;
   /** Adds text to exactly this provider turn, without starting another one on failure. */
   steer?(expectedTurnId: string, text: string): Promise<{ turnId: string }>;
-  /** Cancels a pending, not-yet-delivered steer (for example when a Worker settles via report_done). */
+  /** Cancels a pending, not-yet-delivered steer (for example when a turn ends or is interrupted). */
   cancelSteer?(reason: string): void;
   /** Names the provider's conversation, so its own history shows the same title. False if it could not. */
   setName?(name: string): Promise<boolean>;
@@ -292,4 +296,29 @@ export async function waitForProcessExit(driver: Pick<AgentSessionDriver, 'proce
   ]);
   clearTimeout(timer);
   return confirmed || Boolean(driver.processExited);
+}
+
+/** Null skips readiness, an empty list grants no worker auto-approvals. */
+export interface AhaMcpToolConfig {
+  requiredTool: string | null;
+  approvedTools: readonly string[];
+}
+
+// Codex embeds these names as bare TOML keys. All drivers use the same exact spelling.
+function validMcpToolName(name: unknown): boolean {
+  return typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name);
+}
+
+export function validateApprovedTools(tools: readonly string[]): void {
+  if (!Array.isArray(tools)) throw new Error('Aha MCP 必须明确设置 approvedTools 为工具名数组');
+  for (const tool of tools) {
+    if (!validMcpToolName(tool)) throw new Error('Aha MCP approvedTools 中的工具名只能包含英文字母、数字、下划线和短横线');
+  }
+}
+
+export function validateAhaMcpTools(config: AhaMcpToolConfig): void {
+  if (config?.requiredTool !== null && !validMcpToolName(config?.requiredTool)) {
+    throw new Error('Aha MCP 必须明确设置 requiredTool 为合法工具名或 null');
+  }
+  validateApprovedTools(config.approvedTools);
 }

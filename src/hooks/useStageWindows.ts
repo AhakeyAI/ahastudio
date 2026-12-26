@@ -20,7 +20,7 @@ function subscribeTasks(notify: () => void) {
   if (subscribers.size === 1) {
     const current = ++generation;
     const refresh = async () => {
-      const rows = await window.vibeMeet?.collaboration?.listRemoteTasks().catch(() => []);
+      const rows = await window.vibeMeet?.collaboration?.listRemoteTasks?.().catch(() => []);
       if (current !== generation) return;
       const next = Array.isArray(rows) ? rows : [];
       if (tasks === uninitialized || JSON.stringify(tasks) !== JSON.stringify(next)) {

@@ -3,12 +3,23 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { runGitCommand } from './git-exec.js';
+import { gitBinary, runGitCommand } from './git-exec.js';
 import { parseWorktreeListPorcelain } from './porcelain-parser.js';
 
 let standaloneDataDir: string | undefined;
 
-export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<string, string> {
+/** Every Git probe of a launch is bounded; a hung Git (network mount, credential helper) must not freeze the host. */
+export const WORKER_GIT_TIMEOUT_MS = 10_000;
+/** A prepared environment is reused by the synchronous launch that follows it. */
+const PREPARED_TTL_MS = 60_000;
+
+type Prepared = { at: number; env?: Record<string, string>; error?: Error };
+const prepared = new Map<string, Prepared>();
+
+type GitProbe = { status: number | null; stdout: string; stderr: string; error?: Error };
+type GitStep = { args: string[]; env: Record<string, string> };
+
+function hooksDir(userDataDir?: string): string {
   const dir = join(userDataDir ?? (standaloneDataDir ??= mkdtempSync(join(tmpdir(), 'aha-worker-'))), 'worker-git-hooks');
   const hooks: Record<string, string> = {
     'pre-commit': '#!/bin/sh\necho "Leave changes uncommitted for human review." >&2\nexit 1\n',
@@ -21,12 +32,21 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
       writeFileSync(hook, content, { mode: 0o755 });
     }
   }
+  return dir;
+}
+
+function cacheKey(cwd: string, userDataDir?: string): string {
+  return `${cwd}\0${userDataDir ?? ''}\0${process.env.GIT_CONFIG_COUNT ?? ''}`;
+}
+
+/**
+ * The sub-agent Git environment (hooks that refuse commits/pushes, blocked push URLs), written once
+ * as a generator of Git probes so the synchronous and asynchronous runners share every step.
+ */
+function* buildEnvironment(dir: string): Generator<GitStep, Record<string, string>, GitProbe> {
   let count = Math.max(0, Number.parseInt(process.env.GIT_CONFIG_COUNT ?? '', 10) || 0);
   const env: Record<string, string> = { GIT_CONFIG_COUNT: String(count) };
-  const git = (args: string[]) => spawnSync('git', args, {
-    cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, ...env, LC_ALL: 'C' },
-  });
-  const remotes = git(['remote']);
+  const remotes = yield { args: ['remote'], env: { ...env } };
   if (remotes.error) throw remotes.error;
   if (remotes.status !== 0 && !remotes.stderr.includes('not a git repository')) throw new Error(remotes.stderr);
   const add = (key: string, value: string) => {
@@ -35,24 +55,82 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string): Record<
     env.GIT_CONFIG_COUNT = String(count);
   };
   add('core.hooksPath', dir);
+  const blocked = 'aha-blocked://push-disabled';
   for (const remote of remotes.stdout.split(/\r?\n/).filter(Boolean)) {
     const key = `remote.${remote}.pushurl`;
-    const blocked = 'aha-blocked://push-disabled';
-    const isBlocked = () => {
-      const urls = git(['remote', 'get-url', '--push', '--all', remote]);
-      return urls.status === 0 && urls.stdout.trimEnd() === blocked;
-    };
+    const pushUrls = (): GitStep => ({ args: ['remote', 'get-url', '--push', '--all', remote], env: { ...env } });
+    const isBlocked = (probe: GitProbe) => probe.status === 0 && probe.stdout.trimEnd() === blocked;
     add(key, blocked);
-    if (!isBlocked()) {
+    if (!isBlocked(yield pushUrls())) {
       // Older Git versions retain earlier push URLs even after an empty value.
       add(key, '');
       add(key, blocked);
-      if (!isBlocked()) console.warn(`[worker-git] unable to block the push URL of ${remote}; launching without push blocking`);
+      if (!isBlocked(yield pushUrls())) console.warn(`[worker-git] unable to block the push URL of ${remote}; launching without push blocking`);
     }
   }
   return env;
 }
 
+/**
+ * Synchronous variant used at launch time. Takes the environment `prepareWorkerGitEnvironment`
+ * built moments earlier when there is one; otherwise every Git probe has a hard timeout.
+ */
+export function workerGitEnvironment(cwd: string, userDataDir?: string, timeoutMs = WORKER_GIT_TIMEOUT_MS): Record<string, string> {
+  const binary = gitBinary();
+  const key = cacheKey(cwd, userDataDir);
+  const hit = prepared.get(key);
+  if (hit && Date.now() - hit.at < PREPARED_TTL_MS) {
+    if (hit.error) {
+      prepared.delete(key);
+      throw hit.error;
+    }
+    if (hit.env) return { ...hit.env };
+  }
+  const steps = buildEnvironment(hooksDir(userDataDir));
+  let step = steps.next();
+  while (!step.done) {
+    const result = spawnSync(binary, step.value.args, {
+      cwd, encoding: 'utf8', windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
+      env: { ...process.env, ...step.value.env, LC_ALL: 'C' },
+    });
+    step = steps.next({ status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', ...(result.error ? { error: result.error } : {}) });
+  }
+  return step.value;
+}
+
+/**
+ * Asynchronous preparation for the production launch path: runs the same probes through
+ * `runGitCommand` (timeout, process-tree kill) without blocking the main thread, then leaves the
+ * result for the synchronous launch that follows. A failure is remembered for that launch so it
+ * fails fast instead of blocking on the same hung Git again.
+ */
+export async function prepareWorkerGitEnvironment(cwd: string, userDataDir?: string, timeoutMs = WORKER_GIT_TIMEOUT_MS): Promise<void> {
+  const key = cacheKey(cwd, userDataDir);
+  try {
+    gitBinary();
+    const steps = buildEnvironment(hooksDir(userDataDir));
+    let step = steps.next();
+    while (!step.done) {
+      let probe: GitProbe;
+      try {
+        const result = await runGitCommand(step.value.args, { cwd, readOnly: true, timeoutMs, env: step.value.env });
+        probe = { status: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+      } catch (error) {
+        probe = { status: null, stdout: '', stderr: '', error: error instanceof Error ? error : new Error(String(error)) };
+      }
+      step = steps.next(probe);
+    }
+    prepared.set(key, { at: Date.now(), env: step.value });
+  } catch (error) {
+    prepared.set(key, { at: Date.now(), error: error instanceof Error ? error : new Error(String(error)) });
+    throw error;
+  } finally {
+    if (prepared.size > 64) {
+      const now = Date.now();
+      for (const [entryKey, entry] of prepared) if (now - entry.at >= PREPARED_TTL_MS) prepared.delete(entryKey);
+    }
+  }
+}
 interface TurnGitSnapshot {
   head?: string;
   statuses: Map<string, string>;

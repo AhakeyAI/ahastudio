@@ -18,6 +18,17 @@ export function isPrereleaseVersion(version) {
   return withoutBuild.includes('-');
 }
 
+export function resolveUpdateChannel(version, isPrerelease = isPrereleaseVersion(version)) {
+  // GitHubProvider selects tags before fetching metadata. beta.yml cannot make an RC tag discoverable.
+  if (isPrerelease || isPrereleaseVersion(version)) {
+    if (!/^\d+\.\d+\.\d+-beta\.(0|[1-9]\d*)$/.test(version) || !isPrerelease) {
+      throw new Error('GitHub prereleases must use X.Y.Z-beta.N and the beta channel');
+    }
+    return 'beta';
+  }
+  return 'latest';
+}
+
 export function resolveReleasePlan({
   packageVersion,
   eventName,
@@ -41,10 +52,12 @@ export function resolveReleasePlan({
           `Update package.json before tagging.`,
       );
     }
+    const isPrerelease = isPrereleaseVersion(packageVersion);
     return {
       version: packageVersion,
       tag: refTag,
-      isPrerelease: isPrereleaseVersion(packageVersion),
+      isPrerelease,
+      channel: resolveUpdateChannel(packageVersion, isPrerelease),
       isDraft: false,
       shouldPublish: true,
     };
@@ -58,10 +71,12 @@ export function resolveReleasePlan({
     );
   }
 
+  const isPrerelease = Boolean(inputPrerelease) || isPrereleaseVersion(packageVersion);
   return {
     version: packageVersion,
     tag: manualTag,
-    isPrerelease: Boolean(inputPrerelease) || isPrereleaseVersion(packageVersion),
+    isPrerelease,
+    channel: resolveUpdateChannel(packageVersion, isPrerelease),
     isDraft: Boolean(inputDraft),
     shouldPublish,
   };
@@ -90,6 +105,7 @@ function main() {
     version: plan.version,
     tag: plan.tag,
     is_prerelease: String(plan.isPrerelease),
+    channel: plan.channel,
     is_draft: String(plan.isDraft),
     should_publish: String(plan.shouldPublish),
   };

@@ -36,7 +36,7 @@ const DAY_MS = 24 * 60 * 60 * 1000
 export const TIDY_UP_FAILURES = {
   unfinished: '整理没有完成（应用被关闭或重启）。',
   timedOut: `整理超过 ${TIDY_UP_RUN_LIMIT_MS / 60_000} 分钟，已停止。`,
-  couldNotStart: '无法启动整理（未找到可用的 Codex 或 Claude Code）。',
+  couldNotStart: '无法启动整理（未找到可用的 Codex、Claude Code 或 Pi）。',
   asleep: '整理期间电脑进入了睡眠，下次再试。',
   unreadChats: '无法读取对话记录。',
   noDraft: '模型没有按格式回复整理稿。',
@@ -96,7 +96,7 @@ export function tidyUpChangeCount(summary: TidyUpApplied): number {
     summary.moved + summary.merged
 }
 
-export const tidyUpRun = z.object({ startedAt: z.number(), endedAt: z.number().optional(), error: z.string().optional() })
+export const tidyUpRun = z.object({ seq: z.int().positive().optional(), startedAt: z.number(), endedAt: z.number().optional(), error: z.string().optional() })
 export const tidyUpState = z.object({
   /** Conversations are read from here on: when the last tidy-up that applied started. */
   through: z.number().optional(),
@@ -107,6 +107,8 @@ export const tidyUpState = z.object({
   last: tidyUpSummary.optional(),
   /** Why the schedule turned itself off after failing too often. */
   turnedOff: z.string().optional(),
+  /** When the person last turned the schedule on again: failures before it never count toward a stop. */
+  resumedAt: z.number().optional(),
 })
 export type TidyUpState = z.infer<typeof tidyUpState>
 

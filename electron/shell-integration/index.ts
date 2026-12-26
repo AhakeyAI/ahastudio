@@ -7,7 +7,7 @@ import {
   isPowerShellExecutableName,
 } from './powershell-bootstrap.js';
 
-const SHELL_WRAPPER_DIR_MARKER = 'ahastation-shell-integration';
+const SHELL_WRAPPER_DIR_MARKER = 'ahastudio-shell-integration';
 
 const preparedDirs = new Set<string>();
 

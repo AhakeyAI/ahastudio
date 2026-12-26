@@ -8,7 +8,7 @@ import type { Descriptor } from './protocol.js';
 
 export function endpointFor(dataDir: string) {
   const key = createHash('sha256').update(process.platform === 'win32' ? resolve(dataDir).toLowerCase() : resolve(dataDir)).digest('hex').slice(0, 32);
-  return process.platform === 'win32' ? `\\\\.\\pipe\\ahastation-terminal-${key}` : join(resolve(dataDir), 'terminal.sock');
+  return process.platform === 'win32' ? `\\\\.\\pipe\\ahastudio-terminal-${key}` : join(resolve(dataDir), 'terminal.sock');
 }
 export async function prepareDataDir(dataDir: string) {
   // Credential files inherit only this user's ACL on Windows, mode 0700/0600 on Unix.

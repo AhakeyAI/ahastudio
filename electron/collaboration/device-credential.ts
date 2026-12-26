@@ -18,7 +18,7 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 
 /** Non-secret diagnostics are synchronous; OS credential operations are async. */
 export function credentialContext() {
-  const path = resolve(app.getPath('userData'));
+  const path = resolve(app.getPath('sessionData'));
   let keyFingerprint: string | null = null;
   try {
     const key = JSON.parse(readFileSync(join(path, 'Local State'), 'utf8')).os_crypt?.encrypted_key;

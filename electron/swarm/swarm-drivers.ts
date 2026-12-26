@@ -7,7 +7,7 @@ import type { SwarmDriverLaunchSpec, SwarmDriverLauncher } from './swarm-service
  * Real-CLI launcher for Swarm members on the shared agent launcher (Swarm plane of the unified agent
  * MCP server). Each member's MCP server gets only its own credentials.
  */
-export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePath: string; userDataDir?: string }): SwarmDriverLauncher {
+export function createSwarmDriverLauncher(opts: { mcpServerPath: string; nodePath: string | (() => string); userDataDir?: string }): SwarmDriverLauncher {
   return (spec: SwarmDriverLaunchSpec): AgentSessionDriver => {
     const driver = launchAgentDriver(opts, spec);
     if (!driver) throw new OrchestrationError('invalid_argument', `${spec.cliId} 不能作为 Swarm 成员运行。`);

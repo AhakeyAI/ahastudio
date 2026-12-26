@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 
-// The one AhaStudio agent MCP server over stdio (U2/P4, docs/workstream-swarm-unification.md). It holds
+// The one AhaStudio agent MCP server over stdio (docs/architecture.md). It holds
 // no state and no tool knowledge: `tools/list` shows the definitions the host returns for this caller
 // from `_context`, and every call is forwarded to the host's loopback control-plane endpoint with the
 // caller's own token; the host decides what the caller may do. `AHA_AGENT_URL` / `AHA_AGENT_TOKEN`
 // (the older `AHA_WS_*` / `AHA_SWARM_*` pairs still work) name the endpoint and token.
 
 const http = require('node:http');
+const { randomUUID } = require('node:crypto');
 
 const SERVER_INFO = { name: 'aha-agent', version: '1.0.0' };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
@@ -29,8 +30,21 @@ function endpoint(env = process.env) {
   return pick(env.AHA_AGENT_URL, env.AHA_AGENT_TOKEN) || pick(env.AHA_WS_URL, env.AHA_WS_TOKEN) || pick(env.AHA_SWARM_URL, env.AHA_SWARM_TOKEN);
 }
 
-/** POSTs one call to the host; `signal` aborts it when the client cancels the request. */
-function callHost(target, tool, args, signal) {
+/** Header with the business identity of one tool call; every retry of that call reuses it (P4). */
+const MUTATION_ID_HEADER = 'x-aha-mutation-id';
+const IDEMPOTENCY_HEADER = 'x-aha-idempotency';
+/** Longest span over which one tool call is retried; the host keeps receipts far longer (7 days). */
+const MCP_RETRY_WINDOW_MS = 30_000;
+const RETRY_DELAYS_MS = [200, 1_000, 3_000, 8_000];
+/** Optional client-supplied identity in `params._meta`, for clients that re-issue the same call themselves. */
+const META_MUTATION_KEY = 'aha/mutationId';
+const MUTATION_ID = /^[A-Za-z0-9._:-]{8,200}$/;
+
+/**
+ * POSTs one call to the host; `signal` aborts it when the client cancels the request. `transport` tells
+ * a failed attempt apart: `refused` never reached the host, `ambiguous` may have been executed.
+ */
+function callHost(target, tool, args, signal, mutationId) {
   if (!target) return Promise.resolve({ ok: false, code: 'not_configured', error: 'AHA_AGENT_URL / AHA_AGENT_TOKEN are not set.' });
   const body = JSON.stringify(args && typeof args === 'object' ? args : {});
   const url = new URL(`${target.url}/${encodeURIComponent(tool)}`);
@@ -45,26 +59,64 @@ function callHost(target, tool, args, signal) {
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(body),
         authorization: `Bearer ${target.token}`,
+        ...(mutationId ? { [MUTATION_ID_HEADER]: mutationId } : {}),
       },
     }, (res) => {
+      const idempotent = res.headers[IDEMPOTENCY_HEADER] === 'mutation-id-v1';
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
         try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          resolve({ ...JSON.parse(Buffer.concat(chunks).toString('utf8')), idempotent });
         } catch {
-          resolve({ ok: false, code: 'bad_response', error: `AhaStudio host returned HTTP ${res.statusCode}` });
+          resolve({ ok: false, code: 'bad_response', error: `AhaStudio host returned HTTP ${res.statusCode}`, transport: 'ambiguous', idempotent });
         }
       });
-      res.on('error', (error) => resolve({ ok: false, code: 'aborted', error: error.message }));
+      res.on('error', (error) => resolve({ ok: false, code: 'aborted', error: error.message, transport: 'ambiguous', idempotent }));
+      res.on('aborted', () => resolve({ ok: false, code: 'aborted', error: 'Response interrupted.', transport: 'ambiguous', idempotent }));
     });
     req.on('error', (error) => {
       resolve(signal && signal.aborted
         ? { ok: false, code: 'aborted', error: 'Request cancelled.' }
-        : { ok: false, code: 'unreachable', error: `AhaStudio host unreachable: ${error.message}` });
+        : { ok: false, code: 'unreachable', error: `AhaStudio host unreachable: ${error.message}`,
+          transport: error && error.code === 'ECONNREFUSED' ? 'refused' : 'ambiguous' });
     });
     req.end(body);
   });
+}
+
+/**
+ * One tool call with its own mutation id, retried only when that cannot run it twice: a refused
+ * connection never reached the host; an ambiguous failure (reset, lost response) is retried with the
+ * same id only after this host has shown it deduplicates (`x-aha-idempotency`). Never retried after
+ * the client cancelled, and never past `MCP_RETRY_WINDOW_MS`.
+ */
+async function callTool(target, tool, args, signal, mutationId, state, opts = {}) {
+  const delays = opts.retryDelaysMs || RETRY_DELAYS_MS;
+  const deadline = Date.now() + (opts.retryWindowMs || MCP_RETRY_WINDOW_MS);
+  for (let attempt = 0; ; attempt += 1) {
+    const res = await callHost(target, tool, args, signal, mutationId);
+    if (res && typeof res.idempotent === 'boolean' && res.transport === undefined) state.idempotent = res.idempotent;
+    const retryable = res && !res.ok && (res.transport === 'refused' || (res.transport === 'ambiguous' && state.idempotent === true));
+    const delay = delays[attempt];
+    if (!retryable || delay === undefined || (signal && signal.aborted) || Date.now() + delay > deadline) {
+      if (res && res.transport === 'ambiguous' && !res.ok) {
+        res.error = `${res.error}（调用可能已在宿主执行；${state.idempotent ? '多次重试仍未确认' : '宿主未声明可去重，未重试'}，mutationId=${mutationId}）`;
+      }
+      return res;
+    }
+    // A client cancellation (`notifications/cancelled`) ends the wait at once.
+    await new Promise((resolve) => {
+      const timer = setTimeout(done, delay);
+      function done() {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', done);
+        resolve();
+      }
+      if (signal) signal.addEventListener('abort', done, { once: true });
+    });
+    if (signal && signal.aborted) return { ok: false, code: 'aborted', error: 'Request cancelled.' };
+  }
 }
 
 function encodeFrame(message, framing) {
@@ -114,10 +166,14 @@ function errorText(res, format = 'json') {
 
 function runAgentMcpServer(options = {}) {
   const target = options.endpoint || endpoint();
+  /** Whether this host answered with the idempotency header (learned from any response). */
+  const hostState = { idempotent: false };
   /** The caller's last `_context` (tool names and error format); fetched again when a call needs it. */
   let context = null;
+  /** Tool names of the client's last `tools/list`. */
+  let listed = new Set();
   const loadContext = async (signal) => {
-    const res = await callHost(target, '_context', {}, signal);
+    const res = await callTool(target, '_context', {}, signal, undefined, hostState, options);
     if (res && res.ok) context = res.result;
     return res;
   };
@@ -155,22 +211,28 @@ function runAgentMcpServer(options = {}) {
         write({ jsonrpc: '2.0', id: msg.id, result: {} }, framing);
       } else if (method === 'tools/list') {
         const res = await loadContext(controller.signal);
-        write({ jsonrpc: '2.0', id: msg.id, result: { tools: res && res.ok ? toolsFor(res.result) : [] } }, framing);
+        const tools = res && res.ok ? toolsFor(res.result) : [];
+        listed = new Set(tools.map((tool) => tool.name));
+        write({ jsonrpc: '2.0', id: msg.id, result: { tools } }, framing);
       } else if (method === 'tools/call') {
         const name = typeof params.name === 'string' ? params.name : '';
         // Unknown names still go to the host, which refuses them with its own message (and accepts
         // tools that appeared since the client cached its list, e.g. after StartTaskSwarm).
+        // The business identity is created once per tools/call (or taken from the client) and reused
+        // on every retry; the JSON-RPC id is not an identity and is never sent to the host.
+        const meta = params._meta && typeof params._meta === 'object' ? params._meta[META_MUTATION_KEY] : undefined;
+        const mutationId = typeof meta === 'string' && MUTATION_ID.test(meta) ? meta : randomUUID();
+        if (!hostState.idempotent && name && name !== '_context' && !context) await loadContext(controller.signal).catch(() => undefined);
         const res = name && name !== '_context'
-          ? await callHost(target, name, params.arguments, controller.signal)
+          ? await callTool(target, name, params.arguments, controller.signal, mutationId, hostState, options)
           : { ok: false, code: 'not_found', error: `Unknown tool: ${name}` };
         if (!context) await loadContext(controller.signal).catch(() => undefined);
         // Without a context (e.g. `_context` refused with 401) the endpoint path tells which format the caller expects.
         const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
         const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
         write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
-        // A mounted Swarm adds the Swarm tools to tools/list; clients that ignore this still reach
-        // them through tools/call, which the host accepts once the Swarm is bound.
-        if (name === 'StartTaskSwarm' && res && res.ok) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
+        // Notify only when StartTaskSwarm actually made previously unlisted Swarm tools appear.
+        if (name === 'StartTaskSwarm' && res && res.ok && !listed.has('swarm')) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
       } else {
         write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } }, framing);
       }
@@ -219,4 +281,4 @@ if (require.main === module) {
   runAgentMcpServer().catch(() => { process.exitCode = 1; });
 }
 
-module.exports = { runAgentMcpServer, endpoint, extractFrames, encodeFrame, toolsFor };
+module.exports = { runAgentMcpServer, endpoint, extractFrames, encodeFrame, toolsFor, MCP_RETRY_WINDOW_MS, MUTATION_ID_HEADER };

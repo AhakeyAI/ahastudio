@@ -10,15 +10,15 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-import { agentTimelineFile, buildWorkstreamOrchestratorInstructions } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { workstreamAgentTimelineHandle } from '../dist-electron/workstream/workstream-agent-runner.js';
+import { WORKSTREAM_TOOL_DEFS } from '../dist-electron/workstream/workstream-tool-defs.js';
 import {
   assertWorkstreamCallWritable, isSetupNotesPath, isWorkstreamReadCall, WORKSTREAM_SWARM_TOOLS, WORKSTREAM_TOOL_NAMES, workstreamToolsForCaller,
 } from '../dist-electron/workstream/workstream-permissions.js';
 import { headCap, paginateTranscript, tailCap, TRANSCRIPT_MAX_BYTES } from '../dist-electron/workstream/workstream-transcript.js';
 import { isInsideRoot } from '../dist-electron/workstream/workstream-service.js';
-import { WORKSTREAM_STATE_FILENAME, WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
 import { SETUP_NOTES_MAX_BYTES } from '../dist-electron/workstream/shared-space-provider.js';
-import { normalizeOrchestrationSettings, plainConversationAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
+import { normalizeOrchestrationSettings, plainConversationAutoTeam, workstreamAutoTeam } from '../dist-electron/orchestration/orchestration-settings.js';
 import { makeRepo, makeRuntime, McpToolError, rawCall, startMcp, tmpDir, waitFor, WS_MCP_SERVER } from './helpers/workstream-harness.mjs';
 
 const question = (header = '方案') => ({
@@ -67,17 +67,17 @@ test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded af
   assert.equal(live.hasMore, false);
   assert.equal(live.hasOlder, false);
 
-  const file = agentTimelineFile(rt.store.workstreamDir(rt.ws.id), spawned.agentId);
-  assert.ok(file && existsSync(file), 'the timeline is saved at turn end');
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).agentId, spawned.agentId);
+  await rt.journal.flush();
+  const page = await rt.history.historyPage({ sessionId: workstreamAgentTimelineHandle(spawned.agentId) });
+  assert.equal(page.turns.length, 1, 'the timeline reached runtime.db');
 
   // ListAgents reports how many turns each agent ran.
   const listed = (await orch.call('ListAgents')).agents.find((a) => a.handle === 'writer');
   assert.equal(listed.turnCount, 1);
 
-  // Only the Orchestrator (and the person) may read transcripts.
+  // Task agents may read a peer's (or their own) transcript in the same Workstream.
   const agentCreds = rt.drivers[0].spec.credentials;
-  assert.equal((await rawCall(agentCreds, 'ReadAgentTranscript', { sessionId: 'writer' })).status, 403);
+  assert.equal((await rawCall(agentCreds, 'ReadAgentTranscript', { sessionId: 'writer' })).status, 200);
   await rejects(orch.call('ReadAgentTranscript', { sessionId: 'nobody' }), 'not_found');
   await rejects(orch.call('ReadAgentTranscript', { sessionId: 'writer', turnOffset: -1 }), 'invalid_argument');
 
@@ -85,7 +85,7 @@ test('ReadAgentTranscript: live timeline, saved to disk at turn end, reloaded af
   orch.close();
   await rt.close();
   const reopened = await makeRuntime(t, { root, repo, workstreamId: rt.ws.id });
-  const saved = reopened.service.readAgentTranscript(
+  const saved = await reopened.service.readAgentTranscript(
     { role: 'orchestrator', workstreamId: rt.ws.id, handle: 'orchestrator' },
     { sessionId: 'writer' },
   );
@@ -265,9 +265,10 @@ test('WithdrawAskUser: lists pending cards, withdraws pending ones, never touche
     { askId: 'ask_missing', status: 'not_found' },
   ]);
   assert.deepEqual(withdrawn.pending, []);
-  const items = store.listAskUserItems(ws.id);
+  assert.deepEqual(store.listAskUserItems(ws.id), [], 'settled cards leave memory');
+  const items = (await store.askPage(ws.id, { limit: 50 })).items;
   assert.equal(items.find((i) => i.id === a.askId).status, 'answered', 'an answered card stays answered');
-  assert.equal(items.find((i) => i.id === b.askId)?.status ?? 'withdrawn', 'withdrawn');
+  assert.equal(items.find((i) => i.id === b.askId).status, 'withdrawn');
   assert.ok(store.listBoardEvents(ws.id).some((e) => e.kind === 'ask-user' && /撤回 1 个/.test(e.summary)));
 
   // A withdrawn card can no longer be answered.
@@ -389,24 +390,25 @@ test('setup notes: injected into the task-agent preamble in path order within 4 
   assert.ok(prompt.indexOf('Node 22.') < prompt.indexOf('Run npm ci.'));
   assert.doesNotMatch(prompt, /localMirrorDir|localPath/, 'sub-agents are not pointed at the local mirror');
   assert.match(prompt, /SpaceDoc\(action="read"\)/);
-  assert.match(buildWorkstreamOrchestratorInstructions(store.getWorkstream(ws.id), { availableClis: ['codex'] }), /localMirrorDir/);
+  assert.match(WORKSTREAM_TOOL_DEFS.SpaceDoc.description, /localMirrorDir \/ localPath \(Orchestrator only\) are a read-only copy/);
   await waitFor(() => agentByHandle(store, ws.id, 'dev')?.status === 'idle', { label: 'dev idle' });
 });
 
-test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTaskSwarm emits tools/list_changed', async (t) => {
+test('Orchestrator lists the Swarm tools from the start; MCP notifies list_changed only if they were previously unlisted', async (t) => {
   for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(WORKSTREAM_TOOL_NAMES.includes(tool), tool);
-  const noSwarm = workstreamToolsForCaller({ role: 'orchestrator' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(noSwarm.includes(tool), false, tool);
-  const withSwarm = workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' });
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(withSwarm.includes(tool), tool);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null }), WORKSTREAM_TOOL_NAMES);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' }), WORKSTREAM_TOOL_NAMES);
   assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
+  for (const role of ['task-agent', 'listener']) {
+    for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(workstreamToolsForCaller({ role, swarmId: null }).includes(tool), false, `${role}:${tool}`);
+  }
 
-  // Real host: `_context` for an Orchestrator without a Swarm hides them.
+  // Real host: `_context` for an Orchestrator lists the Swarm tools up front (no_swarm still refuses before StartTaskSwarm).
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const { service, ws } = await makeRuntime(t, { root, repo });
   const context = await rawCall(service.orchestratorCredentials(ws.id), '_context');
-  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(context.body.result.tools.includes(tool), false, tool);
+  for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(context.body.result.tools.includes(tool), tool);
 
   // MCP server over a scripted host: the notification follows a successful StartTaskSwarm only.
   let swarmBound = false;
@@ -473,48 +475,11 @@ test('the Orchestrator sees the Swarm tools only once a Swarm is bound; StartTas
   await rpc('ping');
   assert.equal(notified(), 1);
   assert.deepEqual((await names()).sort(), ['CreateTask', 'StartTaskSwarm', ...WORKSTREAM_SWARM_TOOLS].sort());
-});
 
-test('legacy snapshots: retired automations and authorCliHistory load and are dropped on the next save', async (t) => {
-  const root = tmpDir(t);
-  const rootDir = () => join(root, 'workstreams');
-  let store = new WorkstreamStore({ rootDir });
-  store.load();
-  const ws = store.createWorkstream({ title: 'Legacy', orchestratorCwd: root });
-  const agent = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: root });
-  const file = join(store.workstreamDir(ws.id), WORKSTREAM_STATE_FILENAME);
-  store.close();
-
-  const raw = JSON.parse(readFileSync(file, 'utf8'));
-  let patched = false;
-  const visit = (node) => {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node.agents) && node.agents.some((a) => a?.id === agent.id)) {
-      node.automations = [{ id: 'auto_1', name: 'nightly', enabled: false }];
-      for (const a of node.agents) a.authorCliHistory = ['codex', 'claude'];
-      patched = true;
-      return;
-    }
-    for (const value of Object.values(node)) visit(value);
-  };
-  visit(raw);
-  assert.ok(patched, 'found the agents array in the snapshot');
-  writeFileSync(file, JSON.stringify(raw));
-
-  store = new WorkstreamStore({ rootDir });
-  store.load();
-  t.after(() => store.close());
-  const loaded = store.getAgent(ws.id, agent.id);
-  assert.ok(loaded);
-  assert.equal('authorCliHistory' in loaded, false);
-  store.updateAgent(ws.id, agent.id, { title: 'dev 2' });
-  store.close();
-  const text = readFileSync(file, 'utf8');
-  assert.doesNotMatch(text, /authorCliHistory/);
-  assert.doesNotMatch(text, /"automations"/);
-  store = new WorkstreamStore({ rootDir });
-  store.load();
-  assert.equal(store.getAgent(ws.id, agent.id).title, 'dev 2');
+  // Swarm tools already listed: the list did not change, so no notice.
+  await rpc('tools/call', { name: 'StartTaskSwarm', arguments: { taskId: 'TASK-2', objective: 'x' } });
+  await rpc('ping');
+  assert.equal(notified(), 1);
 });
 
 test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitly turned on', () => {
@@ -523,7 +488,11 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: false }), false);
   assert.equal(plainConversationAutoTeam({ swarmAutoTeam: true }), true);
   assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: true }), { swarmAutoTeam: true });
-  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { swarmAutoTeam: false });
+  // Saved before the split, `false` had also switched Workstream auto-teaming off; it still does.
+  assert.deepEqual(normalizeOrchestrationSettings({ swarmAutoTeam: false }), { workstreamAutoTeam: false });
+  assert.equal(workstreamAutoTeam(undefined), true);
+  assert.equal(workstreamAutoTeam({}), true);
+  assert.equal(workstreamAutoTeam({ workstreamAutoTeam: false }), false);
   assert.deepEqual(normalizeOrchestrationSettings({}), {});
   // Project Brain's retired switches are read without error and dropped.
   assert.deepEqual(normalizeOrchestrationSettings({ brainChangeProposals: false }), {});

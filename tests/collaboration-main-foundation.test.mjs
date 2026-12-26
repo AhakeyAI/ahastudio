@@ -1,3 +1,4 @@
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { dialog, ipcMain, safeStorage } from 'electron';
@@ -112,8 +113,12 @@ test('local directory bootstrap preserves staged files and refuses nested reposi
 
 test('accepting device auto-authorizes a managed bundle mount without cloning', async t => {
   const tmp = await mkdtemp(join(tmpdir(), 'aha-auto-local-'));
-  t.after(() => rm(tmp, { recursive: true, force: true, maxRetries: 4 }));
-  const state = new CollaborationState(join(tmp, 'state.json'));
+  const database = await openProfile(join(tmp, 'profile'));
+  t.after(async () => {
+    await database.close();
+    await rm(tmp, { recursive: true, force: true, maxRetries: 4 });
+  });
+  const state = new CollaborationState(database.appState);
   const projectId = 'prj_11111111-1111-1111-1111-111111111111';
   const project = { id: projectId, revision: 1, repositoryIdentity: {
     provider: 'none', objectFormat: 'sha1', initialCommit: 'a'.repeat(40),
@@ -167,6 +172,7 @@ for (const timing of ['offline and restart', 'waiting for a receipt']) {
     t.after(async () => {
       reply.resolve();
       await service?.close();
+      await database.close();
       for (const socket of wss.clients) socket.terminate();
       await new Promise(resolve => wss.close(resolve));
       await rm(profile, { recursive: true, force: true, maxRetries: 4 });
@@ -242,13 +248,15 @@ for (const timing of ['offline and restart', 'waiting for a receipt']) {
       }
       assert.fail('Timed out waiting for legacy Hub fixture');
     };
+    const database = await openProfile(join(profile, 'profiles', 'default'));
+    const db = database.appState;
     const connect = async () => {
-      service = new CollaborationService({ userData: profile, allowLoopback: true, fetch: fakeHub });
+      service = new CollaborationService({ db, allowLoopback: true, fetch: fakeHub });
       await service.connect(account, 'fixture-control');
       await wait(() => service.getStatus().connected);
     };
     const readOutbox = async () => {
-      const state = JSON.parse(await readFile(join(profile, 'collaboration', 'connection.json'), 'utf8'));
+      const state = (await db.readCollaboration('devices')).document;
       return state.devices[JSON.stringify([account.hubUrl, account.ownerId])].outbox;
     };
     const control = (index, operation, requestId, text) => service.send('task.control', {
@@ -278,13 +286,12 @@ for (const timing of ['offline and restart', 'waiting for a receipt']) {
     if (timing === 'offline and restart') {
       assert.equal(sendsBeforeRevoke, 0);
       await service.close();
-      const file = join(profile, 'collaboration', 'connection.json');
-      const state = JSON.parse(await readFile(file, 'utf8'));
+      const { document: state, revision } = await db.readCollaboration('devices');
       state.devices[JSON.stringify([account.hubUrl, account.ownerId])].outbox.push({
         command: oldOutboxEntry, attempted: false,
       });
-      await writeFile(file, JSON.stringify(state));
-      service = new CollaborationService({ userData: profile, allowLoopback: true, fetch: fakeHub });
+      await db.saveCollaboration('devices', revision, state);
+      service = new CollaborationService({ db, allowLoopback: true, fetch: fakeHub });
       await service.connect(account, 'fixture-control');
       await service.configuration.revokeProject(projects[0].id);
       assert.ok(!(await readOutbox()).some(({ command }) => command.requestId === oldOutboxEntry.requestId),

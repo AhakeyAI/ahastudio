@@ -1,71 +1,82 @@
-/** Provider-only context. The queue may retain the reference, never the quoted body. */
-export interface BrainQuote {
-  id: string
-  revision: number
-  projectId: string
-  sessionId: string
-}
-
 export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string }
 
+/** Role-specific memory protocol injected into system/developer instructions. */
+export type BrainMemoryRole =
+  | 'direct'
+  | 'orchestrator'
+  | 'swarm-coordinator'
+  | 'swarm-lobby'
+  | 'task-agent'
+  | 'swarm-member'
+
+/** Hard UTF-8 budget of the Workstream rollover briefing header (6 KiB). */
 export const BRIEFING_MAX_BYTES = 6144
-/** `topic`: a later person message; only unseen entries that match it, in a small allowance. */
-export type BrainBudget = { kind: 'first' } | { kind: 'topic' } | { kind: 'rollover'; remainingBytes: number }
-export type BrainTurnItem = { id: string; title: string; state?: 'review' | 'unknown'; quoted?: true }
+export type BrainBudget = { kind: 'first' } | { kind: 'rollover' }
+export type BrainTurnItem = { id: string; title: string; note?: string; lines?: string[] }
 /** What a turn carried, for the person's own view. Never part of a provider prompt or a saved file. */
-export type BrainTurnReport = { included: BrainTurnItem[]; withheld: BrainTurnItem[]; withheldTotal: number }
-export const BRAIN_REPORT_ROWS = 8
+export type BrainTurnReport = { included: BrainTurnItem[] }
 /** Begin only at driver dispatch. An abandoned preparation has no observable effects. */
 export type BrainDelivery = { begin?: () => (possiblyDelivered: boolean) => void; report?: BrainTurnReport }
+export type BrainCorrectionOptions = { hasQuery?: boolean; canWrite?: boolean }
 export type BrainPromptLoader = ((request: {
   target: BrainTarget
   text: string
   budget: BrainBudget | null
   hasQuery: boolean
-  quote?: BrainQuote
+  /** Whether this caller may write memory (`MemoryRemember` / `MemoryForget`). Defaults to `hasQuery`. */
+  canWrite?: boolean
   delivery?: BrainDelivery
   signal?: AbortSignal
 }) => Promise<string>) & {
   reset?: (sessionId: string) => void
-  correction?: (sessionId: string) => { text: string; accepted(): void } | undefined
+  correction?: (sessionId: string, options?: BrainCorrectionOptions) => { text: string; accepted(): void } | undefined
+  /** A later turn's message: stored lines it is about, and (with `canWrite`) a nudge to save a correction or
+   *  decision. `hintOnly` gives just the nudge, for a turn whose opening briefing already recalled. */
+  recall?: (sessionId: string, text: string, options?: { canWrite?: boolean; hintOnly?: boolean }) => { text: string; item?: BrainTurnItem; accepted(): void } | undefined
+  /** Readies `correction` for a thread rejoined without an opening briefing (e.g. after a restart). */
+  prepare?: (target: BrainTarget) => Promise<void>
 }
 
 /**
- * Hints asking an agent to propose what it learned (Project Brain stage B). Each one rides a turn,
- * reply or notice the host already sends; none of them starts a model turn or a wake of its own.
- * A hint is a lead for the model, never the person's word or an authorization.
+ * Standing system-level memory rules for an agent role. Keeps the protocol concise so models
+ * actually read before guessing and capture lasting facts in the same turn instead of treating
+ * AhaStudio memory as an optional afterthought or writing into CLI-local memory directories.
  */
-export interface BrainDistiller {
-  /** The closing check, once per provider context of this conversation; '' once it was given. */
-  closingNote(sessionId: string): string
-  /** The closing check (or the compaction request that covers it) reached the provider. */
-  closingGiven(sessionId: string): void
-  /** The conversation's context was replaced or summarized (new thread, rollover, /compact): offer the check again. */
-  resetClosing(sessionId: string): void
-  /**
-   * A person turn of this conversation is about to be dispatched: a new proposal round starts. The
-   * returned function takes it back when the provider refused the turn.
-   */
-  personTurn(sessionId: string): () => void
-  /**
-   * A task really moved into `done`, by anyone. Closes the task's round and the Orchestrator's, so a
-   * reopened task and an Orchestrator working through tasks without the person get fresh rounds.
-   * Returns the receipt for the caller when `hint` (it may propose) and this round has not had one.
-   */
-  taskDone(workstreamId: string, taskId: string, options: { orchestratorSessionId?: string; hint: boolean }): string
-  /** Added to the existing in-review notice to the Orchestrator; '' when this round already had one. */
-  taskInReview(workstreamId: string, taskId: string): string
-  /** Developer-tier session rule for conversations with the memory write tools. */
-  readonly sessionInstructions: string
-  /** A Swarm member's rule for findings at the end of its `[done]` post. */
-  readonly memberFindings: string
-  /** A coordinator's rule for the findings members report. */
-  readonly coordinatorFindings: string
+export function buildMemoryProtocol(role: BrainMemoryRole): string {
+  if (role === 'swarm-member') {
+    return [
+      'Project memory (read-only):',
+      '- You have `MemoryRead` to consult this repository\'s `MEMORY.md`, `memory/<topic>.md`, and `memory/journal/YYYY-MM` (plus `USER_MEMORY.md`). Check it before guessing past decisions or module conventions; current code and your brief take precedence if they conflict.',
+      '- You cannot write memory directly. If you discover a lasting repository gotcha, architectural constraint, or an outdated memory line, add a short `Memory candidates:` bullet list in your `[done]` post for `@coordinator` (verified facts only, no progress chatter or secrets).',
+    ].join('\n')
+  }
+  if (role === 'task-agent') {
+    return [
+      'Project memory (`MemoryRead`, `MemoryRemember`, `MemoryForget`):',
+      '- Shared cross-session memory for this repository lives in AhaStudio (`MEMORY.md`, `memory/<topic>.md`, `memory/journal/YYYY-MM`), not in any CLI-local memory directory. Check `MemoryRead` when a listed topic or past decision matters to your task; verify against current code.',
+      '- When you uncover a non-obvious, costly repository gotcha or lasting technical lesson verified by code/tests, save one concise line with `MemoryRemember` (in the person\'s language, prefix `Lesson:` or `Fact:`, add `ref="path#symbol"` when tied to code, `topic` for multi-line module details, or `replaces` to update an outdated non-protected fact). Never save progress updates, guesses, unapproved policy rules, or secrets.',
+    ].join('\n')
+  }
+  const shared = [
+    'Project & user memory (`MemoryRead`, `MemoryRemember`, `MemoryForget`):',
+    '- AhaStudio memory is the single authoritative cross-session memory here (`MEMORY.md`, `memory/<topic>.md`, `USER_MEMORY.md`). Use these tools instead of any CLI-local auto-memory folder.',
+    '- Recall before guessing: when the person references past decisions, conventions, or work on a module listed under `memory/`, call `MemoryRead` (by `topic` or `query`) first. If a stored note conflicts with current code or what the person says now, follow current code/person and point out the conflict.',
+    '- Capture in the same turn without asking permission: call `MemoryRemember` right away when the person corrects you, states a lasting rule/preference (`Rule:`/`Prefers:`/`Decided:`, use `scope="user"` for cross-project preferences), rejects an approach with a reason, or when you hit a costly non-obvious gotcha (`Lesson:`, add `ref="path#symbol"` when tied to code). Use `replaces` to update an outdated non-protected fact, or `MemoryForget` to remove one. Never save transient progress, guesses, or secrets.',
+  ]
+  if (role === 'direct') return shared.join('\n')
+  return [
+    ...shared,
+    '- Coordination loop: check relevant memory/topics before scoping tasks or writing sub-agent briefs so workers inherit known constraints. When the person answers an `AskUser` card with a lasting rule/decision, or when a task/Swarm finishes with verified lessons or `Memory candidates` from members, distill the lasting facts with `MemoryRemember`.',
+  ].join('\n')
 }
-export const QUOTE_UNAVAILABLE = '引用的项目记忆已变化、不可用或无法核验。请重新引用或移除后再发送。'
 
-/** Fail open for optional hints only. Never silently omit an explicit quotation. */
+/** Fail open: a thread that cannot be readied just hears no memory changes. */
+export async function prepareBrainPrompt(load: BrainPromptLoader | undefined, target: BrainTarget) {
+  try { await load?.prepare?.(target) } catch { /* Never block a turn on memory. */ }
+}
+
+/** Fail open so memory loading never blocks a turn or exposes stored text. */
 export async function loadBrainPrompt(load: BrainPromptLoader | undefined, request: Parameters<BrainPromptLoader>[0]) {
   try {
     if (load && !request.signal?.aborted) {
@@ -73,5 +84,5 @@ export async function loadBrainPrompt(load: BrainPromptLoader | undefined, reque
       if (context) return context
     }
   } catch { /* Never expose stored text or provider errors. */ }
-  return request.quote ? null : ''
+  return ''
 }

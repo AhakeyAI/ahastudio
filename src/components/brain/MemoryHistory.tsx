@@ -1,7 +1,7 @@
 // Ported from stablyai/orca (9632b2a32d1) src/renderer/src/components/settings/bots/BotMemoryHistory.tsx — MIT.
 // See THIRD_PARTY_NOTICES.md. Every change to a memory file, newest first, grouped by day, with Undo.
 import { useEffect, useState } from 'react';
-import { ChevronRight, Download, Minus, Pencil, Plus, RotateCcw, Sparkles, Undo2 } from 'lucide-react';
+import { ChevronRight, Minus, Pencil, Plus, RotateCcw, Sparkles, Undo2 } from 'lucide-react';
 import type { BrainTarget, MemoryHistoryRow, MemoryScope } from '../../types';
 import { Button } from '../ui';
 import { groupByDay, memoryHistoryAuthor, memoryHistoryKind, memoryHistoryLine, memoryHistorySummary, type MemoryHistoryKind } from '../../lib/memory-panel-model';
@@ -9,7 +9,7 @@ import { toast } from '../../lib/toast';
 
 const ICONS: Record<MemoryHistoryKind, JSX.Element> = {
   'tidy-up': <Sparkles size={10} />, undo: <RotateCcw size={10} />, edit: <Pencil size={10} />,
-  forget: <Minus size={10} />, add: <Plus size={10} />, import: <Download size={10} />,
+  forget: <Minus size={10} />, add: <Plus size={10} />,
 };
 
 function Row({ row, open, onToggle, onUndo }: { row: MemoryHistoryRow; open: boolean; onToggle: () => void; onUndo: () => void }) {

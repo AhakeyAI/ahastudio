@@ -54,6 +54,7 @@ export interface PeerControlContext {
   acceptsPeer(deviceId: string): boolean;
   isRevoked?(deviceId: string): boolean;
   canSend?(envelope: PeerEnvelope): boolean;
+  canForgetTask?(task: HubEntity): Promise<boolean>;
   sendMailbox(envelope: PeerEnvelope): Promise<void>;
   pollMailbox(after: number): Promise<{ messages: MailboxEntry[]; cursor: number; hasMore: boolean }>;
   acknowledgeMailbox(cursors: number[]): Promise<void>;
@@ -93,7 +94,8 @@ const empty = (): PeerControlState => ({
   peerOutbox: [], nextSeq: {}, appliedSeq: {}, tasks: {}, approvals: {}, capabilities: {}, commands: {},
 });
 
-function pruneReleasedTasks(draft: PeerControlState, localDeviceId: string) {
+async function pruneReleasedTasks(draft: PeerControlState, ctx: PeerControlContext) {
+  const localDeviceId = ctx.deviceId;
   const released = Object.values(draft.tasks).filter(task => task.status === 'released');
   if (released.length <= RELEASED_HISTORY_LIMIT) return;
   released.sort((a, b) => Number(b.releasedAt ?? b.createdAt) - Number(a.releasedAt ?? a.createdAt) ||
@@ -104,6 +106,7 @@ function pruneReleasedTasks(draft: PeerControlState, localDeviceId: string) {
   for (const task of released.slice(RELEASED_HISTORY_LIMIT)) {
     const scope = peerTaskScope(task.id, String(task.attemptId));
     if (pending.has(scope)) continue;
+    if (task.sourceDeviceId === localDeviceId && ctx.canForgetTask && !await ctx.canForgetTask(task)) continue;
     const peer = String(task.sourceDeviceId === localDeviceId ? task.targetDeviceId : task.sourceDeviceId);
     const key = sequenceKey(peer, scope);
     archived.push(key);
@@ -235,11 +238,12 @@ export class PeerControlTransport {
   }
 
   private update(ctx: PeerControlContext, mutate: (draft: PeerControlState) => void) {
-    return this.state.updateDevice(ctx.key, device => {
+    return this.state.updateDevice(ctx.key, async device => {
       if (!device || this.closed || this.context()?.key !== ctx.key) throw new Error('协作身份已改变');
       const draft = device.peerControl ??= empty();
       mutate(draft);
-      pruneReleasedTasks(draft, ctx.deviceId);
+      await pruneReleasedTasks(draft, ctx);
+      if (this.closed || this.context()?.key !== ctx.key) throw new Error('协作身份已改变');
       return device;
     });
   }

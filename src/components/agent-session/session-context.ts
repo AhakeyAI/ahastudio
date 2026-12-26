@@ -6,6 +6,7 @@ export interface AgentSessionContextValue {
   /** Directory that relative file links and changed-file paths resolve against. */
   cwd: string | null;
   remote?: import('../../lib/stage-window-store').StageWindow['remote'];
+  hidden?: boolean;
   /** Picks the syntax theme for code blocks and diffs. */
   appearance: CodeHighlightAppearance;
   onNotify?: (message: string) => void;
@@ -13,6 +14,9 @@ export interface AgentSessionContextValue {
   fileLinkExistence?: NativeChatFileLinkExistence | null;
   /** Set when approvals are answered somewhere other than the orchestration approval lane. */
   resolveApproval?: (approvalId: string, allow: boolean, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Direct sessions only: the conversation, and sending it a message the way the composer does (false: not sent). */
+  sessionId?: string;
+  sendMessage?: (text: string) => Promise<boolean>;
   /** Direct sessions only: puts an earlier message back in the composer so it can be edited and sent again. */
   editMessage?: (text: string) => void;
   /** Scroll a timeline row's top cleanly to the anchor offset while releasing stick-to-bottom. */

@@ -112,7 +112,7 @@ async function loadAsrIpc() {
   globalThis.__asrHandlers = handlers;
   globalThis.__asrListeners = listeners;
   globalThis.WebSocket = FakeWebSocket;
-  process.env.AHASTATION_ASR_STREAM_IDLE_TIMEOUT_MS = String(IDLE_TIMEOUT_MS);
+  process.env.AHASTUDIO_ASR_STREAM_IDLE_TIMEOUT_MS = String(IDLE_TIMEOUT_MS);
 
   const asr = await import(asrUrl);
   asr.registerAsrIpc();

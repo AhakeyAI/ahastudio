@@ -117,7 +117,7 @@ export interface PermissionPolicyContext {
   readableRoots?: readonly string[];
   /** Commands the person configured for this repository's host verification. */
   verificationCommands: readonly string[];
-  /** Optional guidance line telling an unattended worker how to escalate a blocker (defaults to legacy `report_done`). */
+  /** Optional plane-specific escalation guidance for unattended workers. */
   blockedInstruction?: string;
   fs?: PermissionPolicyFs;
 }
@@ -128,7 +128,7 @@ const SHELL_TOOLS = new Set([
 ]);
 
 const READ_TOOLS = new Set([
-  'read', 'grep', 'glob', 'ls', 'notebookread', 'read_file', 'read_many_files', 'list_directory', 'list_dir',
+  'read', 'grep', 'glob', 'find', 'ls', 'notebookread', 'read_file', 'read_many_files', 'list_directory', 'list_dir',
   'search_file_content', 'glob_search', 'view', 'search', 'find_files', 'read_text_file',
 ]);
 
@@ -144,7 +144,7 @@ const FILE_WRITE_TOOLS = new Set([
 
 /** Read tools that search or list a directory and default to the working directory without a path. */
 const SEARCH_TOOLS = new Set([
-  'grep', 'glob', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
+  'grep', 'glob', 'find', 'ls', 'list_directory', 'list_dir', 'search_file_content', 'glob_search', 'search', 'find_files',
 ]);
 
 function toolKey(toolName: string): string {
@@ -182,7 +182,7 @@ export function permissionFactsFromHook(
     (isShellPermissionTool(name) && typeof rawInput === 'string' ? nonEmpty(rawInput) : undefined) ??
     (isShellPermissionTool(name) && Object.keys(input).length === 0 ? nonEmpty(toolInputPreview) : undefined);
   const paths = PATH_INPUT_KEYS.map((key) => nonEmpty(input[key])).filter((v): v is string => Boolean(v));
-  if (toolKey(name) === 'glob' && nonEmpty(input.pattern)) paths.push(input.pattern as string);
+  if ((toolKey(name) === 'glob' || toolKey(name) === 'find') && nonEmpty(input.pattern)) paths.push(input.pattern as string);
   const cwd = nonEmpty(rawPayload.cwd) ?? nonEmpty(input.cwd) ?? nonEmpty(input.Cwd);
   return { toolName: name, ...(command ? { command } : {}), ...(paths.length ? { paths } : {}), ...(cwd ? { cwd } : {}) };
 }
@@ -523,7 +523,7 @@ function whitelistVerdict(
     if (!command) return { allowed: false, reason: 'the command text is unavailable' };
     if (settings.whitelistVerification &&
         context.verificationCommands.some((configured) => normalizeCommand(configured) === normalizeCommand(command))) {
-      return { allowed: true, rule: 'verification-command', reason: 'matches a verification command configured in AhaStation settings' };
+      return { allowed: true, rule: 'verification-command', reason: 'matches a verification command configured in AhaStudio settings' };
     }
     if (!settings.whitelistReadOnly) {
       return { allowed: false, reason: 'the command is not one of the repository\'s configured verification commands' };
@@ -548,15 +548,15 @@ function whitelistVerdict(
 }
 
 const DEFAULT_BLOCKED_INSTRUCTION =
-  'If the task cannot continue without this permission, finish with report_done(outcome="blocked") and name the exact command or access you need.';
+  'If the task cannot continue, explain the blocker and the exact command or access you need in your reply.';
 
 export function autoDenyGuidance(reason: string, blockedInstruction?: string): string {
   return [
-    `AhaStation auto-denied this permission request (unattended mode: no person is watching approvals). Reason: ${reason}.`,
+    `AhaStudio auto-denied this permission request (unattended mode: no person is watching approvals). Reason: ${reason}.`,
     'Do not repeat the same request. Instead:',
     '- Inspect with one read-only command inside your worktree (git status/diff/log/show, rg, grep, ls, cat): no pipes, chaining (&&, ;), redirection or subshells.',
     '- Avoid unquoted wildcards, paths outside your worktree (absolute, ~ or ..), and anything that waits for an interactive prompt.',
-    '- Run repository checks exactly as the verification commands configured in AhaStation settings.',
+    '- Run repository checks exactly as the verification commands configured in AhaStudio settings.',
     `- ${blockedInstruction?.trim() || DEFAULT_BLOCKED_INSTRUCTION}`,
   ].join('\n');
 }

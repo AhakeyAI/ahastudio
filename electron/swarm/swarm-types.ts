@@ -1,13 +1,16 @@
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { PermissionCeiling, WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import type { GitIntegrationRecord, GitPendingAction } from '../agent-runtime/git-delivery-tools.js';
+import type { GitDeliveryCeiling, GitDeliveryTargetConfig } from '../agent-runtime/git-delivery-policy.js';
+import type { WorktreeBaseline } from '../git/git-controlled-commit.js';
 
 /**
- * Swarm 2.0 domain model (docs/swarm-v2-architecture.md §4). One Swarm is a shared board plus
+ * Swarm 2.0 domain model (docs/architecture.md). One Swarm is a shared board plus
  * long-lived named members; there are no tasks, dispatches or follow-up chains.
  *
- * D7: the host never merges, verifies or publishes. Members edit inside their own isolated Git
- * worktrees and leave the changes uncommitted; the person reviews the diff in the right panel's
- * Changes / Worktrees tabs and commits or merges by hand.
+ * ADR D7.1: there is no host verification, blind review, or retired v1 publish pipeline. Members
+ * edit inside their own isolated Git worktrees; commits, pushes, and integration follow the
+ * person-scoped managed Git tools and ceilings (see docs/adr-d7-1-managed-git-delivery.md).
  */
 export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';
@@ -36,7 +39,7 @@ export interface SwarmPlanThread {
 }
 
 /**
- * Lightweight plan metadata (§5.5). For `/teamwork` it is the blueprint the person approves before
+ * Lightweight plan metadata. For `/teamwork` it is the blueprint the person approves before
  * any member may be added; for `/swarm` it only groups members into Threads on the overview.
  */
 export interface SwarmPlan {
@@ -74,13 +77,22 @@ export interface SwarmSession {
    * `accept-edits` auto-allows only confined file edits, `ask` keeps the read-only whitelist.
    */
   memberCeiling?: PermissionCeiling;
+  /** D7.1 managed Git delivery, set only by the person; missing (legacy) = `keep-changes`. */
+  gitDeliveryConfig?: GitDeliveryTargetConfig | null;
+  /** The delivery level the person asked for; null = local commits only. */
+  gitDeliveryGoal?: GitDeliveryCeiling | null;
+  /** The coordinator's integration with its write-ahead `pendingAction`. */
+  gitIntegration?: GitIntegrationRecord | null;
   createdAt: string;
   updatedAt: string;
   hostId: 'local';
 }
 
 export interface SwarmMember {
+  remoteDeviceId?: string;
+  remoteOrigin?: string;
   remoteTaskId?: string;
+  remoteAttemptId?: string;
   remotePermissionRevoked?: boolean;
   remoteReceiptKeys?: string[];
   id: string;
@@ -105,6 +117,12 @@ export interface SwarmMember {
   branch: string | null;
   ownsBranch: boolean;
   baseCommit: string | null;
+  /** Worktree state captured when the worktree was created; `GitCommit` refuses without it. */
+  gitBaseline?: WorktreeBaseline | null;
+  /** Write-ahead record of this member's own managed commit / push (I4). */
+  gitPendingAction?: GitPendingAction | null;
+  /** Set for a temporary integration member working in the integration worktree. */
+  integrationId?: string | null;
   channels: string[];
   brief: string;
   providerSessionId: string | null;

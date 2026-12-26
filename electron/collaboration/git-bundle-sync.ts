@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { augmentedPath } from '../bin-resolve.js';
-import { FULL_GIT_OID, getGitBinary } from '../git/git-exec.js';
+import { FULL_GIT_OID, gitBinary } from '../git/git-exec.js';
 import { verifyResultAncestry } from './remote-result-git.js';
 import { discoverProject, type StableRepositoryIdentity } from './project-identity.js';
 import { sameProjectPath, sameRepositoryIdentity } from './local-project-access.js';
@@ -85,7 +85,7 @@ export async function createGitBundle(cwd: string, id: string, want: string, hav
     signal?.throwIfAborted();
     await git(cwd, ['update-ref', name, want, '']);
     installed = true;
-    const child = spawn(getGitBinary(), [...gitGuards, 'bundle', 'create', '-', ...excludes, name], {
+    const child = spawn(gitBinary(), [...gitGuards, 'bundle', 'create', '-', ...excludes, name], {
       cwd, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...process.env, PATH: augmentedPath(), ...localGitEnv, GIT_TERMINAL_PROMPT: '0' },
     });

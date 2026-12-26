@@ -1,5 +1,6 @@
 import { RemoteLocation } from '../RemoteTaskList';
 import { useEffect, useMemo, useState } from 'react';
+import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import {
   AlertTriangle,
   Bot,
@@ -54,7 +55,7 @@ import type {
 } from '../../types';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
 import { SwarmAllAvatar, SwarmAvatar } from './SwarmAvatar';
-import { LoadingSpinner, Popover, PopoverContent, PopoverTrigger } from '../ui';
+import { LoadingSpinner, Popover, PopoverContent, PopoverTrigger, SelectBox } from '../ui';
 
 export interface WorkstreamOverviewContext {
   workstream: Workstream;
@@ -91,48 +92,49 @@ type TaskGlyphKind = WorkstreamTaskStatus | 'waiting_on_you';
 
 /** 15px Factory-style status glyphs; `in_progress` keeps the live pulse vs. idle half-ring dual state. */
 export function TaskStatusGlyph({ kind, live = false, size = 15 }: { kind: TaskGlyphKind; live?: boolean; size?: number }) {
+  const pulseRef = useOffscreenAnimationRef<HTMLSpanElement>(kind === 'in_progress' && live);
   const common = { width: size, height: size, viewBox: '0 0 16 16', 'aria-hidden': true as const };
   if (kind === 'waiting_on_you') {
     return (
-      <span className="ws-glyph is-waiting" title="Waiting on you">
+      <span className="ws-glyph is-waiting" title="等你处理">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M8 4.6v4.1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /><circle cx="8" cy="11.2" r="0.95" fill="currentColor" /></svg>
       </span>
     );
   }
   if (kind === 'in_progress') {
     return live ? (
-      <span className="ws-glyph is-in_progress is-live" title="In progress · an agent is running">
+      <span ref={pulseRef} className="ws-glyph is-in_progress is-live" title="进行中 · 代理正在运行">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" opacity="0.35" /><circle className="ws-glyph-pulse" cx="8" cy="8" r="3.2" fill="currentColor" /></svg>
       </span>
     ) : (
-      <span className="ws-glyph is-in_progress" title="In progress · agents idle">
+      <span className="ws-glyph is-in_progress" title="进行中 · 代理空闲">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M8 4.2 A3.8 3.8 0 0 1 8 11.8 Z" fill="currentColor" /></svg>
       </span>
     );
   }
   if (kind === 'in_review') {
     return (
-      <span className="ws-glyph is-in_review" title="In review">
+      <span className="ws-glyph is-in_review" title="待审核">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M8 4.2 A3.8 3.8 0 1 1 4.2 8 L8 8 Z" fill="currentColor" /></svg>
       </span>
     );
   }
   if (kind === 'done') {
     return (
-      <span className="ws-glyph is-done" title="Done">
+      <span className="ws-glyph is-done" title="已完成">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M5.3 8.2l1.9 1.9 3.6-3.8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </span>
     );
   }
   if (kind === 'canceled') {
     return (
-      <span className="ws-glyph is-canceled" title="Canceled">
+      <span className="ws-glyph is-canceled" title="已取消">
         <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /><path d="M5.6 10.4l4.8-4.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
       </span>
     );
   }
   return (
-    <span className="ws-glyph is-todo" title="To do">
+    <span className="ws-glyph is-todo" title="待办">
       <svg {...common}><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>
     </span>
   );
@@ -142,12 +144,13 @@ function TaskRowGlyph({ task, agents }: { task: WorkstreamTask; agents: readonly
   return <TaskStatusGlyph kind={task.status} live={task.status === 'in_progress' && inProgressIconState(task, agents) === 'running'} />;
 }
 function StartingHero({ names, scoping }: { names: string[]; scoping: boolean }) {
+  const heroArtRef = useOffscreenAnimationRef<SVGSVGElement>(true);
   const shown = names.slice(0, 3);
   while (shown.length < 3) shown.push(['frontend', 'backend', 'verifier'][shown.length]!);
   return (
     <div className="swarm-hero">
       <div className="swarm-hero-stage">
-        <svg className="swarm-hero-art" viewBox="0 0 260 130" aria-hidden="true">
+        <svg ref={heroArtRef} className="swarm-hero-art" viewBox="0 0 260 130" aria-hidden="true">
           {[22, 65, 108].map((y, i) => (
             <path key={y} d={`M64 65 C 120 65, 150 ${y}, 214 ${y}`} className={`swarm-hero-path is-${i}`} />
           ))}
@@ -240,7 +243,7 @@ function TaskLinkChips({
         );
       })}
       {overflow > 0 && (
-        <button type="button" className="ws-link-chip is-more" title={`${overflow} more linked items`} aria-label={`${overflow} more linked items on ${task.id}`}
+        <button type="button" className="ws-link-chip is-more" title={`另有 ${overflow} 个关联项`} aria-label={`${overflow} more linked items on ${task.id}`}
           onClick={(event) => { event.stopPropagation(); onOpenTask(task.id); }}>
           +{overflow}
         </button>
@@ -316,18 +319,18 @@ function WorkstreamTasksOverview({
 
   return (
     <div className="ws-tasks">
-      <div className="ws-toolbar" role="toolbar" aria-label="Tasks toolbar">
+      <div className="ws-toolbar" role="toolbar" aria-label="任务工具条">
         <Popover>
           <PopoverTrigger asChild>
-            <button type="button" className={`ws-filter-btn${activeFilterCount > 0 ? ' is-active' : ''}`} aria-label="Filter tasks">
+            <button type="button" className={`ws-filter-btn${activeFilterCount > 0 ? ' is-active' : ''}`} aria-label="筛选任务">
               <ListFilter size={14} />
-              <span>Filter</span>
+              <span>筛选</span>
               {activeFilterCount > 0 && <span className="ws-filter-count">{activeFilterCount}</span>}
             </button>
           </PopoverTrigger>
           <PopoverContent align="start" sideOffset={6} className="ws-filter-pop">
             <div className="ws-filter-section">
-              <span className="ws-filter-heading">Status</span>
+              <span className="ws-filter-heading">状态</span>
               {ALL_TASK_STATUSES.map((status) => (
                 <label key={status} className="ws-filter-check">
                   <input type="checkbox" checked={prefs.statuses.includes(status)} onChange={() => toggleStatusFilter(status)} />
@@ -337,57 +340,57 @@ function WorkstreamTasksOverview({
               ))}
             </div>
             <div className="ws-filter-section">
-              <span className="ws-filter-heading">Agent</span>
-              <select
-                aria-label="Filter by agent"
+              <span className="ws-filter-heading">代理</span>
+              <SelectBox
+                aria-label="按代理筛选"
                 value={effectivePrefs.agentFilter}
                 onChange={(e) => setPrefs((p) => ({ ...p, agentFilter: e.target.value }))}
               >
-                <option value="">All agents</option>
-                <option value="unassigned">Unassigned</option>
+                <option value="">全部代理</option>
+                <option value="unassigned">未分配</option>
                 {selectableAgents.map((a) => (
                   <option key={a.id} value={a.id}>@{a.handle}</option>
                 ))}
-              </select>
+              </SelectBox>
             </div>
             <div className="ws-filter-section">
-              <span className="ws-filter-heading">Sort by</span>
-              <div className="ws-seg is-small" role="radiogroup" aria-label="Sort tasks">
+              <span className="ws-filter-heading">排序</span>
+              <div className="ws-seg is-small" role="radiogroup" aria-label="任务排序">
                 {(['updatedAt', 'createdAt'] as const).map((key) => (
                   <button key={key} type="button" role="radio" aria-checked={prefs.sortBy === key} className={prefs.sortBy === key ? 'is-active' : ''}
                     onClick={() => setPrefs((p) => ({ ...p, sortBy: key }))}>
-                    {key === 'updatedAt' ? 'Updated' : 'Created'}
+                    {key === 'updatedAt' ? '最近更新' : '创建时间'}
                   </button>
                 ))}
               </div>
             </div>
             <div className="ws-filter-foot">
-              <button type="button" className="ws-text-btn" disabled={!hasFilters} onClick={clearFilters}>Clear</button>
+              <button type="button" className="ws-text-btn" disabled={!hasFilters} onClick={clearFilters}>清除</button>
             </div>
           </PopoverContent>
         </Popover>
         <label className="ws-search">
           <Search size={14} />
           <input
-            aria-label="Search tasks"
+            aria-label="搜索任务"
             value={prefs.query}
-            placeholder="Search tasks"
+            placeholder="搜索任务"
             onChange={(e) => setPrefs((p) => ({ ...p, query: e.target.value }))}
           />
           {prefs.query && (
-            <button type="button" aria-label="Clear search" onClick={() => setPrefs((p) => ({ ...p, query: '' }))}>
+            <button type="button" aria-label="清除搜索" onClick={() => setPrefs((p) => ({ ...p, query: '' }))}>
               <X size={12} />
             </button>
           )}
         </label>
-        <div className="ws-seg" role="tablist" aria-label="Task view">
+        <div className="ws-seg" role="tablist" aria-label="任务视图">
           <button type="button" role="tab" aria-selected={prefs.viewMode === 'list'} className={prefs.viewMode === 'list' ? 'is-active' : ''}
-            title="List (Ctrl+B)" onClick={() => setPrefs((p) => ({ ...p, viewMode: 'list' }))}>
-            List
+            title="列表 (Ctrl+B)" onClick={() => setPrefs((p) => ({ ...p, viewMode: 'list' }))}>
+            列表
           </button>
           <button type="button" role="tab" aria-selected={prefs.viewMode === 'board'} className={prefs.viewMode === 'board' ? 'is-active' : ''}
-            title="Board (Ctrl+B)" onClick={() => setPrefs((p) => ({ ...p, viewMode: 'board' }))}>
-            Board
+            title="看板 (Ctrl+B)" onClick={() => setPrefs((p) => ({ ...p, viewMode: 'board' }))}>
+            看板
           </button>
         </div>
       </div>
@@ -419,18 +422,18 @@ function WorkstreamTasksOverview({
           {tasks.length === 0 ? (
             <>
               <ClipboardList size={20} />
-              <p>No tasks yet</p>
+              <p>还没有任务</p>
               <small>Describe the work to the orchestrator in the main conversation. It creates TASK-N items and delegates agents.</small>
             </>
           ) : (
             <>
-              <p>No tasks match the current filters</p>
-              <button type="button" className="ws-text-btn" onClick={clearFilters}>Clear filters</button>
+              <p>没有符合筛选条件的任务</p>
+              <button type="button" className="ws-text-btn" onClick={clearFilters}>清除筛选</button>
             </>
           )}
         </div>
       ) : prefs.viewMode === 'board' ? (
-        <div className="ws-board" role="list" aria-label="Task board">
+        <div className="ws-board" role="list" aria-label="任务看板">
           {boardColumns.map((col) => (
             <section key={col.status} className={`ws-board-col is-${col.status}`} role="listitem">
               <header className="ws-group-head is-static">
@@ -450,7 +453,7 @@ function WorkstreamTasksOverview({
                       <div className="ws-board-card-top">
                         <TaskRowGlyph task={task} agents={agents} />
                         <span className="ws-task-id">{task.id}</span>
-                        {waiting && <span className="ws-waiting-pill">Waiting on you</span>}
+                        {waiting && <span className="ws-waiting-pill">等你处理</span>}
                         <span className="swarm-spacer" />
                         <span className="ws-task-date">{formatShortMonthDay(task.updatedAt, now)}</span>
                       </div>
@@ -461,7 +464,7 @@ function WorkstreamTasksOverview({
                     </div>
                   );
                 })}
-                {col.tasks.length === 0 && <div className="ws-board-empty">No tasks</div>}
+                {col.tasks.length === 0 && <div className="ws-board-empty">暂无任务</div>}
               </div>
             </section>
           ))}
@@ -505,14 +508,14 @@ function WorkstreamTasksOverview({
                     {hiddenCount > 0 && (
                       <li className="ws-more-row">
                         <button type="button" onClick={() => setExpandedGroups((prev) => ({ ...prev, [group.key]: true }))}>
-                          <ChevronDown size={14} /> Show {hiddenCount} more
+                          <ChevronDown size={14} /> 展开其余 {hiddenCount} 项
                         </button>
                       </li>
                     )}
                     {showAll && group.tasks.length > group.defaultVisibleLimit && (
                       <li className="ws-more-row">
                         <button type="button" onClick={() => setExpandedGroups((prev) => ({ ...prev, [group.key]: false }))}>
-                          <ChevronUp size={14} /> Show less
+                          <ChevronUp size={14} /> 收起
                         </button>
                       </li>
                     )}
@@ -542,7 +545,7 @@ function WorkstreamTasksOverview({
                   <span className="ws-group-label">Swarm · {group.title}</span>
                   <span className="ws-group-count">{group.done}/{group.rows.length}</span>
                   <span className="swarm-spacer" />
-                  <span className="swarm-muted">{all ? 'Done' : group.rows.length === 0 ? 'Unassigned' : 'In progress'}</span>
+                  <span className="swarm-muted">{all ? '已完成' : group.rows.length === 0 ? '未分配' : '进行中'}</span>
                 </button>
                 {open && group.rows.length > 0 && (
                   <ul className="ws-task-list">

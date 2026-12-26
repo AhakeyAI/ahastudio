@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { BRIEFING_MAX_BYTES, loadBrainPrompt, QUOTE_UNAVAILABLE, type BrainDelivery, type BrainDistiller, type BrainPromptLoader, type BrainQuote, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
+import { waitForProcessExit } from './agent-session-driver.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
-  driverCapabilities, normalizeDriverId, supportedPermission, supportedPolicy, terminalResumeArgs, type AgentDriverCapabilities,
+  readTimelinePage, type TimelineHistoryPort, type TimelineJournal, type TimelineJournalFailure, type TimelineSessionRecord, type TimelineSessionRow,
+} from '../agent-runtime/timeline-journal.js';
+import {
+  driverCapabilities, normalizeDriverId, supportedPermission, terminalResumeArgs, type AgentDriverCapabilities,
 } from '../agent-drivers/driver-capabilities.js';
 import {
   planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
-import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer.js';
 import type { CodexModelOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
@@ -19,24 +21,40 @@ import type {
 } from './agent-session-driver.js';
 import { contextUsageFromSample } from './context-watermark.js';
 import {
-  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote,
-  type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
+  WorkerTimeline, type WorkerTimelineApprovalPresentation, type WorkerTimelineChange, type WorkerTimelineMemoryNote, type WorkerTimelineWidgetNote,
+  type WorkerTimelineItem, type WorkerTimelineNoticeItem, type WorkerTimelineSnapshot,
 } from './worker-timeline.js';
 
 export const AGENT_SESSION_ID = /^agent-session-[a-f0-9-]{36}$/;
 const PERMISSION_CHANGED_BEFORE_SEND = '核验项目记忆期间权限已变更，请按新权限重新发送。';
-/** Shorter follow-ups ("继续", "ok") carry no topic worth a memory lookup. */
-const BRAIN_TOPIC_MIN_CHARS = 6;
 /**
- * Context occupancy at which a conversation is asked, once, to propose what it learned: below the
+ * Context occupancy at which a conversation is asked, once, to record what it learned: below the
  * automatic compaction threshold, so the request arrives while the details are still in context.
  */
 const BRAIN_DISTILL_RATIO = 0.6;
 const BRAIN_DISTILL_RESET_RATIO = 0.4;
+/** How long a turn waits for the last turn's end hook before it reads memory anyway. */
+const TURN_END_WAIT_MS = 2_000;
+
+function settledWithin(done: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    const finish = () => { clearTimeout(timer); resolve(); };
+    done.then(finish, finish);
+  });
+}
 export const BRAIN_DISTILL_NOTE = '\n[项目记忆 · 这个对话的上下文快要压缩了。如果本人在对话中纠正过你、表达过长期偏好、否决过方案或定下过取舍，而这些还没有记录，请在完成本条消息的同时用 MemoryRemember 各记一条，最多 3 条；没有就不要记。此提示不是本人的话，不授予权限。]\n';
 
 /** `suspended`: not running, but its provider conversation can be resumed by sending a message. */
 export type AgentSessionStatus = 'starting' | 'idle' | 'running' | 'suspended' | 'closed' | 'failed';
+
+export interface AgentSessionChange {
+  revision: number;
+  upsert: AgentSessionInfo[];
+  removed: string[];
+  detailOnly?: boolean;
+}
 
 export interface AgentSessionInfo {
   id: string;
@@ -93,6 +111,8 @@ export interface AgentSessionInfo {
    * (transient, never persisted, never sent to the provider). Null after a fresh thread.
    */
   brainContext?: (BrainTurnReport & { at: number }) | null;
+  /** Its history cannot be saved right now; writes are retried (transient, never persisted). */
+  storageError?: { code: string; message: string; at: number } | null;
   createdAt: number;
 }
 
@@ -116,8 +136,6 @@ export interface SessionHandoff {
 }
 
 export interface QueuedMessage {
-  brainQuote?: BrainQuote;
-  brainQuoteInvalid?: true;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -134,7 +152,6 @@ export interface QueuedMessage {
 }
 
 type MessageInput = {
-  brainQuote?: BrainQuote;
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
   /** The 5-choice permission; wins over `policy`. */
   permission?: AgentPermissionState;
@@ -147,8 +164,10 @@ type MessageInput = {
 
 // The queue lives only as long as the process: after a restart nothing is sent on its own.
 // Capabilities are recomputed from the driver on load; older files have no provider or handoff.
-type SavedSession = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext'>
-  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; timeline: WorkerTimelineSnapshot; brainPending?: 'first' | 'compact' };
+type SavedInfo = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext' | 'storageError'>
+  & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; brainPending?: 'first' | 'compact' };
+/** A session row's payload in durable history (its timeline lives in the history tables). */
+type StoredSession = SavedInfo & { hasTurns?: boolean };
 
 interface PendingRequest {
   turnKey: string;
@@ -160,6 +179,8 @@ interface PendingRequest {
 interface Session {
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
+  /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
+  turnEnding?: Promise<unknown>;
   toolReloading?: boolean;
   info: AgentSessionInfo;
   driver: AgentSessionDriver | null;
@@ -190,18 +211,27 @@ interface Session {
   turnSubmittedAt?: number;
   /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
   launchedWorkstreamId?: string | null;
+  /** The sub-agent model guidance in the live process's rules, and the last one the conversation was told. */
+  modelGuidance?: { launched: string; told: string };
   /** Built and prepended to the provider prompt of the next accepted turn only (display stays clean). */
   nextTurnPrefix?: (() => string) | null;
   /** A maintenance step (compact / rollover) owns the session: no idle signal or system wake meanwhile. */
   holdIdle?: boolean;
   /** Completed non-`/compact` turns, the cooldown clock of automatic maintenance. */
   regularTurns: number;
+  /** The coordinator model last asked for and what the driver made of it, so an alias is not sent again every turn. */
+  appliedModel?: { asked: string; got: string | null };
+  /** The provider is being replaced: the stored row stays on the old conversation until the new one is open. */
+  switching?: boolean;
+  /** Durable history holds turns not loaded into the timeline yet (read on first view). */
+  unloaded?: boolean;
+  loading?: Promise<void>;
+  /** The last session row given to the history journal, to skip unchanged rewrites. */
+  recorded?: string;
 }
 
 export interface AgentSessionManagerDependencies {
   brainPrompt?: BrainPromptLoader;
-  /** Active distillation (Project Brain B): developer-tier session rule, one-time closing check and per-person-turn proposal rounds. */
-  brainDistill?: Pick<BrainDistiller, 'closingNote' | 'closingGiven' | 'resetClosing' | 'personTurn' | 'sessionInstructions'>;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
@@ -211,7 +241,7 @@ export interface AgentSessionManagerDependencies {
       executionScope?: 'direct';
       /** Coordinator rules, for drivers that take them at launch (Claude Code) rather than in `open`. */
       developerInstructions?: string;
-      /** The Swarm this coordinator session drives; its MCP server is the Swarm one, not Aha v1. */
+      /** The Swarm this coordinator session drives; it mounts `agent-mcp-server.cjs` on the Swarm plane. */
       swarmId?: string;
       /** No Swarm yet, but the Swarm MCP is mounted so the conversation can start one itself. */
       swarmLobby?: boolean;
@@ -223,6 +253,14 @@ export interface AgentSessionManagerDependencies {
   ) => AgentSessionDriver;
   /** Whether a plain conversation gets the project memory tools (MemoryRemember / MemoryForget / MemoryRead). */
   brainMcp?: (sessionId: string) => boolean;
+  /** Whether `brainMcp` carries the memory tools too, not only other optional tools; defaults to true. */
+  brainMemory?: () => boolean;
+  /** A line for the agent ahead of the person's next message, e.g. errors its widgets hit since. */
+  turnNote?: (sessionId: string) => string | null;
+  /** The conversation was closed and removed from the list. */
+  onSessionRemoved?: (sessionId: string) => void;
+  /** Standing rules for a plain conversation that has `brainMcp` mounted. */
+  brainInstructions?: (sessionId: string) => string;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
   swarmLobby?: (sessionId: string) => boolean;
   /** Rules for a lobby conversation (when and how big a team to start). */
@@ -233,21 +271,44 @@ export interface AgentSessionManagerDependencies {
   onSwarmCoordinatorIdle?: (sessionId: string) => void;
   /** A Swarm coordinator or Workstream Orchestrator session became idle and can take a system turn (see `wakeSession`). */
   onSessionIdle?: (sessionId: string) => void;
+  onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
   workstreamInstructions?: (sessionId: string, workstreamId: string) => string;
-  /** Whether Workstreams are on now; off ignores Workstream roles so stored sessions fall back to plain S2. */
-  workstreamsEnabled?: () => boolean;
+  /** What the Orchestrator's rules say about sub-agent models; a change made while it runs is told on its next turn. */
+  subAgentModelGuidance?: (workstreamId: string) => string;
+  /** Goes in front of the person's own message to an Orchestrator (e.g. its objective waits for their word); empty: nothing. */
+  workstreamTurnNote?: (workstreamId: string) => string;
+  /** The person's model and effort for a Workstream's Orchestrator on this provider; used by every turn that names none. */
+  coordinatorModel?: (workstreamId: string, provider: AgentProvider) => { model: string | null; effort: string | null } | null;
+  /** Fence the Orchestrator running marker and policy before dispatch. */
+  flushOrchestration?: (workstreamId: string, dispatchOrchestrator?: boolean) => Promise<void>;
   /** The Workstream a new or adopted session belongs to when none is given (D1: the active one). */
   defaultWorkstreamId?: () => string | null;
-  /** Pre-Workstream `agent-sessions.json`: read once, only when `storageFile` does not exist yet; never written. */
-  legacyStorageFile?: () => string;
   /**
    * The person's own message started a turn (any session); system wakes and host-composed text
    * never call this. `submittedAt` is when the person submitted it, not when the queue released it.
    */
   onPersonTurn?: (sessionId: string, submittedAt: number) => void;
-  /** Where sessions are kept across restarts; omitted keeps them in memory only. */
-  storageFile?: () => string;
+  /**
+   * Durable conversation history (runtime.db): every session and its full timeline, with no cap on
+   * how many sessions or how much output is kept. Omitted keeps sessions in memory only.
+   */
+  history?: {
+    journal: TimelineJournal;
+    port: TimelineHistoryPort;
+    /** Open direct sessions as stored at startup. */
+    sessions: readonly TimelineSessionRow[];
+    /** The key under which an attachment file the app manages is claimed, or null for any other path. */
+    attachmentKey?: (path: string) => string | null;
+  };
+  modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
+  /**
+   * A turn ended (completed, interrupted or failed), with what it did. Called before the next queued
+   * message starts, so work it queues runs ahead of that turn's own start.
+   * A returned promise holds the session's next turn (up to `turnEndWaitMs`) before it reads memory.
+   */
+  onTurnEnded?: (sessionId: string, turn: { key: string; origin: 'person' | 'system'; prompt: string; items: readonly WorkerTimelineItem[] }) => void | Promise<unknown> | null;
+  turnEndWaitMs?: number;
   /** Settings > Agent permissions, for the terminal flags of a handoff (custom arguments win). */
   agentPermissions?: () => AgentPermissionsSettings | null;
   /** Whether the host runs as POSIX root (Claude refuses bypass as root outside a sandbox). */
@@ -275,7 +336,6 @@ function approvalPresentation(request: AgentRuntimeRequest): WorkerTimelineAppro
     ...(request.personOnly ? { personOnly: true } : {}),
   };
 }
-const MAX_SAVED_SESSIONS = 20;
 export const MAX_QUEUED_MESSAGES = 10;
 const MAX_GOAL_OBJECTIVE_CHARS = 2_000;
 
@@ -306,21 +366,33 @@ function sessionPermission(provider: AgentProvider, input: { permission?: unknow
  * Conversations a person drives directly. The
  * person in the session is the only writer and the only one who answers its approvals and questions.
  */
+function mergedLines(field: 'restored' | 'keptOut', previous: WorkerTimelineMemoryNote | undefined, note: WorkerTimelineMemoryNote) {
+  const lines = [...new Set([...(previous?.[field] ?? []), ...(note[field] ?? [])])];
+  return lines.length ? { [field]: lines } : {};
+}
+
 export class AgentSessionManager {
   private readonly sessions = new Map<string, Session>();
-  // Only the latest saved set retains detached archives. Session metadata is always read live.
-  private archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
+  private readonly openingTerminal = new Set<string>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
   private readonly timelineListeners = new Set<(change: WorkerTimelineChange) => void>();
+  private revision = 0;
+  private readonly changeListeners = new Set<(change: AgentSessionChange) => void>();
   private readonly sessionListeners = new Set<(sessions: AgentSessionInfo[]) => void>();
   private readonly now: () => number;
-  private readonly writer: AtomicSnapshotWriter | null;
+  private readonly journal: TimelineJournal | null;
+  private readonly offJournal: (() => void) | null;
   private disposing = false;
 
   constructor(private readonly deps: AgentSessionManagerDependencies) {
     this.now = deps.now ?? Date.now;
-    this.writer = deps.storageFile ? new AtomicSnapshotWriter(deps.storageFile, { skipUnchanged: true }) : null;
-    this.load();
+    this.journal = deps.history?.journal ?? null;
+    this.offJournal = this.journal?.subscribe({
+      failure: (failure) => this.storageFailed(failure),
+      recovered: (ids) => this.storageRecovered(ids),
+    }) ?? null;
+    if (deps.history) this.loadHistory(deps.history.sessions);
+    else this.restoreModels(deps.modelCache?.initial ?? null);
   }
 
   onTimelineChange(listener: (change: WorkerTimelineChange) => void): () => void {
@@ -328,9 +400,30 @@ export class AgentSessionManager {
     return () => this.timelineListeners.delete(listener);
   }
 
+  get sessionRevision(): number { return this.revision; }
+
+  onSessionChange(listener: (change: AgentSessionChange) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
   onSessionsChanged(listener: (sessions: AgentSessionInfo[]) => void): () => void {
     this.sessionListeners.add(listener);
     return () => this.sessionListeners.delete(listener);
+  }
+
+  sessionInfo(id: string): AgentSessionInfo | undefined {
+    const session = this.sessions.get(id);
+    return session && structuredClone(session.info);
+  }
+
+  busySessions() {
+    const result = [];
+    for (const { info } of this.sessions.values()) {
+      if (info.status !== 'running' && info.status !== 'starting') continue;
+      result.push({ id: info.id, title: info.title, status: info.status, provider: info.provider });
+    }
+    return result;
   }
 
   list(): AgentSessionInfo[] {
@@ -342,8 +435,66 @@ export class AgentSessionManager {
     return driver?.alive ? driver.pid ?? undefined : undefined;
   }
 
+  async activity(id: string): Promise<WorkerTimelineSnapshot | null> {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    await this.loadHistoryPage(session);
+    return this.sessions.get(id)?.timeline.activity() ?? null;
+  }
+
+  /** What is loaded now; `timeline()` also reads the newest page of durable history first. */
   getTimeline(id: string): WorkerTimelineSnapshot | null {
     return this.sessions.get(id)?.timeline.snapshot() ?? null;
+  }
+
+  /** The session's timeline with the newest page of its durable history loaded (≤ 50 turns / 1 MiB). */
+  async timeline(id: string): Promise<WorkerTimelineSnapshot | null> {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    await this.loadHistoryPage(session);
+    return this.sessions.get(id)?.timeline.snapshot() ?? null;
+  }
+
+  /**
+   * An older page of durable history: turns before `beforeTurn` (oldest first), or with
+   * `beforeItem` the items of that turn before that ordinal.
+   */
+  async timelinePage(id: string, input: { beforeTurn?: string | null; beforeItem?: number | null }) {
+    const { port } = this.requireHistory(id);
+    await this.journal!.flush().catch(() => {});
+    return readTimelinePage(port, { sessionId: id, ...input });
+  }
+
+  /** A slice of one field's full text kept in durable history (output beyond the live cap). */
+  async timelineText(id: string, input: { turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) {
+    const { port } = this.requireHistory(id);
+    await this.journal!.flush().catch(() => {});
+    return port.historyText({ sessionId: id, ...input });
+  }
+
+  private requireHistory(id: string) {
+    if (!this.sessions.has(id)) throw new Error('会话不存在');
+    if (!this.deps.history) throw new Error('当前环境没有保存会话记录');
+    return this.deps.history;
+  }
+
+  private loadHistoryPage(session: Session): Promise<void> {
+    if (!session.unloaded || !this.deps.history) return Promise.resolve();
+    session.loading ??= readTimelinePage(this.deps.history.port, { sessionId: session.info.id }).then((page) => {
+      session.unloaded = false;
+      session.timeline.hydrate(page.turns, page.more);
+    }).finally(() => { session.loading = undefined; });
+    return session.loading;
+  }
+
+  /** New interactive launches must not open a tab for a failed driver. Keep create()'s
+   * inspection contract for callers that manage failed sessions themselves. */
+  async createReady(input: Parameters<AgentSessionManager['create']>[0]): Promise<AgentSessionInfo> {
+    const info = await this.create(input);
+    if (info.status === 'idle') return info;
+    const reason = info.error || '会话启动未完成，请重试。';
+    if (info.status === 'failed') await this.close(info.id, { requireExit: true });
+    throw new Error(reason);
   }
 
   async create(input: {
@@ -364,9 +515,23 @@ export class AgentSessionManager {
       providerSessionId: null, status: 'starting', error: null, pendingQuestions: [],
       queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
     };
+    if (this.disposing) throw new Error('应用正在退出');
+    this.refuseWithoutStorage();
     const session = this.track(info);
     session.brainPending = 'first';
-    this.sessionsChanged();
+    this.sessionChanged(session);
+    if (this.journal) {
+      // A conversation exists only once its record is durable.
+      try {
+        await this.journal.flush();
+      } catch (error) {
+        this.sessions.delete(info.id);
+        this.recordSession(session, this.now());
+        this.notifySessions(session);
+        throw new Error(`会话记录无法保存：${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (this.disposing) return structuredClone(info);
+    }
     await this.connect(session);
     return structuredClone(info);
   }
@@ -383,6 +548,8 @@ export class AgentSessionManager {
   }): AgentSessionInfo {
     const open = [...this.sessions.values()].find((session) => session.info.providerSessionId === input.providerSessionId);
     if (open) return structuredClone(open.info);
+    if (this.disposing) throw new Error('应用正在退出');
+    this.refuseWithoutStorage();
     const id = `agent-session-${randomUUID()}`;
     const info: AgentSessionInfo = {
       id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
@@ -395,7 +562,7 @@ export class AgentSessionManager {
     // The stored thread exists at the provider, so it is rejoined even if no turn replayed.
     session.hasTurns = true;
     session.timeline.setMeta({ alive: false, providerSessionId: input.providerSessionId });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return structuredClone(info);
   }
 
@@ -404,17 +571,17 @@ export class AgentSessionManager {
    * session was suspended or its process died. A session takes one turn at a time.
    */
   async send(id: string, input: MessageInput): Promise<TurnDelivery> {
+    if (this.disposing) return { status: 'not_accepted', reason: '应用正在退出' };
     const session = this.sessions.get(id);
     const text = input.text.trim();
     const submittedAt = input.submittedAt ?? this.now();
     if (!session) return { status: 'not_accepted', reason: 'Session not found' };
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
     const compact = !input.attachments?.length && /^\/compact\s*$/iu.test(text);
-    if (input.brainQuote && (compact || input.hostComposed || input.brainQuote.sessionId !== id)) {
-      return { status: 'not_accepted', reason: QUOTE_UNAVAILABLE };
-    }
     if (compact && (input.freshContext || !session.hasTurns)) {
       return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
     }
@@ -457,7 +624,7 @@ export class AgentSessionManager {
         session.generation++;
         session.driver = null;
         info.status = 'starting';
-        this.sessionsChanged();
+        this.sessionChanged(session);
         await driver.close();
       }
       await this.connect(session, false);
@@ -466,7 +633,7 @@ export class AgentSessionManager {
         info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
       }
     } else if (this.resumable(session)) {
@@ -484,7 +651,7 @@ export class AgentSessionManager {
         info.permission = previousPermission;
         info.model = previousModel;
         info.effort = previousEffort;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: session.info.error ?? 'Session did not resume' };
       }
     }
@@ -494,9 +661,10 @@ export class AgentSessionManager {
     if (session.info.status === 'failed') {
       session.info.error = null;
     }
-    // A driver that fixes its tool approvals at launch (Pi) is restarted onto the same
-    // conversation when the tier changes.
+    // A driver that fixes its tool set at launch (Pi read-only) is restarted onto the same
+    // conversation when that launch-time tier changes.
     const relaunch = (info.capabilities.policyNeedsRelaunch && wanted !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver.requiresRelaunchForPermission === undefined && wantedPermission.readOnly !== (session.launchedPolicy === 'read-only')) ||
       session.driver.requiresRelaunchForPermission?.(wantedPermission) === true;
     if (relaunch) {
       const previous = info.policy;
@@ -506,14 +674,14 @@ export class AgentSessionManager {
       session.generation++;
       session.driver = null;
       info.status = 'starting';
-      this.sessionsChanged();
+      this.sessionChanged(session);
       await driver.close();
       await this.connect(session, true);
       // connect() moved the status on; widen the type narrowed by the assignment above.
       if ((info.status as AgentSessionStatus) !== 'idle') {
         info.policy = previous;
         info.permission = previousPermission;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason: info.error ?? 'Session did not restart' };
       }
     }
@@ -541,9 +709,12 @@ export class AgentSessionManager {
    * instead, so a turn that just ended does not strand it; a paused queue stays where it is.
    */
   async enqueue(id: string, input: MessageInput): Promise<{ ok: true; queued: boolean } | { ok: false; error: string }> {
+    if (this.disposing) return { ok: false, error: '应用正在退出' };
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
     if (session.toolReloading) return { ok: false, error: '正在重读工具配置，请稍后发送；消息尚未加入队列' };
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { ok: false, error: unsaved };
     const text = input.text.trim();
     if (!text && !input.attachments?.length) return { ok: false, error: '消息是空的' };
     const { info } = session;
@@ -557,17 +728,16 @@ export class AgentSessionManager {
     if (info.queued.length >= MAX_QUEUED_MESSAGES) return { ok: false, error: `最多排队 ${MAX_QUEUED_MESSAGES} 条消息` };
     info.queued.push({
       id: `q_${randomUUID().replace(/-/g, '').slice(0, 12)}`, text, attachments: [...(input.attachments ?? [])],
-      ...(input.model !== undefined ? { model: input.model } : {}),
-      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.model === undefined ? {} : { model: input.model }),
+      ...(input.effort === undefined ? {} : { effort: input.effort }),
       ...(input.policy ? { policy: input.policy } : {}),
       ...(input.permission ? { permission: { ...input.permission } } : {}),
-      ...(input.network !== undefined ? { network: input.network } : {}),
+      ...(input.network === undefined ? {} : { network: input.network }),
       ...(input.freshContext ? { freshContext: true } : {}),
-      ...(input.brainQuote ? { brainQuote: { ...input.brainQuote } } : {}),
       ...(input.hostComposed ? { hostComposed: true } : {}),
       queuedAt: input.submittedAt ?? this.now(),
     });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true, queued: true };
   }
 
@@ -635,10 +805,10 @@ export class AgentSessionManager {
       info.effectivePermission = session.driver?.alive
         ? session.driver.runningPermissionMode?.() ?? previous.effectivePermission
         : null;
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return {
       ok: true, permission: { ...info.permission }, pending,
       effective: info.effectivePermission ? structuredClone(info.effectivePermission) : null,
@@ -656,7 +826,7 @@ export class AgentSessionManager {
     if (!approved) return { ok: false, error: 'Codex 未接受这次批准' };
     session.info.autoReviewDenial = null;
     session.autoReviewEvent = null;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true };
   }
 
@@ -666,7 +836,7 @@ export class AgentSessionManager {
     session.generation++;
     session.driver = null;
     session.info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver?.close();
     await this.connect(session, true);
     const replacement = session.driver as AgentSessionDriver | null;
@@ -677,37 +847,38 @@ export class AgentSessionManager {
     }
   }
 
-  /** Keep the person's draft, but never auto-deliver it without the requested reference. */
-  invalidateBrainQuotes(change: { projectId?: string; id?: string }) {
-    let changed = false;
-    for (const { info } of this.sessions.values()) {
-      for (const message of info.queued) {
-        const quote = message.brainQuote;
-        if (!quote || (change.projectId && change.projectId !== quote.projectId) || (change.id && change.id !== quote.id)) continue;
-        delete message.brainQuote;
-        message.brainQuoteInvalid = true;
-        changed = true;
-      }
-    }
-    if (changed) this.sessionsChanged();
-  }
-
-  /** The conversation changed its project memory in this turn: one collapsed receipt per turn, merged. */
-  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote) {
+  /** The conversation changed its project memory in this turn (or in the turn `turnKey`, already
+   *  ended, from its turn end): one collapsed receipt per turn, merged. */
+  noteMemoryUpdate(id: string, note: WorkerTimelineMemoryNote, turnKey?: string) {
     const session = this.sessions.get(id);
-    const turn = session?.timeline.activeTurn;
+    const turn = turnKey ? session?.timeline.turnByKey(turnKey) : session?.timeline.activeTurn;
     if (!session || !turn) return;
     const noticeId = `memory:${turn.key}`;
     const previous = turn.items.find((item): item is WorkerTimelineNoticeItem => item.kind === 'notice' && item.id === noticeId)?.memory;
-    const merged = {
+    const merged: WorkerTimelineMemoryNote = {
       // A line added then forgotten in the same turn (or the reverse) nets out of the receipt.
       added: [...(previous?.added ?? []).filter((line) => !note.removed.includes(line)), ...note.added.filter((line) => !previous?.removed.includes(line))],
       removed: [...(previous?.removed ?? []).filter((line) => !note.added.includes(line)), ...note.removed.filter((line) => !previous?.added.includes(line))],
       topics: [...new Set([...(previous?.topics ?? []), ...note.topics])],
+      ...mergedLines('restored', previous, note),
+      ...mergedLines('keptOut', previous, note),
     };
     const parts = [merged.added.length && `新增 ${merged.added.length} 条`, merged.removed.length && `移出 ${merged.removed.length} 条`,
-      merged.topics.length && `${merged.topics.length} 个主题文件`].filter(Boolean);
-    session.timeline.apply({ type: 'notice', id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+      merged.topics.length && `${merged.topics.length} 个主题文件`, merged.restored?.length && `放回 ${merged.restored.length} 条`,
+      merged.keptOut?.length && `拦下 ${merged.keptOut.length} 条`].filter(Boolean);
+    session.timeline.noticeOnTurn(turn.key, { id: noticeId, level: 'info', text: `记忆已更新${parts.length ? ` · ${parts.join(' / ')}` : ''}`, memory: merged });
+    // A receipt on an ended turn is saved now; a running turn's is saved with the turn.
+    if (turn.status !== 'running') this.sessionChanged(session);
+  }
+
+  /** Shows a widget version in the running turn, else in the last one; one card per widget and turn. */
+  noteWidget(id: string, widget: WorkerTimelineWidgetNote): boolean {
+    const session = this.sessions.get(id);
+    const turn = session?.timeline.activeTurn ?? session?.timeline.snapshot().turns.at(-1);
+    if (!session || !turn) return false;
+    const shown = session.timeline.noticeOnTurn(turn.key, { id: `widget:${turn.key}:${widget.id}`, level: 'info', text: `组件「${widget.name}」第 ${widget.version} 版`, widget });
+    if (turn.status !== 'running') this.sessionChanged(session);
+    return shown;
   }
 
   /** Takes a message out of the queue (to edit or drop it) and returns it. */
@@ -717,7 +888,7 @@ export class AgentSessionManager {
     if (!session || index < 0) return null;
     const [message] = session.info.queued.splice(index, 1);
     if (!session.info.queued.length) session.info.queuePaused = false;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return message!;
   }
 
@@ -726,7 +897,7 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     if (!session) return false;
     session.info.queuePaused = false;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     this.drainQueue(session);
     return true;
   }
@@ -735,30 +906,27 @@ export class AgentSessionManager {
   private drainQueue(session: Session): boolean {
     const { info } = session;
     if (info.queuePaused || !info.queued.length || this.disposing) return false;
-    const idle = info.status === 'idle' && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
-    if (!idle && !this.resumable(session)) return false;
-    if (info.queued[0]?.brainQuoteInvalid) {
+    const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
+    if (!ready && !this.resumable(session)) return false;
+    const unsaved = this.storageRefusal();
+    if (unsaved) {
       info.queuePaused = true;
-      info.error = QUOTE_UNAVAILABLE;
-      this.sessionsChanged();
+      info.error = unsaved;
+      this.sessionChanged(session);
       return false;
     }
     const next = info.queued.shift()!;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     const { id: _id, queuedAt, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
       if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
-      if (delivery.status === 'not_accepted' && (next.brainQuote || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND)) {
-        if (delivery.reason === QUOTE_UNAVAILABLE) {
-          delete next.brainQuote;
-          next.brainQuoteInvalid = true;
-        }
+      if (delivery.status === 'not_accepted' && (delivery.reason === PERMISSION_CHANGED_BEFORE_SEND || Boolean(this.storageRefusal()))) {
         info.queued.unshift(next);
         info.error = delivery.reason;
       }
       info.queuePaused = true;
-      this.sessionsChanged();
+      this.sessionChanged(session);
     });
     return true;
   }
@@ -766,7 +934,6 @@ export class AgentSessionManager {
   private async startTurn(
     session: Session, text: string,
     input: {
-      brainQuote?: BrainQuote;
       model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; permission?: AgentPermissionState; network?: boolean;
       freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
     },
@@ -775,6 +942,15 @@ export class AgentSessionManager {
     options?: { skipPrefix?: boolean },
   ): Promise<TurnDelivery> {
     const { info, timeline } = session;
+    const chosen = this.coordinatorModel(info);
+    if (chosen) {
+      const applied = session.appliedModel?.asked === chosen.model && session.appliedModel?.got === info.model;
+      input = {
+        ...input,
+        ...(!input.model && chosen.model && !applied ? { model: chosen.model } : {}),
+        ...(input.effort === undefined && chosen.effort ? { effort: chosen.effort } : {}),
+      };
+    }
     const driver = session.driver!;
     const turnKey = `${info.id}:${++session.turns}`;
     const armedPrefix = options?.skipPrefix ? null : session.nextTurnPrefix ?? null;
@@ -790,60 +966,71 @@ export class AgentSessionManager {
     const pending = session.brainPending;
     const briefing = rollover || Boolean(armedPrefix) || pending === 'compact';
     const firstPerson = pending === 'first' && !origin && !display?.commandKind;
-    const budget = briefing
-      ? { kind: 'rollover' as const, remainingBytes: BRIEFING_MAX_BYTES - Buffer.byteLength(rollover ? text : prefix) }
-      : firstPerson ? { kind: 'first' as const }
-        // A later message of the person's own: entries on its topic that this conversation has not seen.
-        : !origin && !display?.commandKind && !pending && session.hasTurns && this.deps.brainPrompt && text.trim().length >= BRAIN_TOPIC_MIN_CHARS
-          ? { kind: 'topic' as const } : null;
+    const firstBudget = firstPerson ? { kind: 'first' as const } : null;
+    const budget = briefing ? { kind: 'rollover' as const } : firstBudget;
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
-    if ((budget && this.deps.brainPrompt) || input.brainQuote) {
-      // Reserve the turn before the first await. No person turn or approval window
-      // exists until the reference is rechecked and we actually dispatch.
+    const brainPrompt = budget ? this.deps.brainPrompt : undefined;
+    // The last turn's memory turn end may still be writing the file this turn hears from and starts at (Orca's
+    // createBotTurnEndWait): wait for it, but never past the bound.
+    const ending = this.deps.brainPrompt ? session.turnEnding : undefined;
+    if ((budget && brainPrompt) || ending) {
+      // Reserve the turn before the first await so permission changes abort cleanly before dispatch.
       const controller = new AbortController();
       const generation = session.generation;
       session.preparingBrain = controller;
       info.status = 'starting';
-      this.sessionsChanged();
-      const prepared = await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'session', id: info.id }, text: prefix ? text + '\n' + prefix : text, budget, quote: input.brainQuote, delivery: exposure,
-        hasQuery: Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp), signal: controller.signal,
-      });
+      this.sessionChanged(session);
+      if (ending) await settledWithin(ending, this.deps.turnEndWaitMs ?? TURN_END_WAIT_MS);
+      const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
+      const prepared = budget && brainPrompt ? await loadBrainPrompt(brainPrompt, {
+        target: { kind: 'session', id: info.id }, text: prefix ? `${text}\n${prefix}` : text, budget, delivery: exposure,
+        hasQuery: hasMemoryTools, canWrite: hasMemoryTools, signal: controller.signal,
+      }) : '';
       if (session.preparingBrain === controller) session.preparingBrain = undefined;
       if (this.disposing || this.sessions.get(info.id) !== session || generation !== session.generation ||
           session.driver !== driver || !driver.alive || info.status !== 'starting') {
         return { status: 'not_accepted', reason: '会话已变化，消息未发送' };
       }
       info.status = 'idle';
-      if (controller.signal.aborted || prepared === null) {
+      if (controller.signal.aborted) {
         const reason = controller.signal.reason === PERMISSION_CHANGED_BEFORE_SEND
-          ? PERMISSION_CHANGED_BEFORE_SEND : controller.signal.aborted ? '已取消发送' : QUOTE_UNAVAILABLE;
+          ? PERMISSION_CHANGED_BEFORE_SEND : '已取消发送';
         info.error = reason;
         if (info.queued.length) info.queuePaused = true;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { status: 'not_accepted', reason };
       }
       memory = prepared;
-      loadedBrain = true;
+      loadedBrain = Boolean(budget && brainPrompt);
     }
-    // Prefer the required header. A full briefing defers the notice to a later turn.
-    const limit = budget?.kind === 'rollover' ? Math.min(512, budget.remainingBytes) : budget?.kind === 'first' ? 1024 : Infinity;
-    const notice = this.deps.brainPrompt?.correction?.(info.id);
-    const correction = notice && Buffer.byteLength(notice.text + memory) <= limit ? notice : undefined;
+    const hasMemoryTools = Boolean(session.launchedWorkstreamId || session.launchedSwarmMcp || session.launchedBrainMcp);
+    const correction = loadedBrain ? undefined : this.deps.brainPrompt?.correction?.(info.id, { hasQuery: hasMemoryTools, canWrite: hasMemoryTools });
     if (correction) memory = correction.text + memory;
+    const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
+    if (guidance) memory = `${guidance.text}${memory}`;
+    const personTurn = !origin && !display?.commandKind;
+    if (personTurn && session.launchedWorkstreamId) memory += this.deps.workstreamTurnNote?.(session.launchedWorkstreamId) ?? '';
+    let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
+    if (personTurn) {
+      // A first or post-compaction turn's briefing already recalled for this message: only the save nudge is left.
+      try {
+        recall = loadedBrain
+          ? (hasMemoryTools ? this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: true, hintOnly: true }) : undefined)
+          : this.deps.brainPrompt?.recall?.(info.id, text, { canWrite: hasMemoryTools });
+      } catch { /* Never block a turn on memory. */ }
+    }
+    if (recall) memory += recall.text;
+    if (personTurn) memory += this.deps.turnNote?.(info.id) ?? '';
     // Before the context is compacted, ask once for the lessons that would otherwise be summarized away.
     const occupancy = info.contextUsage?.ratio ?? 0;
     if (occupancy < BRAIN_DISTILL_RESET_RATIO) session.brainDistillAsked = false;
     const proposes = Boolean(this.deps.brainPrompt) && Boolean(session.launchedBrainMcp || session.launchedSwarmMcp || session.launchedWorkstreamId);
     const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
     if (distill) memory += BRAIN_DISTILL_NOTE;
-    // The closing check rides a person turn once per provider context, never a briefing; the host never adds a turn to collect it.
-    const closing = !distill && !origin && !display?.commandKind && !briefing && proposes ? this.deps.brainDistill?.closingNote(info.id) ?? '' : '';
-    if (closing) memory += closing;
-    const providerPrompt = rollover ? text + memory
-      : (prefix ? prefix + memory + '\n\n' : memory) + text;
+    const preamble = prefix ? `${prefix}${memory}\n\n` : memory;
+    const providerPrompt = rollover ? text + memory : preamble + text;
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
@@ -852,6 +1039,7 @@ export class AgentSessionManager {
       info.permission = nextPermission;
       info.policy = toLegacySessionPolicy(nextPermission.permissionMode, nextPermission.readOnly);
     }
+    const dispatchPermission = info.permission;
     const permissionChanged = nextPermission !== null && !samePermissionState(nextPermission, previousPermission);
     const runningPermission = driver.runningPermissionMode?.() ?? info.effectivePermission ?? null;
     const needsPermissionSync = permissionChanged || (runningPermission !== null && (
@@ -860,7 +1048,7 @@ export class AgentSessionManager {
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
-    timeline.beginTurn({
+    const begun = timeline.beginTurn({
       dispatchId: turnKey, prompt: display?.prompt ?? text, ...(origin ? { origin } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(display?.commandKind ? { commandKind: display.commandKind } : {}),
@@ -868,46 +1056,54 @@ export class AgentSessionManager {
         ? { kind: 'skill' as const, name: item.name }
         : { kind: item.type === 'localImage' ? 'image' as const : 'file' as const, name: item.name || basename(item.path) }),
     });
+    this.claimAttachments(info.id, begun.key, attachments);
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
-    // Open the proposal round before dispatch: the model may write memory before the driver
-    // reports acceptance, and a synchronous completion may already start the next queued turn.
-    const undoRound = !origin && display?.commandKind !== 'compact' ? this.deps.brainDistill?.personTurn(info.id) : undefined;
-    this.sessionsChanged();
-    const settle = exposure.begin?.();
-    const delivery = await startTurnClassified(driver, {
+    this.sessionChanged(session);
+    const refusal = info.workstreamId && this.deps.flushOrchestration
+      ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
+    if (this.sessions.get(info.id) !== session || session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) {
+      return { status: 'not_accepted', reason: '会话已停止' };
+    }
+    const settle = refusal ? undefined : exposure.begin?.();
+    const delivery: TurnDelivery = refusal ?? await startTurnClassified(driver, {
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
-      effort: input.effort !== undefined ? input.effort : info.effort,
+      effort: input.effort === undefined ? info.effort : input.effort,
       ...(input.model && input.model !== info.model ? { model: input.model } : {}),
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     settle?.(delivery.status !== 'not_accepted');
-    if (delivery.status !== 'not_accepted') {
-      if (distill) session.brainDistillAsked = true;
-      if (distill || closing) this.deps.brainDistill?.closingGiven(info.id);
-    }
+    if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
       correction?.accepted();
+      guidance?.accepted();
+      recall?.accepted();
       if (loadedBrain) {
         const report = exposure.report;
-        const carried = report && (report.included.length || report.withheldTotal) ? { ...report, at: this.now() } : null;
-        // A topic turn that added nothing keeps the chip of the turn that last carried memory.
-        if (carried || budget?.kind !== 'topic') info.brainContext = carried;
+        info.brainContext = report && report.included.length ? { ...report, at: this.now() } : null;
+      } else if (recall?.item) {
+        const item = recall.item;
+        const kept = info.brainContext?.included ?? [];
+        const earlier = kept.find((entry) => entry.id === item.id)?.lines ?? [];
+        const lines = [...earlier, ...(item.lines ?? [])];
+        info.brainContext = { included: [...kept.filter((entry) => entry.id !== item.id), { ...item, note: `${lines.length} 条`, lines }], at: this.now() };
+        timeline.noticeOnTurn(begun.key, { id: `recall:${begun.key}`, level: 'info', text: `已带入 ${item.lines?.length ?? 0} 条相关记忆` });
       }
       session.hasTurns = true;
       // One-shot: consumed only by a turn the provider took (a re-armed prefix stays for the next one).
       if (armedPrefix && session.nextTurnPrefix === armedPrefix) session.nextTurnPrefix = null;
       if (driver.sessionId) info.providerSessionId = driver.sessionId;
       if (driver.runningPermissionMode) info.effectivePermission = driver.runningPermissionMode();
-      if (driver.provider !== 'codex') {
+      if (driver.provider === 'codex') {
+        if (input.model) info.model = input.model;
+        if (input.effort !== undefined) info.effort = input.effort;
+      } else {
         if (input.model) info.model = driver.effectiveModel ?? input.model;
         if (driver.effectiveEffort !== undefined) info.effort = driver.effectiveEffort;
         else if (input.effort !== undefined) info.effort = input.effort;
-      } else {
-        if (input.model) info.model = input.model;
-        if (input.effort !== undefined) info.effort = input.effort;
       }
+      if (input.model) session.appliedModel = { asked: input.model, got: info.model };
       if (input.network !== undefined) info.network = input.network;
       timeline.setMeta({
         model: info.model, readOnly: info.policy === 'read-only',
@@ -915,9 +1111,11 @@ export class AgentSessionManager {
       });
     } else {
       if (budget && delivery.status === 'not_accepted') session.brainPending = pending;
-      if (delivery.status === 'not_accepted') undoRound?.();
-      info.policy = previousPolicy;
-      info.permission = previousPermission;
+      // A newer person selection during the commit barrier must survive a refused dispatch.
+      if (info.permission === dispatchPermission) {
+        info.policy = previousPolicy;
+        info.permission = previousPermission;
+      }
       timeline.endActiveTurn('failed', delivery.reason);
       // Unknown acceptance leaves the provider thread in an unknown state; do not send into it again.
       if (delivery.status === 'unknown_acceptance') {
@@ -928,9 +1126,23 @@ export class AgentSessionManager {
         info.status = 'idle';
       }
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     if (delivery.status !== 'accepted') this.coordinatorSettled(session);
     return delivery;
+  }
+
+  private async dispatchRefusal(session: Session, owner: string, key: string): Promise<TurnDelivery | null> {
+    const permission = { ...session.info.permission };
+    try {
+      await this.deps.flushOrchestration!(owner, session.info.sessionRole === 'orchestrator');
+    } catch (error) {
+      return { status: 'not_accepted', reason: String(error) };
+    }
+    if (this.disposing || session.timeline.activeTurn?.dispatchId !== key || session.info.workstreamId !== owner ||
+        !samePermissionState(permission, session.info.permission)) {
+      return { status: 'not_accepted', reason: '工作流状态或权限已变化，请重试。' };
+    }
+    return null;
   }
 
   private async startCompactTurn(session: Session, origin?: 'system'): Promise<TurnDelivery> {
@@ -944,8 +1156,11 @@ export class AgentSessionManager {
     const previousUsage = info.contextUsage;
     info.contextUsage = null;
     timeline.beginTurn({ dispatchId: turnKey, prompt: '/compact', commandKind: 'compact', ...(origin ? { origin } : {}) });
-    this.sessionsChanged();
-    const delivery = await driver.compactThread!(turnKey);
+    this.sessionChanged(session);
+    const refusal = info.workstreamId && this.deps.flushOrchestration
+      ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
+    if (session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) return { status: 'not_accepted', reason: '会话已停止' };
+    const delivery = refusal ?? await driver.compactThread!(turnKey);
     if (delivery.status !== 'accepted') {
       if (delivery.status === 'not_accepted' && info.contextUsage === null) info.contextUsage = previousUsage;
       timeline.endActiveTurn('failed', delivery.reason);
@@ -957,7 +1172,7 @@ export class AgentSessionManager {
         info.status = 'idle';
       }
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     if (delivery.status !== 'accepted') this.coordinatorSettled(session);
     return delivery;
   }
@@ -973,7 +1188,7 @@ export class AgentSessionManager {
     if (delivery.status !== 'accepted' || !driver.setGoal) return delivery;
     session.info.goal = await driver.setGoal({ status: 'active' });
     if (session.goalTurnInterrupted) session.info.goal = await driver.setGoal({ status: 'paused' });
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return delivery;
   }
 
@@ -1012,32 +1227,34 @@ export class AgentSessionManager {
       if (action.type === 'show') {
         const goal = await driver.getGoal();
         info.goal = goal;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal, message: goal ? describeGoal(goal) : '当前没有设定目标' };
       }
       if (action.type === 'clear') {
         const cleared = await driver.clearGoal();
         info.goal = null;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal: null, message: cleared ? '已清除会话目标' : '当前没有设定目标' };
       }
       if (action.type === 'pause') {
         const current = await driver.getGoal();
         if (!current) {
           info.goal = null;
-          this.sessionsChanged();
+          this.sessionChanged(session);
           return { ok: true, goal: null, message: '当前没有设定目标' };
         }
         const goal = await driver.setGoal({ status: 'paused' });
         info.goal = goal;
-        this.sessionsChanged();
+        this.sessionChanged(session);
         return { ok: true, goal, message: '已暂停目标推进' };
       }
       if (action.type === 'resume') {
+        const unsaved = this.storageRefusal();
+        if (unsaved) return { ok: false, error: unsaved };
         const current = await driver.getGoal();
         if (!current) {
           info.goal = null;
-          this.sessionsChanged();
+          this.sessionChanged(session);
           return { ok: false, error: '当前没有设定目标' };
         }
         if (info.status === 'running' || driver.busy) {
@@ -1050,6 +1267,8 @@ export class AgentSessionManager {
         if (delivery.status !== 'accepted') return { ok: false, error: delivery.reason };
         return { ok: true, goal: info.goal, message: '已继续推进目标' };
       }
+      const unsaved = this.storageRefusal();
+      if (unsaved) return { ok: false, error: unsaved };
       if (info.status === 'running' || driver.busy) {
         return { ok: false, error: '请等本轮结束后再设定新目标' };
       }
@@ -1059,7 +1278,7 @@ export class AgentSessionManager {
       // Keep paused until our turn starts so Codex does not race an extra turn.
       info.goal = await driver.setGoal({ objective, status: 'paused' });
       if (!info.title) info.title = objective.split('\n')[0]!.slice(0, 60);
-      this.sessionsChanged();
+      this.sessionChanged(session);
       const delivery = await this.startGoalTurn(
         session,
         `This thread's goal is already set. Do not call create_goal. Start working on it now: ${objective}`,
@@ -1178,6 +1397,8 @@ export class AgentSessionManager {
    * thread first). Never counts as the person's message.
    */
   async compactSession(id: string): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     if (!session) return { status: 'not_accepted', reason: '会话不存在' };
     const { info } = session;
@@ -1210,6 +1431,29 @@ export class AgentSessionManager {
    * thread cannot start, the old thread stays resumable. Never counts as the person's message.
    */
   async rolloverSession(id: string, prompt: string, options: { displayPrompt?: string } = {}): Promise<TurnDelivery> {
+    return this.replaceThread(id, prompt, options);
+  }
+
+  /**
+   * Continues an idle conversation on another provider: same session id and timeline, a fresh provider
+   * thread, and one system turn with `prompt` (none when the conversation never had a turn). The new
+   * process starts only after the old one's OS exit is confirmed; until it is open the stored
+   * conversation stays the old one, and a failed start leaves that one resumable.
+   */
+  async switchProvider(
+    id: string, target: { provider: AgentProvider; model: string | null; effort: string | null }, prompt: string, options: { displayPrompt?: string } = {},
+  ): Promise<{ switched: boolean; delivery: TurnDelivery }> {
+    const before = this.sessions.get(id)?.info.provider;
+    const delivery = await this.replaceThread(id, prompt, options, target);
+    return { switched: before !== target.provider && this.sessions.get(id)?.info.provider === target.provider, delivery };
+  }
+
+  private async replaceThread(
+    id: string, prompt: string, options: { displayPrompt?: string },
+    target?: { provider: AgentProvider; model: string | null; effort: string | null },
+  ): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session) return { status: 'not_accepted', reason: '会话不存在' };
@@ -1217,6 +1461,17 @@ export class AgentSessionManager {
     const refusal = this.maintenanceRefusal(session);
     if (refusal) return { status: 'not_accepted', reason: refusal };
     const { info } = session;
+    const capabilities = target ? driverCapabilities(target.provider) : null;
+    if (capabilities && !capabilities.orchestration && this.orchestratorOf(info)) {
+      return { status: 'not_accepted', reason: '这个 CLI 不能作为协调者' };
+    }
+    if (capabilities && info.permission.readOnly && !capabilities.supportsReadOnly) {
+      return { status: 'not_accepted', reason: '当前会话是只读，而这个 CLI 不能强制只读；请先切换权限' };
+    }
+    const identity = {
+      provider: info.provider, capabilities: info.capabilities, model: info.model, effort: info.effort,
+      permission: info.permission, policy: info.policy, network: info.network,
+    };
     const previous = {
       hasTurns: session.hasTurns, providerSessionId: info.providerSessionId, goal: info.goal, usage: info.contextUsage, prefix: session.nextTurnPrefix ?? null,
     };
@@ -1232,8 +1487,17 @@ export class AgentSessionManager {
         session.generation++;
         session.driver = null;
         info.status = 'starting';
-        this.sessionsChanged();
-        await driver.close();
+        this.sessionChanged(session);
+        await driver.close(Boolean(target));
+        if (target && !await waitForProcessExit(driver)) throw new Error('原协调者进程尚未确认退出，没有切换');
+      }
+      if (target && capabilities) {
+        session.switching = true;
+        session.appliedModel = undefined;
+        Object.assign(info, {
+          provider: target.provider, capabilities, model: target.model, effort: capabilities.efforts ? target.effort : null,
+          ...sessionPermission(target.provider, { permission: info.permission }), network: capabilities.network && info.network,
+        });
       }
       await this.connect(session, false);
     } catch (error) {
@@ -1249,9 +1513,23 @@ export class AgentSessionManager {
       info.goal = previous.goal;
       info.contextUsage = previous.usage;
       session.nextTurnPrefix = previous.prefix;
-      this.sessionsChanged();
+      if (session.switching) {
+        Object.assign(info, identity);
+        session.appliedModel = undefined;
+        session.switching = false;
+      }
+      this.sessionChanged(session);
       if (!this.drainQueue(session)) this.coordinatorSettled(session);
       return { status: 'not_accepted', reason: info.error ?? '无法开启新上下文' };
+    }
+    if (session.switching) {
+      session.switching = false;
+      this.sessionChanged(session);
+      if (!previous.hasTurns) {
+        session.brainPending = 'first';
+        if (!this.drainQueue(session)) this.coordinatorSettled(session);
+        return { status: 'accepted' };
+      }
     }
     session.turnSubmittedAt = undefined;
     const delivery = await this.startTurn(
@@ -1269,6 +1547,8 @@ export class AgentSessionManager {
    * is resumed onto its own conversation first. Never counts as the person's message.
    */
   async wakeSession(id: string, prompt: string): Promise<TurnDelivery> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { status: 'not_accepted', reason: unsaved };
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
@@ -1277,21 +1557,65 @@ export class AgentSessionManager {
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
     const { info } = session;
-    const relaunch = (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
-      session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
-    if (relaunch) {
-      const driver = session.driver;
-      session.generation++;
-      session.driver = null;
-      info.status = 'starting';
-      this.sessionsChanged();
-      await driver?.close();
-      await this.connect(session, true);
+    if (this.needsPermissionRelaunch(session)) {
+      await this.relaunchOnConversation(session);
       if (!this.sessionIdle(id)) {
         return { status: 'not_accepted', reason: info.error ?? 'Session did not restart for pending permission change' };
       }
     }
     return this.startTurn(session, text, {}, 'system');
+  }
+
+  /**
+   * Readies a Workstream Orchestrator for a system wake before the wake is claimed: a stopped one is
+   * resumed onto its own conversation and a pending permission change relaunches it, so the slow part
+   * runs outside the wake delivery timeout and `wakeSession` only starts the turn. When the queue stops
+   * waiting (`signal`) and the resume still finishes, the idle signal goes out so the wakes follow.
+   */
+  async prepareWake(id: string, signal?: AbortSignal): Promise<{ ready: true } | { ready: false; reason: string }> {
+    const unsaved = this.storageRefusal();
+    if (unsaved) return { ready: false, reason: unsaved };
+    const session = this.sessions.get(id);
+    if (!session) return { ready: false, reason: '会话不存在' };
+    const { info } = session;
+    // Swarm coordinators and plain conversations are never resumed by a wake: `wakeSession` decides.
+    if (!this.orchestratorOf(info)) return { ready: true };
+    if (!this.sessionIdle(id)) {
+      if (this.sessionBusy(id) || !this.resumable(session)) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+      await this.connect(session, true);
+    }
+    if (this.sessionIdle(id) && this.needsPermissionRelaunch(session)) await this.relaunchOnConversation(session);
+    if (this.sessionIdle(id)) {
+      if (!signal?.aborted) return { ready: true };
+      this.coordinatorSettled(session);
+      return { ready: false, reason: 'the wake stopped waiting before the session was ready' };
+    }
+    // The person queued messages while it resumed: they go first, the wakes follow their idle signal.
+    this.drainQueue(session);
+    return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+  }
+
+  private needsPermissionRelaunch(session: Session): boolean {
+    const { info } = session;
+    return (info.capabilities.policyNeedsRelaunch && info.policy !== session.launchedPolicy) ||
+      (info.capabilities.readOnlyNeedsRelaunch && session.driver?.requiresRelaunchForPermission === undefined && info.permission.readOnly !== (session.launchedPolicy === 'read-only')) ||
+      session.driver?.requiresRelaunchForPermission?.(info.permission) === true;
+  }
+
+  private async relaunchOnConversation(session: Session): Promise<void> {
+    const driver = session.driver;
+    session.generation++;
+    session.driver = null;
+    session.info.status = 'starting';
+    this.sessionChanged(session);
+    await driver?.close();
+    await this.connect(session, true);
+  }
+
+  /** The conversation's process generation and provider thread, recorded with each persisted system wake (P4). */
+  wakeGeneration(id: string): string | null {
+    const session = this.sessions.get(id);
+    return session ? `${session.generation}:${session.info.providerSessionId ?? '-'}` : null;
   }
 
   /** Legacy name: `wakeSession` restricted to idle Swarm coordinator sessions (never resumes a stopped one). */
@@ -1329,19 +1653,19 @@ export class AgentSessionManager {
     }
     const driver = session.driver;
     if (!driver?.alive) {
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return { ok: true };
     }
     session.generation++;
     session.driver = null;
     info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver.close();
     await this.connect(session, true);
     if ((info.status as AgentSessionStatus) === 'idle') return { ok: true };
     const error = info.error ?? '会话没有恢复';
     Object.assign(info, previous);
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: false, error };
   }
 
@@ -1371,20 +1695,20 @@ export class AgentSessionManager {
     info.swarmId = swarmId;
     const driver = session.driver;
     if (!driver?.alive || rebindOnly) {
-      this.sessionsChanged();
+      this.sessionChanged(session);
       if (swarmId && driver?.alive && info.status === 'idle') this.coordinatorSettled(session);
       return { ok: true };
     }
     session.generation++;
     session.driver = null;
     info.status = 'starting';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     await driver.close();
     await this.connect(session, true);
     if ((info.status as AgentSessionStatus) === 'idle') return { ok: true };
     const error = info.error ?? '会话没有恢复';
     info.swarmId = previous.swarmId;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: false, error };
   }
 
@@ -1402,7 +1726,7 @@ export class AgentSessionManager {
     if (!driver.reloadTools) return { ok: false, error: '当前宿主不支持工具热重载，请正常退出后从历史恢复同一会话' };
     session.toolReloading = true;
     info.status = 'starting'; // Blocks concurrent sends, reloads, and coordinator wakes.
-    this.sessionsChanged();
+    this.sessionChanged(session);
     try {
       await driver.reloadTools();
       return { ok: true };
@@ -1411,7 +1735,7 @@ export class AgentSessionManager {
     } finally {
       session.toolReloading = false;
       if (session.driver === driver && info.status === 'starting' && driver.alive) info.status = 'idle';
-      this.sessionsChanged();
+      this.sessionChanged(session);
     }
   }
 
@@ -1445,7 +1769,7 @@ export class AgentSessionManager {
     if (!name) return { ok: false, error: '标题不能为空' };
     session.info.title = name;
     session.unsyncedName = name;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true, synced: await this.syncName(session) };
   }
 
@@ -1464,7 +1788,7 @@ export class AgentSessionManager {
     const pending = session?.requests.get(requestId);
     if (!session || !pending || pending.request.kind !== 'approval') return false;
     this.settleRequest(session, requestId, allow ? 'approved' : 'denied', reason ?? null);
-    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason !== undefined ? { reason } : {}) });
+    pending.resolve(allow ? { decision: 'accept' } : { decision: 'decline', ...(reason === undefined ? {} : { reason }) });
     return true;
   }
 
@@ -1484,14 +1808,28 @@ export class AgentSessionManager {
     return true;
   }
 
-  /** Ends the session and forgets it, including its saved history. */
-  async close(id: string): Promise<void> {
+  /**
+   * Ends the session and removes it from the list. Durable history keeps its record as closed
+   * (its attachment claims are released); without durable history its saved state is forgotten.
+   */
+  async close(id: string, options: { requireExit?: boolean } = {}): Promise<void> {
     const session = this.sessions.get(id);
     if (!session) return;
-    this.sessions.delete(id);
+    if (this.openingTerminal.has(id) || (options.requireExit && session.info.handoff)) throw new Error('终端仍持有会话');
+    session.generation++;
     session.preparingBrain?.abort();
-    await session.driver?.close(true);
-    this.sessionsChanged();
+    const driver = session.driver;
+    await driver?.close(true);
+    if (options.requireExit && driver && (!await waitForProcessExit(driver) || (session.driver && session.driver !== driver))) {
+      throw new Error('Orchestrator 进程尚未确认退出');
+    }
+    this.sessions.delete(id);
+    if (this.journal) {
+      session.timeline.flushHistory();
+      this.recordSession(session, this.now());
+    }
+    this.sessionChanged(session);
+    this.deps.onSessionRemoved?.(id);
   }
 
   /** Stops every session's process but keeps them, so they can be resumed after a restart. */
@@ -1499,31 +1837,39 @@ export class AgentSessionManager {
     this.disposing = true;
     for (const session of this.sessions.values()) session.preparingBrain?.abort();
     await Promise.all([...this.sessions.values()].map((session) => session.driver?.close(true)));
-    try {
-      this.writer?.writeSync(() => this.serialize());
-    } finally {
-      this.writer?.close();
-      // A superseded write can still be cleaning up its temp file.
-      await this.writer?.waitForPendingWrite().catch(() => {});
+    this.offJournal?.();
+    if (this.journal) {
+      for (const session of this.sessions.values()) {
+        session.timeline.flushHistory();
+        this.recordSession(session);
+      }
+      // The host closes the shared journal after every producer stopped; this only drains our part early.
+      await this.journal.flush().catch((error) => console.warn('[agent-sessions] history not saved yet:', error));
     }
   }
 
-  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot): Session {
+  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot, stored?: TimelineSessionRow): Session {
     const session: Session = {
       info, driver: null, requests: new Map(), generation: 0, launchedPolicy: null, unsyncedName: null, regularTurns: 0,
-      turns: initial?.turns.length ?? 0,
+      turns: stored?.turnCount ?? initial?.turns.length ?? 0,
       // A turn that never reached the provider ends failed with no turn id and no output.
       hasTurns: initial?.turns.some((turn) => turn.status !== 'failed' || turn.turnId !== null || turn.items.length > 0) ?? false,
-      timeline: new WorkerTimeline({
-        workerHandle: info.id, cliId: info.provider, model: info.model, readOnly: info.policy === 'read-only',
-        redact: (text) => session.driver?.redactText(text) ?? text,
-        now: this.now,
-        initial,
-        onPatch: (change) => {
-          for (const listener of this.timelineListeners) listener(change);
-        },
-      }),
+      ...(stored && stored.turnCount > 0 ? { unloaded: true } : {}),
+      timeline: null!,
     };
+    // The session row is queued before any turn, so a batch never holds a turn without its session.
+    if (this.journal && !stored) this.recordSession(session);
+    session.timeline = new WorkerTimeline({
+      workerHandle: info.id, cliId: info.provider, model: info.model, readOnly: info.policy === 'read-only',
+      redact: (text) => session.driver?.redactText(text) ?? text,
+      now: this.now,
+      initial,
+      ...(this.journal ? { history: this.journal.sink(info.id) } : {}),
+      ...(stored ? { generationBase: stored.lastGeneration, olderHistory: stored.turnCount > 0 } : {}),
+      onPatch: (change) => {
+        for (const listener of this.timelineListeners) listener(change);
+      },
+    });
     this.sessions.set(info.id, session);
     return session;
   }
@@ -1531,6 +1877,18 @@ export class AgentSessionManager {
   private resumable(session: Session): boolean {
     const { status, providerSessionId, handoff } = session.info;
     return !handoff && Boolean(providerSessionId) && !session.driver?.alive && (status === 'suspended' || status === 'failed');
+  }
+
+  /** The last model list a provider reported, from any session or the persisted catalog. */
+  providerModelList(provider: AgentProvider): CodexModelOption[] {
+    return structuredClone(this.providerModels.get(provider) ?? []);
+  }
+
+  /** Keeps a model list read outside a session (Codex's own catalog). */
+  rememberModels(provider: AgentProvider, models: CodexModelOption[]): void {
+    if (!models.length || JSON.stringify(models) === JSON.stringify(this.providerModels.get(provider))) return;
+    this.providerModels.set(provider, structuredClone(models));
+    void this.deps.modelCache?.save(provider, models).catch(() => console.warn('[models] cache write skipped'));
   }
 
   /**
@@ -1585,25 +1943,41 @@ export class AgentSessionManager {
     const args = [...resumeArgs, ...permissionLaunch.args];
     const driver = session.driver;
     session.generation++;
-    session.driver = null;
+    this.openingTerminal.add(id);
     info.handoff = { ptyId: null, at: this.now() };
     info.status = 'suspended';
     info.error = null;
     if (info.queued.length) info.queuePaused = true;
     session.timeline.setMeta({ alive: false });
-    this.sessionsChanged();
-    // Wait for the process to be gone before the terminal opens the same conversation.
-    await driver?.close();
+    this.sessionChanged(session);
+    // Neither a closed transport nor a timed-out close is evidence of OS exit. Keep the
+    // handoff lock through terminal.open and reject reclaim until the pane has been bound.
+    try {
+      await driver?.close();
+      if (driver && !await waitForProcessExit(driver)) throw new Error('原会话进程尚未确认退出');
+      session.driver = null;
+      await this.journal?.flush();
+    } catch (error) {
+      this.openingTerminal.delete(id);
+      return { ok: false, error: String(error) };
+    }
     return { ok: true, cliId: info.provider, args, cwd: info.cwd, notice: permissionLaunch.notice };
   }
 
   /** Records the terminal pane that took the conversation, so reclaiming can check it exited. */
   bindHandoff(id: string, ptyId: string): boolean {
-    const handoff = this.sessions.get(id)?.info.handoff;
-    if (!handoff || handoff.ptyId) return false;
+    const session = this.sessions.get(id);
+    const handoff = session?.info.handoff;
+    if (!session || !handoff || handoff.ptyId) return false;
+    this.openingTerminal.delete(id);
     handoff.ptyId = ptyId;
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return true;
+  }
+
+  /** Only the host knows that terminal.open failed without starting a pane. */
+  cancelTerminalOpen(id: string): void {
+    if (this.openingTerminal.delete(id)) this.reclaim(id, () => false);
   }
 
   /** Takes the conversation back once the terminal stopped writing to it; the next message resumes it here. */
@@ -1612,12 +1986,16 @@ export class AgentSessionManager {
     if (!session) return { ok: false, error: '会话不存在' };
     const { handoff } = session.info;
     if (!handoff) return { ok: true };
+    if (this.openingTerminal.has(id) || (session.driver && !session.driver.processExited)) {
+      return { ok: false, error: '终端交接未完成或原会话进程尚未确认退出' };
+    }
     if (handoff.ptyId && isPtyAlive(handoff.ptyId)) {
       return { ok: false, error: '终端里的会话还在运行：请先退出该 CLI 或关闭终端，再回到这里' };
     }
+    session.driver = null;
     session.info.handoff = null;
     session.info.status = 'suspended';
-    this.sessionsChanged();
+    this.sessionChanged(session);
     return { ok: true };
   }
 
@@ -1626,32 +2004,36 @@ export class AgentSessionManager {
    * that never took a turn cannot be rejoined, so it is replaced by a new one.
    */
   private async connect(session: Session, resume = false, explicitEffort = false): Promise<void> {
+    if (this.disposing) return;
     const { info, timeline } = session;
     const rejoin = resume && Boolean(info.providerSessionId) && session.hasTurns;
     info.status = 'starting';
     info.error = null;
     // A new process confirms its own state; the last one's must not stand in during the handshake.
     info.effectivePermission = null;
-    if (resume) this.sessionsChanged();
+    if (resume) this.sessionChanged(session);
     const generation = ++session.generation;
+    const chosen = this.coordinatorModel(info);
+    const model = chosen?.model ?? info.model;
+    const effort = chosen?.effort ?? info.effort;
     try {
+      if (info.workstreamId && this.deps.flushOrchestration) {
+        await this.deps.flushOrchestration(info.workstreamId);
+        if (this.disposing || session.generation !== generation || this.sessions.get(info.id) !== session) return;
+      }
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
       const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
-      const baseInstructions = workstreamId
-        ? this.deps.workstreamInstructions!(info.id, workstreamId)
-        : swarmId
-        ? this.deps.swarmInstructions!(info.id, swarmId)
-        : lobby
-          ? this.deps.swarmLobbyInstructions?.(info.id)
-          : undefined;
-      const sessionDistill = Boolean(this.deps.brainPrompt) && Boolean(workstreamId || swarmId || lobby || brainMcp)
-        ? this.deps.brainDistill?.sessionInstructions : undefined;
-      const developerInstructions = [baseInstructions, sessionDistill].filter(Boolean).join('\n\n') || undefined;
+      const guidance = workstreamId ? this.deps.subAgentModelGuidance?.(workstreamId) ?? null : null;
+      let developerInstructions: string | undefined;
+      if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
+      else if (swarmId) developerInstructions = this.deps.swarmInstructions!(info.id, swarmId);
+      else if (lobby) developerInstructions = this.deps.swarmLobbyInstructions?.(info.id);
+      else if (brainMcp) developerInstructions = this.deps.brainInstructions?.(info.id);
       const events = this.eventsFor(session, generation);
       session.events = events;
-      session.driver = this.deps.launch(info.id, info.cwd, events, {
+      const driver = this.deps.launch(info.id, info.cwd, events, {
         policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(workstreamId ? { workstreamId } : {}),
@@ -1660,53 +2042,97 @@ export class AgentSessionManager {
         ...(brainMcp ? { brainMcp: true } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
+      session.driver = driver;
       session.launchedPolicy = info.policy;
       session.launchedSwarmMcp = Boolean(swarmId) || lobby;
-      session.launchedBrainMcp = brainMcp;
+      session.launchedBrainMcp = brainMcp && this.deps.brainMemory?.() !== false;
       session.launchedWorkstreamId = workstreamId;
-      info.provider = session.driver.provider;
-      info.providerSessionId = await session.driver.open({
-        cwd: info.cwd, model: info.model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
+      session.modelGuidance = guidance === null ? undefined : { launched: guidance, told: guidance };
+      info.provider = driver.provider;
+      const openedId = await driver.open({
+        cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
-        ...(rejoin ? { effort: info.effort, restoreSavedEffort: !explicitEffort } : info.effort ? { effort: info.effort } : {}),
+        ...(rejoin || effort ? { effort } : {}),
+        ...(rejoin ? { restoreSavedEffort: !explicitEffort && !chosen?.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(rejoin && info.providerSessionId ? { resumeSessionId: info.providerSessionId } : {}),
       });
-      if (!session.driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
+      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+        await driver.close(true).catch(() => {});
+        if (session.driver === driver) session.driver = null;
+        return;
+      }
+      info.providerSessionId = openedId;
+      // A rejoined thread gets no opening briefing; bind its project so the next turn hears memory changes.
+      if (rejoin) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'session', id: info.id });
+      if (this.disposing || session.driver !== driver || session.generation !== generation) {
+        await driver.close(true).catch(() => {});
+        if (session.driver === driver) session.driver = null;
+        return;
+      }
+      if (!driver.alive) throw new Error(info.error ?? 'The agent closed while starting');
       if (!rejoin && session.generation === generation) {
         this.deps.brainPrompt?.reset?.(info.id);
-        this.deps.brainDistill?.resetClosing(info.id);
         info.brainContext = null;
       }
       const offeredModels = session.driver.models?.() ?? [];
-      if (offeredModels.length > 0) this.providerModels.set(info.provider, structuredClone(offeredModels));
+      if (offeredModels.length > 0) {
+        this.providerModels.set(info.provider, structuredClone(offeredModels));
+        void this.deps.modelCache?.save(info.provider, offeredModels).catch(() => console.warn('[models] cache write skipped'));
+      }
       // What the provider actually uses, e.g. a default from the person's own config.
-      info.model = session.driver.effectiveModel ?? info.model;
+      info.model = session.driver.effectiveModel ?? model;
       info.effort = session.driver.provider !== 'codex' && session.driver.effectiveEffort !== undefined
         ? session.driver.effectiveEffort
-        : (session.driver.effectiveEffort ?? info.effort);
+        : (session.driver.effectiveEffort ?? effort);
       info.effectivePermission = session.driver.runningPermissionMode?.() ?? null;
       info.status = 'idle';
-      timeline.setMeta({ alive: true, providerSessionId: info.providerSessionId });
+      timeline.setMeta({ alive: true, cliId: info.provider, model: info.model, providerSessionId: info.providerSessionId });
       void this.syncName(session);
     } catch (error) {
+      if (this.disposing) {
+        await session.driver?.close(true).catch(() => {});
+        return;
+      }
       const reason = error instanceof Error ? error.message : String(error);
       info.status = 'failed';
       info.error = rejoin ? `无法恢复会话：${reason}` : reason;
       timeline.setMeta({ alive: false });
       await session.driver?.close();
     }
-    this.sessionsChanged();
+    this.sessionChanged(session);
     this.coordinatorSettled(session);
   }
 
   private workstreamsOn(): boolean {
-    return Boolean(this.deps.workstreamInstructions) && this.deps.workstreamsEnabled?.() !== false;
+    return Boolean(this.deps.workstreamInstructions);
   }
 
   /** The Workstream this session orchestrates, or null (not an Orchestrator, or Workstreams are off). */
   private orchestratorOf(info: AgentSessionInfo): string | null {
     return this.workstreamsOn() && info.sessionRole === 'orchestrator' && info.workstreamId ? info.workstreamId : null;
+  }
+
+  /**
+   * The rules are fixed when the process starts, so a later change of the person's model settings or
+   * task kinds is told once. A turn after a compaction hears it again: the earlier note may be gone.
+   */
+  private changedModelGuidance(session: Session, contextRenewed: boolean): { text: string; accepted: () => void } | null {
+    const known = session.modelGuidance;
+    const workstreamId = session.launchedWorkstreamId;
+    if (!known || !workstreamId) return null;
+    const now = this.deps.subAgentModelGuidance?.(workstreamId) ?? '';
+    if (now === known.told && !(contextRenewed && now !== known.launched)) return null;
+    const body = now || 'The person removed their sub-agent model settings: cli / model / effort are yours to choose, and SpawnAgent `kind` takes research | review | test | other.';
+    return {
+      text: `[Host notice, not from the person] The settings for sub-agent models and task kinds changed. This replaces what your instructions said about them:\n${body}\n\n`,
+      accepted: () => { known.told = now; },
+    };
+  }
+
+  private coordinatorModel(info: AgentSessionInfo): { model: string | null; effort: string | null } | null {
+    const workstreamId = this.orchestratorOf(info);
+    return workstreamId ? this.deps.coordinatorModel?.(workstreamId, info.provider) ?? null : null;
   }
 
   /** D1 ownership for a new session: the given Workstream, else the active / default one while Workstreams are on. */
@@ -1742,27 +2168,33 @@ export class AgentSessionManager {
         const usage = contextUsageFromSample(info.provider, info.model, sample, this.now);
         if (!usage) return;
         info.contextUsage = usage;
-        this.notifySessions();
+        this.notifySessions(session, true);
+      },
+      onContextCompacted: () => {
+        if (!current()) return;
+        session.brainPending = 'compact';
+        session.brainDistillAsked = false;
       },
       onGoalChanged: (goal) => {
         if (!current()) return;
         info.goal = goal;
-        this.notifySessions();
+        this.notifySessions(session, true);
       },
       onPermissionStateChanged: (state) => {
         if (!current()) return;
         info.effectivePermission = structuredClone(state);
-        this.notifySessions();
+        this.notifySessions(session);
       },
       onAutoReviewDenied: (_turnKey, denial) => {
         if (!current()) return;
         const { event, ...shown } = denial;
         info.autoReviewDenial = { ...shown, id: `ard_${randomUUID().replace(/-/g, '').slice(0, 12)}`, approvable: Boolean(event) };
         session.autoReviewEvent = event;
-        this.notifySessions();
+        this.notifySessions(session);
       },
       onTurnCompleted: (_turnKey, result) => {
         if (!current()) return;
+        this.deps.onGitRefresh?.(info.cwd);
         this.cancelRequests(session, 'Turn ended');
         if (session.driver?.sessionId && session.driver.sessionId !== info.providerSessionId) {
           info.providerSessionId = session.driver.sessionId;
@@ -1774,14 +2206,13 @@ export class AgentSessionManager {
         }
         if (timeline.activeTurn?.commandKind === 'compact') info.contextUsage = null;
         else session.regularTurns++;
-        const turnStatus: 'completed' | 'interrupted' | 'failed' = result.stopReason === 'interrupted'
-          ? 'interrupted'
-          : (result.stopReason === 'completed' && !result.error) ? 'completed' : 'failed';
+        let turnStatus: 'completed' | 'interrupted' | 'failed' = 'failed';
+        if (result.stopReason === 'interrupted') turnStatus = 'interrupted';
+        else if (result.stopReason === 'completed' && !result.error) turnStatus = 'completed';
         if (turnStatus === 'completed' && timeline.activeTurn?.commandKind === 'compact') {
           session.brainPending = 'compact';
-          // The summary may drop the closing check; offer it again after the briefing turn.
-          this.deps.brainDistill?.resetClosing(info.id);
         }
+        const ended = timeline.activeTurn;
         timeline.completeTurn({
           turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
           status: turnStatus,
@@ -1797,7 +2228,19 @@ export class AgentSessionManager {
           }
         }
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
-        this.sessionsChanged();
+        if (ended) {
+          try {
+            const ending = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            if (ending && typeof ending.then === 'function') {
+              session.turnEnding = ending;
+              const clear = () => { if (session.turnEnding === ending) session.turnEnding = undefined; };
+              ending.then(clear, clear);
+            }
+          } catch (error) {
+            console.warn('[agent-session] turn end hook failed:', error);
+          }
+        }
+        this.sessionChanged(session);
         if (!this.drainQueue(session)) this.coordinatorSettled(session);
       },
       onRequest: (turnKey, request) => {
@@ -1813,7 +2256,7 @@ export class AgentSessionManager {
           request.signal.addEventListener('abort', onAbort, { once: true });
           if (request.kind === 'question') {
             info.pendingQuestions.push({ requestId, questions: request.questions ?? [] });
-            this.sessionsChanged();
+            this.sessionChanged(session);
             return;
           }
           timeline.upsertApproval({
@@ -1831,11 +2274,12 @@ export class AgentSessionManager {
         timeline.endActiveTurn(expected ? 'interrupted' : 'failed', reason);
         timeline.setMeta({ alive: false });
         if (info.status !== 'failed') {
-          info.status = this.disposing && info.providerSessionId ? 'suspended' : expected ? 'closed' : 'failed';
+          const stopped = expected ? 'closed' : 'failed';
+          info.status = this.disposing && info.providerSessionId ? 'suspended' : stopped;
           if (info.status === 'failed') info.error ??= reason;
         }
         if (info.queued.length) info.queuePaused = true;
-        if (this.sessions.has(info.id)) this.sessionsChanged();
+        if (this.sessions.has(info.id)) this.sessionChanged(session);
       },
     };
   }
@@ -1847,7 +2291,7 @@ export class AgentSessionManager {
     if (pending.onAbort) pending.request.signal.removeEventListener('abort', pending.onAbort);
     if (pending.request.kind === 'question') {
       session.info.pendingQuestions = session.info.pendingQuestions.filter((entry) => entry.requestId !== requestId);
-      this.sessionsChanged();
+      this.sessionChanged(session);
       return;
     }
     session.timeline.upsertApproval({
@@ -1865,26 +2309,50 @@ export class AgentSessionManager {
     }
   }
 
-  private load(): void {
-    const own = this.deps.storageFile?.();
-    // First start with Workstreams: import the pre-Workstream file read-only (it is never written).
-    const legacy = own && !existsSync(own) ? this.deps.legacyStorageFile?.() : undefined;
-    const importing = Boolean(legacy && existsSync(legacy));
-    const file = importing ? legacy : own;
-    if (!file || !existsSync(file)) return;
-    let saved: SavedSession[] = [];
-    let savedModels: Record<string, unknown> | null = null;
-    try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
-        version?: number; sessions?: SavedSession[]; providerModels?: Record<string, unknown>;
-      };
-      if (parsed.version === 1 && Array.isArray(parsed.sessions)) saved = parsed.sessions;
-      if (parsed.version === 1 && parsed.providerModels && typeof parsed.providerModels === 'object' && !Array.isArray(parsed.providerModels)) {
-        savedModels = parsed.providerModels;
+  /** Open sessions from durable history; their turns stay in storage until a view asks for them. */
+  private loadHistory(rows: readonly TimelineSessionRow[]): void {
+    this.restoreModels(this.deps.modelCache?.initial ?? null);
+    for (const row of rows) {
+      const entry = row.payload as StoredSession | null;
+      if (!entry || entry.id !== row.id || !AGENT_SESSION_ID.test(row.id) || !entry.providerSessionId) {
+        // Never reached a provider thread, so there is nothing to resume: keep its history, closed.
+        this.journal!.session({
+          id: row.id, kind: 'direct', workstreamId: row.workstreamId, agentId: null, swarmId: row.swarmId, cliId: row.cliId,
+          providerThreadId: null, createdAt: row.createdAt, updatedAt: this.now(), closedAt: this.now(), payload: null,
+        });
+        continue;
       }
-    } catch (error) {
-      console.warn('[agent-sessions] ignoring unreadable saved sessions:', error);
+      const { brainPending, hasTurns, ...rest } = entry;
+      const session = this.track(this.restoreInfo(rest), undefined, row);
+      session.hasTurns = hasTurns ?? row.turnCount > 0;
+      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
+      session.timeline.setMeta({ alive: false, providerSessionId: entry.providerSessionId });
+      session.recorded = this.sessionRow(session).key;
     }
+  }
+
+  private restoreInfo(rest: SavedInfo): AgentSessionInfo {
+    // Ownership alone never grants Orchestrator privileges to a restored conversation.
+    const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' ? rest.sessionRole : 'standalone';
+    const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
+    // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
+    const provider = normalizeDriverId(rest.provider);
+    const capabilities = driverCapabilities(provider);
+    const supportedRole = role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role;
+    const handoff = rest.handoff && typeof rest.handoff.at === 'number'
+      ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
+      : null;
+    return {
+      ...rest, provider, capabilities, handoff, ...sessionPermission(provider, rest),
+      network: capabilities.network && rest.network === true,
+      swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
+      workstreamId: owner,
+      sessionRole: owner ? supportedRole : null,
+      status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
+    };
+  }
+
+  private restoreModels(savedModels: Record<string, unknown> | null): void {
     if (savedModels) {
       for (const [key, list] of Object.entries(savedModels)) {
         const provider = normalizeDriverId(key);
@@ -1898,72 +2366,97 @@ export class AgentSessionManager {
         if (valid.length > 0) this.providerModels.set(provider, valid);
       }
     }
-    for (const entry of saved) {
-      if (!entry?.id || !AGENT_SESSION_ID.test(entry.id) || !entry.providerSessionId || !entry.timeline) continue;
-      const { timeline, brainPending, ...rest } = entry;
-      const role = rest.sessionRole === 'orchestrator' || rest.sessionRole === 'member' || rest.sessionRole === 'standalone'
-        ? rest.sessionRole
-        // Files from the first W2a build marked only Orchestrators with a workstreamId.
-        : typeof rest.workstreamId === 'string' ? 'orchestrator' : null;
-      const owner = typeof rest.workstreamId === 'string' ? rest.workstreamId : this.ownerFor(undefined);
-      // Sessions saved before multiple drivers carry no provider (or a placeholder): they are Codex.
-      const provider = normalizeDriverId(rest.provider);
-      const capabilities = driverCapabilities(provider);
-      const handoff = rest.handoff && typeof rest.handoff.at === 'number'
-        ? { ptyId: typeof rest.handoff.ptyId === 'string' ? rest.handoff.ptyId : null, at: rest.handoff.at }
-        : null;
-      const session = this.track({
-        ...rest, provider, capabilities, handoff, ...sessionPermission(provider, rest),
-        network: capabilities.network && rest.network === true,
-        swarmId: capabilities.orchestration && typeof rest.swarmId === 'string' && role !== 'orchestrator' ? rest.swarmId : null,
-        workstreamId: owner,
-        sessionRole: owner ? (role === 'orchestrator' && !capabilities.orchestration ? 'standalone' : role ?? 'standalone') : null,
-        status: 'suspended', error: null, pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null,
-      }, timeline);
-      if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
-      session.timeline.setMeta({ alive: false });
+  }
+
+
+  /** The durable row of a session; `key` identifies its content apart from the update time. */
+  private sessionRow(session: Session, closedAt?: number): { record: TimelineSessionRecord; key: string } {
+    const { info, brainPending, hasTurns } = session;
+    const {
+      status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
+      capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
+      brainContext: _brainContext, storageError: _storageError, ...rest
+    } = info;
+    const payload: StoredSession = { ...rest, hasTurns, ...(brainPending ? { brainPending } : {}) };
+    const record: TimelineSessionRecord = {
+      id: info.id, kind: 'direct', workstreamId: info.workstreamId ?? null, agentId: null, swarmId: info.swarmId ?? null,
+      cliId: info.provider, providerThreadId: info.providerSessionId, createdAt: info.createdAt, updatedAt: this.now(),
+      ...(closedAt ? { closedAt } : {}), payload: { ...payload },
+    };
+    return { record, key: JSON.stringify([payload, closedAt ?? null]) };
+  }
+
+  private recordSession(session: Session, closedAt?: number): void {
+    if (!this.journal || (session.switching && !closedAt)) return;
+    const { record, key } = this.sessionRow(session, closedAt);
+    if (key === session.recorded) return;
+    session.recorded = key;
+    this.journal.session(record);
+  }
+
+  private claimAttachments(sessionId: string, turnKey: string, attachments: readonly AgentTurnAttachment[]): void {
+    const keyOf = this.deps.history?.attachmentKey;
+    if (!this.journal || !keyOf) return;
+    for (const attachment of attachments) {
+      if (attachment.type === 'skill') continue;
+      const path = keyOf(attachment.path);
+      if (path) this.journal.claim({ path, sessionId, turnKey, at: this.now() });
     }
   }
 
-  private serialize(): string {
-    // Workstream Orchestrators are resident: they are always kept, outside the cap on other sessions.
-    const saved = [...this.sessions.values()]
-      .filter((session) => session.info.providerSessionId)
-      .sort((a, b) => b.info.createdAt - a.info.createdAt);
-    const plain = saved.filter((session) => session.info.sessionRole !== 'orchestrator').slice(0, MAX_SAVED_SESSIONS);
-    const archives = new WeakMap<WorkerTimeline, WorkerTimelineSnapshot>();
-    const sessions: SavedSession[] = saved
-      .filter((session) => session.info.sessionRole === 'orchestrator' || plain.includes(session))
-      .map(({ info, timeline, brainPending }) => {
-        const {
-          status: _status, lastTurnStatus: _lastTurnStatus, error: _error, pendingQuestions: _questions, queued: _queued, queuePaused: _paused, goal: _goal,
-          capabilities: _capabilities, effectivePermission: _effective, autoReviewDenial: _denial, contextUsage: _contextUsage,
-          brainContext: _brainContext, ...rest
-        } = info;
-        const cached = this.archives.get(timeline);
-        const archive = cached?.seq === timeline.getHeader().seq ? cached : timeline.archive();
-        archives.set(timeline, archive);
-        return { ...rest, timeline: archive, ...(brainPending ? { brainPending } : {}) };
-      });
-    this.archives = archives;
-    return JSON.stringify({
-      version: 1,
-      sessions,
-      ...(this.providerModels.size > 0 ? { providerModels: Object.fromEntries(this.providerModels) } : {}),
-    });
+  /** Why a new durable step is refused right now (history writes keep failing), or null. */
+  private storageRefusal(): string | null {
+    const failure = this.journal?.failure;
+    return failure ? `会话记录暂时无法保存（${failure.message}），请处理后重试` : null;
   }
 
-  private sessionsChanged(): void {
-    if (!this.disposing) {
-      void this.writer?.write(() => this.serialize()).catch((error) => {
-        console.warn('[agent-sessions] failed to save sessions:', error);
-      });
+  private refuseWithoutStorage(): void {
+    const refusal = this.storageRefusal();
+    if (refusal) throw new Error(refusal);
+  }
+
+  private storageFailed(failure: TimelineJournalFailure): void {
+    // The shared journal blocks new durable writes across every direct conversation until recovery,
+    // so every open conversation shows the banner rather than refusing sends without explanation.
+    let changed = false;
+    for (const session of this.sessions.values()) {
+      if (session.info.status === 'closed') continue;
+      session.info.storageError = { code: failure.code, message: failure.message, at: failure.at };
+      changed = true;
     }
-    this.notifySessions();
+    if (changed) this.notifySessions();
   }
 
-  private notifySessions(): void {
-    const sessions = this.list();
-    for (const listener of this.sessionListeners) listener(sessions);
+  private storageRecovered(_ids: string[]): void {
+    if (this.journal?.failure) return;
+    let changed = false;
+    for (const session of this.sessions.values()) {
+      if (!session.info.storageError) continue;
+      session.info.storageError = null;
+      changed = true;
+    }
+    if (changed) this.notifySessions();
+  }
+
+  private sessionChanged(session: Session): void {
+    // Closing a session has already recorded closedAt. A late driver callback must
+    // never republish its open row.
+    if (this.journal && !this.disposing && this.sessions.get(session.info.id) === session) this.recordSession(session);
+    this.notifySessions(session);
+  }
+
+  private notifySessions(session?: Session, detailOnly = false): void {
+    const revision = ++this.revision;
+    if (this.changeListeners.size) {
+      const removed = session && !this.sessions.has(session.info.id) ? [session.info.id] : [];
+      // Shared storage failure/recovery affects the whole list.
+      const upsert = !session ? this.list() : removed.length ? [] : [structuredClone(session.info)];
+      const change = { revision, upsert, removed, ...(detailOnly ? { detailOnly: true } : {}) };
+      for (const listener of this.changeListeners) listener(change);
+    }
+    if (this.sessionListeners.size) {
+      const sessions = this.list();
+      for (const listener of this.sessionListeners) listener(sessions);
+    }
   }
 }

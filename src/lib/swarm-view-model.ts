@@ -8,6 +8,26 @@ import type {
 
 export const COORDINATOR = 'coordinator';
 
+// Mirrors memoryCandidates in electron/swarm/swarm-board.ts.
+/** The lasting facts a member's post offers under `Memory candidates:` (or 记忆候选), one per bullet. */
+export function memoryCandidates(text: string): string[] {
+  const lines = text.split(/\r?\n/)
+  const at = lines.findIndex(line => /^\s*(?:[-*#>]+\s*)?\**\s*(?:memory\s+candidates|记忆候选)\**\s*[:：]?/i.test(line))
+  if (at < 0) return []
+  const found: string[] = []
+  const keep = (raw: string) => {
+    const fact = raw.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').replace(/\s+/g, ' ').trim()
+    if (fact && !/^(?:none|n\/a|无|没有)[.。]?$/i.test(fact)) found.push(fact.slice(0, 500))
+  }
+  keep(lines[at]!.replace(/^.*?(?:memory\s+candidates|记忆候选)\**\s*[:：]?\**/i, ''))
+  for (const line of lines.slice(at + 1)) {
+    if (found.length >= 8) break
+    if (/^\s*(?:[-*•]|\d+[.)])\s+\S/.test(line)) keep(line)
+    else if (line.trim() !== '') break
+  }
+  return found
+}
+
 /** Stable hue per member name, so avatars, badges and graph nodes share one color. */
 export function memberHue(name: string): number {
   let hash = 2166136261;

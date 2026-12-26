@@ -9,7 +9,8 @@ const ended = new Set(['stopped', 'released', 'failed', 'rejected']);
 export function outgoingTask(service: CollaborationService, taskId: string): HubEntity | undefined {
   const deviceId = service.getStatus().deviceId;
   const task = service.getTask(taskId);
-  return deviceId && task?.sourceDeviceId === deviceId && typeof task.targetDeviceId === 'string' ? task : undefined;
+  return deviceId && task?.sourceDeviceId === deviceId && typeof task.targetDeviceId === 'string' &&
+    service.ownsDispatch?.(task) !== false ? task : undefined;
 }
 
 export function canStopOutgoingTask(task: HubEntity): boolean {

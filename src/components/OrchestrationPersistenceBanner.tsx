@@ -1,24 +1,39 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { workstreamClient } from '../lib/workstream-client';
 import { resolvePersistenceBanners } from '../lib/workstream-panel-model';
+import { exportDiagnosticsBundle } from '../lib/renderer-diagnostics';
+import type { PersistenceFatalState } from '../types';
+
+/** The storage worker failure reported by main, read once on mount and then pushed. */
+function usePersistenceFatal(): PersistenceFatalState | null {
+  const [state, setState] = useState<PersistenceFatalState | null>(null);
+  useEffect(() => {
+    const diagnostics = window.vibeMeet?.diagnostics;
+    if (!diagnostics) return undefined;
+    let live = true;
+    void diagnostics.persistenceState().then((current) => { if (live && current) setState(current); }, () => {});
+    const off = diagnostics.onPersistenceFatal((next) => { if (live) setState(next); });
+    return () => { live = false; off(); };
+  }, []);
+  return state;
+}
 
 /**
- * Persistence health banner. The v1 orchestration snapshot is read-only history now (W4b);
- * only Workstream session persistence still reports health.
+ * Persistence health banner for Workstream persistence and the Profile's SQLite storage worker.
  */
 export function OrchestrationPersistenceBanner() {
-  const workstreamState = useSyncExternalStore(
-    (listener) => workstreamClient.subscribe(listener),
-    () => workstreamClient.getSnapshot(),
-  );
+  const workstreamState = useSyncExternalStore(workstreamClient.subscribeIndex, workstreamClient.getSnapshot);
+  const storageFatal = usePersistenceFatal();
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
+  const [exporting, setExporting] = useState(false);
 
   const activeWsScope = workstreamState.snapshot?.activeWorkstreamId ?? 'global';
-  const bannerKey = (entry: { source: 'orchestration' | 'workstream'; status: string }) =>
+  const bannerKey = (entry: { source: 'orchestration' | 'workstream' | 'storage'; status: string }) =>
     entry.source === 'workstream' ? `${entry.source}:${activeWsScope}:${entry.status}` : `${entry.source}:${entry.status}`;
 
   const banners = resolvePersistenceBanners({
     workstream: workstreamState.snapshot?.persistenceHealth ?? null,
+    storage: storageFatal,
   }).filter((entry) => !(entry.dismissible && dismissed.has(bannerKey(entry))));
 
   if (banners.length === 0) return null;
@@ -29,6 +44,12 @@ export function OrchestrationPersistenceBanner() {
       next.add(key);
       return next;
     });
+  };
+
+  const exportBundle = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try { await exportDiagnosticsBundle(); } finally { setExporting(false); }
   };
 
   return (
@@ -43,6 +64,16 @@ export function OrchestrationPersistenceBanner() {
             title={entry.detail ?? undefined}
           >
             <span>{entry.message}</span>
+            {entry.source === 'storage' && (
+              <button
+                type="button"
+                className="orchestration-persistence-banner-action"
+                onClick={() => void exportBundle()}
+                disabled={exporting}
+              >
+                {exporting ? '正在导出…' : '导出诊断包'}
+              </button>
+            )}
             {entry.dismissible && (
               <button type="button" aria-label="关闭提示" onClick={() => dismiss(key)}>
                 ×

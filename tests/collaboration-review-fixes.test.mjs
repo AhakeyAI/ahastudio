@@ -1,3 +1,4 @@
+import { runtimeMesh, runtimeProfile } from './helpers/sqlite-runtime.mjs';
 import { uptime } from 'node:os';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, unlink, stat, realpath, rename, writeFile } from 'node:fs/promises';
@@ -50,14 +51,14 @@ test('device discovery checks the switch, the connection and each peer capabilit
 
 test('Swarm broadcasts remote changes once and counts an offered member as working', () => {
   const events = [];
-  const member = { id: 'member', name: 'worker', remoteTaskId: 'task', state: 'waiting' };
+  const member = { id: 'member', name: 'worker', remoteTaskId: 'task', remoteOrigin: 'source', remoteDeviceId: 'B', remoteAttemptId: 'attempt', state: 'waiting' };
   let status = { status: 'offered', text: null };
   const devices = { devices: [] };
   const session = { id: 'swarm', nextSeq: 1, budget: {} };
   const swarm = new SwarmService({
     store: { getSession: () => session, listSessions: () => [session],
       listMembers: () => [{ ...member, lastError: null, pendingWakeSeqs: [] }], isReadOnly: () => false },
-    remote: { status: () => status, listDevices: () => devices },
+    remote: { origin: () => 'source', attempt: () => 'attempt', status: () => status, listDevices: () => devices },
     onChanged: (...args) => events.push(args),
   });
   assert.equal(swarm.liveState(member), 'working');
@@ -601,7 +602,6 @@ test('failed result imports report a redacted reason and retry only on the bound
 test('each settlement of the same snapshot wakes only the coordinator once across reconnect and restart', async t => {
   const root = tmpDir(t);
   const repo = makeRepo(root);
-  const file = join(root, 'swarm.json');
   const oid = git(repo, 'rev-parse', 'HEAD');
   const draft = { tasks: { task: {
     id: 'task', projectId: 'project', requestId: 'origin-request', attemptId: 'attempt', sourceDeviceId: 'A',
@@ -620,8 +620,11 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   const secondRoot = join(root, '第二次 审查');
   await mkdir(firstRoot);
   await mkdir(secondRoot);
-  new CollaborationStorage(control).select(firstRoot);
-  const storage = new CollaborationStorage(control);
+  const db = await runtimeProfile(join(control, 'profile'));
+  const initial = await CollaborationStorage.openRegistry(control, db.appState);
+  initial.select(firstRoot);
+  await initial.flush();
+  const storage = await CollaborationStorage.openRegistry(control, db.appState);
   const sent = [];
   const dispatch = new RemoteSwarmDispatch({
     getStatus: () => ({ connected, deviceId: 'A' }),
@@ -641,14 +644,13 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
       scope: peerTaskScope('task', 'attempt'), payload: { command, taskId: 'task', attemptId: 'attempt', at: Date.now() } }), true);
   };
   const snapshot = { baseCommit: oid, snapshotOid: oid, branch: 'aha/remote/origin-request/' + oid.slice(0, 12) };
-  const remote = {
+  const remote = { origin: () => 'source', attempt: () => 'attempt',
     dispatch: async input => { placement = input; return 'task'; },
     status: id => dispatch.status(id),
     assertCanSupplement: id => dispatch.assertCanSupplement(id),
     operate: (...args) => dispatch.operate(...args),
   };
-  const store = new SwarmStore(() => file);
-  store.load();
+  const { mesh: store } = await runtimeMesh(t, root);
   const swarm = new SwarmService({ store, remote });
   const session = await swarm.createSwarm({ repoPath: repo, title: 'Fixture', objective: 'Confirm remote receipt' });
   const caller = { role: 'coordinator', swarmId: session.id, name: 'coordinator', memberId: null };
@@ -675,8 +677,7 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   await swarm.dispose();
   store.close();
 
-  const reopened = new SwarmStore(() => file);
-  reopened.load();
+  const { mesh: reopened } = await runtimeMesh(t, root);
   const restarted = new SwarmService({ store: reopened, remote });
   t.after(async () => { await restarted.dispose(); reopened.close(); });
   restarted.refreshRemoteMembers();
@@ -705,7 +706,8 @@ test('each settlement of the same snapshot wakes only the coordinator once acros
   git(repo, 'commit', '-qm', 'changed');
   const changed = git(repo, 'rev-parse', 'HEAD');
   storage.select(secondRoot);
-  dispatch.service.configuration.storage = new CollaborationStorage(control);
+  await storage.flush();
+  dispatch.service.configuration.storage = await CollaborationStorage.openRegistry(control, db.appState);
   const middle = { ...snapshot, snapshotOid: changed, branch: 'aha/remote/origin-request/' + changed.slice(0, 12) };
   draft.tasks.task.status = 'running';
   settle('settle-middle', 'snapshot-ready', 'Changed', middle);
@@ -1313,19 +1315,19 @@ test('revoking a queued offer retires its prompt and approval even after offline
 test('offline dispatch recovery uses only the persisted originating account, device and member', async t => {
   const { CollaborationState } = await import('../dist-electron/collaboration/state.js');
   const { CollaborationService } = await import('../dist-electron/collaboration/service.js');
-  const file = join(tmpDir(t), 'device.json');
-  const initial = new CollaborationState(file);
+  const db = await runtimeProfile(join(tmpDir(t), 'profile'));
+  const initial = new CollaborationState(db.appState);
   const task = { id: 'task', requestId: 'member', sourceDeviceId: 'A', targetDeviceId: 'B' };
-  await initial.updateDevice('owner', () => ({ deviceId: 'A', peerControl: { tasks: { task } } }));
+  await initial.updateDevice('owner', () => ({ deviceId: 'A', registrationRequestId: 'req', config: { acceptingTasks: false }, peerControl: { tasks: { task } } }));
   await initial.flush();
-  const state = new CollaborationState(file);
+  const state = new CollaborationState(db.appState);
   await state.load();
   const lookup = (key, connection, device = 'B') =>
     CollaborationService.prototype.findLocalDispatch.call({ state, key, connection }, 'member', device);
   assert.equal(lookup('owner', {}), task.id);
   assert.equal(lookup('other', {}), null);
   assert.equal(lookup('owner', undefined), null);
-  assert.equal(lookup('owner', {}, 'other'), undefined);
+  assert.equal(lookup('owner', {}, 'other'), null);
 });
 
 test('same repository identity in another clone requires confirmation before any transfer', async t => {

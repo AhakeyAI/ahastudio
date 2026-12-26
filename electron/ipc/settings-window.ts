@@ -3,10 +3,12 @@
 // ?view=settings query param, which makes main.tsx render SettingsWindow
 // instead of the full App. Background is opaque (solid color, no glass).
 
-import { ipcMain, BrowserWindow, app, shell, nativeTheme } from 'electron';
+import { BrowserWindow, app, shell, nativeTheme } from 'electron';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { themeBackgroundColor } from '../renderer-security.js';
+import { runtimeLog } from '../diagnostics/runtime-logger.js';
+import { createIpcGuard, type SenderPolicy } from './validators.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -19,10 +21,15 @@ export const getSettingsWindow = () => (
 );
 export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id ?? null;
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration' | 'updates';
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {
-  return value === 'appearance' || value === 'terminal' || value === 'voice-input' || value === 'cli-agents' || value === 'collaboration'
+  return value === 'appearance'
+    || value === 'terminal'
+    || value === 'voice-input'
+    || value === 'cli-agents'
+    || value === 'collaboration'
+    || value === 'updates'
     ? value
     : null;
 }
@@ -118,8 +125,12 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
     return { action: 'deny' };
   });
 
-  win.webContents.on('did-fail-load', (_e, code, desc) => {
-    console.error('[settings-window] load failed:', code, desc);
+  win.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    if (code === -3) return; // ERR_ABORTED: a newer navigation replaced this one.
+    runtimeLog.warn('settings-window', 'load failed', { code, description: desc, url, isMainFrame });
+  });
+  win.webContents.on('render-process-gone', (_e, details) => {
+    runtimeLog.error('settings-window', 'renderer process gone', { reason: details.reason, exitCode: details.exitCode });
   });
 
   if (dev) {
@@ -129,19 +140,26 @@ function createSettingsWindow(focus?: SettingsSection | null): BrowserWindow {
       console.error('[settings-window] loadURL error:', err);
     });
   } else {
-    const htmlPath = join(__dirname, '..', '..', 'dist', 'index.html');
-    const query: Record<string, string> = { view: 'settings' };
-    if (focus) query.focus = focus;
-    win.loadFile(htmlPath, { query }).catch((err) => {
-      console.error('[settings-window] loadFile error:', htmlPath, err);
+    // Same origin as the main window (app://bundle), so both windows share localStorage and its
+    // `storage` events: launch defaults and appearance stay in sync between them.
+    const query = new URLSearchParams({ view: 'settings' });
+    if (focus) query.set('focus', focus);
+    win.loadURL(`app://bundle/index.html?${query.toString()}`).catch((err) => {
+      console.error('[settings-window] loadURL error:', err);
     });
   }
 
   return win;
 }
 
-export function registerSettingsWindowIpc(): void {
-  ipcMain.handle('settings:open-window', (_e, payload?: { focus?: unknown }) => {
+export interface SettingsWindowIpcOptions {
+  /** Which senders may open or close the settings window; without it every sender is refused. */
+  authorize?: SenderPolicy;
+}
+
+export function registerSettingsWindowIpc(options: SettingsWindowIpcOptions = {}): void {
+  const ipc = createIpcGuard(options.authorize);
+  ipc.handle('settings:open-window', (_e, payload?: { focus?: unknown }) => {
     const focus = normalizeSettingsSection(payload?.focus);
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.focus();
@@ -154,7 +172,7 @@ export function registerSettingsWindowIpc(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('settings:close-window', () => {
+  ipc.handle('settings:close-window', () => {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.close();
     }

@@ -29,22 +29,30 @@ const CODE_WINDOW_SSR_FALLBACK = 40;
 
 const useAppearance = (): CodeHighlightAppearance => useAgentSession().appearance;
 
-export function CopyButton({ text, label = '复制', className = 'asv-copy' }: { text: string; label?: string; className?: string }) {
+export function CopyButton({ text, label = '复制', className = 'asv-copy' }: { text: string | (() => Promise<string>); label?: string; className?: string }) {
   const { onNotify } = useAgentSession();
   const [copied, setCopied] = useState(false);
+  const copying = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout>>();
   useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = () => {
-    const write = window.vibeMeet?.writeClipboardText?.(text) ?? navigator.clipboard?.writeText(text);
-    if (!write) {
+  const copy = async () => {
+    if (copying.current) return;
+    if (!window.vibeMeet?.writeClipboardText && !navigator.clipboard?.writeText) {
       onNotify?.('当前环境无法复制');
       return;
     }
-    void write.then(() => {
+    copying.current = true;
+    try {
+      const value = typeof text === 'string' ? text : await text();
+      await (window.vibeMeet?.writeClipboardText?.(value) ?? navigator.clipboard.writeText(value));
       setCopied(true);
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1400);
-    }, () => onNotify?.('复制失败'));
+    } catch {
+      onNotify?.('复制失败');
+    } finally {
+      copying.current = false;
+    }
   };
   return (
     <button

@@ -22,11 +22,11 @@ export interface AgentHookCliStatus {
 export interface AgentHookInstallerOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
-  /** Directory that receives the relay script. Defaults to ~/.ahastation/agent-hooks. */
+  /** Directory that receives the relay script. Defaults to ~/.ahastudio/agent-hooks. */
   relayDir?: string;
   /** Source of the relay script shipped with the app. */
   relaySourcePath?: string;
-  nodeCommand?: string;
+  nodeCommand?: string | (() => string);
 }
 
 const LABELS: Record<AgentHookCliId, string> = {
@@ -98,7 +98,9 @@ const GROK_DIRECT_EVENTS = [
 const GROK_TOOL_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'] as const;
 const GROK_ALL_EVENTS = [...GROK_DIRECT_EVENTS, ...GROK_TOOL_EVENTS] as const;
 
-const HOOK_NAME = 'ahastation-agent-status';
+const HOOK_NAME = 'ahastudio-agent-status';
+/** Name hooks were installed under before the AhaStudio rename. Grok names its hook file after it, so that file is cleaned up on its own. */
+const LEGACY_HOOK_NAME = 'ahastation-agent-status';
 
 function defaultRelaySource(): string {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -126,14 +128,15 @@ export class AgentHookInstaller {
   private readonly env: NodeJS.ProcessEnv;
   private readonly relayDir: string;
   private readonly relaySourcePath: string;
-  private readonly nodeCommand: string;
+  private readonly nodeCommand: () => string;
 
   constructor(opts: AgentHookInstallerOptions = {}) {
     this.home = opts.homeDir ?? homedir();
     this.env = opts.env ?? process.env;
-    this.relayDir = opts.relayDir ?? join(this.home, '.ahastation', 'agent-hooks');
+    this.relayDir = opts.relayDir ?? join(this.home, '.ahastudio', 'agent-hooks');
     this.relaySourcePath = opts.relaySourcePath ?? defaultRelaySource();
-    this.nodeCommand = opts.nodeCommand ?? 'node';
+    const nodeOpt = opts.nodeCommand;
+    this.nodeCommand = typeof nodeOpt === 'function' ? nodeOpt : () => nodeOpt ?? 'node';
   }
 
   get relayPath(): string {
@@ -158,23 +161,33 @@ export class AgentHookInstaller {
     return this.relayPath.replace(/\\/g, '/');
   }
 
+  private resolvedNode(): { raw: string; posix: string } {
+    const raw = (this.nodeCommand() || '').trim() || 'node';
+    return { raw, posix: raw.replace(/\\/g, '/') };
+  }
+
   commandFor(cliId: AgentHookCliId, eventName?: string): string {
     const suffix = eventName ? ` ${eventName}` : '';
     const relayArg = this.relayArgPath();
+    const node = this.resolvedNode();
+    const unsafe = /[\s"'&|<>()^;]/;
     if (cliId === 'antigravity') {
       // Antigravity tokenizes `hooks.json` command strings on whitespace without shell quote
       // stripping, so wrapping `relayArg` in `"` passes literal quotes to `node` on Windows.
-      if (!/[\s"'&|<>()^;]/.test(relayArg)) {
-        return `${this.nodeCommand} ${relayArg} antigravity${suffix}`;
+      if (!unsafe.test(relayArg) && !unsafe.test(node.posix)) {
+        return `${node.posix} ${relayArg} antigravity${suffix}`;
       }
       if (process.platform === 'win32') {
         const psLiteral = `'${this.relayPath.replace(/'/g, "''")}'`;
-        const psScript = `& '${this.nodeCommand.replace(/'/g, "''")}' ${psLiteral} antigravity${suffix}; exit $LASTEXITCODE # ${RELAY_FILE_NAME}`;
+        const psScript = `& '${node.raw.replace(/'/g, "''")}' ${psLiteral} antigravity${suffix}; exit $LASTEXITCODE # ${RELAY_FILE_NAME}`;
         const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
         return `powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}`;
       }
+      const quoteSh = (v: string) => (unsafe.test(v) ? `'${v.replace(/'/g, `'\\''`)}'` : v);
+      return `${quoteSh(node.posix)} ${quoteSh(relayArg)} antigravity${suffix}`;
     }
-    return `${this.nodeCommand} "${relayArg}" ${cliId}${suffix}`;
+    const nodeToken = unsafe.test(node.posix) ? `"${node.posix.replace(/"/g, '\\"')}"` : node.posix;
+    return `${nodeToken} "${relayArg}" ${cliId}${suffix}`;
   }
 
   private grokHomeDir(): string {
@@ -270,9 +283,11 @@ export class AgentHookInstaller {
     const configPath = this.configPath(cliId);
     if (cliId === 'codex') {
       this.uninstallCodex(configPath);
+    } else if (cliId === 'grok') {
+      if (existsSync(configPath)) this.uninstallGrok(configPath);
+      this.removeLegacyGrokHooks();
     } else if (existsSync(configPath)) {
       if (cliId === 'antigravity') this.uninstallAntigravity(configPath);
-      else if (cliId === 'grok') this.uninstallGrok(configPath);
       else this.uninstallJson(configPath);
     }
     return this.status(cliId);
@@ -397,9 +412,33 @@ export class AgentHookInstaller {
     writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`);
   }
 
-  // ---- Grok Build (~/.grok/hooks/ahastation-agent-status.json) ----
+  // ---- Grok Build (~/.grok/hooks/ahastudio-agent-status.json) ----
+
+  private legacyGrokConfigPath(): string {
+    return join(this.grokHomeDir(), 'hooks', `${LEGACY_HOOK_NAME}.json`);
+  }
+
+  private legacyGrokHasOurHooks(): boolean {
+    const legacyPath = this.legacyGrokConfigPath();
+    if (!existsSync(legacyPath)) return false;
+    try {
+      const settings = readJsonSettings(legacyPath);
+      const hooks = isRecord(settings.hooks) ? settings.hooks : {};
+      return Object.values(hooks).some((groups) => collectCommands(groups).some((c) => this.isOurCommand(c)));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Strips our hooks from the pre-rename Grok hook file, deleting it when nothing else is left. */
+  private removeLegacyGrokHooks(): void {
+    if (this.legacyGrokHasOurHooks()) this.uninstallGrok(this.legacyGrokConfigPath());
+  }
 
   private grokState(configPath: string): { state: AgentHookInstallState; detail?: string } {
+    if (this.legacyGrokHasOurHooks()) {
+      return { state: 'outdated', detail: '发现旧名称下的 hook 文件，重新安装即可清理' };
+    }
     if (!existsSync(configPath)) return { state: 'not-installed' };
     const settings = readJsonSettings(configPath);
     const hooks = isRecord(settings.hooks) ? settings.hooks : {};
@@ -462,6 +501,7 @@ export class AgentHookInstaller {
     const next = { ...settings, hooks };
     if (exists) backupOnce(configPath);
     writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`);
+    this.removeLegacyGrokHooks();
   }
 
   private uninstallGrok(configPath: string): void {
@@ -780,7 +820,7 @@ function stripOurHooks(hooks: Record<string, unknown>, isOurs: (command: unknown
 }
 
 function backupOnce(path: string): void {
-  const backup = `${path}.ahastation.bak`;
+  const backup = `${path}.ahastudio.bak`;
   if (!existsSync(backup)) copyFileSync(path, backup);
 }
 

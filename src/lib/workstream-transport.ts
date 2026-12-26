@@ -1,4 +1,7 @@
 import type {
+  AgentModelRole,
+  AgentModelSetting,
+  AgentPermissionState,
   AgentTurnAttachment,
   AskUserQueueItem,
   OrchestratorRolloverMode,
@@ -8,11 +11,16 @@ import type {
   WorkerTimelinePatch,
   WorkerTimelineSnapshot,
   Workstream,
+  WorkstreamAgentModelsView,
+  WorkstreamObjectiveAction,
+  WorkstreamObjectiveLimits,
+  WorkstreamObjectiveView,
   WorkstreamAgentView,
   WorkstreamApi,
   WorkstreamBoardEvent,
   WorkstreamDeleteResult,
   WorkstreamEvent,
+  WorkstreamAgentModelInput,
   WorkstreamHandoffInput,
   WorkstreamHandoffResult,
   WorkstreamRepoBinding,
@@ -21,38 +29,42 @@ import type {
   WorkstreamTaskStatus,
 } from '../types';
 
-export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string; disabled?: boolean };
+export type TransportResult<T> = ({ ok: true } & T) | { ok: false; error: string };
 
 /**
  * Everything the Workstream UI reads and does, independent of how it travels
- * (docs/workstreams-plan-a-architecture.md §6.3). The desktop build uses the `workstream:*` IPC;
+ * (docs/architecture.md). The desktop build uses the `workstream:*` IPC;
  * a remote client can supply the same contract. Every action runs as the person on the host side.
  */
 export interface WorkstreamTransport {
   // Reads and events
   snapshot(opts?: { workstreamId?: string }): Promise<TransportResult<{ snapshot: WorkstreamSnapshot }>>;
   onEvent(cb: (event: WorkstreamEvent) => void): () => void;
-  boardSince(opts: { workstreamId: string; since: number; limit: number; channel?: string }): Promise<TransportResult<{ headSeq: number; events: WorkstreamBoardEvent[] }>>;
+  boardSince(opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }): Promise<TransportResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>>;
+  askPage(opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }): Promise<TransportResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>>;
   agentTimeline(opts: { workstreamId: string; agentId: string }): Promise<TransportResult<{ timeline: WorkerTimelineSnapshot | null }>>;
   onAgentTimelinePatch(cb: (patch: WorkerTimelinePatch) => void): () => void;
 
   // Workstreams and repositories
   setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
-  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string }): Promise<TransportResult<{ workstream: Workstream }>>;
+  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }): Promise<TransportResult<{ workstream: Workstream }>>;
   renameWorkstream(input: { workstreamId: string; title: string }): Promise<TransportResult<{ workstream: Workstream }>>;
   /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
   archiveWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
   restoreWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
+  deletionBlockers(input: { workstreamId: string }): Promise<TransportResult<{ blockers: string[] }>>;
   /** Refused with `data.reason === 'dirty_worktrees'` unless `force`; dirty worktrees always stay on disk. */
   deleteWorkstream(input: { workstreamId: string; force?: boolean }): Promise<WorkstreamDeleteResult>;
   bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
   unbindRepo(input: { workstreamId: string; repoId: string }): Promise<TransportResult<{ removed: boolean }>>;
-  importLegacy(input: { directories: string[] }): Promise<TransportResult<{ workstreamId: string; imported: string[]; skipped: string[] }>>;
   ensureOrchestrator(input: { workstreamId: string }): Promise<TransportResult<{ sessionId: string }>>;
 
   // Conversation, tasks and decisions
   sendToAgent(input: { workstreamId: string; agentId: string; text: string; taskId?: string; attachments?: AgentTurnAttachment[]; steer?: boolean }): Promise<TransportResult<{ accepted: boolean }>>;
   interruptAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ interrupted: boolean }>>;
+  pauseAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ paused: boolean; interrupted: boolean; lastOutcomeUnknown?: boolean; agent: WorkstreamAgentView }>>;
+  resumeAgent(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ resumed: boolean; agent: WorkstreamAgentView }>>;
+  changeAgentModel(input: WorkstreamAgentModelInput): Promise<TransportResult<{ changed: boolean; agent: WorkstreamAgentView }>>;
   renameAgent(input: { workstreamId: string; agentId: string; title: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   handoffAgent(input: WorkstreamHandoffInput): Promise<TransportResult<WorkstreamHandoffResult>>;
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
@@ -60,6 +72,12 @@ export interface WorkstreamTransport {
   acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator(input: { workstreamId: string; mode: OrchestratorRolloverMode }): Promise<TransportResult<{ mode: OrchestratorRolloverMode; accepted: true }>>;
+  /** Models of the coordinator, task agents and Swarm members in this Workstream only. */
+  agentModels(input: { workstreamId: string }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  setAgentModel(input: { workstreamId: string; role: AgentModelRole; setting: AgentModelSetting | null }): Promise<TransportResult<{ agentModels: WorkstreamAgentModelsView }>>;
+  objective(input: { workstreamId: string }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
+  setObjective(input: { workstreamId: string; goal: string; criteria: string[]; limits: WorkstreamObjectiveLimits; resumeOnRestart: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
+  objectiveAction(input: { workstreamId: string; action: WorkstreamObjectiveAction; note?: string; stopAgents?: boolean }): Promise<TransportResult<{ objective: WorkstreamObjectiveView }>>;
   updateTaskStatus(input: { workstreamId: string; taskId: string; status: WorkstreamTaskStatus }): Promise<TransportResult<{ task: WorkstreamTask }>>;
   deleteTask(input: { workstreamId: string; taskId: string }): Promise<TransportResult<{ deleted: boolean }>>;
   archiveAgent(input: { workstreamId: string; agentId: string; keepWorkspace: boolean }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
@@ -74,7 +92,7 @@ export interface WorkstreamTransport {
   }>>;
   writeDoc(input: { workstreamId: string; path: string; text: string; expectedVersion?: number }): Promise<TransportResult<{ doc: SharedSpaceDocument }>>;
   addDocComment(input: { workstreamId: string; path: string; body: string; anchorText?: string; dispatch?: boolean }): Promise<TransportResult<{ comment: SharedDocComment }>>;
-  dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string }): Promise<TransportResult<{ dispatched: number }>>;
+  dispatchDocComment(input: { workstreamId: string; path: string; commentId?: string; commentIds?: string[] }): Promise<TransportResult<{ dispatched: number; commentIds: string[] }>>;
   resolveDocComment(input: { workstreamId: string; commentId: string }): Promise<TransportResult<{ comment: SharedDocComment }>>;
 
   // Nested Swarm
@@ -107,6 +125,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   snapshot: via('snapshot'),
   onEvent: (cb) => ipc()?.onEvent?.(cb) ?? (() => {}),
   boardSince: via('boardSince'),
+  askPage: via('askPage'),
   agentTimeline: via('agentTimeline'),
   onAgentTimelinePatch: (cb) => ipc()?.onAgentTimelinePatch?.(cb) ?? (() => {}),
   setActive: via('setActive'),
@@ -114,19 +133,27 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   renameWorkstream: via('renameWorkstream'),
   archiveWorkstream: via('archiveWorkstream'),
   restoreWorkstream: via('restoreWorkstream'),
+  deletionBlockers: via('deletionBlockers'),
   deleteWorkstream: via('deleteWorkstream') as WorkstreamTransport['deleteWorkstream'],
   bindRepo: via('bindRepo'),
   unbindRepo: via('unbindRepo'),
-  importLegacy: via('importLegacy'),
   ensureOrchestrator: via('ensureOrchestrator'),
   sendToAgent: via('sendToAgent'),
   interruptAgent: via('interruptAgent'),
+  pauseAgent: via('pauseAgent'),
+  resumeAgent: via('resumeAgent'),
+  changeAgentModel: via('changeAgentModel'),
   renameAgent: via('renameAgent'),
   handoffAgent: via('handoffAgent'),
   answerAskUser: via('answerAskUser'),
   respondAgentPermission: via('respondAgentPermission'),
   acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),
   rolloverOrchestrator: via('rolloverOrchestrator'),
+  agentModels: via('agentModels'),
+  setAgentModel: via('setAgentModel'),
+  objective: via('objective'),
+  setObjective: via('setObjective'),
+  objectiveAction: via('objectiveAction'),
   updateTaskStatus: via('updateTaskStatus'),
   deleteTask: via('deleteTask'),
   archiveAgent: via('archiveAgent'),

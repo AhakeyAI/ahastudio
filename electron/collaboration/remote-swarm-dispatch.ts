@@ -1,4 +1,6 @@
 import { localGit as runGitCommand } from './local-git.js';
+import { verifiedRemote, type RemoteBinding } from '../agent-runtime/writer-fence.js';
+import type { GitDeliverySource } from '../agent-runtime/git-delivery-tools.js';
 import { createHash } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
@@ -33,6 +35,7 @@ function reviewHandle(root: string, id: string, oid: string) {
 const importRetryDelays = [5_000, 15_000, 30_000];
 
 interface RemotePlacement {
+  origin?: string;
   memberId: string; deviceId: string; cwd: string; cli: string; name: string; brief: string;
   model: string | null; effort: string | null; permission: AgentPermissionState;
 }
@@ -48,7 +51,8 @@ export class RemoteSwarmDispatch {
     private readonly enabled: () => boolean, private readonly onResultChanged?: () => void,
     private readonly reviewInUse?: (path: string) => boolean,
     private readonly confirmShare?: (path: string, device: string) => Promise<boolean>,
-    private readonly networkGit = runNetworkGitCommand) {
+    private readonly networkGit = runNetworkGitCommand,
+    private readonly confirmMerge?: (repo: string, target: string, branch: string, oid: string) => Promise<boolean>) {
     this.stopTarget = service.setBundleResultTarget(async (peer, spec) => {
       const task = outgoingTask(service, spec.taskId ?? '');
       if (!task || task.targetDeviceId !== peer || task.attemptId !== spec.attemptId ||
@@ -160,6 +164,41 @@ export class RemoteSwarmDispatch {
     if (bundleError && bundleError.attempt === task.attemptId) return { status: 'failed', error: bundleError.error };
   }
 
+  gitSource(member: RemoteBinding, label: string): GitDeliverySource | null {
+    const { remoteTaskId: id, remoteAttemptId: attempt } = member;
+    if (!id || !attempt || member.remotePermissionRevoked || !verifiedRemote(this, member)) return null;
+    const entry = this.imports.get(id);
+    const task = outgoingTask(this.service, id);
+    if (!task || !Number.isSafeInteger(task.snapshotRound) || !task.snapshotReceiptId ||
+        typeof task.snapshotReceiptId !== 'string' || entry?.snapshot.attemptId !== attempt) return null;
+    const { resultBranch: branch, resultOid: oid, receiptKey, phase, round } = this.status(id);
+    if (!entry || !branch || !oid || !receiptKey || phase !== 'imported' || task.snapshotRound !== round - 1 ||
+        branch !== 'aha/remote-import/' + reviewHandle(entry.target.path, id, oid)) return null;
+    const current = () => {
+      try {
+        this.service.assertRemotePermission(member.id);
+        if (member.remotePermissionRevoked || !verifiedRemote(this, member) || entry !== this.imports.get(id)) return false;
+        const live = this.status(id);
+        return live.phase === 'imported' && live.receiptKey === receiptKey && live.round === round &&
+          outgoingTask(this.service, id)?.snapshotRound === round - 1 && live.resultOid === oid && live.resultBranch === branch;
+      } catch { return false; }
+    };
+    if (!current()) return null;
+    return {
+      agentId: member.id, label, branch, worktreePath: null,
+      remote: {
+        oid, current,
+        receipt: createHash('sha256').update(JSON.stringify([receiptKey, round, oid, entry.target.revision])).digest('hex'),
+        validate: async cwd => {
+          if (!sameProjectPath(cwd, entry.target.path) || !current()) throw new Error('远端成果与交付仓库或当前轮次不匹配。');
+          await this.resolveReview(id, attempt, oid);
+          if (!current()) throw new Error('当前轮成果已变化。');
+        },
+        approve: async target => current() && !!await this.confirmMerge?.(entry.target.path, target, branch, oid),
+      },
+    };
+  }
+
   async resolveReview(id: string, attempt: string, oid: string, file?: string) {
     const task = outgoingTask(this.service, id);
     const entry = this.imports.get(id);
@@ -199,6 +238,7 @@ export class RemoteSwarmDispatch {
   async dispatch(input: RemotePlacement): Promise<string> {
     if (!this.enabled()) throw new Error('请先在跨设备设置启用远端执行。');
     const session = this.service.getStatus();
+    if (input.origin !== undefined && input.origin !== this.origin()) throw new Error('原协作账号或设备已变化。');
     const assertCurrent = () => {
       this.service.assertRemotePermission?.(input.memberId);
       const next = this.service.getStatus();
@@ -309,8 +349,21 @@ export class RemoteSwarmDispatch {
     return command.value.id;
   }
 
-  findDispatch(memberId: string, device: string) {
-    return this.service.findLocalDispatch(memberId, device);
+  origin(): string {
+    return this.service.dispatchOrigin();
+  }
+
+  attempt(memberId: string, device: string, origin: string | undefined, id: string) {
+    if (!this.service.getStatus().connected || !origin || origin !== this.origin()) return;
+    const task = this.service.getTask(id);
+    if (task?.requestId === memberId && task.targetDeviceId === device &&
+        task.sourceDeviceId === this.service.getStatus().deviceId && typeof task.attemptId === 'string') return task.attemptId;
+  }
+
+  findDispatch(memberId: string, device: string, origin?: string) {
+    if (!this.service.getStatus().connected || !origin || origin !== this.origin()) return null;
+    const id = this.service.findLocalDispatch(memberId, device);
+    return id && !this.attempt(memberId, device, origin, id) ? null : id;
   }
 
   timeline(taskId: string) {
@@ -345,6 +398,9 @@ export class RemoteSwarmDispatch {
     const assistant = turn?.items.slice().reverse().find(item => item.kind === 'message' && item.role === 'assistant');
     return {
       exitConfirmed: task?.exitConfirmed === true, stopRequested: task?.stopRequested === true,
+      received: task?.receivedAt != null, releaseRequested: task?.releaseRequested === true,
+      undelivered: (!!task?.deliveryError && status !== 'released') ||
+        (status === 'stopped' && !!snapshot && !ready && !task?.releaseRequested),
       status,
       text: assistant?.kind === 'message' ? assistant.text.slice(-2000) : null,
       error, phase, round: 1 + (followups?.length ?? 0),
@@ -492,6 +548,7 @@ export class RemoteSwarmDispatch {
     await verifyResultAncestry(root, result.baseCommit, result.snapshotOid);
     const handle = reviewHandle(root, id, result.snapshotOid);
     const cwd = this.reviewPath(handle, true);
+    await this.service.configuration.storage?.flush();
     if (!this.service.configuration.storage) await mkdir(this.reviewRoot, { recursive: true });
     const branch = 'aha/remote-import/' + handle;
     const before = await runGitCommand(['rev-parse', '--verify', 'refs/heads/' + branch], { cwd: root, readOnly: true });

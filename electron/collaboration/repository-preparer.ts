@@ -143,7 +143,11 @@ export class RepositoryPreparer {
         return;
       }
       const path = await prepareRepositoryDirectory({
-        project, directory: claim => this.configuration.storage?.repositories(projectId, claim) ?? settings.directory,
+        project, directory: async claim => {
+          const path = this.configuration.storage?.repositories(projectId, claim) ?? settings.directory;
+          await this.configuration.storage?.flush();
+          return path;
+        },
         operationId, gitHubCli: this.github, clone: this.clone, signal, current,
         recordStage: stageDirectory => this.state.updateDevice(key, device => {
           current(device);

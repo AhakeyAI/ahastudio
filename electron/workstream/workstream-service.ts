@@ -1,15 +1,19 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, relative, resolve as resolvePath, sep } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
+import { describeAdmissionBlock, describeAdmissionForecast, type AgentAdmission } from '../agent-runtime/admission.js';
+import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
+import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, PRIORITY_FIELD, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
 import { WORKSTREAM_TOOL_DEFS } from './workstream-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { assertWorkerWorktreeClean } from '../orchestration/worker-worktree-placement.js';
-import type { WorkerTimelineChange, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
+import type { WorkerTimelineChange, WorkerTimelineMemoryNote, WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
-import { remoteExited, stopRemoteWriter } from '../agent-runtime/writer-fence.js';
+import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
+import { deliveryIncomplete, hasSettlementReceipt, newLifecycleReceipt, remoteExited, remoteSettled, stopRemoteWriter, verifiedRemote } from '../agent-runtime/writer-fence.js';
 import { workerAutonomyTier } from '../orchestration/agent-permissions.js';
 import { AskUserQueue } from './ask-user-queue.js';
 import {
@@ -20,19 +24,36 @@ import {
 import { SHARED_SPACE_MAX_DOC_BYTES, type SharedDocWriteResult, type SharedSpaceProvider } from './shared-space-provider.js';
 import {
   buildTaskAgentPreamble,
+  canServeAsOrchestrator,
+  placedWorkspace,
   resolveAgentPolicy,
+  resolveAgentTier,
+  workspacePending,
   WorkstreamAgentRunner,
   type AgentOutcomeMeasurement,
+  type AgentStallInfo,
   type PendingPermissionRequest,
   type WorkstreamDriverLauncher,
+  type PreparedWorktree,
   type WorktreeFactory,
+  type WorktreeFactoryInput,
 } from './workstream-agent-runner.js';
 import { assertWorkstreamCallWritable, workstreamToolsForCaller, type WorkstreamCaller, type WorkstreamCallerRole } from './workstream-permissions.js';
 import { ORCHESTRATOR_HANDLE, type WorkstreamStore } from './workstream-store.js';
 import { turnStartedMs, WorkstreamSwarmBridge, type ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 import { buildHandoffBrief, HANDOFF_REASON_MAX_CHARS, readHandoffGitSnapshot } from './workstream-handoff.js';
 import { paginateTranscript } from './workstream-transcript.js';
-import { WorkstreamRolloverController, type RolloverSessionPort, type WorkstreamRolloverOptions } from './workstream-rollover.js';
+import { extractMarkdownHeadings, findHeading, parseDocumentTarget } from './workstream-headings.js';
+import { captureAgentBaseline, WorkstreamGitDelivery, type WorkstreamGitConfigUpdate } from './workstream-git-delivery.js';
+import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/git-delivery-approvals.js';
+import type { DriverIsolationCapability } from '../agent-runtime/git-delivery-policy.js';
+import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
+import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
+import type { CodexModelOption } from '../orchestration/codex-catalog.js';
+import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
+import type { AgentControl, WorkstreamAgentModels } from './workstream-agent-models.js';
+import { WorkstreamObjectiveLoop, type ObjectiveAction, type ObjectiveInput, type ObjectiveView, type WorkstreamObjectives } from './workstream-objective.js';
+import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
 import {
   WorkstreamTaskStore,
   type ListTasksPageResult,
@@ -41,6 +62,7 @@ import {
 import {
   WorkstreamError,
   type AskUserAnswers,
+  type AskUserQueueItem,
   type SharedDocMime,
   type SharedSpaceDocument,
   type Workstream,
@@ -55,6 +77,7 @@ import {
   workstreamWakeResolver,
   type WakeDeliveryResult,
   type WakeFlushResult,
+  type WakePrepareResult,
   type WorkstreamWakeEvent,
 } from './workstream-wake-queue.js';
 
@@ -62,8 +85,6 @@ export type { ActiveTurnOrigin } from './workstream-swarm-bridge.js';
 
 export interface WorkstreamServiceDeps {
   brainPrompt?: import('../agent-runtime/brain-prompt.js').BrainPromptLoader;
-  /** Active distillation (Project Brain B): hints on task completion and in nested Swarm rules, never extra turns or wakes. */
-  brainDistill?: Pick<import('../agent-runtime/brain-prompt.js').BrainDistiller, 'taskDone' | 'taskInReview' | 'coordinatorFindings'>;
   store: WorkstreamStore;
   tasks?: WorkstreamTaskStore;
   space?: SharedSpaceProvider;
@@ -73,22 +94,39 @@ export interface WorkstreamServiceDeps {
   getActiveTurnOrigin?: (sessionId: string) => ActiveTurnOrigin | null;
   /** Starts one system turn on the Orchestrator conversation (W2a: `AgentSessionManager.wakeSession`). */
   deliverOrchestratorWake?: (input: { workstreamId: string; sessionId: string; prompt: string }) => Promise<WakeDeliveryResult>;
+  /**
+   * Resumes a stopped Orchestrator conversation before a wake is claimed (`AgentSessionManager.prepareWake`),
+   * outside the wake delivery timeout, so a slow cold start is retried instead of settled as unknown.
+   */
+  prepareOrchestratorWake?: (input: { workstreamId: string; sessionId: string; signal: AbortSignal }) => Promise<WakePrepareResult>;
   /** The Orchestrator conversation is mid-turn or the person just sent a message. */
   isOrchestratorBusy?: (workstreamId: string, sessionId: string) => boolean;
   launchDriver?: WorkstreamDriverLauncher;
+  /** Asynchronous, bounded launch preparation run before `launchDriver`. */
+  prepareLaunch?: (input: { cliId: string; cwd: string }) => Promise<void>;
   createWorktree?: WorktreeFactory;
   removeWorktree?: (agent: WorkstreamAgent, repoRootPath: string) => Promise<void>;
   availableClis?: () => readonly string[];
   remote?: SwarmServiceDeps['remote'];
+  /** The person's CLI / model / effort choices per role; without it the coordinator's values are used as given. */
+  agentModels?: WorkstreamAgentModels;
+  /** The person's objectives; without it a Workstream has none and is never pushed on. */
+  objectives?: WorkstreamObjectives;
+  /** How long everything must be quiet before an unfinished objective is pushed on (default 2 min; tests shorten it). */
+  objectiveQuietMs?: number;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
   onAgentTimelinePatch?: (change: WorkerTimelineChange) => void;
+  /** Models reported by a newly opened sub-agent driver, for populating provider model caches. */
+  onDriverModels?: (cliId: string, models: CodexModelOption[]) => void;
+  /** Durable sub-agent history (runtime.db); without it each timeline is saved to its own JSON file. */
+  timelineHistory?: DurableTimelines;
   /** Overrides the git-based outcome measurement (tests, remote hosts). */
   measureOutcome?: (agent: WorkstreamAgent) => Promise<AgentOutcomeMeasurement>;
-  /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for a single `SendMessage` body to the Orchestrator (default 4 KiB). */
   orchestratorMessageMaxBytes?: number;
-  /** Hard UTF-8 byte budget for one coalesced wake batch (default 16 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for one coalesced wake batch (default 16 KiB). */
   wakeBatchMaxBytes?: number;
-  /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB, §5.2.2). */
+  /** Hard UTF-8 byte budget for one MCP `SpaceDoc(read)` response (default 24 KiB). */
   spaceDocReadMaxBytes?: number;
   wakeWindowMs?: number;
   /**
@@ -96,15 +134,40 @@ export interface WorkstreamServiceDeps {
    * owns a private queue built from the wake options above.
    */
   wakeQueue?: SystemWakeQueue;
+  /** P4 outbox for sub-agent launches and turn dispatches (runtime.db). */
+  outbox?: OutboxPort;
+  /** The Orchestrator conversation's generation, recorded with each persisted wake delivery. */
+  orchestratorWakeGeneration?: (workstreamId: string, sessionId: string | null) => string | null;
+  drainTimelines?: (workstreamId: string) => Promise<void>;
+  cancelTimelineDetach?: (workstreamId: string) => void;
+  assertDeletable?: (workstreamId: string) => void;
+  closeOrchestrators?: (workstreamId: string) => Promise<void>;
   /** The Workstream plane of the app-wide token table (U2); a private table without one. */
   tokens?: TokenScope<CredentialRecord>;
   /** Delays between automatic retries when a wake batch overflow cannot be saved (default 2s, 4s, 8s). */
   wakeOverflowBackoffMs?: readonly number[];
+  /** Delays between automatic retries when the Orchestrator refused a wake batch (default 5s, 30s, 2min, 10min). */
+  wakeDeliveryBackoffMs?: readonly number[];
   dormancySweepMs?: number;
+  /** Turn admission (running caps, usage-limit cool-downs) shared with the Swarm service. */
+  admission?: AgentAdmission;
+  /** Changed-file bookkeeping shared with the Swarm service (overlap warnings). */
+  overlaps?: FileOverlapTracker;
+  /** How long a running sub-agent turn may stay silent before the Orchestrator is told (0: never). */
+  stallWarningMs?: () => number;
+  /** Host-side bounds on a sub-agent's `open` / `startTurn` (defaults 120s / 60s; tests shorten them). */
+  agentOpenTimeoutMs?: number;
+  agentStartTurnTimeoutMs?: number;
+  /** Delays between automatic retries of a sub-agent delivery the provider never took (default 5s, 30s, 2min). */
+  agentDeliveryRetryBackoffMs?: readonly number[];
   /** The Orchestrator conversations, for idle context maintenance (W3a); late-bound, null until wired. */
   orchestratorMaintenance?: () => RolloverSessionPort | null;
   /** Thresholds and cooldown of the automatic compact / rollover (tests). */
   rollover?: WorkstreamRolloverOptions;
+  /** Verified driver isolation for managed Git writes (default: nothing verified; ADR D7.1). */
+  gitIsolation?: (cliId: string, mode?: string | null) => Partial<DriverIsolationCapability> | null;
+  /** Person terminals open in a directory (cleanup keeps such worktrees). */
+  terminalsAt?: (path: string) => boolean;
   now?: () => number;
 }
 
@@ -119,15 +182,28 @@ export interface CredentialRecord {
 
 const MAX_INLINE_BINARY = 1024 * 1024;
 const MAX_UI_IMAGE_BINARY = 10 * 1024 * 1024;
-/** Default hard byte cap for a single `SendMessage` sent to the Orchestrator (§5.2.2: 4 KiB). */
+/** Default hard byte cap for a single `SendMessage` sent to the Orchestrator (4 KiB). */
 export const DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES = 4 * 1024;
-/** Read-only Shared File Space prefix where host-managed overflow payloads are stored (§5.2.2). */
+/** Read-only Shared File Space prefix where host-managed overflow payloads are stored. */
 export const SYSTEM_OVERFLOW_PREFIX = 'system/overflow/';
+
+/** File name of a wake overflow document: one per stable wake key, so retries never add documents. */
+export function wakeOverflowFileName(safeAgentId: string, key: string): string {
+  return `wake-${safeAgentId}-${createHash('sha256').update(key).digest('hex').slice(0, 24)}.md`;
+}
 const TASK_STATUSES: ReadonlySet<string> = new Set(['todo', 'in_progress', 'in_review', 'done', 'canceled']);
+const OPEN_TASK_STATUSES: ReadonlySet<WorkstreamTaskStatus> = new Set(['todo', 'in_progress', 'in_review']);
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
+
+/** What a new agent actually runs on, and which of the coordinator's values were not used. */
+function agentModelResult(agent: WorkstreamAgent, chosen: ResolvedAgentModel): Record<string, unknown> {
+  return { cliId: agent.cliId, model: agent.model, effort: agent.effort, ...(chosen.notes.length ? { modelNotes: chosen.notes } : {}) };
+}
+
+const fallbackMark = (chosen: ResolvedAgentModel): string => (chosen.limitedCli ? `，${chosen.limitedCli} 因额度切换到备用` : '');
 
 function excerpt(text: string, max = 120): string {
   const flat = text.replace(/\s+/g, ' ').trim();
@@ -148,6 +224,56 @@ function mimeFor(path: string, explicit: unknown, sourceFile?: string): SharedDo
   if (typeof explicit === 'string' && explicit) return explicit as SharedDocMime;
   return knownMime(path) ?? (sourceFile ? knownMime(sourceFile) : undefined) ?? 'text/plain';
 }
+
+/** Host-owned Shared File Space folder holding copies of SendMessage attachments (read-only to SpaceDoc). */
+export const SYSTEM_ATTACHMENTS_PREFIX = 'system/attachments/';
+export const SEND_MESSAGE_MAX_ATTACHMENTS = 8;
+export const SEND_MESSAGE_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const SEND_MESSAGE_MAX_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024;
+
+interface PreparedAttachment { name: string; mime: SharedDocMime; content: Buffer }
+interface SentAttachment { name: string; mime: SharedDocMime; sizeBytes: number; path: string; localPath?: string | null }
+
+function isUtf8Text(content: Buffer): boolean {
+  if (content.includes(0)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A Shared File Space segment for an attachment's base name, unique within one message. */
+function attachmentFileName(name: string, taken: Set<string>): string {
+  let safe = name.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/[. ]+$/, '').slice(0, 120) || 'attachment';
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(safe) || safe.startsWith('.')) safe = `_${safe}`;
+  const dot = safe.lastIndexOf('.');
+  const [stem, ext] = dot > 0 ? [safe.slice(0, dot), safe.slice(dot)] : [safe, ''];
+  let candidate = safe;
+  for (let n = 2; taken.has(candidate.toLowerCase()); n += 1) candidate = `${stem}-${n}${ext}`;
+  taken.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function attachmentBlock(sent: readonly SentAttachment[], forOrchestrator: boolean): string {
+  if (sent.length === 0) return '';
+  return [
+    '',
+    '',
+    `[attachments] ${sent.length} 个附件已复制到共享空间：`,
+    ...sent.map((a, i) => `${i + 1}. ${a.name}（${a.mime}，${a.sizeBytes} 字节）→ ${a.path}${a.localPath ? `；localPath: ${a.localPath}` : ''}`),
+    forOrchestrator
+      ? '用 SpaceDoc(action="read", path) 读取，或用自己的文件工具打开 localPath（只读副本，不要修改）。'
+      : '用 SpaceDoc(action="read", path) 读取附件。',
+  ].join('\n');
+}
+
+/** Board channel of RequestAttention records (kind `ask-user`). */
+export const ATTENTION_CHANNEL = 'attention';
+const ATTENTION_NOTE_MAX = 300;
+/** Shutdown waits this long for worktrees still being created. */
+const WORKSPACE_CLOSE_WAIT_MS = 20_000;
 
 /** Real-path containment; case-insensitive on Windows, where the filesystem is. */
 /** Whether `target` is `root` itself (unless `strict`) or below it; both must already be real paths. */
@@ -186,6 +312,22 @@ function spaceResult(result: SharedDocWriteResult): SharedSpaceDocument {
 }
 
 /** Public view of an agent: the one-time `ackToken` never leaves the host this way. */
+/** The host notice for one stall the runner reported (warning, or the louder 2x one); never a forced stop. */
+function describeStall(agent: WorkstreamAgent, ageMs: number, info?: AgentStallInfo): string {
+  const who = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}${info?.escalated ? '（升级：已超过提醒阈值 2 倍）' : ''}`;
+  const minutes = Math.max(1, Math.round(ageMs / 60_000));
+  switch (info?.phase) {
+    case 'delivering':
+      return `[stalled] ${who} 的消息投递（启动进程 / 开启回合）已持续 ${minutes} 分钟仍未完成，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+    case 'queued':
+      return `[stalled] ${who} 有 ${agent.pendingMessageCount} 条消息已排队 ${minutes} 分钟，但上次投递失败（${excerpt(agent.lastError ?? '未知原因', 300)}）且自动重试已用完，宿主不会再自己投递。再次 SendMessage 会连同排队消息一起重新投递；CLI 持续失败可 HandoffAgent 换一个。`;
+    case 'approval':
+      return `[waiting-approval] ${who} 已等待人审批 ${minutes} 分钟（进程保持，运行名额已让给其他 Agent），宿主不会代答也不会中断它。请在主对话里提醒人到权限面板处理，其余工作照常推进。`;
+    default:
+      return `[stalled] ${who} 的回合已 ${minutes} 分钟没有任何输出，宿主没有中断它。用 ReadAgentTranscript 看它停在哪；确实卡住再 InterruptAgent 或 HandoffAgent。`;
+  }
+}
+
 export function workstreamAgentView(agent: WorkstreamAgent, pendingPermissions: PendingPermissionRequest[] = []): Record<string, unknown> {
   const { outcomeInspection, ...rest } = agent;
   return {
@@ -196,7 +338,22 @@ export function workstreamAgentView(agent: WorkstreamAgent, pendingPermissions: 
 }
 
 /**
- * Workstream runtime facade (docs/workstreams-plan-a-architecture.md §5–§6): it composes the W1a
+ * What a sub-agent (task agent, listener) sees of its peers: coordination state only. Provider
+ * session ids, Git baselines / pending actions, boundary audits, permission requests and inspection
+ * tokens stay with the Orchestrator and the person.
+ */
+export function workstreamPeerAgentView(agent: WorkstreamAgent): Record<string, unknown> {
+  return {
+    id: agent.id, handle: agent.handle, title: agent.title, role: agent.role, status: agent.status, waitingOn: agent.waitingOn,
+    archived: agent.archived ?? null, cliId: agent.cliId, model: agent.model, readOnly: agent.readOnly, repoId: agent.repoId,
+    taskId: agent.taskId, branch: agent.branch, lastOutcomeUnknown: agent.lastOutcomeUnknown, turnCount: agent.turnCount,
+    pendingMessageCount: agent.pendingMessageCount, lastTurnText: agent.lastTurnText ? excerpt(agent.lastTurnText, 600) : null,
+    updatedAt: agent.updatedAt,
+  };
+}
+
+/**
+ * Workstream runtime facade (docs/architecture.md): it composes the SQLite-backed
  * stores with the unified wake queue, the sub-agent runner and the nested-Swarm bridge, owns the
  * in-memory MCP credentials, and enforces the host-side rules prompts cannot: the I4 crash gate
  * (`lastOutcomeUnknown` + one-time `ackToken`), person-turn chat confirmations, and task/agent ownership.
@@ -212,13 +369,27 @@ export class WorkstreamService {
   readonly runner: WorkstreamAgentRunner;
   readonly bridge: WorkstreamSwarmBridge;
   readonly rollover: WorkstreamRolloverController;
+  /** Null in environments without objectives (tests). */
+  readonly objectives: WorkstreamObjectiveLoop | null;
+  private readonly releaseObjectiveWakes: () => void;
+  private readonly releaseTaskWakes: () => void;
+  /** Agents whose in_review wake waits for the report of the same turn (agent id -> turn key). */
+  private readonly awaitingReport = new Map<string, string>();
+  /** D7.1 managed Git tools, person Git settings and restart reconciliation. */
+  readonly git: WorkstreamGitDelivery;
   private readonly ownsSpace: boolean;
   /** Credentials in the Workstream plane of the app-wide token table (U2). */
   private readonly credentials: TokenScope<CredentialRecord>;
   /** Token of each Workstream's Orchestrator and person adapter (stable for the process life). */
   private readonly orchestratorKeys = new Map<string, string>();
   private readonly userKeys = new Map<string, string>();
+  private readonly deleting = new Set<string>();
+  private readonly placing = new Set<string>();
+  isDeleting(id: string): boolean { return this.deleting.has(id); }
   private closed = false;
+
+  /** The person's model settings; absent in environments without them (tests). */
+  get agentModels(): WorkstreamServiceDeps['agentModels'] { return this.deps.agentModels; }
 
   constructor(private readonly deps: WorkstreamServiceDeps) {
     this.store = deps.store;
@@ -227,13 +398,15 @@ export class WorkstreamService {
     this.tasks = deps.tasks ?? new WorkstreamTaskStore(this.store, now);
     this.ownsSpace = !deps.space;
     this.space = deps.space ?? new LocalSharedSpaceProvider({
-      workstreamsRoot: () => this.store.rootDir(), assertWritable: (id) => this.store.assertWritable(id), now,
+      workstreamsRoot: () => join(this.store.rootDir(), 'shared-space'), assertWritable: (id) => this.store.assertWritable(id), now,
+      db: this.store.db, flush: () => this.store.flushDurable(), settleForRead: () => this.store.settleForRead(),
     });
     this.askUser = new AskUserQueue(this.store, now);
     this.ownsWakeQueue = !deps.wakeQueue;
     this.wakeQueue = deps.wakeQueue ?? new SystemWakeQueue({
       windowMs: deps.wakeWindowMs,
       overflowBackoffMs: deps.wakeOverflowBackoffMs,
+      deliveryBackoffMs: deps.wakeDeliveryBackoffMs,
       maxBatchBytes: deps.wakeBatchMaxBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES,
       maxEventBytes: deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES,
     });
@@ -244,40 +417,133 @@ export class WorkstreamService {
         if (!deps.deliverOrchestratorWake) return { status: 'not_accepted', reason: 'Orchestrator 会话尚未接线（W2a）。' };
         return deps.deliverOrchestratorWake({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), prompt });
       },
-      persistOverflow: ({ workstreamId, agentId, content }) => this.saveOverflowDocument(workstreamId, agentId, content),
+      ...(deps.prepareOrchestratorWake ? {
+        prepareWake: (workstreamId: string, signal: AbortSignal) =>
+          deps.prepareOrchestratorWake!({ workstreamId, sessionId: this.orchestratorSessionId(workstreamId), signal }),
+      } : {}),
+      persistOverflow: ({ workstreamId, agentId, content, key }) => this.saveOverflowDocument(workstreamId, agentId, content, key),
+      generation: (workstreamId) => deps.orchestratorWakeGeneration?.(workstreamId, this.orchestratorSessionId(workstreamId)) ?? null,
       onFlushed: (workstreamId, result) => this.onWakeFlushed(workstreamId, result),
     }));
+    this.store.onStandaloneOutcomeUnknown = (agent) => {
+      // While it is paused only the person can act on it, and they see it on the agent.
+      if (this.isPausedByPerson(agent)) return;
+      this.notifyOrchestrator(agent.workstreamId, {
+        priority: 'P1', kind: 'notice',
+        text: `[exited] @${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} 本轮结果未知（${excerpt(agent.lastError ?? '', 500)}）。宿主不会重发。${agent.archived === 'computer-deleted' ? '工作区已删除，请核查时间线。' : '先 InspectAgentOutcome 核对改动，再带 ackToken 续做。'}`,
+      });
+    };
     this.runner = new WorkstreamAgentRunner({
       brainPrompt: deps.brainPrompt,
+      ...(deps.outbox ? { outbox: deps.outbox } : {}),
       store: this.store,
       launchDriver: deps.launchDriver,
+      ...(deps.prepareLaunch ? { prepareLaunch: deps.prepareLaunch } : {}),
       createWorktree: deps.createWorktree,
       removeWorktree: deps.removeWorktree,
+      ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
       availableClis: deps.availableClis,
       dormancySweepMs: deps.dormancySweepMs,
+      ...(deps.admission ? { admission: deps.admission } : {}),
+      ...(deps.overlaps ? { overlaps: deps.overlaps } : {}),
+      ...(deps.stallWarningMs ? { stallWarningMs: deps.stallWarningMs } : {}),
+      ...(deps.agentOpenTimeoutMs !== undefined ? { openTimeoutMs: deps.agentOpenTimeoutMs } : {}),
+      ...(deps.agentStartTurnTimeoutMs !== undefined ? { startTurnTimeoutMs: deps.agentStartTurnTimeoutMs } : {}),
+      ...(deps.agentDeliveryRetryBackoffMs ? { deliveryRetryBackoffMs: deps.agentDeliveryRetryBackoffMs } : {}),
+      isPaused: (workstreamId, agentId) => Boolean(this.deps.agentModels?.control(workstreamId, agentId).paused),
+      turnPriority: (agent) => taskPriorityRank(agent.taskId ? this.tasks.readTask(agent.workstreamId, agent.taskId) : null),
+      onTurnStalled: (agent, idleMs, info) => this.hostNotice(agent, describeStall(agent, idleMs, info)),
+      onDeliveryTimeout: (agent, { phase, timeoutMs, exitConfirmed }) => {
+        if (this.closed || this.store.isWorkstreamReadOnly(agent.workstreamId)) return;
+        const who = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}`;
+        const outcome = phase === 'open' ? '消息仍在排队，可重新发送或稍后重试' : '本轮结果未知，宿主不会重发';
+        const fence = exitConfirmed ? '进程已停止并确认退出' : '进程退出尚未确认：写入栅栏与运行名额保持占用，请人在系统进程管理器中确认并结束残留进程';
+        // Board only: the Orchestrator is woken once by the delivery failure / unknown-outcome notice itself.
+        this.store.appendBoardEvent(agent.workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+          summary: `[stalled] ${who} 的 ${agent.cliId} ${phase} 超过 ${Math.round(timeoutMs / 1000)} 秒没有返回，宿主已按超时处理：${fence}；${outcome}。`,
+        });
+      },
+      onFileOverlap: (agent, overlaps) => this.hostNotice(agent, describeOverlap(`@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''}`, overlaps)),
       now,
       issueCredentials: (agent) => ({ url: deps.endpointUrl(), token: this.issueAgentCredentials(agent.workstreamId, agent.id).token }),
       revokeCredentials: (agentId) => this.revokeAgentCredentials(agentId),
       buildPreamble: (ws, agent, policy) =>
-        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id)),
+        buildTaskAgentPreamble(ws, agent, agent.taskId ? this.tasks.readTask(ws.id, agent.taskId) : null, policy, this.setupNotes(ws.id),
+          { inspectOnly: Boolean(this.deps.agentModels?.control(ws.id, agent.id).inspectOnly) }),
       onPermissionRequest: (request) => this.onPermissionRequest(request),
       onTimelinePatch: (change) => deps.onAgentTimelinePatch?.(change),
-      onDeliveryFailed: (agent, delivery) => this.notifyOrchestrator(agent.workstreamId, {
-        priority: 'P1', kind: 'notice',
-        text: delivery.status === 'unknown_acceptance'
-          ? `@${agent.handle} 的消息投递结果未知（${delivery.reason}）：宿主不会重发。先 InspectAgentOutcome 核对改动，再带 ackToken 续做。`
-          : `@${agent.handle} 的消息没有送达（${delivery.reason}），消息仍在排队。`,
-      }),
+      ...(deps.onDriverModels ? { onDriverModels: deps.onDriverModels } : {}),
+      ...(deps.timelineHistory ? { history: deps.timelineHistory } : {}),
+      onTurnEnded: (agent, result, reported, hostInterrupted) => {
+        // Its in_review wake waited for a report that did not come: it goes out now, with a failure notice if there is one.
+        if (this.awaitingReport.delete(agent.id)) this.wakeQueue.recheck(agent.workstreamId);
+        const interrupted = result.stopReason === 'interrupted' && !result.error;
+        const failed = !interrupted && (result.stopReason !== 'completed' || Boolean(result.error));
+        // Whoever asked the host to interrupt already knows; the person's interrupt sends its own note.
+        if (this.closed || (interrupted && hostInterrupted) || (!failed && !interrupted && (reported || agent.role === 'listener'))) return;
+        const status = interrupted ? '[interrupted] 本轮被中断（不是宿主发起的），没有收尾'
+          : failed ? `[failed] 本轮异常结束（${excerpt(result.error || result.stopReason, 500)}）` : '[silent] 本轮结束但没有汇报';
+        const tail = excerpt(agent.lastTurnText?.slice(-600) ?? '', 600);
+        const cooldown = failed ? this.runner.admission.cooldown(agent.cliId) : null;
+        const limited = cooldown
+          ? ` ${agent.cliId} 报告了用量限额，约 ${Math.max(1, Math.ceil((cooldown.until - now()) / 60_000))} 分钟内宿主不再给它开新回合；排队的消息届时自动继续，也可以 HandoffAgent 换到其他 CLI。`
+          : '';
+        const text = `@${agent.handle}${agent.taskId ? ' ' + agent.taskId : ''} ${status}。${tail ? '末尾输出：' + tail : ''}${limited}`;
+        this.store.appendBoardEvent(agent.workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: text,
+        });
+        this.notifyOrchestrator(agent.workstreamId, { priority: 'P1', kind: 'notice', text });
+      },
+      onDeliveryFailed: (agent, delivery, retry) => {
+        if (delivery.status !== 'not_accepted') return;
+        // Only the first failure and the spent backoff wake the Orchestrator; retries in between stay quiet.
+        if (retry && retry.attempt > 1 && retry.retryInMs !== null) return;
+        const next = !retry
+          ? '消息仍在排队，不会自动重试：再次 SendMessage 会连同排队消息一起重新投递。'
+          : retry.retryInMs !== null
+            ? `消息仍在排队，宿主将在 ${Math.max(1, Math.round(retry.retryInMs / 1000))} 秒后自动重试（不用重发）。`
+            : `已自动重试 ${retry.attempt - 1} 次仍未送达，宿主停止重试；消息仍在排队：再次 SendMessage 会连同排队消息一起重新投递，CLI 持续失败可 HandoffAgent 换一个。`;
+        this.notifyOrchestrator(agent.workstreamId, {
+          priority: 'P1', kind: 'notice', text: `@${agent.handle} 的消息没有送达（${delivery.reason}），${next}`,
+        });
+      },
     });
     this.rollover = new WorkstreamRolloverController({
       ...deps.rollover,
       store: this.store, tasks: this.tasks, askUser: this.askUser, space: this.space,
       sessions: () => deps.orchestratorMaintenance?.() ?? null,
+      objective: (workstreamId) => this.objectives?.promptLines(workstreamId, 200) ?? [],
       onSettledIdle: (workstreamId) => {
         if (!this.closed) this.wakeQueue.notifySessionIdle(workstreamId);
       },
     });
+    this.git = new WorkstreamGitDelivery({
+      remoteSource: deps.remote?.gitSource?.bind(deps.remote),
+      store: this.store,
+      resolveAgent: (workstreamId, ref) => this.resolveAgent(workstreamId, ref),
+      hasLiveWriter: (agent) => this.hasLiveWriter(agent),
+      isAgentActive: (agent) => agent.status !== 'idle' || this.runner.isRunning(agent.id) || this.runner.queuedMessages(agent.id) > 0,
+      isCurrentWriter: (agent) => this.runner.hasRuntime(agent.id) && !this.runner.lifecycleHold(agent.id),
+      ...(deps.gitIsolation ? { isolationFor: deps.gitIsolation } : {}),
+      launchModeFor: (agent) => {
+        const ws = this.store.getWorkstream(agent.workstreamId);
+        return ws ? resolveAgentTier(ws.autonomy, agent) : null;
+      },
+      ...(deps.terminalsAt ? { terminalsAt: deps.terminalsAt } : {}),
+      changed: (workstreamId, reason) => this.store.notifyChanged(workstreamId, reason),
+      notifyAgent: (workstreamId, agentId, text) => this.deliverGitApprovalNotice(workstreamId, agentId, text),
+      approvalsChanged: (workstreamId) => {
+        const swarm = this.bridge?.swarm;
+        const ws = this.store.getWorkstream(workstreamId);
+        if (!swarm || !ws) return;
+        for (const swarmId of this.ownedSwarmIds(ws)) swarm.changed(swarmId, 'swarm:git-approval');
+      },
+      now: () => new Date(now()).toISOString(),
+    });
     this.bridge = new WorkstreamSwarmBridge({
+      gitIssueSink: (workstreamId) => this.git.issueSink(workstreamId),
+      gitApprovals: () => this.git.approvals,
       store: this.store,
       tasks: this.tasks,
       wakeQueue: this.wakeQueue,
@@ -285,8 +551,42 @@ export class WorkstreamService {
       requirePersonTurnConfirmation: (sessionId, sinceIso, label) => this.requirePersonTurnConfirmation(sessionId, sinceIso, label),
       orchestratorSessionId: (workstreamId) => this.orchestratorSessionId(workstreamId),
       bindOrchestratorSwarm: (workstreamId, swarmId) => this.bindOrchestratorSwarm(workstreamId, swarmId),
-      brainFindings: () => this.deps.brainDistill?.coordinatorFindings ?? '',
     });
+    this.objectives = deps.objectives ? this.objectiveLoop(deps.objectives, now) : null;
+    // The next idle check composes a current one; a wake from before a restart may describe an older objective.
+    this.releaseObjectiveWakes = this.wakeQueue.addReviver((_key, event) => (WorkstreamObjectiveLoop.isObjectiveWake(event) ? null : undefined));
+    this.releaseTaskWakes = this.wakeQueue.addReviver((workstreamId, event) => {
+      // Remote receipt callbacks cannot be restored from text. Rebuild pending notices
+      // from the verified task and attempt in refreshRemoteAgents on reconnect.
+      if (event.dedupeKey?.startsWith('remote:')) return null;
+      const stale = this.taskWakeStale(workstreamId, event.dedupeKey);
+      return stale ? { ...event, stale } : undefined;
+    });
+  }
+
+  /** An agent as the Orchestrator and the person see it, with what the person decided about it. */
+  agentView(agent: WorkstreamAgent, pending: PendingPermissionRequest[] = []): Record<string, unknown> {
+    const view = workstreamAgentView(agent, pending);
+    if (agent.role !== 'task-agent' && agent.role !== 'listener') return view;
+    const control = this.deps.agentModels?.control(agent.workstreamId, agent.id) ?? {};
+    const effective = this.runner.effectiveModel(agent.id);
+    return {
+      ...view,
+      ...(control.paused ? { pausedByPerson: true } : {}),
+      ...(control.paused?.withObjective ? { pausedWithObjective: true } : {}),
+      ...(control.pinned ? { modelPinned: true } : {}),
+      ...(control.inspectOnly ? { inspectOnly: true } : {}),
+      ...(effective?.model ? { effectiveModel: effective.model } : {}),
+      ...(effective?.effort ? { effectiveEffort: effective.effort } : {}),
+    };
+  }
+
+  private pauseOf(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): AgentControl['paused'] {
+    return this.deps.agentModels?.control(agent.workstreamId, agent.id).paused;
+  }
+
+  private isPausedByPerson(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): boolean {
+    return Boolean(this.pauseOf(agent));
   }
 
   /** The person acting through the desktop UI: always `user`, never taken from renderer input. */
@@ -315,9 +615,23 @@ export class WorkstreamService {
   agentTimeline(agentId: string): WorkerTimelineSnapshot | null {
     for (const ws of this.store.listWorkstreams()) {
       const agent = this.store.getAgent(ws.id, agentId);
-      if (agent?.remoteTaskId) return this.deps.remote?.timeline(agent.remoteTaskId) ?? null;
+      if (agent?.remoteTaskId) return verifiedRemote(this.deps.remote, agent)?.timeline(agent.remoteTaskId) ?? null;
     }
     return this.runner.agentTimeline(agentId);
+  }
+
+  /** A standalone sub-agent's timeline with the newest page of its durable history loaded. */
+  loadedAgentTimeline(agent: Pick<WorkstreamAgent, 'workstreamId' | 'id'>): Promise<WorkerTimelineSnapshot | null> {
+    return this.runner.loadedAgentTimeline(agent.workstreamId, agent.id);
+  }
+
+  /** Hands buffered sub-agent output tails to durable history (before the host drains it on exit). */
+  async recoverSpace(): Promise<void> {
+    if (this.space instanceof LocalSharedSpaceProvider) await this.space.recover();
+  }
+
+  flushTimelineHistory(): void {
+    this.runner.flushHistory();
   }
 
   /** The Workstream's `setup-notes/*.md` for agent instructions ('' when none, or when they cannot be read). */
@@ -330,24 +644,57 @@ export class WorkstreamService {
     }
   }
 
+  // Peer history and the runtime are independent stores. Fence eviction on the runtime commit.
+  async canForgetRemoteTask(task: { requestId?: unknown; targetDeviceId?: unknown; id: string; attemptId?: unknown }, origin: string) {
+    if (this.store.isReadOnly() || typeof task.requestId !== 'string') return false;
+    for (const ws of this.store.listWorkstreams()) {
+      const agent = this.store.getAgent(ws.id, task.requestId);
+      if (!agent) continue;
+      if (agent.remoteOrigin !== origin || agent.remoteDeviceId !== task.targetDeviceId ||
+          agent.remoteTaskId !== task.id || agent.remoteAttemptId !== task.attemptId ||
+          !hasSettlementReceipt(agent)) return false;
+      try {
+        await this.store.flushWorkstreamDurable(ws.id);
+      } catch {
+        // Eviction is optional. A fenced runtime must not stall unrelated peer commands.
+        return false;
+      }
+      return !this.store.isWorkstreamReadOnly(ws.id);
+    }
+    // A Workstream already removed after release no longer needs an exit fence.
+    return true;
+  }
+
   refreshRemoteAgents(): void {
     if (!this.deps.remote) return;
     for (const ws of this.store.listWorkstreams()) {
       if (this.store.isWorkstreamReadOnly(ws.id)) continue;
-      for (const agent of this.store.listAgents(ws.id)) {
+      for (let agent of this.store.listAgents(ws.id, { includeArchived: true })) {
         if (agent.role === 'swarm-member') continue;
-        if (!agent.remoteTaskId && agent.remoteDeviceId && agent.lastError) {
-          const remoteTaskId = this.deps.remote.findDispatch?.(agent.id, agent.remoteDeviceId);
-          if (remoteTaskId) this.store.updateAgent(ws.id, agent.id, { remoteTaskId });
+        if (agent.remoteDeviceId && (!agent.remoteTaskId || !agent.remoteAttemptId)) {
+          const remoteTaskId = this.deps.remote.findDispatch?.(agent.id, agent.remoteDeviceId, agent.remoteOrigin);
+          if (remoteTaskId && (!agent.remoteTaskId || agent.remoteTaskId === remoteTaskId)) {
+            const remoteAttemptId = this.deps.remote.attempt(agent.id, agent.remoteDeviceId, agent.remoteOrigin, remoteTaskId);
+            if (!remoteAttemptId) continue;
+            agent = this.store.updateAgent(ws.id, agent.id, { remoteTaskId, remoteAttemptId,
+              ...(!agent.archived && { status: 'running', lastError: null }) });
+          }
         }
         if (!agent.remoteTaskId) continue;
+        // Execution is observed only through the account and attempt that accepted this request.
+        if (!verifiedRemote(this.deps.remote, agent)) continue;
         const state = this.deps.remote.status(agent.remoteTaskId);
-        if (agent.remotePermissionRevoked && state.status && !state.stopRequested && !remoteExited(this.deps.remote, agent.remoteTaskId)) {
+        const proof = newLifecycleReceipt(agent, state);
+        if (proof) this.store.updateAgent(ws.id, agent.id, {
+          remoteReceiptKeys: [...agent.remoteReceiptKeys ?? [], proof],
+        });
+        if (agent.archived) continue;
+        if (agent.remotePermissionRevoked && state.status && !state.stopRequested && !remoteExited(this.deps.remote, agent)) {
           void this.deps.remote.operate(agent.remoteTaskId, 'stop').catch(error => console.warn('[workstream] Remote stop failed', error));
         }
         if (!state.status || ws.status === 'archived' || agent.archived) continue;
         if (agent.remotePermissionRevoked) {
-          if (agent.status !== 'idle' && remoteExited(this.deps.remote, agent.remoteTaskId)) {
+          if (agent.status !== 'idle' && remoteExited(this.deps.remote, agent)) {
             this.store.updateAgent(ws.id, agent.id, { status: 'idle' });
           }
           continue;
@@ -363,7 +710,7 @@ export class WorkstreamService {
             stale: () => {
               const current = this.store.getAgent(ws.id, agent.id);
               return !current || !!current.archived || !!current.remotePermissionRevoked ||
-                current.remoteTaskId !== taskId || this.deps.remote?.status(taskId).receiptKey !== key ||
+                current.remoteTaskId !== taskId || verifiedRemote(this.deps.remote, current)?.status(taskId).receiptKey !== key ||
                 this.store.getWorkstream(ws.id)?.status === 'archived';
             },
             consume: () => {
@@ -407,6 +754,153 @@ export class WorkstreamService {
   private assertNotArchived(ws: Workstream): void {
     if (ws.status !== 'archived') return;
     throw new WorkstreamError('operation_rejected', `Workstream「${ws.title}」已归档；恢复后才能继续派发工作。`, { reason: 'workstream_archived' });
+  }
+
+  // Objective --------------------------------------------------------------------------------------
+
+  private objectiveLoop(objectives: WorkstreamObjectives, now: () => number): WorkstreamObjectiveLoop {
+    const { store } = this;
+    return new WorkstreamObjectiveLoop(objectives, {
+      now,
+      workstream: (id) => store.getWorkstream(id),
+      available: (id) => !this.closed && store.getWorkstream(id)?.status === 'active' && !store.isWorkstreamReadOnly(id) && !this.isDeleting(id),
+      setGoal: async (id, goal) => {
+        if (store.getWorkstream(id)?.goal !== goal) store.updateWorkstream(id, { goal });
+        await store.flushWorkstreamDurable(id);
+      },
+      agentTurns: (id) => store.listAgents(id, { includeArchived: true })
+        .reduce((sum, agent) => sum + (agent.role === 'orchestrator' ? 0 : agent.turnCount), 0),
+      waitingOn: (id) => this.objectiveWaitingOn(id),
+      stuckAgents: (id) => {
+        const stuck = this.objectiveWorkingAgents(id).map((agent) => ({ agent, minutes: this.runner.strandedMinutes(agent.id) }));
+        if (stuck.length === 0 || stuck.some(({ minutes }) => minutes === null)) return null;
+        return stuck.map(({ agent, minutes }) => `@${agent.handle} 有 ${this.runner.queuedMessages(agent.id)} 条消息已 ${minutes} 分钟送不出去${agent.lastError ? `（${agent.lastError.slice(0, 200)}）` : ''}`).join('；');
+      },
+      orchestratorReady: (id) => {
+        const sessionId = this.deps.orchestratorMaintenance?.()?.sessionFor(id);
+        return Boolean(sessionId) && !store.isWakeSuspended(id) && !this.rollover.inFlight(id)
+          && !(this.deps.isOrchestratorBusy?.(id, sessionId!) ?? false)
+          && !this.wakeQueue.isInFlight(id) && this.wakeQueue.pending(id).length === 0
+          && !this.runner.admission.cooldown(this.orchestratorCli(id));
+      },
+      orchestratorInterrupted: async (id) => {
+        const sessions = this.deps.orchestratorMaintenance?.();
+        const sessionId = sessions?.sessionFor(id);
+        const timeline = sessionId ? await sessions?.timeline?.(sessionId) : null;
+        return timeline?.turns.at(-1)?.status === 'interrupted';
+      },
+      progressSignature: async (id) => createHash('sha256').update(JSON.stringify([
+        this.tasks.listTasks(id).map((task) => [task.id, task.status]),
+        store.listAgents(id, { includeArchived: true }).filter((agent) => agent.role !== 'orchestrator').map((agent) => [agent.id, agent.turnCount]),
+        (await this.space.listDocs(id)).map((doc) => [doc.path, doc.version]),
+      ])).digest('hex'),
+      wake: (id, event) => this.notifyOrchestrator(id, event),
+      record: (id, from, summary) => {
+        store.appendBoardEvent(id, { kind: 'agent-message', from: from === 'orchestrator' ? ORCHESTRATOR_HANDLE : from, to: from === 'orchestrator' ? ['user'] : [ORCHESTRATOR_HANDLE], summary });
+      },
+      changed: (id) => store.notifyChanged(id, 'objective'),
+    }, this.deps.objectiveQuietMs);
+  }
+
+  /** What keeps an active objective from being pushed on: a decision of the person, or agents still at work. */
+  private objectiveWaitingOn(workstreamId: string): 'person' | 'agents' | null {
+    const ws = this.store.getWorkstream(workstreamId);
+    if (!ws) return null;
+    const agents = this.store.listAgents(workstreamId).filter((agent) => agent.role !== 'orchestrator');
+    const planPending = ws.swarmSessionIds.some((id) => {
+      const session = this.bridge.swarm?.store.getSession(id);
+      return session?.phase === 'scoping' && Boolean(session.plan) && !session.plan?.approvedAt;
+    });
+    if (this.askUser.listPending(workstreamId).length > 0 || agents.some((agent) => agent.waitingOn) || planPending
+      || this.git.approvals.list(workstreamId).length > 0 || this.store.getAgent(workstreamId, ws.orchestratorAgentId)?.lastOutcomeUnknown) return 'person';
+    if (this.objectiveWorkingAgents(workstreamId).length > 0) return 'agents';
+    // Everything else is quiet and unfinished work sits behind a pause: only the person can move it.
+    return agents.some((agent) => this.pauseOf(agent)?.interrupted || (this.isPausedByPerson(agent) && this.runner.queuedMessages(agent.id) > 0)) ? 'person' : null;
+  }
+
+  /** A sub-agent with an unknown outcome or paused by the person keeps its queue until someone acts, so it does not count. */
+  private objectiveWorkingAgents(workstreamId: string): WorkstreamAgent[] {
+    return this.store.listAgents(workstreamId).filter((agent) => agent.role !== 'orchestrator' && (this.runner.isRunning(agent.id)
+      || (!agent.lastOutcomeUnknown && !this.isPausedByPerson(agent) && (agent.status !== 'idle' || this.runner.queuedMessages(agent.id) > 0))));
+  }
+
+  private requireObjectives(workstreamId: string): WorkstreamObjectiveLoop {
+    if (!this.objectives) throw new WorkstreamError('operation_rejected', '当前环境不支持目标。');
+    this.requireWorkstream(workstreamId);
+    return this.objectives;
+  }
+
+  objectiveView(workstreamId: string): ObjectiveView {
+    return this.requireObjectives(workstreamId).view(workstreamId);
+  }
+
+  /** The person sets or edits the objective (IPC only). */
+  async setObjective(workstreamId: string, input: ObjectiveInput): Promise<void> {
+    const objectives = this.requireObjectives(workstreamId);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    await objectives.save(workstreamId, input);
+    await this.followObjective(workstreamId);
+  }
+
+  /**
+   * The person pauses, resumes, confirms, sends back or removes the objective (IPC only). `stopAgents`
+   * also pauses the sub-agents that are at work; they go on together with the objective.
+   */
+  async actOnObjective(workstreamId: string, action: ObjectiveAction, note?: string, opts: { stopAgents?: boolean } = {}): Promise<void> {
+    const objectives = this.requireObjectives(workstreamId);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    await objectives.act(workstreamId, action, note);
+    if (action === 'pause' && opts.stopAgents) await this.pauseWorkingAgents(workstreamId);
+    else await this.followObjective(workstreamId);
+  }
+
+  async reportObjective(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const objectives = this.requireObjectives(caller.workstreamId);
+    this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    const sessionId = caller.sessionId ?? this.orchestratorSessionId(caller.workstreamId);
+    const result = await objectives.report(caller.workstreamId, args, (since, action) => this.requirePersonTurnConfirmation(sessionId, new Date(since).toISOString(), action));
+    if (args.status === 'start') await this.followObjective(caller.workstreamId);
+    return result;
+  }
+
+  /** The idle check of every active objective; resolves to the Workstreams that were pushed on. */
+  async sweepObjectives(): Promise<string[]> {
+    return this.closed ? [] : await this.objectives?.sweep() ?? [];
+  }
+
+  /** New sub-agent work the Orchestrator starts outside the person's turns stops with the objective. */
+  private assertObjectiveAllowsDispatch(caller: WorkstreamCaller): void {
+    if (caller.role !== 'orchestrator' || !this.objectives) return;
+    const turn = this.activeTurn(caller.sessionId ?? this.orchestratorSessionId(caller.workstreamId));
+    this.objectives.assertMayDispatch(caller.workstreamId, turn?.origin === 'person');
+  }
+
+  private async pauseWorkingAgents(workstreamId: string): Promise<void> {
+    const agents = this.objectiveWorkingAgents(workstreamId).filter((agent) => (agent.role === 'task-agent' || agent.role === 'listener') && !this.isPausedByPerson(agent));
+    const results = await Promise.allSettled(agents.map((agent) => this.pauseOne(agent, true)));
+    const failed = results.flatMap((result, i) => (result.status === 'rejected'
+      ? [`@${agents[i]!.handle}（${result.reason instanceof Error ? result.reason.message : String(result.reason)}）`] : []));
+    if (failed.length) throw new WorkstreamError('operation_rejected', `目标已暂停，但这些子 Agent 没能停下：${failed.join('；')}`, { reason: 'agents_not_stopped' });
+  }
+
+  /** Sub-agents stopped with the objective go on with it; once it is over they wait for the person one by one. */
+  private async followObjective(workstreamId: string): Promise<void> {
+    const status = this.objectives?.objectives.get(workstreamId)?.status;
+    if (status === 'paused' || status === 'proposed') return;
+    const models = this.deps.agentModels;
+    for (const agentId of models?.pausedWithObjective(workstreamId) ?? []) {
+      const agent = this.store.getAgent(workstreamId, agentId);
+      try {
+        if (status === 'active' && agent && !agent.archived) await this.resumeOne(agent, true);
+        else await this.leavePausedForPerson(workstreamId, agentId);
+      } catch (error) {
+        // The objective itself went on; this agent stays paused where the person can see and resume it.
+        console.warn(`[workstream] could not resume @${agent?.handle ?? agentId} with the objective:`, error);
+        await this.leavePausedForPerson(workstreamId, agentId).catch((failed) => console.warn('[workstream] could not detach a pause from the objective:', failed));
+      }
+    }
   }
 
   // Credentials (256-bit, in memory only, never persisted) ----------------------------------------
@@ -526,13 +1020,78 @@ export class WorkstreamService {
 
   // Wakes ------------------------------------------------------------------------------------------
 
+  /** A host observation about a sub-agent: kept on the board and sent to the Orchestrator as one P1 wake. */
+  private hostNotice(agent: WorkstreamAgent, text: string): void {
+    if (this.closed || this.store.isWorkstreamReadOnly(agent.workstreamId)) return;
+    this.store.appendBoardEvent(agent.workstreamId, {
+      kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: excerpt(text, 8_000),
+    });
+    this.notifyOrchestrator(agent.workstreamId, { priority: 'P1', kind: 'notice', text });
+  }
+
   private notifyOrchestrator(workstreamId: string, event: WorkstreamWakeEvent): void {
     if (!this.closed) this.wakeQueue.enqueue(workstreamId, event);
   }
 
+  /**
+   * The outcome of a sub-agent's Git approval goes to the agent. When it cannot be queued (lifecycle
+   * hold, archived, paused integration) it is kept on the board and the Orchestrator is woken, so a
+   * commit OID or refusal is never only in a log.
+   */
+  private deliverGitApprovalNotice(workstreamId: string, agentId: string, text: string): void {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    // A message would revive an archived agent; its notice is only recorded.
+    if (agent?.archived) {
+      try {
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [agent.handle], ...(agent.taskId ? { taskId: agent.taskId } : {}),
+          summary: `@${agent.handle} 已归档，Git 审批通知仅记录：${excerpt(text, 600)}`,
+        });
+      } catch (error) {
+        console.warn('[workstream] could not record a Git approval notice:', error);
+      }
+      return;
+    }
+    let failure: unknown;
+    try {
+      this.runner.enqueueMessage(workstreamId, agentId, text);
+      return;
+    } catch (error) {
+      failure = error;
+    }
+    const handle = agent?.handle ?? agentId;
+    const why = failure instanceof Error ? failure.message : String(failure);
+    try {
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-outcome', from: 'host', to: [handle, ORCHESTRATOR_HANDLE], ...(agent?.taskId ? { taskId: agent.taskId } : {}),
+        summary: `未能送达 @${handle} 的 Git 审批结果（${why}）：${excerpt(text, 600)}`,
+      });
+    } catch (error) {
+      console.warn('[workstream] could not record an undelivered Git approval notice:', error);
+    }
+    this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[git approval] 未能送达 @${handle}（${why}）：${excerpt(text, 600)} 需要时请转告它。`,
+    });
+  }
+
   /** Makes a stuck wake overflow visible on the board: on the first failure and again when retries are exhausted. */
   private onWakeFlushed(workstreamId: string, result: WakeFlushResult): void {
-    if (this.closed || result.status !== 'not_accepted' || !('overflowRetry' in result) || !result.overflowRetry) return;
+    if (this.closed || result.status !== 'not_accepted') return;
+    if ('deliveryRetry' in result && result.deliveryRetry) {
+      // Retries in between stay quiet; only a spent backoff is recorded for the person.
+      if (result.deliveryRetry.retryInMs !== null) return;
+      try {
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+          summary: `有 ${result.events} 条唤醒更新多次无法送达 Orchestrator（${excerpt(result.reason ?? '', 300)}），已停止自动重试；内容保留在队列中，打开 Orchestrator 对话或发一条消息后会继续投递。`,
+        });
+      } catch (error) {
+        console.warn('[workstream] could not record the wake delivery failure:', error);
+      }
+      return;
+    }
+    if (!('overflowRetry' in result) || !result.overflowRetry) return;
     const { attempt, retryInMs } = result.overflowRetry;
     if (attempt > 1 && retryInMs !== null) return;
     try {
@@ -561,6 +1120,49 @@ export class WorkstreamService {
   /** The person compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   async rolloverOrchestrator(workstreamId: string, mode: 'compact' | 'rollover'): Promise<{ mode: 'compact' | 'rollover'; accepted: true }> {
     return this.rollover.runManual(workstreamId, mode);
+  }
+
+  /**
+   * The person changes one role's model setting for this Workstream only (null: inherit the global one).
+   * Task agents and Swarm members use it from the next spawn; the Orchestrator's model and effort from its
+   * next turn, and another CLI for it moves the conversation there first.
+   */
+  async setAgentModel(workstreamId: string, role: AgentModelRole, value: unknown): Promise<void> {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', '当前环境不支持模型设置。');
+    const ws = this.requireWorkstream(workstreamId);
+    this.store.assertWritable(ws.id);
+    this.assertNotArchived(ws);
+    if (value !== null) {
+      const setting = models.parse(role, value);
+      const { cliId } = setting;
+      if (cliId) {
+        if (role === 'coordinator' && !canServeAsOrchestrator(cliId)) throw new WorkstreamError('invalid_argument', `${cliId} 不能作为协调者。`);
+        const available = this.deps.availableClis?.();
+        const missing = available && [cliId, setting.fallback?.cliId].find((id) => id && !available.includes(id));
+        if (missing) throw new WorkstreamError('invalid_argument', `本机未安装或未启用 ${missing}，或它不能在 Workstream 中使用。`);
+      }
+      if (role === 'coordinator' && cliId) await this.moveOrchestrator(ws, { cliId, model: setting.model, effort: setting.effort });
+    }
+    await models.set(ws.id, role, value);
+    this.store.notifyChanged(ws.id, 'agent-models');
+  }
+
+  /** The CLI the Orchestrator runs on: its conversation's, or the recorded one before it has a conversation. */
+  orchestratorCli(workstreamId: string): string {
+    const ws = this.requireWorkstream(workstreamId);
+    const sessions = this.deps.orchestratorMaintenance?.();
+    const sessionId = sessions?.sessionFor(workstreamId);
+    return (sessionId ? sessions?.cli?.(sessionId) : null) ?? this.store.getAgent(ws.id, ws.orchestratorAgentId)?.cliId ?? 'codex';
+  }
+
+  private async moveOrchestrator(ws: Workstream, target: RolloverTarget): Promise<void> {
+    if (this.orchestratorCli(ws.id) === target.cliId) return;
+    if (this.deps.orchestratorMaintenance?.()?.sessionFor(ws.id)) await this.rollover.switchCli(ws.id, target);
+    this.store.updateAgent(ws.id, ws.orchestratorAgentId, target);
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'agent-message', from: 'user', to: [ORCHESTRATOR_HANDLE], summary: `人把协调者切换到 ${target.cliId}。`,
+    });
   }
 
   /**
@@ -616,10 +1218,28 @@ export class WorkstreamService {
     return agent;
   }
 
+  /** The CLI, model and effort of a new task agent: the person's choices, then the coordinator's. */
+  private chooseTaskModel(ws: Workstream, args: Record<string, unknown>, kind: TaskKind | null): ResolvedAgentModel {
+    const request = { cliId: str(args.cli), model: str(args.model), effort: str(args.effort) };
+    const fallback = args.remoteDeviceId ? 'codex' : this.deps.availableClis?.()[0] ?? 'codex';
+    const readOnly = args.readOnly === true || args.role === 'listener' || args.policyCap === 'read-only';
+    const refuse = (cliId: string): string | null => {
+      try {
+        this.runner.assertSubAgentCli(ws, { readOnly, ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}) }, cliId, !!args.remoteDeviceId);
+        return null;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    };
+    return this.deps.agentModels?.resolve(ws.id, taskModelRole(kind), request, fallback, refuse)
+      ?? { cliId: request.cliId ?? fallback, model: request.model ?? null, effort: request.effort ?? null, notes: [] };
+  }
+
   async spawnAgent(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
     this.assertNotArchived(ws);
+    this.assertObjectiveAllowsDispatch(caller);
     const handle = str(args.handle)?.replace(/^@/, '').toLowerCase();
     const brief = str(args.brief);
     if (!handle) throw new WorkstreamError('invalid_argument', 'SpawnAgent 需要 handle。');
@@ -634,56 +1254,55 @@ export class WorkstreamService {
     const remoteDeviceId = str(args.remoteDeviceId);
     if ('remoteDeviceId' in args && !remoteDeviceId) throw new WorkstreamError('invalid_argument', '远端设备 ID 无效。');
     if (remoteDeviceId && !this.deps.remote) throw new WorkstreamError('operation_rejected', '跨设备派发不可用。');
-    const cliId = str(args.cli) ?? this.deps.availableClis?.()[0] ?? 'codex';
+    // The host knows an integration agent itself; every other kind is the coordinator's to name.
+    const kind = args.integration === true ? 'integration' : this.deps.agentModels?.findKind(str(args.kind)) ?? null;
+    const kindName = kind ? this.deps.agentModels?.kindLabel(kind) ?? kind : null;
+    const chosen = this.chooseTaskModel(ws, args, kind);
+    const { cliId } = chosen;
+    if (remoteDeviceId && (args.integration === true || cliId !== 'codex')) {
+      throw new WorkstreamError('operation_rejected', '远端仅支持隔离的 Codex，不能执行本地整合任务。');
+    }
     if (args.policyCap !== undefined && !isWorkerPolicyCap(args.policyCap)) {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
-    const prepared = await this.runner.prepareAgent(ws, {
-      role, title: str(args.title) ?? handle, handle, cliId, model: str(args.model) ?? null, effort: str(args.effort) ?? null,
+    if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, chosen, taskId, args });
+    const plan = this.runner.planAgent(ws, {
+      role, title: str(args.title) ?? handle, handle, cliId, model: chosen.model, effort: chosen.effort,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),
       readOnly: args.readOnly === true || args.policyCap === 'read-only',
       ...(isWorkerPolicyCap(args.policyCap) ? { policyCap: args.policyCap } : {}),
       taskId,
-    }, remoteDeviceId !== undefined);
-    let agent: WorkstreamAgent | null = null;
-    try {
-      // The worktree took time: the task may have been closed, deleted or become read-only meanwhile.
-      if (task) this.requireAssignableTask(ws.id, task.id, '派发');
-      agent = this.store.insertAgent(ws.id, { ...prepared, remoteDeviceId });
-      if (task) {
+    }, !!remoteDeviceId);
+    const inspectNote = plan.inspectOnly
+      ? `${cliId} 不能强制只读，所以它改在自己的独立 worktree 里运行，并已要求它只检查、不改文件；那里只有已提交的代码，看不到主检出里未提交的改动。`
+      : null;
+    // The worktree is created in the background after the record is durable: no turn starts before it exists.
+    let agent = this.store.insertAgent(ws.id, remoteDeviceId
+      ? { ...plan.agent, remoteDeviceId, remoteOrigin: this.deps.remote?.origin() }
+      : plan.agent);
+    if (task) {
+      try {
         this.tasks.updateTask(ws.id, task.id, {
           assigneeAgentId: agent.id,
           addLinks: [{ kind: 'session', sessionId: agent.id, label: `@${agent.handle}` }],
           ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
         });
-      }
-    } catch (error) {
-      // Roll back what this spawn created: the agent record, then its fresh worktree (checked, never ignored).
-      const problems: string[] = [];
-      if (agent) {
+      } catch (error) {
         try {
           this.store.deleteAgent(ws.id, agent.id);
+          this.runner.releaseAgentTimeline(agent.id, { forget: true });
         } catch (rollback) {
-          problems.push(`未能删除 Agent 记录：${rollback instanceof Error ? rollback.message : String(rollback)}`);
+          const detail = rollback instanceof Error ? rollback.message : String(rollback);
+          throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected',
+            `${error instanceof Error ? error.message : String(error)}；回滚未完成：未能删除 Agent 记录：${detail}`, { reason: 'spawn_rollback_incomplete' });
         }
+        throw error;
       }
-      if (prepared.workspaceMode === 'worktree' && prepared.worktreePath) {
-        const orphan = { ...prepared, id: agent?.id ?? 'pending', workspaceMode: 'worktree', worktreePath: prepared.worktreePath, branch: prepared.branch ?? null,
-          ownsBranch: prepared.ownsBranch ?? false, baseCommit: prepared.baseCommit ?? null, repoId: prepared.repoId ?? null } as WorkstreamAgent;
-        try {
-          await this.runner.removeWorkspace(ws, orphan);
-        } catch (cleanup) {
-          problems.push(`未能清理刚创建的 worktree ${prepared.worktreePath}：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`);
-        }
-      }
-      if (problems.length === 0) throw error;
-      const message = `${error instanceof Error ? error.message : String(error)}；回滚未完成：${problems.join('；')}`;
-      throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected', message, { reason: 'spawn_rollback_incomplete' });
     }
     const policy = resolveAgentPolicy(ws.autonomy, agent);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
-      summary: `派发 @${agent.handle}（${agent.cliId}，${policy}${agent.worktreePath ? '，独立 worktree' : ''}）：${excerpt(brief, 400)}`,
+      summary: `派发 @${agent.handle}（${kindName ? `${kindName}，` : ''}${agent.cliId}${fallbackMark(chosen)}，${policy}${plan.worktree ? '，独立 worktree（后台创建中）' : ''}）：${inspectNote ? `[要求只读] ${inspectNote} ` : ''}${excerpt(brief, 400)}`,
       refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
     });
     if (agent.cliId === 'antigravity' && !agent.readOnly) {
@@ -693,39 +1312,257 @@ export class WorkstreamService {
       });
     }
     if (remoteDeviceId && this.deps.remote) {
-      const tier = workerAutonomyTier(this.requireWorkstream(ws.id).autonomy.memberCeiling, agent);
-      const remoteTaskId = await this.deps.remote.dispatch({ memberId: agent.id, deviceId: remoteDeviceId,
-        cwd: agent.cwd, cli: agent.cliId, name: agent.handle, model: agent.model, effort: agent.effort,
-        brief: [
-          `Workstream: ${ws.title}. Agent: @${agent.handle}.`,
-          task ? `Task ${task.id}: ${task.title}.` : '',
-          brief,
-          'Work inside the assigned worktree. Leave changes uncommitted and summarize the result for review.',
-          'Use host result delivery only. Never use SpaceDoc, connectors or external publishing, including on follow-ups.',
-        ].filter(Boolean).join('\n\n'),
-        permission: { permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
-          readOnly: tier === 'read-only' },
-      }).catch(error => {
-        this.store.updateAgent(ws.id, agent!.id, { status: 'idle', lastError: error instanceof Error ? error.message : String(error) });
-        throw error;
-      });
-      agent = this.store.updateAgent(ws.id, agent.id, { remoteTaskId, status: 'running' });
-      this.refreshRemoteAgents();
-      return { agentId: agent.id, handle: agent.handle, taskId: agent.taskId, remoteTaskId, status: agent.status, policy };
+      this.placing.add(agent.id);
+      try {
+        await this.store.flushWorkstreamDurable(ws.id);
+        const tier = workerAutonomyTier(this.requireWorkstream(ws.id).autonomy.memberCeiling, agent);
+        const remoteTaskId = await this.deps.remote.dispatch({ memberId: agent.id, deviceId: remoteDeviceId, origin: agent.remoteOrigin,
+          cwd: agent.cwd, cli: agent.cliId, name: agent.handle, model: agent.model, effort: agent.effort,
+          brief: [
+            `Workstream: ${ws.title}. Agent: @${agent.handle}.`,
+            task ? `Task ${task.id}: ${task.title}.` : '',
+            brief,
+            'Work inside the assigned worktree. Leave changes uncommitted and summarize the result for review.',
+            'Use host result delivery only. Never use SpaceDoc, connectors or external publishing, including on follow-ups.',
+          ].filter(Boolean).join('\n\n'),
+          permission: { permissionMode: tier === 'autonomous' ? 'auto' : tier === 'accept-edits' ? 'accept-edits' : 'ask',
+            readOnly: tier === 'read-only' },
+        }).catch(async error => {
+          this.store.updateAgent(ws.id, agent.id, { status: 'idle', lastError: error instanceof Error ? error.message : String(error) });
+          await this.store.flushWorkstreamDurable(ws.id);
+          throw error;
+        });
+        const remoteAttemptId = this.deps.remote.attempt(agent.id, remoteDeviceId, agent.remoteOrigin, remoteTaskId);
+        agent = this.store.updateAgent(ws.id, agent.id, { remoteTaskId, remoteAttemptId, status: 'running' });
+        await this.store.flushWorkstreamDurable(ws.id);
+        this.refreshRemoteAgents();
+        return { agentId: agent.id, handle: agent.handle, taskId: agent.taskId, remoteTaskId, status: agent.status, policy };
+      } finally {
+        this.placing.delete(agent.id);
+      }
     }
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, brief);
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, plan.inspectOnly
+      ? `[host] This is a read-only assignment: inspect and report, do not edit files. You work in your own worktree of the committed code; uncommitted changes in the main checkout are not visible there, so say so if they matter.\n\n${brief}`
+      : brief);
+    await this.store.flushWorkstreamDurable(ws.id);
+    if (plan.inspectOnly) {
+      await this.deps.agentModels?.setControl(ws.id, agent.id, { inspectOnly: true })
+        .catch((error: unknown) => console.warn('[workstream] the read-only request of a new agent was not stored:', error));
+    }
+    if (kind) {
+      await this.deps.agentModels?.noteKind(ws.id, agent.id, kind)
+        .catch((error: unknown) => console.warn('[workstream] the kind of a new agent was not stored:', error));
+    }
+    if (plan.worktree) this.prepareWorkspace(ws.id, agent.id, plan.worktree);
+    const queue = this.queueNotice(ws.id, agent.id);
     return {
-      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, cliId: agent.cliId, policy,
-      readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, cwd: agent.cwd, worktreePath: agent.worktreePath, taskId: agent.taskId,
-      note: '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+      agentId: agent.id, handle: agent.handle, role: agent.role, kind: (isCustomTaskKindId(kind) ? kindName : kind) ?? 'other', status: queued.status, ...agentModelResult(agent, chosen), policy,
+      readOnly: agent.readOnly, workspaceMode: agent.workspaceMode, taskId: agent.taskId,
+      ...(plan.worktree ? { workspace: 'preparing' } : { cwd: agent.cwd, worktreePath: agent.worktreePath }),
+      ...(plan.inspectOnly ? { inspectOnly: true } : {}),
+      ...queue.fields,
+      note: [
+        ...(inspectNote ? [inspectNote] : []),
+        plan.worktree
+          ? `已派发并立即返回；它的独立 worktree 正在后台创建，建好后${queue.fields.queuedFor ? '排队等空位' : '自动开始'}。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。`
+          : '已派发并立即返回；它完成、被阻塞或产出依赖物时会回报你。',
+        ...queue.notes,
+      ].join(''),
     };
+  }
+
+  /** Why a freshly dispatched agent will not start yet, for the tool result; empty when it can. */
+  private queueNotice(workstreamId: string, agentId: string): { fields: { queuedFor?: string }; notes: string[] } {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    const forecast = agent ? this.runner.queueForecast(agent) : null;
+    if (!agent || !forecast) return { fields: {}, notes: [] };
+    return {
+      fields: { queuedFor: describeAdmissionForecast(forecast, agent.cliId, this.deps.now?.() ?? Date.now()) },
+      notes: ['它现在要排队（原因见 queuedFor），轮到时宿主会自动开始：不要重发或改派，告诉人它在排队和原因即可。'],
+    };
+  }
+
+  /**
+   * Creates a spawned agent's own worktree in the background, then records it (path, branch, baseline)
+   * and lets its queued brief start. A failure undoes the spawn as `computer-deleted` (handle reusable)
+   * and tells the Orchestrator. A worktree that could not be recorded is removed again.
+   */
+  private prepareWorkspace(workstreamId: string, agentId: string, input: WorktreeFactoryInput): void {
+    this.runner.trackWorkspacePreparation(agentId, (async () => {
+      let placed: PreparedWorktree;
+      try {
+        placed = await this.runner.createAgentWorktree(input);
+      } catch (error) {
+        await this.workspaceFailed(workstreamId, agentId, error);
+        return;
+      }
+      const baseline = await captureAgentBaseline(placed.worktreePath);
+      let recorded = false;
+      try {
+        const agent = this.store.getAgent(workstreamId, agentId);
+        if (!agent || agent.archived || !workspacePending(agent)) throw new WorkstreamError('operation_rejected', 'Agent 已不存在或已归档。');
+        this.store.updateAgent(workstreamId, agentId, { ...placedWorkspace(placed), gitBaseline: baseline });
+        recorded = true;
+        await this.store.flushWorkstreamDurable(workstreamId);
+      } catch (error) {
+        if (recorded) throw error;
+        const ws = this.store.getWorkstream(workstreamId);
+        const repoId = ws?.repos.find((r) => r.rootPath === input.repoRootPath)?.repoId ?? null;
+        const orphan = { ...this.store.getAgent(workstreamId, agentId), id: agentId, ...placedWorkspace(placed), repoId, integrationId: null, gitBaseline: baseline } as WorkstreamAgent;
+        const cleanup = ws ? await this.runner.removeWorkspace(ws, orphan).then(() => null, (e: unknown) => e) : new Error('Workstream 已不存在');
+        await this.workspaceFailed(workstreamId, agentId, cleanup
+          ? new Error(`${error instanceof Error ? error.message : String(error)}；刚创建的 worktree ${placed.worktreePath} 未能清理：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`)
+          : error);
+      }
+    })());
+  }
+
+  /** The spawn could not get its worktree: drop the queued brief, retire the agent, tell the Orchestrator. */
+  private async workspaceFailed(workstreamId: string, agentId: string, error: unknown): Promise<void> {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    if (!agent || agent.archived || this.store.isWorkstreamReadOnly(workstreamId)) return;
+    const reason = excerpt(error instanceof Error ? error.message : String(error), 600);
+    this.runner.dropQueue(workstreamId, agentId);
+    this.revokeAgentCredentials(agentId);
+    this.store.updateAgent(workstreamId, agentId, { lastError: `独立 worktree 创建失败：${reason}` });
+    this.store.archiveAgent(workstreamId, agentId, { keepWorkspace: false, force: true });
+    this.runner.releaseAgentTimeline(agentId, { forget: true });
+    const text = `[spawn-failed] @${agent.handle} 的独立 worktree 创建失败：${reason}。它没有开始运行，已撤销（@${agent.handle} 可以重用）；需要时请重新 SpawnAgent${agent.taskId ? `（taskId=${agent.taskId}）` : ''}。`;
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: agent.taskId, summary: text,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.notifyOrchestrator(workstreamId, { priority: 'P1', kind: 'notice', text });
+    await this.store.flushWorkstreamDurable(workstreamId);
+  }
+
+  /**
+   * Startup: agents recorded before their worktree existed (the app quit or crashed meanwhile) get it
+   * now; one whose repository is no longer bound fails like a spawn would.
+   */
+  resumeWorkspacePreparation(): number {
+    let resumed = 0;
+    for (const ws of this.store.listWorkstreams()) {
+      if (this.store.isWorkstreamReadOnly(ws.id)) continue;
+      for (const agent of this.store.listAgents(ws.id)) {
+        if (!workspacePending(agent) || this.runner.workspacePreparation(agent.id)) continue;
+        const repo = ws.repos.find((r) => r.repoId === agent.repoId);
+        resumed += 1;
+        if (!repo) {
+          this.runner.trackWorkspacePreparation(agent.id, this.workspaceFailed(ws.id, agent.id, new Error('仓库已解绑')));
+          continue;
+        }
+        this.prepareWorkspace(ws.id, agent.id, { repoRootPath: repo.rootPath, handle: agent.handle, taskId: agent.taskId });
+      }
+    }
+    return resumed;
+  }
+
+  /**
+   * A temporary integration agent (ADR D7.1): a writable task agent whose directory is the
+   * Orchestrator's integration worktree. It resolves a conflicted merge under the usual worktree
+   * boundary (host-owned Git subcommands stay blocked), never commits or pushes, and must be archived
+   * (OS exit confirmed) before GitMerge continue / abort / finalize. One at a time per integration.
+   */
+  private async spawnIntegrationAgent(
+    caller: WorkstreamCaller, ws: Workstream,
+    input: { handle: string; brief: string; chosen: ResolvedAgentModel; taskId: string | null; args: Record<string, unknown> },
+  ): Promise<Record<string, unknown>> {
+    if (caller.role !== 'orchestrator') throw new WorkstreamError('permission_denied', '只有 Orchestrator 能派发临时整合 Agent。', { reason: 'permission_denied' });
+    const record = ws.gitIntegration;
+    if (!record?.worktreePath) throw new WorkstreamError('operation_rejected', '还没有整合工作树：先 GitMerge(action="prepare")。', { reason: 'no_integration' });
+    if (record.paused || record.takenOverByPerson) throw new WorkstreamError('operation_rejected', '整合已暂停或被人接管，不能派发整合 Agent。', { reason: 'integration_paused' });
+    if (this.git.integrationWritersLive(ws.id, record.id) || this.store.listAgents(ws.id).some((a) => a.integrationId === record.id)) {
+      throw new WorkstreamError('operation_rejected', '这个整合已有一个临时整合 Agent；先归档它再派发新的。', { reason: 'integration_writer_exists' });
+    }
+    if (input.args.readOnly === true || input.args.role === 'listener') throw new WorkstreamError('invalid_argument', '临时整合 Agent 必须可写。');
+    const repo = ws.repos.find((r) => r.rootPath === record.repoRootPath) ?? ws.repos.find((r) => r.repoId === ws.primaryRepoId);
+    this.runner.assertSubAgentCli(ws, { readOnly: false, ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}) }, input.chosen.cliId);
+    let agent = this.store.insertAgent(ws.id, {
+      role: 'task-agent', title: str(input.args.title) ?? `整合 ${record.integrationBranch}`, handle: input.handle, cliId: input.chosen.cliId,
+      model: input.chosen.model, effort: input.chosen.effort, readOnly: false, repoId: repo?.repoId ?? null,
+      taskId: input.taskId, cwd: record.worktreePath, workspaceMode: 'worktree', worktreePath: record.worktreePath,
+      branch: record.integrationBranch, ownsBranch: false, baseCommit: record.headOid,
+      ...(isWorkerPolicyCap(input.args.policyCap) ? { policyCap: input.args.policyCap } : {}),
+    });
+    agent = this.store.updateAgent(ws.id, agent.id, { integrationId: record.id });
+    const policy = resolveAgentPolicy(ws.autonomy, agent);
+    this.store.appendBoardEvent(ws.id, {
+      kind: 'agent-message', from: caller.handle, to: [agent.handle], taskId: agent.taskId,
+      summary: `派发临时整合 Agent @${agent.handle}（${agent.cliId}${fallbackMark(input.chosen)}，${policy}，整合工作树 ${record.integrationBranch}）：${excerpt(input.brief, 400)}`,
+    });
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, input.brief);
+    const queue = this.queueNotice(ws.id, agent.id);
+    return {
+      agentId: agent.id, handle: agent.handle, role: agent.role, status: queued.status, ...agentModelResult(agent, input.chosen), policy, integrationId: record.id,
+      cwd: agent.cwd, worktreePath: agent.worktreePath,
+      ...queue.fields,
+      note: ['它只在整合工作树里解决冲突，不提交也不推送；完成后 ArchiveAgent 让它停下，再 GitMerge(action="continue", resolvedFiles) 或 abort。', ...queue.notes].join(''),
+    };
+  }
+
+  /** D7.1 managed Git tools; identity comes from the caller's token, access is recomputed every call. */
+  async gitTool(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (tool !== 'GitMergePreview') this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    return this.git.run(caller, tool, args);
+  }
+
+  /** Person (IPC): updates the Workstream's Git delivery ceiling, targets and requested level. */
+  updateGitDelivery(workstreamId: string, update: WorkstreamGitConfigUpdate): Promise<Workstream> {
+    return this.git.updateConfig(workstreamId, update);
+  }
+
+  /** Person (IPC): answers one pending Git approval of a sub-agent (or nested Swarm member). */
+  respondGitApproval(workstreamId: string, approvalId: string, decision: GitApprovalDecision): Promise<GitApprovalOutcome> {
+    return this.git.respondApproval(workstreamId, approvalId, decision);
+  }
+
+  /** Person (IPC): ends the Workstream's session trust for managed commits / pushes. */
+  revokeGitSessionTrust(workstreamId: string): { revoked: boolean } {
+    return this.git.revokeSessionTrust(workstreamId);
+  }
+
+  /** Person (IPC): the integration record and pending managed Git steps, read-only. */
+  gitDeliverySnapshot(workstreamId: string): Record<string, unknown> {
+    return this.git.snapshot(workstreamId);
+  }
+
+  /** Person (IPC): pause durably, then stop every temporary integration agent behind its OS exit. */
+  takeoverIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
+    return this.git.takeover(workstreamId, async (agent) => {
+      this.revokeAgentCredentials(agent.id);
+      this.runner.dropQueue(workstreamId, agent.id);
+      await this.runner.stopAgent(agent.id);
+      // A turn cut off by a host stop leaves its status behind; once the exit is confirmed it is idle,
+      // or the takeover's liveness check (the snapshot's) would wait on it forever.
+      const current = this.store.getAgent(workstreamId, agent.id);
+      if (current && !this.hasLiveWriter(current) && !this.runner.isRunning(agent.id) && (current.status !== 'idle' || current.waitingOn)
+        && !this.store.isWorkstreamReadOnly(workstreamId)) {
+        this.store.updateAgent(workstreamId, agent.id, { status: 'idle', waitingOn: null, pendingMessageCount: 0 });
+      }
+    });
+  }
+
+  /** Person (IPC): hands a paused or taken-over integration back to the Orchestrator. */
+  resumeIntegration(workstreamId: string): Promise<GitIntegrationRecord> {
+    return this.git.resume(workstreamId);
+  }
+
+  /** Person (IPC): re-checks or discards a stuck pending managed Git step (an agent's, or the integration's). */
+  settlePendingGitAction(workstreamId: string, input: { agentId?: string | null; mode: 'reconcile' | 'discard' }): Promise<Record<string, unknown>> {
+    return this.git.settlePending(workstreamId, input);
+  }
+
+  /** Startup: reconciles write-ahead Git records of every writable Workstream (read-only ones untouched). */
+  recoverGitDelivery(): Promise<Array<{ workstreamId: string; outcome: string }>> {
+    return this.git.recover();
   }
 
   /**
    * ReadAgentTranscript: one page of a sub-agent's turns. Live timeline first (it includes the turn
    * still streaming), else the copy saved at its last turn end or exit. Read-only: creates nothing.
    */
-  readAgentTranscript(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
+  async readAgentTranscript(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const agent = this.resolveAgent(caller.workstreamId, args.sessionId ?? args.agentId);
     if (agent.role === 'orchestrator') {
       throw new WorkstreamError('invalid_argument', 'Orchestrator 的对话就在主对话里，ReadAgentTranscript 只读子 Agent 的过程。');
@@ -735,39 +1572,56 @@ export class WorkstreamService {
     if (agent.role === 'swarm-member') {
       const swarm = this.bridge.swarm;
       if (agent.swarmMemberId && swarm?.store.getMember(agent.swarmMemberId)) {
-        snapshot = swarm.memberTimeline(agent.swarmMemberId);
+        snapshot = await swarm.loadedMemberTimeline(agent.swarmMemberId);
         if (snapshot) source = 'swarm';
       }
     } else if (agent.remoteDeviceId || agent.remoteTaskId) {
-      snapshot = agent.remoteTaskId ? this.deps.remote?.timeline(agent.remoteTaskId) ?? null : null;
+      snapshot = agent.remoteTaskId ? verifiedRemote(this.deps.remote, agent)?.timeline(agent.remoteTaskId) ?? null : null;
       if (snapshot) source = 'live';
+    } else if (this.runner.durableHistory) {
+      snapshot = await this.runner.loadedAgentTimeline(caller.workstreamId, agent.id);
+      if (snapshot?.turns.length) source = snapshot.alive ? 'live' : 'saved';
     } else {
       snapshot = this.runner.agentTimeline(agent.id);
       if (snapshot) source = 'live';
-      else {
-        snapshot = this.runner.persistedTimeline(caller.workstreamId, agent.id);
-        if (snapshot) source = 'saved';
-      }
     }
     const page = paginateTranscript(snapshot, args);
     return {
       agentId: agent.id, handle: agent.handle, role: agent.role, status: agent.status, cliId: agent.cliId, source,
       ...page,
-      remoteDelivery: agent.remoteTaskId && !agent.remotePermissionRevoked ? this.deps.remote?.status(agent.remoteTaskId) : undefined,
-      ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' } : {}),
+      remoteDelivery: agent.remoteTaskId && !agent.remotePermissionRevoked ? verifiedRemote(this.deps.remote, agent)?.status(agent.remoteTaskId) : undefined,
+      ...(page.totalTurns === 0 ? { note: '还没有可查看的回合记录（它尚未运行，或在本次启动前没有保存过时间线）。' }
+        : snapshot?.olderHistory && !page.hasOlder ? { note: '更早的回合保存在会话记录里，这里只列出最近加载的部分。' } : {}),
     };
   }
 
   listAgents(caller: WorkstreamCaller, args: Record<string, unknown> = {}): Record<string, unknown> {
     const requests = this.runner.listPermissionRequests(caller.workstreamId);
+    const capacity = this.runner.admission.snapshot();
+    const at = this.deps.now?.() ?? Date.now();
+    const coordinator = caller.role === 'orchestrator' || caller.role === 'user';
     return {
-      remoteDevices: this.deps.remote?.listDevices?.() ?? { devices: [] },
-      agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true })
-        .map((a) => {
-          const remote = a.remoteTaskId && !a.remotePermissionRevoked ? this.deps.remote?.status(a.remoteTaskId) : undefined;
-          return { ...workstreamAgentView(a, requests.filter((r) => r.agentId === a.id)),
-            ...(remote ? { remoteStatus: remote.status, remoteDelivery: remote, lastTurnText: remote.text } : {}) };
-        }),
+      remoteDevices: (coordinator ? this.deps.remote?.listDevices?.() : undefined) ?? { devices: [] },
+      agents: this.store.listAgents(caller.workstreamId, { includeArchived: args.includeArchived === true }).map((a) => {
+        const remote = coordinator && a.remoteTaskId && !a.remotePermissionRevoked ? verifiedRemote(this.deps.remote, a)?.status(a.remoteTaskId) : undefined;
+        const block = this.runner.admission.waitReason(a.id);
+        const stall = this.runner.stallState(a.id);
+        const view = coordinator ? this.agentView(a, requests.filter((r) => r.agentId === a.id)) : workstreamPeerAgentView(a);
+        return {
+          ...view,
+          ...(remote ? { remoteStatus: remote.status, remoteDelivery: remote, lastTurnText: remote.text } : {}),
+          // Parked: waiting on the person with its running slot released (not counted in capacity.running).
+          ...(this.runner.isParked(a.id) ? { parked: true, runState: '等待审批（已让出运行名额）' } : {}),
+          ...(!a.archived && workspacePending(a) ? { workspace: 'preparing', runState: '正在创建独立 worktree，建好后自动开始' } : {}),
+          ...(this.isPausedByPerson(a) ? { runState: '人已暂停它；排队的消息保留，等人继续' } : block ? { queuedFor: describeAdmissionBlock(block) } : {}),
+          ...(stall ? { stall } : {}),
+        };
+      }),
+      capacity: {
+        maxRunning: capacity.limits.maxRunning, maxRunningPerCli: capacity.limits.maxRunningPerCli,
+        running: capacity.running, runningByCli: capacity.runningByCli, waiting: capacity.waiting.length,
+        cooldowns: capacity.cooldowns.map((c) => ({ cli: c.cliId, minutesLeft: Math.max(1, Math.ceil((c.until - at) / 60_000)), reason: c.reason })),
+      },
     };
   }
 
@@ -785,7 +1639,8 @@ export class WorkstreamService {
       archived: agent.archived ?? null,
       lastError: agent.lastError,
       worktree: measured
-        ? { cwd: measured.summary.cwd, head: measured.summary.worktreeHead, statusPorcelain: measured.summary.statusPorcelain, diffStat: measured.summary.diffStat }
+        ? { cwd: measured.summary.cwd, head: measured.summary.worktreeHead, statusPorcelain: measured.summary.statusPorcelain, diffStat: measured.summary.diffStat,
+          ...(measured.summary.untrackedTruncated ? { untrackedTruncated: measured.summary.untrackedTruncated } : {}) }
         : null,
       timeline: measured?.summary.recentTimeline ?? [],
       lastTurnText: agent.lastTurnText,
@@ -796,7 +1651,7 @@ export class WorkstreamService {
   }
 
   /**
-   * Step 1 of the Orchestrator's two-step check (§5.1): the host measures the agent's worktree and
+   * Step 1 of the Orchestrator's two-step outcome check (I4): the host measures the agent's worktree and
    * timeline and issues a one-time `ackToken` bound to that snapshot. Never for the Orchestrator itself.
    */
   async inspectAgentOutcome(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -809,6 +1664,8 @@ export class WorkstreamService {
     const measured = await this.measure(agent);
     const view = { agentId: agent.id, handle: agent.handle, lastOutcomeUnknown: agent.lastOutcomeUnknown, snapshot: measured.snapshot, ...measured.summary };
     if (!agent.lastOutcomeUnknown) return { ...view, ackToken: null, note: '结果已知，无需确认。' };
+    // A truncated measurement is never bound to a token: it cannot be checked again, only by the person.
+    if (measured.summary.untrackedTruncated) return { ...view, ackToken: null, note: measured.summary.untrackedTruncated.note };
     const inspection = this.store.recordOutcomeInspection(caller.workstreamId, agent.id, measured.snapshot);
     return {
       ...view,
@@ -835,16 +1692,23 @@ export class WorkstreamService {
     if (steer && caller.role !== 'orchestrator' && caller.role !== 'user') {
       throw new WorkstreamError('permission_denied', `@${caller.handle} 不能实时引导（steer）其他 Agent。`, { reason: 'permission_denied' });
     }
+    if (target.role !== 'orchestrator') this.assertObjectiveAllowsDispatch(caller);
+    // Every attachment is checked and read before anything is published or delivered.
+    const prepared = this.prepareAttachments(caller, args.attachments);
 
     if (target.role === 'orchestrator') {
       if (caller.role === 'orchestrator') throw new WorkstreamError('invalid_argument', 'Orchestrator 不能给自己发消息。');
+      const reported = caller.agentId ? this.runner.reportReceipt(caller.agentId) : null;
       const maxMsgBytes = Math.max(256, this.deps.orchestratorMessageMaxBytes ?? DEFAULT_ORCHESTRATOR_MESSAGE_MAX_BYTES);
       const rawBytes = Buffer.byteLength(message, 'utf8');
       const senderPrefix = `@${from}${caller.taskId ? `（${caller.taskId}）` : ''}：`;
       const prefixBytes = Buffer.byteLength(senderPrefix, 'utf8');
+      const sent = await this.publishAttachments(ws.id, caller, prepared, true);
+      const block = attachmentBlock(sent, true);
+      const blockBytes = Buffer.byteLength(block, 'utf8');
       let overflowPath: string | null = null;
       let wakeBody = message;
-      if (prefixBytes + rawBytes > maxMsgBytes) {
+      if (prefixBytes + rawBytes + blockBytes > maxMsgBytes) {
         const overflowHeader = [
           `# Overflow Message from @${from}`,
           '',
@@ -857,7 +1721,7 @@ export class WorkstreamService {
           '---',
           '',
         ].join('\n');
-        overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}\n`);
+        overflowPath = await this.saveOverflowDocument(ws.id, caller.agentId ?? from, `${overflowHeader}${message}${block}\n`);
         if (!overflowPath) {
           throw new WorkstreamError(
             'operation_rejected',
@@ -865,7 +1729,7 @@ export class WorkstreamService {
             { reason: 'overflow_persist_failed' },
           );
         }
-        const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes);
+        const bodyBudget = Math.max(64, maxMsgBytes - prefixBytes - blockBytes);
         wakeBody = formatBudgetedExcerpt(message, bodyBudget, {
           overflowPath,
           label: `@${from} 汇报正文`,
@@ -874,18 +1738,22 @@ export class WorkstreamService {
       const refs: Array<{ type: 'task' | 'doc'; value: string }> = [
         ...(caller.taskId ? [{ type: 'task' as const, value: caller.taskId }] : []),
         ...(overflowPath ? [{ type: 'doc' as const, value: overflowPath }] : []),
+        ...sent.map((a) => ({ type: 'doc' as const, value: a.path })),
       ];
       this.store.appendBoardEvent(ws.id, {
         kind: 'agent-message', from, to: [ORCHESTRATOR_HANDLE], taskId: caller.taskId,
-        summary: excerpt(wakeBody, 8_000), refs,
+        summary: excerpt(`${wakeBody}${sent.length ? ` [附件 ${sent.length} 个：${sent.map((a) => a.name).join('、')}]` : ''}`, 8_000), refs,
       });
+      if (caller.agentId) this.awaitingReport.delete(caller.agentId);
       this.notifyOrchestrator(ws.id, {
         priority: caller.role === 'user' ? 'P0' : 'P1', kind: 'agent-message',
-        text: `${senderPrefix}${wakeBody}`,
+        text: `${senderPrefix}${wakeBody}${block}`,
       });
+      reported?.();
       return {
         delivered: 'queued',
         to: ORCHESTRATOR_HANDLE,
+        ...(sent.length ? { attachments: sent.map(({ localPath: _localPath, ...a }) => a) } : {}),
         ...(overflowPath ? { overflowPath, truncated: true } : {}),
         note: overflowPath
           ? `正文超过 ${maxMsgBytes} 字节，完整内容已自动转存到 ${overflowPath}；Orchestrator 会在下一次系统唤醒时收到摘要与文档链接。`
@@ -901,7 +1769,7 @@ export class WorkstreamService {
 
     this.store.assertWritable(ws.id);
     if (target.remoteDeviceId || target.remoteTaskId) {
-      if (!target.remoteTaskId || !this.deps.remote) throw new WorkstreamError('operation_rejected', '远端任务尚未就绪或跨设备服务不可用。');
+      if (!target.remoteTaskId || !this.deps.remote || !verifiedRemote(this.deps.remote, target)) throw new WorkstreamError('operation_rejected', '远端任务尚未就绪或跨设备服务不可用。');
       if (target.remotePermissionRevoked) throw new WorkstreamError('operation_rejected', '远端权限已降低，请重新派发。');
       if (target.archived || (args.taskId && args.taskId !== target.taskId)) {
         throw new WorkstreamError('operation_rejected', '远端 Agent 已归档或不能转交给其他任务。');
@@ -945,6 +1813,9 @@ export class WorkstreamService {
       if (gate.code === 'agent_deleted') throw new WorkstreamError('agent_deleted', gate.message);
       throw await this.outcomeRefusal(gate.agent, gate.message, gate.code);
     }
+    const sent = await this.publishAttachments(ws.id, caller, prepared, false);
+    const block = attachmentBlock(sent, false);
+    const attachmentResult = sent.length ? { attachments: sent.map(({ localPath: _localPath, ...a }) => a) } : {};
     let revived = false;
     if (agent.archived === 'computer-kept') {
       const restored = this.store.restoreArchivedAgent(ws.id, agent.id);
@@ -957,19 +1828,22 @@ export class WorkstreamService {
     const recordBoardEvent = (): void => {
       this.store.appendBoardEvent(ws.id, {
         kind: 'agent-message', from, to: [agent.handle], taskId: agent.taskId,
-        summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_900)}`,
-        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+        summary: `${revived ? '（复活）' : ''}${acknowledged ? '（核验后续做）' : ''}${excerpt(message, 7_600)}${sent.length ? ` [附件 ${sent.length} 个：${excerpt(sent.map((a) => a.name).join('、'), 200)}]` : ''}`,
+        refs: [
+          ...(agent.taskId ? [{ type: 'task' as const, value: agent.taskId }] : []),
+          ...sent.map((a) => ({ type: 'doc' as const, value: a.path })),
+        ],
       });
     };
     const prefix = newTask ? `[from @${from}] [task ${newTask.id}: ${newTask.title}] ` : `[from @${from}] `;
-    const body = `${prefix}${message}`;
+    const body = `${prefix}${message}${block}`;
     if (steer) {
       const steered = await this.runner.steerAgent(ws.id, agent.id, body);
       if (steered.outcome === 'steered') {
         recordBoardEvent();
         const current = this.store.getAgent(ws.id, agent.id) ?? agent;
         return {
-          delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged,
+          delivered: 'steered', turnId: steered.turnId, to: agent.handle, agentId: agent.id, status: current.status, revived, acknowledged, ...attachmentResult,
           ...(newTask ? { taskId: newTask.id } : {}),
         };
       }
@@ -977,7 +1851,7 @@ export class WorkstreamService {
         // The text may already be in the running turn: re-sending it could deliver it twice.
         recordBoardEvent();
         return {
-          delivered: 'steer_unknown', to: agent.handle, agentId: agent.id, revived, acknowledged, error: steered.error,
+          delivered: 'steer_unknown', to: agent.handle, agentId: agent.id, revived, acknowledged, error: steered.error, ...attachmentResult,
           note: '无法确认实时引导是否送达，未自动重发；请用 ReadAgentTranscript 确认对方是否收到。',
           ...(newTask ? { taskId: newTask.id } : {}),
         };
@@ -987,7 +1861,8 @@ export class WorkstreamService {
       recordBoardEvent();
       const startsNow = steered.outcome === 'not_running' && this.runner.queuedMessages(agent.id) === 1;
       return {
-        delivered: startsNow ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+        delivered: startsNow && !this.isPausedByPerson(agent) ? 'started' : 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
+        ...(caller.role !== 'user' && this.isPausedByPerson(agent) ? { pausedByPerson: true } : {}),
         ...(steered.outcome === 'fallback_queued' ? { steerFallbackReason: steered.reason } : {}),
         ...(newTask ? { taskId: newTask.id } : {}),
       };
@@ -995,9 +1870,112 @@ export class WorkstreamService {
     const queued = this.runner.enqueueMessage(ws.id, agent.id, body);
     recordBoardEvent();
     return {
-      delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged,
+      delivered: 'queued', to: agent.handle, agentId: agent.id, status: queued.status, revived, acknowledged, ...attachmentResult,
       ...(newTask ? { taskId: newTask.id } : {}),
+      ...(caller.role !== 'user' && this.isPausedByPerson(agent)
+        ? { pausedByPerson: true, note: `人已暂停 @${agent.handle}：消息已排队，等人继续后才会执行。不要为同一件事另派 Agent。` } : {}),
     };
+  }
+
+  /** Where a caller may attach files from: a sub-agent only inside its own workspace; the Orchestrator from its project folders or the Shared File Space copy. */
+  private attachmentRoots(caller: WorkstreamCaller): { roots: string[]; label: string; strict: boolean } {
+    const ws = this.requireWorkstream(caller.workstreamId);
+    if (caller.role === 'orchestrator' || caller.role === 'user') {
+      const roots = [ws.orchestratorCwd, ...ws.repos.map((r) => r.rootPath)];
+      if (this.space instanceof LocalSharedSpaceProvider) roots.push(this.space.spaceRoot(ws.id));
+      return { roots, label: 'Orchestrator 工作目录、已绑定仓库或共享空间只读副本', strict: false };
+    }
+    const agent = caller.agentId ? this.store.getAgent(ws.id, caller.agentId) : undefined;
+    return { roots: agent?.cwd ? [agent.cwd] : [], label: `@${caller.handle} 自己的工作区`, strict: true };
+  }
+
+  /**
+   * Validates and reads SendMessage attachments: absolute paths, no `..` steps, resolved with
+   * `realpathSync` so links cannot escape the caller's roots, regular files within the size caps.
+   */
+  private prepareAttachments(caller: WorkstreamCaller, raw: unknown): PreparedAttachment[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.some((p) => typeof p !== 'string')) {
+      throw new WorkstreamError('invalid_argument', 'attachments 必须是绝对路径字符串数组。');
+    }
+    if (raw.length > SEND_MESSAGE_MAX_ATTACHMENTS) {
+      throw new WorkstreamError('invalid_argument', `附件最多 ${SEND_MESSAGE_MAX_ATTACHMENTS} 个（收到 ${raw.length} 个）。`, { reason: 'too_many_attachments' });
+    }
+    if (raw.length === 0) return [];
+    const { roots, label, strict } = this.attachmentRoots(caller);
+    const realRoots = roots.flatMap((root) => {
+      try { return [realpathSync.native(root)]; } catch { return []; }
+    });
+    const prepared: PreparedAttachment[] = [];
+    let total = 0;
+    for (const entry of raw as string[]) {
+      const rawPath = entry.trim();
+      if (!rawPath) throw new WorkstreamError('invalid_argument', '附件路径不能为空。');
+      if (!isAbsolute(rawPath)) throw new WorkstreamError('invalid_argument', `附件必须是绝对路径：${rawPath}`);
+      if (rawPath.split(/[\\/]+/).includes('..')) {
+        throw new WorkstreamError('permission_denied', `附件路径不能包含 ..：${rawPath}`, { reason: 'permission_denied' });
+      }
+      let real: string;
+      try {
+        real = realpathSync.native(rawPath);
+      } catch {
+        throw new WorkstreamError('invalid_argument', `附件不存在或无法访问：${rawPath}`, { reason: 'file_not_found' });
+      }
+      if (!realRoots.some((root) => isInsideRoot(root, real, strict))) {
+        throw new WorkstreamError('permission_denied', `附件不在允许的范围内（${label}）：${rawPath}`, { reason: 'permission_denied' });
+      }
+      let fd: number;
+      try {
+        fd = openSync(real, 'r');
+      } catch {
+        throw new WorkstreamError('invalid_argument', `附件无法打开：${rawPath}`, { reason: 'file_not_found' });
+      }
+      let content: Buffer;
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new WorkstreamError('invalid_argument', `附件不是普通文件：${rawPath}`);
+        if (stat.size > SEND_MESSAGE_MAX_ATTACHMENT_BYTES) {
+          throw new WorkstreamError('invalid_argument', `附件超过 20 MiB 上限（${stat.size} 字节）：${rawPath}`, { reason: 'too_large' });
+        }
+        content = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      if (content.length > SEND_MESSAGE_MAX_ATTACHMENT_BYTES) {
+        throw new WorkstreamError('invalid_argument', `附件超过 20 MiB 上限（${content.length} 字节）：${rawPath}`, { reason: 'too_large' });
+      }
+      total += content.length;
+      if (total > SEND_MESSAGE_MAX_ATTACHMENTS_TOTAL_BYTES) {
+        throw new WorkstreamError('invalid_argument', '附件合计超过 50 MiB 上限。', { reason: 'too_large' });
+      }
+      const mime = knownMime(real) ?? knownMime(rawPath) ?? (isUtf8Text(content) ? 'text/plain' : undefined);
+      if (!mime) {
+        throw new WorkstreamError('invalid_argument', `不支持的附件类型（只收图片、PDF、ZIP 或 UTF-8 文本）：${rawPath}`, { reason: 'unsupported_mime' });
+      }
+      prepared.push({ name: basename(rawPath), mime, content });
+    }
+    return prepared;
+  }
+
+  /** Copies prepared attachments under one `system/attachments/<stamp>-<sender>-<rand>/` folder. */
+  private async publishAttachments(workstreamId: string, caller: WorkstreamCaller, prepared: readonly PreparedAttachment[], forOrchestrator: boolean): Promise<SentAttachment[]> {
+    if (prepared.length === 0) return [];
+    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
+    const sender = (caller.role === 'user' ? 'user' : caller.handle).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'user';
+    const dir = `${SYSTEM_ATTACHMENTS_PREFIX}${stamp}-${sender}-${randomBytes(3).toString('hex')}/`;
+    const actor = caller.role === 'user' ? 'user' : caller.agentId!;
+    const taken = new Set<string>();
+    const sent: SentAttachment[] = [];
+    for (const item of prepared) {
+      const name = attachmentFileName(item.name, taken);
+      const doc = spaceResult(await this.space.writeDoc({ workstreamId, path: `${dir}${name}`, content: item.content, mime: item.mime, actor }));
+      sent.push({
+        name, mime: doc.mime, sizeBytes: doc.sizeBytes, path: doc.path,
+        ...(forOrchestrator ? { localPath: this.space.resolveReadableLocalPath(workstreamId, doc.path) } : {}),
+      });
+    }
+    this.store.notifyChanged(workstreamId, 'doc:attachments', dir);
+    return sent;
   }
 
   /** A task an agent may be bound to: present, not deleted, open, writable and not owned by a nested Swarm. */
@@ -1007,6 +1985,7 @@ export class WorkstreamService {
     if (this.tasks.isTaskReadOnly(workstreamId, task.id)) throw new WorkstreamError('state_read_only', `${task.id} 由更新版本写入，只能查看，不能${verb}。`);
     if (task.status === 'done' || task.status === 'canceled') throw new WorkstreamError('operation_rejected', `${task.id} 已关闭，不能再${verb}。`);
     if (task.executionMode === 'swarm') throw new WorkstreamError('operation_rejected', `${task.id} 由嵌套 Swarm 交付，不能${verb}给独立 Agent。`);
+    assertTaskUnblocked(task, (id) => this.tasks.readTask(workstreamId, id), verb);
     return task;
   }
 
@@ -1031,7 +2010,7 @@ export class WorkstreamService {
    * the Swarm's fence for a nested member (the member is this agent record, P2).
    */
   private hasLiveWriter(agent: Pick<WorkstreamAgent, 'id' | 'role' | 'swarmMemberId' | 'remoteTaskId'>): boolean {
-    if (agent.remoteTaskId) return !remoteExited(this.deps.remote, agent.remoteTaskId);
+    if (agent.remoteTaskId) return !remoteExited(this.deps.remote, agent);
     if (this.runner.hasLiveWriter(agent.id)) return true;
     return agent.role === 'swarm-member' && Boolean(agent.swarmMemberId) && Boolean(this.bridge.swarm?.hasLiveWriter(agent.swarmMemberId!));
   }
@@ -1055,6 +2034,7 @@ export class WorkstreamService {
     const ws = this.requireWorkstream(caller.workstreamId);
     this.store.assertWritable(ws.id);
     this.assertNotArchived(ws);
+    this.assertObjectiveAllowsDispatch(caller);
     const target = this.resolveAgent(ws.id, args.sessionId ?? args.agentId);
     if (target.remoteDeviceId || target.remoteTaskId) {
       throw new WorkstreamError('operation_rejected', '远端 Agent 不支持本机接力。', { reason: 'not_handoffable' });
@@ -1068,6 +2048,9 @@ export class WorkstreamService {
     if (target.archived) {
       throw new WorkstreamError(target.archived === 'computer-deleted' ? 'agent_deleted' : 'operation_rejected', `@${target.handle} 已归档，不能切换 CLI；先用 SendMessage 复活它。`, { reason: 'agent_archived' });
     }
+    if (this.runner.workspacePreparation(target.id) || workspacePending(target)) {
+      throw new WorkstreamError('operation_rejected', `@${target.handle} 的独立 worktree 还在创建，建好后再切换 CLI。`, { reason: 'workspace_preparing' });
+    }
     const targetCli = str(args.targetCli) ?? '';
     if (!targetCli) throw new WorkstreamError('invalid_argument', 'HandoffAgent 需要 targetCli。');
     if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') {
@@ -1079,10 +2062,26 @@ export class WorkstreamService {
     }
     this.runner.assertSubAgentCli(ws, target, targetCli);
     const sameCli = targetCli === target.cliId;
+    const byPerson = caller.role === 'user';
+    const control = this.deps.agentModels?.control(ws.id, target.id) ?? {};
+    if (byPerson) {
+      const asked = { model: str(args.model) ?? null, effort: str(args.effort) ?? null };
+      if (asked.model || asked.effort) this.deps.agentModels?.parse('task', { cliId: targetCli, ...asked, mode: 'fixed' });
+    } else {
+      this.refuseWhilePaused(target, '切换 CLI');
+      const changes = !sameCli || (str(args.model) && str(args.model) !== target.model) || (str(args.effort) && str(args.effort) !== target.effort);
+      if (control.pinned && changes) {
+        throw new WorkstreamError('operation_rejected', `人已为 @${target.handle} 指定 ${[target.cliId, target.model, target.effort].filter(Boolean).join(' · ')}，不能改成别的 CLI、模型或推理强度；需要更换时请告诉人。`, { reason: 'agent_model_pinned' });
+      }
+    }
+    // The person hands off to whatever they pick; the Orchestrator stays within the person's choices.
+    const chosen = byPerson || control.pinned ? null
+      : this.deps.agentModels?.resolveHandoff(ws.id, { cliId: targetCli, model: str(args.model), effort: str(args.effort) },
+        target.integrationId ? 'integration' : this.deps.agentModels.kindOf(ws.id, target.id)) ?? null;
     // A model or effort name of one CLI means nothing to another: cleared unless given again.
-    const model = args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null;
-    const effort = args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null;
-    const autoStart = args.autoStart !== false;
+    const model = chosen?.model ?? (args.model !== undefined ? (str(args.model) ?? null) : sameCli ? target.model : null);
+    const effort = chosen?.effort ?? (args.effort !== undefined ? (str(args.effort) ?? null) : sameCli ? target.effort : null);
+    const autoStart = args.autoStart !== false && !control.paused;
     const ackToken = str(args.acknowledgeUnknownOutcome);
     const from = caller.role === 'user' ? 'user' : caller.handle;
     const outcome = await this.runner.handoff(ws.id, target.id, {
@@ -1110,6 +2109,10 @@ export class WorkstreamService {
       }),
     });
     const agent = outcome.agent;
+    if (byPerson) {
+      await this.deps.agentModels?.setControl(ws.id, agent.id, { pinned: true })
+        .catch((error: unknown) => console.warn('[workstream] could not keep the person\'s model choice pinned:', error));
+    }
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from, to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
       summary: `@${agent.handle} 热接力：${outcome.fromCli} → ${outcome.toCli}（同一工作区${agent.branch ? ` ${agent.branch}` : ''}${outcome.carriedMessages ? `，携带 ${outcome.carriedMessages} 条排队消息` : ''}${autoStart ? '' : '，等待下一条消息再开始'}）${reason ? `：${excerpt(reason, 400)}` : ''}`,
@@ -1118,12 +2121,13 @@ export class WorkstreamService {
     if (caller.role === 'user') {
       this.notifyOrchestrator(ws.id, {
         priority: 'P1', kind: 'notice',
-        text: `[human-takeover] 人把 @${agent.handle} 从 ${outcome.fromCli} 切换到 ${outcome.toCli}${reason ? `（${excerpt(reason, 300)}）` : ''}；同一 worktree 与任务，${autoStart ? '新 CLI 已带交接包开始接力' : '新 CLI 等待下一条消息'}。`,
+        text: `[human-takeover] 人把 @${agent.handle} 从 ${outcome.fromCli} 切换到 ${outcome.toCli}${reason ? `（${excerpt(reason, 300)}）` : ''}；同一 worktree 与任务，${autoStart ? '新 CLI 已带交接包开始接力' : control.paused ? '仍处于暂停，等人继续' : '新 CLI 等待下一条消息'}。`,
       });
     }
     return {
-      agent: workstreamAgentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
-      fromCli: outcome.fromCli, toCli: outcome.toCli, started: outcome.started,
+      agent: this.agentView(agent, this.runner.listPermissionRequests(ws.id).filter((r) => r.agentId === agent.id)),
+      fromCli: outcome.fromCli, toCli: outcome.toCli, model: agent.model, effort: agent.effort, started: outcome.started,
+      ...(chosen?.notes.length ? { modelNotes: chosen.notes } : {}),
       worktreePath: agent.worktreePath, branch: agent.branch, carriedMessages: outcome.carriedMessages,
       note: outcome.started
         ? '已切换 CLI 并立即带交接包开始；它完成或被阻塞时会回报你。'
@@ -1132,14 +2136,8 @@ export class WorkstreamService {
   }
 
   private async stopAgentWriter(agent: WorkstreamAgent) {
-    if (agent.remoteTaskId) return stopRemoteWriter(this.deps.remote, agent.remoteTaskId);
-    if (agent.remoteDeviceId) {
-      const task = this.deps.remote?.findDispatch?.(agent.id, agent.remoteDeviceId);
-      if (task === null) throw new WorkstreamError('operation_rejected', '请连接原协作账号核对中断的派发。');
-      if (task) return stopRemoteWriter(this.deps.remote, task);
-      if (!agent.lastError) throw new WorkstreamError('operation_rejected', '远端派发尚未确认，请稍后重试。');
-      return;
-    }
+    if (this.placing.has(agent.id)) throw new WorkstreamError('operation_rejected', '远端派发尚未确认，请稍后重试。');
+    if (agent.remoteDeviceId || agent.remoteTaskId) return stopRemoteWriter(this.deps.remote, agent);
     await this.runner.stopAgent(agent.id);
   }
 
@@ -1156,28 +2154,41 @@ export class WorkstreamService {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 属于嵌套 Swarm：请用 swarm(action="kill") 结束它。`);
     }
     if (agent.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
+    if (caller.role !== 'user') this.refuseWhilePaused(agent, '归档');
     const keepWorkspace = args.keepWorkspace !== false;
     const force = args.force === true;
     const busy = agent.status !== 'idle' || agent.waitingOn !== null || this.runner.isRunning(agent.id);
     if (busy && !force) {
       throw new WorkstreamError('invalid_argument', `@${agent.handle} 仍在${agent.status === 'running' ? '执行' : agent.status === 'pending' ? '排队' : '等待审批'}，请等它结束后再归档（或 force=true）。`);
     }
+    // A worktree still being created is recorded (or the spawn undone) first, so the archive can remove it.
+    await this.runner.workspacePreparation(agent.id);
+    const settled = this.store.getAgent(ws.id, agent.id) ?? agent;
+    if (settled.archived === 'computer-deleted') throw new WorkstreamError('agent_deleted', `@${agent.handle} 已归档且工作区已删除。`);
     // The hold keeps SendMessage from queueing or reviving the agent while it stops and its worktree goes (I1).
     const { archived, state, warning } = await this.runner.withLifecycleHold(agent.id, '归档', async () => {
       this.revokeAgentCredentials(agent.id);
       await this.stopAgentWriter(agent);
-      let state: 'computer-kept' | 'computer-deleted' = keepWorkspace ? 'computer-kept' : 'computer-deleted';
+      // A spawn whose worktree never got created has no workspace to keep.
+      let state: 'computer-kept' | 'computer-deleted' = keepWorkspace && !workspacePending(settled) ? 'computer-kept' : 'computer-deleted';
       let warning: string | null = null;
       if (!keepWorkspace) {
         try {
-          await this.runner.removeWorkspace(ws, agent);
+          const removed = await this.runner.removeWorkspace(ws, settled);
+          if (removed.keptBranch) warning = `工作区已删除，分支 ${settled.branch} 保留（${removed.keptBranch.join('；') || '未证明已合入交付目标'}）。`;
         } catch (error) {
           state = 'computer-kept';
           warning = `工作区未删除（${error instanceof Error ? error.message : String(error)}），已改为保留归档。`;
         }
       }
-      return { archived: this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true }), state, warning };
+      const archived = this.store.archiveAgent(ws.id, agent.id, { keepWorkspace: state === 'computer-kept', force: true });
+      // The process exit is confirmed above; a revival rebuilds the live timeline from durable history.
+      this.runner.releaseAgentTimeline(agent.id);
+      return { archived, state, warning };
     });
+    await this.deps.agentModels?.setControl(ws.id, agent.id, { paused: null, ...(state === 'computer-deleted' ? { pinned: false, inspectOnly: false } : {}) })
+      .catch((error: unknown) => console.warn('[workstream] could not clear the pause of an archived agent:', error));
+    this.git.pruneAgentApprovals(ws.id, agent.id, `@${agent.handle} 已归档`);
     this.store.appendBoardEvent(ws.id, {
       kind: 'agent-message', from: caller.role === 'user' ? 'user' : caller.handle, to: [agent.handle], taskId: agent.taskId,
       summary: `@${agent.handle} 已归档（${state === 'computer-kept' ? '保留工作区，可用 SendMessage 复活' : '工作区已删除'}）${warning ? `；${warning}` : ''}`,
@@ -1238,7 +2249,84 @@ export class WorkstreamService {
 
   // Tasks ------------------------------------------------------------------------------------------
 
+  /**
+   * `blockedBy` (tool argument or the reserved field) and `priority` (tool argument) as validated field changes.
+   * Both reserved fields drive scheduling, so only coordinators may set them, in either form.
+   */
+  private dependencyPatch(caller: WorkstreamCaller, taskId: string | null, args: Record<string, unknown>): ReturnType<typeof dependencyFieldPatch> {
+    const raw = args.fields && typeof args.fields === 'object' && !Array.isArray(args.fields) ? args.fields as Record<string, unknown> : {};
+    const blockedBy = args.blockedBy !== undefined ? args.blockedBy : raw[BLOCKED_BY_FIELD];
+    // A coordinator's raw `fields.priority` stays as written (taskPriorityRank ignores unknown values); only the tool argument is validated.
+    const priority = args.priority;
+    const removed = Array.isArray(args.removeFields) ? args.removeFields.map(String) : [];
+    const touches = blockedBy !== undefined || priority !== undefined || raw[PRIORITY_FIELD] !== undefined
+      || removed.includes(BLOCKED_BY_FIELD) || removed.includes(PRIORITY_FIELD);
+    if (touches && caller.role !== 'orchestrator' && caller.role !== 'user') {
+      throw new WorkstreamError('permission_denied', '只有 Orchestrator 或人可以设置任务的依赖（blockedBy）和优先级（priority）；告警级别请用 fields.severity。', { reason: 'permission_denied' });
+    }
+    return dependencyFieldPatch(taskId, { blockedBy, priority }, (id) => this.tasks.readTask(caller.workstreamId, id));
+  }
+
+  /** What still blocks a task, for ReadTask / ListTasks replies. */
+  taskBlockInfo(task: WorkstreamTask): { blockedBy?: string[]; openBlockers?: string[] } {
+    const ids = taskBlockerIds(task);
+    if (!ids.length) return {};
+    const open = openBlockers(task, (id) => this.tasks.readTask(task.workstreamId, id)).map((t) => t.id);
+    return { blockedBy: ids, ...(open.length ? { openBlockers: open } : {}) };
+  }
+
+  /** A task closed: tell the Orchestrator which open tasks it unblocked, or left blocked for good. */
+  private notifyDependents(closed: WorkstreamTask): void {
+    const read = (id: string) => this.tasks.readTask(closed.workstreamId, id);
+    for (const task of this.tasks.listTasks(closed.workstreamId, { statuses: ['todo', 'in_progress', 'in_review'] })) {
+      if (!taskBlockerIds(task).includes(closed.id)) continue;
+      const open = openBlockers(task, read);
+      const text = closed.status === 'canceled'
+        ? `[blocked] ${task.id}「${task.title}」依赖的 ${closed.id} 已取消，它不会自动解除阻塞：用 UpdateTask(blockedBy=[...]) 调整依赖，或取消它。`
+        : open.length
+          ? null
+          : `[unblocked] ${task.id}「${task.title}」的前置任务已全部完成，可以派发了。`;
+      if (!text) continue;
+      this.store.appendBoardEvent(closed.workstreamId, {
+        kind: 'task-transition', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: task.id, summary: text, refs: [{ type: 'task', value: task.id }],
+      });
+      const kind = closed.status === 'canceled' ? 'blocked' : task.status === 'todo' ? 'ready' : 'unblocked';
+      this.notifyTask(closed.workstreamId, `task-dep:${task.id}:${closed.id}:${kind}:${closed.updatedAt}`, { priority: 'P1', kind: 'notice', text });
+    }
+  }
+
+  private notifyTask(workstreamId: string, dedupeKey: string, event: WorkstreamWakeEvent): void {
+    const stale = this.taskWakeStale(workstreamId, dedupeKey);
+    this.notifyOrchestrator(workstreamId, { ...event, dedupeKey, ...(stale ? { stale } : {}) });
+  }
+
+  /**
+   * When a queued task notice no longer tells anything true: its task was closed meanwhile, or the
+   * dependency it is about changed again. The facts come from the key, so it also works after a restart.
+   */
+  private taskWakeStale(workstreamId: string, dedupeKey: string | undefined): (() => boolean) | null {
+    const read = (id: string) => this.tasks.readTask(workstreamId, id);
+    const closed = (task: WorkstreamTask | null | undefined) => !task || task.status === 'done' || task.status === 'canceled';
+    const review = /^task-in-review:([^:]+):/.exec(dedupeKey ?? '');
+    if (review) return () => closed(read(review[1]!));
+    const dep = /^task-dep:([^:]+):([^:]+):(blocked|unblocked|ready):/.exec(dedupeKey ?? '');
+    if (!dep) return null;
+    return () => {
+      const task = read(dep[1]!);
+      if (!task || closed(task) || !taskBlockerIds(task).includes(dep[2]!)) return true;
+      if (dep[3] === 'blocked') return read(dep[2]!)?.status !== 'canceled';
+      // "Ready to dispatch" is old news once it was dispatched.
+      return openBlockers(task, read).length > 0 || (dep[3] === 'ready' && task.status !== 'todo');
+    };
+  }
+
   createTask(caller: WorkstreamCaller, args: Record<string, unknown>): WorkstreamTask {
+    const deps = this.dependencyPatch(caller, null, args);
+    if (args.fields !== undefined || Object.keys(deps.fields).length) {
+      const merged: Record<string, unknown> = { ...(args.fields as Record<string, unknown> | undefined), ...deps.fields };
+      for (const key of deps.removeFields) delete merged[key];
+      args = { ...args, fields: merged };
+    }
     return this.tasks.createTask(caller.workstreamId, {
       title: args.title as string,
       ...(args.notes !== undefined ? { notes: args.notes as string } : {}),
@@ -1255,7 +2343,7 @@ export class WorkstreamService {
 
   listTasks(caller: WorkstreamCaller, args: Record<string, unknown> = {}): ListTasksPageResult {
     const statuses = Array.isArray(args.statuses) ? args.statuses.filter((s): s is WorkstreamTaskStatus => TASK_STATUSES.has(String(s))) : undefined;
-    return this.tasks.listTasksPage(caller.workstreamId, {
+    const page = this.tasks.listTasksPage(caller.workstreamId, {
       ...(statuses ? { statuses } : {}),
       ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
       ...(str(args.stage) ? { stage: str(args.stage) } : {}),
@@ -1265,6 +2353,8 @@ export class WorkstreamService {
       ...(args.cursor !== undefined && args.cursor !== null ? { cursor: String(args.cursor) } : {}),
       ...(args.includeNotes !== undefined ? { includeNotes: args.includeNotes === true } : {}),
     });
+    // SAFETY: the block info only adds keys to each returned row.
+    return { ...page, tasks: page.tasks.map((task) => ({ ...task, ...this.taskBlockInfo(task as WorkstreamTask) })) as ListTasksPageResult['tasks'] };
   }
 
   /** DeleteTask: soft delete (hidden, number never reused). Only for tasks created by mistake or duplicates. */
@@ -1273,7 +2363,41 @@ export class WorkstreamService {
     const task = this.tasks.readTask(caller.workstreamId, taskId);
     if (!task) throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
     const deleted = this.tasks.deleteTask(caller.workstreamId, task.id);
-    return { deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。' };
+    // A deleted task ends its nested Swarm the same way a canceled one does.
+    const removed = this.tasks.readTask(caller.workstreamId, task.id, { includeDeleted: true });
+    if (removed) this.bridge.taskChanged(removed);
+    const released = this.releaseDependents(caller.workstreamId, task);
+    return {
+      deleted, taskId: task.id, note: deleted ? '已软删除；编号不会复用。' : '任务已是删除状态。',
+      ...(released.length ? { removedFromBlockedBy: released } : {}),
+    };
+  }
+
+  /**
+   * A task was deleted: drop its id from every live task's `blockedBy` so no dangling reference stays,
+   * and tell the Orchestrator about open tasks this unblocked. A deleted blocker that was already done
+   * unblocked them when it closed, so it wakes nobody now.
+   */
+  private releaseDependents(workstreamId: string, deleted: WorkstreamTask): string[] {
+    const read = (id: string) => this.tasks.readTask(workstreamId, id);
+    const released: string[] = [];
+    for (const task of this.tasks.listTasks(workstreamId)) {
+      const ids = taskBlockerIds(task);
+      if (!ids.includes(deleted.id)) continue;
+      const rest = ids.filter((id) => id !== deleted.id);
+      const cleaned = this.tasks.updateTask(workstreamId, task.id, rest.length
+        ? { fields: { [BLOCKED_BY_FIELD]: rest.join(',') } }
+        : { removeFields: [BLOCKED_BY_FIELD] });
+      released.push(task.id);
+      if (deleted.status === 'done' || !OPEN_TASK_STATUSES.has(cleaned.status) || openBlockers(cleaned, read).length) continue;
+      const text = `[unblocked] ${cleaned.id}「${cleaned.title}」的前置任务 ${deleted.id}「${deleted.title}」已被删除（不是完成），其余前置任务均已完成，可以派发了；如果它确实依赖被删除任务的产出，请先调整。`;
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'task-transition', from: 'host', to: [ORCHESTRATOR_HANDLE], taskId: cleaned.id, summary: text,
+        refs: [{ type: 'task', value: cleaned.id }, { type: 'task', value: deleted.id }],
+      });
+      this.notifyOrchestrator(workstreamId, { priority: 'P1', kind: 'notice', text });
+    }
+    return released;
   }
 
   /** RenameAgent: the person's title wins; once they renamed an agent the Orchestrator may not overwrite it. */
@@ -1296,7 +2420,7 @@ export class WorkstreamService {
       throw new WorkstreamError('operation_rejected', `@${agent.handle} 是嵌套 Swarm 成员，名字由 Swarm 维护。`);
     }
     const updated = this.store.updateAgent(caller.workstreamId, agent.id, { title, ...(byPerson ? { renamedByUser: true } : {}) });
-    return { agent: workstreamAgentView(updated) };
+    return { agent: this.agentView(updated) };
   }
 
   /**
@@ -1312,8 +2436,9 @@ export class WorkstreamService {
         : `@${agent.handle} 属于嵌套 Swarm：请在 Swarm 看板上用 post_message 引导，或 swarm(action="kill")。`);
     }
     if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，没有运行中的回合。`);
+    if (caller.role !== 'user') this.refuseWhilePaused(agent, '中断');
     if (agent.remoteDeviceId || agent.remoteTaskId) {
-      if (!agent.remoteTaskId || !this.deps.remote) throw new WorkstreamError('operation_rejected', '远端任务尚未就绪或跨设备服务不可用。');
+      if (!agent.remoteTaskId || !this.deps.remote || !verifiedRemote(this.deps.remote, agent)) throw new WorkstreamError('operation_rejected', '远端任务尚未就绪或跨设备服务不可用。');
       await this.deps.remote.operate(agent.remoteTaskId, 'stop');
       return { interrupted: true, via: 'remote', droppedMessages: 0, status: agent.status };
     }
@@ -1344,14 +2469,171 @@ export class WorkstreamService {
   async personSendToAgent(workstreamId: string, agentId: string, text: string, opts: { taskId?: string } = {}): Promise<Record<string, unknown>> {
     const caller = this.personCaller(workstreamId);
     const agent = this.resolveAgent(workstreamId, agentId);
+    // The person asked for this agent directly: do not hold the turn behind a usage-limit cool-down.
+    if (agent.role !== 'orchestrator') this.runner.admission.clearCooldown(agent.cliId);
+    const wasPaused = this.isPausedByPerson(agent);
     const result = await this.sendMessage(caller, { sessionId: agent.id, message: text, ...(opts.taskId ? { taskId: opts.taskId } : {}) });
+    let stillPaused = false;
+    if (this.isPausedByPerson(agent)) {
+      // The message is queued already: a failed write must not look like a failed send (it would be sent twice).
+      try {
+        await this.deps.agentModels!.setControl(workstreamId, agent.id, { paused: null });
+        this.runner.pump(agent.id);
+      } catch (error) {
+        console.warn('[workstream] could not lift the pause:', error);
+        stillPaused = true;
+      }
+      this.store.notifyChanged(workstreamId, 'agent-models');
+    }
     if (agent.role !== 'orchestrator') {
       this.notifyOrchestrator(workstreamId, {
         priority: 'P1', kind: 'notice',
-        text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」。请据此更新你的计划，不要重复下达冲突的指令。`,
+        text: `[human-takeover] 人直接给 @${agent.handle}${opts.taskId ? `（改派 ${opts.taskId}）` : agent.taskId ? `（${agent.taskId}）` : ''} 发了指令：「${excerpt(text, 300)}」${wasPaused && !stillPaused ? '，它不再暂停' : ''}。请据此更新你的计划，不要重复下达冲突的指令。`,
       });
     }
-    return result;
+    return stillPaused ? { ...result, pausedByPerson: true } : result;
+  }
+
+  private refuseWhilePaused(agent: WorkstreamAgent, action: string): void {
+    if (!this.isPausedByPerson(agent)) return;
+    throw new WorkstreamError('operation_rejected',
+      `人已暂停 @${agent.handle}，不能${action}。等人继续；要追加的说明可以用 SendMessage 排队。`, { reason: 'paused_by_person' });
+  }
+
+  /** The standalone, live sub-agent of a person-only control, or a refusal that says why it has none. */
+  private controllableAgent(workstreamId: string, agentId: string, action: string): { agent: WorkstreamAgent; models: WorkstreamAgentModels } {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', `当前环境不支持${action}。`);
+    this.store.assertWritable(workstreamId);
+    this.assertNotArchived(this.requireWorkstream(workstreamId));
+    const agent = this.resolveAgent(workstreamId, agentId);
+    if (agent.role !== 'task-agent' && agent.role !== 'listener') {
+      throw new WorkstreamError('operation_rejected', agent.role === 'orchestrator' ? `协调者不能这样${action}，请在主对话里操作。` : `@${agent.handle} 是嵌套 Swarm 成员，由 Swarm 管理，不能${action}。`);
+    }
+    if (agent.archived) throw new WorkstreamError('operation_rejected', `@${agent.handle} 已归档，不能${action}。`, { reason: 'agent_archived' });
+    if (agent.remoteDeviceId || agent.remoteTaskId) {
+      throw new WorkstreamError('operation_rejected', '远端 Agent 不支持本地暂停或模型切换。');
+    }
+    if (this.runner.workspacePreparation(agent.id) || workspacePending(agent)) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 的独立 worktree 还在创建，建好后再${action}。`, { reason: 'workspace_preparing' });
+    }
+    return { agent, models };
+  }
+
+  /**
+   * The person pauses a sub-agent: the running turn stops, queued messages stay queued, and nothing
+   * starts (also after a restart) until the person resumes it or sends a new instruction.
+   */
+  async personPauseAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
+    const { agent, models } = this.controllableAgent(workstreamId, agentId, '暂停');
+    if (models.control(workstreamId, agent.id).paused) {
+      await this.leavePausedForPerson(workstreamId, agent.id);
+      return { paused: true, interrupted: false, agent: this.agentView(agent) };
+    }
+    return this.pauseOne(agent);
+  }
+
+  /** Paused on its own after it stopped with the objective: it no longer goes on with it. */
+  private async leavePausedForPerson(workstreamId: string, agentId: string): Promise<void> {
+    const paused = this.pauseOf({ workstreamId, id: agentId });
+    if (!paused?.withObjective) return;
+    await this.deps.agentModels!.setControl(workstreamId, agentId, { paused: { interrupted: paused.interrupted } });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+  }
+
+  private async pauseOne(agent: WorkstreamAgent, withObjective = false): Promise<Record<string, unknown>> {
+    const models = this.deps.agentModels;
+    if (!models) throw new WorkstreamError('operation_rejected', '当前环境不支持暂停。');
+    // Pausing an objective also reaches here, without going through controllableAgent.
+    if (agent.remoteDeviceId || agent.remoteTaskId) {
+      throw new WorkstreamError('operation_rejected', '远端 Agent 不支持本地暂停，请在远端任务中检查运行状态。');
+    }
+    const { workstreamId } = agent;
+    const paused = (interrupted: boolean): AgentControl['paused'] => ({ interrupted, ...(withObjective ? { withObjective } : {}) });
+    const result = await this.runner.interrupt(workstreamId, agent.id, {
+      reason: 'paused by the person', label: '暂停', keepQueue: true,
+      onHeld: () => models.setControl(workstreamId, agent.id, { paused: paused(this.runner.isRunning(agent.id)) }),
+    });
+    await models.setControl(workstreamId, agent.id, { paused: paused(result.interrupted) });
+    const after = this.store.getAgent(workstreamId, agent.id) ?? agent;
+    const queued = this.runner.queuedMessages(agent.id);
+    const who = `@${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''}`;
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人${withObjective ? '暂停目标时一并' : ''}暂停了 ${who}${result.interrupted ? '，当前回合已停止' : ''}${queued ? `，${queued} 条消息继续排队` : ''}；会话与工作区保留。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    // The Orchestrator stopped with the objective: it learns about this one from ListAgents when it goes on.
+    if (!withObjective) this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[human-takeover] 人暂停了 ${who}，可能要更换模型，稍后由人继续。不要为它的工作另派 Agent，也不要切换或归档它；发给它的消息会排队，继续后再执行。`,
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { paused: true, interrupted: result.interrupted, via: result.via, lastOutcomeUnknown: after.lastOutcomeUnknown, agent: this.agentView(after) };
+  }
+
+  /** The person lets a paused sub-agent go on: queued messages run, an interrupted turn is picked up again. */
+  async personResumeAgent(workstreamId: string, agentId: string): Promise<Record<string, unknown>> {
+    return this.resumeOne(this.controllableAgent(workstreamId, agentId, '继续').agent);
+  }
+
+  private async resumeOne(agent: WorkstreamAgent, withObjective = false): Promise<Record<string, unknown>> {
+    const { workstreamId } = agent;
+    const paused = this.pauseOf(agent);
+    if (!paused) return { resumed: false, agent: this.agentView(agent) };
+    const hold = this.runner.lifecycleHold(agent.id);
+    if (hold) throw new WorkstreamError('operation_rejected', `@${agent.handle} 正在${hold}，请稍后再试。`, { reason: 'lifecycle_busy' });
+    if (agent.lastOutcomeUnknown) {
+      throw new WorkstreamError('operation_rejected', `@${agent.handle} 上一轮结果未知；请先「确认并继续」。`, { reason: 'outcome_unknown' });
+    }
+    // Queued behind the pause first, so the note and the resume cannot come apart.
+    const unfinished = paused.interrupted || this.runner.hasPendingBrief(agent.id);
+    if (unfinished) {
+      this.runner.enqueueMessage(workstreamId, agent.id,
+        '[from @user] 上一轮被人暂停，现在继续。先检查工作区里已经完成的部分，再接着做没有完成的工作；如果本条之外还有新的指令，以新指令为准。');
+    }
+    await this.deps.agentModels!.setControl(workstreamId, agent.id, { paused: null });
+    this.runner.admission.clearCooldown(agent.cliId);
+    this.runner.pump(agent.id);
+    const queued = this.runner.queuedMessages(agent.id);
+    const who = `@${agent.handle}${agent.taskId ? `（${agent.taskId}）` : ''}`;
+    const runsOn = [agent.cliId, agent.model ?? '默认模型', agent.effort].filter(Boolean).join(' · ');
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人让 ${who} ${withObjective ? '和目标一起' : ''}继续（${runsOn}）${queued ? '' : '；没有待处理的消息，等待下一条指令'}。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    if (!withObjective) this.notifyOrchestrator(workstreamId, {
+      priority: 'P1', kind: 'notice',
+      text: `[human-takeover] 人让 ${who} 继续（${runsOn}）；${queued ? '它正在接着做，不要重复派发' : '它没有待处理的消息，可以照常给它发消息'}。`,
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { resumed: true, agent: this.agentView(this.store.getAgent(workstreamId, agent.id) ?? agent) };
+  }
+
+  /**
+   * The person picks this one agent's model and effort on its current CLI (another CLI is a handoff).
+   * The conversation stays, the next turn uses them, and the Orchestrator can no longer change them.
+   */
+  async personChangeAgentModel(workstreamId: string, agentId: string, choice: { model: string | null; effort: string | null }): Promise<Record<string, unknown>> {
+    const { agent, models } = this.controllableAgent(workstreamId, agentId, '修改模型');
+    const next = models.parse('task', { cliId: agent.cliId, model: choice.model, effort: choice.effort, mode: 'fixed' });
+    if (next.model === null && agent.model !== null) {
+      throw new WorkstreamError('invalid_argument', '已有会话不能改回 CLI 默认模型，请选择一个具体的模型。');
+    }
+    if (next.model === agent.model && next.effort === agent.effort) return { changed: false, agent: this.agentView(agent) };
+    const label = (value: Pick<WorkstreamAgent, 'model' | 'effort'>): string => `${value.model ?? '默认模型'} · ${value.effort ?? '默认强度'}`;
+    const change = `${label(agent)} → ${label(next)}`;
+    const updated = await this.runner.changeModel(workstreamId, agent.id, { model: next.model, effort: next.effort, note: `你切换了模型：${change}，从下一轮开始生效；会话保留。` });
+    await models.setControl(workstreamId, agent.id, { pinned: true })
+      .catch((error: unknown) => console.warn('[workstream] could not keep the person\'s model choice pinned:', error));
+    this.store.appendBoardEvent(workstreamId, {
+      kind: 'agent-message', from: 'user', to: [agent.handle, ORCHESTRATOR_HANDLE], taskId: agent.taskId,
+      summary: `人把 @${agent.handle} 的模型改为：${change}（同一会话，下一轮生效）。`,
+      refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+    });
+    this.store.notifyChanged(workstreamId, 'agent-models');
+    return { changed: true, agent: this.agentView(updated) };
   }
 
   /** The person stopped a sub-agent's turn from the UI: interrupt, then a P1 direction-sync note. */
@@ -1377,11 +2659,12 @@ export class WorkstreamService {
     return this.updateTaskReply(caller, args).task;
   }
 
-  /** `UpdateTask` as an agent sees it: the task, plus a project-memory hint for the Orchestrator that just closed it. */
+  /** `UpdateTask` as an agent sees it: the task, plus a project-memory hint for the task agent that just handed it in. */
   updateTaskReply(caller: WorkstreamCaller, args: Record<string, unknown>): { task: WorkstreamTask; brainNote?: string } {
     const taskId = String(args.taskId ?? '');
     const current = this.readTask(caller, { taskId });
     const from = caller.role === 'user' ? 'user' : caller.handle;
+    const deps = this.dependencyPatch(caller, taskId, args);
     const append = str(args.appendNotes);
     if (append && args.notes !== undefined) throw new WorkstreamError('invalid_argument', 'notes 与 appendNotes 不能同时使用。');
     const patch: UpdateTaskPatch = {
@@ -1390,8 +2673,10 @@ export class WorkstreamService {
       ...(append ? { notes: `${current.notes}${current.notes ? '\n\n' : ''}[@${from} ${new Date(this.deps.now?.() ?? Date.now()).toISOString()}] ${append}` } : {}),
       ...(args.status !== undefined ? { status: args.status as WorkstreamTaskStatus } : {}),
       ...(args.stage !== undefined ? { stage: args.stage as string | null } : {}),
-      ...(args.fields !== undefined ? { fields: args.fields as WorkstreamTask['fields'] } : {}),
-      ...(Array.isArray(args.removeFields) ? { removeFields: args.removeFields.map(String) } : {}),
+      ...(args.fields !== undefined || Object.keys(deps.fields).length
+        ? { fields: { ...(args.fields as WorkstreamTask['fields']), ...deps.fields } } : {}),
+      ...(Array.isArray(args.removeFields) || deps.removeFields.length
+        ? { removeFields: [...(Array.isArray(args.removeFields) ? args.removeFields.map(String) : []), ...deps.removeFields] } : {}),
       ...(args.executionMode !== undefined ? { executionMode: args.executionMode as WorkstreamTask['executionMode'] } : {}),
       ...(args.repoId !== undefined ? { repoId: args.repoId as string | null } : {}),
       ...(args.assigneeAgentId !== undefined ? { assigneeAgentId: args.assigneeAgentId as string | null } : {}),
@@ -1400,38 +2685,64 @@ export class WorkstreamService {
       ...(args.removeLinks !== undefined ? { removeLinks: args.removeLinks as UpdateTaskPatch['removeLinks'] } : {}),
     };
     const updated = this.tasks.updateTask(caller.workstreamId, taskId, patch);
+    if (updated.status !== current.status) this.bridge.taskChanged(updated);
+    if (updated.status !== current.status && (updated.status === 'done' || updated.status === 'canceled')) this.notifyDependents(updated);
     if (updated.status === 'in_review' && current.status !== 'in_review' && caller.role !== 'orchestrator') {
-      const brain = this.deps.brainDistill?.taskInReview(caller.workstreamId, updated.id);
-      this.notifyOrchestrator(caller.workstreamId, {
+      // The in_review wake is the agent's report for this turn: no extra [silent] notice when it ends.
+      if (caller.agentId) this.runner.reportReceipt(caller.agentId)();
+      // The report usually follows seconds to minutes later in the same turn: both make one wake.
+      const { agentId } = caller;
+      const turn = agentId ? this.runner.currentTurn(agentId) : null;
+      if (agentId && turn) this.awaitingReport.set(agentId, turn);
+      this.notifyTask(caller.workstreamId, `task-in-review:${updated.id}:${updated.updatedAt}`, {
+        ...(agentId && turn ? { held: () => this.awaitingReport.get(agentId) === turn && this.runner.currentTurn(agentId) === turn && !this.runner.isParked(agentId) } : {}),
         priority: 'P1', kind: 'task-in-review',
-        text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。${brain ? ` ${brain}` : ''}`,
+        text: `${updated.id}「${updated.title}」被 @${from} 推入 in_review。交付前请亲自核对共享空间产物与验证输出。`,
       });
     }
-    // Only a real transition into done counts as finished work; done → done, canceled and failures do not.
-    // Whoever closes it, the rounds move on. Only the Orchestrator gets the receipt: task agents cannot
-    // close tasks, and their findings reach memory through the Orchestrator that checks them. The hint
-    // rides this reply: no notice, wake or extra turn is created for it.
-    const brainNote = updated.status === 'done' && current.status !== 'done'
-      ? this.deps.brainDistill?.taskDone(caller.workstreamId, updated.id, {
-        orchestratorSessionId: this.orchestratorSessionId(caller.workstreamId), hint: caller.role === 'orchestrator',
-      }) : undefined;
-    return { task: updated, ...(brainNote ? { brainNote } : {}) };
+    let brainNote: string | undefined;
+    if (this.deps.brainPrompt && updated.status !== current.status && updated.status === 'in_review' && caller.role === 'task-agent') {
+      brainNote = '任务已进入评审。如果实现或排查中踩到了值得跨任务复用的隐蔽坑或代码约束（已验证），可用 MemoryRemember 记一条 Lesson/Fact（可附 ref）；不要记进度。';
+    }
+    return brainNote ? { task: updated, brainNote } : { task: updated };
   }
 
   // AskUser (non-blocking, I7) --------------------------------------------------------------------
 
   askUserQuestions(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
     if (!caller.agentId) throw new WorkstreamError('permission_denied', '只有 Orchestrator 可以向人提问。', { reason: 'permission_denied' });
+    if (args.taskId !== undefined && args.taskId !== null && (typeof args.taskId !== 'string' || !args.taskId.trim())) {
+      throw new WorkstreamError('invalid_argument', 'taskId 必须是非空字符串。');
+    }
+    const subAgent = caller.role !== 'orchestrator';
+    // A task agent's card is always bound to its own task (the permission layer refuses any other).
+    const taskId = subAgent ? caller.taskId : str(args.taskId) ?? null;
+    if (taskId && !this.tasks.readTask(caller.workstreamId, taskId)) {
+      throw new WorkstreamError('not_found', `任务不存在：${taskId}`);
+    }
+    const supersedes = Array.isArray(args.supersedes) ? args.supersedes.map(String) : undefined;
+    if (subAgent && supersedes) {
+      for (const id of supersedes) {
+        const existing = this.askUser.get(caller.workstreamId, id.trim());
+        if (existing && existing.askedByAgentId !== caller.agentId) {
+          throw new WorkstreamError('permission_denied', `@${caller.handle} 不能替换别人的问题卡片：${id}`, { reason: 'permission_denied' });
+        }
+      }
+    }
     const { item, pending, superseded } = this.askUser.enqueue(caller.workstreamId, {
       askedByAgentId: caller.agentId,
-      taskId: str(args.taskId) ?? null,
+      taskId,
       questions: args.questions as never,
       replacePending: args.replacePending === true,
-      ...(Array.isArray(args.supersedes) ? { supersedes: args.supersedes.map(String) } : {}),
+      ...(supersedes ? { supersedes } : {}),
     });
+    const visible = subAgent ? pending.filter((p) => p.askedByAgentId === caller.agentId) : pending;
     return {
-      askId: item.id, status: item.status, pendingCount: pending.length, superseded,
-      note: '问题已排队给人，立即返回；继续推进不依赖它的工作，人答复后会以高优先级系统消息唤醒你。',
+      askId: item.id, status: item.status, pendingCount: visible.length, superseded,
+      askedBy: { agentId: caller.agentId, handle: caller.handle }, taskId,
+      note: subAgent
+        ? '问题已排队给人，立即返回；继续推进不依赖它的工作。人答复或跳过后，结果会作为一条消息送回你（@orchestrator 也会收到简短知会）。'
+        : '问题已排队给人，立即返回；继续推进不依赖它的工作，人答复后会以高优先级系统消息唤醒你。',
     };
   }
 
@@ -1439,40 +2750,165 @@ export class WorkstreamService {
   withdrawAskUser(caller: WorkstreamCaller, args: Record<string, unknown>): Record<string, unknown> {
     if (args.askIds !== undefined && !Array.isArray(args.askIds)) throw new WorkstreamError('invalid_argument', 'askIds 必须是字符串数组。');
     const askIds = Array.isArray(args.askIds) ? args.askIds.map(String) : [];
-    return this.askUser.withdraw(caller.workstreamId, askIds);
+    if (caller.role === 'orchestrator' || !caller.agentId) return this.askUser.withdraw(caller.workstreamId, askIds);
+    // Sub-agents see and take back only their own cards.
+    for (const id of askIds) {
+      const existing = this.askUser.get(caller.workstreamId, id.trim());
+      if (existing && existing.askedByAgentId !== caller.agentId) {
+        throw new WorkstreamError('permission_denied', `@${caller.handle} 不能撤回别人的问题卡片：${id}`, { reason: 'permission_denied' });
+      }
+    }
+    const result = this.askUser.withdraw(caller.workstreamId, askIds, { askedByAgentId: caller.agentId });
+    return { ...result, pending: result.pending.filter((p) => p.askedByAgentId === caller.agentId) };
   }
 
-  /** The person answered an AskUser card: recorded, then delivered to the Orchestrator as a P0 wake. */
+  /** Records a project-memory update receipt on a Workstream sub-agent's active timeline turn. */
+  noteAgentMemoryUpdate(agentId: string, note: WorkerTimelineMemoryNote): void {
+    this.runner.noteMemoryUpdate(agentId, note);
+  }
+
+  /** The person answered an AskUser card: recorded, then routed to whoever asked (P0). */
   answerAskUser(workstreamId: string, askId: string, answers: AskUserAnswers): Record<string, unknown> {
     const item = this.askUser.answer(workstreamId, askId, answers);
     const lines = item.questions.map((q, i) => {
       const a = item.answers?.[i];
       return `${q.header}：${[...(a?.selectedLabels ?? []), a?.customText].filter(Boolean).join('、')}`;
     });
-    this.notifyOrchestrator(workstreamId, {
-      priority: 'P0', kind: 'ask-user-answer', dedupeKey: `ask:${item.id}`,
+    const routed = this.routeAskUserOutcome(workstreamId, item, {
+      priority: 'P0', kind: 'ask-user-answer', verb: '答复',
       text: `人答复了问题 ${item.id}${item.taskId ? `（${item.taskId}）` : ''}：${lines.join('；')}`,
     });
-    return { item };
+    return { item, ...routed };
   }
 
   dismissAskUser(workstreamId: string, askId: string): Record<string, unknown> {
     const item = this.askUser.dismiss(workstreamId, askId);
-    this.notifyOrchestrator(workstreamId, {
-      priority: 'P1', kind: 'ask-user-dismissed', dedupeKey: `ask:${item.id}`,
+    const routed = this.routeAskUserOutcome(workstreamId, item, {
+      priority: 'P1', kind: 'ask-user-dismissed', verb: '跳过',
       text: `人跳过了问题 ${item.id}（${item.questions.map((q) => q.header).join(' / ')}）：按你的判断推进。`,
     });
-    return { item };
+    return { item, ...routed };
+  }
+
+  /**
+   * Sends the person's answer (or skip) back to the agent that asked. The Orchestrator's own cards wake
+   * it as before. A task agent's card becomes a message to that agent (reviving a kept archive) and the
+   * Orchestrator gets a low-priority note; when the agent cannot take it (deleted, unknown outcome,
+   * lifecycle hold, queue failure) the result goes on the board and wakes the Orchestrator instead.
+   */
+  private routeAskUserOutcome(
+    workstreamId: string,
+    item: AskUserQueueItem,
+    outcome: { priority: 'P0' | 'P1'; kind: 'ask-user-answer' | 'ask-user-dismissed'; verb: string; text: string },
+  ): { routedTo: 'orchestrator' | 'agent'; fallbackReason?: string } {
+    const asker = this.store.getAgent(workstreamId, item.askedByAgentId);
+    if (!asker || asker.role === 'orchestrator') {
+      this.notifyOrchestrator(workstreamId, { priority: outcome.priority, kind: outcome.kind, dedupeKey: `ask:${item.id}`, text: outcome.text });
+      return { routedTo: 'orchestrator' };
+    }
+    const failure = this.deliverToAsker(workstreamId, asker, `[from @user] [AskUser ${item.id}] ${outcome.text}`);
+    if (failure === null) {
+      this.notifyOrchestrator(workstreamId, {
+        priority: 'P2', kind: 'notice', dedupeKey: `ask:${item.id}`,
+        text: `（知会）@${asker.handle}${asker.taskId ? `（${asker.taskId}）` : ''} 的问题 ${item.id} 已由人${outcome.verb}，结果已送回它：${excerpt(outcome.text, 600)}`,
+      });
+      return { routedTo: 'agent' };
+    }
+    try {
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-outcome', from: 'host', to: [asker.handle, ORCHESTRATOR_HANDLE], ...(item.taskId ? { taskId: item.taskId } : {}),
+        summary: `未能把问题 ${item.id} 的${outcome.verb}结果送回 @${asker.handle}（${failure}）：${excerpt(outcome.text, 600)}`,
+        ...(item.taskId ? { refs: [{ type: 'task' as const, value: item.taskId }] } : {}),
+      });
+    } catch (error) {
+      console.warn('[workstream] could not record an undelivered AskUser outcome:', error);
+    }
+    this.notifyOrchestrator(workstreamId, {
+      priority: outcome.priority, kind: outcome.kind, dedupeKey: `ask:${item.id}`,
+      text: `[ask-user] @${asker.handle} 提出的问题 ${item.id} 已由人${outcome.verb}，但未能送回它（${failure}）：${outcome.text} 请接手或在它可用时转告。`,
+    });
+    return { routedTo: 'orchestrator', fallbackReason: failure };
+  }
+
+  /** Queues `body` for a sub-agent under the same gates as SendMessage; returns why it could not, or null. */
+  private deliverToAsker(workstreamId: string, agent: WorkstreamAgent, body: string): string | null {
+    try {
+      if (this.store.isWorkstreamReadOnly(workstreamId)) return '这个 Workstream 只读';
+      if (agent.archived === 'computer-deleted') return `@${agent.handle} 已归档且工作区已删除`;
+      const hold = this.runner.lifecycleHold(agent.id);
+      if (hold) return `@${agent.handle} 正在${hold}`;
+      const gate = this.store.checkAgentWake(workstreamId, agent.id, agent.archived ? 'revive' : 'message');
+      if (!gate.allowed) return gate.message;
+      let revived = false;
+      if (agent.archived === 'computer-kept') {
+        const restored = this.store.restoreArchivedAgent(workstreamId, agent.id);
+        if (!restored.allowed) return restored.message;
+        revived = true;
+      }
+      this.runner.enqueueMessage(workstreamId, agent.id, body);
+      this.store.appendBoardEvent(workstreamId, {
+        kind: 'agent-message', from: 'user', to: [agent.handle], taskId: agent.taskId,
+        summary: `${revived ? '（复活）' : ''}${excerpt(body, 7_900)}`,
+        refs: agent.taskId ? [{ type: 'task', value: agent.taskId }] : [],
+      });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * RequestAttention: points the person at a shared document (optionally a heading) with a one-line
+   * note. Recorded as an `ask-user` board event on the `attention` channel whose doc ref is the
+   * `document://` target, so the Workstream panel can list and open it. Never blocks the caller.
+   */
+  async requestAttention(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (caller.role !== 'orchestrator' && caller.role !== 'task-agent') {
+      throw new WorkstreamError('permission_denied', `${caller.role === 'user' ? '人' : `@${caller.handle}`} 不能调用 RequestAttention。`, { reason: 'permission_denied' });
+    }
+    const note = typeof args.note === 'string' ? args.note.replace(/\s+/g, ' ').trim() : '';
+    if (!note) throw new WorkstreamError('invalid_argument', 'RequestAttention 需要非空 note。');
+    if (note.length > ATTENTION_NOTE_MAX) throw new WorkstreamError('invalid_argument', `note 过长（上限 ${ATTENTION_NOTE_MAX} 字符）。`);
+    const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
+    const parsed = parseDocumentTarget(rawTarget);
+    if (!parsed) throw new WorkstreamError('invalid_argument', `target 必须是 document://<path> 或 document://<path>#<heading>：${rawTarget || '(空)'}`);
+    this.store.assertWritable(caller.workstreamId);
+    const found = await this.space.getDoc(caller.workstreamId, parsed.path);
+    if (!found) throw new WorkstreamError('not_found', `文档不存在：${parsed.path}`);
+    const headings = found.doc.mime === 'text/markdown' ? extractMarkdownHeadings(found.content.toString('utf8')) : [];
+    const heading = parsed.heading ? findHeading(headings, parsed.heading) : null;
+    const ref = `document://${found.doc.path}${heading ? `#${heading.slug}` : ''}`;
+    const event = this.store.appendBoardEvent(caller.workstreamId, {
+      kind: 'ask-user', channel: ATTENTION_CHANNEL, from: caller.handle, to: ['user'],
+      taskId: caller.role === 'task-agent' ? caller.taskId : null,
+      summary: note, refs: [{ type: 'doc', value: ref }],
+    });
+    return {
+      path: found.doc.path,
+      heading: heading ? { slug: heading.slug, text: heading.text } : null,
+      boardEventId: event.seq,
+      ...(parsed.heading && !heading ? {
+        headings: headings.map((h) => h.slug).filter(Boolean),
+        note: `文档里没有标题 #${parsed.heading}，已指向文档开头；可用的标题锚点见 headings。`,
+      } : {}),
+    };
   }
 
   // Shared File Space (I8) ------------------------------------------------------------------------
 
-  /** Saves an over-budget payload under `system/overflow/<timestamp>-<agentId>.md` (§5.2.2). */
-  private async saveOverflowDocument(workstreamId: string, agentId: string, content: string): Promise<string | null> {
+  /**
+   * Saves an over-budget payload under `system/overflow/`: `<timestamp>-<agentId>.md`, or with a
+   * stable wake `key` `wake-<agentId>-<sha256(key)[:24]>.md`, written idempotently.
+   */
+  private async saveOverflowDocument(workstreamId: string, agentId: string, content: string, key?: string): Promise<string | null> {
     if (this.store.isWorkstreamReadOnly(workstreamId)) return null;
-    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
     const safeAgent = (agentId || 'host').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'host';
     const bytes = Buffer.from(content, 'utf8');
+    if (key) {
+      const path = `${SYSTEM_OVERFLOW_PREFIX}${wakeOverflowFileName(safeAgent, key)}`;
+      return this.writeOverflowIdempotent(workstreamId, path, bytes);
+    }
+    const stamp = new Date(this.deps.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, '-');
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const suffix = attempt === 0 ? '' : `-${randomBytes(4).toString('hex')}`;
       const path = `${SYSTEM_OVERFLOW_PREFIX}${stamp}-${safeAgent}${suffix}.md`;
@@ -1496,6 +2932,27 @@ export class WorkstreamService {
       }
     }
     return null;
+  }
+
+  /**
+   * Writes one overflow document at a fixed path: the same bytes already there are reused as is,
+   * different bytes replace them. The current version is read first, because a version conflict
+   * would leave a copy under `.conflicts/` on every retry.
+   */
+  private async writeOverflowIdempotent(workstreamId: string, path: string, bytes: Buffer): Promise<string | null> {
+    try {
+      const existing = await this.space.getDoc(workstreamId, path);
+      if (existing && existing.content.equals(bytes)) return existing.doc.path;
+      const res = await this.space.writeDoc({
+        workstreamId, path, content: bytes, mime: 'text/markdown', actor: 'host', expectedVersion: existing?.doc.version ?? 0,
+      });
+      if (!res.ok) return null;
+      this.store.notifyChanged(workstreamId, 'doc:overflow', res.doc.path);
+      return res.doc.path;
+    } catch (error) {
+      console.warn('[workstream] overflow document persistence failed:', error);
+      return null;
+    }
   }
 
   /** Full document read for the desktop UI (no 24 KiB MCP context cap; includes localPath and text version history). */
@@ -1579,6 +3036,9 @@ export class WorkstreamService {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
           throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能写入或覆盖。`, { reason: 'overflow_read_only' });
         }
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_ATTACHMENTS_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_ATTACHMENTS_PREFIX} 是宿主保存消息附件的只读目录，不能写入或覆盖。`, { reason: 'attachments_read_only' });
+        }
         const sources = (['content', 'contentBase64', 'filePath'] as const).filter((key) => args[key] !== undefined && args[key] !== null);
         if (sources.length !== 1) {
           throw new WorkstreamError('invalid_argument', sources.length === 0
@@ -1610,6 +3070,9 @@ export class WorkstreamService {
         if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_OVERFLOW_PREFIX)) {
           throw new WorkstreamError('operation_rejected', `${SYSTEM_OVERFLOW_PREFIX} 是宿主自动转存的只读溢出目录，不能修改。`, { reason: 'overflow_read_only' });
         }
+        if (path.replace(/^\/+/, '').toLowerCase().startsWith(SYSTEM_ATTACHMENTS_PREFIX)) {
+          throw new WorkstreamError('operation_rejected', `${SYSTEM_ATTACHMENTS_PREFIX} 是宿主保存消息附件的只读目录，不能修改。`, { reason: 'attachments_read_only' });
+        }
         if (typeof args.oldText !== 'string' || typeof args.newText !== 'string') {
           throw new WorkstreamError('invalid_argument', 'edit 需要 oldText 与 newText。');
         }
@@ -1621,15 +3084,43 @@ export class WorkstreamService {
         this.publishedEvent(workstreamId, from, doc);
         return { doc };
       }
+      case 'delete': {
+        if (!path.trim()) throw new WorkstreamError('invalid_argument', 'delete 需要 path。');
+        let expectedVersion: number | undefined;
+        if (args.expectedVersion !== undefined && args.expectedVersion !== null) {
+          expectedVersion = Number(args.expectedVersion);
+          if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+            throw new WorkstreamError('invalid_argument', `expectedVersion 必须是正整数：${String(args.expectedVersion)}`);
+          }
+        }
+        if (!this.space.deleteDoc) throw new WorkstreamError('operation_rejected', '当前共享空间不支持删除文档。');
+        const removed = await this.space.deleteDoc({ workstreamId, path, actor, ...(expectedVersion !== undefined ? { expectedVersion } : {}) });
+        if (!removed.ok) {
+          switch (removed.code) {
+            case 'not_found': throw new WorkstreamError('not_found', removed.message);
+            case 'version_conflict':
+              throw new WorkstreamError('operation_rejected', removed.message, { reason: 'version_conflict', currentVersion: removed.currentVersion });
+            case 'invalid_path': throw new WorkstreamError('invalid_argument', removed.message, { reason: 'invalid_path' });
+            case 'read_only': throw new WorkstreamError('state_read_only', removed.message);
+            default: throw new WorkstreamError('operation_rejected', removed.message, { reason: removed.code });
+          }
+        }
+        this.store.appendBoardEvent(workstreamId, {
+          kind: 'doc-published', from, summary: `删除 ${removed.doc.path}（v${removed.doc.version}）`,
+        });
+        this.store.notifyChanged(workstreamId, 'doc:deleted', removed.doc.path);
+        return { deleted: true, path: removed.doc.path, version: removed.doc.version };
+      }
       case 'comment': {
         const comment = await this.space.addComment(workstreamId, {
           docPath: path, author: from, body: String(args.body ?? ''),
           ...(str(args.anchorText) ? { anchorText: str(args.anchorText) } : {}),
         });
+        this.store.notifyChanged(workstreamId, 'doc:comment', comment.docPath);
         return { comment };
       }
       default:
-        throw new WorkstreamError('invalid_argument', `未知的 SpaceDoc action：${String(args.action)}（list | read | write | edit | comment）`);
+        throw new WorkstreamError('invalid_argument', `未知的 SpaceDoc action：${String(args.action)}（list | read | write | edit | delete | comment）`);
     }
   }
 
@@ -1714,11 +3205,12 @@ export class WorkstreamService {
     return { comment };
   }
 
-  /** Dispatches one open comment (or all open comments on `docPath`) to the Orchestrator as a P0 wake. */
-  async dispatchExistingDocComments(workstreamId: string, input: { docPath: string; commentId?: string }): Promise<{ dispatched: number }> {
+  /** Dispatches one open comment, the named ones, or every open comment on `docPath` to the Orchestrator as a P0 wake. */
+  async dispatchExistingDocComments(workstreamId: string, input: { docPath: string; commentId?: string; commentIds?: readonly string[] }): Promise<{ dispatched: number; commentIds: string[] }> {
     this.store.assertWritable(workstreamId);
     const comments = await this.space.listComments(workstreamId, input.docPath);
-    const open = comments.filter((c) => c.status === 'open' && (!input.commentId || c.id === input.commentId));
+    const wanted = input.commentIds ? new Set(input.commentIds) : null;
+    const open = comments.filter((c) => c.status === 'open' && (!input.commentId || c.id === input.commentId) && (!wanted || wanted.has(c.id)));
     if (open.length === 0) {
       throw new WorkstreamError('not_found', input.commentId ? `未找到未解决评论：${input.commentId}` : `${input.docPath} 没有未解决的评论。`);
     }
@@ -1728,6 +3220,10 @@ export class WorkstreamService {
     this.notifyOrchestrator(workstreamId, {
       priority: 'P0',
       kind: 'doc-comment',
+      // The queue drops an event whose key is still waiting, so a double click never wakes the Orchestrator twice.
+      dedupeKey: open.length === 1
+        ? `comment:${open[0]!.id}`
+        : `comments:${createHash('sha256').update(open.map((c) => c.id).sort().join('\n')).digest('hex').slice(0, 32)}`,
       text: `人要求处理文档 ${input.docPath} 的 ${open.length} 条未解决评论：\n${digest}\n请根据评论更新文档或给出回复。`,
     });
     this.store.appendBoardEvent(workstreamId, {
@@ -1737,13 +3233,14 @@ export class WorkstreamService {
       summary: `派发 ${input.docPath} 的 ${open.length} 条文档评论给 @${ORCHESTRATOR_HANDLE} 处理`,
       refs: [{ type: 'doc', value: input.docPath }],
     });
-    return { dispatched: open.length };
+    return { dispatched: open.length, commentIds: open.map((c) => c.id) };
   }
 
   // Nested Swarm --------------------------------------------------------------------------------------
 
   async startTaskSwarm(caller: WorkstreamCaller, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     this.assertNotArchived(this.requireWorkstream(caller.workstreamId));
+    this.assertObjectiveAllowsDispatch(caller);
     return this.bridge.startTaskSwarm(caller, args);
   }
 
@@ -1766,6 +3263,7 @@ export class WorkstreamService {
           : this.grantAgentPermission(caller.workstreamId, standalone.id, requestId, { via: 'chat', sessionId: caller.sessionId });
       }
     }
+    if (tool === 'post_message' || (tool === 'swarm' && args.action === 'add')) this.assertObjectiveAllowsDispatch(caller);
     return this.bridge.dispatch(caller, tool, args, signal);
   }
 
@@ -1798,6 +3296,7 @@ export class WorkstreamService {
   }
 
   private async stopWorkstreamWriters(ws: Workstream, label: string): Promise<void> {
+    await this.settleWorkspaces(ws.id);
     for (const agent of this.store.listAgents(ws.id, { includeArchived: true })) {
       if (agent.role === 'orchestrator' || agent.role === 'swarm-member') continue;
       this.revokeAgentCredentials(agent.id);
@@ -1807,6 +3306,11 @@ export class WorkstreamService {
     if (swarm) {
       for (const swarmId of this.ownedSwarmIds(ws)) await swarm.suspendSwarm(swarmId);
     }
+  }
+
+  /** Waits for the Workstream's worktree preparations, so each new worktree is recorded (or removed) first. */
+  private async settleWorkspaces(workstreamId: string): Promise<void> {
+    await Promise.all(this.store.listAgents(workstreamId).map((agent) => this.runner.workspacePreparation(agent.id)));
   }
 
   /**
@@ -1820,6 +3324,7 @@ export class WorkstreamService {
     const previous = ws.status;
     // Archived first, so nothing spawns or queues new work while the writers stop.
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
       await this.stopWorkstreamWriters(ws, '归档 Workstream');
     } catch (error) {
@@ -1837,6 +3342,7 @@ export class WorkstreamService {
   restoreWorkstream(workstreamId: string): { workstream: Workstream; activeWorkstreamId: string | null } {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
+    if (this.isDeleting(ws.id)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
     if (ws.status === 'archived') this.store.updateWorkstream(ws.id, { status: 'active' });
     this.store.setActiveWorkstream(ws.id);
     this.wakeQueue.notifySessionIdle(ws.id);
@@ -1873,9 +3379,63 @@ export class WorkstreamService {
     workstreamId: string,
     opts: { force?: boolean; beforeRemove?: () => Promise<void> } = {},
   ): Promise<{ deleted: true; activeWorkstreamId: string | null; keptWorktrees: string[] }> {
+    if (this.isDeleting(workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
+    this.deleting.add(workstreamId);
+    try { return await this.deleteHeld(workstreamId, opts); }
+    finally { this.deleting.delete(workstreamId); }
+  }
+
+  private remoteMembers(ws: Workstream) {
+    const swarm = this.bridge.swarm;
+    const agents = this.store.listAgents(ws.id, { includeArchived: true });
+    const nested = swarm ? this.ownedSwarmIds(ws).flatMap(id => swarm.store.listMembers(id)) : [];
+    return [...agents, ...nested].filter(member => member.remoteDeviceId || member.remoteTaskId);
+  }
+
+  /** Read-only hint for the person. Deletion always rechecks the live bindings under its own hold. */
+  remoteDeletionBlockers(workstreamId: string): string[] {
+    const remote = this.deps.remote;
+    const blockers = new Map<string, string>();
+    for (const member of this.remoteMembers(this.requireWorkstream(workstreamId))) {
+      if (remoteSettled(remote, member)) continue;
+      const { id, remoteDeviceId, remoteOrigin, remoteTaskId } = member;
+      const placing = this.placing.has(id) || this.bridge.swarm?.isPlacingRemote(id);
+      if (!placing && !remoteTaskId && remoteDeviceId && remoteOrigin && remote?.findDispatch &&
+          remote.findDispatch(id, remoteDeviceId, remoteOrigin) === undefined) continue;
+      const state = verifiedRemote(remote, member)?.status(remoteTaskId!);
+      let reason: string;
+      if (placing) reason = '正在派发，请等待派发结果';
+      else if (state?.releaseRequested) reason = '等待释放回执，请在执行设备确认清理';
+      else if (state && deliveryIncomplete(state)) reason = '成果未交付，请先保全成果并核对回传和导入';
+      else if (remoteExited(remote, member)) reason = '待释放，请先处理成果再申请释放';
+      else if (!state?.status) reason = '无法核实派发或退出，请用原账号和发起设备重连核对';
+      else if (state.stopRequested || ['stop-unconfirmed', 'failed', 'stopped'].includes(state.status)) {
+        reason = '等待退出，请在执行设备确认停止';
+      } else reason = '已派发或仍在执行，请先停止并确认退出';
+      // RuntimeSwarms mirrors its members in the Workstream agent list.
+      const name = 'name' in member ? member.name : member.handle;
+      blockers.set(id, [name, remoteDeviceId, remoteTaskId, reason].filter(Boolean).join(' · '));
+    }
+    return [...blockers.values()];
+  }
+
+  private assertRemoteTasksReleased(ws: Workstream, beforeStop = false) {
+    for (const member of this.remoteMembers(ws)) {
+      if (!member.remoteTaskId || remoteSettled(this.deps.remote, member)) continue;
+      if (beforeStop && !remoteExited(this.deps.remote, member)) continue;
+      throw new WorkstreamError('operation_rejected',
+        '远端任务尚未确认释放。请先处理未交付成果，在发起设备请求释放，待执行设备确认后再删除工作流。',
+        { reason: 'remote_release_required' });
+    }
+  }
+
+  private async deleteHeld(workstreamId: string, opts: { force?: boolean; beforeRemove?: () => Promise<void> }) {
     const ws = this.requireWorkstream(workstreamId);
     this.store.assertWritable(ws.id);
     this.refuseDefaultLifecycle(ws, '删除');
+    this.deps.assertDeletable?.(ws.id);
+    this.assertRemoteTasksReleased(ws, true);
+    await this.settleWorkspaces(ws.id);
     const dirty: string[] = [];
     for (const path of this.ownedWorktrees(ws)) {
       try {
@@ -1893,22 +3453,71 @@ export class WorkstreamService {
     }
     const previous = ws.status;
     if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: 'archived' });
+    this.git.clearApprovals(ws.id);
     try {
+      await this.store.flushWorkstreamDurable(ws.id);
       await this.stopWorkstreamWriters(ws, '删除 Workstream');
+      this.assertRemoteTasksReleased(ws);
     } catch (error) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
       throw error;
     }
     const agents = this.store.listAgents(ws.id, { includeArchived: true }).filter((a) => a.role !== 'orchestrator');
+    const swarm = this.bridge.swarm;
+    const ownedSwarms = swarm ? this.ownedSwarmIds(ws) : [];
     const live = agents.filter((a) => this.hasLiveWriter(a));
-    if (live.length > 0) {
+    const liveSwarmMembers = swarm
+      ? ownedSwarms.flatMap((swarmId) => swarm.store.listMembers(swarmId).filter((m) => swarm.hasLiveWriter(m.id)))
+      : [];
+    if (live.length > 0 || liveSwarmMembers.length > 0) {
       if (previous !== 'archived') this.store.updateWorkstream(ws.id, { status: previous });
+      const names = [...new Set([...live.map((a) => `@${a.handle}`), ...liveSwarmMembers.map((m) => `@${m.name}`)])];
       throw new WorkstreamError(
         'operation_rejected',
-        `${live.map((a) => `@${a.handle}`).join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
+        `${names.join('、')} 的进程还没有确认退出，不能删除 Workstream；请稍后再试。`,
         { reason: 'writer_still_running' },
       );
     }
+    this.deps.assertDeletable?.(ws.id);
+    await this.deps.closeOrchestrators?.(ws.id);
+    await opts.beforeRemove?.();
+    // Snapshot each nested Swarm's Workstream-scoped delivery target before `removeWorkstream` drops `ws`.
+    const ownedSwarmTargets = new Map<string, string | null>(
+      swarm
+        ? ownedSwarms.map((swarmId) => {
+          const session = swarm.store.getSession(swarmId);
+          return [swarmId, session ? swarm.git.deliveryTarget(session) : null];
+        })
+        : [],
+    );
+    this.flushTimelineHistory();
+    swarm?.flushTimelineHistory();
+    let timelinesDetached = false;
+    let spaceForgotten = false;
+    let activeWorkstreamId: string | null;
+    try {
+      await this.deps.drainTimelines?.(ws.id);
+      timelinesDetached = true;
+      await this.space.forget?.(ws.id);
+      spaceForgotten = true;
+      this.assertRemoteTasksReleased(ws);
+      ({ activeWorkstreamId } = await this.store.removeWorkstream(ws.id));
+    } catch (error) {
+      if (spaceForgotten && this.space instanceof LocalSharedSpaceProvider) this.space.cancelRemoval(ws.id);
+      if (timelinesDetached) {
+        this.deps.timelineHistory?.cancelDetach(ws.id);
+        this.deps.cancelTimelineDetach?.(ws.id);
+      }
+      if (previous !== 'archived' && !this.store.isWorkstreamReadOnly(ws.id) && this.store.getWorkstream(ws.id)?.status === 'archived') {
+        this.store.updateWorkstream(ws.id, { status: previous });
+        await this.store.flushDurable().catch(() => undefined);
+      }
+      throw error;
+    }
+    this.deps.timelineHistory?.confirmDetach(ws.id);
+    await this.deps.agentModels?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] model settings of a deleted Workstream were kept:', error));
+    await this.objectives?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] the objective of a deleted Workstream was kept:', error));
+    for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);
     for (const agent of agents) {
       if (agent.role === 'swarm-member' || agent.archived === 'computer-deleted' || !agent.worktreePath || kept.has(agent.worktreePath)) continue;
@@ -1918,52 +3527,79 @@ export class WorkstreamService {
         if (existsSync(agent.worktreePath)) kept.add(agent.worktreePath);
       }
     }
-    const swarm = this.bridge.swarm;
     if (swarm) {
-      for (const swarmId of this.ownedSwarmIds(ws)) {
+      for (const swarmId of ownedSwarms) {
         if (!swarm.store.getSession(swarmId)) continue;
+        const deliveryTarget = ownedSwarmTargets.get(swarmId);
         for (const member of swarm.store.listMembers(swarmId)) {
-          if (member.state === 'killed' || member.roleKind !== 'member') continue;
-          try {
-            // Clean worktrees go as on a normal kill; a dirty one makes kill throw and is kept.
-            await swarm.killMember(swarmId, member.name, { force: false });
-          } catch {
-            await swarm.retireMember(member, 'killed');
+          if (member.roleKind !== 'member' || !member.worktreePath || member.integrationId) continue;
+          if (!kept.has(member.worktreePath)) {
+            try {
+              await swarm.cleanupDeletedMemberWorktree(swarmId, member, { deliveryTarget });
+            } catch {
+              // Dirty or unproven worktrees stay on disk and are reported below.
+            }
           }
-          if (member.worktreePath && existsSync(member.worktreePath)) kept.add(member.worktreePath);
+          if (existsSync(member.worktreePath)) kept.add(member.worktreePath);
         }
-        // Every member is retired now; drop the Swarm so no orphan record outlives its Workstream.
-        await swarm.removeSession(swarmId);
       }
-      // Its `swarms.json` lives in the Workstream folder that is removed below: stop writing it first.
-      await swarm.store.forgetWorkstream(ws.id);
+      await swarm.forgetWorkstream(ws.id, ownedSwarms);
     }
-    await opts.beforeRemove?.();
     for (const agent of agents) this.revokeAgentCredentials(agent.id);
     this.credentials.revokeWhere((record) => record.workstreamId === ws.id);
     this.orchestratorKeys.delete(ws.id);
     this.userKeys.delete(ws.id);
-    this.wakeQueue.forget(ws.id);
+    this.wakeQueue.forget(ws.id, 'workstream_deleted');
     this.rollover.forget(ws.id);
     this.tasks.invalidate(ws.id);
-    await this.space.forget?.(ws.id);
-    const { activeWorkstreamId } = await this.store.removeWorkstream(ws.id);
-    return { deleted: true, activeWorkstreamId, keptWorktrees: [...kept] };
+    if (this.space instanceof LocalSharedSpaceProvider) this.space.removeBodies(ws.id);
+    return { deleted: true as const, activeWorkstreamId, keptWorktrees: [...kept] };
   }
+  /**
+   * Observability only: Orchestrator system wakes in flight for at least `limitMs` (the delivery has a
+   * host bound; what remains stuck is overflow saving or the durable claim). Recorded on the board once,
+   * and once more at twice the limit; nothing is cancelled or re-sent.
+   */
+  sweepStalledWakes(limitMs: number): string[] {
+    if (this.closed) return [];
+    const found: string[] = [];
+    for (const stall of this.wakeQueue.sweepInFlight(limitMs)) {
+      const ws = this.store.getWorkstream(stall.key);
+      if (!ws || this.store.isWorkstreamReadOnly(ws.id)) continue;
+      found.push(ws.id);
+      this.store.appendBoardEvent(ws.id, {
+        kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+        summary: `[stalled] 给 Orchestrator 的系统唤醒已 ${Math.max(1, Math.round(stall.ageMs / 60_000))} 分钟没有完成投递${stall.escalated ? '（超过提醒阈值 2 倍）' : ''}，之后的系统唤醒都在排队。宿主不会重发或强制中断；请人查看 Orchestrator 会话状态。`,
+      });
+    }
+    return found;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.credentials.clear();
     this.orchestratorKeys.clear();
     this.userKeys.clear();
+    this.store.onStandaloneOutcomeUnknown = undefined;
     this.releaseWakeTargets();
+    this.releaseObjectiveWakes();
+    this.releaseTaskWakes();
     if (this.ownsWakeQueue) this.wakeQueue.close();
     else for (const ws of this.store.listWorkstreams()) this.wakeQueue.forget(ws.id);
     this.bridge.close();
+    // A worktree that is still being created is recorded before the store flushes (bounded; a later one is resumed at startup).
+    const preparing = this.runner.workspacePreparations();
+    if (preparing.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(preparing), new Promise<void>((resolve) => { timer = setTimeout(resolve, WORKSPACE_CLOSE_WAIT_MS); })]);
+      clearTimeout(timer);
+    }
     try {
       await this.runner.close();
     } finally {
-      if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) this.space.close();
+      if (this.ownsSpace && this.space instanceof LocalSharedSpaceProvider) await this.space.close();
+      await this.store.flushDurable();
     }
   }
 }

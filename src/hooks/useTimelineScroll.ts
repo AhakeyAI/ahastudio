@@ -101,7 +101,7 @@ export function useTimelineScroll(opts: {
 
   const onScroll = useCallback(() => {
     const scroller = scrollerRef.current;
-    if (!scroller) return;
+    if (!scroller || !scroller.clientHeight) return;
     const next = modeAfterScroll(modeRef.current, lastScrollTopRef.current, scroller);
     lastScrollTopRef.current = scroller.scrollTop;
     if (next !== modeRef.current) setMode(next);

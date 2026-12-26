@@ -289,11 +289,12 @@ export function forgetMemoryFact(text: string, fact: MemoryFact): string {
 
 /** Newest first: above the first fact, else at the end, or above a code fence the end is in. The
  *  text as it was when it already states the fact. `date` null writes an undated (person-owned) line. */
-export function addMemoryFact(text: string, fact: string, date: string | null): string {
+export function addMemoryFact(text: string, fact: string, date: string | null, source: string | null = null): string {
   const next = singleLine(defusedSeparators(fact))
   if (next === '') return text
   const { lines, eol } = splitLines(text)
-  const line = factLine('- ', date, next)
+  const cleanSource = source ? singleLine(defusedSeparators(source)) : null
+  const line = factLine('- ', date, next, cleanSource || null)
   const facts = lineFacts(lines)
   const key = rawFactKey(line)
   if (facts.some(parts => parts !== null && factKey(parts.text) === key)) return text
@@ -308,6 +309,29 @@ export function addMemoryFact(text: string, fact: string, date: string | null): 
   }
   const body = text.trimEnd()
   return `${body}${body === '' ? '' : `${eol}${eol}`}${line}${eol}`
+}
+
+/** The line facts added newest first go after, where `addMemoryFact` puts them: the last non-blank
+ *  line above the first fact (a heading, the intro), null when a fact opens the file; with no fact,
+ *  the last non-blank line. As `after` in a change, it keeps put-back lines out of the heading. */
+export function memoryAddAnchor(text: string): string | null {
+  const { lines } = splitLines(text)
+  const facts = lineFacts(lines)
+  const first = lines.findIndex((raw, index) => FACT_LINE.test(raw) && facts[index] !== null)
+  for (let index = (first === -1 ? lines.length : first) - 1; index >= 0; index -= 1) {
+    if (lines[index].trim() !== '') return lines[index]
+  }
+  return null
+}
+
+/** `lines` as added facts in order, the first where `addMemoryFact` puts one, each next after the last. */
+export function chainedBelow(text: string, lines: readonly string[]): MemoryLine[] {
+  let after = memoryAddAnchor(text)
+  return lines.map(line => {
+    const added = { line, after }
+    after = line
+    return added
+  })
 }
 
 /** Local calendar date as `YYYY-MM-DD`. */

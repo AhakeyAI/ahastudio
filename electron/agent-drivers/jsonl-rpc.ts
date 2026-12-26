@@ -4,7 +4,10 @@
 // - src/main/acp/transport/acp-json-rpc-peer.ts
 import type { Readable, Writable } from 'node:stream';
 
+import { trackAgentOutput } from './stream-pressure.js';
+
 export type JsonlRecord = Record<string, unknown>;
+
 export type JsonlRpcId = string | number;
 
 /** The remote answered the call with an error; the request itself was delivered. */
@@ -122,6 +125,7 @@ export class JsonlRpc {
   private buffer = '';
   private skipping = false;
   private seq = 0;
+  private readonly untrack: () => void;
   private terminal: Error | null = null;
 
   constructor(
@@ -135,6 +139,7 @@ export class JsonlRpc {
     this.requestTimeoutMs = options.requestTimeoutMs === undefined ? 30_000 : options.requestTimeoutMs;
     input.setEncoding('utf8');
     input.on('data', this.onData);
+    this.untrack = trackAgentOutput(input);
     input.once('end', this.onEnd);
     input.once('close', this.onEnd);
     input.on('error', this.onStreamError);
@@ -192,6 +197,7 @@ export class JsonlRpc {
   close(error: Error = new JsonlRpcClosedError()): void {
     if (this.terminal) return;
     this.terminal = error;
+    this.untrack();
     this.input.off('data', this.onData);
     this.input.off('end', this.onEnd);
     this.input.off('close', this.onEnd);

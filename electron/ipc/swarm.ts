@@ -5,12 +5,26 @@ import type { SwarmCaller } from '../swarm/swarm-types.js';
 import { buildSwarmSnapshot, listSwarmSummaries } from '../swarm/swarm-view.js';
 import type { IpcContext } from './context.js';
 import { assertForwardableMessage, handleSecure, mainWindowSenderPolicy } from './validators.js';
+import { GIT_APPROVAL_DECISIONS, GIT_APPROVAL_ID } from '../agent-runtime/git-delivery-approvals.js';
 
 const swarmId = z.string().regex(/^sw_[A-Za-z0-9_-]{1,64}$/);
 const sessionId = z.string().min(1).max(128);
 const memberName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 const CHANGE_THROTTLE_MS = 120;
-const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set(['start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant']);
+const SWARM_WRITE_CHANNELS: ReadonlySet<string> = new Set([
+  'start', 'unbind', 'approve-plan', 'post', 'member-action', 'respond-grant',
+  'git-delivery-update', 'git-integration-takeover', 'git-integration-resume', 'git-pending-settle',
+  'git-approval-respond', 'git-session-trust-revoke',
+]);
+/** An ASK approval id (`gap_` + 16 hex), shared with the Workstream channel. */
+export const gitApprovalId = z.string().regex(GIT_APPROVAL_ID);
+const gitCeiling = z.enum(['keep-changes', 'local-commit', 'push-branch', 'deliver-target']);
+const gitNames = z.array(z.string().trim().min(1).max(256)).max(32);
+/** The person's D7.1 delivery settings (agents never reach this channel). */
+export const gitDeliveryConfigSchema = z.object({
+  ceiling: gitCeiling.optional(), allowedRepos: gitNames.optional(), allowedRemotes: gitNames.optional(),
+  allowedTargetBranches: gitNames.optional(), protectedBranches: gitNames.optional(),
+}).strict();
 
 export interface SwarmIpcHost {
   service: SwarmService;
@@ -30,21 +44,34 @@ export interface SwarmIpcHost {
 const person = (id: string): SwarmCaller => ({ swarmId: id, role: 'user', name: 'user', memberId: null });
 
 /**
- * `swarm:*` IPC, parallel to `orchestration:*` and independent of the v1 OrchestrationService:
+ * `swarm:*` IPC, parallel to `workstream:*`:
  * the Swarm panel reads snapshots and member timelines straight from `electron/swarm/`.
  */
 export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose: () => void } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
+  const settleForRead = () => (host.service.store.settleForRead
+    ? host.service.store.settleForRead()
+    : host.service.store.flushDurable().catch(() => undefined));
   const secure = <T extends z.ZodTypeAny>(name: string, schema: T, handler: (input: z.infer<T>) => unknown) =>
     handleSecure(`swarm:${name}`, {
       authorize, schema,
       handler: async (input) => {
         const target = input as { swarmId?: unknown; sessionId?: unknown } | null;
-        if (SWARM_WRITE_CHANNELS.has(name)) {
+        const isWrite = SWARM_WRITE_CHANNELS.has(name);
+        if (isWrite) {
           if (typeof target?.swarmId === 'string') host.assertSwarmWritable?.(target.swarmId);
           if (typeof target?.sessionId === 'string') host.assertSessionWritable?.(target.sessionId);
+        } else {
+          await settleForRead();
         }
-        return { ok: true, ...(await handler(input) as Record<string, unknown>) };
+        try {
+          const result = await handler(input) as Record<string, unknown>;
+          if (isWrite) await host.service.store.flushDurable();
+          return { ok: true, ...result };
+        } catch (error) {
+          await settleForRead();
+          throw error;
+        }
       },
     });
   const { service } = host;
@@ -85,17 +112,38 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
   }).strict(), async (input) => ({
     result: await service.respondGrantRequest(input.swarmId, input.memberId, input.requestId, input.allow, input.reason),
   }));
-  secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), (input) => {
+  // D7.1 managed Git delivery: person-only settings, read-only integration snapshot, takeover / resume.
+  secure('git-delivery-update', z.object({
+    swarmId, config: gitDeliveryConfigSchema.nullable().optional(), goal: gitCeiling.nullable().optional(),
+  }).strict(), async (input) => {
+    const session = await service.updateGitDelivery(input.swarmId, {
+      ...(input.config !== undefined ? { config: input.config } : {}), ...(input.goal !== undefined ? { goal: input.goal } : {}),
+    });
+    return { gitDeliveryConfig: session.gitDeliveryConfig ?? null, gitDeliveryGoal: session.gitDeliveryGoal ?? null };
+  });
+  secure('git-delivery-snapshot', z.object({ swarmId }).strict(), (input) => ({ git: service.gitDeliverySnapshot(input.swarmId) }));
+  secure('git-integration-takeover', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.takeoverIntegration(input.swarmId) }));
+  secure('git-integration-resume', z.object({ swarmId }).strict(), async (input) => ({ integration: await service.resumeIntegration(input.swarmId) }));
+  secure('git-pending-settle', z.object({
+    swarmId, memberId: z.string().min(1).max(64).optional(), mode: z.enum(['reconcile', 'discard']),
+  }).strict(), async (input) => ({
+    result: await service.settlePendingGitAction(input.swarmId, { memberId: input.memberId ?? null, mode: input.mode }),
+  }));
+  secure('git-approval-respond', z.object({
+    swarmId, approvalId: gitApprovalId, decision: z.enum(GIT_APPROVAL_DECISIONS),
+  }).strict(), async (input) => ({ outcome: await service.respondGitApproval(input.swarmId, input.approvalId, input.decision) }));
+  secure('git-session-trust-revoke', z.object({ swarmId }).strict(), (input) => service.revokeGitSessionTrust(input.swarmId));
+  secure('member-timeline', z.object({ swarmId, memberId: z.string().min(1).max(64) }).strict(), async (input) => {
     const member = service.store.getMember(input.memberId);
     if (!member || member.swarmId !== input.swarmId) throw new Error('成员不存在');
-    return { timeline: service.memberTimeline(input.memberId) };
+    return { timeline: await service.loadedMemberTimeline(input.memberId) };
   });
 
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('swarm:member-timeline-patch', patch), 40);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => send('swarm:member-timeline-patch', patch), 40, ctx.liveCommandOutputs, ctx.timelineWatches);
   const offTimeline = host.onMemberTimeline((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });

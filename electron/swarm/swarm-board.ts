@@ -31,6 +31,25 @@ export function parsePostText(text: string): ParsedPostText {
   return { mentions, channelMentions, refs, isDone };
 }
 
+/** The lasting facts a member's post offers under `Memory candidates:` (or 记忆候选), one per bullet. */
+export function memoryCandidates(text: string): string[] {
+  const lines = text.split(/\r?\n/)
+  const at = lines.findIndex(line => /^\s*(?:[-*#>]+\s*)?\**\s*(?:memory\s+candidates|记忆候选)\**\s*[:：]?/i.test(line))
+  if (at < 0) return []
+  const found: string[] = []
+  const keep = (raw: string) => {
+    const fact = raw.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').replace(/\s+/g, ' ').trim()
+    if (fact && !/^(?:none|n\/a|无|没有)[.。]?$/i.test(fact)) found.push(fact.slice(0, 500))
+  }
+  keep(lines[at]!.replace(/^.*?(?:memory\s+candidates|记忆候选)\**\s*[:：]?\**/i, ''))
+  for (const line of lines.slice(at + 1)) {
+    if (found.length >= 8) break
+    if (/^\s*(?:[-*•]|\d+[.)])\s+\S/.test(line)) keep(line)
+    else if (line.trim() !== '') break
+  }
+  return found
+}
+
 /** Whether `viewer` may read `post` (main + subscribed channels; legacy blind posts stay hidden from members). */
 export function canSeePost(post: SwarmPost, viewer: SwarmCaller, member: SwarmMember | null): boolean {
   if (viewer.role === 'coordinator' || viewer.role === 'user') return true;
@@ -47,7 +66,7 @@ export interface WakeResolution {
 }
 
 /**
- * Who a post wakes (§5.2): `@name`, `@group` (`audit` -> `audit-1..k`), `@#channel` subscribers,
+ * Who a post wakes: `@name`, `@group` (`audit` -> `audit-1..k`), `@#channel` subscribers,
  * and `@all` only from the coordinator or person.
  */
 export function resolveWakeTargets(input: {
@@ -109,7 +128,7 @@ function pairKey(a: string, b: string): string {
 }
 
 /**
- * Ring breaker (§5.2 guard 2). Member-to-member wakes count per unordered pair; the coordinator
+ * Ring breaker. Member-to-member wakes count per unordered pair; the coordinator
  * or person speaking resets every count. A pair over `limit` is not woken and is reported instead.
  * Mutates `session.peerWakeCounts`.
  */

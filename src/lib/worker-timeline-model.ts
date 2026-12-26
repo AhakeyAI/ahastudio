@@ -1,8 +1,6 @@
 // Pure helpers for the Agent session timeline: patch merging, step grouping, and formatting.
 import type {
   AgentSessionInfo,
-  OrchestrationDispatchRecord,
-  OrchestrationDispatchStage,
   WorkerTimelineFileChange,
   WorkerTimelineItem,
   WorkerTimelinePatch,
@@ -108,6 +106,41 @@ function turnBytes(turn: WorkerTimelineTurn): number {
   const size = bytes({ ...turn, items: [] }) +
     turn.items.reduce((sum, item, index) => sum + bytes(item) + (index ? 1 : 0), 0);
   sizes.set(turn, size);
+  return size;
+}
+
+/** Bound the race between subscribing and obtaining the authoritative snapshot.
+ * If a dropped change is newer than the read, request a fresh base before publishing. */
+export function createTimelineReplay() {
+  let patches: WorkerTimelinePatch[] = [];
+  let size = 0, dropped = -1;
+  return {
+    push(patch: WorkerTimelinePatch) {
+      size += bytes({ ...patch, turns: [] });
+      for (const turn of patch.turns) size += turnBytes(turn);
+      if (patches.length >= 128 || size > 4 * 1024 * 1024) {
+        dropped = Math.max(dropped, patch.seq, ...patches.map(p => p.seq));
+        patches = [];
+        size = 0;
+      } else patches.push(patch);
+    },
+    take(seq: number): WorkerTimelinePatch[] | null {
+      const result = seq >= dropped ? patches : null;
+      patches = [];
+      dropped = -1;
+      size = 0;
+      return result;
+    },
+  };
+}
+
+/** Shares the immutable item/turn size cache with patch trimming. */
+export function timelineBytes(snapshot: WorkerTimelineSnapshot): number {
+  const cached = sizes.get(snapshot);
+  if (cached !== undefined) return cached;
+  const size = bytes({ ...snapshot, turns: [] }) +
+    snapshot.turns.reduce((sum, turn, i) => sum + turnBytes(turn) + (i ? 1 : 0), 0);
+  sizes.set(snapshot, size);
   return size;
 }
 
@@ -239,7 +272,7 @@ const SPEC_OPEN_RE = /^=== (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 const SPEC_CLOSE_RE = /^=== END (?:TASK SPECIFICATION|FOLLOW-UP INSTRUCTIONS) ===$/;
 
 // The header line electron/orchestration/coordinator-prompt.ts puts on a session wake-up.
-const SYSTEM_WAKE_HEAD_RE = /^\[AhaStation system wake-up\b[^\]]*\]$/;
+const SYSTEM_WAKE_HEAD_RE = /^\[AhaStudio system wake-up\b[^\]]*\]$/;
 
 /** Splits a system wake-up prompt into the messages it carries and the header meant for the agent. */
 export function splitSystemWake(prompt: string): { body: string; header: string | null } {
@@ -359,6 +392,23 @@ export function totalTokenUsage(snapshot: WorkerTimelineSnapshot | null): { inpu
 export function activeTimelineTurn(snapshot: WorkerTimelineSnapshot | null): WorkerTimelineTurn | null {
   const last = snapshot?.turns.at(-1);
   return last && last.status === 'running' ? last : null;
+}
+
+export type PlanItem = Extract<WorkerTimelineItem, { kind: 'plan' }>;
+
+/**
+ * The checklist docked above the composer: the latest step plan of the newest turn, while that turn
+ * runs or some step is unfinished. An older turn's plan never lingers once a new turn starts.
+ */
+export function activePlan(snapshot: WorkerTimelineSnapshot | null): PlanItem | null {
+  const turn = snapshot?.turns.at(-1);
+  if (!turn) return null;
+  for (let i = turn.items.length - 1; i >= 0; i -= 1) {
+    const item = turn.items[i]!;
+    if (item.kind !== 'plan' || item.steps.length === 0) continue;
+    return turn.status === 'running' || item.steps.some((step) => step.status !== 'completed') ? item : null;
+  }
+  return null;
 }
 
 type ApprovalItem = Extract<WorkerTimelineItem, { kind: 'approval' }>;

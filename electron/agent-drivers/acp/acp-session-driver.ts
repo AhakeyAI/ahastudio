@@ -5,6 +5,8 @@
 // - src/main/acp/requests/acp-structured-permission-handler.ts
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
+import { appClientInfo } from '../../app-identity.js';
+import { validateApprovedTools } from '../../orchestration/agent-session-driver.js';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -74,17 +76,11 @@ export interface AcpDriverOptions {
   env?: NodeJS.ProcessEnv;
   /** ACP `mcpServers` for every session/new|load|resume (the Aha server when orchestrating); none by default. */
   mcpServers?: readonly AcpMcpServer[];
-  /**
-   * The Aha server's role in `mcpServers`. A Coordinator's Aha tools are approved without a prompt
-   * (the orchestration service gates the ones that change Workers or Git history); a Worker's only
-   * for its dispatch contract.
-   */
+  /** ACP uses the mounted server role and explicit worker permissions. */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
     serverName?: string;
-    allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy dispatch contract. */
-    approvedTools?: readonly string[];
+    approvedTools: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
@@ -106,7 +102,7 @@ export interface AcpMcpServer {
 
 /** ACP has no developer-instructions field, so session rules lead the first prompt of each process. */
 export function acpPromptWithInstructions(instructions: string, prompt: string): string {
-  return `${instructions}\n\n[End of AhaStation session instructions. The message follows.]\n\n${prompt}`;
+  return `${instructions}\n\n[End of AhaStudio session instructions. The message follows.]\n\n${prompt}`;
 }
 
 function toolStatus(status: unknown, previous?: WorkerTimelineItemStatus): WorkerTimelineItemStatus {
@@ -231,6 +227,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     private readonly events: AgentSessionEvents,
     options: AcpDriverOptions = {},
   ) {
+    if (options.ahaMcp) validateApprovedTools(options.ahaMcp.approvedTools);
     this.provider = spec.driver;
     this.capabilities = { resume: true, steer: driverCapabilities(spec.driver).supportsSteer, policies: driverCapabilities(spec.driver).policies };
     this.acceptanceWindowMs = options.acceptanceWindowMs ?? 1_500;
@@ -551,8 +548,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     ];
     const tool = names.map(parseAhaMcpToolName).find(Boolean);
     return tool ? ahaToolDecision(this.ahaMcp.role, tool, this.policy, {
-      allowSubWorkers: this.ahaMcp.allowSubWorkers,
-      ...(this.ahaMcp.approvedTools !== undefined ? { approvedTools: this.ahaMcp.approvedTools } : {}),
+      approvedTools: this.ahaMcp.approvedTools,
     }) : null;
   }
 
@@ -578,7 +574,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     return this.rpc.request('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...this.spec.dialect.clientCapabilities },
-      clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
+      clientInfo: appClientInfo(),
     }).then((value) => {
       const response = object(value);
       if (response.protocolVersion !== ACP_PROTOCOL_VERSION) {
@@ -965,7 +961,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     // A sandboxed worker's answers never persist: no "always" option in either direction.
     const reject = pick(this.scope === 'direct' ? ['reject_once', 'reject_always'] : ['reject_once']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
-    // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
+    // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
     const sandboxBypass = object(request.toolCall).dangerouslyDisableSandbox === true ||
@@ -1039,20 +1035,22 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const blocked = error ? undefined : this.spec.dialect.hookBlock?.(result._meta);
     if (blocked) this.timeline(turn, { type: 'notice', level: 'warning', text: `本轮被 Hook 拦截：${blocked.reason}` });
     const reason = text(result.stopReason) ?? 'end_turn';
+    const finalText = turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : '';
+    const replyError = !error && !blocked && reason === 'end_turn' ? this.spec.dialect.replyError?.(finalText) : undefined;
     // An agent that stops on its own (e.g. after a refused tool) also says `cancelled`; only our stop interrupts.
-    const stopReason = error ? 'failed'
+    const stopReason = error || replyError ? 'failed'
       : blocked || reason === 'end_turn' ? 'completed'
         : reason === 'cancelled' ? (turn.cancelRequested ? 'interrupted' : 'completed') : 'failed';
     const failure = error
       ? this.spec.dialect.promptErrorDetail?.(error) ?? error.message
-      : stopReason === 'failed'
+      : replyError ? replyError : stopReason === 'failed'
         ? reason === 'max_tokens' ? '已达到模型输出上限' : reason === 'refusal' ? '模型拒绝回答' : `本轮结束：${reason}`
         : null;
     const usage = numericFields(result.usage);
     this.closeStreamSegment(turn, 'both');
     this.finishTurn(turn);
     this.events.onTurnCompleted(turn.turnKey, {
-      turnId: turn.turnId, stopReason, finalText: this.redact(turn.lastMessage ? turn.messages.get(turn.lastMessage) ?? '' : ''),
+      turnId: turn.turnId, stopReason, finalText: this.redact(finalText),
       diff: null, usage: Object.keys(usage).length ? usage : null, error: failure === null ? null : this.redact(failure),
     });
   }

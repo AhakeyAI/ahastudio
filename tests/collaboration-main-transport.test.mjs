@@ -16,6 +16,23 @@ async function mountWorker(t, device) {
   await device.call('mountWorker', server.httpServer.address().port);
 }
 
+async function remotePort(device, devices) {
+  const origin = await device.call('origin');
+  const attempts = new Map();
+  return {
+    origin: () => origin, listDevices: () => devices, status: () => ({ text: null }),
+    attempt: (member, target, key, id) => {
+      const task = attempts.get(id);
+      if (key === origin && member === task?.requestId && target === task?.targetDeviceId) return task.attemptId;
+    },
+    async dispatch(input) {
+      const id = await device.call('dispatch', input);
+      attempts.set(id, await device.call('task', id));
+      return id;
+    },
+  };
+}
+
 test('dual Electron delivers live folded device metrics directly and after a Hub failover', {
   skip: !fixtureAvailable, timeout: 90_000,
 }, async t => {
@@ -80,6 +97,7 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   await a.call('connect', hub.account, hub.token);
   await b.call('connect', hub.account, hub.token);
   await b.call('configureDevice', true);
+  await b.call('allowOriginApproval');
   const { deviceId } = await until(() => b.call('getStatus'), status => status.connected);
   await until(() => a.call('supportsWorker', deviceId));
   await until(() => a.call('webrtcPath', deviceId), path => /-direct$/.test(path));
@@ -117,10 +135,7 @@ test('dual Electron starts a Workstream-compatible worker on a new local reposit
   const directBefore = await a.call('relayCounts');
   const devices = await until(() => a.call('listDevices'), result =>
     result.devices.some(device => device.deviceId === deviceId && device.availableSlots > 0));
-  const remote = {
-    listDevices: () => devices, status: () => ({ text: null }),
-    dispatch: input => a.call('dispatch', input),
-  };
+  const remote = await remotePort(a, devices);
   const brainPrompt = t.mock.fn(async () => 'private-index\n');
   const rt = await makeRuntime(t, { root: dir, repo, availableClis: [], extra: { remote, brainPrompt },
     autonomy: { memberCeiling: { policy: 'workspace-write', permission: { permissionMode: 'accept-edits', readOnly: false } } } });
@@ -285,7 +300,7 @@ test('Swarm MCP delivers the retained result after restarting the target Electro
   skip: !fixtureAvailable, timeout: 100_000,
 }, async t => {
   const { SwarmService } = await import('../dist-electron/swarm/swarm-service.js');
-  const { SwarmStore } = await import('../dist-electron/swarm/swarm-store.js');
+  const { runtimeMesh } = await import('./helpers/sqlite-runtime.mjs');
   const { SwarmHttpServer } = await import('../dist-electron/swarm/swarm-http.js');
   const dir = await mkdtemp(join(tmpdir(), 'aha-swarm-retry-'));
   const profile = join(dir, 'B');
@@ -310,13 +325,12 @@ test('Swarm MCP delivers the retained result after restarting the target Electro
   const { deviceId } = await until(() => b.call('getStatus'), status => status.connected);
   const devices = await until(() => a.call('listDevices'), result =>
     result.devices.some(device => device.deviceId === deviceId && device.availableSlots > 0));
-  const store = new SwarmStore(() => join(dir, 'swarm.json'));
-  store.load();
+  const { mesh: store } = await runtimeMesh(t, dir);
   let taskId;
+  const remote = await remotePort(a, devices);
   const service = new SwarmService({
     store, endpointUrl: () => http.url, availableClis: () => [], launchDriver: () => assert.fail('local launch'),
-    remote: { listDevices: () => devices, status: () => ({ text: null }),
-      dispatch: async input => { taskId = await a.call('dispatch', input); return taskId; } },
+    remote: { ...remote, dispatch: async input => { taskId = await remote.dispatch(input); return taskId; } },
   });
   const http = new SwarmHttpServer(service);
   await http.listen();

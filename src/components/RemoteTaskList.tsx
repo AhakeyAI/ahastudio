@@ -5,7 +5,7 @@ import { isSamePath } from '../lib/git-panel-model';
 import { useRemoteTasks } from '../hooks/useStageWindows';
 import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
 import { remotePathLabels } from './RemoteTerminalStage';
-import { stageWindowStore } from '../lib/stage-window-store';
+import { stageWindowStore, type StageWindow } from '../lib/stage-window-store';
 
 type Tasks = Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>;
 function remoteInfo(task: Tasks[number]) {
@@ -19,8 +19,8 @@ function remoteInfo(task: Tasks[number]) {
   };
 }
 
-function openTask(task: Tasks[number]) {
-  return stageWindowStore.openRemoteWorker(task.title, remoteInfo(task));
+function openTask(task: Tasks[number], owner?: NonNullable<StageWindow['remote']>['owner']) {
+  return stageWindowStore.openRemoteWorker(task.title, { ...remoteInfo(task), owner });
 }
 
 export function RemoteLocation({ id, svg }: { id?: string; svg?: boolean }) {
@@ -35,14 +35,17 @@ export function RemoteLocation({ id, svg }: { id?: string; svg?: boolean }) {
   return <small className="remote-location" title={task.error || detail}>{detail}</small>;
 }
 
-export async function openRemoteMember(taskId: string, onNotify?: (message: string) => void, select?: (path: string) => void) {
+export async function openRemoteMember(
+  taskId: string, onNotify?: (message: string) => void, select?: (path: string) => void,
+  owner?: NonNullable<StageWindow['remote']>['owner'], attempt?: string,
+) {
   try {
     const rows = await window.vibeMeet.collaboration.listRemoteTasks();
     if (!Array.isArray(rows)) throw new Error('远端任务列表不可用');
-    const task = rows.find(row => row.taskId === taskId);
+    const task = rows.find(row => row.taskId === taskId && (!attempt || row.attemptId === attempt));
     if (task && !task.revoked) {
       select?.(task.projectRoot);
-      await openTask(task);
+      await openTask(task, owner);
     }
     else onNotify?.('远端工作区尚未就绪。');
   } catch {
@@ -118,6 +121,7 @@ export function RemoteRow({ task, onNotify = () => {}, inline, global, children 
   task: Tasks[number]; onNotify?(message: string): void; inline?: boolean; global?: boolean;
 }) {
   const onReview = useContext(ReviewContext);
+  const [busy, setBusy] = useState(false);
   const recover = async (task: Tasks[number]) => {
     if (!task.recovery) return;
     const { token, label } = task.recovery;
@@ -162,11 +166,18 @@ export function RemoteRow({ task, onNotify = () => {}, inline, global, children 
         {task.result?.error && task.result.error !== task.error && <small title={task.result.error}>{task.result.error}</small>}
       </div>
       {children}
-      {(task.canStop || task.canRelease) && <button type="button" onClick={() => {
+      {(task.canStop || task.canRelease) && <button type="button" disabled={busy} onClick={() => {
+        if (busy) return;
+        const message = task.canRelease
+          ? '释放远端任务？释放后无法继续追问，也无法从此任务审查成果、重试导入或受管合入。请先处理需要保留的成果。'
+          : '停止远端任务？停止后将无法继续追问。';
+        if (!window.confirm(message)) return;
+        setBusy(true);
         void window.vibeMeet.collaboration.controlRemoteWorker({
           dispatchId: task.dispatchId, attemptId: task.attemptId, operation: task.canRelease ? 'release' : 'stop',
         }).then(result => { if (!result.ok) onNotify(result.error ?? '远端操作失败'); })
-          .catch(() => onNotify('远端操作失败，请检查连接。'));
+          .catch(() => onNotify('远端操作失败，请检查连接。'))
+          .finally(() => setBusy(false));
       }}>{task.canRelease ? '释放' : '停止'}</button>}
     </div>;
 }

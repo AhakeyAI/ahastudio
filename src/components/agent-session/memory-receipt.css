@@ -4,7 +4,7 @@
 .memory-receipt-head { display: inline-flex; align-items: flex-start; gap: 4px; max-width: 100%; padding: 2px 2px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .memory-receipt-head:hover { color: var(--asv-ink, var(--workspace-ink-strong)); }
 .memory-receipt-head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-.memory-receipt-chevron { flex-shrink: 0; margin-top: 3px; transition: transform 150ms; }
+.memory-receipt-chevron { flex-shrink: 0; margin-top: 3px; transition: transform var(--dur-base) var(--ease-standard); }
 .memory-receipt-chevron.is-open { transform: rotate(90deg); }
 .memory-receipt-body { margin-top: 4px; padding: 2px 0 2px 12px; border-left: 2px solid var(--asv-line, var(--workspace-line)); display: flex; flex-direction: column; gap: 6px; color: var(--asv-ink, var(--workspace-ink)); overflow-wrap: anywhere; }
 .memory-receipt-body p { margin: 0; line-height: 1.5; }
@@ -13,9 +13,13 @@
 .memory-receipt-actions { display: flex; gap: 12px; }
 .memory-receipt-actions button { padding: 0; border: 0; background: transparent; color: var(--asv-ink-2, var(--workspace-muted)); font: inherit; font-size: 11.5px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .memory-receipt-actions button:hover { color: var(--asv-ink, var(--workspace-ink-strong)); }
-.memory-tidy-line { display: flex; align-items: center; gap: 4px; margin: 0 0 6px; padding: 0 2px; color: var(--asv-ink-2, var(--workspace-muted)); font-size: 12px; }
+.memory-tidy-line { display: flex; align-items: center; gap: 4px; width: 100%; max-width: var(--asv-width); margin: 0 auto 6px; padding: 0 2px; pointer-events: auto; color: var(--asv-ink-2, var(--workspace-muted)); font-size: 12px; }
 .memory-tidy-line-main { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .memory-tidy-line-main:hover { color: var(--asv-ink, var(--workspace-ink-strong)); text-decoration: underline; text-underline-offset: 2px; }
 .memory-tidy-line-close { display: inline-flex; padding: 2px; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; opacity: 0.7; }
 .memory-tidy-line-close:hover { opacity: 1; }
 @media (prefers-reduced-motion: reduce) { .memory-receipt-chevron { transition: none; } }
+.memory-receipt-head, .memory-receipt-actions button, .memory-tidy-line-main, .memory-tidy-line-close { transition: color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
+.memory-receipt-chevron { transition: transform var(--dur-base) var(--ease-out-expo); }
+.memory-receipt-body, .memory-tidy-line { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+@media (prefers-reduced-motion: reduce) { .memory-receipt-body, .memory-tidy-line { animation: none; } }

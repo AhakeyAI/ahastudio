@@ -64,9 +64,27 @@
   --status-info: #1E66F5;
   --status-soft-pct: 12%;
 
+  /* ---- Chart series (Catppuccin Latte), told apart by hue only: never state, never chrome ---- */
+  --chart-1: var(--accent);
+  --chart-2: #179299;
+  --chart-3: #FE640B;
+  --chart-4: #1E66F5;
+  --chart-5: #EA76CB;
+  --chart-6: #DF8E1D;
+
+  /* ---- Material: a 1px lit top edge and a translucent floating surface (always paired with --blur-floating) ---- */
+  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.72);
+  --bg-floating: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  --overlay-scrim: color-mix(in srgb, var(--seed-fg) 22%, transparent);
+
   /* ---- Elevation: exactly three tiers ---- */
-  --shadow-xs: 0 1px 2px rgb(76 79 105 / 0.08);
-  --shadow-floating: 0 10px 28px rgb(76 79 105 / 0.16), 0 2px 6px rgb(76 79 105 / 0.06);
+  --shadow-xs: 0 1px 2px rgb(76 79 105 / 0.08), var(--highlight-top);
+  --shadow-floating:
+    0 18px 44px -10px rgb(76 79 105 / 0.22),
+    0 4px 12px -2px rgb(76 79 105 / 0.08),
+    0 1px 2px rgb(76 79 105 / 0.05),
+    var(--highlight-top);
+  --shadow-tooltip: 0 4px 12px -2px rgb(76 79 105 / 0.16), 0 1px 2px rgb(76 79 105 / 0.06);
 
   /* ---- Tooltip / inverted chip ---- */
   --tooltip-bg: var(--ink-strong);
@@ -124,8 +142,23 @@
   --status-info: #89B4FA;
   --status-soft-pct: 16%;
 
-  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.32);
-  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.48), 0 2px 8px rgb(0 0 0 / 0.28);
+  --chart-2: #94E2D5;
+  --chart-3: #FAB387;
+  --chart-4: #89B4FA;
+  --chart-5: #F5C2E7;
+  --chart-6: #F9E2AF;
+
+  --highlight-top: inset 0 1px 0 color-mix(in srgb, var(--seed-fg) 8%, transparent);
+  --bg-floating: color-mix(in srgb, var(--bg-surface) 82%, transparent);
+  --overlay-scrim: rgb(0 0 0 / 0.44);
+
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.32), var(--highlight-top);
+  --shadow-floating:
+    0 20px 48px -10px rgb(0 0 0 / 0.6),
+    0 4px 14px -2px rgb(0 0 0 / 0.34),
+    0 1px 2px rgb(0 0 0 / 0.3),
+    var(--highlight-top);
+  --shadow-tooltip: 0 4px 14px -2px rgb(0 0 0 / 0.5), 0 1px 2px rgb(0 0 0 / 0.3);
 
   --tooltip-bg: color-mix(in srgb, var(--seed-fg) 14%, var(--seed-bg));
   --tooltip-ink: var(--ink-strong);
@@ -171,6 +204,8 @@
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
+  /* Menu shell: concentric with a --radius-sm item inside 4px of padding. */
+  --radius-menu: 10px;
   --radius-lg: 12px;
   --radius-pill: 999px;
 
@@ -182,93 +217,25 @@
   --fs-meta: 12px;
   --fs-label: 11px;
 
-  /* ---- Motion ---- */
-  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur-fast: 120ms;
-  --dur-base: 200ms;
+  /* ---- Motion: curves ---- */
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);     /* hover, colour, small state changes */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);      /* entrances, expanding, things arriving */
+  --ease-spring-soft: cubic-bezier(0.34, 1.36, 0.64, 1); /* thumbs, sliders, check marks (transform only) */
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);       /* panels and indicators travelling between two places */
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);             /* leaving: accelerate away */
+  /* ---- Motion: durations. Exactly three steps; the role names below alias them. ---- */
+  --dur-1: 100ms;   /* press, hover, focus, icon swap, exits */
+  --dur-2: 180ms;   /* popovers, menus, switches, disclosure */
+  --dur-3: 240ms;   /* dialogs, side panels, view changes */
+  --dur-micro: var(--dur-1);
+  --dur-fast: var(--dur-1);
+  --dur-base: var(--dur-2);
+  --dur-panel: var(--dur-3);
   --loading-reveal-delay: 200ms;
-
-  /* ---- Legacy aliases (styles.css / aha-ui.css generation). Migrate callers, then delete. ---- */
-  --surface-0: var(--bg-canvas);
-  --surface-1: var(--bg-surface);
-  --surface-2: var(--bg-surface);
-  --surface-3: var(--bg-hover);
-  --surface-glass: color-mix(in srgb, var(--bg-surface) 86%, transparent);
-  --surface-input: var(--bg-input);
-  --text-1: var(--ink-primary);
-  --text-2: var(--ink-primary);
-  --text-3: var(--ink-muted);
-  --border-1: var(--border-subtle);
-  --border-2: var(--border-strong);
-  --accent-glow: color-mix(in srgb, var(--accent) 30%, transparent);
-  --danger: var(--status-danger);
-  --danger-soft: var(--status-danger-soft);
-  --danger-result-soft: var(--status-danger-soft);
-  --warn: var(--status-warning);
-  --success: var(--status-success);
-  --success-soft: var(--status-success-soft);
-  --shadow-card: var(--shadow-xs);
-  --shadow-soft: var(--shadow-xs);
-  --shadow-lg: var(--shadow-floating);
-  --transition: 180ms cubic-bezier(0.4, 0, 0.2, 1);
-  --bg-app: var(--bg-canvas);
-  --bg-stage: var(--bg-surface);
-  --bg-tile: var(--bg-surface);
-  --bg-elevated: var(--bg-surface);
-  --bg-glass: var(--surface-glass);
-  --bg-panel: var(--bg-sidebar);
-  --bg-primary: var(--bg-canvas);
-  --bg-secondary: var(--bg-surface);
-  --bg-tertiary: var(--bg-surface);
-  --border-soft: var(--border-subtle);
-  --text-primary: var(--ink-primary);
-  --text-secondary: var(--ink-primary);
-  --text-muted: var(--ink-muted);
-
-  /* Legacy --aha-* names (aha-tokens.css generation). */
-  --aha-accent: var(--accent);
-  --aha-accent-soft: var(--accent-soft);
-  --aha-run: var(--status-success);
-  --aha-run-soft: var(--status-success-soft);
-  --aha-attend: var(--status-warning);
-  --aha-attend-soft: var(--status-warning-soft);
-  --aha-danger: var(--status-danger);
-  --aha-danger-soft: var(--status-danger-soft);
-  --aha-info: var(--status-info);
-  --aha-info-soft: var(--status-info-soft);
-  --aha-quota-ok: var(--status-success);
-  --aha-quota-warn: var(--status-warning);
-  --aha-quota-crit: var(--status-danger);
-  --aha-bg-canvas: var(--bg-canvas);
-  --aha-bg-surface: var(--bg-sidebar);
-  --aha-bg-raised: var(--bg-surface);
-  --aha-bg-overlay: var(--surface-glass);
-  --aha-border-subtle: var(--border-subtle);
-  --aha-border-strong: var(--border-strong);
-  --aha-text-primary: var(--ink-primary);
-  --aha-text-secondary: var(--ink-muted);
-  --aha-text-tertiary: var(--ink-faint);
-  --aha-r-sm: var(--radius-sm);
-  --aha-r-md: var(--radius-md);
-  --aha-r-lg: var(--radius-lg);
-  --aha-r-xl: 18px;
-  --aha-r-pill: var(--radius-pill);
-  --aha-shadow-card: var(--shadow-xs);
-  --aha-shadow-overlay: var(--shadow-floating);
-  --aha-shadow-modal: var(--shadow-floating);
-  --aha-ease-standard: var(--ease-standard);
-  --aha-ease-emphasis: cubic-bezier(0.34, 1.3, 0.4, 1);
-  --aha-dur-fast: var(--dur-fast);
-  --aha-dur-base: var(--dur-base);
-  --aha-dur-slow: 300ms;
-  --aha-dur-hold: 800ms;
-  --aha-fs-display: 24px;
-  --aha-fs-h1: 18px;
-  --aha-fs-h2: 15px;
-  --aha-fs-body: var(--fs-dense);
-  --aha-fs-caption: var(--fs-meta);
-  --aha-fs-micro: var(--fs-label);
-  --aha-fs-mono: var(--fs-meta);
+  /* ---- Motion: amounts ---- */
+  --press-scale: 0.97;
+  --pop-offset: 4px;
+  --blur-floating: blur(16px) saturate(1.4);
 }
 
 /* ---- Preflight ---- */
@@ -298,6 +265,14 @@ button {
 :where(button:disabled) { cursor: default; opacity: 0.45; }
 
 input, select, textarea { font: inherit; color: inherit; }
+
+::selection { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+
+/* Default keyboard focus ring. Zero specificity: any component rule replaces it. */
+:where(button, a, summary, [role="button"], [role="tab"], [role="option"]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
 
 /* ---- Numbers that tick must not shift layout ---- */
 .tnum, .aha-tnum {
@@ -331,10 +306,21 @@ input, select, textarea { font: inherit; color: inherit; }
 /* 2. Editor / terminal / diff panes: wider grab target. */
 .scrollbar-editor::-webkit-scrollbar, .xterm .xterm-viewport::-webkit-scrollbar { width: 14px; height: 14px; }
 
-/* 3. Sidebar: thumb only while hovered, no gutter while it fits. */
+/* 3. Sidebar: thumb only while hovered, no gutter while it fits.
+   Scrollbar pseudo-elements cannot transition, so the thumb reads a registered colour
+   property that the container animates. */
+@property --scrollbar-reveal {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+.scrollbar-sidebar {
+  --scrollbar-reveal: transparent;
+  transition: --scrollbar-reveal var(--dur-base) var(--ease-standard);
+}
+.scrollbar-sidebar:hover { --scrollbar-reveal: var(--scrollbar-thumb); }
 .scrollbar-sidebar::-webkit-scrollbar { width: 8px; }
-.scrollbar-sidebar::-webkit-scrollbar-thumb { background-color: transparent; border-width: 3px 0; }
-.scrollbar-sidebar:hover::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb); }
+.scrollbar-sidebar::-webkit-scrollbar-thumb { background-color: var(--scrollbar-reveal); border-width: 3px 0; }
 .scrollbar-sidebar:hover::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-hover); }
 
 @media (prefers-reduced-motion: reduce) {

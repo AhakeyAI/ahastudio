@@ -33,7 +33,7 @@ import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 import { WorkstreamAgentRunner } from '../dist-electron/workstream/workstream-agent-runner.js';
 import { workstreamToolsForRole } from '../dist-electron/workstream/workstream-permissions.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { runtimeStore } from './helpers/sqlite-runtime.mjs';
 
 function fakeChild() {
   const child = new EventEmitter();
@@ -70,6 +70,11 @@ test('P0-1: PascalCase Workstream MCP tools auto-approve across Claude and ACP w
     'mcp__aha__UpdateTask',
     'mcp__aha__ListTasks',
     'mcp__aha__SpaceDoc',
+    'mcp__aha__ListAgents',
+    'mcp__aha__ReadAgentTranscript',
+    'mcp__aha__AskUser',
+    'mcp__aha__WithdrawAskUser',
+    'mcp__aha__RequestAttention',
     'mcp_aha_orchestration_SendMessage',
     'aha_orchestration/SpaceDoc',
     'aha__UpdateTask',
@@ -81,7 +86,7 @@ test('P0-1: PascalCase Workstream MCP tools auto-approve across Claude and ACP w
     assert.equal(ahaToolDecision('worker', parsed, 'full-auto', { approvedTools: taskAgentApproved }), 'allow', `${rawName} full-auto`);
   }
 
-  for (const listenerTool of ['mcp__aha__CreateTask', 'mcp__aha__ListAgents']) {
+  for (const listenerTool of ['mcp__aha__CreateTask']) {
     const parsed = parseAhaMcpToolName(listenerTool);
     assert.equal(ahaToolDecision('worker', parsed, 'read-only', { approvedTools: listenerApproved }), 'allow', listenerTool);
     assert.equal(ahaToolDecision('worker', parsed, 'workspace-write', { approvedTools: taskAgentApproved }), 'ask', `${listenerTool} not in task-agent`);
@@ -396,7 +401,6 @@ test('P0-6: AgentSessionManager.wakeSession relaunches when a mid-turn permissio
 
   let activeDriver = null;
   const manager = new AgentSessionManager({
-    workstreamsEnabled: () => true,
     workstreamInstructions: () => 'orchestrator rules',
     launch: (_id, _cwd, events, options) => {
       launches.push(options);
@@ -522,8 +526,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
   git('commit', '-q', '-m', 'init');
 
   // 1. WorkstreamAgentRunner returns decline + SendMessage guidance for sub-agent questions
-  const wsStore = new WorkstreamStore({ rootDir: () => join(root, 'ws-data') });
-  wsStore.load();
+  const wsStore = await runtimeStore(t, root);
   t.after(() => wsStore.close());
   const ws = wsStore.createWorkstream({ title: 'WS', goal: 'test', repos: [{ rootPath: repo, defaultBranch: 'main' }] });
   const runner = new WorkstreamAgentRunner({
@@ -542,7 +545,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
   assert.match(wsQuestionReply.reason, /SendMessage/);
 
   // 2. SwarmService returns decline + post_message guidance for Swarm member questions
-  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
+  const swarmStore = new SwarmStore();
   swarmStore.load();
   let http;
   const swarmService = new SwarmService({
@@ -550,7 +553,7 @@ test('P1-6: unattended sub-agent questions cancel cleanly in ACP (no -32602 or f
     launchDriver: () => ({
       provider: 'antigravity', alive: true, busy: false, sessionId: 's',
       async open() { return 's'; },
-      async startTurn({ turnKey }) { return { status: 'accepted' }; },
+      async startTurn() { return { status: 'accepted' }; },
       redactText: (x) => x,
       async close() {},
     }),

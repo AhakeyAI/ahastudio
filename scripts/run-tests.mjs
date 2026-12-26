@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Cross-platform runner for the node:test suite.
-// Splits fast CI checks from the long real-Git adversarial-review E2E test,
+// Splits fast CI checks from the long real-Git Workstream/Swarm and permission E2E suites,
 // applies Windows ConPTY-safe concurrency, and strips ELECTRON_RUN_AS_NODE.
 
 import { spawn } from 'node:child_process';

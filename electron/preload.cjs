@@ -1,5 +1,45 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// One host subscription per handle even when the split pane and side panel show
+// the same member. Invoke before requesting the snapshot to close the read/subscribe race.
+const timelineViews = new Map();
+function watchTimeline(id) {
+  const count = timelineViews.get(id) ?? 0;
+  timelineViews.set(id, count + 1);
+  const update = visible => ipcRenderer.invoke('agent-sessions:watch-timeline', { id, visible }).catch(() => {});
+  if (!count) update(true);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = timelineViews.get(id) - 1;
+    if (remaining) timelineViews.set(id, remaining);
+    else {
+      timelineViews.delete(id);
+      update(false);
+    }
+  };
+}
+
+const ptyViews = new Map();
+function watchPty(ptyId) {
+  const count = ptyViews.get(ptyId) ?? 0;
+  ptyViews.set(ptyId, count + 1);
+  const update = visible => ipcRenderer.invoke('shell-pty:watch', { ptyId, visible }).catch(() => {});
+  if (!count) update(true);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = ptyViews.get(ptyId) - 1;
+    if (remaining) ptyViews.set(ptyId, remaining);
+    else {
+      ptyViews.delete(ptyId);
+      update(false);
+    }
+  };
+}
+
 const api = {
   pickCwd: () => ipcRenderer.invoke('dialog:pick-cwd'),
   pickFolder: (defaultPath) => ipcRenderer.invoke('dialog:pick-folder', { defaultPath }),
@@ -76,9 +116,63 @@ const api = {
     list: () => ipcRenderer.invoke('settings:list-cli-inventory'),
   },
 
+  localTools: {
+    list: () => ipcRenderer.invoke('local-tools:list', {}),
+    refresh: (ids) => ipcRenderer.invoke('local-tools:refresh', ids ? { ids } : {}),
+    choose: (id) => ipcRenderer.invoke('local-tools:choose', { id }),
+    reset: (id) => ipcRenderer.invoke('local-tools:reset', { id }),
+    onChanged: (cb) => {
+      const listener = (_, tools) => cb(tools);
+      ipcRenderer.on('local-tools:changed', listener);
+      return () => ipcRenderer.removeListener('local-tools:changed', listener);
+    },
+    meta: () => ipcRenderer.invoke('local-tools:meta', {}),
+    checks: (opts) => ipcRenderer.invoke('local-tools:checks', {
+      ...(opts && opts.ids ? { ids: opts.ids } : {}),
+      ...(opts && opts.kinds ? { kinds: opts.kinds } : {}),
+      ...(opts && opts.force ? { force: true } : {}),
+      ...(opts && opts.manual ? { manual: true } : {}),
+    }),
+    environment: (opts) => ipcRenderer.invoke('local-tools:environment', opts && opts.refresh ? { refresh: true } : {}),
+    updates: () => ipcRenderer.invoke('local-tools:updates', {}),
+    checkUpdates: (opts) => ipcRenderer.invoke('local-tools:check-updates', {
+      ...(opts && opts.ids ? { ids: opts.ids } : {}),
+      ...(opts && opts.force ? { force: true } : {}),
+    }),
+    openTerminal: (opts) => ipcRenderer.invoke('local-tools:open-terminal', {
+      id: opts.id, action: opts.action, ...(opts.confirmed ? { confirmed: true } : {}),
+    }),
+    openGuide: (opts) => ipcRenderer.invoke('local-tools:open-guide', { id: opts.id, link: opts.link }),
+    copy: (opts) => ipcRenderer.invoke('local-tools:copy', opts.what === 'path'
+      ? { id: opts.id, what: 'path' }
+      : { id: opts.id, what: opts.what, index: opts.index }),
+    codexAccount: () => ipcRenderer.invoke('local-tools:codex-account', {}),
+    onChecksChanged: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('local-tools:checks-changed', listener);
+      return () => ipcRenderer.removeListener('local-tools:checks-changed', listener);
+    },
+    onTerminal: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('local-tools:terminal', listener);
+      return () => ipcRenderer.removeListener('local-tools:terminal', listener);
+    },
+  },
+
+  onboarding: {
+    get: () => ipcRenderer.invoke('onboarding:get', {}),
+    report: (outcome) => ipcRenderer.invoke('onboarding:report', { outcome }),
+    onChanged: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('onboarding:changed', listener);
+      return () => ipcRenderer.removeListener('onboarding:changed', listener);
+    },
+  },
+
   orchestrationSettings: {
     get: () => ipcRenderer.invoke('settings:get-orchestration'),
     set: (patch) => ipcRenderer.invoke('settings:set-orchestration', patch),
+    taskKindUsage: (kind) => ipcRenderer.invoke('settings:task-kind-usage', kind),
     onChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('settings:orchestration-changed', listener);
@@ -93,6 +187,16 @@ const api = {
       const listener = (_event, settings) => cb(settings);
       ipcRenderer.on('settings:agent-permissions-changed', listener);
       return () => ipcRenderer.removeListener('settings:agent-permissions-changed', listener);
+    },
+  },
+
+  cliEnv: {
+    get: () => ipcRenderer.invoke('settings:get-cli-env'),
+    set: (settings) => ipcRenderer.invoke('settings:set-cli-env', settings),
+    onChanged: (cb) => {
+      const listener = (_event, settings) => cb(settings);
+      ipcRenderer.on('settings:cli-env-changed', listener);
+      return () => ipcRenderer.removeListener('settings:cli-env-changed', listener);
     },
   },
 
@@ -164,6 +268,34 @@ const api = {
   },
 
   appVersion: () => ipcRenderer.invoke('app:version'),
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  diagnostics: {
+    reportRendererError: (report) => ipcRenderer.invoke('diagnostics:report-renderer-error', report),
+    exportBundle: () => ipcRenderer.invoke('diagnostics:export-bundle'),
+    openLogsDir: () => ipcRenderer.invoke('diagnostics:open-logs-dir'),
+    persistenceState: () => ipcRenderer.invoke('diagnostics:persistence-state'),
+    onPersistenceFatal: (cb) => {
+      const listener = (_event, state) => cb(state);
+      ipcRenderer.on('diagnostics:persistence-fatal', listener);
+      return () => ipcRenderer.removeListener('diagnostics:persistence-fatal', listener);
+    },
+  },
+  appUpdate: {
+    getState: () => ipcRenderer.invoke('app-update:get-state'),
+    check: () => ipcRenderer.invoke('app-update:check'),
+    download: () => ipcRenderer.invoke('app-update:download'),
+    cancelDownload: () => ipcRenderer.invoke('app-update:cancel-download'),
+    install: (opts) => ipcRenderer.invoke('app-update:install', opts ? { force: Boolean(opts.force) } : {}),
+    scheduleInstallWhenIdle: () => ipcRenderer.invoke('app-update:schedule-install-when-idle'),
+    cancelDeferredInstall: () => ipcRenderer.invoke('app-update:cancel-deferred-install'),
+    dismissRecovery: () => ipcRenderer.invoke('app-update:dismiss-recovery'),
+    setSettings: (patch) => ipcRenderer.invoke('app-update:set-settings', patch),
+    onChanged: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('app-update:changed', listener);
+      return () => ipcRenderer.removeListener('app-update:changed', listener);
+    },
+  },
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard:write-text', text),
   relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
@@ -187,6 +319,7 @@ const api = {
     input: (ptyId, data) => ipcRenderer.invoke('shell-pty:input', { ptyId, data }),
     resize: (ptyId, rows, cols) => ipcRenderer.invoke('shell-pty:resize', { ptyId, rows, cols }),
     kill: (ptyId) => ipcRenderer.invoke('shell-pty:kill', { ptyId }),
+    watch: watchPty,
     openLink: (opts) => ipcRenderer.invoke('shell-pty:open-link', opts),
     checkPaths: (opts) => ipcRenderer.invoke('shell-pty:check-paths', opts),
     onData: (cb) => {
@@ -206,12 +339,38 @@ const api = {
     },
   },
 
+  profileSearch: {
+    query: (text) => ipcRenderer.invoke('profile-search:query', text),
+    cancel: () => ipcRenderer.invoke('profile-search:cancel'),
+    usage: () => ipcRenderer.invoke('profile-search:usage'),
+    maintain: (action) => ipcRenderer.invoke('profile-search:maintain', action),
+  },
+
+  profileBackup: {
+    create: () => ipcRenderer.invoke('profile-backup:create'),
+    list: () => ipcRenderer.invoke('profile-backup:list'),
+    restore: (id) => ipcRenderer.invoke('profile-backup:restore', id),
+    reviews: () => ipcRenderer.invoke('delivery:reviews'),
+    resolveReview: (id, note) => ipcRenderer.invoke('delivery:resolve-review', id, note),
+  },
+
   workspaceState: {
     get: () => ipcRenderer.invoke('workspace-state:get'),
     set: (state) => ipcRenderer.invoke('workspace-state:set', state),
   },
 
   git: {
+    onChanged: (cb) => {
+      const listener = (_, change) => cb(change);
+      ipcRenderer.on('git:changed', listener);
+      return () => ipcRenderer.removeListener('git:changed', listener);
+    },
+    capabilities: (opts) => ipcRenderer.invoke('git:capabilities', opts),
+    targets: (opts) => ipcRenderer.invoke('git:targets', opts),
+    sync: (opts) => ipcRenderer.invoke('git:sync', opts),
+    deleteBranch: (opts) => ipcRenderer.invoke('git:delete-branch', opts),
+    commitMessage: (opts) => ipcRenderer.invoke('git:commit-message', opts),
+    cancel: (opts) => ipcRenderer.invoke('git:cancel', opts),
     inspect: (opts) => ipcRenderer.invoke('git:inspect', opts),
     status: (opts) => ipcRenderer.invoke('git:status', opts),
     diff: (opts) => ipcRenderer.invoke('git:diff', opts),
@@ -222,6 +381,9 @@ const api = {
     branches: (opts) => ipcRenderer.invoke('git:branches', opts),
     checkout: (opts) => ipcRenderer.invoke('git:checkout', opts),
     listWorktrees: (opts) => ipcRenderer.invoke('git:worktree-list', opts),
+    compare: (opts) => ipcRenderer.invoke('git:compare', opts),
+    rangeDiff: (opts) => ipcRenderer.invoke('git:range-diff', opts),
+    worktreeSetup: (opts) => ipcRenderer.invoke('git:worktree-setup', opts),
     addWorktree: (opts) => ipcRenderer.invoke('git:worktree-add', opts),
     removeWorktree: (opts) => ipcRenderer.invoke('git:worktree-remove', opts),
   },
@@ -243,6 +405,7 @@ const api = {
     acknowledge: (opts) => ipcRenderer.invoke('agent:acknowledge', opts),
     reportHook: (opts) => ipcRenderer.invoke('agent:report-hook', opts),
     sendPrompt: (opts) => ipcRenderer.invoke('agent:send-prompt', opts),
+    readTail: (opts) => ipcRenderer.invoke('agent:read-tail', opts),
     onStatusChanged: (cb) => {
       const listener = (_, status) => cb(status);
       ipcRenderer.on('agent:status-changed', listener);
@@ -252,6 +415,15 @@ const api = {
       const listener = (_, payload) => cb(payload);
       ipcRenderer.on('agent:focus-pane', listener);
       return () => ipcRenderer.removeListener('agent:focus-pane', listener);
+    },
+  },
+  activity: {
+    setBadge: (opts) => ipcRenderer.invoke('activity:set-badge', opts),
+    notify: (opts) => ipcRenderer.invoke('activity:notify', opts),
+    onOpenItem: (cb) => {
+      const listener = (_, payload) => cb(payload);
+      ipcRenderer.on('activity:open-item', listener);
+      return () => ipcRenderer.removeListener('activity:open-item', listener);
     },
   },
   swarm: {
@@ -264,6 +436,13 @@ const api = {
     memberAction: (opts) => ipcRenderer.invoke('swarm:member-action', opts),
     respondGrant: (opts) => ipcRenderer.invoke('swarm:respond-grant', opts),
     memberTimeline: (opts) => ipcRenderer.invoke('swarm:member-timeline', opts),
+    gitDeliverySnapshot: (opts) => ipcRenderer.invoke('swarm:git-delivery-snapshot', opts),
+    updateGitDelivery: (opts) => ipcRenderer.invoke('swarm:git-delivery-update', opts),
+    takeoverIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-takeover', opts),
+    resumeIntegration: (opts) => ipcRenderer.invoke('swarm:git-integration-resume', opts),
+    settlePendingGitAction: (opts) => ipcRenderer.invoke('swarm:git-pending-settle', opts),
+    respondGitApproval: (opts) => ipcRenderer.invoke('swarm:git-approval-respond', opts),
+    revokeGitSessionTrust: (opts) => ipcRenderer.invoke('swarm:git-session-trust-revoke', opts),
     onChanged: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('swarm:changed', listener);
@@ -273,6 +452,25 @@ const api = {
       const listener = (_, patch) => cb(patch);
       ipcRenderer.on('swarm:member-timeline-patch', listener);
       return () => ipcRenderer.removeListener('swarm:member-timeline-patch', listener);
+    },
+  },
+  widgets: {
+    list: (opts) => ipcRenderer.invoke('widgets:list', opts),
+    get: (opts) => ipcRenderer.invoke('widgets:get', opts),
+    source: (opts) => ipcRenderer.invoke('widgets:source', opts),
+    create: (opts) => ipcRenderer.invoke('widgets:create', opts),
+    remove: (opts) => ipcRenderer.invoke('widgets:remove', opts),
+    setNetwork: (opts) => ipcRenderer.invoke('widgets:set-network', opts),
+    open: (opts) => ipcRenderer.invoke('widgets:open', opts),
+    update: (opts) => ipcRenderer.invoke('widgets:update', opts),
+    close: (opts) => ipcRenderer.invoke('widgets:close', opts),
+    change: (opts) => ipcRenderer.invoke('widgets:change', opts),
+    error: (opts) => ipcRenderer.invoke('widgets:error', opts),
+    answer: (opts) => ipcRenderer.invoke('widgets:answer', opts),
+    onEvent: (cb) => {
+      const listener = (_, event) => cb(event);
+      ipcRenderer.on('widgets:event', listener);
+      return () => ipcRenderer.removeListener('widgets:event', listener);
     },
   },
   memory: {
@@ -285,6 +483,7 @@ const api = {
     open: (opts) => ipcRenderer.invoke('memory:open', opts),
     tidyNow: (opts) => ipcRenderer.invoke('memory:tidy-now', opts),
     command: (opts) => ipcRenderer.invoke('memory:command', opts),
+    salvageAnswer: (opts) => ipcRenderer.invoke('memory:salvage-answer', opts),
     onChanged: (cb) => {
       const listener = (_event, change) => cb(change ?? {});
       ipcRenderer.on('memory:changed', listener);
@@ -300,24 +499,33 @@ const api = {
     snapshot: (opts) => ipcRenderer.invoke('workstream:snapshot', opts || {}),
     setActive: (opts) => ipcRenderer.invoke('workstream:set-active', opts),
     boardSince: (opts) => ipcRenderer.invoke('workstream:board-since', opts),
+    askPage: (opts) => ipcRenderer.invoke('workstream:ask-page', opts),
     agentTimeline: (opts) => ipcRenderer.invoke('workstream:agent-timeline', opts),
     createWorkstream: (opts) => ipcRenderer.invoke('workstream:create', opts),
     renameWorkstream: (opts) => ipcRenderer.invoke('workstream:rename', opts),
     archiveWorkstream: (opts) => ipcRenderer.invoke('workstream:archive', opts),
     restoreWorkstream: (opts) => ipcRenderer.invoke('workstream:restore', opts),
+    deletionBlockers: (opts) => ipcRenderer.invoke('workstream:delete-blockers', opts),
     deleteWorkstream: (opts) => ipcRenderer.invoke('workstream:delete', opts),
     bindRepo: (opts) => ipcRenderer.invoke('workstream:bind-repo', opts),
     unbindRepo: (opts) => ipcRenderer.invoke('workstream:unbind-repo', opts),
-    importLegacy: (opts) => ipcRenderer.invoke('workstream:import-legacy', opts),
     ensureOrchestrator: (opts) => ipcRenderer.invoke('workstream:ensure-orchestrator', opts),
     sendToAgent: (opts) => ipcRenderer.invoke('workstream:send-to-agent', opts),
     interruptAgent: (opts) => ipcRenderer.invoke('workstream:interrupt-agent', opts),
+    pauseAgent: (opts) => ipcRenderer.invoke('workstream:pause-agent', opts),
+    resumeAgent: (opts) => ipcRenderer.invoke('workstream:resume-agent', opts),
+    changeAgentModel: (opts) => ipcRenderer.invoke('workstream:change-agent-model', opts),
     renameAgent: (opts) => ipcRenderer.invoke('workstream:rename-agent', opts),
     handoffAgent: (opts) => ipcRenderer.invoke('workstream:handoff-agent', opts),
     answerAskUser: (opts) => ipcRenderer.invoke('workstream:answer-ask-user', opts),
     respondAgentPermission: (opts) => ipcRenderer.invoke('workstream:respond-permission', opts),
     acknowledgeUnknownOutcome: (opts) => ipcRenderer.invoke('workstream:acknowledge-unknown-outcome', opts),
     rolloverOrchestrator: (opts) => ipcRenderer.invoke('workstream:rollover-orchestrator', opts),
+    agentModels: (opts) => ipcRenderer.invoke('workstream:agent-models', opts),
+    setAgentModel: (opts) => ipcRenderer.invoke('workstream:set-agent-model', opts),
+    objective: (opts) => ipcRenderer.invoke('workstream:objective', opts),
+    setObjective: (opts) => ipcRenderer.invoke('workstream:set-objective', opts),
+    objectiveAction: (opts) => ipcRenderer.invoke('workstream:objective-action', opts),
     updateTaskStatus: (opts) => ipcRenderer.invoke('workstream:update-task-status', opts),
     deleteTask: (opts) => ipcRenderer.invoke('workstream:delete-task', opts),
     archiveAgent: (opts) => ipcRenderer.invoke('workstream:archive-agent', opts),
@@ -328,6 +536,13 @@ const api = {
     resolveDocComment: (opts) => ipcRenderer.invoke('workstream:resolve-doc-comment', opts),
     startSwarm: (opts) => ipcRenderer.invoke('workstream:start-swarm', opts),
     postBoardMessage: (opts) => ipcRenderer.invoke('workstream:post-board', opts),
+    gitDeliverySnapshot: (opts) => ipcRenderer.invoke('workstream:git-delivery-snapshot', opts),
+    updateGitDelivery: (opts) => ipcRenderer.invoke('workstream:git-delivery-update', opts),
+    takeoverIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-takeover', opts),
+    resumeIntegration: (opts) => ipcRenderer.invoke('workstream:git-integration-resume', opts),
+    settlePendingGitAction: (opts) => ipcRenderer.invoke('workstream:git-pending-settle', opts),
+    respondGitApproval: (opts) => ipcRenderer.invoke('workstream:git-approval-respond', opts),
+    revokeGitSessionTrust: (opts) => ipcRenderer.invoke('workstream:git-session-trust-revoke', opts),
     onEvent: (cb) => {
       const listener = (_, event) => cb(event);
       ipcRenderer.on('workstream:changed', listener);
@@ -355,6 +570,16 @@ const api = {
     answer: (opts) => ipcRenderer.invoke('agent-sessions:answer', opts),
     close: (opts) => ipcRenderer.invoke('agent-sessions:close', opts),
     timeline: (opts) => ipcRenderer.invoke('agent-sessions:timeline', opts),
+    watchTimeline,
+    activity: (opts) => ipcRenderer.invoke('agent-sessions:activity', opts),
+    onActivity: (cb) => {
+      const listener = (_, summary) => cb(summary);
+      ipcRenderer.on('agent-sessions:activity', listener);
+      return () => ipcRenderer.removeListener('agent-sessions:activity', listener);
+    },
+    timelinePage: (opts) => ipcRenderer.invoke('agent-sessions:timeline-page', opts),
+    liveOutput: (opts) => ipcRenderer.invoke('agent-sessions:live-output', opts),
+    timelineText: (opts) => ipcRenderer.invoke('agent-sessions:timeline-text', opts),
     rename: (opts) => ipcRenderer.invoke('agent-sessions:rename', opts),
     goal: (opts) => ipcRenderer.invoke('agent-sessions:goal', opts),
     uploadFeedback: (opts) => ipcRenderer.invoke('agent-sessions:upload-feedback', opts),
@@ -362,6 +587,8 @@ const api = {
     openHistory: (opts) => ipcRenderer.invoke('agent-sessions:open-history', opts),
     archiveHistory: (opts) => ipcRenderer.invoke('agent-sessions:archive-history', opts),
     drivers: () => ipcRenderer.invoke('agent-sessions:drivers', {}),
+    harnesses: () => ipcRenderer.invoke('agent-sessions:harnesses', {}),
+    providerModels: (opts) => ipcRenderer.invoke('agent-sessions:provider-models', opts),
     handoff: (opts) => ipcRenderer.invoke('agent-sessions:handoff', opts),
     reclaim: (opts) => ipcRenderer.invoke('agent-sessions:reclaim', opts),
     setPermission: (opts) => ipcRenderer.invoke('agent-sessions:set-permission', opts),
@@ -387,4 +614,16 @@ const api = {
   },
 };
 
-contextBridge.exposeInMainWorld('vibeMeet', api);
+if (process.isMainFrame) {
+  contextBridge.exposeInMainWorld('vibeMeet', api);
+} else {
+  // Subframes hold agent-written widgets. They never get the bridge, and lose WebRTC before their own scripts run:
+  // no CSP directive covers it, and a nested srcdoc frame would otherwise bring a fresh copy of the constructors.
+  contextBridge.executeInMainWorld({
+    func: () => {
+      for (const name of Object.getOwnPropertyNames(globalThis)) {
+        if (/^(webkit)?RTC/.test(name)) delete globalThis[name];
+      }
+    },
+  });
+}

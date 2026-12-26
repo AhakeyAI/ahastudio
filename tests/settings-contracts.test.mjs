@@ -4,8 +4,8 @@ import { ipcMain } from 'electron';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
-import * as settingsMigration from '../dist-electron/settings-migration.js';
 import * as localCli from '../dist-electron/local-cli.js';
+import { agentScheduling } from '../dist-electron/orchestration/orchestration-settings.js';
 
 test('agent permission IPC denies every sender when no trust callback is configured', async () => {
   const handlers = new Map();
@@ -35,7 +35,7 @@ test('UI preference validation keeps handheld mode out of voice preferences', ()
 
 test('settings deep links accept only real sections', () => {
   assert.equal(typeof settingsWindow.normalizeSettingsSection, 'function');
-  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents']) {
+  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents', 'updates']) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), section);
   }
   for (const section of ['backends-unconfigured', 'voice', '', null, 42]) {
@@ -58,36 +58,59 @@ test('CLI inventory includes unsupported or uninstalled entries with detection s
   }
 });
 
-test('orchestration settings validation and v2 migration preserve valid preferences', () => {
+test('orchestration settings validation preserves valid preferences', () => {
   assert.equal(typeof settingsIpc.buildOrchestrationSettingsUpdate, 'function');
   const updated = settingsIpc.buildOrchestrationSettingsUpdate({
     swarmAutoTeam: false,
+    workstreamAutoTeam: false,
     swarmAutoCleanup: false,
-    workstreamsEnabled: false,
   });
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: false }).ok, false);
   assert.equal(updated.ok, true);
   assert.deepEqual(updated.settings, {
-    swarmAutoTeam: false,
+    workstreamAutoTeam: false,
     swarmAutoCleanup: false,
-    workstreamsEnabled: false,
   });
   const reenabled = settingsIpc.buildOrchestrationSettingsUpdate(
-    { swarmAutoTeam: true, swarmAutoCleanup: true },
+    { swarmAutoTeam: true, workstreamAutoTeam: true, swarmAutoCleanup: true },
     updated.settings,
   );
   assert.equal(reenabled.ok, true);
-  // swarmAutoTeam now defaults off for plain conversations, so an explicit true is stored.
-  assert.deepEqual(reenabled.settings, { swarmAutoTeam: true, workstreamsEnabled: false });
+  // Only departures from the defaults are stored: plain conversations default off, Workstreams on.
+  assert.deepEqual(reenabled.settings, { swarmAutoTeam: true });
+  assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamAutoTeam: 'no' }).ok, false);
 
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ swarmAutoTeam: 'no' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ workstreamsEnabled: 1 }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ confirmBeforeDispatch: 'always-ui' }).ok, false);
   assert.equal(settingsIpc.buildOrchestrationSettingsUpdate({ unknownField: 1 }).ok, false);
+});
 
-  const migrated = settingsMigration.migrateSettings({
-    schemaVersion: 2,
-    orchestration: updated.settings,
-  });
-  assert.equal(migrated.changed, false);
-  assert.deepEqual(migrated.settings.orchestration, updated.settings);
+test('the plain-conversation and Workstream auto-team switches never move each other', () => {
+  const build = settingsIpc.buildOrchestrationSettingsUpdate;
+  // On and off again used to leave `swarmAutoTeam: false` behind, which switched Workstreams off too.
+  const on = build({ swarmAutoTeam: true }, {});
+  assert.deepEqual(on.settings, { swarmAutoTeam: true });
+  assert.deepEqual(build({ swarmAutoTeam: false }, on.settings).settings, {});
+  assert.deepEqual(build({ workstreamAutoTeam: false }, on.settings).settings, { swarmAutoTeam: true, workstreamAutoTeam: false });
+  // A `false` saved before the split keeps Workstreams off until the person turns their own switch on.
+  const legacy = { swarmAutoTeam: false };
+  assert.deepEqual(build({ swarmAutoTeam: true }, legacy).settings, { swarmAutoTeam: true, workstreamAutoTeam: false });
+  assert.deepEqual(build({ workstreamAutoTeam: true }, legacy).settings, {});
+});
+
+test('agent scheduling settings accept bounded integers and store only non-default values', () => {
+  const build = settingsIpc.buildOrchestrationSettingsUpdate;
+  const updated = build({ maxRunningAgents: 8, maxRunningAgentsPerCli: 0, agentStallWarningMinutes: 10 });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(updated.settings, { maxRunningAgents: 8, maxRunningAgentsPerCli: 0 });
+  assert.deepEqual(build({ maxRunningAgents: 4 }, updated.settings).settings, { maxRunningAgentsPerCli: 0 });
+  // Four per CLI is the default; two is a choice of the person's own and is kept.
+  assert.equal(agentScheduling({}).maxRunningAgentsPerCli, 4);
+  assert.deepEqual(build({ maxRunningAgentsPerCli: 4 }).settings, {});
+  assert.deepEqual(build({ maxRunningAgentsPerCli: 2 }).settings, { maxRunningAgentsPerCli: 2 });
+  assert.equal(agentScheduling({ maxRunningAgentsPerCli: 2 }).maxRunningAgentsPerCli, 2);
+  for (const patch of [{ maxRunningAgents: -1 }, { maxRunningAgents: 1.5 }, { maxRunningAgentsPerCli: 99 }, { agentStallWarningMinutes: '10' }]) {
+    assert.equal(build(patch).ok, false);
+  }
 });

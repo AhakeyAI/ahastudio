@@ -5,20 +5,20 @@
 // (a workerId for terminal workers, a generated id for shell terminals). Output
 // is mirrored into a ~200KB ring buffer so the renderer can re-attach at any
 // time and replay the recent screen history before streaming live data. The
-// renderer never talks to the pty directly - ipc/worker-pty.ts (adapter-owned
-// lifecycle) and ipc/shell-pty.ts (renderer-owned lifecycle) are the only
-// bridges; the adapter is the only writer besides the user's keyboard.
+// renderer never talks to the pty directly - ipc/shell-pty.ts (renderer-owned
+// lifecycle) is the IPC bridge; the terminal owner is the only writer besides the user's keyboard.
 //
 // @lydell/node-pty ships prebuilt binaries (ConPTY on Windows), so no
 // electron-rebuild step is needed. It is loaded lazily so unit tests can
 // inject a fake spawn and never touch the native module.
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { guardWindowsPtyStartup } from './windows-pty-startup.js';
 import { clampTerminalDim } from './terminal-size.js';
+import { localTools } from './local-tools/service.js';
 
 const require_ = createRequire(import.meta.url);
 
@@ -136,19 +136,7 @@ function quoteBatchArgument(value: string): string {
  *  PATH (and .cmd/.bat shims never apply - shells are .exe). */
 export function resolveDefaultShell(): string {
   if (process.platform === 'win32') {
-    for (const candidate of ['pwsh', 'powershell']) {
-      try {
-        const out = execFileSync('where', [candidate], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 1_500,
-          windowsHide: true,
-        });
-        const line = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-        if (line) return line;
-      } catch { /* not installed - try next */ }
-    }
-    return process.env.COMSPEC || 'cmd.exe';
+    return localTools.findProgram('pwsh') ?? localTools.findProgram('powershell') ?? (process.env.COMSPEC || 'cmd.exe');
   }
   return process.env.SHELL || '/bin/bash';
 }

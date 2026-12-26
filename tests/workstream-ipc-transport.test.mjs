@@ -4,19 +4,15 @@
 // onSessionIdle / wakeSession, person-turn signal).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
 
-import { registerDisabledWorkstreamIpc, registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
+import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
-import { LocalSharedSpaceProvider } from '../dist-electron/workstream/local-shared-space.js';
-import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
-import { buildWorkstreamSnapshot } from '../dist-electron/workstream/workstream-view.js';
+import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
 import { delay, git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
@@ -46,13 +42,13 @@ function captureIpc(t) {
   return { handlers, sent, ctx, invoke };
 }
 
-async function setup(t, { behaviors = {}, host = {} } = {}) {
+async function setup(t, { behaviors = {}, host = {}, extra = {} } = {}) {
   const root = tmpDir(t, 'aha-ws-ipc-');
   const repo = makeRepo(root);
   const timelineListeners = new Set();
   const rt = await makeRuntime(t, {
     root, repo, behaviors,
-    extra: { onAgentTimelinePatch: (change) => { for (const listener of timelineListeners) listener(change); } },
+    extra: { onAgentTimelinePatch: (change) => { for (const listener of timelineListeners) listener(change); }, ...extra },
   });
   const ipc = captureIpc(t);
   const orchestratorMessages = [];
@@ -74,6 +70,54 @@ async function setup(t, { behaviors = {}, host = {} } = {}) {
   t.after(() => registration.dispose());
   return { ...rt, ...ipc, repo, root, registration, orchestratorMessages };
 }
+
+test('delete-blockers is a person-only, read-only preview, including archived remote agents', async t => {
+  let state = { status: 'running', received: true };
+  let attempt = 'first';
+  const remote = { origin: () => 'source', attempt: () => attempt, status: () => state,
+    dispatch: async () => 'job', operate: t.mock.fn(), timeline: () => null };
+  const { service, store, ws, invoke } = await setup(t, { extra: { remote } });
+  const input = { workstreamId: ws.id };
+  const preview = () => invoke('delete-blockers', input);
+  assert.deepEqual(await preview(), { ok: true, blockers: [] });
+  assert.equal((await invoke('delete-blockers', input, 999)).ok, false);
+  assert.equal((await invoke('delete-blockers', { ...input, force: true })).ok, false);
+  const caller = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(caller, { handle: 'away', cli: 'codex', brief: 'inspect', remoteDeviceId: 'B' });
+  const check = async pattern => {
+    const before = store.getAgent(ws.id, agentId);
+    const result = await preview();
+    assert.equal(result.blockers.length, 1);
+    assert.match(result.blockers[0], /away.*B.*job/);
+    assert.match(result.blockers[0], pattern);
+    assert.deepEqual(store.getAgent(ws.id, agentId), before);
+    assert.equal(remote.operate.mock.callCount(), 0);
+  };
+  await check(/仍在执行/);
+  state = { ...state, stopRequested: true };
+  await check(/等待退出/);
+  state = { status: 'stopped', received: true, exitConfirmed: true };
+  attempt = 'other';
+  await check(/无法核实/);
+  attempt = 'first';
+  service.refreshRemoteAgents();
+  await service.archiveAgent(caller, { sessionId: agentId });
+  await service.archiveWorkstream(ws.id);
+  await check(/待释放/);
+  state.undelivered = true;
+  await check(/未交付/);
+  state = { ...state, undelivered: false, releaseRequested: true };
+  await check(/等待释放回执/);
+  state.status = 'released';
+  assert.deepEqual(await preview(), { ok: true, blockers: [] });
+  // A changed state must still be enforced by both deletion paths.
+  state.status = 'stopped';
+  for (const force of [false, true]) {
+    const refused = await invoke('delete', { ...input, force });
+    assert.equal(refused.data.reason, 'remote_release_required');
+  }
+  assert.equal(remote.operate.mock.callCount(), 0);
+});
 
 test('workstream:create initializes empty local roots only when enabled and preserves the unborn index', async t => {
   let enabled = false;
@@ -127,6 +171,28 @@ test('IPC: only the main window may call, payloads are strict, and the caller is
   assert.ok(store.listBoardEvents(ws.id).some((e) => /TASK-1 已删除/.test(e.summary)));
 });
 
+test('IPC: only the person settles a stuck pending managed Git step (reconcile keeps, discard clears)', async (t) => {
+  const rt = await setup(t);
+  const { invoke, ws, store, service } = rt;
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'codex', cwd: rt.repo, readOnly: false });
+  const wal = { operationId: 'op-stuck', kind: 'commit', expectedSourceOid: null, expectedTargetOid: null, headOid: 'f'.repeat(40), mergeHeadOid: null, startedAt: new Date().toISOString(), branch: 'main', paths: ['x.txt'] };
+  store.updateAgent(ws.id, dev.id, { gitPendingAction: wal });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard' }, 99), { ok: false, error: 'Unauthorized IPC sender' });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'drop' }), { ok: false, error: 'Invalid IPC payload' });
+  assert.deepEqual(await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard', role: 'orchestrator' }), { ok: false, error: 'Invalid IPC payload' });
+  const kept = await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'reconcile' });
+  assert.equal(kept.ok, true, JSON.stringify(kept));
+  assert.notEqual(kept.result.outcome, 'completed');
+  assert.equal(store.getAgent(ws.id, dev.id).gitPendingAction.operationId, 'op-stuck', 'an unproven WAL is never dropped by reconcile');
+  const cleared = await invoke('git-pending-settle', { workstreamId: ws.id, agentId: dev.id, mode: 'discard' });
+  assert.equal(cleared.ok, true, JSON.stringify(cleared));
+  assert.equal(cleared.result.outcome, 'discarded');
+  assert.equal(store.getAgent(ws.id, dev.id).gitPendingAction ?? null, null);
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+  assert.ok(!(await orch.tools()).some((name) => /settle/i.test(name)), 'agents never reach the person-only settle');
+});
+
 test('IPC: the snapshot carries tasks, unreadable tasks, counters and agents without ever exposing an ackToken', async (t) => {
   const rt = await setup(t);
   const { invoke, ws, store, service, repo } = rt;
@@ -165,6 +231,30 @@ test('IPC: change pushes are throttled to one per Workstream per 120 ms; dispose
   service.tasks.createTask(ws.id, { title: 'd' });
   await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
   assert.equal(sent.filter((m) => m.channel === 'workstream:changed').length, 1, 'nothing is sent after dispose');
+});
+
+test('IPC B1: one push per window carries every reason, the Workstream record and its counters', async (t) => {
+  const rt = await setup(t);
+  const { sent, service, ws, store } = rt;
+  service.tasks.updateTask(ws.id, service.tasks.createTask(ws.id, { title: 'a' }).id, { status: 'in_progress' });
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  const [push] = sent.filter((m) => m.channel === 'workstream:changed');
+  assert.equal(push.payload.reason, 'board:event', 'the last reason stays for older listeners');
+  for (const reason of ['task:created', 'task:updated', 'state', 'board:event']) assert.ok(push.payload.reasons.includes(reason), reason);
+  assert.equal(push.payload.workstream.id, ws.id);
+  assert.equal(push.payload.workstream.updatedAt, store.getWorkstream(ws.id).updatedAt);
+  assert.equal(push.payload.summary.inProgress, 1);
+  assert.equal(push.payload.summary.readOnly, false);
+  // A deleted Workstream carries no record: the renderer falls back to a full refresh.
+  const other = store.createWorkstream({ title: 'Gone', orchestratorCwd: rt.root });
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  sent.length = 0;
+  await service.deleteWorkstream(other.id);
+  await delay(WORKSTREAM_CHANGE_THROTTLE_MS + 80);
+  const gone = sent.filter((m) => m.channel === 'workstream:changed' && m.payload.workstreamId === other.id);
+  assert.equal(gone.length, 1);
+  assert.ok(gone[0].payload.reasons.includes('workstream:deleted'));
+  assert.equal('summary' in gone[0].payload, false);
 });
 
 test('IPC: sub-agent timeline patches are coalesced (40 ms) and the timeline is readable', async (t) => {
@@ -231,13 +321,8 @@ test('IPC: the full transport surface acts as the person (AskUser, permissions, 
   const acked = await invoke('acknowledge-unknown-outcome', { workstreamId: ws.id, agentId: crashed.id });
   assert.equal(acked.agent.lastOutcomeUnknown, false);
 
-  // Legacy sidebar folders are imported read-only into the built-in 「未分类 Workstream」.
-  const uncategorized = store.ensureUncategorizedWorkstream({ orchestratorCwd: repo });
-  const imported = await invoke('import-legacy', { directories: [repo, repo, join(rt.root, 'other')] });
-  assert.equal(imported.workstreamId, uncategorized.id);
-  assert.equal(imported.imported.length, 2);
-  assert.equal(imported.skipped.length, 1, 'a folder already bound is skipped');
-  assert.equal(store.getWorkstream(uncategorized.id).repos.length, 2);
+  // The retired legacy sidebar-folder import is gone from the IPC surface.
+  assert.equal(rt.handlers.has('workstream:import-legacy'), false);
 
   // No Swarm engine attached / W4 surfaces: clear refusals, not crashes.
   const swarm = await invoke('start-swarm', { workstreamId: ws.id, mode: 'swarm', objective: 'team up' });
@@ -251,6 +336,12 @@ test('IPC: the full transport surface acts as the person (AskUser, permissions, 
   assert.equal(created.ok, true);
   assert.equal(store.getActiveWorkstreamId(), created.workstream.id);
   assert.equal(created.workstream.repos[0].rootPath.toLowerCase(), repo.toLowerCase());
+  // The autonomy picked in the form is the ceiling, limited to what the CLI enforces (Codex has no accept-edits).
+  const ceiling = async (permission) => (await invoke('create', { title: 'x', goal: '', repoPaths: [repo], cliId: 'codex', permission })).workstream?.autonomy.memberCeiling;
+  assert.deepEqual((await ceiling({ permissionMode: 'full-access', readOnly: false })).permission, { permissionMode: 'full-access', readOnly: false });
+  assert.deepEqual((await ceiling({ permissionMode: 'accept-edits', readOnly: false })).permission, { permissionMode: 'ask', readOnly: false });
+  assert.equal(await ceiling({ permissionMode: 'root', readOnly: false }), undefined);
+  store.setActiveWorkstream(created.workstream.id);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -318,9 +409,9 @@ test('AgentSessionManager: a Workstream Orchestrator mounts the Workstream MCP (
 // ---------------------------------------------------------------------------------------------
 // W2b: doc versions, deferred comment dispatch, index persistenceHealth, and real Git task landing.
 
-test('W2b IPC & service: doc version history, dispatch-doc-comment and index persistenceHealth', async (t) => {
+test('W2b IPC & service: doc version history, dispatch-doc-comment and SQLite history pages', async (t) => {
   const rt = await setup(t);
-  const { store, service, invoke, ws, wakes } = rt;
+  const { invoke, ws, wakes } = rt;
 
   // 1. Doc version history + add-doc-comment(dispatch: false) + explicit dispatch-doc-comment P0 wake.
   const w1 = await invoke('write-doc', { workstreamId: ws.id, path: 'design.md', text: 'first version\n' });
@@ -344,43 +435,29 @@ test('W2b IPC & service: doc version history, dispatch-doc-comment and index per
   assert.equal(dispatched.dispatched, 1);
   await waitFor(() => wakes.length > wakesBefore, { timeoutMs: 2_000, label: 'P0 doc comment wake' });
 
-  // 2. Index-level persistenceHealth is surfaced by buildWorkstreamSnapshot even when active workstream is ok.
-  const roRoot = mkdtempSync(join(tmpdir(), 'aha-ws-index-health-'));
-  t.after(() => rmSync(roRoot, { recursive: true, force: true }));
-  mkdirSync(join(roRoot, 'workstreams'), { recursive: true });
-  writeFileSync(join(roRoot, 'workstreams', 'index.json'), JSON.stringify({
-    version: 99,
-    activeWorkstreamId: null,
-    defaultWorkstreamId: null,
-    workstreamIds: [],
-  }), 'utf8');
-  const roStore = new WorkstreamStore({ rootDir: () => join(roRoot, 'workstreams') });
-  roStore.load();
-  const roSpace = new LocalSharedSpaceProvider({ workstreamsRoot: () => join(roRoot, 'workstreams'), assertWritable: (id) => roStore.assertWritable(id) });
-  const roService = new WorkstreamService({
-    store: roStore,
-    space: roSpace,
-    launchDriver: async () => { throw new Error('unused'); },
-  });
-  t.after(async () => { await roService.close(); roSpace.close(); roStore.close(); });
-  const snap = await buildWorkstreamSnapshot(roService);
-  assert.equal(snap.readOnly, true);
-  assert.equal(snap.persistenceHealth?.status, 'read_only');
-  assert.equal(snap.persistenceHealth?.readOnlyReason, 'newer_snapshot');
-});
+  // Named comments only; resolved ones are skipped and the ids that really went out come back.
+  const add = async (body) => (await invoke('add-doc-comment', { workstreamId: ws.id, path: 'design.md', body, dispatch: false })).comment.id;
+  const [first, second, third] = [await add('Alpha note'), await add('Beta note'), await add('Gamma note')];
+  await invoke('resolve-doc-comment', { workstreamId: ws.id, commentId: third });
+  const beforeNamed = wakes.length;
+  const named = await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [first, second, third] });
+  assert.equal(named.ok, true);
+  assert.equal(named.dispatched, 2);
+  assert.deepEqual([...named.commentIds].sort(), [first, second].sort());
+  await waitFor(() => wakes.length > beforeNamed, { timeoutMs: 2_000, label: 'named doc comments wake' });
+  assert.match(wakes.at(-1), /Alpha note/);
+  assert.match(wakes.at(-1), /Beta note/);
+  assert.doesNotMatch(wakes.at(-1), /Gamma note|Need diagrams/);
+  assert.equal((await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [third] })).ok, false);
+  assert.equal((await invoke('dispatch-doc-comment', { workstreamId: ws.id, path: 'design.md', commentIds: [] })).ok, false);
 
-test('P2-07: disabled Workstreams answers workstream:snapshot cleanly', async (t) => {
-  // When workstreamsEnabled === false, registerDisabledWorkstreamIpc handles workstream:snapshot cleanly.
-  const disabledIpc = captureIpc(t);
-  const disabledReg = registerDisabledWorkstreamIpc(disabledIpc.ctx);
-  const disabledRes = await disabledIpc.invoke('snapshot', {});
-  assert.equal(disabledRes.ok, false);
-  assert.equal(disabledRes.disabled, true);
-  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), true);
-  disabledReg.dispose();
-  assert.equal(disabledIpc.handlers.has('workstream:snapshot'), false, 'dispose removes rollback snapshot handler');
+  const board = await invoke('board-since', { workstreamId: ws.id, limit: 1 });
+  assert.equal(board.events.length, 1);
+  const older = await invoke('board-since', { workstreamId: ws.id, before: board.cursor, limit: 1 });
+  assert.ok(older.events[0].seq < board.cursor);
+  assert.equal((await invoke('ask-page', { workstreamId: ws.id, limit: 201 })).ok, false);
+  assert.deepEqual((await invoke('ask-page', { workstreamId: ws.id, limit: 10 })).items, []);
 });
-
 test('IPC: handoff-agent switches the CLI as the person; payloads are strict and the snapshot lists installed CLIs', async (t) => {
   const rt = await setup(t);
   const { invoke, ws, store, wakes } = rt;
@@ -403,8 +480,33 @@ test('IPC: handoff-agent switches the CLI as the person; payloads are strict and
   assert.equal(after.model, null);
   assert.ok(store.listBoardEvents(ws.id).some((e) => e.from === 'user' && e.summary.includes('热接力：codex → claude')));
   await waitFor(() => wakes.some((w) => w.includes('[human-takeover]') && w.includes('@dev')), { label: 'orchestrator told' });
-  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'pi' });
+  const refused = await invoke('handoff-agent', { workstreamId: ws.id, agentId: dev.id, targetCli: 'opencode' });
   assert.equal(refused.ok, false);
+});
+
+test('IPC: pause, resume and change-agent-model are strict, main-window only, and act as the person', async (t) => {
+  const storage = { readAgentModels: async () => [], saveAgentModels: async () => {} };
+  const rt = await setup(t, { extra: { agentModels: new WorkstreamAgentModels({ storage, global: () => ({}) , models: () => [] }) } });
+  const { invoke, ws, store } = rt;
+  const dev = store.insertAgent(ws.id, { role: 'task-agent', title: 'dev', handle: 'dev', cliId: 'claude', cwd: rt.repo, readOnly: true });
+  const target = { workstreamId: ws.id, agentId: dev.id };
+  const invalid = { ok: false, error: 'Invalid IPC payload' };
+  for (const channel of ['pause-agent', 'resume-agent']) {
+    assert.deepEqual(await invoke(channel, target, 99), { ok: false, error: 'Unauthorized IPC sender' });
+    assert.deepEqual(await invoke(channel, { ...target, role: 'orchestrator' }), invalid);
+  }
+  for (const bad of [{ model: 'opus' }, { model: 1, effort: null }, { model: '', effort: null }, { model: 'opus', effort: null, cliId: 'grok' }]) {
+    assert.deepEqual(await invoke('change-agent-model', { ...target, ...bad }), invalid, JSON.stringify(bad));
+  }
+  assert.equal((await invoke('pause-agent', target)).paused, true);
+  const shown = async () => (await invoke('snapshot', { workstreamId: ws.id })).snapshot.agents.find((agent) => agent.id === dev.id);
+  assert.equal((await shown()).pausedByPerson, true);
+  assert.equal((await invoke('change-agent-model', { ...target, model: '--evil', effort: null })).ok, false);
+  const changed = await invoke('change-agent-model', { ...target, model: 'opus', effort: 'high' });
+  assert.equal(changed.ok, true, JSON.stringify(changed));
+  assert.deepEqual([(await shown()).model, (await shown()).effort, (await shown()).modelPinned], ['opus', 'high', true]);
+  assert.equal((await invoke('resume-agent', target)).resumed, true);
+  assert.equal((await shown()).pausedByPerson, undefined);
 });
 
 test('IPC: Workstream lifecycle channels are strict and act as the person', async (t) => {

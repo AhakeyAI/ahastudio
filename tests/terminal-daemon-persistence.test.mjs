@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { WorkspaceStateStore } from '../dist-electron/persistence/workspace-state-store.js';
 import { HeadlessEmulator } from '../dist-electron/terminal-daemon/emulation/headless-emulator.js';
 import { TerminalSessions } from '../dist-electron/terminal-sessions.js';
 import { DaemonTerminalSessions, toDaemonUuid } from '../dist-electron/daemon-terminal-sessions.js';
@@ -20,35 +19,6 @@ const alive = (pid) => {
     return false;
   }
 };
-
-test('WorkspaceStateStore persists atomically via AtomicSnapshotWriter and flushes synchronously', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'aha-ws-store-'));
-  const file = join(dir, 'workspace-state.json');
-  const store = new WorkspaceStateStore(() => file);
-
-  const sample = {
-    version: 1,
-    windows: [
-      { id: 'activity-default', type: 'activity', title: '工作区' },
-      { id: 'sw-1', type: 'terminal', title: 'bash', shellId: 'bash', cwd: dir },
-    ],
-    activeWindowId: 'sw-1',
-  };
-  await store.write(sample);
-
-  const raw = await readFile(file, 'utf8');
-  assert.deepEqual(JSON.parse(raw), sample);
-  assert.deepEqual(store.read(), sample);
-
-  const files = await readdir(dir);
-  assert.deepEqual(files, ['workspace-state.json']);
-
-  const updated = { ...sample, activeWindowId: 'activity-default' };
-  const writePromise = store.write(updated);
-  store.flushSync();
-  await writePromise;
-  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), updated);
-});
 
 test('HeadlessEmulator and TerminalSessions capture ANSI screen snapshots and keep list() minimal', async () => {
   const emulator = new HeadlessEmulator({ cols: 80, rows: 24 });
@@ -243,6 +213,14 @@ test('DaemonTerminalSessions re-attaches every terminal after a dropped connecti
   for (let i = 0; i < 50 && restores.length < 2; i++) await delay(100);
   assert.deepEqual(restores.map((s) => s.ptyId).sort(), ['local-rc-a', 'local-rc-b']);
   assert.equal((await svc.input('local-rc-a', 'echo A_AFTER_DROP\r')).ok, true);
+  for (let i = 0; i < 50 && !text('local-rc-a').includes('A_AFTER_DROP'); i++) await delay(100);
+  // Read-only snapshot must return the latest screen without disrupting the controller lease.
+  const snapA = await svc.snapshot('local-rc-a');
+  assert.equal(snapA?.ptyId, 'local-rc-a');
+  assert.match(snapA?.screenSnapshot?.snapshotAnsi ?? '', /A_AFTER_DROP/);
+  assert.equal((await svc.input('local-rc-a', 'echo A_AFTER_SNAP\r')).ok, true);
+  assert.equal((await svc.resize('local-rc-a', 25, 81)).ok, true);
+  assert.equal(await svc.snapshot('local-missing'), null);
 
   // Terminal B was never touched through svc after the drop, so it only streams if re-attached.
   const other = await ensureTerminalDaemon({ dataDir, runtimePath });

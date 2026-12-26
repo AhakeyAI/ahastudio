@@ -24,6 +24,7 @@ import { DriverRegistry } from '../dist-electron/agent-drivers/driver-registry.j
 import { npmShimEntry, npmShimExecutable } from '../dist-electron/agent-drivers/agent-process.js';
 import { scoreWorkspacePath } from '../dist-electron/agent-drivers/workspace-file-search.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = (...parts) => join(here, 'fixtures', ...parts);
@@ -614,7 +615,7 @@ test('capability table: legacy providers fall back to Codex, policies never wide
   for (const id of ['claude', 'antigravity', 'grok', 'opencode', 'pi']) {
     const caps = AGENT_DRIVER_CAPABILITIES[id];
     assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.skills || caps.plugins || caps.history || caps.network, false, id);
-    assert.equal(caps.orchestration, id === 'claude' || id === 'antigravity' || id === 'grok', `${id} orchestration`);
+    assert.equal(caps.orchestration, id === 'claude' || id === 'antigravity' || id === 'grok' || id === 'pi', `${id} orchestration`);
   }
   const claude = AGENT_DRIVER_CAPABILITIES.claude;
   assert.deepEqual(claude.policies, ['workspace-write', 'read-only', 'full-auto']);
@@ -651,23 +652,22 @@ function fakeDriverLaunch(log) {
       },
       async interrupt() { return false; }, async waitForIdle() { return true; }, read() { return null; },
       redactText: (text) => text,
-      async close() { driver.alive = false; driver.closing = true; },
+      async close() { driver.alive = false; driver.closing = true; driver.processExited = true; },
     };
     return driver;
   };
 }
 
-test('manager: legacy saved sessions load as Codex with its capabilities; other drivers get trimmed controls', async (t) => {
+test('manager: a stored session with an unknown provider loads as Codex with its capabilities; other drivers get trimmed controls', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'aha-drivers-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'agent-sessions.json');
-  const timeline = { workerHandle: 'x', providerSessionId: 'thread-1', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0, turns: [] };
-  writeFileSync(file, JSON.stringify({ version: 1, sessions: [{
+  const store = await sessionHistory();
+  await store.seed([{
     id: 'agent-session-00000000-0000-0000-0000-000000000001', provider: 'acp', title: 'old', cwd: dir, model: null, effort: null,
-    policy: 'workspace-write', network: true, orchestration: true, providerSessionId: 'thread-1', createdAt: 1, timeline,
-  }] }));
+    policy: 'workspace-write', network: true, orchestration: true, providerSessionId: 'thread-1', createdAt: 1,
+  }]);
   const log = [];
-  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), storageFile: () => file, swarmInstructions: () => 'rules' });
+  const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log), ...await store.start(), swarmInstructions: () => 'rules' });
   const [legacy] = manager.list();
   assert.equal(legacy.provider, 'codex');
   assert.equal(legacy.capabilities.goal, true);
@@ -688,11 +688,11 @@ test('manager: legacy saved sessions load as Codex with its capabilities; other 
   await manager.dispose();
 });
 
-test('manager: Pi restarts onto the same conversation when its tool tier changes', async () => {
+test('manager: Pi keeps workspace-write live and restarts onto the same conversation when read-only toggles', async () => {
   const log = [];
   const manager = new AgentSessionManager({ launch: fakeDriverLaunch(log) });
-  const pi = await manager.create({ cwd: tmpdir(), policy: 'workspace-write', provider: 'pi' });
-  assert.equal(pi.policy, 'read-only', 'a workspace-write request must not grant full-auto');
+  const pi = await manager.create({ cwd: tmpdir(), policy: 'read-only', provider: 'pi' });
+  assert.equal(pi.policy, 'read-only');
   assert.equal((await manager.send(pi.id, { text: 'one' })).status, 'accepted');
   await until(() => manager.list()[0].status === 'idle');
   assert.equal((await manager.send(pi.id, { text: 'two', policy: 'full-auto' })).status, 'accepted');
@@ -700,6 +700,10 @@ test('manager: Pi restarts onto the same conversation when its tool tier changes
     ['read-only', null], ['full-auto', 'prov-1'],
   ]);
   assert.equal(manager.list()[0].policy, 'full-auto');
+  await until(() => manager.list()[0].status === 'idle');
+  assert.equal((await manager.send(pi.id, { text: 'three', policy: 'workspace-write' })).status, 'accepted');
+  assert.equal(log.length, 2, 'switching between full-auto and workspace-write needs no relaunch');
+  assert.equal(manager.list()[0].policy, 'workspace-write');
   await manager.dispose();
 });
 
@@ -718,12 +722,32 @@ test('manager: terminal handoff keeps a single writer until the terminal has exi
   assert.equal((await manager.send(grok.id, { text: 'from here' })).status, 'not_accepted', 'the native side sends nothing meanwhile');
   assert.equal((await manager.enqueue(grok.id, { text: 'queued from here' })).ok, false, 'enqueue is also blocked while handed off');
   assert.equal((await manager.runGoal(grok.id, { type: 'show' })).ok, false, 'goal actions are blocked while handed off');
+  assert.equal(manager.reclaim(grok.id, () => false).ok, false, 'a pane still opening cannot be reclaimed');
   assert.equal(manager.bindHandoff(grok.id, 'local-handoff-1'), true);
   assert.equal(manager.reclaim(grok.id, () => true).ok, false, 'a running terminal keeps the conversation');
   assert.deepEqual(manager.reclaim(grok.id, () => false), { ok: true });
   assert.equal((await manager.send(grok.id, { text: 'back' })).status, 'accepted');
   assert.equal(log.at(-1).resumeSessionId, 'prov-1', 'taking it back rejoins the same conversation');
   await manager.dispose();
+});
+
+test('manager: a resolved close without OS confirmation allows neither terminal handoff nor reclaim', async t => {
+  let driver;
+  const launch = fakeDriverLaunch([]);
+  const manager = new AgentSessionManager({ launch(...args) {
+    driver = launch(...args);
+    driver.close = async () => { driver.alive = false; };
+    return driver;
+  } });
+  t.after(() => manager.dispose());
+  const { id } = await manager.create({ cwd: tmpdir(), policy: 'workspace-write', provider: 'grok' });
+  await manager.send(id, { text: 'hello' });
+  await until(() => manager.list()[0].status === 'idle');
+  assert.equal((await manager.handoffToTerminal(id)).ok, false);
+  assert.equal(manager.reclaim(id, () => false).ok, false);
+  assert.equal((await manager.send(id, { text: 'blocked' })).status, 'not_accepted');
+  driver.processExited = true;
+  assert.equal(manager.reclaim(id, () => false).ok, true);
 });
 
 test('manager: handoff permission flags yield to hand-written custom arguments', async () => {
@@ -748,6 +772,11 @@ test('helpers: npm shims run their JS entry through node; workspace search ranks
   const shim = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js" %*\r\n';
   assert.equal(npmShimEntry('C:\\npm\\pi.cmd', () => shim), 'C:\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js');
   assert.equal(npmShimEntry('C:\\npm\\x.cmd', () => 'echo hi'), null);
+  // Pi's managed installer writes `%~dp0` with no separator after it.
+  const managedPi = '@ECHO off\r\nSETLOCAL\r\nSET "node=node"\r\n"%node%" "%~dp0pi-launcher.js" %*\r\n';
+  assert.equal(npmShimEntry('C:\\Users\\me\\.pi\\agent\\bin\\pi.cmd', () => managedPi), 'C:\\Users\\me\\.pi\\agent\\bin\\pi-launcher.js');
+  assert.equal(npmShimExecutable('C:\\Users\\me\\.pi\\agent\\bin\\pi.cmd', () => managedPi), null);
+  assert.equal(npmShimExecutable('C:\\npm\\b.cmd', () => '"%~dp0node_modules\\agent-browser\\bin\\ab.exe" %*'), 'C:\\npm\\node_modules\\agent-browser\\bin\\ab.exe');
   // Claude Code's shim runs a native exe, which must start directly rather than through node.
   const claude = 'CALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n';
   assert.equal(npmShimExecutable('C:\\npm\\claude.cmd', () => claude), 'C:\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe');
@@ -832,7 +861,7 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
     await manager?.dispose();
     rmSync(dir, { recursive: true, force: true });
   });
-  const file = join(dir, 'agent-sessions.json');
+  const store = await sessionHistory();
   const catalog = [
     { id: 'gemini-4-neon', model: 'gemini-4-neon', displayName: 'Gemini 4 Neon', description: '', isDefault: true, efforts: [{ value: 'high', description: '' }, { value: 'xhigh', description: '' }], defaultEffort: 'high', images: true },
     { id: 'gemini-4-carbon', model: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', description: '', isDefault: false, efforts: [{ value: 'medium', description: '' }, { value: 'high', description: '' }], defaultEffort: 'high', images: true },
@@ -873,14 +902,14 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
   };
 
   // 1. Live Antigravity session populates and persists the provider model cache.
-  const first = manager = new AgentSessionManager({ launch, storageFile: () => file });
+  const first = manager = new AgentSessionManager({ launch, ...await store.start() });
   const created = await first.create({ cwd: dir, policy: 'workspace-write', provider: 'antigravity' });
   assert.equal((await first.send(created.id, { text: 'hello' })).status, 'accepted');
   await until(() => first.list()[0].status === 'idle');
   await first.dispose();
 
   // 2. After restart, the session is suspended (no live process) yet models() returns the cached list immediately.
-  const second = manager = new AgentSessionManager({ launch, storageFile: () => file });
+  const second = manager = new AgentSessionManager({ launch, ...await store.start() });
   const [suspended] = second.list();
   assert.equal(suspended.status, 'suspended');
   assert.deepEqual(second.models(suspended.id).map((m) => m.id), ['gemini-4-neon', 'gemini-4-carbon']);
@@ -902,4 +931,34 @@ test('manager: caches non-Codex models across restarts so suspended sessions can
   await until(() => second.list()[0].status === 'idle');
   assert.equal(second.list()[0].model, 'gemini-4-carbon');
   assert.equal(second.list()[0].effort, 'medium');
+});
+
+test('Pi re-injects memory only after a compaction that actually happened', async (t) => {
+  const child = fakeChild(), rec = recorder();
+  let compacted = 0;
+  rec.events.onContextCompacted = () => { compacted += 1; };
+  const driver = new PiSessionDriver(child, rec.events, { policy: 'read-only' });
+  t.after(() => driver.close(true));
+  const io = wire(child, (m) => {
+    const data = m.type === 'get_state' ? { sessionFile: 'compact.jsonl', isStreaming: false } : {};
+    io.send({ id: m.id, type: 'response', command: m.type, success: true, data });
+  });
+  await driver.open({ cwd: tmpdir(), model: null, policy: 'read-only' });
+  await driver.startTurn({ turnKey: 'k', prompt: 'long task' });
+  await until(() => io.seen.some((m) => m.type === 'prompt'));
+  io.send({ type: 'auto_compaction_start', reason: 'threshold' });
+  io.send({ type: 'auto_compaction_end', result: { summary: 's' }, aborted: false, willRetry: false });
+  await until(() => compacted === 1);
+  io.send({ type: 'compaction_start' });
+  io.send({ type: 'compaction_end', result: { summary: 's2' } });
+  await until(() => compacted === 2);
+  // An aborted or failed compaction left the context untouched: nothing to re-inject.
+  io.send({ type: 'auto_compaction_end', aborted: true, willRetry: false });
+  io.send({ type: 'auto_compaction_end', errorMessage: 'context too large', aborted: false, willRetry: false });
+  io.send({ type: 'agent_settled' });
+  await rec.finished;
+  assert.equal(compacted, 2);
+  const notices = rec.timeline.map((e) => (e.type === 'notice' ? e : e.item?.kind === 'notice' ? e.item : null)).filter(Boolean).map((n) => n.text);
+  assert.ok(notices.includes('上下文已压缩'));
+  assert.ok(notices.some((text) => /压缩上下文失败：context too large/.test(text)));
 });

@@ -15,7 +15,7 @@ import { workspaceStateSetSchema } from '../dist-electron/ipc/shell-pty.js';
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
 
 /** A Swarm member that idles every turn and confirms its OS exit when closed. */
 class IdleMemberDriver {
@@ -320,8 +320,12 @@ test('lifecycle: delete refuses dirty worktrees, force keeps them on disk, remov
   assert.equal(writer.workspaceMode, 'worktree');
   assert.equal(reader.workspaceMode, 'worktree');
   for (const handle of ['writer', 'reader']) {
-    await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === handle)?.status === 'idle', { label: `${handle} idle` });
+    await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === handle)?.turnCount === 1
+      && store.listAgents(ws.id).find((a) => a.handle === handle).status === 'idle', { label: `${handle} idle` });
   }
+  // SpawnAgent returns before the worktree exists; the paths are recorded once it is created.
+  writer.worktreePath = store.getAgent(ws.id, writer.agentId).worktreePath;
+  reader.worktreePath = store.getAgent(ws.id, reader.agentId).worktreePath;
   assert.ok(git(writer.worktreePath, 'status', '--porcelain').length > 0);
 
   const refused = await invoke('delete', { workstreamId: ws.id });
@@ -333,7 +337,8 @@ test('lifecycle: delete refuses dirty worktrees, force keeps them on disk, remov
   assert.equal(store.getWorkstream(ws.id).status, 'active', 'a refused delete changes nothing');
   assert.deepEqual(closed, []);
 
-  const wsDir = join(root, 'workstreams', ws.id);
+  const wsDir = join(root, 'shared-space', ws.id);
+  await invoke('write-doc', { workstreamId: ws.id, path: 'notes.md', text: 'kept until delete' });
   assert.ok(existsSync(wsDir));
   const res = await invoke('delete', { workstreamId: ws.id, force: true });
   assert.equal(res.ok, true, JSON.stringify(res));
@@ -404,8 +409,8 @@ test('delete: nested Swarm sessions are removed from swarm-state once every memb
   const root = tmpDir(t, 'aha-ws-lifecycle-swarm-');
   const repo = makeRepo(root);
   const rt = await makeRuntime(t, { root, repo });
-  const swarmStore = new SwarmStore();
-  swarmStore.load();
+  const swarmStore = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.ws.id });
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarm = new SwarmService({
     store: swarmStore,

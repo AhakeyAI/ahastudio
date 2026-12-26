@@ -8,9 +8,11 @@ import { RotateCw, Search, Star, SquareTerminal } from 'lucide-react';
 import {
   canLaunchAgent,
   filterLauncherAgents,
+  isCliEnabled,
   launcherAgents,
   launcherCatalog,
   launcherPrefs,
+  launchUnavailableReason,
   resolveDefaultAgent,
   type LauncherAgent,
   type LauncherMode,
@@ -81,12 +83,15 @@ export function AgentLaunchPicker({
   }, []);
 
   const agents = useMemo(
-    () => filterLauncherAgents(launcherAgents(catalog, mode), query).filter((agent) => !exclude?.includes(agent.id)),
-    [catalog, mode, query, exclude],
+    () =>
+      filterLauncherAgents(launcherAgents(catalog, mode), query).filter(
+        (agent) => !exclude?.includes(agent.id) && isCliEnabled(agent.id, prefs),
+      ),
+    [catalog, mode, query, exclude, prefs],
   );
   const launchable = (agent: LauncherAgent) => (desktopOnly ? agent.desktop : canLaunchAgent(agent, mode));
   const preferred = mode === 'orchestrator' ? prefs.defaultOrchestratorCli : prefs.defaultSessionCli;
-  const defaultId = resolveDefaultAgent(preferred, launcherAgents(catalog, mode), mode);
+  const defaultId = resolveDefaultAgent(preferred, launcherAgents(catalog, mode).filter((agent) => isCliEnabled(agent.id, prefs)), mode);
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const enabled = agents.filter(launchable);
@@ -175,6 +180,7 @@ export function AgentLaunchPicker({
           const selected = value === agent.id;
           const isDefault = defaultId === agent.id && can;
           const showTerminal = Boolean(onLaunchTerminal && !desktopOnly && agent.terminal && agent.desktop);
+          const unavailable = can ? null : launchUnavailableReason(agent, mode, desktopOnly);
           return (
             <div
               key={agent.id}
@@ -185,6 +191,7 @@ export function AgentLaunchPicker({
               aria-disabled={!can || undefined}
               data-active={active?.id === agent.id || undefined}
               className="alp-row"
+              title={unavailable ?? undefined}
               onMouseMove={() => { if (can && activeId !== agent.id) setActiveId(agent.id); }}
             >
               <button

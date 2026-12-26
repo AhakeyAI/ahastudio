@@ -113,7 +113,7 @@ export const cloneRepository: RepositoryClone = (canonicalUrl, checkout, cwd, si
 
 export async function prepareRepositoryDirectory(input: {
   project: HubEntity;
-  directory: string | ((claim: boolean) => string);
+  directory: string | ((claim: boolean) => Promise<string>);
   operationId: string;
   gitHubCli: GitHubCli;
   clone: RepositoryClone;
@@ -124,10 +124,10 @@ export async function prepareRepositoryDirectory(input: {
   const { project, operationId, gitHubCli, current, recordStage } = input;
   const repository = await verifiedPrivateRepository(project, gitHubCli, input.signal);
   current();
-  const directory = typeof input.directory === 'function' ? input.directory(false) : input.directory;
-  const claim = () => {
+  const directory = typeof input.directory === 'function' ? await input.directory(false) : input.directory;
+  const claim = async () => {
     current();
-    if (typeof input.directory === 'function' && input.directory(true) !== directory) {
+    if (typeof input.directory === 'function' && await input.directory(true) !== directory) {
       throw new Error('托管目录已变化。');
     }
   };
@@ -153,7 +153,8 @@ export async function prepareRepositoryDirectory(input: {
       if (JSON.stringify(saved.repositoryIdentity) !== JSON.stringify(mount.repositoryIdentity)) {
         throw new Error('Repository marker differs from the Git history');
       }
-      claim();
+      await claim();
+      current();
       return target;
     } catch {
       throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在，且无法验证为 AhaStation 托管仓库。');
@@ -180,7 +181,8 @@ export async function prepareRepositoryDirectory(input: {
     await writeFile(join(mount.commonDirectory, markerName), JSON.stringify({ repositoryIdentity: mount.repositoryIdentity }), { flag: 'wx', mode: 0o600 });
     await checkPlainDirectory(dirname(target));
     if (await entry(target)) throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在。');
-    claim();
+    await claim();
+    current();
     try { await rename(checkout, target); }
     catch (error) {
       if (await entry(target)) throw new RepositoryPreparationError('TARGET_EXISTS', '目标目录已存在。');

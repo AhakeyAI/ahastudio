@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { ipcMain } from 'electron';
+import { ipcMain, dialog } from 'electron';
 import { registerRemoteTerminalIpc } from '../dist-electron/ipc/collaboration.js';
 
 test('worker-view serves the cached timeline for released and offered tasks without syncing', async t => {
@@ -81,6 +81,34 @@ test('worker-view serves the cached timeline for released and offered tasks with
   task.exitConfirmed = true;
   assert.equal((await supplement(event, { dispatchId: task.id, attemptId: task.attemptId, operation: 'release' })).ok, true);
   assert.deepEqual(controls.map(([, payload]) => payload.operation), ['supplement', 'stop', 'release']);
+});
+
+test('review cleanup is confirmed once across the main and settings windows, and rechecks the sender', async t => {
+  const handlers = new Map();
+  t.mock.method(ipcMain, 'handle', (channel, handler) => handlers.set(channel, handler));
+  const consent = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  t.mock.method(dialog, 'showMessageBox', async () => { prompted.resolve(); return consent.promise; });
+  const cleanReviews = t.mock.fn(async () => ({ removed: 1, kept: 2 }));
+  let settings = 2;
+  registerRemoteTerminalIpc({}, () => 1, () => {}, undefined, undefined, undefined, { cleanReviews }, () => settings);
+  const invoke = handlers.get('collaboration:clean-reviews');
+  const input = { dispatchId: 'task', attemptId: 'attempt', oid: 'a'.repeat(40) };
+  const frame = {};
+  const event = id => ({ sender: { id, mainFrame: frame }, senderFrame: frame });
+  assert.equal((await invoke(event(3), input)).ok, false);
+  assert.equal((await invoke({ ...event(2), senderFrame: {} }, input)).ok, false);
+  const pending = invoke(event(2), input);
+  await prompted.promise;
+  assert.equal((await invoke(event(1), input)).ok, false);
+  settings = 4;
+  consent.resolve({ response: 1 });
+  await pending;
+  assert.equal(cleanReviews.mock.callCount(), 0);
+  for (const id of [1, settings]) {
+    assert.deepEqual(await invoke(event(id), input), { removed: 1, kept: 2 });
+    assert.deepEqual(cleanReviews.mock.calls.at(-1).arguments, [input.dispatchId, input.attemptId, input.oid]);
+  }
 });
 
 test('device metrics watch is bound to the live attempt and the current main renderer', async t => {

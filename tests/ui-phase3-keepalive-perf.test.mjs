@@ -29,7 +29,7 @@ const { createTimelineSnapshotStore } = await import(await loadTs('../src/lib/ti
 const { isGitStatusEqual } = await import(await loadTs('../src/lib/git-status-equality.ts'));
 const virtual = await import(await loadTs('../src/lib/virtual-list.ts'));
 
-const { applyWorkerTimelinePatch: mergePatch, pendingApprovals } = await import(timelineModelUrl);
+const { applyWorkerTimelinePatch: mergePatch, pendingApprovals, activePlan } = await import(timelineModelUrl);
 const { createReplyIndex } = await import(await loadTs('../src/lib/session-turn-model.ts'));
 const { createTimelinePatchRouter } = await import(await loadTs('../src/lib/timeline-patch-router.ts'));
 
@@ -167,6 +167,27 @@ test('timeline store: first open loads, a reopened session paints from cache (lo
   // An older read does not roll back a snapshot the patches already advanced.
   await fake.resolveAll((id) => ({ ok: true, timeline: snapshot(id, 1, [turn('t1', 'hi')]) }));
   assert.equal(store.getState('s1').timeline.seq, 2);
+
+  // Equal-seq background refetches keep active open-viewer liveOutput tokens intact.
+  const openCmd = (liveOutput) => ({
+    key: 't2', dispatchId: 'd2', generation: 2, startedAt: 2, completedAt: null, status: 'running', prompt: '',
+    items: [{
+      id: 'cmd1', kind: 'command', status: 'running', command: 'build', cwd: null, output: 'full output',
+      outputTruncated: false, exitCode: null, durationMs: null, startedAt: 2, completedAt: null,
+      ...(liveOutput ? { liveOutput } : {}),
+    }],
+  });
+  fake.emitPatch({
+    workerHandle: 's1', seq: 3, header: { ...snapshot('s1', 3) },
+    turns: [openCmd({ token: '00000000-0000-4000-8000-000000000001', preview: false })],
+  });
+  const release3 = store.open('s1');
+  await fake.resolveAll((id) => ({ ok: true, timeline: snapshot(id, 3, [turn('t1', 'hi there'), openCmd()]) }));
+  assert.deepEqual(
+    store.getState('s1').timeline.turns[1].items[0].liveOutput,
+    { token: '00000000-0000-4000-8000-000000000001', preview: false },
+  );
+  release3();
   release2();
   assert.ok(notified >= 2);
   off();
@@ -537,6 +558,20 @@ test('streaming: deltas reuse reveal keys and skip unchanged history, approvals 
   assert.equal(select([updated, final]).latestResponseKey, 't2:m');
   assert.deepEqual(select([final]).rowKeys, ['t2:m']);
   assert.equal(select([]).latestResponseKey, null);
+});
+
+test("plan dock: only the newest turn's step plan, while it runs or has unfinished steps", () => {
+  const plan = (id, statuses) => ({ id, kind: 'plan', status: 'completed', explanation: null, text: '', steps: statuses.map((status, i) => ({ step: `s${i}`, status })) });
+  const t = (key, status, items) => ({ key, status, items });
+  const older = plan('p0', ['completed', 'pending']);
+  const latest = plan('p2', ['completed', 'in_progress']);
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [plan('p1', ['pending']), latest])])), latest, 'latest plan of the turn');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [older])])), older, 'unfinished after the turn');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [plan('p3', ['completed'])])])), null, 'finished and settled');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [plan('p4', ['completed'])])])).id, 'p4', 'finished while running');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'completed', [older]), t('t2', 'running', [])])), null, 'older turn never lingers');
+  assert.equal(activePlan(snapshot('A', 1, [t('t1', 'running', [{ ...plan('p5', []), text: 'prose' }])])), null, 'prose-only plan stays in the log');
+  assert.equal(activePlan(null), null);
 });
 
 test('streaming: alternate handles catch up and stay isolated through refetch and eviction', async () => {

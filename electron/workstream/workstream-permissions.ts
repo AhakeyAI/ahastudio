@@ -3,8 +3,8 @@ import { SETUP_NOTES_PREFIX } from './shared-space-provider.js';
 import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.js';
 
 /**
- * The unified Workstream MCP surface (docs/workstreams-plan-a-architecture.md §6.1): 18 platform
- * primitives plus the 4 retained Swarm primitives (D7: no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
+ * The unified Workstream MCP surface (docs/architecture.md): 20 platform primitives, 4 retained
+ * Swarm primitives, and 5 D7.1 managed Git tools (no host `verify` / `publish_to_main`). `scripts/check-architecture.mjs` reads this
  * literal array and requires it to equal the keys of `WORKSTREAM_TOOL_DEFS` in `workstream-tool-defs.ts`.
  */
 export const WORKSTREAM_TOOL_NAMES = [
@@ -24,12 +24,19 @@ export const WORKSTREAM_TOOL_NAMES = [
   'ArchiveAgent',
   'AskUser',
   'WithdrawAskUser',
+  'RequestAttention',
+  'ReportObjective',
   'SpaceDoc',
   'StartTaskSwarm',
   'swarm',
   'post_message',
   'read_board',
   'board_wait',
+  'GitCommit',
+  'GitPush',
+  'GitMergePreview',
+  'GitMerge',
+  'GitCleanup',
 ] as const;
 export type WorkstreamToolName = (typeof WORKSTREAM_TOOL_NAMES)[number];
 
@@ -58,13 +65,23 @@ export interface WorkstreamCaller {
 
 const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
 
-/** Declarative role matrix (§6.1): what each caller sees in `tools/list` and may call. */
+/**
+ * D7.1 managed Git tools (shared with the Swarm plane). The person changes Git delivery only through
+ * the desktop UI, never as a tool caller; writers get only their own commit / push.
+ */
+export const WORKSTREAM_GIT_TOOLS: ReadonlySet<string> = new Set<string>(['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']);
+
+/** Declarative role matrix: what each caller sees in `tools/list` and may call. */
 const TOOLS_BY_ROLE: Readonly<Record<WorkstreamCallerRole, readonly WorkstreamToolName[]>> = {
-  // Swarm primitives stay callable for clients that cache tools/list; `workstreamToolsForCaller` only
-  // advertises them once a Swarm is mounted, and the host refuses them until then.
+  // Swarm primitives are listed from the start for every Orchestrator (matching plain Swarm lobby),
+  // so no CLI depends on mid-turn `tools/list_changed` and multi-Swarm restarts never hide them;
+  // the host still refuses them with `no_swarm` until a Swarm is mounted or named by `swarmId`.
   orchestrator: ALL,
-  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser'),
-  'task-agent': ['ListTasks', 'ReadTask', 'UpdateTask', 'SendMessage', 'SpaceDoc'],
+  user: ALL.filter((tool) => tool !== 'AskUser' && tool !== 'WithdrawAskUser' && tool !== 'RequestAttention' && tool !== 'ReportObjective' && !WORKSTREAM_GIT_TOOLS.has(tool)),
+  'task-agent': [
+    'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage',
+    'AskUser', 'WithdrawAskUser', 'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',
+  ],
   'swarm-member': ['SpaceDoc', 'swarm', 'post_message', 'read_board', 'board_wait'],
   listener: ['CreateTask', 'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'SendMessage', 'SpaceDoc'],
 };
@@ -89,6 +106,7 @@ export function isWorkstreamReadCall(tool: string, args: Record<string, unknown>
     case 'ReadAgentTranscript':
     case 'read_board':
     case 'board_wait':
+    case 'GitMergePreview':
       return true;
     case 'WithdrawAskUser':
       return !Array.isArray(args.askIds) || args.askIds.length === 0;
@@ -113,13 +131,12 @@ export function workstreamToolsForRole(role: WorkstreamCallerRole): readonly Wor
 }
 
 /**
- * What `tools/list` advertises to one caller: an Orchestrator without a mounted Swarm does not see
- * the Swarm primitives (the MCP server emits `notifications/tools/list_changed` once one is bound).
+ * What `tools/list` advertises to one caller. Orchestrators see the Swarm primitives from the start
+ * (matching plain Swarm lobby) so clients never rely on mid-turn `tools/list_changed` and restarts
+ * with multiple active Swarms still expose them; calls before mounting still fail with `no_swarm`.
  */
 export function workstreamToolsForCaller(caller: Pick<WorkstreamCaller, 'role' | 'swarmId'>): readonly WorkstreamToolName[] {
-  const tools = TOOLS_BY_ROLE[caller.role];
-  if (caller.role === 'orchestrator' && !caller.swarmId) return tools.filter((tool) => !WORKSTREAM_SWARM_TOOLS.has(tool));
-  return tools;
+  return TOOLS_BY_ROLE[caller.role];
 }
 
 export function isWorkstreamToolName(tool: string): tool is WorkstreamToolName {
@@ -149,7 +166,16 @@ export function isSetupNotesPath(path: unknown): boolean {
   return normalized === prefix.replace(/\/$/, '') || normalized.startsWith(prefix);
 }
 
-const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit']);
+const SPACE_MUTATING_ACTIONS: ReadonlySet<string> = new Set(['write', 'edit', 'delete']);
+/** Host-owned Shared File Space folder (overflow copies, message attachments). */
+export const SYSTEM_SPACE_PREFIX = 'system/';
+
+/** True for a Shared File Space path under `system/`, normalized like {@link isSetupNotesPath}. */
+export function isSystemSpacePath(path: unknown): boolean {
+  if (typeof path !== 'string') return false;
+  const normalized = posix.normalize(path.trim().replace(/\\/g, '/')).replace(/^(?:\.?\/)+/, '').toLowerCase();
+  return normalized === SYSTEM_SPACE_PREFIX.replace(/\/$/, '') || normalized.startsWith(SYSTEM_SPACE_PREFIX);
+}
 
 /**
  * Throws `permission_denied` (HTTP 403) unless `caller` may call `tool` with `args`. Role-level
@@ -169,6 +195,10 @@ export function assertWorkstreamToolAllowed(
     && SPACE_MUTATING_ACTIONS.has(action) && isSetupNotesPath(args.path)) {
     deny(`${label} 不能修改 ${SETUP_NOTES_PREFIX}：它会注入所有 Agent 的指令，只有 @orchestrator 或人可以改。`);
   }
+  if (tool === 'SpaceDoc' && caller.role !== 'orchestrator' && caller.role !== 'user'
+    && action === 'delete' && isSystemSpacePath(args.path)) {
+    deny(`${label} 不能删除 ${SYSTEM_SPACE_PREFIX} 下的宿主文档，只有 @orchestrator 或人可以删。`);
+  }
 
   switch (caller.role) {
     case 'task-agent':
@@ -185,6 +215,10 @@ export function assertWorkstreamToolAllowed(
         deny(`${label} 只能给 Orchestrator 发消息。`);
       }
       if (tool === 'SendMessage' && args.taskId !== undefined) deny(`${label} 不能用 SendMessage 重新分配任务。`);
+      // A task agent's questions always belong to its own task, so the answer can find its way back.
+      if (tool === 'AskUser' && args.taskId !== undefined && args.taskId !== null && args.taskId !== caller.taskId) {
+        deny(`${label} 只能就自己的任务${caller.taskId ? ` ${caller.taskId}` : ''}向人提问。`);
+      }
       return;
     case 'listener':
       if (tool === 'CreateTask') {

@@ -2,12 +2,13 @@
 // Copyright (c) 2026 Lovecast Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
 import { useSyncExternalStore } from 'react';
+import { getDocumentActivity, subscribeDocumentActivity } from '../lib/document-activity';
 
 type ClockEntry = {
   now: number;
   listeners: Set<() => void>;
   timer: ReturnType<typeof setInterval> | null;
-  onVisibility: (() => void) | null;
+  offActivity: (() => void) | null;
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => number;
 };
@@ -15,7 +16,7 @@ type ClockEntry = {
 const clocks = new Map<number, ClockEntry>();
 
 function isDocumentVisible(): boolean {
-  return typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  return getDocumentActivity().visible;
 }
 
 function notifyClock(entry: ClockEntry): void {
@@ -44,33 +45,32 @@ function getClock(intervalMs: number): ClockEntry {
       now: Date.now(),
       listeners: new Set(),
       timer: null,
-      onVisibility: null,
+      offActivity: null,
       subscribe: (listener: () => void) => {
         const wasEmpty = created.listeners.size === 0;
         created.listeners.add(listener);
         if (wasEmpty) {
           created.now = Date.now();
           startClock(intervalMs, created);
-          if (typeof document !== 'undefined') {
-            created.onVisibility = () => {
-              if (isDocumentVisible()) {
-                notifyClock(created);
-                startClock(intervalMs, created);
-              } else {
-                stopClock(created);
-              }
-            };
-            document.addEventListener('visibilitychange', created.onVisibility);
-          }
+          let lastVisible = isDocumentVisible();
+          created.offActivity = subscribeDocumentActivity(() => {
+            const visible = isDocumentVisible();
+            if (visible === lastVisible) return;
+            lastVisible = visible;
+            if (visible) {
+              notifyClock(created);
+              startClock(intervalMs, created);
+            } else {
+              stopClock(created);
+            }
+          });
         }
         return () => {
           created.listeners.delete(listener);
           if (created.listeners.size === 0) {
             stopClock(created);
-            if (created.onVisibility && typeof document !== 'undefined') {
-              document.removeEventListener('visibilitychange', created.onVisibility);
-              created.onVisibility = null;
-            }
+            created.offActivity?.();
+            created.offActivity = null;
           }
         };
       },

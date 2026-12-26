@@ -13,6 +13,8 @@ export interface GitViewTarget {
   branch: string | null;
   worktreePath: string;
   repoRootPath: string | null;
+  /** Banner text when the target is a repository rather than one agent's worktree. */
+  label?: string;
 }
 
 export function gitViewTargetFromRef(ref: TaskWorktreeRef, tab: GitShortcutTab, taskId: string | null): GitViewTarget {
@@ -61,5 +63,6 @@ export function resolveGitView(input: {
 
 /** Short label of what the panel is showing, for the banner above the Git tabs. */
 export function gitViewTargetLabel(target: GitViewTarget): string {
+  if (target.label) return target.label;
   return `@${target.handle} · ${target.branch ?? '(detached)'}`;
 }

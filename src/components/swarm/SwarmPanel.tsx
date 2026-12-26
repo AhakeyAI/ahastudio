@@ -18,7 +18,12 @@ import type {
   WorkstreamBoardEvent,
   WorkstreamSnapshot,
 } from '../../types';
+import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { WorkstreamSettingsTab } from '../workstream/WorkstreamSettingsTab';
+import { WorkstreamAttentionList } from '../workstream/WorkstreamAttentionList';
+import { docRefTarget } from '../../lib/workstream-ui-model';
+import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
 import { SwarmBoard } from './SwarmBoard';
 import { SwarmGraph } from './SwarmGraph';
 import type { GitViewTarget } from '../workstream/WorkstreamWorktreeLinks';
@@ -35,7 +40,7 @@ import {
 } from '../ui';
 import './swarm-panel.css';
 
-export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph';
+export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
 
 export interface WorkstreamPanelRequest {
   workstreamId?: string | null;
@@ -161,10 +166,11 @@ function SwarmSwitcher({ items, currentId, onChoose, label }: {
 }
 
 export function SwarmPanel({
+  mode = 'workstream',
+  workstreamId,
   cwd,
   activeSessionId,
   requestedSwarmId,
-  onBackToWorkstreams,
   activeTab,
   onActiveTabChange,
   workstreamRequest,
@@ -177,10 +183,11 @@ export function SwarmPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  mode?: 'workstream' | 'project';
+  workstreamId?: string | null;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
-  onBackToWorkstreams?: () => void;
   activeTab?: SwarmPanelTab;
   onActiveTabChange?: (tab: SwarmPanelTab) => void;
   workstreamRequest?: WorkstreamPanelRequest | null;
@@ -193,32 +200,37 @@ export function SwarmPanel({
   onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
-  const wsState = useSyncExternalStore(workstreamClient.subscribe, workstreamClient.getSnapshot);
+  const subscribeWs = useCallback((listener: () => void) => {
+    const offIndex = workstreamClient.subscribeIndex(listener);
+    const offSpace = workstreamId ? workstreamClient.subscribeSpace(workstreamId, listener) : () => {};
+    return () => { offIndex(); offSpace(); };
+  }, [workstreamId]);
+  const wsState = useSyncExternalStore(subscribeWs, workstreamClient.getSnapshot);
 
-  const nested = requestedSwarmId && wsState.snapshot?.workstreams.some(ws =>
-    ws.swarmSessionIds.includes(requestedSwarmId));
-  const standalone = Boolean(requestedSwarmId && !nested);
-
-  // Preserve the Swarm view for explicit stand-alone requests and when Workstreams are disabled.
-  if (!wsState.loaded) {
-    return <div className="swarm-panel"><div className="swarm-empty">Loading workstream…</div></div>;
-  }
-  if (!wsState.available || standalone) {
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
+  const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
+  const selected = swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
+  if (selected && !nested.has(selected.id)) {
     return (
-      <S2SwarmPanel
-        key={requestedSwarmId ?? 'default'}
+      <ConversationSwarmPanel
+        activeTab={mode === 'workstream' ? activeTab : undefined}
         cwd={cwd}
         activeSessionId={activeSessionId}
         requestedSwarmId={requestedSwarmId}
-        activeTab={wsState.available ? activeTab : undefined}
-        onBack={standalone && wsState.available ? onBackToWorkstreams : undefined}
         onOpenMember={onOpenMember}
         onNotify={onNotify}
       />
     );
   }
+  if (mode === 'project') {
+    return <div className="swarm-panel"><div className="swarm-empty">当前会话没有活跃的 Swarm</div></div>;
+  }
+  if (!wsState.loaded || !wsState.available) {
+    return <div className="swarm-panel"><div className="swarm-empty">{wsState.error ?? '正在加载工作流…'}</div></div>;
+  }
   return (
     <WorkstreamFusedPanel
+      workstreamId={workstreamId}
       snapshot={wsState.snapshot}
       spaces={wsState.spaces}
       error={wsState.error}
@@ -239,6 +251,7 @@ export function SwarmPanel({
 }
 
 function WorkstreamFusedPanel({
+  workstreamId,
   snapshot,
   spaces,
   error,
@@ -255,6 +268,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  workstreamId?: string | null;
   snapshot: WorkstreamSnapshot | null;
   spaces: Readonly<Record<string, WorkstreamSnapshot>>;
   error: string | null;
@@ -271,7 +285,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget?: (target: GitViewTarget) => void;
   onNotify?: (message: string) => void;
 }) {
-  const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const [internalTab, setInternalTab] = useState<SwarmPanelTab>('overview');
   const tab = activeTab ?? internalTab;
   const setTab = (next: SwarmPanelTab) => {
@@ -279,6 +293,7 @@ function WorkstreamFusedPanel({
     onActiveTabChange?.(next);
   };
   const [chosenSwarmId, setChosenSwarmId] = useState<string | null>(null);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [requestedDoc, setRequestedDoc] = useState<RequestedDocTarget | null>(null);
   const [boardState, setBoardState] = useState<{ workstreamId: string | null; events: WorkstreamBoardEvent[] }>({
     workstreamId: null,
@@ -291,19 +306,22 @@ function WorkstreamFusedPanel({
   const lastConsumedReqNonceRef = useRef<number | null>(null);
   const onConsumeWorkstreamRequestRef = useRef(onConsumeWorkstreamRequest);
   onConsumeWorkstreamRequestRef.current = onConsumeWorkstreamRequest;
-  const lastSelectedDocByWsRef = useRef<Record<string, string>>({});
 
   const handleConsumeRequestedDoc = useCallback((nonce: number) => {
     setRequestedDoc((prev) => consumeRequestedDoc(prev, nonce));
   }, []);
 
-  const activeWorkstreamId = snapshot?.activeWorkstreamId ?? null;
+  const activeWorkstreamId = workstreamId ?? snapshot?.activeWorkstreamId ?? null;
   // Scope rendered board/graph events strictly to the active Workstream (P1-06: zero cross-space leak).
   const boardEvents = activeWorkstreamId && boardState.workstreamId === activeWorkstreamId ? boardState.events : [];
-  const activeSpace = snapshot ?? (activeWorkstreamId ? spaces[activeWorkstreamId] : null);
+  const activeSpace = activeWorkstreamId
+    ? (spaces[activeWorkstreamId] ?? (snapshot?.activeWorkstreamId === activeWorkstreamId ? snapshot : null))
+    : null;
   const activeWorkstream: Workstream | null = useMemo(
-    () => (activeWorkstreamId && activeSpace ? activeSpace.workstreams.find((w) => w.id === activeWorkstreamId) ?? null : null),
-    [activeWorkstreamId, activeSpace],
+    () => (activeWorkstreamId && (activeSpace ?? snapshot)
+      ? (activeSpace ?? snapshot)!.workstreams.find((w) => w.id === activeWorkstreamId) ?? null
+      : null),
+    [activeWorkstreamId, activeSpace, snapshot],
   );
 
   // Follow external tab / document navigation requests (e.g. clicking a `document://` chip).
@@ -387,12 +405,12 @@ function WorkstreamFusedPanel({
     for (const s of Object.values(activeSpace.swarms ?? {})) byId.set(s.id, s);
     for (const id of activeWorkstream.swarmSessionIds) {
       if (!byId.has(id)) {
-        const hit = swarmState.swarms.find((s) => s.id === id);
+        const hit = swarms.find((s) => s.id === id);
         if (hit) byId.set(hit.id, hit);
       }
     }
     return [...byId.values()];
-  }, [activeWorkstream, activeSpace, swarmState.swarms]);
+  }, [activeWorkstream, activeSpace, swarms]);
 
   const currentNestedSwarm = useMemo<SwarmSummaryView | null>(() => {
     if (nestedSwarms.length === 0) return null;
@@ -414,7 +432,14 @@ function WorkstreamFusedPanel({
 
   const nestedSwarmId = currentNestedSwarm?.id ?? null;
   useEffect(() => (nestedSwarmId ? swarmClient.watch(nestedSwarmId) : undefined), [nestedSwarmId]);
-  const swarmDetail = nestedSwarmId ? swarmState.details[nestedSwarmId] ?? null : null;
+  const subscribeNestedSwarm = useCallback(
+    (listener: () => void) => (nestedSwarmId ? swarmClient.subscribeSwarm(nestedSwarmId, listener) : () => {}),
+    [nestedSwarmId],
+  );
+  const swarmDetail = useSyncExternalStore(
+    subscribeNestedSwarm,
+    () => (nestedSwarmId ? swarmClient.getDetail(nestedSwarmId) ?? null : null),
+  );
 
   const tasks = activeSpace?.tasks ?? [];
   const unreadableTasks = activeSpace?.unreadableTasks ?? [];
@@ -443,7 +468,7 @@ function WorkstreamFusedPanel({
   if (!activeSpace) {
     return (
       <div className="swarm-panel">
-        <div className="swarm-empty">{error ?? 'Loading workstream…'}</div>
+        <div className="swarm-empty">{error ?? '正在加载 Workstream…'}</div>
       </div>
     );
   }
@@ -453,12 +478,12 @@ function WorkstreamFusedPanel({
       <div className="swarm-panel">
         <div className="swarm-intro">
           <Layers size={24} />
-          <h3>No active workstream</h3>
-          <p>Create or pick a workstream in the sidebar to manage it here:</p>
+          <h3>没有活动的 Workstream</h3>
+          <p>Workstream 管一摊长期的事：把任务分别派给子 Agent。在侧栏新建或选中一个，就能在这里看到：</p>
           <ul>
-            <li>Cross-repo tasks (<code>TASK-N</code>) and live agent status</li>
-            <li>Shared File Space documents (<code>document://</code>) and comments</li>
-            <li>Star-mode agents and nested Swarms on the board and graph</li>
+            <li>跨仓库的任务（<code>TASK-N</code>）和子 Agent 的实时状态；</li>
+            <li>共享文件空间里的文档（<code>document://</code>）和评论；</li>
+            <li>看板和关系图里的子 Agent，以及为单个任务组的 Swarm。</li>
           </ul>
         </div>
       </div>
@@ -472,6 +497,10 @@ function WorkstreamFusedPanel({
     setTab('docs');
     docNonceRef.current += 1;
     setRequestedDoc({ workstreamId: activeWorkstream.id, path, heading: heading ?? null, nonce: docNonceRef.current });
+  };
+  const openDocRef = (value: string) => {
+    const target = docRefTarget(value);
+    if (target) openDoc(target.path, target.heading);
   };
   const handleOpenTask = (taskId: string) => {
     onSelectTask?.(taskId);
@@ -492,19 +521,33 @@ function WorkstreamFusedPanel({
         <div className="ws-context-bar">
           <span className="ws-context-label">Swarm</span>
           <SwarmSwitcher
-            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: 'Completed' } : {}) }))}
+            items={nestedSwarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
             currentId={currentNestedSwarm?.id ?? null}
             onChoose={setChosenSwarmId}
-            label="Switch nested Swarm"
+            label="切换嵌套 Swarm"
           />
         </div>
       )}
 
+      {tab === 'overview' && (
+        <div className="ws-context-bar ws-delivery-bar">
+          <span className="ws-context-label">Git</span>
+          <GitDeliveryChip scope={{ kind: 'workstream', id: activeWorkstream.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+        </div>
+      )}
+      {tab === 'overview' && deliveryOpen && (
+        <GitDeliverySettings key={activeWorkstream.id} scope={{ kind: 'workstream', id: activeWorkstream.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
+
       {readOnly && (
-        <div className="swarm-banner">This workstream snapshot comes from a newer version or could not be read, so it is read-only and changes are disabled.</div>
+        <div className="swarm-banner">这个 Workstream 的快照来自更新的版本或无法读取，现在只能查看，不能修改。</div>
       )}
       {!readOnly && activeWorkstream.status === 'archived' && (
-        <div className="swarm-banner is-quiet">This workstream is archived. History stays readable.</div>
+        <div className="swarm-banner is-quiet">这个 Workstream 已归档，历史记录仍可查看。</div>
+      )}
+      {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
+      {tab === 'overview' && (
+        <WorkstreamAttentionList events={boardEvents} onOpenDoc={openDoc} onOpenTask={handleOpenTask} />
       )}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && (
@@ -521,7 +564,7 @@ function WorkstreamFusedPanel({
               onSelectTask,
               onOpenTask: handleOpenTask,
               onOpenWorkstreamAgent: handleOpenAgent,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
               onOpenGitTarget,
             }}
           />
@@ -538,7 +581,7 @@ function WorkstreamFusedPanel({
               agents,
               readOnly,
               onOpenTask: handleOpenTask,
-              onOpenDoc: (path) => openDoc(path, null),
+              onOpenDoc: openDocRef,
             }}
           />
         )}
@@ -569,11 +612,6 @@ function WorkstreamFusedPanel({
             readOnly={readOnly}
             requestedDoc={matchRequestedDocForWorkstream(requestedDoc, activeWorkstream.id)}
             onConsumeRequestedDoc={handleConsumeRequestedDoc}
-            initialSelectedPath={lastSelectedDocByWsRef.current[activeWorkstream.id] ?? null}
-            onSelectPath={(path) => {
-              if (path) lastSelectedDocByWsRef.current[activeWorkstream.id] = path;
-              else delete lastSelectedDocByWsRef.current[activeWorkstream.id];
-            }}
             onOpenTask={handleOpenTask}
             onNotify={onNotify}
           />
@@ -591,88 +629,106 @@ function WorkstreamFusedPanel({
             }}
           />
         )}
+        {tab === 'settings' && (
+          <WorkstreamSettingsTab
+            key={activeWorkstream.id}
+            workstreamId={activeWorkstream.id}
+            locked={readOnly || activeWorkstream.status === 'archived'}
+            onNotify={onNotify}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-/** Four-tab view for a standalone Swarm. */
-function S2SwarmPanel({
-  cwd, activeSessionId, requestedSwarmId, onBack, onOpenMember, onNotify, activeTab,
+/** Plain conversation Swarms use the same runtime, but their coordinator owns their Git scope. */
+function ConversationSwarmPanel({
+  activeTab, cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
 }: {
   activeTab?: SwarmPanelTab;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
-  onBack?: () => void;
   onOpenMember: (swarmId: string, memberId: string) => void;
   onNotify?: (message: string) => void;
 }) {
-  const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
+  const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
+  const loaded = useSyncExternalStore(swarmClient.subscribeList, () => swarmClient.getSnapshot().loaded);
   const [chosen, setChosen] = useState<string | null>(null);
-  const [legacyTab, setTab] = useState<Exclude<SwarmPanelTab, 'docs'>>(requestedSwarmId ? 'members' : 'overview');
-  const tab = activeTab === 'docs' ? 'overview' : activeTab ?? legacyTab;
+  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'settings'>>('overview');
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
-  const sessions = state.swarms.filter(s => requestedSwarmId ? s.id === requestedSwarmId :
+  const sessions = swarms.filter(s => requestedSwarmId ? s.id === requestedSwarmId :
     activeSessionId ? s.coordinatorSessionId === activeSessionId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
   const current = requestedSwarmId && !chosen
     ? sessions.find(s => s.id === requestedSwarmId)
     : pickSwarm(sessions, { requested: chosen, sessionId: activeSessionId, cwd });
   const swarmId = current?.id ?? null;
   useEffect(() => (swarmId ? swarmClient.watch(swarmId) : undefined), [swarmId]);
-  const detail = swarmId ? state.details[swarmId] : undefined;
+  const subscribeSwarm = useCallback(
+    (listener: () => void) => (swarmId ? swarmClient.subscribeSwarm(swarmId, listener) : () => {}),
+    [swarmId],
+  );
+  const detail = useSyncExternalStore(subscribeSwarm, () => swarmClient.getDetail(swarmId));
+  const detailError = useSyncExternalStore(subscribeSwarm, () => swarmClient.getError(swarmId));
   const live = Boolean(detail && detail.session.phase !== 'completed');
 
-  if (!state.loaded) return <div className="swarm-panel"><div className="swarm-empty">正在加载 Swarm…</div></div>;
+  if (!loaded) return <div className="swarm-panel"><div className="swarm-empty">正在加载 Swarm…</div></div>;
   if (!current) {
     return (
       <div className="swarm-panel">
         <div className="swarm-intro">
           <Network size={24} />
           <h3>还没有 Swarm</h3>
-          <p>在中间的主对话里输入：</p>
+          <p>一件事需要几个 Agent 边做边互相讨论时，为它组一支 Swarm，做完就解散。在中间的主对话里输入：</p>
           <ul>
-            <li><code>/swarm 目标</code> 直接拉起一支团队并行开工；</li>
+            <li><code>/swarm 目标</code> 直接组队开工；</li>
             <li><code>/teamwork 目标</code> 先和协调者讨论并确认蓝图，再启动团队。</li>
           </ul>
-          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里，由你在右侧 Changes / Worktrees 手动审阅并合并。</small>
+          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里。互不相关的多件事更适合用 Workstream 分别派给子 Agent。</small>
         </div>
       </div>
     );
   }
   if (!detail) {
-    return <div className="swarm-panel"><div className="swarm-empty">{state.errors[current.id] ?? '正在加载 Swarm…'}</div></div>;
+    return <div className="swarm-panel"><div className="swarm-empty">{detailError ?? '正在加载 Swarm…'}</div></div>;
   }
 
   const team = teamMembers(detail.members);
   const activeCount = team.filter((m) => m.state !== 'killed').length;
   const openMember = (memberId: string) => onOpenMember(detail.session.id, memberId);
-  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs'>; label: string; count?: number }> = [
+  if (activeTab === 'members') {
+    return <SwarmMembers detail={detail} onOpenMember={openMember} onNotify={onNotify} />;
+  }
+  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs' | 'settings'>; label: string; count?: number }> = [
     { id: 'overview', label: '总览' },
     { id: 'board', label: '看板', count: detail.posts.length },
     { id: 'members', label: '成员', count: activeCount },
     { id: 'graph', label: '图谱' },
   ];
 
-  const controls = (
-    <>
-      {onBack && <button type="button" className="swarm-link" onClick={onBack}>Workstream</button>}
-      {sessions.length > 1 && (
-        <SwarmSwitcher
-          items={sessions.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
-          currentId={current.id}
-          onChoose={setChosen}
-          label="切换 Swarm"
-        />
-      )}
-      <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
-      <StatusPill live={live} label={live ? 'Live' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
-    </>
-  );
   return (
-    <div className={activeTab ? 'swarm-panel ws-fused-panel' : 'swarm-panel'}>
-      {activeTab ? <div className="swarm-subbar">{controls}</div> :
-        <PanelSubbar tabs={tabs} active={legacyTab} onSelect={setTab} label="Swarm 视图">{controls}</PanelSubbar>}
+    <div className="swarm-panel">
+      <PanelSubbar tabs={tabs} active={tab} onSelect={setTab} label="Swarm 视图">
+        {sessions.length > 1 && (
+          <SwarmSwitcher
+            items={sessions.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            currentId={current.id}
+            onChoose={setChosen}
+            label="切换 Swarm"
+          />
+        )}
+        <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
+        <StatusPill live={live} label={live ? '实时' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
+      </PanelSubbar>
+      <div className="ws-context-bar ws-delivery-bar">
+        <span className="ws-context-label">Git</span>
+        <GitDeliveryChip scope={{ kind: 'swarm', id: detail.session.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+      </div>
+      {deliveryOpen && (
+        <GitDeliverySettings key={detail.session.id} scope={{ kind: 'swarm', id: detail.session.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
+      )}
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}

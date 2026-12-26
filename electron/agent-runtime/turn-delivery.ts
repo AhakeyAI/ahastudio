@@ -7,16 +7,51 @@ import type { WorkerTimelineTurn } from '../orchestration/worker-timeline.js';
  * running is consumed and never re-sent.
  */
 
+/** A driver call the host stopped waiting for (`open`, `startTurn`); the call itself may still be running. */
+export class HostTimeoutError extends Error {
+  constructor(readonly phase: 'open' | 'startTurn', readonly timeoutMs: number, label: string) {
+    super(`宿主等待 ${label} ${phase} 超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    this.name = 'HostTimeoutError';
+  }
+}
+
+/**
+ * Races `work` against a host-side bound (0 or less: no bound). On timeout this rejects with a
+ * `HostTimeoutError`; a late rejection of `work` is swallowed and a late result ignored.
+ */
+export function withHostTimeout<T>(work: Promise<T>, timeoutMs: number, phase: 'open' | 'startTurn', label: string): Promise<T> {
+  if (!(timeoutMs > 0)) return work;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new HostTimeoutError(phase, timeoutMs, label)), timeoutMs);
+    timer.unref?.();
+    work.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 /**
  * Starts a turn and classifies a thrown error: only an explicit `not_accepted` may be retried; any
- * other failure may already be with the provider and counts as `unknown_acceptance`.
+ * other failure may already be with the provider and counts as `unknown_acceptance`. With
+ * `timeoutMs`, a `startTurn` that does not answer in time is `unknown_acceptance` too (the prompt
+ * may already be with the provider, so it is never re-sent) and `onTimeout` is called.
  */
 export async function startTurnClassified(
   driver: Pick<AgentSessionDriver, 'startTurn'>, input: Parameters<AgentSessionDriver['startTurn']>[0],
+  opts: { timeoutMs?: number; label?: string; onTimeout?: (error: HostTimeoutError) => void } = {},
 ): Promise<TurnDelivery> {
   try {
-    return await driver.startTurn(input);
+    // Called synchronously, as before: the bound only limits how long the host waits for the answer.
+    let work: Promise<TurnDelivery>;
+    try {
+      work = Promise.resolve(driver.startTurn(input));
+    } catch (error) {
+      work = Promise.reject(error);
+    }
+    return await withHostTimeout(work, opts.timeoutMs ?? 0, 'startTurn', opts.label ?? 'CLI');
   } catch (error) {
+    if (error instanceof HostTimeoutError) opts.onTimeout?.(error);
     const reason = error instanceof Error ? error.message : String(error);
     return (error as { status?: unknown } | null)?.status === 'not_accepted'
       ? { status: 'not_accepted', reason }

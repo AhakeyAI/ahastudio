@@ -101,12 +101,13 @@ export function CollaborationSettingsPanel() {
       <div className="settings-panel-heading"><h2>跨设备协作</h2></div>
       {storage && <section className="settings-card collaboration-storage" style={{ overflowWrap: 'anywhere' }}>
         <h3>协作文件位置</h3>
+        {storage.recoveryCount > 0 && <p role="status">已隔离备份中的 {storage.recoveryCount} 组协作记录。旧设备授权、待发送任务和目录不会自动启用。请重新登录并核对位置。</p>}
         {storage.error && <p role="alert">{storage.error}</p>}
         <p>{storage.selected}</p>
         {storage.active !== storage.selected && <p>重启后生效 · 当前 {storage.active}</p>}
         <p>新仓库、执行和审查目录在重启后使用新位置。已有数据留在原处，请勿手动移动。</p>
         <p>{Object.entries({ repos: '托管仓库', workers: '执行', reviews: '审查' }).map(([key, label]) =>
-          key + ' ' + label + (usage?.root === storage.selected ? ' ' + (usage.sizes[key] / 1048576).toFixed(1) + ' MB' : '')
+          label + (usage?.root === storage.selected ? ' ' + (usage.sizes[key] / 1048576).toFixed(1) + ' MB' : '')
         ).join(' · ')}</p>
         <div className="settings-actions">
           <button className="settings-button" type="button" disabled={busy} onClick={() => void manageStorage('open')}>打开</button>
@@ -150,24 +151,26 @@ export function CollaborationSettingsPanel() {
         </div>
         {(!view.status.account || view.status.loginRequired) && !recoveryCode && <form onSubmit={authenticate}>
           <fieldset disabled={busy} className="collaboration-form">
-            <label>Hub 地址<input name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
-            <label>账号<input name="login" autoComplete="username" required /></label>
-            <label>密码<input name="password" type="password"
+            <label>Hub 地址<input className="settings-input" name="hubUrl" type="url" required defaultValue={view.configuredHubUrl} /></label>
+            <label>账号<input className="settings-input" name="login" autoComplete="username" required /></label>
+            <label>密码<input className="settings-input" name="password" type="password"
               autoComplete={registering ? 'new-password' : 'current-password'} required /></label>
-            {registering && <label>确认密码<input name="confirmPassword" type="password" autoComplete="new-password" required /></label>}
-            <button className="settings-button is-primary" type="submit">{registering ? '注册并连接' : '登录并连接'}</button>
-            <button className="settings-button" type="button" onClick={(event) => {
-              const password = event.currentTarget.form?.elements.namedItem('password') as HTMLInputElement;
-              password.value = '';
-              setError('');
-              setRegistering(!registering);
-            }}>{registering ? '返回登录' : '注册账号'}</button>
+            {registering && <label>确认密码<input className="settings-input" name="confirmPassword" type="password" autoComplete="new-password" required /></label>}
+            <div className="settings-actions">
+              <button className="settings-button is-primary" type="submit">{registering ? '注册并连接' : '登录并连接'}</button>
+              <button className="settings-button" type="button" onClick={(event) => {
+                const password = event.currentTarget.form?.elements.namedItem('password') as HTMLInputElement;
+                password.value = '';
+                setError('');
+                setRegistering(!registering);
+              }}>{registering ? '返回登录' : '注册账号'}</button>
+            </div>
           </fieldset>
         </form>}
         {recoveryCode && <div className="collaboration-form">
           <h3>请保存账号恢复码</h3>
           <p>恢复码仅在本次注册后显示。请复制到密码管理器或受保护的备份中。</p>
-          <input aria-label="账号恢复码" value={recoveryCode} readOnly />
+          <input className="settings-input" aria-label="账号恢复码" value={recoveryCode} readOnly />
           <button className="settings-button" type="button" onClick={() => void copyRecoveryCode()}>复制恢复码</button>
           <button className="settings-button" type="button" onClick={() => setRecoveryCode('')}>已保存，关闭</button>
           {copyStatus && <p role="status">{copyStatus}</p>}
@@ -229,7 +232,10 @@ export function CollaborationSettingsPanel() {
               </div>
               {task.peer && (task.occupied || task.releaseRequested) &&
                 <button className="settings-button" type="button" disabled={busy || !view.status.connected}
-                  onClick={() => void run(() => api.manageWorker(task.id, task.attempt, operation))}>
+                  onClick={() => {
+                    if (busy || (operation === 'stop' && !window.confirm('停止本机接单任务？停止后将无法继续追问。'))) return;
+                    void run(() => api.manageWorker(task.id, task.attempt, operation));
+                  }}>
                   {task.releaseRequested ? '重试释放' : verify ? '核验退出' : '停止'}
                 </button>}
             </div>;

@@ -100,12 +100,12 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import { evaluateUnattendedCommand } from '../orchestration/permission-policy.js';`,
         `import { WorkerTimeline } from '../orchestration/worker-timeline.js';`,
         `import { OrchestrationError } from '../orchestration/orchestration-types.js';`,
-        `import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';`,
+        `import { writeFileDurable } from '../persistence/durable-file-write.js';`,
         `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
         `import type { AppSettings } from '../store.js';`,
         `export type Settings = OrchestrationSettings | AppSettings;`,
         `import { normalizeLegacyPolicy } from '../orchestration/agent-permissions.js';`,
-        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, normalizeLegacyPolicy, WorkerTimeline, OrchestrationError, VersionedSnapshotRepository, launchHeadlessWorkerDriver];`,
+        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, normalizeLegacyPolicy, WorkerTimeline, OrchestrationError, writeFileDurable, launchHeadlessWorkerDriver];`,
       ].join('\n'),
     );
 
@@ -118,7 +118,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `import sqlite from 'node:sqlite';`,
         `import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';`,
         `import { dispatchCompanionHttpAction } from '../orchestration/companion-cli-router.js';`,
-        `import { MCP_TOOL_PERMISSIONS } from '../orchestration/mcp-tool-permissions.js';`,
+        `import { contextOccupancy } from '../orchestration/context-watermark.js';`,
         `import { registerSwarmIpc } from '../ipc/swarm.js';`,
         `import { mainBoot } from '../main.js';`,
         `import { loadSettings } from '../store.js';`,
@@ -127,7 +127,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
         `type Sneaky = import('../orchestration/orchestration-service.js').OrchestrationService;`,
         `import legacyEq = require('../orchestration/board-service.js');`,
         `export type Svc = AgentSessionManager | Sneaky;`,
-        `export const bad = [app, sqlite, dispatchCompanionHttpAction, MCP_TOOL_PERMISSIONS, registerSwarmIpc, mainBoot, loadSettings, App, compiled, legacyEq];`,
+        `export const bad = [app, sqlite, dispatchCompanionHttpAction, contextOccupancy, registerSwarmIpc, mainBoot, loadSettings, App, compiled, legacyEq];`,
       ].join('\n'),
     );
 
@@ -196,7 +196,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
       'node:sqlite',
       'agent-session-manager.js',
       'companion-cli-router.js',
-      'mcp-tool-permissions.js',
+      'context-watermark.js',
       '../ipc/swarm.js',
       '../main.js',
       '../store.js',
@@ -244,7 +244,7 @@ test('architecture check enforces electron/swarm boundaries and Golden Kernel pu
     `  await import('./dist-electron/orchestration/' + stem + '.js');`,
     `}`,
     `await import('./dist-electron/agent-drivers/driver-registry.js');`,
-    `await import('./dist-electron/persistence/versioned-snapshot-repository.js');`,
+    `await import('./dist-electron/persistence/durable-file-write.js');`,
     `await import('./dist-electron/git/git-service.js');`,
     `await import('./dist-electron/agent-runtime/autonomy.js');`,
     `for (const name of ['swarm-types', 'swarm-board', 'swarm-permissions', 'swarm-prompts', 'swarm-store', 'swarm-drivers', 'swarm-service', 'swarm-http', 'swarm-coordinator', 'swarm-view']) {`,
@@ -275,7 +275,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';`,
         `import { prepareWorkerWorktreePlacement } from '../orchestration/worker-worktree-placement.js';`,
         `import { evaluateUnattendedCommand } from '../orchestration/permission-policy.js';`,
-        `import { VersionedSnapshotRepository } from '../persistence/versioned-snapshot-repository.js';`,
+        `import { writeFileDurable } from '../persistence/durable-file-write.js';`,
         `import { launchHeadlessWorkerDriver } from '../agent-drivers/driver-registry.js';`,
         `import { GitService } from '../git/git-service.js';`,
         `import { effectiveMemberPolicy } from '../swarm/swarm-autonomy.js';`,
@@ -283,7 +283,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import type { AppSettings } from '../store.js';`,
         `import { other } from './sub/helper.js';`,
         `export type P = AgentSessionPolicy | SwarmSession | AppSettings;`,
-        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, VersionedSnapshotRepository, launchHeadlessWorkerDriver, GitService, effectiveMemberPolicy, other];`,
+        `export const ok = [prepareWorkerWorktreePlacement, evaluateUnattendedCommand, writeFileDurable, launchHeadlessWorkerDriver, GitService, effectiveMemberPolicy, other];`,
       ].join('\n'),
     );
     writeFileSync(join(dir, 'electron', 'workstream', 'sub', 'helper.ts'), `export const other = 1;\n`);
@@ -297,7 +297,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import sqlite from 'node:sqlite';`,
         `import { OrchestrationService } from '../orchestration/orchestration-service.js';`,
         `import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';`,
-        `import { MCP_TOOL_PERMISSIONS } from '../orchestration/mcp-tool-permissions.js';`,
+        `import { contextOccupancy } from '../orchestration/context-watermark.js';`,
         `import { registerSwarmIpc } from '../ipc/swarm.js';`,
         `import { mainBoot } from '../main.js';`,
         `import { loadSettings } from '../store.js';`,
@@ -305,7 +305,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
         `import { compiled } from '../../dist-electron/main.js';`,
         `type Sneaky = import('../orchestration/companion-cli-router.js').CompanionRouter;`,
         `export type X = AgentSessionManager | Sneaky;`,
-        `export const bad = [app, sqlite, OrchestrationService, MCP_TOOL_PERMISSIONS, registerSwarmIpc, mainBoot, loadSettings, App, compiled];`,
+        `export const bad = [app, sqlite, OrchestrationService, contextOccupancy, registerSwarmIpc, mainBoot, loadSettings, App, compiled];`,
       ].join('\n'),
     );
     writeFileSync(
@@ -355,7 +355,7 @@ test('architecture check enforces electron/workstream boundaries (rule 1d) and t
       'node:sqlite',
       'orchestration-service.js',
       'agent-session-manager.js',
-      'mcp-tool-permissions.js',
+      'context-watermark.js',
       '../ipc/swarm.js',
       '../main.js',
       '../store.js',
@@ -442,6 +442,40 @@ test('Project Brain stays headless and cannot import either orchestration platfo
   assert.equal(violations.filter(v => v.includes('Project Brain module')).length, targets.length);
 });
 
+test('P6: retired JSON stores and importers cannot come back by file, import or name', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-retired-stores-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const sub of ['electron/persistence', 'electron/project-brain', 'src/lib']) mkdirSync(join(root, ...sub.split('/')), { recursive: true });
+  const check = () => checkArchitecture({ repoRoot: root, trackedFiles: [] }).violations.filter((v) => v.includes('P6'));
+  writeFileSync(join(root, 'electron', 'clean.ts'), [
+    '// orchestration-state.json in a comment is fine',
+    "import { join } from 'node:path';",
+    "export const ok = join('profiles', 'default', 'app-state.db');",
+  ].join('\n'));
+  assert.deepEqual(check(), []);
+
+  writeFileSync(join(root, 'electron', 'persistence', 'atomic-snapshot-writer.ts'), 'export class Writer {}');
+  writeFileSync(join(root, 'electron', 'project-brain', 'memory.ts'), [
+    "import { Writer } from '../persistence/atomic-snapshot-writer.js';",
+    "const legacy = join(root, 'brain.json');",
+    'const marker = `${root}/legacy-brain-imported.json`;',
+    'export const opts = { storageFile: () => legacy, marker, Writer };',
+  ].join('\n'));
+  writeFileSync(join(root, 'src', 'lib', 'sidebar.ts'), [
+    "export const preview = 'sqlite-preview';",
+    "export function importLegacy() { return window.aha.invoke('workstream:import-legacy'); }",
+  ].join('\n'));
+  const found = check().join('\n');
+  assert.match(found, /electron\/persistence\/atomic-snapshot-writer\.ts: retired module must stay deleted/);
+  assert.match(found, /electron\/project-brain\/memory\.ts:1: imports retired module/);
+  assert.match(found, /memory\.ts:2: "brain\.json"/);
+  assert.match(found, /memory\.ts:3: "legacy-brain-imported\.json"/);
+  assert.match(found, /memory\.ts:4: "storageFile"/);
+  assert.match(found, /sidebar\.ts:1: "sqlite-preview"/);
+  assert.match(found, /sidebar\.ts:2: "importLegacy"/);
+  assert.match(found, /sidebar\.ts:2: "workstream:import-legacy"/);
+});
+
 test('Workstream MCP tools and permissions must be declared together and have the same names', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-tool-parity-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -457,4 +491,45 @@ test('Workstream MCP tools and permissions must be declared together and have th
   assert.match(check().violations.join('\n'), /missing=\[list\], extra=\[other\]/);
   writeFileSync(permissions, 'export const WORKSTREAM_TOOL_NAMES = dynamicNames();');
   assert.equal(check().ok, false);
+});
+
+test('architecture check keeps electron/diagnostics headless and bounds synchronous child processes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-diag-arch-check-'));
+  try {
+    mkdirSync(join(dir, 'electron', 'diagnostics'), { recursive: true });
+    mkdirSync(join(dir, 'electron', 'ipc'), { recursive: true });
+    writeFileSync(
+      join(dir, 'electron', 'diagnostics', 'bad-logger.ts'),
+      `import { crashReporter } from 'electron';\nimport { registerDiagnosticsIpc } from '../ipc/diagnostics.js';\nexport const x = [crashReporter, registerDiagnosticsIpc];\n`,
+    );
+    writeFileSync(join(dir, 'electron', 'diagnostics', 'ok-logger.ts'), `import { appendFileSync } from 'node:fs';\nexport const y = appendFileSync;\n`);
+    writeFileSync(join(dir, 'electron', 'ipc', 'diagnostics.ts'), `export function registerDiagnosticsIpc() {}\n`);
+    writeFileSync(
+      join(dir, 'electron', 'probe.ts'),
+      [
+        `import { execSync, spawnSync as run, execFileSync } from 'node:child_process';`,
+        `import * as cp from 'child_process';`,
+        `const opts = { timeout: 1000 };`,
+        `execSync('git status');`,
+        `run('git', ['status'], { encoding: 'utf8' });`,
+        `cp.execFileSync('git', ['status'], opts);`,
+        `execFileSync('git', ['status'], { stdio: 'ignore', timeout: 3000 });`,
+        `run('git', { timeout: 5000 });`,
+        `cp.spawnSync('git', ['status'], { 'timeout': 2000, windowsHide: true });`,
+      ].join('\n'),
+    );
+    const result = checkArchitecture({ repoRoot: dir, trackedFiles: [] });
+    const diag = result.violations.filter((v) => v.includes('electron/diagnostics/'));
+    assert.ok(diag.some((v) => v.includes('bad-logger.ts:1') && v.includes('Diagnostics module must not import electron')), diag.join('\n'));
+    assert.ok(diag.some((v) => v.includes('bad-logger.ts:2') && v.includes('main/IPC module')), diag.join('\n'));
+    assert.ok(!diag.some((v) => v.includes('ok-logger.ts')));
+    const sync = result.violations.filter((v) => v.includes('electron/probe.ts')).sort();
+    assert.deepEqual(sync.map((v) => v.split(':').slice(0, 3).join(':')), [
+      'electron/probe.ts:4: execSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+      'electron/probe.ts:5: spawnSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+      'electron/probe.ts:6: execFileSync must pass an inline options object with a `timeout` (a hung child blocks the main process).',
+    ].map((v) => v.split(':').slice(0, 3).join(':')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

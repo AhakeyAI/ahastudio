@@ -60,7 +60,7 @@ export interface AgentDriverCapabilities {
   acceptsDeveloperContext: boolean;
   /** A running turn can take extra input without being interrupted. */
   supportsSteer: boolean;
-  /** The stdout shape its permission hooks expect back from AhaStation. */
+  /** The stdout shape its permission hooks expect back from AhaStudio. */
   hookApprovalDialect: HookApprovalDialect;
 }
 
@@ -96,7 +96,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
     compact: true, orchestration: true, rename: true, resume: true, terminalResume: true,
     acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
-  // ACP agents ask through session/request_permission; AhaStation answers by policy or asks the person.
+  // ACP agents ask through session/request_permission; AhaStudio answers by policy or asks the person.
   // Orchestration: Antigravity starts ACP `mcpServers` under `aha_orchestration` (a global terminal
   // `aha` entry shadows a same-named ACP server) and takes Coordinator rules via
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).
@@ -118,11 +118,12 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.opencode, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, compact: true, resume: true,
     terminalResume: true,
   },
-  // Pi never asks before using a tool, so its only tiers are its read-only tool set or all tools.
-  // No orchestration: its RPC mode has no per-process MCP configuration.
+  // Pi runs over JSON-lines RPC with AhaStudio's bridge extension for per-process Aha tools,
+  // `tool_call` approval / boundary gating, and `--append-system-prompt` rules.
   pi: {
-    ...NONE, ...DRIVER_PERMISSION_SUPPORT.pi, policies: ['read-only', 'full-auto'], policyNeedsRelaunch: true, models: true, efforts: true,
-    images: true, compact: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak', supportsSteer: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.pi, policies: ['workspace-write', 'read-only', 'full-auto'], policyNeedsRelaunch: false, models: true, efforts: true,
+    images: true, compact: true, orchestration: true, rename: true, resume: true, terminalResume: true, nativeThreadIds: 'weak',
+    acceptsDeveloperContext: true, supportsSteer: true,
   },
 };
 

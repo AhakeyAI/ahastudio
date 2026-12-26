@@ -77,11 +77,20 @@ test('mirror: the renderer copy decides exactly like the main-process kernel', (
     for (const text of ARGS) {
       assert.equal(mirror.agentArgsSetPermission(agent, text), kernel.agentArgsSetPermission(agent, text), `${agent}: ${text}`);
       assert.deepEqual(mirror.liftPermissionArgsFromCustomArgs(agent, text), kernel.liftPermissionArgsFromCustomArgs(agent, text), `${agent}: ${text}`);
+      assert.deepEqual(mirror.liftPermissionArgsFromCustomArgs(agent, text, 'win32'), kernel.liftPermissionArgsFromCustomArgs(agent, text, 'win32'), `${agent} win32: ${text}`);
       for (const grammar of kernel.PERMISSION_ARGS_GRAMMARS) {
         assert.deepEqual(mirror.tokenizePermissionArgs(text, grammar), kernel.tokenizePermissionArgs(text, grammar));
       }
     }
   }
+  assert.deepEqual(
+    mirror.liftPermissionArgsFromCustomArgs('claude', `--permission-mode acceptEdits --settings "C:\\Users\\Alice Smith\\cfg.json"`, 'win32'),
+    { choice: 'accept-edits', readOnly: false, args: `--settings 'C:\\Users\\Alice Smith\\cfg.json'` },
+  );
+  assert.deepEqual(
+    mirror.liftPermissionArgsFromCustomArgs('codex', `--dangerously-bypass-approvals-and-sandbox -C 'D:\\work dir\\repo'`, 'win32'),
+    { choice: 'full-access', readOnly: false, args: `-C 'D:\\work dir\\repo'` },
+  );
   for (const value of ['\x1b[31mrm -rf /\x1b[0m', '\x1b]8;;http://x\x07link\x1b]8;;\x07', 'a\u202Eb', '   ', 42, 'x'.repeat(5000)]) {
     assert.equal(mirror.stripAnsiControl(value), kernel.stripAnsiControl(value));
   }
@@ -96,7 +105,7 @@ test('launch: a new conversation starts on the stored default, clamped to the dr
   assert.deepEqual(launch('claude').permission, { permissionMode: 'accept-edits', readOnly: false }, 'its own override wins');
   assert.deepEqual(launch('grok').permission, { permissionMode: 'full-access', readOnly: false }, 'no auto: the without-auto choice');
   assert.equal(launch('grok').policy, 'full-auto');
-  assert.deepEqual(launch('pi').permission, { permissionMode: 'full-access', readOnly: false }, 'Pi only runs full access');
+  assert.deepEqual(launch('pi').permission, { permissionMode: 'full-access', readOnly: false }, 'no auto: the without-auto choice');
   assert.deepEqual(launch('antigravity', { permissionMode: 'ask', readOnly: true }).permission, { permissionMode: 'ask', readOnly: false }, 'read-only is dropped where unsupported');
   assert.deepEqual(launch('codex', { permissionMode: 'accept-edits', readOnly: true }).permission, { permissionMode: 'ask', readOnly: true });
   assert.deepEqual(launcher.resolveLaunchPermission('codex', null, null).permission, { permissionMode: 'ask', readOnly: false }, 'no settings: ask');
@@ -161,7 +170,8 @@ test('settings copy: Codex full access warns, choice lists follow each CLI', () 
   assert.equal(mirror.isUnsandboxedChoice('full-access', 'claude'), false);
   assert.deepEqual(mirror.agentPermissionSupport('grok').permissionModes, ['own', 'ask', 'full-access']);
   assert.deepEqual(mirror.agentPermissionSupport('kimi').permissionModes, ['own', 'full-access'], 'terminal-only CLIs use their recipes');
-  assert.equal(mirror.agentPermissionSupport('pi').asksNoApprovals, true);
+  assert.deepEqual(mirror.agentPermissionSupport('pi').permissionModes, ['own', 'ask', 'accept-edits', 'full-access']);
+  assert.equal(mirror.agentPermissionSupport('pi').asksNoApprovals, false);
   assert.deepEqual(mirror.sessionPermissionState({ policy: 'read-only' }), { permissionMode: 'ask', readOnly: true }, 'legacy sessions migrate');
   assert.deepEqual(mirror.sessionPermissionSupport({ provider: 'opencode', capabilities: {} }), mirror.DRIVER_PERMISSION_SUPPORT.opencode);
 });

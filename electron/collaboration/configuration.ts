@@ -14,8 +14,8 @@ import type { AutoPrepareSettings, CollaborationState, DeviceConfig, LocalDevice
 import type { RepositoryIdentity } from './types.js';
 
 const DEFAULT_AUTO_PREPARE: AutoPrepareSettings = {
-  enabled: false, directory: join(homedir(), 'AhaStation', 'repos'),
-  allowRemotePush: true, allowOriginApproval: true, revision: 0,
+  enabled: false, directory: join(homedir(), 'AhaStudio-Projects', 'repos'),
+  allowRemotePush: false, allowOriginApproval: false, revision: 0,
 };
 
 interface ConfigurationScope {
@@ -125,7 +125,9 @@ export class CollaborationConfiguration {
       if (maxConcurrency === undefined) {
         const previous = autoPrepare ?? DEFAULT_AUTO_PREPARE;
         if (acceptingTasks && !previous.enabled) {
-          autoPrepare = { ...previous, enabled: true, revision: previous.revision + 1 };
+          // Old disabled policies can carry stale consent. Accepting work only enables preparation.
+          autoPrepare = { ...previous, enabled: true, allowRemotePush: false, allowOriginApproval: false,
+            revision: previous.revision + 1 };
         } else if (!acceptingTasks && autoPrepare?.enabled) {
           autoPrepare = { ...autoPrepare, enabled: false, revision: autoPrepare.revision + 1 };
         }
@@ -140,30 +142,6 @@ export class CollaborationConfiguration {
     if (maxConcurrency === undefined) this.onRevoked();
     await this.flush();
     return this.state.device(key)!.config;
-  }
-
-  async ensureAcceptingAutoPrepare(key?: string): Promise<boolean> {
-    const targetKey = key ?? this.scope()?.key;
-    if (!targetKey) return false;
-    const needsMigration = (device?: LocalDevice): boolean => {
-      if (!device?.config.acceptingTasks) return false;
-      const current = device.autoPrepare;
-      return !current?.enabled || (!this.storage && current.directory === DEFAULT_AUTO_PREPARE.directory &&
-        (!current.allowRemotePush || !current.allowOriginApproval));
-    };
-    if (!needsMigration(this.state.device(targetKey))) return false;
-    let updated = false;
-    await this.state.updateDevice(targetKey, device => {
-      if (!needsMigration(device)) return device!;
-      const previous = device!.autoPrepare ?? DEFAULT_AUTO_PREPARE;
-      updated = true;
-      return {
-        ...device!,
-        autoPrepare: { ...(this.storage ? previous : DEFAULT_AUTO_PREPARE), enabled: true, revision: previous.revision + 1 },
-      };
-    });
-    if (updated && this.scope()?.key === targetKey) this.onRevoked();
-    return updated;
   }
 
   async authorizeProject(
@@ -221,6 +199,7 @@ export class CollaborationConfiguration {
     const existingGrant = this.getProjectGrant(project.id);
     if (existingGrant?.managed) this.storage?.checkManaged(project.id, existingGrant.mount.path);
     const path = this.storage?.path('repos', 'local-' + project.id, true) ?? join(this.bundleRoot, 'local-' + project.id);
+    await this.storage?.flush();
     const existing = await lstat(path).catch(error => {
       if (error.code === 'ENOENT') return undefined;
       throw error;

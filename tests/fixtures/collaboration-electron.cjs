@@ -35,12 +35,15 @@ async function run() {
   const { CollaborationStorage } = await import('../../dist-electron/collaboration/storage.js');
   const location = profile + ' 协作';
   await require('node:fs/promises').mkdir(location, { recursive: true });
-  const initial = new CollaborationStorage(profile);
+  const { openProfile } = await import('../../dist-electron/persistence/sqlite/client.js');
+  const database = await openProfile(join(profile, 'profiles', 'default'));
+  const initial = await CollaborationStorage.openRegistry(profile, database.appState);
   if (initial.active === initial.defaultRoot) initial.select(location);
-  const storage = new CollaborationStorage(profile);
+  await initial.flush();
+  const storage = await CollaborationStorage.openRegistry(profile, database.appState);
   const service = new CollaborationService({
     storage,
-    userData: profile,
+    db: database.appState,
     allowLoopback: true,
     devicePeers: peers,
     workstreamWorker: true,
@@ -143,7 +146,7 @@ async function run() {
     async mountWorker(port) {
       const { registerRemoteTerminalIpc } = await import('../../dist-electron/ipc/collaboration.js');
       ui = new BrowserWindow({ show: false, width: 980, height: 680, webPreferences: {
-        preload: join(__dirname, '../../electron/preload.cjs'), backgroundThrottling: false,
+        preload: join(__dirname, '../../dist-electron/preload.cjs'), backgroundThrottling: false,
       } });
       registerRemoteTerminalIpc(service, () => ui.webContents.id, id => outgoingLocation(service, id));
       await ui.loadURL(`http://127.0.0.1:${port}/tests/fixtures/remote-worker.html`);
@@ -174,8 +177,12 @@ async function run() {
     metricsRequests: () => metricsRequests,
     breakBridge() { broken = true; bridge.close(); },
     restoreBridge() { broken = false; },
-    changeStorage: path => storage.select(path),
+    changeStorage: path => { storage.select(path); return storage.flush(); },
     storage: () => storage.view(),
+    allowOriginApproval: () => {
+      const { directory } = service.configuration.getAutoPrepare();
+      return service.configuration.configureAutoPrepare({ directory, enabled: true, allowRemotePush: false, allowOriginApproval: true });
+    },
     configureDevice: active => service.configuration.configureDevice(active),
     supportsWorker: peer => service.supportsWorkstreamWorker(peer),
     failResult(value = true) { failTransfers = value; },
@@ -189,6 +196,7 @@ async function run() {
     },
     counters: () => ({ launches, failedOid, transfers, originalHash, ...service.getTransferStats() }),
     listDevices: () => dispatch.listDevices(),
+    origin: () => dispatch.origin(),
     dispatch: input => dispatch.dispatch(input),
     task: id => service.getTask(id),
     timeline: id => dispatch.timeline(id),
@@ -257,6 +265,7 @@ async function run() {
     importPause?.resume.resolve();
     await Promise.all([workers.close(), dispatch.close()]);
     await service.close();
+    await database.close();
     app.quit();
   }
 }

@@ -16,6 +16,8 @@ export type WorkCategory =
   | 'fileChange'
   | 'webSearch'
   | 'mcpToolCall'
+  | 'memory'
+  | 'widget'
   | 'subAgentActivity'
   | 'todoList'
   | 'other';
@@ -31,6 +33,7 @@ export type WorkIconName =
   | 'plug'
   | 'bot'
   | 'list-checks'
+  | 'layout-dashboard'
   | 'wrench';
 
 export const WORK_ICON_BY_CATEGORY: Record<WorkCategory, WorkIconName> = {
@@ -42,10 +45,42 @@ export const WORK_ICON_BY_CATEGORY: Record<WorkCategory, WorkIconName> = {
   fileChange: 'pencil',
   webSearch: 'globe',
   mcpToolCall: 'plug',
+  memory: 'brain',
+  widget: 'layout-dashboard',
   subAgentActivity: 'bot',
   todoList: 'list-checks',
   other: 'wrench',
 };
+
+const MEMORY_TOOL_VERBS = new Map<string, [done: string, live: string]>([
+  ['memoryread', ['Read memory', 'Reading memory']],
+  ['memoryremember', ['Saved to memory', 'Saving to memory']],
+  ['memoryforget', ['Removed from memory', 'Removing from memory']],
+]);
+const WIDGET_TOOL_VERBS = new Map<string, [done: string, live: string, failed: string]>([
+  ['widgetmake', ['Made a widget', 'Making a widget', 'Tried to make a widget']],
+  ['widgetedit', ['Edited the widget', 'Editing the widget', 'Tried to edit the widget']],
+  ['widgetread', ['Read the widget', 'Reading the widget', 'Tried to read the widget']],
+  ['widgetstate', ['Updated the widget', 'Updating the widget', 'Tried to update the widget']],
+  ['widgetrun', ['Checked the widget', 'Checking the widget', 'Tried to check the widget']],
+]);
+// Mirrors parseAhaMcpToolName in electron/orchestration/headless-workers.ts: ACP agents (Antigravity, Grok)
+// name the Aha server as `aha_orchestration` and join it with `__`, `/`, `.` or `:`.
+const AHA_TOOL_PREFIX_RE = /^(?:mcp__(?:aha_orchestration|aha)__|mcp_(?:aha_orchestration|aha)_|(?:aha_orchestration|aha)(?:__|\/|\.|\s*:\s*))/;
+export const memoryToolKey = (tool: string) => tool.trim().toLowerCase().replace(AHA_TOOL_PREFIX_RE, '');
+
+/** How often the model itself read and wrote memory in these items. */
+export function memoryToolUse(items: readonly WorkerTimelineItem[]): { reads: number; writes: number } {
+  let reads = 0;
+  let writes = 0;
+  for (const item of items) {
+    if (item.kind !== 'tool_call') continue;
+    const key = memoryToolKey(item.tool);
+    if (key === 'memoryread') reads += 1;
+    else if (MEMORY_TOOL_VERBS.has(key)) writes += 1;
+  }
+  return { reads, writes };
+}
 
 const READ_TOOLS = new Set(['read', 'read_file', 'view_file', 'cat', 'open_file']);
 const SEARCH_TOOLS = new Set([
@@ -228,6 +263,8 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
       return 'todoList';
     case 'tool_call': {
       const normalized = item.tool.trim().toLowerCase();
+      if (MEMORY_TOOL_VERBS.has(memoryToolKey(item.tool))) return 'memory';
+      if (WIDGET_TOOL_VERBS.has(memoryToolKey(item.tool))) return 'widget';
       if (item.toolType === 'search' || WEB_TOOLS.has(normalized)) return 'webSearch';
       if (item.toolType === 'mcp' || Boolean(item.server) || normalized.startsWith('mcp__')) {
         return 'mcpToolCall';
@@ -301,31 +338,35 @@ export function extractWorkItemFileTarget(
 }
 
 const SETTLED_CLAUSES: Record<WorkCategory, (count: number) => string> = {
-  reasoning: (n) => (n === 1 ? '思考了 1 次' : `思考了 ${n} 次`),
-  read: (n) => `读取了 ${n} 个文件`,
-  search: (n) => `搜索了 ${n} 次`,
-  listFiles: (n) => `查看了 ${n} 个目录`,
-  command: (n) => `运行了 ${n} 条命令`,
-  fileChange: (n) => `编辑了 ${n} 个文件`,
-  webSearch: (n) => `检索了 ${n} 次网页`,
-  mcpToolCall: (n) => `调用了 ${n} 次集成`,
-  subAgentActivity: (n) => `运行了 ${n} 个子代理`,
-  todoList: (n) => (n === 1 ? '更新了计划' : `更新了 ${n} 次计划`),
-  other: (n) => `调用了 ${n} 次工具`,
+  reasoning: (n) => (n === 1 ? 'thought 1 time' : `thought ${n} times`),
+  read: (n) => (n === 1 ? 'read 1 file' : `read ${n} files`),
+  search: (n) => (n === 1 ? '1 search' : `${n} searches`),
+  listFiles: (n) => (n === 1 ? 'listed 1 directory' : `listed ${n} directories`),
+  command: (n) => (n === 1 ? 'ran 1 command' : `ran ${n} commands`),
+  fileChange: (n) => (n === 1 ? 'edited 1 file' : `edited ${n} files`),
+  webSearch: (n) => (n === 1 ? '1 web search' : `${n} web searches`),
+  mcpToolCall: (n) => (n === 1 ? '1 integration call' : `${n} integration calls`),
+  memory: (n) => (n === 1 ? 'used memory once' : `used memory ${n} times`),
+  widget: (n) => (n === 1 ? '1 widget step' : `${n} widget steps`),
+  subAgentActivity: (n) => (n === 1 ? 'ran 1 sub-agent' : `ran ${n} sub-agents`),
+  todoList: (n) => (n === 1 ? 'updated the plan' : `updated the plan ${n} times`),
+  other: (n) => (n === 1 ? '1 tool call' : `${n} tool calls`),
 };
 
 const LIVE_CLAUSES: Record<WorkCategory, (count: number) => string> = {
-  reasoning: () => '正在思考',
-  read: (n) => `正在读取 ${n} 个文件`,
-  search: (n) => (n === 1 ? '正在搜索' : `正在搜索（${n} 次）`),
-  listFiles: (n) => `正在查看 ${n} 个目录`,
-  command: (n) => `正在运行 ${n} 条命令`,
-  fileChange: (n) => `正在编辑 ${n} 个文件`,
-  webSearch: (n) => (n === 1 ? '正在检索网页' : `正在检索网页（${n} 次）`),
-  mcpToolCall: (n) => `正在调用 ${n} 次集成`,
-  subAgentActivity: (n) => `正在运行 ${n} 个子代理`,
-  todoList: () => '正在更新计划',
-  other: (n) => `正在调用 ${n} 次工具`,
+  reasoning: () => 'thinking',
+  read: (n) => (n === 1 ? 'reading 1 file' : `reading ${n} files`),
+  search: (n) => (n === 1 ? 'searching' : `searching (${n})`),
+  listFiles: (n) => (n === 1 ? 'listing 1 directory' : `listing ${n} directories`),
+  command: (n) => (n === 1 ? 'running 1 command' : `running ${n} commands`),
+  fileChange: (n) => (n === 1 ? 'editing 1 file' : `editing ${n} files`),
+  webSearch: (n) => (n === 1 ? 'searching the web' : `searching the web (${n})`),
+  mcpToolCall: (n) => (n === 1 ? 'calling 1 integration' : `calling ${n} integrations`),
+  memory: () => 'using memory',
+  widget: () => 'working on a widget',
+  subAgentActivity: (n) => (n === 1 ? 'running 1 sub-agent' : `running ${n} sub-agents`),
+  todoList: () => 'updating the plan',
+  other: (n) => (n === 1 ? 'calling 1 tool' : `calling ${n} tools`),
 };
 
 /** Count categories in first-use order so the Chinese sentence follows the work chronologically. */
@@ -342,7 +383,7 @@ export function formatWorkRunSentence(
     }
   }
   if (workItems.length === 0) {
-    return items.length > 0 ? `${items.length} 步过程` : '';
+    return items.length > 0 ? (items.length === 1 ? '1 step' : `${items.length} steps`) : '';
   }
   // A single settled shell command reads clearest as its unwrapped command line.
   if (workItems.length === 1 && !live && workItems[0]!.item.kind === 'command' && workItems[0]!.category === 'command') {
@@ -357,7 +398,7 @@ export function formatWorkRunSentence(
   const clauses = [...counts].map(([category, count]) =>
     (live ? LIVE_CLAUSES : SETTLED_CLAUSES)[category](count),
   );
-  return clauses.join('、');
+  return clauses.join(', ');
 }
 
 export interface WorkRunSummary {
@@ -466,11 +507,24 @@ function extractPrimaryArg(args: string): string {
         return collapsePreview(value, 80);
       }
     }
+    // No headline argument: a short `key value` list reads better than raw JSON.
+    const pairs = Object.entries(obj)
+      .filter(([, value]) => value !== null && value !== undefined && value !== '')
+      .slice(0, 3)
+      .map(([key, value]) => `${key} ${plainArgValue(value, 32)}`);
+    return collapsePreview(pairs.join(' · '), 80);
   }
   return collapsePreview(firstLine(args), 80);
 }
 
-/** Semantic Chinese verb, icon, target text, and optional clickable file pill for a command or tool call row. */
+function plainArgValue(value: unknown, max: number): string {
+  if (typeof value === 'string') return collapsePreview(firstLine(value), max);
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) return value.length === 1 ? '1 item' : `${value.length} items`;
+  return '{…}';
+}
+
+/** Semantic verb, icon, target text, and optional clickable file pill for a command or tool call row. */
 export function describeWorkItemLine(
   item: Extract<WorkerTimelineItem, { kind: 'command' | 'tool_call' }>,
 ): WorkItemLineDescriptor {
@@ -486,7 +540,7 @@ export function describeWorkItemLine(
     if (category === 'read' && fileTarget) {
       return {
         icon,
-        verb: live ? '正在读取' : failed ? '尝试读取' : '读取',
+        verb: live ? 'Reading' : failed ? 'Tried to read' : 'Read',
         target: fileTarget.label,
         targetTitle: fileTarget.path,
         codeStyle: false,
@@ -496,7 +550,7 @@ export function describeWorkItemLine(
     if (category === 'search') {
       return {
         icon,
-        verb: live ? '正在搜索' : failed ? '搜索失败' : '搜索',
+        verb: live ? 'Searching' : failed ? 'Search failed' : 'Searched',
         target: preview,
         targetTitle: unwrapped,
         codeStyle: true,
@@ -506,7 +560,7 @@ export function describeWorkItemLine(
     if (category === 'listFiles') {
       return {
         icon,
-        verb: live ? '正在查看' : failed ? '查看失败' : '查看目录',
+        verb: live ? 'Listing' : failed ? 'List failed' : 'Listed',
         target: preview,
         targetTitle: unwrapped,
         codeStyle: true,
@@ -515,7 +569,7 @@ export function describeWorkItemLine(
     }
     return {
       icon,
-      verb: live ? '正在运行' : '',
+      verb: live ? 'Running' : '',
       target: preview,
       targetTitle: unwrapped,
       codeStyle: true,
@@ -530,8 +584,8 @@ export function describeWorkItemLine(
     return {
       icon,
       verb: isFetch
-        ? live ? '正在抓取' : failed ? '尝试抓取' : '抓取网页'
-        : live ? '正在检索' : failed ? '尝试检索' : '检索网页',
+        ? live ? 'Fetching' : failed ? 'Tried to fetch' : 'Fetched'
+        : live ? 'Searching the web' : failed ? 'Tried to search the web' : 'Searched the web',
       target: argPreview,
       targetTitle: argPreview,
       codeStyle: false,
@@ -541,7 +595,7 @@ export function describeWorkItemLine(
   if (category === 'read' && fileTarget) {
     return {
       icon,
-      verb: live ? '正在读取' : failed ? '尝试读取' : '读取',
+      verb: live ? 'Reading' : failed ? 'Tried to read' : 'Read',
       target: fileTarget.label,
       targetTitle: fileTarget.path,
       codeStyle: false,
@@ -551,7 +605,7 @@ export function describeWorkItemLine(
   if (category === 'fileChange' && fileTarget) {
     return {
       icon,
-      verb: live ? '正在编辑' : failed ? '尝试编辑' : '编辑',
+      verb: live ? 'Editing' : failed ? 'Tried to edit' : 'Edited',
       target: fileTarget.label,
       targetTitle: fileTarget.path,
       codeStyle: false,
@@ -561,7 +615,7 @@ export function describeWorkItemLine(
   if (category === 'search') {
     return {
       icon,
-      verb: live ? '正在搜索' : failed ? '尝试搜索' : '搜索',
+      verb: live ? 'Searching' : failed ? 'Tried to search' : 'Searched',
       target: argPreview,
       targetTitle: argPreview,
       codeStyle: false,
@@ -571,11 +625,28 @@ export function describeWorkItemLine(
   if (category === 'listFiles') {
     return {
       icon,
-      verb: live ? '正在查看' : failed ? '尝试查看' : '查看目录',
+      verb: live ? 'Listing' : failed ? 'Tried to list' : 'Listed',
       target: argPreview,
       targetTitle: argPreview,
       codeStyle: false,
       fileTarget: null,
+    };
+  }
+  if (category === 'memory') {
+    const [done, running] = MEMORY_TOOL_VERBS.get(memoryToolKey(item.tool))!;
+    const args = parseToolArgsObject(item.args);
+    const about = [args?.fact, args?.topic, args?.query].find((value): value is string => typeof value === 'string' && value.trim() !== '') ?? '';
+    return { icon, verb: live ? running : done, target: about, targetTitle: about, codeStyle: false, fileTarget: null };
+  }
+  if (category === 'widget') {
+    const [done, running, tried] = WIDGET_TOOL_VERBS.get(memoryToolKey(item.tool))!;
+    const args = parseToolArgsObject(item.args);
+    const guide = args?.what === 'guide';
+    const about = typeof args?.name === 'string' ? args.name.trim() : !guide && typeof args?.what === 'string' ? args.what : '';
+    return {
+      icon,
+      verb: guide ? (live ? 'Reading the widget guide' : 'Read the widget guide') : live ? running : failed ? tried : done,
+      target: about, targetTitle: about, codeStyle: false, fileTarget: null,
     };
   }
   if (category === 'mcpToolCall') {
@@ -592,7 +663,7 @@ export function describeWorkItemLine(
   if (category === 'subAgentActivity') {
     return {
       icon,
-      verb: live ? '正在运行子代理' : '子代理',
+      verb: live ? 'Running sub-agent' : 'Sub-agent',
       target: argPreview || item.tool,
       targetTitle: argPreview || item.tool,
       codeStyle: false,
@@ -978,11 +1049,24 @@ export function summarizeCommandTitle(command: string, args?: string): { title: 
 const MAX_TOOL_DETAIL_CHARS = 4000;
 
 /** Lazily pretty-print JSON tool arguments for expanded details, bounded to keep huge payloads light. */
+/**
+ * Tool arguments as readable text: a JSON object becomes `key: value` lines (strings unquoted, nested
+ * values as indented JSON); anything else is shown as it is.
+ */
 export function formatLazyToolArgs(args: string): string {
   const trimmed = args.trim();
   if (!trimmed) return '';
   let formatted = trimmed;
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+  const obj = parseToolArgsObject(trimmed);
+  if (obj) {
+    formatted = Object.entries(obj)
+      .map(([key, value]) => {
+        if (typeof value === 'string') return value.includes('\n') ? `${key}:\n${value.replace(/^/gm, '  ')}` : `${key}: ${value}`;
+        if (value === null || typeof value !== 'object') return `${key}: ${String(value)}`;
+        return `${key}:\n${JSON.stringify(value, null, 2).replace(/^/gm, '  ')}`;
+      })
+      .join('\n');
+  } else if (trimmed.startsWith('[')) {
     try {
       formatted = JSON.stringify(JSON.parse(trimmed), null, 2);
     } catch {

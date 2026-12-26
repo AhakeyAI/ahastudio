@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Columns2, Equal, PanelRight, Rows2, Search } from 'lucide-react';
+import { Columns2, Equal, PanelRight, Rows2, Search, SquareSplitHorizontal } from 'lucide-react';
 import type { StageWindow, StageWindowOptions, StageWindowType } from '../../lib/stage-window-store';
 import { StageTabBar } from '../StageTabBar';
 import { WindowControls } from '../shell/WindowControls';
@@ -8,12 +8,15 @@ import { TipButton } from './TipButton';
 export interface WorkspaceTabHeaderProps {
   windows: StageWindow[];
   activeWindowId: string | null;
+  /** The tab in the main stage's secondary split pane. */
+  splitWindowId?: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onCreate: (type: StageWindowType, opts?: StageWindowOptions) => void;
   renderTabBadge: (win: StageWindow) => ReactNode;
   onOpenHistory?: () => void;
   onNewConversation: () => void;
+  onNewWorkstream: () => void;
   /** Terminal-only controls, shown while a terminal tab is active and no overlay covers it. */
   terminal: null | {
     searchOpen: boolean;
@@ -22,6 +25,12 @@ export interface WorkspaceTabHeaderProps {
     onToggleSearch: () => void;
     onSplit: (direction: 'horizontal' | 'vertical') => void;
     onEqualize: () => void;
+  };
+  /** Main-stage split toggle (two tabs side by side); null while nothing is shown on the stage. */
+  stageSplit: null | {
+    open: boolean;
+    shortcut: string;
+    onToggle: () => void;
   };
   rightPanelOpen: boolean;
   onToggleRightPanel: () => void;
@@ -36,20 +45,22 @@ export interface WorkspaceTabHeaderProps {
 
 /** Title-bar row: the folder's tabs, terminal split/search actions, the right-panel toggle and window controls. */
 export function WorkspaceTabHeader({
-  windows, activeWindowId, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation,
-  terminal, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick, customStrip,
+  windows, activeWindowId, splitWindowId = null, onSelect, onClose, onCreate, renderTabBadge, onOpenHistory, onNewConversation, onNewWorkstream,
+  terminal, stageSplit, rightPanelOpen, onToggleRightPanel, toolbarExtra, onDoubleClick, customStrip,
 }: WorkspaceTabHeaderProps) {
   return (
     <div className="terminal-workspace-tabs" onDoubleClick={onDoubleClick} data-strip={customStrip ? 'custom' : undefined}>
       {customStrip ? <div className="stage-strip-host">{customStrip.node}</div> : <StageTabBar
         windows={windows}
         activeWindowId={activeWindowId}
+        splitWindowId={splitWindowId}
         onSelect={onSelect}
         onClose={onClose}
         localOnly
         renderTabBadge={renderTabBadge}
         {...(onOpenHistory ? { onOpenHistory } : {})}
         onNewConversation={onNewConversation}
+        onNewWorkstream={onNewWorkstream}
         onCreate={onCreate}
       />}
       <div className="terminal-tab-actions">
@@ -75,6 +86,16 @@ export function WorkspaceTabHeader({
             )}
             <span className="terminal-tab-actions-sep" aria-hidden />
           </>
+        )}
+        {stageSplit && (
+          <TipButton
+            className={stageSplit.open ? 'is-active' : ''}
+            label={`${stageSplit.open ? '关闭分屏对照' : '分屏对照'} (${stageSplit.shortcut})`}
+            aria-pressed={stageSplit.open}
+            onClick={stageSplit.onToggle}
+          >
+            <SquareSplitHorizontal size={14} />
+          </TipButton>
         )}
         <TipButton
           className={rightPanelOpen ? 'is-active' : ''}

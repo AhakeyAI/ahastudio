@@ -9,10 +9,13 @@
 //   4. Real filesystem worktree cleanup removes clean worktrees (`!existsSync`) while preserving
 //      dirty worktrees (`existsSync`) with uncommitted changes intact (both Workstream and Swarm).
 //   5. Any pre-existing `<userData>/orchestration-state.json` is ignored completely (SHA-256 unchanged).
+//   6. D7.1 (M2-2): managed GitCommit / GitPush / GitMergePreview / GitMerge / GitCleanup with three
+//      agents, a host-owned integration worktree, a temporary integration agent, finalize, a bare remote
+//      and the unified cleanup proof.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -20,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
-import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
 import { git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -169,10 +172,15 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
     },
   });
   const { service, store, ws } = rt;
+  // SpawnAgent returns before the worktree exists; it is recorded once created.
+  const worktreeOf = async (spawned) => {
+    await service.runner.workspacePreparation(spawned.agentId);
+    return store.getAgent(ws.id, spawned.agentId).worktreePath;
+  };
 
-  // Wire a real SwarmStore + SwarmService + SwarmHttpServer for nested Swarm testing (`StartTaskSwarm`).
-  const swarmStore = new SwarmStore(() => join(root, 'swarm-state.json'));
-  swarmStore.load();
+  const swarmStore = new RuntimeSwarms({ store, ownerFor: () => ws.id,
+    taskForSwarm: (id, swarmId) => service.tasks.listTasks(id).find(task => task.swarmSessionId === swarmId) });
+  await swarmStore.hydrate();
   let swarmHttp;
   const swarmMemberTools = {};
   const swarm = new SwarmService({
@@ -214,7 +222,7 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   await orch.call('CreateTask', { title: 'Bump version', repoId: ws.primaryRepoId });
   const spawnedWriter = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskId: 'TASK-1', brief: 'edit files' });
   assert.equal(spawnedWriter.workspaceMode, 'worktree');
-  const writerWorktree = spawnedWriter.worktreePath;
+  const writerWorktree = await worktreeOf(spawnedWriter);
   assert.ok(writerWorktree && existsSync(writerWorktree));
   assert.ok(writerWorktree.includes('.aha-worktrees'), 'agent works in an isolated worktree');
 
@@ -306,8 +314,10 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   // 3. I4 unknown-outcome refusal AND valid `ackToken` recovery.
   await orch.call('CreateTask', { title: 'Fix with recovery', repoId: ws.primaryRepoId });
   const spawnedFixer = await orch.call('SpawnAgent', { handle: 'fixer', cli: 'codex', taskId: 'TASK-3', brief: 'fix' });
-  const fixerWorktree = spawnedFixer.worktreePath;
-  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.status === 'running', { label: 'fixer running' });
+  const fixerWorktree = await worktreeOf(spawnedFixer);
+  // Interrupt mid-turn (after its first write), not in the dispatch window behind the durable `running`.
+  await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.status === 'running'
+    && existsSync(join(fixerWorktree, 'fix.js')), { label: 'fixer running' });
   await orch.call('InterruptAgent', { sessionId: 'fixer', force: true });
   assert.equal(store.listAgents(ws.id).find((a) => a.handle === 'fixer')?.lastOutcomeUnknown, true);
 
@@ -345,7 +355,7 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   //    Clean worktree (`keepWorkspace: false`) is deleted on disk; dirty worktree is preserved with warning.
   await orch.call('CreateTask', { title: 'Clean inspection', repoId: ws.primaryRepoId });
   const spawnedCleaner = await orch.call('SpawnAgent', { handle: 'cleaner', cli: 'claude', taskId: 'TASK-4', brief: 'inspect only' });
-  const cleanerWorktree = spawnedCleaner.worktreePath;
+  const cleanerWorktree = await worktreeOf(spawnedCleaner);
   assert.ok(cleanerWorktree && existsSync(cleanerWorktree));
   await waitFor(() => store.listAgents(ws.id).find((a) => a.handle === 'cleaner')?.status === 'idle', { label: 'cleaner idle' });
 
@@ -366,4 +376,192 @@ test('W4b real-Git E2E: Workstream + nested Swarm isolation, D7 action rejection
   assert.equal(git(repo, 'rev-parse', 'HEAD').trim(), headBefore, 'main HEAD untouched');
   assert.equal(git(repo, 'status', '--porcelain').trim(), '', 'main checkout stays byte-clean');
   assert.equal(sha256(legacyFile), legacyHashBefore, 'pre-existing orchestration-state.json is never modified');
+});
+
+const ISOLATED = { isolatedIndex: true, sharedRefsGuarded: true, siblingWorktreesGuarded: true };
+
+/**
+ * D7.1 / M2-2: three task agents commit and push their own branches through GitCommit / GitPush,
+ * the Orchestrator previews, integrates them in a host-owned `aha/integration/<id>` worktree, hands a
+ * real conflict to a temporary integration agent, finalizes the delivery target only after the
+ * person's deliver-target request, pushes it to a bare remote, and cleans up with the unified proof
+ * (a pushed-but-unmerged branch survives).
+ */
+test('M2-2 real-Git E2E: three agents, integration worktree, conflict hand-off, finalize, push to a bare remote, unified cleanup', async (t) => {
+  const root = tmpDir(t, 'aha-m2-e2e-');
+  const repo = makeRepo(root, { 'shared.txt': 'line1\nline2\nline3\n', 'README.md': '# app\n' });
+  const remote = join(root, 'remote.git');
+  git(root, 'init', '--bare', '-q', '-b', 'main', remote);
+  git(repo, 'remote', 'add', 'origin', remote);
+  git(repo, 'push', '-q', '-u', 'origin', 'main');
+  git(repo, 'remote', 'set-head', 'origin', 'main');
+  const remoteTip = (ref) => { try { return git(repo, '--git-dir', remote, 'rev-parse', '-q', '--verify', ref); } catch { return null; } };
+  const startMain = git(repo, 'rev-parse', 'HEAD');
+
+  const results = {};
+  const commitAndReport = (file, content, { push = false } = {}) => async ({ cwd, call, spec }) => {
+    writeFileSync(join(cwd, file), content);
+    writeFileSync(join(cwd, 'scratch.local.txt'), 'never committed\n');
+    const head = git(cwd, 'rev-parse', 'HEAD');
+    const out = { commit: await call('GitCommit', { paths: [file], message: `feat: ${spec.handle} edits ${file}`, expectedHeadOid: head }) };
+    if (push) {
+      const branch = git(cwd, 'symbolic-ref', '--short', 'HEAD');
+      out.push = await call('GitPush', { sourceOid: git(cwd, 'rev-parse', 'HEAD'), remote: 'origin', targetRef: branch });
+      out.pushMain = await call('GitPush', { sourceOid: git(cwd, 'rev-parse', 'HEAD'), remote: 'origin', targetRef: 'main' }).catch((e) => e.payload ?? String(e));
+    }
+    out.merge = await call('GitMerge', { action: 'prepare' }).catch((e) => e.payload ?? String(e));
+    results[spec.handle] = out;
+    return 'committed';
+  };
+  const rt = await makeRuntime(t, {
+    root,
+    repo,
+    autonomy: { memberCeiling: { policy: 'workspace-write', network: true, permission: { permissionMode: 'auto', readOnly: false } } },
+    extra: { gitIsolation: () => ISOLATED },
+    behaviors: {
+      alpha: commitAndReport('alpha.txt', 'from alpha\n', { push: true }),
+      beta: commitAndReport('shared.txt', 'line1\nfrom beta\nline3\n'),
+      gamma: commitAndReport('shared.txt', 'line1\nfrom gamma\nline3\n'),
+      delta: commitAndReport('delta.txt', 'pushed but never merged\n', { push: true }),
+      resolver: async ({ cwd, call }) => {
+        writeFileSync(join(cwd, 'shared.txt'), 'line1\nfrom beta and gamma\nline3\n');
+        results.resolver = { commit: await call('GitCommit', { paths: ['shared.txt'], message: 'x', expectedHeadOid: git(cwd, 'rev-parse', 'HEAD') }).catch((e) => e.payload ?? String(e)) };
+        return 'resolved shared.txt';
+      },
+    },
+  });
+  const { service, store, ws } = rt;
+  const agent = (handle) => store.listAgents(ws.id, { includeArchived: true }).find((a) => a.handle === handle);
+  const orch = startMcp(service.orchestratorCredentials(ws.id));
+  t.after(() => orch.close());
+
+  // The tools exist on the plane; with the person's default (local-commit, no request) nothing can deliver yet.
+  const tools = await orch.tools();
+  for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(tools.includes(name), name);
+  assert.equal(store.getWorkstream(ws.id).gitDeliveryConfig.ceiling, 'local-commit');
+
+  // Person-only (IPC): ceiling, remotes, target branch, and the delivery level the person asks for.
+  await service.updateGitDelivery(ws.id, {
+    config: { ceiling: 'deliver-target', allowedRemotes: ['origin'], allowedTargetBranches: ['main'], protectedBranches: ['release'] },
+    goal: 'deliver-target',
+  });
+
+  await orch.call('CreateTask', { title: 'Three-way change', repoId: ws.primaryRepoId });
+  for (const handle of ['alpha', 'beta', 'gamma', 'delta']) {
+    const spawned = await orch.call('SpawnAgent', { handle, cli: 'codex', taskId: 'TASK-1', brief: `edit as ${handle}` });
+    assert.equal(spawned.workspaceMode, 'worktree');
+  }
+  await waitFor(() => ['alpha', 'beta', 'gamma', 'delta'].every((h) => results[h] && agent(h)?.status === 'idle'), { label: 'agents committed', timeoutMs: 60_000 });
+  for (const handle of ['alpha', 'beta', 'gamma', 'delta']) {
+    const a = agent(handle);
+    assert.equal(results[handle].commit.ok, true, `${handle}: ${JSON.stringify(results[handle].commit)}`);
+    assert.equal(git(a.worktreePath, 'log', '-1', '--format=%s'), `feat: ${handle} edits ${handle === 'beta' || handle === 'gamma' ? 'shared.txt' : `${handle}.txt`}`);
+    assert.match(git(a.worktreePath, 'status', '--porcelain'), /scratch\.local\.txt/, 'only the named paths were committed');
+    assert.equal(results[handle].merge.code, 'permission_denied', 'sub-agents never integrate');
+    assert.equal(a.gitPendingAction ?? null, null);
+  }
+  assert.equal(results.alpha.push.ok, true, JSON.stringify(results.alpha.push));
+  assert.equal(remoteTip(`refs/heads/${agent('alpha').branch}`), git(agent('alpha').worktreePath, 'rev-parse', 'HEAD'));
+  assert.equal(results.alpha.pushMain.code, 'operation_rejected', 'a sub-agent never pushes the default branch');
+  assert.equal(remoteTip('refs/heads/main'), startMain);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), startMain, 'the main checkout is untouched by agent commits');
+
+  const preview = await orch.call('GitMergePreview', { sources: ['alpha', 'beta', 'gamma'] });
+  assert.deepEqual(preview.sources.map((s) => s.uniqueCommitCount), [1, 1, 1]);
+  assert.ok(preview.overlaps.some((o) => o.path === 'shared.txt'));
+
+  const prepared = await orch.call('GitMerge', { action: 'prepare' });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  const iwt = prepared.worktreePath;
+  assert.match(git(iwt, 'symbolic-ref', '--short', 'HEAD'), /^aha\/integration\//);
+
+  // The person takes over: the pause is durable and every coordinator step waits; resume hands it back.
+  const previewed = (handle) => preview.sources.find((s) => s.agent === handle).sourceOid;
+  const taken = await service.takeoverIntegration(ws.id);
+  assert.equal(taken.takenOverByPerson, true);
+  assert.equal(taken.pauseReason, 'taken_over');
+  await assert.rejects(orch.call('GitMerge', { action: 'merge', source: 'alpha', expectedSourceOid: previewed('alpha') }), (e) => e.data?.reason === 'integration_paused');
+  const resumedRecord = await service.resumeIntegration(ws.id);
+  assert.equal(resumedRecord.paused, false);
+
+  // A merge is bound to the previewed commit: no OID, no merge.
+  await assert.rejects(orch.call('GitMerge', { action: 'merge', source: 'alpha' }), (e) => e.data?.reason === 'expected_source_oid_required');
+  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'alpha', expectedSourceOid: previewed('alpha') })).status, 'fast-forward');
+  assert.equal((await orch.call('GitMerge', { action: 'merge', source: 'beta', expectedSourceOid: previewed('beta') })).status, 'merged');
+  const conflict = await orch.call('GitMerge', { action: 'merge', source: 'gamma', expectedSourceOid: previewed('gamma') });
+  assert.equal(conflict.status, 'conflict');
+  assert.deepEqual(conflict.conflictFiles, ['shared.txt']);
+  // Read the durable WAL from runtime.db, not the session working set.
+  const persisted = await store.db.getWorkstream({ id: ws.id });
+  const findKey = (value, key) => {
+    if (!value || typeof value !== 'object') return undefined;
+    if (key in value) return value[key];
+    for (const child of Object.values(value)) {
+      const found = findKey(child, key);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const persistedIntegration = findKey(persisted, 'gitIntegration');
+  assert.equal(persistedIntegration.pendingAction.kind, 'merge');
+  assert.equal(persistedIntegration.pendingAction.mergeHeadOid, git(agent('gamma').worktreePath, 'rev-parse', 'HEAD'));
+
+  // A temporary integration agent resolves the conflict inside the integration worktree; it cannot commit.
+  const resolver = await orch.call('SpawnAgent', { handle: 'resolver', cli: 'codex', integration: true, brief: 'resolve shared.txt' });
+  assert.equal(resolver.worktreePath, iwt);
+  await waitFor(() => results.resolver && agent('resolver')?.status === 'idle', { label: 'resolver idle' });
+  assert.equal(results.resolver.commit.code, 'permission_denied');
+  await assert.rejects(orch.call('GitMerge', { action: 'continue', resolvedFiles: ['shared.txt'] }), (e) => e.data?.reason === 'writer_still_running');
+  await orch.call('ArchiveAgent', { sessionId: 'resolver', keepWorkspace: true });
+  assert.ok(existsSync(iwt), 'archiving the integration agent never removes the integration worktree');
+  const continued = await orch.call('GitMerge', { action: 'continue', resolvedFiles: ['shared.txt'] });
+  assert.equal(continued.status, 'merged', JSON.stringify(continued));
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), startMain, 'integration never touches the main checkout');
+
+  const integrated = git(iwt, 'rev-parse', 'HEAD');
+  const finalized = await orch.call('GitMerge', { action: 'finalize', verifiedOid: integrated });
+  assert.equal(finalized.status, 'finalized', JSON.stringify(finalized));
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), integrated);
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  assert.equal(readFileSync(join(repo, 'shared.txt'), 'utf8'), 'line1\nfrom beta and gamma\nline3\n');
+  const delivered = await orch.call('GitPush', { sourceOid: integrated, remote: 'origin', targetRef: 'main' });
+  assert.equal(delivered.ok, true, JSON.stringify(delivered));
+  assert.equal(remoteTip('refs/heads/main'), integrated);
+  const snapshot = service.gitDeliverySnapshot(ws.id);
+  assert.deepEqual(snapshot.integration.sources.map((s) => s.status), ['pushed', 'pushed', 'pushed']);
+  assert.equal(snapshot.integration.pendingAction, null);
+
+  // Unified cleanup: merged agents go entirely; the pushed-but-unmerged branch survives its worktree.
+  await assert.rejects(orch.call('GitCleanup', { agent: 'alpha' }), (e) => e.data?.reason === 'agent_not_archived');
+  await assert.rejects(orch.call('GitCleanup', { agent: 'alpha', force: true }), (e) => e.code === 'invalid_argument');
+  await orch.call('ArchiveAgent', { sessionId: 'alpha', keepWorkspace: true });
+  const alphaPath = agent('alpha').worktreePath;
+  // An untracked file keeps the worktree (and the branch checked out there): never forced.
+  const keptDirty = await orch.call('GitCleanup', { agent: 'alpha' });
+  assert.equal(keptDirty.worktreeRemoved, false, JSON.stringify(keptDirty));
+  assert.equal(keptDirty.branchDeleted, false);
+  assert.equal(readFileSync(join(alphaPath, 'scratch.local.txt'), 'utf8'), 'never committed\n');
+  rmSync(join(alphaPath, 'scratch.local.txt'));
+  const cleaned = await orch.call('GitCleanup', { agent: 'alpha' });
+  assert.equal(cleaned.worktreeRemoved, true, JSON.stringify(cleaned));
+  assert.equal(cleaned.branchDeleted, true, JSON.stringify(cleaned));
+  assert.equal(existsSync(alphaPath), false);
+  // A scratch file is still untracked in beta / gamma / delta: remove it so the tree is clean.
+  for (const handle of ['beta', 'gamma', 'delta']) {
+    const a = agent(handle);
+    rmSync(join(a.worktreePath, 'scratch.local.txt'));
+    const archived = await orch.call('ArchiveAgent', { sessionId: handle, keepWorkspace: false });
+    assert.equal(existsSync(a.worktreePath), false, `${handle} worktree removed`);
+    if (handle === 'delta') {
+      assert.ok(git(repo, 'branch', '--list', a.branch).length > 0, 'pushed-but-unmerged branch is kept');
+      assert.ok(typeof archived.warning === 'string' && archived.warning.length > 0, 'the kept branch is reported');
+    } else {
+      assert.equal(git(repo, 'branch', '--list', a.branch), '', `${handle} branch merged and deleted`);
+    }
+  }
+  const cleanedIntegration = await orch.call('GitCleanup', { target: 'integration' });
+  assert.equal(cleanedIntegration.worktreeRemoved, true, JSON.stringify(cleanedIntegration));
+  assert.equal(existsSync(iwt), false);
+  assert.equal(store.getWorkstream(ws.id).gitIntegration ?? null, null);
+  assert.equal(git(repo, 'branch', '--list', 'aha/integration/*'), '');
 });

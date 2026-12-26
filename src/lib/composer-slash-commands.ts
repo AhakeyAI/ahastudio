@@ -13,7 +13,7 @@
 import type { CodexSkillOption } from '../types';
 import { insertRankedSearchResult, normalizeSearchQuery, scoreQueryMatch } from './search-ranking';
 
-export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork' | 'brain';
+export type BuiltInSlashCommandId = 'model' | 'clear' | 'history' | 'rename' | 'swarm' | 'teamwork' | 'brain' | 'widget';
 export const isBrainCommand = (text: string): boolean => /^\/(?:brain|memory)\b/iu.test(text.trimStart());
 export const isBrainBoardMessage = (text: string): boolean =>
   /^\s*(?:@#?[\w.-]+[\s,，:：]+)*\/(?:brain|memory)\b/iu.test(text);
@@ -188,6 +188,7 @@ export interface SlashMenuContext {
   /** The session can coordinate a Swarm 2.0 team (`/swarm`, `/teamwork`). */
   readonly canSwarm?: boolean;
   readonly canBrain?: boolean;
+  readonly canWidget?: boolean;
 }
 
 /**
@@ -254,13 +255,24 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
           promptStartOnly: true,
         }]
       : []),
+    ...(ctx.canWidget
+      ? [{
+          type: 'builtin' as const,
+          id: 'slash:widget',
+          command: 'widget' as const,
+          label: '/widget',
+          description: '查看这个对话里的图表、表单和界面原型，或粘贴 HTML 新建',
+          keywords: ['widget', 'html', 'ui', 'chart', '组件', '界面', '图表', '原型'],
+          promptStartOnly: true,
+        }]
+      : []),
     ...(ctx.canSwarm
       ? [{
           type: 'builtin' as const,
           id: 'slash:swarm',
           command: 'swarm' as const,
           label: '/swarm',
-          description: '直接拉起一支 Swarm 团队并行完成目标（本会话成为协调者）',
+          description: '为当前这件事组一支 Swarm：成员边做边互相讨论，做完就解散（本会话是协调者）',
           hint: '目标',
           keywords: ['swarm', 'team', 'parallel', 'workers', '团队', '蜂群', '并行'],
           promptStartOnly: true,
@@ -269,7 +281,7 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
           id: 'slash:teamwork',
           command: 'teamwork' as const,
           label: '/teamwork',
-          description: '先与协调者讨论并确认团队蓝图，再启动 Swarm',
+          description: '先谈清范围、确认分工蓝图，再为这件事组 Swarm',
           hint: '目标',
           keywords: ['teamwork', 'blueprint', 'plan', 'team', '蓝图', '团队', '协作'],
           promptStartOnly: true,
@@ -449,6 +461,8 @@ export const isCompactCommand = (text: string): boolean => /^\/compact\s*$/iu.te
 export const isUsageLimitsCommand = (text: string): boolean => /^\/usage(?:-limits)?\s*$/iu.test(text.trim());
 export const isHistoryCommand = (text: string): boolean => /^\/history\s*$/iu.test(text.trim());
 
+export const isWidgetCommand = (text: string): boolean => /^\/widgets?\s*$/iu.test(text.trim());
+
 export function parseRenameCommand(text: string): { title: string } | null {
   const match = /^\/rename(?:\s+([\s\S]*))?$/iu.exec(text.trim());
   return match ? { title: match[1]?.trim() ?? '' } : null;
@@ -504,6 +518,7 @@ export function runsSlashCommandLocally(input: {
   /** `/model` opens the picker only when the driver lists models; defaults to true. */
   readonly canModel?: boolean;
   readonly canSwarm?: boolean;
+  readonly canWidget?: boolean;
 }): boolean {
   if (isBrainCommand(input.text)) return true;
   if (!input.holdsOnlyText) return false;
@@ -514,6 +529,7 @@ export function runsSlashCommandLocally(input: {
   if (input.canFeedback !== false && parseFeedbackCommand(text) !== null) return true;
   if (input.canGoal !== false && parseGoalCommand(text) !== null) return true;
   if (input.canHistory && isHistoryCommand(text)) return true;
+  if (input.canWidget && isWidgetCommand(text)) return true;
   if (input.canRename && parseRenameCommand(text) !== null) return true;
   if (input.canSwarm && parseSwarmCommand(text) !== null) return true;
   return false;

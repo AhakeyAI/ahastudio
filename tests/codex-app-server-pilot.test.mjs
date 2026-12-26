@@ -9,8 +9,9 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+import { sessionHistory } from './helpers/session-history.mjs';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
-import { CodexAppServerPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { CodexAppServerPilot, launchCodexPilot, codexAppServerArgs, codexMcpConfigArgs } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 
 const cwd = process.cwd();
 const S = (permissionMode, readOnly = false) => ({ permissionMode, readOnly });
@@ -88,6 +89,26 @@ test('a direct full-access conversation runs danger-full-access; a sandboxed wor
   await worker.waitForIdle(2_000);
   const workerTurn = traceReader(join(dir, 'rpc.jsonl'))('turn/start')[0];
   assert.equal(workerTurn.sandboxPolicy.type, 'workspaceWrite');
+});
+
+test('a worker sends the effort it was opened with; a turn override sticks, null goes back to the CLI default', async (t) => {
+  const dir = mkdtempSync(join(cwd, '.codex-worker-effort-'));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const worker = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], null);
+  t.after(() => worker.close());
+  await worker.open({ cwd, model: 'gpt-5.5', effort: 'high', policy: 'workspace-write', permission: S('auto') });
+  const run = async (turnKey, extra = {}) => {
+    assert.equal((await worker.startTurn({ turnKey, prompt: 'x', ...extra })).status, 'accepted');
+    await worker.waitForIdle(2_000);
+  };
+  await run('e1');
+  await run('e2', { model: 'gpt-5.5-mini', effort: 'low' });
+  await run('e3');
+  await run('e4', { effort: null });
+  await run('e5');
+  const turns = traceReader(join(dir, 'rpc.jsonl'))('turn/start');
+  assert.deepEqual(turns.map((turn) => turn.effort ?? null), ['high', 'low', 'low', null, null]);
+  assert.equal(turns[1].model, 'gpt-5.5-mini');
 });
 
 test('own leaves Codex on its config, auto uses the auto reviewer, and read-only overrides the mode', async (t) => {
@@ -175,31 +196,25 @@ test('an older Codex without approveGuardianDeniedAction refuses the approval ho
   assert.ok(info(session.id).autoReviewDenial, 'the denial stays visible');
 });
 
-test('saved legacy sessions migrate to the 5-choice state on load', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'codex-permission-load-'));
-  const file = join(dir, 'agent-sessions.json');
-  const timeline = { workerHandle: 'x', providerSessionId: 't', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0, turns: [] };
+test('stored sessions with only a policy tier load as the 5-choice state', async (t) => {
+  const store = await sessionHistory();
   const entry = (n, extra) => ({
     id: `agent-session-00000000-0000-0000-0000-00000000000${n}`, title: 'x', cwd, model: null, effort: null, network: false,
-    providerSessionId: `t${n}`, createdAt: n, timeline, ...extra,
+    providerSessionId: `t${n}`, createdAt: n, ...extra,
   });
-  const { writeFileSync } = await import('node:fs');
-  writeFileSync(file, JSON.stringify({ version: 1, sessions: [
+  await store.seed([
     entry(1, { policy: 'read-only' }), entry(2, { policy: 'workspace-write' }), entry(3, { policy: 'full-auto' }),
     entry(4, { policy: 'workspace-write', permission: S('auto') }), entry(5, { provider: 'pi', policy: 'workspace-write' }),
-  ] }));
-  const manager = new AgentSessionManager({ launch: () => { throw new Error('not launched'); }, storageFile: () => file });
-  t.after(() => {
-    manager.dispose();
-    rmSync(dir, { force: true, recursive: true });
-  });
+  ]);
+  const manager = new AgentSessionManager({ launch: () => { throw new Error('not launched'); }, ...await store.start() });
+  t.after(() => manager.dispose());
   const byId = Object.fromEntries(manager.list().map((session) => [session.id.at(-1), [session.permission, session.policy]]));
   assert.deepEqual(byId, {
     1: [S('ask', true), 'read-only'],
     2: [S('ask'), 'workspace-write'],
     3: [S('full-access'), 'full-auto'],
     4: [S('auto'), 'workspace-write'],
-    5: [S('full-access', true), 'read-only'],
+    5: [S('ask'), 'workspace-write'],
   });
 });
 
@@ -346,12 +361,42 @@ test('Windows auto + read-only sends an explicit read-only sandbox without relau
   }
 });
 
+test('Codex checks the configured MCP tool and rejects a missing one', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-codex-required-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const tool of ['SendMessage', 'MissingTool']) {
+    const pilot = new CodexAppServerPilot(spawnMock(dir, 'normal'), noEvents(), 850, [], tool);
+    try {
+      const opened = pilot.open({ cwd, model: null, policy: 'workspace-write' });
+      if (tool === 'SendMessage') assert.ok(await opened);
+      else await assert.rejects(opened, /did not expose MissingTool/);
+    } finally {
+      await pilot.close();
+    }
+  }
+});
+
+test('Codex rejects incomplete MCP configuration before resolving or spawning a CLI', () => {
+  const launch = mcp => launchCodexPilot({ cwd: process.cwd(), events: noEvents(), mcp });
+  assert.throws(() => launch({ approvedTools: [] }), /requiredTool/);
+  assert.throws(() => launch({ requiredTool: null }), /approvedTools/);
+  for (const name of [' ', ' SendMessage', 'SendMessage ', 'foo.bar', 'a=b', 'a"b']) {
+    assert.throws(() => launch({ requiredTool: name, approvedTools: [] }), /requiredTool/);
+    assert.throws(() => codexMcpConfigArgs('node', { env: {}, approvedTools: [name] }), /approvedTools/);
+  }
+  const args = codexMcpConfigArgs('node', { serverPath: 'server', env: {}, approvedTools: ['read_board-2'] });
+  assert.ok(args.includes('mcp_servers.aha.tools.read_board-2.approval_mode="approve"'));
+  assert.throws(() => launch({ requiredTool: null, approvedTools: [''] }), /approvedTools/);
+});
+
 test('codexAppServerArgs disables built-in multi-agent mode only when Aha MCP is attached', () => {
   const plain = codexAppServerArgs(null);
   assert.deepEqual(plain, ['app-server', '--stdio']);
   assert.equal(plain.some((arg) => arg.includes('agents.enabled')), false);
   assert.equal(plain.some((arg) => arg.includes('include_collaboration_mode_instructions')), false);
   assert.equal(plain.some((arg) => arg.includes('features.multi_agent')), false);
+  const empty = codexAppServerArgs('/usr/bin/node', { serverPath: 'server', env: {}, approvedTools: [] });
+  assert.ok(!empty.some(arg => arg.includes('approval_mode')));
 
   const mcp = {
     serverPath: '/abs/agent-mcp-server.cjs',

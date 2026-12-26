@@ -167,6 +167,28 @@ test('OSC PTY stream scanner handles split chunks, title glyphs, and shell promp
   assert.equal(classifyAgentTitleStatus('reworking-directory'), null);
 });
 
+test('pane credentials still reach Companion while retired identities and routes do not', async t => {
+  const server = new AgentHookServer(new AgentStatusStore());
+  const { port, token } = await server.start();
+  t.after(() => server.stop());
+  const env = server.envForPane('pane-1');
+  assert.equal(env.AHA_ORCHESTRATION_URL, undefined);
+  server.setCompanionHandler(async (namespace, action, payload, { callerPaneId }) =>
+    ({ status: 200, body: { namespace, action, callerPaneId } }));
+  const post = (path, extra = {}) => fetch(`http://127.0.0.1:${port}/${path}`, {
+    method: 'POST', body: '{}', headers: {
+      authorization: `Bearer ${token}`, 'x-aha-pty-id': 'pane-1',
+      'x-aha-pane-token': env.AHA_ORCHESTRATION_PANE_TOKEN, ...extra,
+    },
+  });
+  assert.deepEqual(await (await post('terminal/list')).json(),
+    { namespace: 'terminal', action: 'list', callerPaneId: 'pane-1' });
+  assert.equal((await post('orchestration/check')).status, 404);
+  for (const header of ['x-aha-worker-id', 'x-aha-worker-token', 'x-aha-session-id', 'x-aha-session-token']) {
+    assert.equal((await post('terminal/list', { [header]: 'retired' })).status, 403);
+  }
+});
+
 test('AgentHookServer enforces loopback HTTP security and feeds hook precedence in AgentStatusStore', async (t) => {
   let clock = 1_000;
   const store = new AgentStatusStore({ now: () => clock });

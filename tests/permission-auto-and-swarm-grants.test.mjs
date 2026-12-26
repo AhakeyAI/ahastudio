@@ -161,7 +161,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
     onTurnStarted() {}, onTurnCompleted() {}, onExit() {}, onRequest: async () => ({ decision: 'decline' }),
   }, {
     sessionId: 'cl-auto-w', policy: 'full-auto', permission: { permissionMode: 'auto', readOnly: false }, executionScope: 'sandboxed-worker',
-    ahaMcp: { role: 'worker', approvedTools: ['SendMessage'] },
+    ahaMcp: { role: 'worker', requiredTool: null, approvedTools: ['SendMessage'] },
   });
   t.after(() => workerDriver.close());
   await workerDriver.open({ cwd: wtA, model: null, policy: 'full-auto', permission: { permissionMode: 'auto', readOnly: false }, executionScope: 'sandboxed-worker' });
@@ -198,7 +198,7 @@ test('review follow-ups: Claude PreToolUse enforces network=false, external MCP 
 
 test('review follow-ups: Codex workers distinguish auto_review vs full-access never, idle Codex ceiling lands immediately, killed Swarm grants clear, and readOnly verifiers read sibling worktrees', async (t) => {
   const { snapshotRunningPermission, workerPermissionState, codexPermissionPolicy } = await import('../dist-electron/orchestration/agent-permissions.js');
-  const { WorkstreamMeshStore } = await import('../dist-electron/workstream/workstream-mesh-store.js');
+  const { RuntimeSwarms } = await import('../dist-electron/workstream/runtime-swarms.js');
   const { SwarmService } = await import('../dist-electron/swarm/swarm-service.js');
   const { buildWorkstreamSnapshot } = await import('../dist-electron/workstream/workstream-view.js');
 
@@ -237,7 +237,7 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   const repo = makeRepo(root);
   const rt = await makeRuntime(t, { root, repo });
   // P2: the Swarm lives in the Workstream's records, so its members are the Workstream's agents.
-  const swarmStore = new WorkstreamMeshStore({ store: rt.store, ownerFor: () => rt.ws.id });
+  const swarmStore = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.ws.id });
   swarmStore.load();
   const opened = [];
   const swarmService = new SwarmService({

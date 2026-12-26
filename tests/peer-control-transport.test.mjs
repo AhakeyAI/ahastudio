@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import test from 'node:test';
+import { runtimeProfile } from './helpers/sqlite-runtime.mjs';
 import { CollaborationState } from '../dist-electron/collaboration/state.js';
 import { createHash } from 'node:crypto';
 import { applyPeerDispatch, discardProjectSupplements, peerSupplement, queuePeerDispatch } from '../dist-electron/collaboration/peer-dispatch-state.js';
@@ -44,9 +45,9 @@ test('timeout reuses the original envelope and the receiver does not reapply a d
     await rm(root, { recursive: true, force: true });
   });
   async function setup(id) {
-    const state = new CollaborationState(join(root, id + '.json'));
+    const state = new CollaborationState((await runtimeProfile(join(root, id))).appState);
     await state.load();
-    await state.updateDevice('fixture', item => item ?? { deviceId: id });
+    await state.updateDevice('fixture', item => item ?? { deviceId: id, registrationRequestId: 'fixture', config: { acceptingTasks: true } });
     const node = { state, listener: undefined, direct: true, generation: 1 };
     const peer = {
       getPeerPath: () => node.direct ? 'lan-direct' : 'hub-ws-relay',
@@ -140,7 +141,7 @@ test('timeout reuses the original envelope and the receiver does not reapply a d
 
 test('released history discards its task data and sequence cursors while keeping active and queued tasks', async t => {
   const root = await mkdtemp(join(tmpdir(), 'aha-peer-control-history-'));
-  const state = new CollaborationState(join(root, 'state.json'));
+  const state = new CollaborationState((await runtimeProfile(root)).appState);
   const key = 'fixture';
   let listen;
   const acknowledgements = [];
@@ -185,7 +186,7 @@ test('released history discards its task data and sequence cursors while keeping
 
 test('only explicit revocation removes undelivered envelopes', async t => {
   const root = await mkdtemp(join(tmpdir(), 'aha-peer-control-revoke-'));
-  const state = new CollaborationState(join(root, 'state.json'));
+  const state = new CollaborationState((await runtimeProfile(root)).appState);
   await state.updateDevice('fixture', () => ({ deviceId: 'a' }));
   const unavailable = new Set();
   const revoked = new Set();
@@ -239,7 +240,7 @@ for (const retireWithRevocation of [true, false]) {
     });
 
     async function setup(id) {
-      const state = new CollaborationState(join(root, id + '.json'));
+      const state = new CollaborationState((await runtimeProfile(join(root, id))).appState);
       await state.updateDevice(key, () => ({ deviceId: id, projects: { project: { authorized: true } } }));
       const node = { state };
       const peer = {

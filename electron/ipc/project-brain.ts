@@ -7,7 +7,8 @@ import { MEMORY_INDEX_LINE_CAP, memoryFactRef } from '../project-brain/memory-li
 import type { MemoryProjects } from '../project-brain/memory-projects.js'
 import { MEMORY_NO_FACT } from '../project-brain/memory-quick-add.js'
 import { MemoryUndoRefused } from '../project-brain/memory-record.js'
-import { memoryTopicPath } from '../project-brain/memory-topics.js'
+import { memoryReadPath } from '../project-brain/memory-topics.js'
+import type { MemorySalvage } from '../project-brain/memory-salvage-store.js'
 import type { TidyUpRunner } from '../project-brain/tidy-up-runner.js'
 import type { IpcContext } from './context.js'
 import { handleSecure, mainWindowSenderPolicy } from './validators.js'
@@ -18,18 +19,21 @@ const target = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('agent'), id, workstreamId: id }),
   z.strictObject({ kind: z.literal('member'), id, swarmId: id }),
 ])
+// Board candidates name a Swarm by its own repository; only reads and quick adds accept it.
+const repoTarget = z.discriminatedUnion('kind', [...target.options, z.strictObject({ kind: z.literal('swarm'), id })])
 const scope = z.enum(['project', 'user']).default('project')
 const fact = z.strictObject({ line: z.int().nonnegative(), date: z.string().nullable(), text: z.string().max(4000) })
 const schemas = {
-  overview: z.strictObject({ target: target.nullable() }),
+  overview: z.strictObject({ target: repoTarget.nullable() }),
   history: z.strictObject({ target: target.nullable(), scope }),
-  quickAdd: z.strictObject({ target: target.nullable(), scope, fact: z.string().min(1).max(2000), dated: z.boolean().default(true) }),
+  quickAdd: z.strictObject({ target: repoTarget.nullable(), scope, fact: z.string().min(1).max(2000), dated: z.boolean().default(true) }),
   edit: z.strictObject({ target: target.nullable(), scope, fact, text: z.string().max(2000) }),
   forget: z.strictObject({ target: target.nullable(), scope, fact }),
   undo: z.strictObject({ target: target.nullable(), scope, rowId: z.string().min(1).max(64) }),
   open: z.strictObject({ target: target.nullable(), scope, topic: z.string().max(40).optional() }),
   tidyNow: z.strictObject({ target }),
   command: z.strictObject({ target, text: z.string().min(1).max(12000) }),
+  salvageAnswer: z.strictObject({ target, id, text: z.string().min(1).max(2000) }),
 }
 
 const ERRORS: Record<string, string> = {
@@ -41,6 +45,8 @@ const ERRORS: Record<string, string> = {
   memory_unreadable: '无法读取记忆文件。',
   memory_no_repo: '当前目录不属于 Git 仓库，项目记忆不可用；跨项目偏好仍可使用。',
   memory_disabled: '自动记忆已在设置中关闭。',
+  memory_salvage_unreadable: '没看懂这个回复：请回复 all、none，或要放回的编号（如 1 3 5）。',
+  memory_salvage_gone: '这份提议已经过期或已回复，请刷新后再看。',
 }
 const message = (error: unknown) => {
   const code = error instanceof MemoryCredentialRejected ? 'memory_credential_rejected'
@@ -54,19 +60,20 @@ export interface MemoryIpcDeps extends BrainHostDeps {
   memory: AutoMemory
   projects: MemoryProjects
   tidyUp: TidyUpRunner
+  salvage?: Pick<MemorySalvage, 'view' | 'answer'>
   enabled: () => boolean
   changed: (key?: string) => void
 }
 
 export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
-  const { resolve } = brainContext(deps, ctx.workstreamService)
+  const { cwdOf } = brainContext(deps, ctx.workstreamService)
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null)
 
-  async function projectKey(t: z.infer<typeof target> | null) {
+  async function projectKey(t: z.infer<typeof repoTarget> | null) {
     if (!t) return null
-    return deps.projects.bind(resolve(t).cwd)
+    return deps.projects.bind(cwdOf(t))
   }
-  async function keyOf(t: z.infer<typeof target> | null, s: 'project' | 'user') {
+  async function keyOf(t: z.infer<typeof repoTarget> | null, s: 'project' | 'user') {
     if (s === 'user') return USER_MEMORY_KEY
     const key = await projectKey(t)
     if (!key) throw new Error('memory_no_repo')
@@ -85,7 +92,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
 
   const handle = <S extends z.ZodType>(channel: string, schema: S, run: (input: z.infer<S>) => Promise<unknown>) =>
     handleSecure(channel, {
-      authorize, schema,
+      authorize, schema, stateWrite: true, // Even overview can register a repository.
       handler: async (input: z.infer<S>) => {
         try { return { ok: true, ...(await run(input) as object) } }
         catch (error) { return { ok: false, error: message(error) } }
@@ -101,6 +108,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
         project: key ? await fileView(key) : null,
         user: await fileView(USER_MEMORY_KEY),
         tidyUp: key ? await deps.tidyUp.view(key) : null,
+        salvage: key && deps.salvage ? await deps.salvage.view(key) : null,
       },
     }
   })
@@ -108,6 +116,13 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
     const key = await keyOf(t, s)
     const rows = await deps.memory.history(key)
     const names = new Map(deps.sessions.list().map(info => [info.id, info.title ?? null]))
+    for (const ws of ctx.workstreamService?.store.listWorkstreams() ?? []) {
+      for (const agent of ctx.workstreamService!.store.listAgents(ws.id)) {
+        if (!names.has(agent.id)) {
+          names.set(agent.id, `@${agent.handle}${agent.taskId ? ` (${agent.taskId})` : ''}`)
+        }
+      }
+    }
     return { rows: rows.map(row => ({ ...row, chat: 'sessionId' in row.by ? names.get(row.by.sessionId) ?? null : null })) }
   })
   handle('memory:quick-add', schemas.quickAdd, async ({ target: t, scope: s, fact: text, dated }) => {
@@ -137,7 +152,7 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
   handle('memory:open', schemas.open, async ({ target: t, scope: s, topic }) => {
     const key = await keyOf(t, s)
     await deps.memory.ensure(key)
-    const path = topic ? memoryTopicPath(deps.memory.paths(key).folder, topic) : deps.memory.paths(key).file
+    const path = topic ? memoryReadPath(deps.memory.paths(key).folder, topic) : deps.memory.paths(key).file
     if (!path) throw new Error('memory_topic_invalid')
     const failure = await shell.openPath(path)
     if (failure) throw new Error(failure)
@@ -146,6 +161,16 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
   handle('memory:tidy-now', schemas.tidyNow, async ({ target: t }) => {
     const key = await keyOf(t, 'project')
     return deps.tidyUp.tidyNow(key)
+  })
+  handle('memory:salvage-answer', schemas.salvageAnswer, async ({ target: t, id: proposalId, text }) => {
+    if (!deps.salvage) throw new Error('memory_salvage_gone')
+    if (!deps.enabled()) throw new Error('memory_disabled')
+    const key = await keyOf(t, 'project')
+    const answered = await deps.salvage.answer(key, proposalId, text)
+    if ('unreadable' in answered) throw new Error('memory_salvage_unreadable')
+    if ('gone' in answered) throw new Error('memory_salvage_gone')
+    deps.changed(key)
+    return { answered }
   })
   handle('memory:command', schemas.command, async ({ target: t, text }) => {
     const body = text.trim().replace(/^\/(?:memory|brain)\b\s*/iu, '')
@@ -165,8 +190,9 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
     const name = verb[1]!.toLowerCase()
     if (name === 'help' || name === '帮助') return { text: COMMAND_HELP }
     if (name === '整理' || name === 'tidy') {
-      const started = deps.tidyUp.tidyNow(await keyOf(t, 'project'))
-      return { text: 'started' in started ? '已开始整理记忆，完成后会在记忆面板显示结果。' : '整理正在进行中。' }
+      const started = await deps.tidyUp.tidyNow(await keyOf(t, 'project'))
+      return { text: 'started' in started ? '已开始整理记忆，完成后会在记忆面板显示结果。'
+        : started.refused === 'busy' ? '这个项目有会话正在运行，等它结束后再整理。' : '整理正在进行中。' }
     }
     if (!arg) return { text: COMMAND_HELP }
     const key = await keyOf(t, s)
@@ -183,6 +209,6 @@ export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
 
   return () => {
     for (const channel of ['memory:overview', 'memory:history', 'memory:quick-add', 'memory:edit', 'memory:forget', 'memory:undo',
-      'memory:open', 'memory:tidy-now', 'memory:command']) ipcMain.removeHandler(channel)
+      'memory:open', 'memory:tidy-now', 'memory:command', 'memory:salvage-answer']) ipcMain.removeHandler(channel)
   }
 }

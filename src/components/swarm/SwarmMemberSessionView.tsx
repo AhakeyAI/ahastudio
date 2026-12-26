@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
-import { Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pencil, RefreshCw, Send, ShieldAlert, Square, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, Folder, GitBranch, ListTodo, Network, Pause, Pencil, Play, RefreshCw, ShieldAlert, ShieldCheck, Square, X } from 'lucide-react';
+import { useTimelineHistory } from '../../hooks/useTimelineHistory';
 import { useTimelineScroll } from '../../hooks/useTimelineScroll';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage, isBrainCommand } from '../../lib/composer-slash-commands';
 import { useBrainReceipt } from '../agent-session/BrainReceipt';
 import { swarmClient, type SwarmDetail } from '../../lib/swarm-client';
 import { getSwarmTransport, type SwarmTransport } from '../../lib/swarm-transport';
-import { ACTIVITY_LABELS, memberActivity, postHeadline } from '../../lib/swarm-view-model';
+import { ACTIVITY_LABELS, memberActivity, memberTierBadge, postHeadline } from '../../lib/swarm-view-model';
 import { createReplyIndex } from '../../lib/session-turn-model';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { createTimelinePatchRouter } from '../../lib/timeline-patch-router';
-import { applyWorkerTimelinePatch } from '../../lib/worker-timeline-model';
+import { applyWorkerTimelinePatch, createTimelineReplay } from '../../lib/worker-timeline-model';
 import { workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { getWorkstreamTransport, type WorkstreamTransport } from '../../lib/workstream-transport';
-import { isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
+import { agentPauseNotice, isAgentWaitingOnYou } from '../../lib/workstream-panel-model';
 import type {
   GitStatusResult,
   SwarmMemberView,
@@ -22,6 +23,7 @@ import type {
 } from '../../types';
 import { TurnView } from '../agent-session/SessionTurnView';
 import { AgentSessionContext } from '../agent-session/session-context';
+import { TimelineHistoryContext, TimelineOlderSlot } from '../agent-session/timeline-history';
 import {
   SessionDisclosureContext,
   SessionReplyRevealsContext,
@@ -29,6 +31,9 @@ import {
   useSessionReplyReveals,
 } from '../agent-session/session-disclosure-store';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
+import { composerButtons, subAgentControls, type SubAgentModelDraft } from '../../lib/sub-agent-composer';
+import { cliLabel } from '../../lib/agent-model-settings';
+import { RunsOnText, SubAgentModelPicker } from './SubAgentModelPicker';
 import { SwarmAvatar } from './SwarmAvatar';
 import '../agent-session-view.css';
 import { LoadingSpinner, SpinnerFrame } from '../ui';
@@ -39,88 +44,76 @@ import { diffDisplayRows } from '../../lib/unified-diff-model';
 const onMemberPatch = createTimelinePatchRouter<SwarmTransport>((source, cb) => source.onMemberTimelinePatch(cb));
 const onAgentPatch = createTimelinePatchRouter<WorkstreamTransport>((source, cb) => source.onAgentTimelinePatch(cb));
 
-/** A member's live timeline straight from `electron/swarm/`, kept current by `swarm:member-timeline-patch`. */
-function useSwarmMemberTimeline(swarmId: string | null, member: SwarmMemberView | null, reloadKey: number) {
-  const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
-    timeline: null, loading: Boolean(swarmId && member), error: null,
+type MemberTimelineState = { timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null };
+
+function followTimeline(
+  handle: string,
+  subscribe: (receive: (patch: WorkerTimelinePatch) => void) => () => void,
+  read: () => Promise<{ ok: true; timeline: WorkerTimelineSnapshot | null } | { ok: false; error: string }>,
+  publish: (state: MemberTimelineState) => void,
+) {
+  let cancelled = false, loaded = false;
+  let current: WorkerTimelineSnapshot | null = null;
+  const buffered = createTimelineReplay();
+  const off = subscribe(patch => {
+    if (!loaded) {
+      buffered.push(patch);
+      return;
+    }
+    const next = applyWorkerTimelinePatch(current, patch);
+    if (next === current) return;
+    current = next;
+    publish({ timeline: current, loading: false, error: null });
   });
-  useEffect(() => {
-    if (!swarmId || !member) return;
-    let cancelled = false;
-    let loaded = false;
-    let current: WorkerTimelineSnapshot | null = null;
-    const buffered: WorkerTimelinePatch[] = [];
-    const transport = getSwarmTransport();
-    const off = onMemberPatch(transport, member.timelineHandle, (patch) => {
-      if (!loaded) {
-        buffered.push(patch);
-        return;
-      }
-      const next = applyWorkerTimelinePatch(current, patch);
-      if (next === current) return;
-      current = next;
-      setState({ timeline: current, loading: false, error: null });
-    });
-    setState((prev) => ({ ...prev, loading: true }));
-    void transport.memberTimeline({ swarmId, memberId: member.id }).then((res) => {
+  const release = window.vibeMeet?.agentSessions?.watchTimeline?.(handle);
+  const load = async () => {
+    while (!cancelled) {
+      const res = await read();
       if (cancelled) return;
-      loaded = true;
       if (!res.ok) {
-        setState({ timeline: null, loading: false, error: res.error });
+        off();
+        release?.();
+        publish({ timeline: null, loading: false, error: res.error });
         return;
       }
+      const patches = buffered.take(res.timeline?.seq ?? -1);
+      if (!patches) continue;
       current = res.timeline;
-      for (const patch of buffered.splice(0)) current = applyWorkerTimelinePatch(current, patch);
-      setState({ timeline: current, loading: false, error: null });
-    });
-    return () => {
-      cancelled = true;
-      off();
-    };
-  }, [swarmId, member?.id, member?.timelineHandle, reloadKey]);
-  return state;
+      for (const patch of patches) current = applyWorkerTimelinePatch(current, patch);
+      loaded = true;
+      publish({ timeline: current, loading: false, error: null });
+      return;
+    }
+  };
+  void load();
+  return () => {
+    cancelled = true;
+    off();
+    release?.();
+  };
 }
 
-/** A standalone Workstream agent's live timeline from `WorkstreamTransport.agentTimeline` + patches. */
-function useWorkstreamAgentTimeline(workstreamId: string | null, agentId: string | null, reloadKey: number) {
-  const [state, setState] = useState<{ timeline: WorkerTimelineSnapshot | null; loading: boolean; error: string | null }>({
-    timeline: null, loading: Boolean(workstreamId && agentId), error: null,
-  });
+/** Swarm and Workstream members share the same read/subscribe and overflow rules. */
+function useMemberTimeline(swarmId: string | null, member: SwarmMemberView | null,
+  workstreamId: string | null, agentId: string | null, reloadKey: number, visible: boolean) {
+  const [state, setState] = useState<MemberTimelineState>({ timeline: null, loading: true, error: null });
   useEffect(() => {
-    if (!workstreamId || !agentId) return;
-    let cancelled = false;
-    let loaded = false;
-    let current: WorkerTimelineSnapshot | null = null;
-    const buffered: WorkerTimelinePatch[] = [];
-    const transport = getWorkstreamTransport();
-    const expectedHandle = `workstream:${agentId}`;
-    const off = onAgentPatch(transport, expectedHandle, (patch) => {
-      if (!loaded) {
-        buffered.push(patch);
-        return;
-      }
-      const next = applyWorkerTimelinePatch(current, patch);
-      if (next === current) return;
-      current = next;
-      setState({ timeline: current, loading: false, error: null });
-    });
-    setState((prev) => ({ ...prev, loading: true }));
-    void transport.agentTimeline({ workstreamId, agentId }).then((res) => {
-      if (cancelled) return;
-      loaded = true;
-      if (!res.ok) {
-        setState({ timeline: null, loading: false, error: res.error });
-        return;
-      }
-      current = res.timeline;
-      for (const patch of buffered.splice(0)) current = applyWorkerTimelinePatch(current, patch);
-      setState({ timeline: current, loading: false, error: null });
-    });
-    return () => {
-      cancelled = true;
-      off();
-    };
-  }, [workstreamId, agentId, reloadKey]);
+    if (!visible) return;
+    if (swarmId && member) {
+      setState(prev => ({ ...prev, loading: true }));
+      const transport = getSwarmTransport();
+      return followTimeline(member.timelineHandle,
+        cb => onMemberPatch(transport, member.timelineHandle, cb),
+        () => transport.memberTimeline({ swarmId, memberId: member.id }), setState);
+    }
+    if (workstreamId && agentId) {
+      setState(prev => ({ ...prev, loading: true }));
+      const transport = getWorkstreamTransport();
+      const handle = `workstream:${agentId}`;
+      return followTimeline(handle, cb => onAgentPatch(transport, handle, cb),
+        () => transport.agentTimeline({ workstreamId, agentId }), setState);
+    }
+  }, [swarmId, member?.id, member?.timelineHandle, workstreamId, agentId, reloadKey, visible]);
   return state;
 }
 
@@ -154,7 +147,7 @@ export function WorktreeDiff({ cwd, branch, readOnly, updatedAt }: { cwd: string
     [diff.text],
   );
   const stats = useMemo(() => countDiffStats(rows), [rows]);
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   return (
     <div className="swarm-diff">
       <div className="swarm-diff-head">
@@ -208,7 +201,7 @@ export function SwarmMemberSessionView({
 }: {
   detail?: SwarmDetail;
   member?: SwarmMemberView;
-  workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean };
+  workstreamAgent?: { workstreamId: string; agent: WorkstreamAgentView; readOnly: boolean; availableClis?: readonly string[] };
   onNotify?: (message: string) => void;
   onBackToSwarm: () => void;
   /** Center-stage tabs go back to the Orchestrator / coordinator conversation instead of a panel. */
@@ -223,27 +216,29 @@ export function SwarmMemberSessionView({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [control, setControl] = useState<'pause' | 'resume' | 'model' | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState('');
 
-  const swarmTimeline = useSwarmMemberTimeline(detail?.session.id ?? null, member ?? null, reloadKey);
-  const wsTimeline = useWorkstreamAgentTimeline(
+  const { timeline: liveTimeline, loading, error } = useMemberTimeline(
+    detail?.session.id ?? null, member ?? null,
     isStandalone ? workstreamAgent!.workstreamId : null,
     isStandalone ? workstreamAgent!.agent.id : null,
-    reloadKey,
+    reloadKey, view === 'timeline',
   );
-  const { timeline, loading, error } = isStandalone ? wsTimeline : swarmTimeline;
 
-  const appearance = useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getAppearance);
+  const appearance = useSyncExternalStore(terminalSessionStore.subscribeAppearance, terminalSessionStore.getAppearance);
   const disclosures = useSessionDisclosures();
-  const scroll = useTimelineScroll({ lastTurnKey: timeline?.turns.at(-1)?.key ?? null, composerInset: 12 });
+  const scroll = useTimelineScroll({ lastTurnKey: liveTimeline?.turns.filter((turn) => turn.stopReason !== 'model-changed').at(-1)?.key ?? null, composerInset: 12 });
+  const history = useTimelineHistory(liveTimeline, scroll.scrollerRef);
+  const { timeline } = history;
 
   const wsAgent = workstreamAgent?.agent ?? null;
   const readOnly = isStandalone ? Boolean(workstreamAgent?.readOnly) : Boolean(detail?.readOnly);
   const handle = isStandalone ? wsAgent!.handle : member!.name;
   const displayTitle = isStandalone ? `${wsAgent!.title} (@${wsAgent!.handle})` : `Swarm Worker (@${member!.name})`;
   const cliId = isStandalone ? wsAgent!.cliId : member!.cliId;
-  const model = isStandalone ? wsAgent!.model : member!.model;
+  const permission = memberTierBadge(isStandalone ? wsAgent! : member!);
   const cwd = isStandalone ? (wsAgent!.worktreePath ?? wsAgent!.cwd) : (member!.worktreePath ?? member!.cwd);
   const branch = isStandalone ? wsAgent!.branch : member!.branch;
   const isReadOnlyAgent = isStandalone ? wsAgent!.readOnly : member!.readOnly;
@@ -251,11 +246,16 @@ export function SwarmMemberSessionView({
   const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
+  const controls = isStandalone ? subAgentControls(wsAgent!, readOnly) : null;
+  const paused = Boolean(controls?.paused);
+  const buttons = composerButtons(controls, Boolean(draft.trim()) || sending);
   const activity = isStandalone
     ? (wsAgent!.archived
       ? 'retired'
       : isAgentWaitingOnYou(wsAgent!)
         ? 'attention'
+        : paused
+          ? 'stopped'
         : wsAgent!.status === 'running' || wsAgent!.status === 'pending'
           ? 'working'
           : 'waiting')
@@ -276,7 +276,7 @@ export function SwarmMemberSessionView({
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || sending || readOnly) return;
+    if (!text || sending || readOnly || control) return;
     if (isBrainCommand(text)) {
       if (await brain.run(text)) setDraft(previous => previous.trim() === text ? '' : previous);
       return;
@@ -331,6 +331,51 @@ export function SwarmMemberSessionView({
       setBusyAction(false);
     }
   };
+
+  /** Runs one person-only control; the snapshot that follows shows the new state. */
+  const runControl = async (kind: 'pause' | 'resume' | 'model', act: (target: { workstreamId: string; agentId: string }) => Promise<string | null>): Promise<boolean> => {
+    if (!workstreamAgent || readOnly || control) return false;
+    setControl(kind);
+    try {
+      const failed = await act({ workstreamId: workstreamAgent.workstreamId, agentId: workstreamAgent.agent.id });
+      if (failed) onNotify?.(failed);
+      refreshWs();
+      return !failed;
+    } finally {
+      setControl(null);
+    }
+  };
+
+  const handlePause = () => runControl('pause', async (target) => {
+    const res = await getWorkstreamTransport().pauseAgent(target);
+    if (!res.ok) return res.error;
+    onNotify?.(agentPauseNotice(handle, res));
+    return null;
+  });
+
+  const handleResume = () => runControl('resume', async (target) => {
+    const res = await getWorkstreamTransport().resumeAgent(target);
+    if (!res.ok) return res.error;
+    onNotify?.(`@${handle} 继续工作`);
+    return null;
+  });
+
+  const handleModel = (next: SubAgentModelDraft) => runControl('model', async (target) => {
+    const transport = getWorkstreamTransport();
+    if (next.cliId === cliId) {
+      const res = await transport.changeAgentModel({ ...target, model: next.model || null, effort: next.effort });
+      if (!res.ok) return res.error;
+      onNotify?.('已切换模型，下一轮开始生效');
+      return null;
+    }
+    const res = await transport.handoffAgent({
+      ...target, targetCli: next.cliId, autoStart: false,
+      ...(next.model ? { model: next.model } : {}), ...(next.effort ? { effort: next.effort } : {}),
+    });
+    if (!res.ok) return res.error;
+    onNotify?.(`已切换到 ${cliLabel(next.cliId)}，${paused ? '点「继续」' : '发送下一条指令'}后带交接摘要开始`);
+    return null;
+  });
 
   const handleRename = async () => {
     if (!workstreamAgent || readOnly || !renameDraft.trim() || busyAction) return;
@@ -421,18 +466,19 @@ export function SwarmMemberSessionView({
     <AgentSessionContext.Provider value={session}>
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={reveals}>
+        <TimelineHistoryContext.Provider value={history.controls}>
           <div className="swarm-member-session agent-session-view" data-running={activity === 'working' || undefined}>
             <header className="swarm-ms-head">
               <SwarmAvatar name={handle} size={26} activity={activity} retired={retired} />
               <div className="swarm-ms-title">
                 <b title={displayTitle}>{displayTitle}</b>
                 <span>
-                  <TerminalProfileIcon id={cliId} size={11} /> {cliId}{model ? ` · ${model}` : ''}
+                  <TerminalProfileIcon id={cliId} size={11} /> {cliId}
                   <span className="swarm-ms-chip" title={cwd}><Folder size={10} /> {cwd.split(/[\\/]/).filter(Boolean).at(-1)}</span>
                 </span>
               </div>
               <span className="swarm-spacer" />
-              <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
+              <span className={`swarm-state is-${activity}`}><i />{paused && activity === 'stopped' ? '已暂停' : ACTIVITY_LABELS[activity]}</span>
               {isStandalone && wsAgent && (wsAgent.role === 'task-agent' || wsAgent.role === 'listener') && !retired && (
                 <>
                   <button
@@ -447,12 +493,12 @@ export function SwarmMemberSessionView({
                   >
                     <Pencil size={11} />
                   </button>
-                  {(wsAgent.status === 'running' || wsAgent.status === 'pending') && (
+                  {!paused && (wsAgent.status === 'running' || wsAgent.status === 'pending') && (
                     <button
                       type="button"
                       className="swarm-mini-btn is-danger"
                       disabled={readOnly || busyAction}
-                      title="软中断当前回合并通知 Orchestrator"
+                      title="停下当前回合并丢弃排队消息；协调者之后可以重新指派"
                       onClick={() => void handleInterrupt()}
                     >
                       <Square size={10} /> 中断
@@ -510,6 +556,15 @@ export function SwarmMemberSessionView({
               </div>
             )}
 
+            {paused && (
+              <div className="swarm-ms-paused ws-ms-alert-row" role="status">
+                <span>
+                  {wsAgent!.pausedWithObjective ? '和目标一起暂停了，目标继续时会接着工作。' : '你暂停了它，协调者发来的消息会排队，等它继续后再处理。'}
+                  {lastOutcomeUnknown ? '' : '直接发消息也会让它继续。'}
+                </span>
+              </div>
+            )}
+
             {lastOutcomeUnknown && (
               <div className="swarm-ms-alert ws-ms-alert-row">
                 <span>
@@ -531,8 +586,17 @@ export function SwarmMemberSessionView({
                     {loading && !timeline && <div className="asv-empty">正在加载过程记录…</div>}
                     {error && <div className="asv-empty">{error}<button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button></div>}
                     {!loading && !error && !timeline?.turns.length && (
-                      <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除；进程记录只保留在本次应用运行期间。' : '还没有本次运行中的回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
+                      <div className="asv-empty">{retired ? '这个 Agent 已归档且工作区已删除，没有保存的过程记录。' : '还没有回合记录。发送消息唤醒后，执行过程会实时出现在这里。'}</div>
                     )}
+                    {timeline?.turns.length ? (
+                      <TimelineOlderSlot
+                        more={Boolean(timeline.olderHistory && history.controls)}
+                        exhausted={history.exhausted}
+                        loading={history.olderLoading}
+                        error={history.olderError}
+                        onLoad={history.loadOlder}
+                      />
+                    ) : null}
                     {timeline?.turns.map((turn) => (
                       <TurnView key={turn.key} turn={turn} minHeight={turn.key === scroll.anchoredTurnKey ? scroll.anchoredMinHeight : undefined} latestResponseKey={latestResponseKey?.startsWith(`${turn.key}:`) ? latestResponseKey : null} />
                     ))}
@@ -547,7 +611,9 @@ export function SwarmMemberSessionView({
             {!retired && brain.card}
             {!retired && (
               <div className="swarm-ms-composer">
+                <div className="asv-composer">
                 <textarea
+                  className="asv-composer-input"
                   rows={2}
                   value={draft}
                   disabled={readOnly || (isStandalone && lastOutcomeUnknown)}
@@ -559,16 +625,73 @@ export function SwarmMemberSessionView({
                           ? '请先核对改动并点击上方「确认并继续」解除 I4 门禁'
                           : wsAgent?.role === 'orchestrator'
                             ? `直接给 @${handle} 发送消息（Enter 发送）`
-                            : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
+                            : paused
+                              ? `已暂停：发送新指令会让 @${handle} 继续，或点「继续」接着做`
+                              : `直接给 @${handle} 发指令（Enter 发送；宿主会自动向 Orchestrator 同步方向摘要）`)
                         : `在看板上 @${handle} 插话纠偏（Enter 发送；正在工作时会排到本轮结束后）`
                   }
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={onKeyDown}
                 />
-                <button type="button" className="swarm-btn is-primary" disabled={!draft.trim() || sending || readOnly || (isStandalone && lastOutcomeUnknown)} onClick={() => void send()}><Send size={12} /> 发送</button>
+                <div className="asv-composer-bar">
+                  {permission && wsAgent?.role !== 'orchestrator' && (
+                    <span className="asv-chip swarm-ms-info" title={`权限（${permission.title}）`}>
+                      <ShieldCheck size={12} aria-hidden="true" /><span>{permission.label}</span>
+                    </span>
+                  )}
+                  <span className="swarm-ms-composer-hint" role="status">{controls?.hint ?? (controls?.canPause ? controls.modelLock : null)}</span>
+                  {wsAgent && controls && wsAgent.role !== 'orchestrator' ? (
+                    <SubAgentModelPicker agent={wsAgent} availableClis={workstreamAgent?.availableClis ?? []} lock={controls.modelLock} busy={control !== null} onApply={handleModel} />
+                  ) : (
+                    <span className="sam-static" title={member ? 'Swarm 成员的模型由 Swarm 管理' : undefined}>
+                      <RunsOnText value={member ?? wsAgent!} />
+                    </span>
+                  )}
+                  <div className="asv-composer-submit">
+                    {buttons.pause && (
+                      <button
+                        type="button"
+                        className="asv-round-btn"
+                        disabled={control !== null}
+                        aria-label="暂停"
+                        title="暂停：停下当前回合，排队的消息保留；可以切换模型后再继续"
+                        // It takes the place of 发送 once a message went out: the second click of a double-click must not pause.
+                        onClick={(event) => { if (event.detail <= 1) void handlePause(); }}
+                      >
+                        <Pause size={13} fill="currentColor" />
+                      </button>
+                    )}
+                    {buttons.resume && (
+                      <button
+                        type="button"
+                        className="asv-round-btn is-primary"
+                        disabled={!controls?.canResume || control !== null}
+                        aria-label="继续"
+                        title={lastOutcomeUnknown ? '先确认上一轮结果，再继续' : '继续：接着做没有完成的工作，并处理排队的消息'}
+                        onClick={(event) => { if (event.detail <= 1) void handleResume(); }}
+                      >
+                        <Play size={13} fill="currentColor" />
+                      </button>
+                    )}
+                    {buttons.send && (
+                      <button
+                        type="button"
+                        className="asv-round-btn is-primary"
+                        disabled={!draft.trim() || sending || readOnly || control !== null || (isStandalone && lastOutcomeUnknown)}
+                        aria-label="发送"
+                        title="发送（Enter）· Shift+Enter 换行"
+                        onClick={() => void send()}
+                      >
+                        <ArrowUp size={16} strokeWidth={2.25} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                </div>
               </div>
             )}
           </div>
+        </TimelineHistoryContext.Provider>
         </SessionReplyRevealsContext.Provider>
       </SessionDisclosureContext.Provider>
     </AgentSessionContext.Provider>

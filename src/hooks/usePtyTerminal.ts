@@ -22,15 +22,17 @@ export interface PtyTerminalHandle {
   >;
   input: (ptyId: string, data: string) => void;
   resize: (ptyId: string, rows: number, cols: number) => void;
-  onData: (cb: (e: { ptyId: string; data: string }) => void) => () => void;
+  onData: (cb: (e: { ptyId: string; data: string | Uint8Array }) => void) => () => void;
   onExit: (cb: (e: { ptyId: string; exitCode: number | null }) => void) => () => void;
+  watch?: (ptyId: string) => () => void;
   /** Release the pty on unmount: detach for workers (pty stays alive), kill
    *  for shells (renderer owns the lifecycle). */
   dispose: (ptyId: string) => void;
 }
 
-function base64ToUint8Array(b64: string): Uint8Array {
-  const bin = atob(b64);
+function decodeData(data: string | Uint8Array): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  const bin = atob(data);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
     bytes[i] = bin.charCodeAt(i);
@@ -67,7 +69,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
 
     let lastTheme = terminalSessionStore.getTerminalTheme();
     let lastFontSize = terminalSessionStore.getFontSize();
-    const unsubscribeAppearance = terminalSessionStore.subscribe(() => {
+    const unsubscribeAppearance = terminalSessionStore.subscribeAppearance(() => {
       const nextTheme = terminalSessionStore.getTerminalTheme();
       if (nextTheme !== lastTheme) {
         lastTheme = nextTheme;
@@ -84,6 +86,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
 
     let disposed = false;
     let ptyId: string | null = null;
+    let unwatch: (() => void) | undefined;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
     const sendResize = () => {
@@ -111,7 +114,8 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
         return;
       }
       ptyId = res.ptyId;
-      if (res.replay) term.write(base64ToUint8Array(res.replay));
+      unwatch = optsRef.current.watch?.(res.ptyId);
+      if (res.replay) term.write(decodeData(res.replay));
       if (res.exited) {
         setExited(true);
         term.write('\r\n\x1b[90m[进程已退出]\x1b[0m\r\n');
@@ -130,7 +134,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
     // Downlink: pty output events, filtered to this pty.
     const disposeData = optsRef.current.onData((e) => {
       if (!ptyId || e.ptyId !== ptyId) return;
-      term.write(base64ToUint8Array(e.data));
+      term.write(decodeData(e.data));
     });
     const disposeExit = optsRef.current.onExit((e) => {
       if (!ptyId || e.ptyId !== ptyId) return;
@@ -149,6 +153,7 @@ export function usePtyTerminal(opts: PtyTerminalHandle) {
       dataSub.dispose();
       disposeData();
       disposeExit();
+      unwatch?.();
       if (ptyId) optsRef.current.dispose(ptyId);
       term.dispose();
     };

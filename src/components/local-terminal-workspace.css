@@ -51,8 +51,8 @@
   outline: 2px solid var(--workspace-accent); outline-offset: -2px;
 }
 /* ---- Integrated 36px titlebar: sidebar header, tabs, actions and window controls share one baseline. ---- */
-.terminal-workspace-toolbar { grid-row: 1; grid-column: 1; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 max(12px, calc(var(--titlebar-leading-inset) + 4px)); border-right: 1px solid var(--workspace-line); border-bottom: 1px solid var(--workspace-line); background: var(--workspace-sidebar); overflow: hidden; }
-.terminal-workspace-brand { font-size: var(--fs-dense); font-weight: 600; letter-spacing: -0.01em; color: var(--workspace-ink-strong); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-workspace-toolbar { grid-row: 1; grid-column: 1; display: flex; align-items: center; gap: 2px; padding: 0 6px 0 max(8px, calc(var(--titlebar-leading-inset) + 4px)); border-right: 1px solid var(--workspace-line); background: var(--workspace-sidebar); overflow: hidden; }
+.terminal-workspace-toolbar-spacer { flex: 1; min-width: 0; }
 .terminal-workspace-toolbar, .terminal-workspace-tabs, .local-terminal-workspace .stage-tab-bar, .local-terminal-workspace .stage-tab-list { -webkit-app-region: drag; }
 .terminal-workspace-toolbar :is(button, input, a),
 .terminal-workspace-tabs :is(button, input, a, [role="tab"], .terminal-workspace-toolbar-extra > *) { -webkit-app-region: no-drag; }
@@ -61,12 +61,25 @@
 }
 .terminal-workspace-toolbar button:hover, .terminal-workspace-toolbar-extra button:hover, .terminal-directory-heading button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
 .terminal-workspace-toolbar button:disabled { opacity: 0.4; cursor: default; background: transparent; }
-.terminal-workspace-sidebar { position: relative; grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--workspace-sidebar); border-right: 1px solid var(--workspace-line); padding: 10px 8px 8px; }
-.terminal-directory-search { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 9px; border-radius: var(--radius-sm); background: var(--workspace-input-bg); color: var(--workspace-muted); }
-.terminal-directory-search input { background: transparent; border: 0; width: 100%; min-width: 0; font: inherit; color: var(--workspace-ink); outline: none; }
-.terminal-directory-heading { margin: 16px 4px 4px 9px; display: flex; align-items: center; justify-content: space-between; color: var(--workspace-muted); font-size: 12px; }
+.terminal-workspace-sidebar { position: relative; grid-column: 1; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--workspace-sidebar); border-right: 1px solid var(--workspace-line); padding: 2px 8px 6px; }
+.sidebar-search-trigger { display: flex; align-items: center; gap: 8px; flex: none; width: 100%; height: 30px; padding: 0 6px 0 9px; border-radius: var(--radius-sm); background: var(--workspace-hover-subtle); color: var(--workspace-muted); text-align: left; transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+.sidebar-search-trigger:hover { background: var(--workspace-hover); color: var(--workspace-ink); }
+.sidebar-search-trigger > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-search-trigger .aha-ui-shortcut, .sidebar-quick-item .aha-ui-shortcut { flex: none; height: 17px; background: transparent; box-shadow: none; color: var(--ink-faint); font-family: var(--font-mono); font-size: 10.5px; }
+.sidebar-quick { display: flex; flex: none; flex-direction: column; gap: 1px; margin-top: 8px; }
+.sidebar-quick-item { display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; padding: 0 6px 0 9px; border-radius: var(--radius-sm); color: var(--workspace-ink); text-align: left; transition: background-color var(--dur-fast) var(--ease-standard); }
+.sidebar-quick-item:hover { background: var(--workspace-hover-subtle); }
+.sidebar-quick-item:active { background: var(--workspace-selected); }
+.sidebar-quick-item > svg { flex: none; color: var(--workspace-muted); }
+.sidebar-quick-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-quick-item .aha-ui-shortcut { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+.sidebar-quick-item:hover .aha-ui-shortcut, .sidebar-quick-item:focus-visible .aha-ui-shortcut { opacity: 1; }
+.terminal-directory-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; margin: 14px 2px 2px 9px; color: var(--workspace-muted); font-size: var(--fs-meta); }
+.terminal-directory-heading-tools { display: inline-flex; align-items: center; gap: 1px; }
+.terminal-directory-heading-tools button { width: 24px; height: 24px; }
+.terminal-directory-list > :first-child.terminal-directory-heading, .sidebar-time-group:first-child > .terminal-directory-heading { margin-top: 12px; }
 .terminal-directory-list { overflow-y: auto; flex: 1; min-height: 0; }
-.terminal-directory-group { margin-bottom: 8px; }
+.terminal-directory-group { margin-bottom: 1px; }
 .terminal-directory-row { display: flex; min-width: 0; align-items: center; height: 30px; border-radius: var(--radius-sm); padding-right: 2px; }
 .terminal-directory-row:hover { background: var(--workspace-hover-subtle); }
 .terminal-directory-row.is-selected { background: var(--workspace-selected); }
@@ -83,22 +96,27 @@
 .terminal-directory-row-actions:has([data-state="open"]) { opacity: 1; }
 .terminal-directory-row span, .terminal-directory-session > span:not(.terminal-profile-icon) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-directory-row svg { flex-shrink: 0; }
-.terminal-directory-session { display: flex; align-items: center; gap: 7px; width: calc(100% - 14px); height: 28px; margin: 1px 0 0 14px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: transparent; cursor: pointer; text-align: left; color: var(--workspace-ink-soft); }
+.terminal-directory-session { display: flex; align-items: center; gap: 8px; width: calc(100% - 14px); height: 28px; margin: 1px 0 0 14px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: transparent; cursor: pointer; text-align: left; color: var(--workspace-ink-soft); }
+.terminal-directory-session.is-two-line { width: 100%; height: auto; min-height: 30px; margin-left: 0; padding: 5px 8px 5px 9px; }
+.sidebar-session-text { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0; }
+.sidebar-session-title, .sidebar-session-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-session-sub { color: var(--ink-faint); font-size: var(--fs-label); line-height: 1.3; }
+.terminal-directory-session.is-two-line > .terminal-profile-icon, .terminal-directory-session.is-two-line > small { align-self: flex-start; margin-top: 2px; }
 .terminal-directory-session.is-active { background: var(--workspace-selected); color: var(--workspace-ink-strong); }
 .terminal-directory-session:hover { background: var(--workspace-hover); }
-.terminal-directory-session small { margin-left: auto; white-space: nowrap; font-size: 11px; color: var(--workspace-muted); }
+.terminal-directory-session small { margin-left: auto; flex: none; white-space: nowrap; font-size: 11.5px; color: var(--ink-faint); }
+.terminal-directory-session small.is-agent { color: var(--workspace-muted); }
 .terminal-directory-hint { margin: 16px 10px; color: var(--workspace-muted); font-size: 12px; line-height: 1.8; }
 .terminal-sidebar-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 2px;
   min-width: 0;
-  margin-top: 6px;
-  padding: 8px 2px 0;
-  border-top: 1px solid var(--workspace-line);
+  margin-top: 4px;
+  padding: 2px 0 0;
   flex-shrink: 0;
 }
+.terminal-sidebar-icon-btn.is-active { background: var(--workspace-selected); color: var(--workspace-ink-strong); }
 .terminal-sidebar-util-btn {
   display: inline-flex;
   align-items: center;
@@ -128,8 +146,7 @@
 .terminal-sidebar-voice {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 .terminal-sidebar-voice .terminal-toolbar-pill {
@@ -172,9 +189,9 @@
 .local-terminal-workspace .stage-tab-list { flex: 0 1 auto; height: 100%; gap: 0; }
 .local-terminal-workspace .stage-tab { height: var(--titlebar-height); min-width: 130px; max-width: 240px; padding: 0 12px; border: 0; border-right: 1px solid var(--workspace-line); border-radius: 0; color: var(--workspace-tab-muted); font-size: 12px; }
 .local-terminal-workspace .stage-tab:hover { background: var(--workspace-hover-subtle); color: var(--workspace-ink); }
-.local-terminal-workspace .stage-tab-active { color: var(--workspace-ink-strong); background: var(--workspace-bg); box-shadow: inset 0 -2px var(--workspace-tab-indicator); }
+.local-terminal-workspace .stage-tab-active { color: var(--workspace-ink-strong); background: var(--workspace-bg); }
 /* While an embedded view covers the tabs, none of them is the visible one. */
-.local-terminal-workspace[data-overlay="true"] .stage-tab-active { color: var(--workspace-ink); background: transparent; box-shadow: none; }
+.local-terminal-workspace[data-overlay="true"] .stage-tab-active { color: var(--workspace-ink); background: transparent; }
 .local-terminal-workspace .stage-tab-close:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
 .local-terminal-workspace .stage-tab-add-btn { color: var(--workspace-muted); }
 .local-terminal-workspace .stage-tab-add-btn:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
@@ -222,13 +239,51 @@
 .terminal-profile-icon.profile-pwsh, .terminal-profile-icon.profile-powershell { color: var(--status-info-ink); }
 .terminal-profile-icon.profile-git-bash { color: var(--git-conflict); }
 .local-terminal-workspace .local-terminal-body { position: relative; grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px 0; background: var(--terminal-canvas); border: 0; border-radius: 0; box-shadow: none; overflow: hidden; }
-/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights. */
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: transparent; justify-content: center; justify-self: start; z-index: 2; }
+/* Collapsed sidebar: the toggle sits at the tab bar's left edge, after the macOS traffic lights.
+   Offset .terminal-workspace-tabs with margin-left rather than padding-left so its -webkit-app-region: drag
+   box never overlaps the toggle button and steals clicks as HTCAPTION on frameless Windows/Linux windows. */
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { grid-column: 2; width: calc(var(--titlebar-leading-inset) + 36px); padding: 0 0 0 var(--titlebar-leading-inset); border-right: 0; background: var(--workspace-chrome); justify-content: center; justify-self: start; z-index: 2; }
 .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar > :not(.terminal-sidebar-toggle) { display: none; }
-.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
+.local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 36px); background: var(--workspace-chrome); border-bottom: 1px solid var(--workspace-line); }
 
 /* Retained stage tabs: every kept tab fills the body; hidden ones are display:none (set inline). */
 .workspace-stage-slot { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+
+/* Main-stage split: the primary and secondary tabs side by side (or stacked). Slots keep their DOM
+   order and are placed with CSS order, so opening, swapping or closing the split never remounts them. */
+.workspace-stage-split { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.workspace-stage-split[data-direction="horizontal"] { flex-direction: row; }
+.workspace-stage-split[data-split="on"] { padding-bottom: 8px; }
+.workspace-stage-agent { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.workspace-stage-split[data-split="on"] > .workspace-stage-slot,
+.workspace-stage-split[data-split="on"] > .workspace-stage-agent { position: relative; overflow: hidden; border-radius: var(--radius-sm, 6px); }
+.workspace-stage-split[data-split="on"] > [data-split-slot]::after { content: ''; position: absolute; inset: 0; z-index: 5; border: 1px solid var(--workspace-line); border-radius: inherit; pointer-events: none; transition: border-color var(--dur-fast) var(--ease-standard); }
+.workspace-stage-split[data-split="on"] > [data-split-focused]::after { border-color: color-mix(in srgb, var(--workspace-accent) 55%, transparent); }
+.workspace-stage-split[data-split="on"] .stage-agent-view { margin: 0; }
+.stage-split-divider { position: relative; order: 1; flex: 0 0 8px; cursor: col-resize; touch-action: none; outline: none; }
+.stage-split-divider::before { content: ''; position: absolute; top: 4px; bottom: 4px; left: 50%; width: 2px; transform: translateX(-50%); border-radius: 1px; background: transparent; transition: background-color var(--dur-fast) var(--ease-standard); }
+.workspace-stage-split[data-direction="vertical"] > .stage-split-divider { cursor: row-resize; }
+.workspace-stage-split[data-direction="vertical"] > .stage-split-divider::before { top: 50%; bottom: auto; left: 4px; right: 4px; width: auto; height: 2px; transform: translateY(-50%); }
+.stage-split-divider:hover::before, .stage-split-divider[data-dragging]::before, .stage-split-divider:focus-visible::before { background: var(--workspace-accent); }
+.workspace-stage-split:has(> .stage-split-divider[data-dragging]) { cursor: col-resize; user-select: none; }
+.workspace-stage-split[data-direction="vertical"]:has(> .stage-split-divider[data-dragging]) { cursor: row-resize; }
+.workspace-stage-split:has(> .stage-split-divider[data-dragging]) > [data-split-slot] { pointer-events: none; }
+
+/* Secondary pane header: which tab it shows, swap, direction, close. */
+.stage-split-header { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; height: 30px; min-width: 0; padding: 0 4px; border-bottom: 1px solid var(--workspace-line); background: var(--workspace-chrome); }
+.stage-split-header button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--workspace-muted); cursor: pointer; }
+.stage-split-header button:hover { background: var(--workspace-hover); color: var(--workspace-ink-strong); }
+.stage-split-header .stage-split-switcher { flex-shrink: 1; gap: 6px; width: auto; min-width: 0; max-width: 100%; padding: 0 6px; color: var(--workspace-ink-strong); font-size: var(--fs-dense, 13px); font-weight: 500; }
+.stage-split-header .stage-split-switcher[data-state="open"] { background: var(--workspace-hover); }
+.stage-split-switcher-icon { display: inline-flex; flex-shrink: 0; color: var(--workspace-muted); }
+.stage-split-switcher-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-split-header-spacer { flex: 1; min-width: 4px; }
+.stage-split-menu { min-width: 220px; max-width: 360px; }
+.stage-split-menu-icon { display: inline-flex; flex-shrink: 0; width: 16px; justify-content: center; opacity: 0.75; }
+.stage-split-menu-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-split-menu-hint { flex-shrink: 0; margin-left: 12px; font-size: 11px; opacity: 0.6; }
+/* The tab shown in the secondary pane: a lighter mark than the active tab's indicator. */
+.local-terminal-workspace .stage-tab-split { color: var(--workspace-ink-strong); box-shadow: inset 0 -2px color-mix(in srgb, var(--workspace-tab-indicator) 40%, transparent); }
 
 /* Split panes */
 .split-pane-branch { display: flex; flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; }
@@ -236,7 +291,7 @@
 .split-pane-branch.is-vertical { flex-direction: column; }
 .split-pane-branch.is-dragging { user-select: none; }
 .split-pane-child { display: flex; min-width: 0; min-height: 0; overflow: hidden; }
-.split-pane-divider { flex-shrink: 0; background: var(--workspace-line); transition: background-color 0.12s ease; }
+.split-pane-divider { flex-shrink: 0; background: var(--workspace-line); transition: background-color var(--dur-fast) var(--ease-standard); }
 .split-pane-divider.is-horizontal { width: 5px; cursor: col-resize; margin: 0 2px; border-radius: 2px; }
 .split-pane-divider.is-vertical { height: 5px; cursor: row-resize; margin: 2px 0; border-radius: 2px; }
 .split-pane-divider:hover, .split-pane-branch.is-dragging > .split-pane-divider { background: var(--workspace-accent); }
@@ -244,7 +299,7 @@
 .split-pane-leaf { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; position: relative; border-radius: 4px; }
 .split-pane-leaf.is-multi { border: 1px solid var(--workspace-line); padding: 2px; }
 .split-pane-leaf.is-multi.is-focused { border-color: var(--workspace-accent); }
-.split-pane-leaf.is-multi:not(.is-focused) .split-pane-terminal-host { opacity: var(--terminal-inactive-opacity); transition: opacity 0.12s ease; }
+.split-pane-leaf.is-multi:not(.is-focused) .split-pane-terminal-host { opacity: var(--terminal-inactive-opacity); transition: opacity var(--dur-fast) var(--ease-standard); }
 
 .split-pane-header { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 6px; margin-bottom: 2px; border-radius: 3px; background: var(--workspace-sidebar); color: var(--workspace-muted); font-size: 11px; flex-shrink: 0; }
 .split-pane-leaf.is-focused .split-pane-header { color: var(--workspace-ink); }
@@ -300,6 +355,7 @@
 .agent-badge.is-label.is-error { background: var(--status-danger-soft); }
 .agent-badge.is-label.is-idle { background: var(--bg-hover); }
 .agent-badge.is-waiting.is-icon { animation: agent-badge-pulse 1.6s ease-in-out infinite; }
+.agent-badge.is-waiting.is-icon[data-animation-offscreen] { animation: none; }
 .agent-badge.is-unread::after { content: ''; position: absolute; top: -2px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--status-info); box-shadow: 0 0 0 1.5px var(--workspace-chrome); }
 .agent-badge.is-label.is-unread::after { top: -1px; right: -1px; }
 .agent-badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
@@ -360,7 +416,7 @@ html.handheld .local-terminal-workspace .terminal-tab-actions,
 html.handheld .local-terminal-workspace .terminal-workspace-toolbar-extra,
 html.handheld .local-terminal-workspace .stage-tab { height: 52px; }
 html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-toolbar { width: calc(var(--titlebar-leading-inset) + 52px); }
-html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { padding-left: calc(var(--titlebar-leading-inset) + 52px); }
+html.handheld .local-terminal-workspace[data-sidebar="false"] .terminal-workspace-tabs { margin-left: calc(var(--titlebar-leading-inset) + 52px); }
 html.handheld .local-terminal-workspace .stage-tab-close { width: 28px; height: 36px; min-height: 36px; }
 html.handheld .local-terminal-workspace .split-pane-header { height: auto; min-height: 44px; }
 html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height: 44px; }
@@ -445,3 +501,123 @@ html.handheld .local-terminal-workspace .split-pane-action { width: 32px; height
 .system-resource-sensors strong { color: var(--workspace-ink-strong); }
 .system-resource-battery .system-resource-track { margin-top: 3px; }
 .system-resource-truncate { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Region error-boundary fallbacks take the grid cell of the region they replace. */
+.local-terminal-workspace > .recoverable-error.is-workspace-sidebar { grid-column: 1; grid-row: 2; }
+.local-terminal-workspace > .recoverable-error.is-workspace-stage { grid-column: 2; grid-row: 2; }
+.local-terminal-workspace > .recoverable-error.is-workspace-right-panel { grid-column: 3; grid-row: 2; }
+
+/* ==========================================================================
+   Craft & motion (docs/UI-STYLEGUIDE.md §3, §9). Feedback and material only:
+   nothing here changes layout, so terminals and split panes never re-fit.
+   ========================================================================== */
+
+/* Chrome icon buttons: eased hover, a short press. */
+.terminal-workspace-toolbar button, .terminal-workspace-toolbar-extra button, .terminal-directory-heading button,
+.terminal-tab-actions button, .terminal-directory-row .terminal-directory-row-action, .stage-split-header button,
+.split-pane-action, .ws-stage-pin-more, .ws-stage-tab-close, .stage-back-btn, .stage-back-close,
+.terminal-search-toggle, .terminal-search-nav, .terminal-search-close, .terminal-sidebar-util-btn, .terminal-sidebar-icon-btn {
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
+}
+.terminal-workspace-toolbar button:active:not(:disabled), .terminal-workspace-toolbar-extra button:active:not(:disabled),
+.terminal-directory-heading button:active, .terminal-tab-actions button:active:not(:disabled),
+.terminal-directory-row .terminal-directory-row-action:active, .stage-split-header button:active,
+.split-pane-action:active, .ws-stage-pin-more:active, .ws-stage-tab-close:active, .stage-back-close:active,
+.terminal-search-toggle:active, .terminal-search-nav:active:not(:disabled), .terminal-search-close:active,
+.terminal-sidebar-icon-btn:active { transform: scale(0.92); }
+.terminal-sidebar-util-btn:active, .stage-back-btn:active { transform: scale(var(--press-scale)); }
+.terminal-session-more { transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard); }
+
+/* Sidebar search: a quiet well that lights up on focus. */
+.terminal-directory-search {
+  box-shadow: inset 0 0 0 1px var(--workspace-line), inset 0 1px 1px color-mix(in srgb, var(--seed-fg) 4%, transparent);
+  transition: box-shadow var(--dur-base) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.terminal-directory-search:hover { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.terminal-directory-search:focus-within {
+  color: var(--workspace-ink);
+  box-shadow: inset 0 0 0 1px var(--focus-ring), 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* Rows: eased hover and a pressed state. */
+.terminal-directory-row, .terminal-directory-session, .terminal-archived-toggle {
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.terminal-directory-session:active:not(.is-archived) { background: var(--workspace-selected); }
+.terminal-directory-attention { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+
+/* Stage tabs: the indicator draws out from the centre instead of snapping. */
+.local-terminal-workspace .stage-tab { position: relative; animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+.local-terminal-workspace .stage-tab::after {
+  content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: var(--workspace-tab-indicator); opacity: 0; transform: scaleX(0.4);
+  transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard);
+  pointer-events: none;
+}
+.local-terminal-workspace .stage-tab-active::after { opacity: 1; transform: none; }
+.local-terminal-workspace[data-overlay="true"] .stage-tab-active::after { opacity: 0; transform: scaleX(0.4); }
+.local-terminal-workspace .stage-tab-status.is-running,
+.ws-stage-dot.is-running { animation: aha-ui-breathe 2.4s ease-in-out infinite; }
+.local-terminal-workspace .stage-tab-status.is-waiting,
+.ws-stage-dot.is-waiting { animation: aha-ui-breathe 1.6s ease-in-out infinite; }
+.ws-stage-pin:active, .ws-stage-tab:active { background: var(--workspace-hover); }
+
+/* Floating pieces inside the workspace share the popover material and entrance. */
+.local-terminal-workspace .stage-tab-menu {
+  border-radius: var(--radius-menu);
+  background: var(--bg-floating);
+}
+.local-terminal-workspace .stage-tab-menu-item { border-radius: var(--radius-sm); }
+.terminal-search-bar {
+  border-radius: var(--radius-md); border-color: var(--border-subtle);
+  background: var(--bg-floating); -webkit-backdrop-filter: var(--blur-floating); backdrop-filter: var(--blur-floating);
+  transform-origin: 100% 0; --pop-y: calc(var(--pop-offset) * -1);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
+}
+.terminal-search-input { transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-base) var(--ease-standard); }
+.terminal-search-input:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.terminal-link-tooltip { border-radius: var(--radius-sm); box-shadow: var(--shadow-tooltip); animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }
+.terminal-pane-close-confirm {
+  border-radius: var(--radius-md);
+  background: var(--bg-floating); -webkit-backdrop-filter: var(--blur-floating); backdrop-filter: var(--blur-floating);
+  animation: terminal-confirm-in var(--dur-base) var(--ease-out-expo);
+}
+@keyframes terminal-confirm-in { from { opacity: 0; transform: translate(-50%, -6px); } }
+.terminal-pane-close-confirm button { border-radius: var(--radius-xs); transition: background-color var(--dur-fast) var(--ease-standard), transform var(--dur-micro) var(--ease-standard); }
+.terminal-pane-close-confirm button:active { transform: scale(var(--press-scale)); }
+.sidebar-drop-zone { animation: aha-ui-fade-in var(--dur-fast) var(--ease-standard); }
+
+/* Embedded views arrive with a short rise; the workspace underneath stays mounted and still. */
+.workspace-overlay { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo); }
+
+/* Resize edges: hover highlight waits, dragging is instant and never eased. */
+.stage-split-divider::before { transition: background-color var(--dur-fast) var(--ease-standard); }
+.stage-split-divider:hover::before { transition-delay: var(--loading-reveal-delay); }
+.stage-split-divider[data-dragging]::before, .stage-split-divider:focus-visible::before { transition-delay: 0s; }
+.split-pane-divider { transition: background-color var(--dur-fast) var(--ease-standard); }
+.split-pane-divider:hover { transition-delay: var(--loading-reveal-delay); }
+.split-pane-branch.is-dragging > .split-pane-divider { transition: none; }
+.split-pane-leaf.is-multi { transition: border-color var(--dur-fast) var(--ease-standard); }
+.split-pane-focus-dot { transition: background-color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard); }
+
+@media (prefers-reduced-motion: reduce) {
+  .local-terminal-workspace .stage-tab-status, .ws-stage-dot, .local-terminal-workspace .stage-tab,
+  .workspace-overlay, .terminal-search-bar, .terminal-pane-close-confirm { animation: none; }
+  .local-terminal-workspace .stage-tab::after { transition: none; }
+}
+
+/* Side panels: the columns snap (terminals re-fit once), the content eases in behind them. */
+.local-terminal-workspace:not([data-sidebar="false"]) .terminal-workspace-sidebar > :not(.sidebar-resize-handle) {
+  animation: workspace-sidebar-in var(--dur-panel) var(--ease-out-expo);
+}
+.local-terminal-workspace[data-right-panel="true"] .workspace-right-panel > :not(.wrp-resize-handle) {
+  animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard);
+}
+@keyframes workspace-sidebar-in { from { opacity: 0; transform: translateX(-6px); } }
+.local-terminal-workspace[data-resizing] :is(.terminal-workspace-sidebar, .workspace-right-panel) > * { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .local-terminal-workspace .terminal-workspace-sidebar > *, .local-terminal-workspace .workspace-right-panel > * { animation: none; }
+}

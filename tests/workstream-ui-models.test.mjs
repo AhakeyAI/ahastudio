@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import ts from 'typescript';
 
+import { formatSystemWake } from '../dist-electron/agent-runtime/wake-queue.js';
+
 const dir = mkdtempSync(join(tmpdir(), 'aha-ws-ui-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -120,7 +122,7 @@ test('chips: TASK-N becomes task:// links outside code and links; document:// pa
   assert.equal(m.isWorkstreamHref('document://a.md'), true);
 });
 
-test('sidebar: Workstream folders follow its repos; the default one keeps unowned legacy folders; the legacy import is read-only and idempotent', () => {
+test('sidebar: Workstream folders follow its repos; the default one keeps unowned folders', () => {
   const ws = (id, repos, isDefault = false) => ({ id, title: id, isDefault, repos: repos.map((rootPath, i) => ({ repoId: `r${i}`, label: 'r', rootPath, defaultBranch: 'main', hostId: 'local', addedAt: '' })) });
   const core = ws('ws_core', ['C:\\code\\app', 'C:\\code\\docs']);
   const uncategorized = ws('ws_default', ['C:\\code\\old'], true);
@@ -129,40 +131,18 @@ test('sidebar: Workstream folders follow its repos; the default one keeps unowne
   assert.deepEqual(m.workstreamFolders(folders, core, all), ['C:\\code\\app', 'C:\\code\\docs', 'C:\\code\\app\\packages\\ui']);
   assert.deepEqual(m.workstreamFolders(folders, uncategorized, all), ['C:\\code\\old', 'C:\\code\\scratch']);
   assert.deepEqual(m.workstreamFolders(folders, null, all), folders);
-
-  const raw = JSON.stringify(['C:\\code\\old', 'c:\\code\\OLD', 'relative/path', 42, '/home/me/repo', 'C:\\code\\new']);
-  const legacy = m.readLegacyDirectories(raw);
-  assert.deepEqual(legacy, ['C:\\code\\old', '/home/me/repo', 'C:\\code\\new']);
-  assert.deepEqual(m.readLegacyDirectories('not json'), []);
-  assert.deepEqual(m.planLegacyImport(legacy, uncategorized), ['/home/me/repo', 'C:\\code\\new'], 'already-bound folders are skipped');
-  assert.deepEqual(m.planLegacyImport(legacy, null), []);
-  assert.equal(raw, JSON.stringify(['C:\\code\\old', 'c:\\code\\OLD', 'relative/path', 42, '/home/me/repo', 'C:\\code\\new']), 'the stored list is never rewritten');
-  assert.equal(m.LEGACY_DIRECTORIES_KEY, 'aha.terminal.directories');
 });
 
 
-test('W2a.1: nested Swarm dock resolution, batched legacy import and platform-aware path comparison', () => {
+test('W2a.1: nested Swarm dock resolution and platform-aware path comparison', () => {
   assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'executing' }, sw_b: { phase: 'completed' } }), 'sw_a');
   assert.equal(m.activeNestedSwarmId({ sw_a: { phase: 'scoping' }, sw_b: { phase: 'executing' } }), null, 'two live Swarms: no guess');
   assert.equal(m.activeNestedSwarmId(null), null);
-  const many = Array.from({ length: 120 }, (_, i) => `/home/me/repo${i}`);
-  assert.deepEqual(m.legacyImportBatches(many).map((b) => b.length), [50, 50, 20], 'no folder is cut off by the per-call cap');
   assert.equal(m.normPath('C:\\Code\\App\\'), 'c:/code/app');
   assert.equal(m.normPath('/home/Me/Repo'), '/home/Me/Repo', 'POSIX paths keep their case');
-  assert.deepEqual(m.readLegacyDirectories(JSON.stringify(['/home/me/Repo', '/home/me/repo'])), ['/home/me/Repo', '/home/me/repo'], 'distinct POSIX folders stay distinct');
 });
 
-test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
-  }), true);
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: false, inFlight: false, attemptedThisLaunch: true, markerPresent: false,
-  }), false, 'a failed first attempt never auto-loops in the same launch');
-  assert.equal(m.shouldAutoAttemptLegacyImport({
-    hasDefaultWorkstream: true, readOnly: true, inFlight: false, attemptedThisLaunch: false, markerPresent: false,
-  }), false);
-
+test('W2b N-6: WorkstreamClient refreshSpace ordering + cache cleanup', async () => {
   // Transpile workstream-transport + workstream-client into the temp dir (rewriting relative import extension).
   const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -320,7 +300,7 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   assert.equal(abaClient.getSnapshot().spaces.ws_aba.workstreams[0].title, 'NEW-v2', 'P2-03: stale pre-unwatch response must never overwrite newer re-subscribed snapshot');
   abaUnwatch2();
 
-  // P2-07: when host answers `{ ok: false, disabled: true }` (workstreamsEnabled === false), client cleanly disables with zero retries/errors.
+  // An obsolete rollback response is an error, not a permanent switch to a second backend.
   let disabledCalls = 0;
   const disabledTransport = {
     onEvent: () => () => {},
@@ -334,14 +314,115 @@ test('W2b N-4 & N-6: legacy import auto-attempt guard and WorkstreamClient refre
   await disabledClient.refresh();
   assert.equal(disabledClient.getSnapshot().loaded, true);
   assert.equal(disabledClient.getSnapshot().available, false);
-  assert.equal(disabledClient.getSnapshot().error, null);
+  assert.equal(disabledClient.getSnapshot().error, 'Workstreams 已关闭');
   assert.equal(disabledCalls, 1);
-  // Subsequent refresh() / watchSpace() must not invoke snapshot again.
+  // Both refresh and watch must retry the only backend.
   await disabledClient.refresh();
   const unwatchDisabled = disabledClient.watchSpace('ws_any');
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal(disabledCalls, 1, 'P2-07: no extra snapshot IPC calls after host reports disabled');
+  assert.equal(disabledCalls, 3);
   unwatchDisabled();
+});
+
+test('B1: WorkstreamClient fetches one snapshot per relevant push and patches other Workstreams from the push itself', async () => {
+  const transportOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-transport.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  writeFileSync(join(dir, 'workstream-transport.mjs'), transportOut, 'utf8');
+  const clientOut = ts.transpileModule(readFileSync(new URL('../src/lib/workstream-client.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+    .replace(/import\s+\{\s*createContext\s*\}\s+from\s+'react';/, 'const createContext = (value) => ({ _default: value });')
+    .replace(/from '\.\/workstream-transport'/g, "from './workstream-transport.mjs'");
+  writeFileSync(join(dir, 'workstream-client-b1.mjs'), clientOut, 'utf8');
+  const { WorkstreamClient } = await import(pathToFileURL(join(dir, 'workstream-client-b1.mjs')).href);
+
+  const ids = ['ws_a', 'ws_b', 'ws_c'];
+  const counts = (inProgress = 0, readOnly = false) => ({ inProgress, inReview: 0, pendingAsks: 0, waitingOnYou: 0, readOnly });
+  const host = { summaries: Object.fromEntries(ids.map((id) => [id, counts()])) };
+  const record = (id, title = id) => ({ id, title, updatedAt: '2026-12-01T00:00:00.000Z', repos: [] });
+  const snap = (active) => ({
+    workstreams: ids.map((id) => record(id)), activeWorkstreamId: active, defaultWorkstreamId: 'ws_a', summaries: { ...host.summaries },
+    tasks: [], unreadableTasks: [], agents: [], askUserQueue: [], docs: [], docComments: [], swarms: {}, permissionRequests: [],
+    orchestratorSessionId: null, readOnly: false, persistenceHealth: null,
+  });
+  let listener = null;
+  let hold = null;
+  const calls = [];
+  const transport = {
+    onEvent: (cb) => { listener = cb; return () => { listener = null; }; },
+    setActive: async () => ({ ok: true }),
+    snapshot: ({ workstreamId } = {}) => {
+      calls.push(workstreamId ?? null);
+      const result = { ok: true, snapshot: snap(workstreamId ?? 'ws_a') };
+      if (hold === 'ARM') return new Promise((resolve) => { hold = () => resolve(result); });
+      return Promise.resolve(result);
+    },
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const settle = () => wait(140);
+  const client = new WorkstreamClient({ transport: () => transport, isAvailable: () => true });
+  const off = client.subscribe(() => {});
+  await settle();
+  const unwatchA = client.watchSpace('ws_a');
+  await settle();
+  calls.length = 0;
+  const push = (workstreamId, reasons, extra = {}) => listener({ workstreamId, reason: reasons.at(-1), reasons, workstream: record(workstreamId), summary: counts(), ...extra });
+
+  // The active and watched Workstream: one snapshot, never a second one for its space.
+  push('ws_a', ['state']);
+  push('ws_a', ['board:event']);
+  await settle();
+  assert.deepEqual(calls, ['ws_a'], 'active + watched collapse into a single refresh');
+  assert.equal(client.getSnapshot().spaces.ws_a, client.getSnapshot().snapshot, 'the watched space follows the active snapshot');
+
+  // Another Workstream nobody shows: no snapshot at all, its list entry and counters are patched.
+  calls.length = 0;
+  push('ws_b', ['task:updated', 'board:event'], { workstream: record('ws_b', 'B renamed'), summary: counts(3) });
+  await settle();
+  assert.deepEqual(calls, [], 'a non-active, unwatched Workstream never costs a full snapshot');
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_b.inProgress, 3);
+  assert.equal(client.getSnapshot().snapshot.workstreams.find((w) => w.id === 'ws_b').title, 'B renamed');
+  assert.equal(client.getSnapshot().spaces.ws_a.summaries.ws_b.inProgress, 3, 'cached spaces see the counters too');
+
+  // List-level changes, pushes without a record (older host / deleted) and a read-only flip refresh once.
+  for (const event of [
+    { workstreamId: 'ws_c', reason: 'workstream:created', reasons: ['workstream:created'], workstream: record('ws_c'), summary: counts() },
+    { workstreamId: 'ws_c', reason: 'state' },
+    { workstreamId: 'ws_c', reason: 'state', reasons: ['state'], workstream: record('ws_c'), summary: counts(0, true) },
+  ]) {
+    calls.length = 0;
+    listener(event);
+    await settle();
+    assert.deepEqual(calls, ['ws_a'], JSON.stringify(event));
+  }
+
+  // A watched, non-active Workstream refreshes its own space only.
+  const unwatchB = client.watchSpace('ws_b');
+  await settle();
+  calls.length = 0;
+  push('ws_b', ['state'], { summary: counts(4) });
+  await settle();
+  assert.deepEqual(calls, ['ws_b']);
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_b.inProgress, 4);
+  unwatchB();
+
+  // A snapshot requested before a push never rolls that Workstream's counters back.
+  hold = 'ARM';
+  const inflight = client.refresh();
+  push('ws_c', ['task:created'], { summary: counts(9) });
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 9);
+  hold();
+  hold = null;
+  await inflight;
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 9, 'the stale response is patched with the newer push');
+  host.summaries.ws_c = counts(9);
+  await client.refresh();
+  host.summaries.ws_c = counts(1);
+  await client.refresh();
+  assert.equal(client.getSnapshot().snapshot.summaries.ws_c.inProgress, 1, 'a later snapshot is authoritative again');
+  unwatchA();
+  off();
 });
 
 const agents = [
@@ -392,6 +473,8 @@ test('message cards: SpawnAgent shows the brief, CLI / read-only meta, task and 
   assert.deepEqual([card.target.label, card.target.agentId, card.taskId], ['Security audit', 'wsa_new', 'TASK-4']);
   assert.deepEqual(card.meta, ['claude', '只读']);
   assert.equal(card.body, '## Goal\nAudit it');
+  const writable = m.parseMessageToolCard(toolItem('SpawnAgent', { handle: 'auditor', brief: 'b', readOnly: true }, { output: JSON.stringify({ handle: 'auditor', cliId: 'grok', readOnly: false }) }), msgCtx);
+  assert.deepEqual(writable.meta, ['grok'], 'the host could not make it read-only');
   const running = m.parseMessageToolCard(toolItem('SpawnAgent', { handle: 'x', brief: 'b' }, { status: 'running' }), msgCtx);
   assert.equal(running.running, true);
   assert.equal(running.target.label, '@x');
@@ -412,7 +495,7 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.equal(m.resolveMessageParty('user', msgCtx).kind, 'person');
 
   const wake = [
-    '[AhaStation system wake-up — not a message from the user.]',
+    '[AhaStudio system wake-up — not a message from the user.]',
     '[Workstream Core Development Partner · system wake]',
     '- [P1][agent-message] @ui-dev（TASK-13）：Done.',
     '- bullet in body',
@@ -439,6 +522,40 @@ test('received messages: sub-agent turn prompts and Orchestrator wakes become me
   assert.equal(swarmWake.title, 'login refactor');
   assert.deepEqual(swarmWake.events.map((e) => [e.kind, e.text]), [['swarm-post', '#4 [main] @writer: [done] tests pass']]);
   assert.deepEqual(swarmWake.notes, []);
+  // The footer the host writes today is an instruction too, never part of the last event.
+  for (const scope of ['Workstream', 'Swarm']) {
+    const current = m.parseWorkstreamWake(formatSystemWake('Core', [{ priority: 'P1', kind: 'notice', text: 'news' }], 0, { scope }));
+    assert.deepEqual([current.events.map((e) => e.text), current.notes], [['news'], []]);
+  }
+});
+
+test('system wake: one summary line with senders, flat rows, raw fallback for other wakes', () => {
+  const wake = [
+    '[Workstream Core · system wake]',
+    '- [P1][agent-message] @ui-dev（TASK-13）：Done.',
+    '- bullet in body',
+    '- [P1][agent-message] @api（TASK-2）：Merged.',
+    '- [P1][agent-message] @ui-dev：One more thing.',
+    '- [P1][notice] @db 的消息没有送达，消息仍在排队。',
+    '- [P2][task-in-review] TASK-9 待审阅',
+    '- …另有 2 条更新在排队，会在下一次唤醒送达。',
+    '',
+    'Act on what concerns you with the Workstream tools, then give the person a one-line status here.',
+  ].join('\n');
+  const view = m.describeSystemWake(wake);
+  assert.equal(view.summary, '3 条消息（@ui-dev、@api） · 1 条提示 · 1 个任务待验收');
+  assert.deepEqual(view.rows.map((row) => [row.label, row.message?.from ?? null, row.head, row.detail]), [
+    ['消息', 'ui-dev', 'Done.', 'Done.\n- bullet in body'],
+    ['消息', 'api', 'Merged.', ''],
+    ['消息', 'ui-dev', 'One more thing.', ''],
+    ['提示', null, '@db 的消息没有送达，消息仍在排队。', ''],
+    ['待验收', null, 'TASK-9 待审阅', ''],
+  ]);
+  assert.deepEqual(view.notes, ['…另有 2 条更新在排队，会在下一次唤醒送达。']);
+  assert.equal(view.body, null);
+
+  const other = m.describeSystemWake('## Worker news\n@a finished TASK-1.');
+  assert.deepEqual([other.summary, other.rows.length, other.body], ['Worker news', 0, '## Worker news\n@a finished TASK-1.']);
 });
 
 test('sidebar: relative age, Orchestrator de-duplication and flat Workstream rows', () => {
@@ -494,4 +611,90 @@ test('Workstream lifecycle menu: built-in default and read-only Workstreams cann
   assert.equal(m.workstreamLifecycleActions({ isDefault: true, status: 'active' }, { readOnly: false }).reason, '默认 Workstream 不能归档或删除');
   assert.equal(m.workstreamLifecycleActions({ isDefault: false, status: 'active' }, { readOnly: true }).canRename, false);
   assert.deepEqual(m.dirtyWorktreeRefusal({ ok: false, data: { reason: 'dirty_worktrees', paths: ['/w'] } }), { count: 1, paths: ['/w'] });
+});
+
+// TASK-4: sub-agent AskUser cards, detailedContext, RequestAttention list, heading slug parity ------
+
+const panel = await import(emit('workstream-panel-model'));
+const headingsHost = await import('../dist-electron/workstream/workstream-headings.js');
+
+const agentsFixture = [
+  { id: 'wsa_orch', role: 'orchestrator', handle: 'orchestrator', title: 'Orchestrator', taskId: null },
+  { id: 'wsa_dev', role: 'task-agent', handle: 'dev', title: '后端', taskId: 'TASK-2' },
+  { id: 'wsa_gone', role: 'task-agent', handle: 'gone', title: '旧', taskId: 'TASK-5', archived: 'computer-deleted' },
+  { id: 'wsa_ro', role: 'task-agent', handle: 'ro', title: '只读', taskId: 'TASK-6', readOnly: true },
+];
+
+test('TASK-4 AskUser card: @handle badge and routing text for task agent cards, Orchestrator cards unchanged', () => {
+  assert.deepEqual(m.askCardAsker({ askedByAgentId: 'wsa_orch', taskId: null }, agentsFixture), { kind: 'orchestrator' });
+  assert.deepEqual(m.askCardAsker({ askedByAgentId: 'wsa_unknown', taskId: null }, agentsFixture), { kind: 'orchestrator' });
+  const dev = m.askCardAsker({ askedByAgentId: 'wsa_dev', taskId: 'TASK-3' }, agentsFixture);
+  assert.deepEqual(dev, { kind: 'agent', agentId: 'wsa_dev', handle: 'dev', title: '后端', taskId: 'TASK-3', fallback: false });
+  assert.equal(m.askCardAsker({ askedByAgentId: 'wsa_dev', taskId: null }, agentsFixture).taskId, 'TASK-2');
+  assert.equal(m.askCardAsker({ askedByAgentId: 'wsa_ro', taskId: null }, agentsFixture).fallback, false, 'a read-only agent still takes messages');
+  const gone = m.askCardAsker({ askedByAgentId: 'wsa_gone', taskId: null }, agentsFixture);
+  assert.equal(gone.fallback, true);
+
+  assert.equal(m.askCardHint({ kind: 'orchestrator' }), 'Orchestrator 不会等你，答复后立刻收到');
+  assert.equal(m.askCardHint(dev), '@dev 在等你拍板，答复直接送达它');
+  assert.equal(m.askCardHint(gone), '@gone 已无法接收，答复会转交 Orchestrator');
+  assert.equal(m.askCardNotice({ kind: 'orchestrator' }, false), '已答复，Orchestrator 会立即收到');
+  assert.equal(m.askCardNotice({ kind: 'orchestrator' }, true), '已跳过，Orchestrator 会按自己的判断推进');
+  assert.equal(m.askCardNotice(dev, false), '已答复，@dev 会立即收到');
+  assert.equal(m.askCardNotice(dev, true), '已跳过，@dev 会按自己的判断推进');
+  assert.equal(m.askCardNotice(gone, false), '已答复，Orchestrator 会立即收到');
+});
+
+test('TASK-4 AskUser detailedContext: collapsed by default with 查看/收起 labels; blank or missing hides the toggle', () => {
+  assert.equal(m.askDetailToggleLabel(false), '查看详细说明');
+  assert.equal(m.askDetailToggleLabel(true), '收起详细说明');
+  assert.equal(m.hasAskDetailedContext({ detailedContext: '## 背景\n\n说明' }), true);
+  assert.equal(m.hasAskDetailedContext({ detailedContext: '  \n' }), false);
+  assert.equal(m.hasAskDetailedContext({}), false, 'legacy cards have no detailedContext');
+  // A legacy card still builds answers exactly as before.
+  const legacy = { questions: [{ header: '方案', question: '选哪个？', multiSelect: false, options: [{ label: 'A', description: '' }] }] };
+  assert.deepEqual(m.buildAskAnswers(legacy, { picked: { 0: ['A'] }, custom: {} }), { 0: { selectedLabels: ['A'] } });
+});
+
+test('TASK-4 RequestAttention list: attention-channel ask-user events only, newest first, document:// target parsed', () => {
+  const ev = (seq, extra) => ({ seq, workstreamId: 'ws_1', kind: 'ask-user', taskId: null, swarmSessionId: null, channel: 'attention', from: 'orchestrator', summary: 'n', refs: [], createdAt: `2026-12-06T10:0${seq}:00.000Z`, ...extra });
+  const events = [
+    ev(1, { summary: '看计划', refs: [{ type: 'doc', value: 'document://specs/plan.md#data-migration-2' }] }),
+    ev(2, { channel: 'general', summary: 'AskUser 卡片', refs: [] }),
+    ev(3, { from: 'dev', taskId: 'TASK-2', summary: '报告写好了', refs: [{ type: 'doc', value: 'document://reports/%E6%8A%A5%E5%91%8A.md' }] }),
+    ev(4, { kind: 'agent-message', refs: [{ type: 'doc', value: 'document://x.md' }] }),
+    ev(5, { refs: [{ type: 'doc', value: 'document://../escape.md' }] }),
+  ];
+  const list = m.attentionRequests(events);
+  assert.deepEqual(list.map((r) => [r.seq, r.fromLabel, r.note, r.path, r.heading, r.taskId]), [
+    [3, '@dev', '报告写好了', 'reports/报告.md', null, 'TASK-2'],
+    [1, 'Orchestrator', '看计划', 'specs/plan.md', 'data-migration-2', null],
+  ]);
+  // Board doc refs may be plain paths or document:// links.
+  assert.deepEqual(m.docRefTarget('docs/env.md'), { path: 'docs/env.md', heading: null });
+  assert.deepEqual(m.docRefTarget('document://docs/env.md#windows'), { path: 'docs/env.md', heading: 'windows' });
+  assert.equal(m.docRefTarget('document://../x.md'), null);
+});
+
+test('TASK-4 heading slugs: the host and the Docs tab agree, including -2/-3 repeats', () => {
+  const markdown = [
+    '# 迁移计划', '', '## Data migration', 'a', '## Data migration', 'b', '## Data migration', 'c',
+    '## Data migration 2', '', '```', '# not a heading', '```', '', 'Setext *Title*', '---', '',
+    '### [链接](https://x.test) `code`', '#### §5.2.2 上下文 轻量护栏!', '',
+  ].join('\n');
+  const host = headingsHost.extractMarkdownHeadings(markdown);
+  assert.deepEqual(host.map((h) => h.slug), ['迁移计划', 'data-migration', 'data-migration-2', 'data-migration-3', 'data-migration-2-2', 'setext-title', '链接-code', '522-上下文-轻量护栏']);
+  // What the Docs tab sees: the rendered heading texts, in document order.
+  const rendered = host.map((h) => h.text);
+  assert.deepEqual(panel.dedupeHeadingSlugs(rendered.map(panel.slugifyHeading)), host.map((h) => h.slug));
+  for (const [index, heading] of host.entries()) {
+    assert.equal(panel.slugifyHeading(heading.text), headingsHost.slugifyHeading(heading.text));
+    assert.equal(panel.matchHeadingAnchor(rendered, heading.slug), index, `#${heading.slug} scrolls to heading ${index}`);
+  }
+  assert.deepEqual(headingsHost.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']), panel.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']));
+  assert.deepEqual(panel.dedupeHeadingSlugs(['a', 'a', 'a-2', '', 'a']), ['a', 'a-2', 'a-2-2', '', 'a-3']);
+  // Typed anchors keep working as before.
+  assert.equal(panel.matchHeadingAnchor(rendered, 'Data Migration'), 1);
+  assert.equal(panel.matchHeadingAnchor(rendered, 'setext'), 5);
+  assert.equal(panel.matchHeadingAnchor(rendered, 'nope'), -1);
 });

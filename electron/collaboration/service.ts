@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { AppState } from '../persistence/sqlite/client.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DeviceMetricsTransport } from './device-metrics-transport.js';
 import { sampleProcessTree, SystemMetricsSampler } from '../system-metrics.js';
@@ -79,12 +79,14 @@ interface DirectTransportOptions {
 }
 
 interface ServiceOptions {
+  ownsDispatch?(task: HubEntity, origin: string): boolean;
+  canForgetTask?(task: HubEntity, origin: string): Promise<boolean>;
   remotePermissionRevoked?(memberId: string): boolean;
   remoteMetricsPid?: (peer: string, taskId: string) => number | undefined;
   directTransport?: DirectTransportOptions;
   devicePeers?: DevicePeerManager;
   peerControl?: boolean;
-  userData: string;
+  db: Pick<AppState, 'readCollaboration' | 'saveCollaboration'>;
   fetch?: typeof fetch;
   allowLoopback?: boolean;
   onStatus?(status: CollaborationStatus): void;
@@ -141,7 +143,7 @@ export class CollaborationService {
   private pendingOpen: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ServiceOptions) {
-    this.state = new CollaborationState(join(options.userData, 'collaboration', 'connection.json'));
+    this.state = new CollaborationState(options.db);
     this.configuration = new CollaborationConfiguration(this.state, () => this.key && this.connection ? {
       key: this.key, snapshot: this.projected, connection: this.connection, link: this.connection.connectedLink,
     } : undefined, options.listAgents ?? (() => []), () => this.notifyChange(), options.github, options.bundleRoot, options.storage);
@@ -219,6 +221,17 @@ export class CollaborationService {
         if (this.supportsGitBundle(envelope.fromDeviceId)) bundles.accept(envelope);
       });
     }
+  }
+
+  dispatchOrigin(): string {
+    const { account, deviceId, connected } = this.status;
+    if (!connected || !account?.hubUrl || !account.ownerId || !deviceId) throw new Error('请先连接协作账号。');
+    return createHash('sha256').update(JSON.stringify([account.hubUrl, account.ownerId, deviceId])).digest('hex');
+  }
+
+  ownsDispatch(task: HubEntity): boolean {
+    if (!this.options.ownsDispatch || task.transport !== 'peer') return true;
+    return !!this.status.connected && this.options.ownsDispatch(task, this.dispatchOrigin());
   }
 
   getStatus(): CollaborationStatus {
@@ -352,6 +365,9 @@ export class CollaborationService {
   findLocalDispatch(memberId: string, target: string) {
     const saved = this.state.dispatchOwner(memberId, target);
     if (!this.key || !this.connection || (saved && saved.key !== this.key)) return null;
+    const local = this.state.device(this.key);
+    if (!local?.deviceId || (this.status && local.deviceId !== this.status.deviceId)) return null;
+    if (!saved && (!local.peerControl || Object.values(local.peerControl.tasks).some(task => task.requestId === memberId))) return null;
     return saved?.id;
   }
 
@@ -500,6 +516,11 @@ export class CollaborationService {
     };
     return {
       key, deviceId: status.deviceId, generation,
+      canForgetTask: async task => {
+        if (!this.options.canForgetTask) return true;
+        if (this.key !== key || !this.status.connected || task.sourceDeviceId !== this.status.deviceId) return false;
+        return this.options.canForgetTask(task, this.dispatchOrigin());
+      },
       accountScope: createHash('sha256').update(JSON.stringify([account.hubUrl, account.ownerId])).digest('hex'),
       acceptsPeer: id => this.key === key && this.projected?.entities.device.some(row =>
         row.id === id && row.peerControl === true && !row.revoked) === true,
@@ -734,6 +755,7 @@ export class CollaborationService {
   }
 
   async signIn(hubUrl: string, login: string, password: string): Promise<CollaborationStatus> {
+    await this.loaded;
     const url = normalizeHubUrl(hubUrl, this.options.allowLoopback);
     const value = await hubRequest(url, '/v2/auth/login', this.fetcher, { body: { login, password } }) as {
       owner_id?: unknown; control_token?: unknown;
@@ -749,6 +771,7 @@ export class CollaborationService {
     status?: CollaborationStatus;
     connectionError?: string;
   }> {
+    await this.loaded;
     const url = normalizeHubUrl(hubUrl, this.options.allowLoopback);
     if (!/^[a-zA-Z0-9_.-]{3,80}$/.test(login) || Array.from(password).length < 12 || Array.from(password).length > 128) {
       throw new Error('账号须为 3–80 个字母、数字或 -_.，密码须为 12–128 个字符。');
@@ -937,7 +960,6 @@ export class CollaborationService {
       return this.getStatus();
     }
     signal.throwIfAborted();
-    await this.configuration.ensureAcceptingAutoPrepare(key);
     signal.throwIfAborted();
     const connection: HubConnection = new HubConnection({
       url: account.hubUrl, token, deviceId: device.deviceId, fetch: this.fetcher,

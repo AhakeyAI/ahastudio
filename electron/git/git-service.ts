@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { localTools } from '../local-tools/service.js';
+import { gitChanged, gitError, reserveSetup, withGitLocks } from './git-lock.js';
+import { worktreeSetup } from './worktree-setup.js';
 import { lstat, mkdir, readlink, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
@@ -8,6 +12,7 @@ import {
   validateGitRefName,
   validateLocalDirectoryPath,
   validateRepoRelativePath,
+  WORKTREE_ADD,
 } from './git-exec.js';
 import {
   type GitStatusFileEntry,
@@ -16,6 +21,7 @@ import {
   parseWorktreeListPorcelain,
 } from './porcelain-parser.js';
 
+const EMPTY_STAGE = createHash('sha256').update('').digest('hex');
 const MAX_DIFF_BYTES = 512 * 1024;
 const MAX_SYMLINK_HOPS = 16;
 const PATHSPEC_CHUNK_SIZE = 100;
@@ -32,6 +38,10 @@ export interface GitInspectResult {
 }
 
 export interface GitStatusResult {
+  identity?: string;
+  stagedHash?: string;
+  commonDir?: string;
+  upstreamGone?: boolean;
   ok: true;
   isGitRepo: boolean;
   rootPath: string | null;
@@ -74,7 +84,50 @@ export interface GitWorktreeListResult {
   worktrees: GitWorktreeEntry[];
 }
 
+export function gitIdentity(repo: GitInspectResult) {
+  return createHash('sha256').update(JSON.stringify([repo.rootPath, repo.commonDir, repo.gitDir, repo.branch, repo.head])).digest('hex');
+}
+
+export async function stagedHash(cwd: string) {
+  const diff = await runGitCommand(['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '-z'], { cwd, readOnly: true });
+  if (diff.exitCode !== 0 || diff.truncated) throw new Error('暂存区过大或无法读取');
+  return createHash('sha256').update(diff.stdout).digest('hex');
+}
+
+type BoundRepo = GitInspectResult & { rootPath: string; commonDir: string };
+type WriteInput = { cwd: string; identity?: string; stagedHash?: string; worktreePath?: string };
+
+export async function gitWrite<T extends { ok: boolean; error?: string }>(
+  input: WriteInput, shared: boolean, action: (repo: BoundRepo) => Promise<T>,
+): Promise<T | GitErrorResult> {
+  try {
+    const first = await inspectGitRepo(input.cwd);
+    if (!first.ok) return first;
+    if (!first.commonDir || !first.rootPath) return gitError('当前目录不是 Git 仓库');
+    const identity = input.identity ?? gitIdentity(first);
+    const paths = [first.rootPath];
+    if (input.worktreePath) {
+      const path = validateLocalDirectoryPath(input.worktreePath);
+      if (!path) return gitError('无效的工作树路径');
+      paths.push(path);
+    }
+    return await withGitLocks(shared ? first.commonDir : null, paths, async () => {
+      const now = await inspectGitRepo(input.cwd);
+      if (!now.ok || !now.commonDir || !now.rootPath || gitIdentity(now) !== identity) return gitError('仓库或分支已变化，请刷新');
+      if (input.stagedHash && await stagedHash(now.rootPath) !== input.stagedHash) return gitError('暂存区已变化，请重新检查');
+      try {
+        const result = await action({ ...now, rootPath: now.rootPath, commonDir: now.commonDir });
+        return result.ok ? result : { ...result, ...gitError(result.error) };
+      } finally {
+        gitChanged(now.rootPath, now.commonDir);
+      }
+    });
+  } catch (error) { return gitError(error); }
+}
+
 export interface GitErrorResult {
+  setupFailed?: true;
+  code?: string;
   ok: false;
   error: string;
 }
@@ -208,6 +261,10 @@ export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | Gi
     return { ok: false, error: '工作目录不是文件夹' };
   }
 
+  // Only report a missing runtime after validating the actual directory and symlinks.
+  const git = localTools.get('git', { fresh: true });
+  if (!git.path) return { ok: false, code: 'git-unavailable', error: git.problemText ?? 'Git 不可用' };
+
   let revRes = await runGitCommand(
     ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir'],
     { cwd: validCwd, readOnly: true },
@@ -255,7 +312,7 @@ export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | Gi
   const gitDir = resolve(validCwd, rawGitDir!);
 
   const [headRes, branchRes] = await Promise.all([
-    runGitCommand(['rev-parse', '--short', 'HEAD'], { cwd: rootPath, readOnly: true }),
+    runGitCommand(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: rootPath, readOnly: true }),
     runGitCommand(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: rootPath, readOnly: true }),
   ]);
 
@@ -297,14 +354,20 @@ export async function getGitStatus(cwd: string): Promise<GitStatusResult | GitEr
     { cwd: inspected.rootPath, readOnly: true },
   );
   if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || '读取 Git 状态失败' };
+    return gitError(res.stderr.trim() || '读取 Git 状态失败');
   }
 
+  if (res.truncated) return gitError('Git 状态过大，无法安全展示');
   const parsed = parsePorcelainV1Status(res.stdout);
+  if ((parsed.branch ?? null) !== inspected.branch) return gitError('分支切换中，请刷新');
   return {
     ok: true,
     isGitRepo: true,
     rootPath: inspected.rootPath,
+    identity: gitIdentity(inspected),
+    commonDir: inspected.commonDir ?? undefined,
+    stagedHash: parsed.entries.some(entry => entry.staged) ? await stagedHash(inspected.rootPath) : EMPTY_STAGE,
+    upstreamGone: !!parsed.upstream && res.stdout.split('\0', 1)[0].endsWith(' [gone]'),
     branch: parsed.branch ?? inspected.branch,
     upstream: parsed.upstream,
     ahead: parsed.ahead,
@@ -391,16 +454,15 @@ export async function getGitDiff(opts: {
   };
 }
 
-export async function stageGitPaths(opts: {
+export function stageGitPaths(opts: Parameters<typeof stageGitPathsUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, false, repo => stageGitPathsUnlocked(opts, repo));
+}
+
+async function stageGitPathsUnlocked(opts: {
   cwd: string;
   paths?: string[];
   all?: boolean;
-}): Promise<{ ok: true } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true } | GitErrorResult> {
   const rootPath = inspected.rootPath;
 
   if (opts.all === true) {
@@ -426,16 +488,15 @@ export async function stageGitPaths(opts: {
   return runChunkedGitArgs(['add', '--'], validated, rootPath);
 }
 
-export async function unstageGitPaths(opts: {
+export function unstageGitPaths(opts: Parameters<typeof unstageGitPathsUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, false, repo => unstageGitPathsUnlocked(opts, repo));
+}
+
+async function unstageGitPathsUnlocked(opts: {
   cwd: string;
   paths?: string[];
   all?: boolean;
-}): Promise<{ ok: true } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true } | GitErrorResult> {
   const rootPath = inspected.rootPath;
 
   if (opts.all === true) {
@@ -461,15 +522,14 @@ export async function unstageGitPaths(opts: {
   return runChunkedGitArgs(['reset', '--quiet', '--'], validated, rootPath);
 }
 
-export async function discardGitPaths(opts: {
+export function discardGitPaths(opts: Parameters<typeof discardGitPathsUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, false, repo => discardGitPathsUnlocked(opts, repo));
+}
+
+async function discardGitPathsUnlocked(opts: {
   cwd: string;
   paths: string[];
-}): Promise<{ ok: true; restored: string[]; removed: string[] } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true; restored: string[]; removed: string[] } | GitErrorResult> {
   const rootPath = inspected.rootPath;
 
   if (!opts.paths || opts.paths.length === 0) {
@@ -542,16 +602,15 @@ export async function discardGitPaths(opts: {
   return { ok: true, restored: trackedPaths, removed: untrackedPaths };
 }
 
-export async function commitGitChanges(opts: {
+export function commitGitChanges(opts: Parameters<typeof commitGitChangesUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, true, repo => commitGitChangesUnlocked(opts, repo));
+}
+
+async function commitGitChangesUnlocked(opts: {
   cwd: string;
   message: string;
   amend?: boolean;
-}): Promise<{ ok: true; commitHash: string | null; branch: string | null } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true; commitHash: string | null; branch: string | null } | GitErrorResult> {
   const rootPath = inspected.rootPath;
 
   if (!opts.message.trim()) {
@@ -565,14 +624,19 @@ export async function commitGitChanges(opts: {
 
   const res = await runGitCommand(args, { cwd: rootPath, stdin: opts.message });
   if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || res.stdout.trim() || 'Git 提交失败' };
+    const detail = res.stderr.trim() || res.stdout.trim();
+    return gitError(detail || 'Git 提交失败，请检查提交 Hook');
   }
 
   const [headRes, branchRes] = await Promise.all([
-    runGitCommand(['rev-parse', '--short', 'HEAD'], { cwd: rootPath, readOnly: true }),
+    runGitCommand(['rev-parse', '--verify', 'HEAD^{commit}'], { cwd: rootPath, readOnly: true }),
     runGitCommand(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: rootPath, readOnly: true }),
   ]);
 
+  if (headRes.exitCode !== 0 || (branchRes.stdout.trim() || null) !== inspected.branch ||
+    (!opts.amend && headRes.stdout.trim() === inspected.head)) {
+    return gitError('提交后目标已变化，请刷新确认提交结果');
+  }
   return {
     ok: true,
     commitHash: headRes.exitCode === 0 ? headRes.stdout.trim() || null : null,
@@ -595,7 +659,7 @@ export async function listGitBranches(cwd: string): Promise<GitBranchesResult | 
   const res = await runGitCommand(
     [
       'for-each-ref',
-      '--format=%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(HEAD)%09%(symref)',
+      '--format=%(refname)%09%(refname:short)%09%(objectname)%09%(upstream:short)%09%(HEAD)%09%(symref)',
       'refs/heads',
       'refs/remotes',
     ],
@@ -631,17 +695,16 @@ export async function listGitBranches(cwd: string): Promise<GitBranchesResult | 
   };
 }
 
-export async function checkoutGitBranch(opts: {
+export function checkoutGitBranch(opts: Parameters<typeof checkoutGitBranchUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, true, repo => checkoutGitBranchUnlocked(opts, repo));
+}
+
+async function checkoutGitBranchUnlocked(opts: {
   cwd: string;
   branch: string;
   create?: boolean;
   startPoint?: string;
-}): Promise<{ ok: true } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true } | GitErrorResult> {
 
   const validBranch = validateGitRefName(opts.branch);
   if (!validBranch) {
@@ -661,9 +724,9 @@ export async function checkoutGitBranch(opts: {
     : ['checkout', validBranch, '--'];
 
   const res = await runGitCommand(args, { cwd: inspected.rootPath });
-  if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || res.stdout.trim() || '切换分支失败' };
-  }
+  if (res.exitCode !== 0) return gitError(res.stderr.trim() || '切换分支失败');
+  const current = await inspectGitRepo(inspected.rootPath);
+  if (!current.ok || current.branch !== validBranch) return gitError('切换结果未知，请刷新核对');
   return { ok: true };
 }
 
@@ -691,7 +754,7 @@ export async function listGitWorktrees(cwd: string): Promise<GitWorktreeListResu
       });
     }
   }
-  if (res.exitCode !== 0) {
+  if (res.truncated || res.exitCode !== 0) {
     return { ok: false, error: res.stderr.trim() || '获取 Worktree 列表失败' };
   }
 
@@ -707,19 +770,38 @@ export async function listGitWorktrees(cwd: string): Promise<GitWorktreeListResu
   };
 }
 
-export async function addGitWorktree(opts: {
+export async function addGitWorktree(opts: Parameters<typeof addWorktreeUnlocked>[0] & WriteInput) {
+  let release: (() => void) | undefined;
+  let common = '';
+  const created = await gitWrite(opts, true, async repo => {
+    const result = await addWorktreeUnlocked(opts, repo);
+    if (result.ok && worktreeSetup) {
+      common = repo.commonDir;
+      release = await reserveSetup(result.path);
+    }
+    return result;
+  });
+  if (!created.ok || !release) return created;
+  try {
+    await worktreeSetup?.prepare(common, created.path);
+    return created;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : '初始化失败';
+    return { ...gitError(`工作树已保留在 ${created.path}，${reason}。请在工作树面板查看。`), setupFailed: true as const };
+  } finally {
+    release();
+    gitChanged(created.path, common);
+  }
+}
+
+async function addWorktreeUnlocked(opts: {
   cwd: string;
   worktreePath: string;
   branch?: string;
   newBranch?: string;
   startPoint?: string;
   detach?: boolean;
-}): Promise<{ ok: true; path: string } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true; path: string } | GitErrorResult> {
 
   const validWorktreePath = validateLocalDirectoryPath(opts.worktreePath);
   if (!validWorktreePath) {
@@ -759,7 +841,7 @@ export async function addGitWorktree(opts: {
     };
   }
 
-  const args = ['worktree', 'add'];
+  const args: string[] = [...WORKTREE_ADD];
   if (opts.detach) {
     args.push('--detach');
   }
@@ -791,17 +873,16 @@ export async function addGitWorktree(opts: {
   return { ok: true, path: validWorktreePath };
 }
 
-export async function removeGitWorktree(opts: {
+export function removeGitWorktree(opts: Parameters<typeof removeGitWorktreeUnlocked>[0] & WriteInput) {
+  return gitWrite(opts, true, repo => removeGitWorktreeUnlocked(opts, repo));
+}
+
+async function removeGitWorktreeUnlocked(opts: {
   beforeRemove?: (matched: GitWorktreeEntry) => void;
   cwd: string;
   worktreePath: string;
   force?: boolean;
-}): Promise<{ ok: true; path: string } | GitErrorResult> {
-  const inspected = await inspectGitRepo(opts.cwd);
-  if (!inspected.ok) return inspected;
-  if (!inspected.isGitRepo || !inspected.rootPath) {
-    return { ok: false, error: '当前目录不是 Git 仓库' };
-  }
+}, inspected: BoundRepo): Promise<{ ok: true; path: string } | GitErrorResult> {
 
   const validWorktreePath = validateLocalDirectoryPath(opts.worktreePath);
   if (!validWorktreePath) {

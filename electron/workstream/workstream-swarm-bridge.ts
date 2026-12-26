@@ -2,13 +2,17 @@ import type { WorkerTimelineChange } from '../orchestration/worker-timeline.js';
 import { coordinatorWakeEvents } from '../swarm/swarm-coordinator.js';
 import { dispatchSwarmTool } from '../swarm/swarm-http.js';
 import type { SwarmService, SwarmServiceDeps } from '../swarm/swarm-service.js';
-import type { SwarmCaller, SwarmMember, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
+import type { SwarmCaller, SwarmPost, SwarmSession } from '../swarm/swarm-types.js';
 import { assertWorkstreamCallWritable, type WorkstreamCaller } from './workstream-permissions.js';
 import { buildWorkstreamSwarmInstructions } from './workstream-swarm-instructions.js';
+import { workstreamDeliveryTarget } from './workstream-git-delivery.js';
+import { gitScopeKey, type GitDeliveryIssueSink } from '../agent-runtime/git-delivery-tools.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
-import { WorkstreamError, type WorkstreamAgent, type WorkstreamAgentStatus, type WorkstreamTask } from './workstream-types.js';
+import { WorkstreamError, type WorkstreamTask } from './workstream-types.js';
+import { assertTaskUnblocked } from './workstream-task-deps.js';
 import type { SystemWakeQueue } from '../agent-runtime/wake-queue.js';
+import type { GitDeliveryApprovals } from '../agent-runtime/git-delivery-approvals.js';
 
 /**
  * Who started the running turn of a conversation and when (`AgentSessionManager.activeTurnOrigin`).
@@ -35,15 +39,19 @@ export interface WorkstreamSwarmBridgeHost {
   orchestratorSessionId: (workstreamId: string) => string;
   /** Re-points the Orchestrator's existing credential at `swarmId` in memory (no restart, same token). */
   bindOrchestratorSwarm: (workstreamId: string, swarmId: string) => void;
-  /** The coordinator rule for members' `Findings:` lines; '' while active distillation is off. */
-  brainFindings?: () => string;
+  /** The Workstream's Git issue view; nested Swarms report their delivery problems into it. */
+  gitIssueSink?: (workstreamId: string) => GitDeliveryIssueSink;
+  /** The Workstream approval queue; nested Swarm members ask the same person queue under the Workstream's scope. */
+  gitApprovals?: () => GitDeliveryApprovals;
 }
 
-type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn'>;
+type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
 
-/** Swarm kernel steps that move member work onto an integration branch; D7 leaves them to the person. */
+/** Retired v1 Swarm actions that moved work onto an integration branch (replaced by D7.1 `GitMerge`). */
 const HOST_OWNED_SWARM_ACTIONS: ReadonlySet<string> = new Set(['sync', 'land']);
 const CLOSED_TASK: ReadonlySet<WorkstreamTask['status']> = new Set(['done', 'canceled']);
+/** Done, canceled or deleted: nothing more will be delivered for this task. */
+const taskEnded = (task: Pick<WorkstreamTask, 'status' | 'deletedAt'>): boolean => CLOSED_TASK.has(task.status) || Boolean(task.deletedAt);
 const MAX_SUMMARY = 8_000;
 
 function str(value: unknown): string | undefined {
@@ -55,21 +63,19 @@ function clip(text: string, max = MAX_SUMMARY): string {
 }
 
 /**
- * Zero-intrusion bridge from Workstreams to the Swarm sub-engine (§5.3.2): `electron/swarm/` never
+ * Zero-intrusion bridge from Workstreams to the Swarm sub-engine: `electron/swarm/` never
  * learns about Workstream tasks. The bridge subscribes to the existing `onChanged` / `onMemberTimeline`
  * hooks (handed to `SwarmService` at construction through `swarmHooks`) and:
- * - projects every Swarm post once into the Workstream board (`swarm-post`, keyed by `swarmSeq`);
- * - mirrors members as `swarm-member` WorkstreamAgents;
- * - writes the landing gate back to the linked task (`awaiting_confirmation` → `in_review`, `published` → `done`);
+ * - leaves member and post persistence to RuntimeSwarms;
  * - routes `@coordinator` posts into the shared system wake queue (P1) under the Workstream's key,
  *   so no plain-conversation coordinator wake competes for the same Orchestrator conversation.
  */
 export class WorkstreamSwarmBridge {
   private service: SwarmService | null = null;
-  private readonly projectedSeq = new Map<string, number>();
   private readonly syncing = new Set<string>();
   private readonly dirty = new Set<string>();
   private readonly scheduled = new Set<string>();
+  private readonly closing = new Set<string>();
   /** One StartTaskSwarm at a time per task (and per Workstream for task-less starts), so racing calls never create two Swarms. */
   private readonly starting = new Map<string, Promise<unknown>>();
   private closed = false;
@@ -100,6 +106,18 @@ export class WorkstreamSwarmBridge {
         if (turn) return { origin: turn.origin, startedAt: turnStartedMs(turn), prompt: turn.prompt ?? '' };
         return downstream.coordinatorTurn?.(sessionId) ?? null;
       },
+      // A nested Swarm's members commit and push under their Workstream's person settings (legacy: keep-changes).
+      gitOwnerSettings: (swarmId) => {
+        const owner = this.workstreamForSwarm(swarmId);
+        const ws = owner ? this.host.store.getWorkstream(owner) : undefined;
+        if (!ws) return downstream.gitOwnerSettings?.(swarmId) ?? null;
+        return {
+          config: ws.gitDeliveryConfig ?? null, goal: ws.gitDeliveryGoal ?? null, deliveryTarget: workstreamDeliveryTarget(ws, ws.primaryRepoId),
+          scopeKey: gitScopeKey('workstream', ws.id),
+          ...(this.host.gitIssueSink ? { issues: this.host.gitIssueSink(ws.id) } : {}),
+          ...(this.host.gitApprovals ? { approvals: this.host.gitApprovals() } : {}),
+        };
+      },
     };
   }
 
@@ -107,7 +125,36 @@ export class WorkstreamSwarmBridge {
   attach(service: SwarmService): void {
     this.service = service;
     for (const ws of this.host.store.listWorkstreams()) {
+      if (!ws.swarmSessionIds.length || this.host.store.isWorkstreamReadOnly(ws.id)) continue;
+      // Reconcile tasks closed or deleted by an older build before restoring the coordinator binding.
+      const closedNow: string[] = [];
+      for (const task of this.host.tasks.listTasks(ws.id, { includeDeleted: true })) {
+        const session = task.swarmSessionId && taskEnded(task) ? service.store.getSession(task.swarmSessionId) : undefined;
+        if (!session || session.phase === 'completed') continue;
+        this.taskChanged(task);
+        if (service.store.getSession(session.id)?.phase === 'completed') closedNow.push(`${session.title}（${task.id}）`);
+      }
+      if (closedNow.length) {
+        try {
+          this.host.store.appendBoardEvent(ws.id, {
+            kind: 'agent-outcome', from: 'host',
+            summary: `启动时关闭了 ${closedNow.length} 个任务已结束的嵌套 Swarm：${clip(closedNow.join('、'), 1_500)}。成员已停止，工作树都保留。`,
+          });
+        } catch (error) {
+          console.warn('[workstream] could not record the Swarms closed at startup:', error);
+        }
+      }
       for (const swarmId of ws.swarmSessionIds) this.sync(swarmId);
+    }
+  }
+
+  taskChanged(task: WorkstreamTask): void {
+    const id = task.swarmSessionId;
+    if (!id || !this.service || this.workstreamForSwarm(id) !== task.workstreamId) return;
+    if (!taskEnded(task)) this.closing.delete(id);
+    else {
+      this.closing.add(id);
+      this.sync(id);
     }
   }
 
@@ -122,10 +169,6 @@ export class WorkstreamSwarmBridge {
 
   workstreamForSwarm(swarmId: string): string | null {
     return this.host.store.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(swarmId))?.id ?? null;
-  }
-
-  private taskForSwarm(workstreamId: string, swarmId: string): WorkstreamTask | null {
-    return this.host.tasks.listTasks(workstreamId).find((t) => t.swarmSessionId === swarmId) ?? null;
   }
 
   // Projection -----------------------------------------------------------------------------------
@@ -154,6 +197,7 @@ export class WorkstreamSwarmBridge {
         this.dirty.delete(swarmId);
         const session = this.service.store.getSession(swarmId);
         if (!session) return;
+        if (this.closing.has(swarmId) && this.service.tryComplete(swarmId)) this.closing.delete(swarmId);
         this.step(() => this.routeCoordinatorPosts(workstreamId, session));
       } while (this.dirty.has(swarmId) && !this.closed);
     } finally {
@@ -235,7 +279,7 @@ export class WorkstreamSwarmBridge {
     if (!explicit && !workstream.autonomy.autoTeamForComplexTasks) {
       throw new WorkstreamError(
         'operation_rejected',
-        '这个 Workstream 关闭了「复杂任务自动组队」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。',
+        '这个 Workstream 关闭了「Workstream 自动组 Swarm」：只有人用 /swarm 或 /teamwork 明确要求时才能拉起嵌套 Swarm。请改为 SpawnAgent 委派，或先问人。',
         { reason: 'auto_team_disabled' },
       );
     }
@@ -251,15 +295,28 @@ export class WorkstreamSwarmBridge {
       this.sync(existing.id);
       return this.startResult(existing, task, true);
     }
+    if (task) assertTaskUnblocked(task, (id) => this.host.tasks.readTask(workstreamId, id), '拉起 Swarm');
     const repoId = str(args.repoId) ?? task?.repoId ?? workstream.primaryRepoId;
     const repo = workstream.repos.find((r) => r.repoId === repoId);
     if (!repo) throw new WorkstreamError('invalid_argument', repoId ? `仓库未绑定：${repoId}` : '嵌套 Swarm 需要绑定仓库（repoId）。');
     const title = str(args.title) ?? task?.title ?? objective.slice(0, 80);
 
-    const session = await service.createSwarm({
+    const session = await service.prepareSwarm({
       title, objective, repoPath: repo.rootPath, targetBranch: str(args.targetBranch) ?? repo.defaultBranch, mode,
       coordinatorSessionId: sessionId, memberCeiling: structuredClone(workstream.autonomy.memberCeiling),
     });
+    // Git inspection yielded. Revalidate the owner, task and policy before staging a single transaction.
+    const latest = this.host.store.getWorkstream(workstreamId);
+    if (!latest || latest.status === 'archived' || (!explicit && !latest.autonomy.autoTeamForComplexTasks) ||
+        !latest.repos.some(r => r.repoId === repo.repoId && r.rootPath === repo.rootPath)) {
+      throw new WorkstreamError('operation_rejected', '工作流状态已变化，请重新发起组队。');
+    }
+    if (task) {
+      task = this.host.tasks.readTask(workstreamId, task.id);
+      if (!task || CLOSED_TASK.has(task.status)) throw new WorkstreamError('operation_rejected', '任务已关闭。');
+    }
+    session.memberCeiling = structuredClone(latest.autonomy.memberCeiling);
+    service.store.insertSession(session, workstreamId);
     this.host.store.linkSwarmSession(workstreamId, session.id);
     const link = { kind: 'swarm' as const, swarmSessionId: session.id, label: session.title };
     task = task
@@ -279,6 +336,7 @@ export class WorkstreamSwarmBridge {
       summary: `${task.id} 升级为嵌套 Swarm ${session.id}（${mode}）${reason ? `：${clip(reason, 400)}` : ''}`,
       refs: [{ type: 'task', value: task.id }],
     });
+    await this.host.store.flushWorkstreamDurable(workstreamId);
     this.host.bindOrchestratorSwarm(workstreamId, session.id);
     this.sync(session.id);
     return this.startResult(session, task, false);
@@ -286,18 +344,40 @@ export class WorkstreamSwarmBridge {
 
   private startResult(session: SwarmSession, task: WorkstreamTask, reused: boolean): Record<string, unknown> {
     const service = this.requireService();
+    const others = this.activeSwarms(task.workstreamId, session.coordinatorSessionId ?? null).filter((id) => id !== session.id);
     return {
       swarmId: session.id, taskId: task.id, mode: session.mode, phase: session.phase, reused,
-      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis(), this.host.brainFindings?.()),
+      ...(others.length ? { note: `你同时还在协调 ${others.join('、')}：调用 swarm / post_message / read_board / board_wait 时用 swarmId 指明团队。` } : {}),
+      instructions: buildWorkstreamSwarmInstructions(session, task, service.availableClis(), '', service.memberModelGuidance(session.id)),
     };
   }
 
   // Swarm primitives -------------------------------------------------------------------------------
 
+  /** Unfinished nested Swarms of the Workstream that `sessionId` coordinates. */
+  private activeSwarms(workstreamId: string, sessionId: string | null): string[] {
+    const service = this.service;
+    const workstream = this.host.store.getWorkstream(workstreamId);
+    if (!service || !workstream) return [];
+    return workstream.swarmSessionIds.filter((id) => {
+      const session = service.store.getSession(id);
+      return Boolean(session && session.phase !== 'completed' && (!sessionId || session.coordinatorSessionId === sessionId));
+    });
+  }
+
   private swarmCallerFor(caller: WorkstreamCaller, args: Record<string, unknown>): SwarmCaller {
     const service = this.requireService();
     if (caller.role === 'orchestrator' || caller.role === 'user') {
-      const swarmId = caller.swarmId ?? (caller.role === 'user' ? str(args.swarmId) ?? null : null);
+      const explicit = str(args.swarmId) ?? null;
+      if (caller.role === 'orchestrator' && !explicit) {
+        // Several teams at once: never route a call to whichever was started last.
+        const active = this.activeSwarms(caller.workstreamId, caller.sessionId ?? null);
+        if (active.length > 1) {
+          const list = active.map((id) => `${id}（${service.store.getSession(id)?.title ?? ''}）`).join('、');
+          throw new WorkstreamError('operation_rejected', `你同时协调着 ${active.length} 个嵌套 Swarm，请用 swarmId 指明是哪一个：${list}。`, { reason: 'swarm_ambiguous', candidates: active });
+        }
+      }
+      const swarmId = explicit ?? caller.swarmId ?? null;
       if (!swarmId) throw new WorkstreamError('operation_rejected', '还没有挂载嵌套 Swarm：先调用 StartTaskSwarm。', { reason: 'no_swarm' });
       if (this.workstreamForSwarm(swarmId) !== caller.workstreamId) throw new WorkstreamError('permission_denied', `Swarm ${swarmId} 不属于这个 Workstream。`, { reason: 'permission_denied' });
       return caller.role === 'orchestrator'
@@ -322,7 +402,7 @@ export class WorkstreamSwarmBridge {
     assertWorkstreamCallWritable(readOnly, tool, args);
     const blocked = str(args.action);
     if (tool === 'swarm' && blocked && HOST_OWNED_SWARM_ACTIONS.has(blocked)) {
-      throw new WorkstreamError('operation_rejected', `Workstream 不提供 swarm(action="${blocked}")：成员的改动留在各自的隔离工作树里，由人在右侧面板的「变更 / 工作树」里审阅、提交和合并，主机不会替你合入或发布。`, { reason: 'host_owned_step' });
+      throw new WorkstreamError('operation_rejected', `Workstream 不提供 swarm(action="${blocked}")：成员在自己的工作树里提交（GitCommit），整合只通过 GitMergePreview / GitMerge 在独立的整合工作树里进行，并受人设置的交付上限约束；主机不会自动合入或发布。`, { reason: 'host_owned_step' });
     }
     const service = this.requireService();
     const swarmCaller = this.swarmCallerFor(caller, args);

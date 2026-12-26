@@ -1,6 +1,6 @@
 // Phase 1 launch flow (transpiled from src/lib directly): the launcher catalog cache and launch
 // preferences, driver-legal starting tiers, sidebar project order and internal Orchestrator folders,
-// workspace shortcut routing, spacebar mute gating, the new-conversation dialog model and tab dots.
+// workspace shortcut routing, spacebar mute gating, the new-conversation and Workstream template models and tab dots.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,8 @@ const dirs = await import(emit('project-directories'));
 const keys = await import(emit('workspace-shortcuts'));
 const space = await import(emit('spacebar-mute'));
 const ncm = await import(emit('new-conversation-model'));
+const templates = await import(emit('workstream-templates'));
+const setupModel = await import(emit('new-workstream-setup'));
 const tabStatus = await import(emit('session-tab-status'));
 
 const cli = (id, label = id) => ({ id, label, command: id, binaryPath: `C:/bin/${id}.exe` });
@@ -96,8 +98,85 @@ test('agents: one row per agent, orchestrator mode lists only drivers allowed to
   assert.deepEqual(catalogMod.filterLauncherAgents(session, 'AID').map((a) => a.id), ['aider']);
 });
 
+const use = (ok, reason = null) => ({ ok, reason });
+const tool = (id, { path = `C:/bin/${id}.exe`, source = 'auto', terminal = use(true), desktop = use(true), orchestration = use(true), problemText = null } = {}) => ({
+  id, kind: 'cli', label: id, command: id, path, source, chosenPath: source === 'chosen' ? `D:/mine/${id}.exe` : null, foundBy: path ? 'path' : null,
+  launch: path ? { file: path, args: [] } : null, problem: problemText ? 'x' : null, problemText, checkedAt: 0,
+  uses: { terminal, desktop, orchestration },
+});
+
+test('agents: host tool status decides each surface and explains why a row cannot launch', () => {
+  const drivers = [
+    driver('codex', true, ['workspace-write', 'read-only', 'full-auto']),
+    driver('claude', true, ['workspace-write', 'read-only', 'full-auto']),
+  ];
+  const tools = [
+    tool('codex', { path: 'D:/mine/codex.cmd', source: 'chosen', orchestration: use(false, '协作服务没有启动，请重启 AhaStudio 后再试。') }),
+    tool('claude', {
+      path: null, source: 'chosen', problemText: '你选择的程序已不存在',
+      terminal: use(false, '你选择的程序已不存在'), desktop: use(false, '你选择的程序已不存在'), orchestration: use(false, '你选择的程序已不存在'),
+    }),
+    tool('gemini', { path: null, source: 'chosen', terminal: use(false, '你选择的程序已不存在：gemini'), desktop: use(false, 'x'), orchestration: use(false, 'x') }),
+    tool('kimi', { path: null, terminal: use(false, '没有找到 kimi'), desktop: use(false, 'x'), orchestration: use(false, 'x') }),
+  ];
+  // listClis only reports CLIs that were found; claude's chosen program is gone.
+  const state = { clis: [cli('codex')], drivers, tools };
+
+  const orch = catalogMod.launcherAgents(state, 'orchestrator');
+  const codex = orch.find((a) => a.id === 'codex');
+  assert.equal(codex.binaryPath, 'D:/mine/codex.cmd', 'the path comes from the tool status, the same one the process uses');
+  assert.equal(codex.desktop, true);
+  assert.equal(catalogMod.canLaunchAgent(codex, 'orchestrator'), false, 'no control plane, no Orchestrator');
+  assert.match(catalogMod.launchUnavailableReason(codex, 'orchestrator'), /协作服务没有启动/);
+  assert.equal(catalogMod.canLaunchAgent(codex, 'session'), true);
+  assert.equal(catalogMod.launchUnavailableReason(codex, 'session'), null);
+
+  const session = catalogMod.launcherAgents(state, 'session');
+  const claude = session.find((a) => a.id === 'claude');
+  assert.deepEqual([claude.installed, claude.desktop, claude.terminal], [false, false, false], 'a missing choice never falls back');
+  assert.equal(catalogMod.launchUnavailableReason(claude, 'session'), '你选择的程序已不存在');
+  assert.equal(catalogMod.launchUnavailableReason(claude, 'session', true), '你选择的程序已不存在');
+  const gemini = session.find((a) => a.id === 'gemini');
+  assert.ok(gemini, 'a terminal-only CLI whose chosen program vanished stays visible');
+  assert.equal(catalogMod.launchUnavailableReason(gemini, 'session'), '你选择的程序已不存在：gemini');
+  assert.equal(session.some((a) => a.id === 'kimi'), false, 'never-installed terminal-only CLIs stay hidden');
+  assert.equal(catalogMod.resolveDefaultAgent('claude', session, 'session'), 'codex');
+});
+
+test('catalog: tool changes from the host update the menu and rescan, including mid-scan', async () => {
+  let listCalls = 0;
+  let release;
+  let onChange;
+  const api = {
+    listClis: async () => {
+      listCalls += 1;
+      if (listCalls === 1) await new Promise((resolve) => { release = resolve; });
+      return { ok: true, clis: [cli('codex')] };
+    },
+    listShells: async () => ({ ok: true, shells: [], defaultCwd: 'C:/' }),
+    tools: async () => ({ ok: true, tools: [tool('codex')] }),
+  };
+  const catalog = catalogMod.createLauncherCatalog({
+    api: () => api,
+    watch: (fn) => { onChange = fn; return () => {}; },
+  });
+  const first = catalog.ready();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof onChange, 'function', 'the catalog subscribes on its first scan');
+  onChange([tool('codex', { path: 'D:/mine/codex.exe', source: 'chosen' })]);
+  assert.equal(catalog.getSnapshot().tools[0].path, 'D:/mine/codex.exe', 'pushed tools apply at once');
+  release();
+  await first;
+  for (let i = 0; i < 5 && listCalls < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 2, 'a change during a scan triggers one more scan afterwards');
+  await catalog.ready();
+  onChange([tool('codex')]);
+  for (let i = 0; i < 5 && listCalls < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 3);
+});
 test('policy: a new conversation always starts in a tier the driver enforces', () => {
-  assert.equal(catalogMod.resolveLaunchPolicy('pi', null, 'workspace-write'), 'read-only', 'Pi has no workspace-write');
+  assert.equal(catalogMod.resolveLaunchPolicy('pi', null, 'workspace-write'), 'workspace-write');
+  assert.equal(catalogMod.resolveLaunchPolicy('pi', caps(['read-only', 'full-auto']), 'workspace-write'), 'read-only', 'host capabilities without workspace-write clamp to read-only');
   assert.equal(catalogMod.resolveLaunchPolicy('pi', caps(['read-only', 'full-auto']), 'full-auto'), 'full-auto');
   assert.equal(catalogMod.resolveLaunchPolicy('grok', null, 'read-only'), 'workspace-write');
   assert.equal(catalogMod.resolveLaunchPolicy('codex', undefined), 'workspace-write');
@@ -105,10 +184,28 @@ test('policy: a new conversation always starts in a tier the driver enforces', (
 });
 
 test('prefs: parse defensively, persist updates, fall back when the saved default cannot launch', () => {
-  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), { defaultOrchestratorCli: null, defaultSessionCli: null, defaultSessionSurface: 'desktop' });
+  assert.deepEqual(catalogMod.parseLauncherPrefs('{bad'), {
+    defaultOrchestratorCli: null,
+    defaultSessionCli: null,
+    defaultSessionSurface: 'desktop',
+    disabledClis: [],
+    defaultSurfaces: {},
+  });
   assert.deepEqual(
-    catalogMod.parseLauncherPrefs(JSON.stringify({ defaultOrchestratorCli: 'claude', defaultSessionCli: '../evil', defaultSessionSurface: 'terminal' })),
-    { defaultOrchestratorCli: 'claude', defaultSessionCli: null, defaultSessionSurface: 'terminal' },
+    catalogMod.parseLauncherPrefs(JSON.stringify({
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: '../evil',
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok', '../bad', 'grok'],
+      defaultSurfaces: { codex: 'terminal', '../evil': 'desktop', claude: 'invalid' },
+    })),
+    {
+      defaultOrchestratorCli: 'claude',
+      defaultSessionCli: null,
+      defaultSessionSurface: 'terminal',
+      disabledClis: ['grok'],
+      defaultSurfaces: { codex: 'terminal' },
+    },
   );
   const data = new Map();
   const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
@@ -156,6 +253,8 @@ test('shortcuts: global keys work on every tab kind; pane keys need a terminal; 
 
   const cs = { ctrlKey: true, shiftKey: true };
   assert.equal(keys.resolveWorkspaceShortcut(ev('G', cs), ctx()), 'toggle-right-panel');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('A', cs), ctx({ activeKind: 'terminal', inTerminal: true })), 'toggle-activity');
+  assert.equal(keys.resolveWorkspaceShortcut(ev('a', { ctrlKey: true }), ctx()), null, 'plain Ctrl+A stays select-all');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageDown', cs), ctx({ activeKind: 'session' })), 'next-tab');
   assert.equal(keys.resolveWorkspaceShortcut(ev('PageUp', cs), ctx({ activeKind: 'none' })), null);
   assert.equal(keys.resolveWorkspaceShortcut(ev('W', cs), ctx({ activeKind: 'session' })), 'close-tab');
@@ -178,7 +277,7 @@ test('spacebar mute: only with the microphone on and never where space already a
   assert.equal(space.shouldHandleSpacebar(ev('a'), true, null), false);
 });
 
-test('new conversation: repo conflicts skip the default Workstream; title falls back to the primary repo', () => {
+test('new Workstream: repo conflicts skip the default Workstream', () => {
   const ws = (id, title, repos, extra = {}) => ({ id, title, isDefault: false, status: 'active', repos: repos.map((rootPath) => ({ rootPath })), ...extra });
   const all = [
     ws('def', '未分类', ['D:/app'], { isDefault: true }),
@@ -186,18 +285,74 @@ test('new conversation: repo conflicts skip the default Workstream; title falls 
     ws('w2', '旧项目', ['D:/app'], { status: 'archived' }),
   ];
   assert.deepEqual(ncm.repoConflicts(['D:/app', 'd:\\docs'], all).map((c) => [c.path, c.workstream.id]), [['d:\\docs', 'w1']]);
-  assert.equal(ncm.workstreamTitle('  ', ['D:/work/site/']), 'site');
-  assert.equal(ncm.workstreamTitle(' 重写 ', ['D:/site']), '重写');
-  assert.equal(ncm.workstreamTitle('', []), '');
   assert.deepEqual(ncm.uniqueFolders(['D:/a'], ['d:\\a', 'D:/b'], ['', 'D:/B']), ['D:/a', 'D:/b']);
-  assert.deepEqual(ncm.filterFolders(['D:/alpha', 'D:/beta'], 'ALP'), ['D:/alpha']);
-
-  assert.equal(ncm.resolveSessionSurface({ desktop: false, terminal: true }, 'desktop'), 'terminal');
-  assert.equal(ncm.resolveSessionSurface({ desktop: true, terminal: false }, 'terminal'), 'desktop');
-  assert.equal(ncm.resolveSessionSurface({ desktop: true, terminal: true }, 'terminal'), 'terminal');
-  assert.equal(ncm.resolveSessionSurface(null, 'shell'), 'shell');
-
   assert.deepEqual(ncm.quickJumpWorkstreams(all).map((w) => w.id), ['w1', 'def']);
+});
+
+test('new conversation: returns to an empty conversation of the same folder and agent, never to a used one', () => {
+  const session = (id, extra = {}) => ({ id, title: '', cwd: 'D:/app', provider: 'codex', status: 'idle', queued: [], ...extra });
+  const win = (id) => ({ id: `w-${id}`, type: 'agent-session', workerId: id });
+  const pick = (list, opts = {}) => ncm.reusableEmptyTab(list.map((s) => win(s.id)), list, { cwd: 'd:\\app', provider: 'codex', hasDraft: () => false, ...opts })?.id ?? null;
+  assert.equal(pick([session('a')]), 'w-a');
+  assert.equal(pick([session('a', { status: 'starting' })]), 'w-a');
+  for (const used of [
+    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' },
+    { handoff: { ptyId: 'p', at: 1 } }, { sessionRole: 'orchestrator' }, { cwd: 'D:/other' }, { provider: 'claude' },
+  ]) assert.equal(pick([session('a', used)]), null, JSON.stringify(used));
+  assert.equal(pick([session('a')], { hasDraft: () => true }), null);
+  assert.equal(pick([session('a')], { cwd: undefined }), null);
+  assert.equal(ncm.reusableEmptyTab([], [session('a')], { cwd: 'D:/app', provider: 'codex', hasDraft: () => false }), null, 'a closed tab is not reused');
+});
+
+test('Workstream templates: every role offers five, playbooks are complete and fit the setup-notes budget', () => {
+  const all = templates.WORKSTREAM_CATEGORIES.flatMap((category) => {
+    assert.equal(category.templates.length, 5, category.id);
+    assert.equal(category.templates.at(-1).title, '自定义');
+    return category.templates;
+  });
+  assert.equal(all.length, 30);
+  assert.equal(new Set(all.map((item) => item.id)).size, all.length, 'ids are unique');
+  for (const item of all) {
+    assert.ok(item.summary, item.id);
+    const text = templates.workstreamPlaybook(item);
+    if (item.title === '自定义') {
+      assert.equal(text, null);
+      continue;
+    }
+    for (const line of [...item.steps, ...item.rules, ...item.done]) assert.ok(text.includes(line), item.id);
+    assert.ok(item.steps.length >= 3 && item.rules.length && item.done.length, item.id);
+    assert.ok(Buffer.byteLength(text) <= templates.PLAYBOOK_MAX_BYTES, `${item.id}: ${Buffer.byteLength(text)} bytes`);
+  }
+});
+
+test('new Workstream name: the template, or the project for a blank one', () => {
+  const list = templates.workstreamCategory('engineering').templates;
+  assert.equal(templates.defaultWorkstreamName(list[0], 'site'), '日常开发');
+  assert.equal(templates.defaultWorkstreamName(list.at(-1), 'site'), 'site');
+  assert.equal(templates.defaultWorkstreamName(list.at(-1), null), '自定义');
+  assert.equal(templates.workstreamCategory('nope').id, templates.DEFAULT_CATEGORY_ID);
+});
+
+test('new Workstream models: one shared model unless agents have their own default; only differences are stored', () => {
+  const pick = (cliId, model = '', effort = null) => ({ cliId, model, effort });
+  const plain = setupModel.initialModelSetup({}, 'codex');
+  assert.deepEqual(plain, { coordinator: pick('codex'), sameForAgents: true, agent: pick(null) });
+  assert.deepEqual(setupModel.modelSetupChanges(plain, {}), [{ role: 'task', setting: { cliId: 'codex', model: null, effort: null, mode: 'fixed' } }]);
+  assert.deepEqual(setupModel.modelSetupChanges({ ...plain, sameForAgents: false }, {}), [], 'left to the coordinator, as without a setting');
+
+  const global = {
+    coordinator: { cliId: 'claude', model: 'opus', effort: 'high', mode: 'fixed' },
+    task: { cliId: 'codex', model: 'gpt', effort: null, mode: 'default', fallback: { cliId: 'claude', model: null, effort: null } },
+  };
+  const own = setupModel.initialModelSetup(global, 'claude');
+  assert.deepEqual(own, { coordinator: pick('claude', 'opus', 'high'), sameForAgents: false, agent: pick('codex', 'gpt') });
+  assert.deepEqual(setupModel.modelSetupChanges(own, global), [], 'inherited choices keep following the global settings');
+  assert.deepEqual(setupModel.initialModelSetup(global, 'codex').coordinator, pick('codex'), 'a model of another CLI never carries over');
+  assert.deepEqual(setupModel.modelSetupChanges({ coordinator: pick('claude', ' sonnet '), sameForAgents: false, agent: pick(null) }, global), [
+    { role: 'coordinator', setting: { cliId: 'claude', model: 'sonnet', effort: null, mode: 'fixed' } },
+    { role: 'task', setting: { cliId: null, model: null, effort: null, mode: 'default' } },
+  ]);
+  assert.equal(setupModel.initialModelSetup({ 'task:review': global.task }, 'codex').sameForAgents, false, 'a model set for one kind of work is not shadowed');
 });
 
 test('session tab dot: shows the real run state, nothing while idle', () => {

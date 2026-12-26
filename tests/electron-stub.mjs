@@ -1,5 +1,5 @@
 // Loader hook that stubs `import 'electron'` for tests run under plain Node.
-// Orchestrator → memory.ts → store.ts pulls in `electron.app.getPath()`; we
+// Main-process modules (e.g. store.ts) pull in `electron.app.getPath()`; we
 // only need a no-op shim that the test never actually exercises (the test
 // stops before any code path that touches userData).
 

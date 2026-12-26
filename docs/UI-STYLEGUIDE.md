@@ -66,6 +66,16 @@
 
 觉得需要比 floating 更重的阴影时，你要的通常是焦点环。
 
+材质细节（不是新的层级，只是这三档的做工）：
+
+- **顶部内高光 `--highlight-top`**：一条 1px 的受光边，已并入 `--shadow-xs` 与 `--shadow-floating`。单独使用只限于不带阴影的色块（用户气泡、代码块、图标底）。
+- **实心按钮**（主按钮、危险按钮）用“顶部亮线 + 底部暗线 + 贴地小阴影”，不用渐变。
+- **浮层材质**：`Popover` / 菜单 / `Toast` / 命令面板 / 输入框上方的选择器用 `--bg-floating`（半透明）并且**必须同时**写 `backdrop-filter: var(--blur-floating)`；没有模糊的地方继续用不透明的 `--bg-popover`。`Dialog` 与 `Tooltip` 保持不透明，正文区不使用模糊。
+- **遮罩**用 `--overlay-scrim`，最多叠 2px 模糊。
+- `Tooltip` 用更轻的 `--shadow-tooltip`（floating 的轻量变体）。
+- **同心圆角**：外层圆角 = 内层圆角 + 内边距。菜单外壳用 `--radius-menu`（10 = 条目 6 + 内边距 4）。
+- **焦点**：按钮与行是 2px `--focus-ring` 轮廓；输入类控件是 `--focus-ring` 细边加 3px 柔光（`color-mix(in srgb, var(--accent) 16%, transparent)`），用过渡浮现。
+
 ## 4. 字体与字阶
 
 - 无衬线：`--font-sans`（`Geist` 优先，中文回落到 PingFang SC / Microsoft YaHei UI / Noto Sans SC）。不要再按平台硬编码 `Segoe UI`。
@@ -83,7 +93,7 @@
 
 ## 5. 圆角
 
-`--radius-xs`(4) / `--radius-sm`(6) / `--radius-md`(8，按钮与输入框) / `--radius-lg`(12，卡片与弹窗) / `--radius-pill`（徽标）。照着最近的原语选，不新增圆角值。
+`--radius-xs`(4) / `--radius-sm`(6) / `--radius-md`(8，按钮与输入框) / `--radius-menu`(10，菜单与 Toast 外壳) / `--radius-lg`(12，卡片与弹窗) / `--radius-pill`（徽标）。照着最近的原语选，不新增圆角值。
 
 ## 6. 滚动条
 
@@ -97,13 +107,13 @@
 
 ## 7. 组件与原语
 
-- 优先使用 `src/components/ui/` 的原语：`Button`（`default` / `secondary` / `outline` / `ghost` / `ghost-inset` / `destructive`）、`Input`、`Badge`、`Tabs`、`Switch`、`Card`、`Toast`、`ShortcutChip`，以及基于 Radix 的 `Dialog` / `Popover` / `DropdownMenu` / `ContextMenu` / `Tooltip`。
+- 优先使用 `src/components/ui/` 的原语：`Button`（`default` / `secondary` / `outline` / `ghost` / `ghost-inset` / `destructive`）、`Input`、`Select`（含 `SelectBox`）、`Segmented`、`Badge`、`Tabs`、`Switch`、`Card`、`Collapse`、`LoadingSpinner`、`Toast`、`ShortcutChip`、`TitleTooltips`，以及基于 Radix 的 `Dialog` / `Popover` / `DropdownMenu` / `ContextMenu` / `Tooltip`。
 - 原语的交互底层来自无样式的 `@radix-ui/react-*`，视觉 100% 由纯 CSS 和本文令牌提供；不引入 Tailwind、CVA 或任何带样式的 UI 框架。
 - 选型：
-  - `Tooltip` 只给图标按钮命名，不放交互内容或关键信息；**不再使用浏览器原生 `title`**。
+  - `Tooltip` 只给图标按钮命名，不放交互内容或关键信息；**不再使用浏览器原生 `title`**。仍写着 `title` 的元素由根部的 `TitleTooltips` 接管，显示为同一种应用内气泡，系统原生气泡不会出现。
   - `DropdownMenu` 点击菜单；`ContextMenu` 右键菜单；`Popover` 点击展开的表单/选择器；`Dialog` 只用于必须先做决定的阻塞场景。
   - 短暂反馈走全局 `toast`（`src/lib/toast.ts`），持续状态用行内文字 + `Badge`。
-  - 逐步用原语替换原生 `<select>`。
+  - 不使用原生 `<select>`：单选下拉用 `Select`（已有 `<option>` 写法的地方用同形的 `SelectBox`），两三项互斥切换用 `Segmented`（选中项为深色块）。
 - **按钮**：`default` 是一个流程里唯一的肯定操作；旁边的次要操作用 `secondary`；工具栏用 `outline`；图标按钮和行内触发用 `ghost`；滚动容器内部用 `ghost-inset`（焦点环收在内部）；`destructive` 永远不用于“取消”。
 - **快捷键提示**一律用 `ShortcutChip`，自动在 macOS 显示 `⌘`、其他平台显示 `Ctrl+`；文案必须与真实绑定一致，不出现在“取消/关闭”上。
 - 所有浮层：挂到 Portal，`-webkit-app-region: no-drag`，输入法组合态下按 Esc 不关闭浮层，打开时让原生浏览器视图让位。
@@ -121,8 +131,34 @@
 
 ## 9. 动效
 
-- 默认时长 `--dur-fast`(120ms) / `--dur-base`(200ms)，缓动 `--ease-standard`。
-- 尊重 `prefers-reduced-motion`：`tokens.css` 已全局压缩过渡与动画。
+动效只表达三件事：操作被接收了、东西从哪里来、状态变了。数值全部来自 `tokens.css`，不手写毫秒和贝塞尔。
+
+| 令牌 | 用途 |
+| --- | --- |
+| `--ease-standard` | 悬停、颜色、小的状态变化 |
+| `--ease-out-expo` | 入场、展开、指示器到位 |
+| `--ease-spring-soft` | 开关拇指、滑块、对勾、徽标弹出（只用于 `transform`） |
+| `--ease-in-out` | 在两个位置之间移动的面板 |
+| `--ease-exit` | 退场（加速离开） |
+| `--dur-1`(100ms)，别名 `--dur-micro` / `--dur-fast` | 按压、图标切换、悬停、焦点、所有退场 |
+| `--dur-2`(180ms)，别名 `--dur-base` | 浮层入场、开关、展开折叠 |
+| `--dur-3`(240ms)，别名 `--dur-panel` | 弹窗、侧栏内容、视图切换、空态入场 |
+| `--press-scale` / `--pop-offset` | 按压缩放量 / 浮层位移量 |
+
+时长只有这三档。组件 CSS 里不写毫秒数，一律引用令牌（错峰入场的 `animation-delay` 除外）。
+
+规则：
+
+- **只动 `transform`、`opacity`、`filter`**（以及 `.aha-collapse` 的网格行高）。不对宽高、边距、`top/left` 做过渡。
+- **浮层**：入场 `aha-ui-pop-in`（按 Radix 的 `data-side` 从触发点方向展开，`transform-origin` 用 Radix 变量），退场写在 `[data-state="closed"]` 上并带 `forwards`，Radix 会等动画结束再卸载。退场永远比入场快。
+- **按压**：按钮 `scale(var(--press-scale))`，图标按钮 `scale(0.9)`；列表行只换底色不缩放。
+- **选中指示**：`Tabs` 原语自带滑动指示器；自绘的标签条用 `::after` 加 `scaleX` 展开。
+- **展开折叠**：用 `Collapse` 原语（`.aha-collapse`）。**对话时间线里的行只做淡入**，不改变盒子，保证滚动锚定和回合置顶测量不变。
+- **新内容**：`.aha-rise-in`（上移 4px 淡入）；多块内容用 `animation-delay` 依次 40ms 错开，最多 4 级。
+- **状态**：运行中用 `aha-ui-breathe`（只动透明度）；待拍板只提醒一次，不循环；错误不抖动。
+- **拖拽调宽**：悬停高亮延迟 `--loading-reveal-delay`，拖拽中不加任何过渡；栏宽变化不做动画（终端只重排一次），由栏内内容淡入承接。
+- **降级**：`tokens.css` 已全局压缩过渡与动画；循环动画和位移类动画还要在各自的 `@media (prefers-reduced-motion: reduce)` 里显式 `animation: none`。
+- 主题切换期间 `.theme-transition-disabled` 会关掉全部过渡，颜色过渡不要超过 `--dur-base`。
 
 ## 10. 终端与代码区
 

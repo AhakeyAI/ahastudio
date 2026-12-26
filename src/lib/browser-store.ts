@@ -1,6 +1,5 @@
 // Lightweight external store for embedded browser state.
-// Follows the same subscribe/getSnapshot pattern as meeting-store.ts so
-// components can use useSyncExternalStore.
+// Uses the standard subscribe/getSnapshot pattern so components can use useSyncExternalStore.
 
 import type { BrowserStateSnapshot, BrowserTabInfo } from '../types';
 

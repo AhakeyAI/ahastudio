@@ -1,6 +1,6 @@
 // Ported from stablyai/orca (9632b2a32d1) src/main/bots/bot-memory-line-words.ts — MIT. See THIRD_PARTY_NOTICES.md.
 // How alike two memory lines are by their key words, so a line a tidy-up moved can't come back
-// renamed at a turn end. Han runs split into single characters and pairs, as retrieval.ts does.
+// renamed at a turn end. Han runs split into single characters and adjacent pairs.
 
 const STOPWORDS = new Set(
   ('a an the and or but of to in on at for by with from as is are was were be been being it its this that these those then than so if into over under via per their they them our we you your i he she his her has have had also just there here which who what when where how all any each every one ' +

@@ -1,14 +1,22 @@
-import { memo, type ComponentProps } from 'react';
-import { WorkspaceRightPanel } from '../WorkspaceRightPanel';
+import { Suspense, lazy, memo, type ComponentProps } from 'react';
+import type { WorkspaceRightPanel } from '../WorkspaceRightPanel';
+
+const LazyWorkspaceRightPanel = lazy(() =>
+  import('../WorkspaceRightPanel').then((m) => ({ default: m.WorkspaceRightPanel })),
+);
 
 /**
- * Mounts the right panel (Git, files, worktrees, Workstream / Swarm) only while it is open. Memoized:
- * the workspace re-renders on every terminal heartbeat, and the panel's props are kept stable.
+ * Mounts and code-splits the right panel (Git, files, worktrees, Workstream / Swarm, Memory) only
+ * while it is open. Memoized so workspace terminal heartbeats never re-render it unnecessarily.
  */
 export const WorkspaceRightPanelHost = memo(function WorkspaceRightPanelHost({
   open,
   ...props
 }: { open: boolean } & ComponentProps<typeof WorkspaceRightPanel>) {
   if (!open) return null;
-  return <WorkspaceRightPanel {...props} />;
+  return (
+    <Suspense fallback={null}>
+      <LazyWorkspaceRightPanel {...props} />
+    </Suspense>
+  );
 });

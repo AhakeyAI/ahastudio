@@ -13,13 +13,14 @@ test('packaged renderer enables local ONNX/VAD execution and cross-origin isolat
   const headers = buildRendererSecurityHeaders({ isDev: false });
   assert.match(headers['Content-Security-Policy'][0], /script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'/);
   assert.match(headers['Content-Security-Policy'][0], /worker-src 'self' blob:/);
+  assert.match(headers['Content-Security-Policy'][0], /frame-src aha-widget:;/);
   assert.equal(headers['Cross-Origin-Opener-Policy'][0], 'same-origin');
   assert.equal(headers['Cross-Origin-Embedder-Policy'][0], 'require-corp');
   assert.equal(headers['X-Content-Type-Options'][0], 'nosniff');
 });
 
 test('app protocol only serves files inside the renderer bundle', () => {
-  const root = resolve('Applications', 'AhaStation', 'dist');
+  const root = resolve('Applications', 'AhaStudio', 'dist');
   assert.equal(
     resolveAppAssetPath(root, 'app://bundle/assets/app.js'),
     join(root, 'assets', 'app.js'),
@@ -48,4 +49,5 @@ test('HTML fallback CSP does not narrow away the VAD blob worker', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /worker-src 'self' blob:/);
   assert.match(html, /object-src 'none'/);
+  assert.match(html, /frame-src aha-widget:;/);
 });

@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import {
-  ArrowUp, Eye, FileText, GitBranch, Globe, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
+  ArrowUp, Check, ChevronDown, ChevronUp, Circle, CircleDot, Eye, FileText, GitBranch, Globe, ListTodo, Lock, MessageCircleQuestion, MoreHorizontal, ShieldAlert, ShieldX, Square, X } from 'lucide-react';
 import { composerDrafts, type ComposerDraftAttachment } from '../../lib/composer-drafts';
 import { appendDraftBlock } from '../../lib/composer-targets';
 import { useBrainReceipt } from './BrainReceipt';
 import { prepareImageForAttachment } from '../../lib/image-compression';
-import { formatTokenCount } from '../../lib/worker-timeline-model';
+import { formatTokenCount, type PlanItem } from '../../lib/worker-timeline-model';
 import type { UsageSummary } from '../../lib/usage-limits';
 import { resolveTitleEdit } from '../../lib/session-title';
 import { UsageLimitChip } from './UsageLimitChip';
@@ -22,6 +22,7 @@ import {
   BRAIN_LOCAL_NOTICE,
   isCompactCommand,
   isHistoryCommand,
+  isWidgetCommand,
   isModelCommand,
   isUsageLimitsCommand,
   parseFeedbackCommand,
@@ -41,13 +42,15 @@ import {
 } from '../../lib/composer-tokens';
 import type {
   AgentDriverCapabilities, AgentDriverId, AgentQueuedMessage, AgentSessionGoal, AgentSessionInfo, AgentSessionPolicy, AgentTurnAttachment, CodexFileMatch,
-  BrainQuote, CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
+  CodexModelOption, CodexSkillOption, SessionBrainContext, SessionContextUsage, WorkerTimelineItem,
 } from '../../types';
 import {
   FeedbackBanner, FreshSessionBanner, GoalBanner, UsageLimitsBanner, type FeedbackBannerState,
 } from './ComposerBanners';
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
+import { useWidgets } from '../../lib/widget-client';
+import { widgetMention } from '../../lib/widget-bridge';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
 import { ComposerPopover } from './ComposerPopover';
@@ -97,6 +100,34 @@ function ApprovalBanner({ item }: { item: ApprovalItem }) {
         <button type="button" className="asv-btn" disabled={busy} onClick={() => void decide(false)}>拒绝</button>
         <button type="button" className="asv-btn is-primary" disabled={busy} onClick={() => void decide(true)}>允许</button>
       </div>
+    </div>
+  );
+}
+
+/** The current step plan, docked at the top of the composer card; folds to its header and current step. */
+function ComposerPlanDock({ plan }: { plan: PlanItem }) {
+  const [open, setOpen] = useState(true);
+  const done = plan.steps.filter((step) => step.status === 'completed').length;
+  const current = plan.steps.find((step) => step.status === 'in_progress') ?? plan.steps.find((step) => step.status === 'pending');
+  return (
+    <div className="asv-plan-dock" data-open={open || undefined}>
+      <button type="button" className="asv-plan-dock-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <ListTodo size={13} aria-hidden="true" />
+        <span className="asv-plan-dock-title">计划</span>
+        <span className="asv-plan-dock-count">{done}/{plan.steps.length}</span>
+        {!open && current && <span className="asv-plan-dock-current">{current.step}</span>}
+        {open ? <ChevronDown size={13} className="asv-plan-dock-chevron" aria-hidden="true" /> : <ChevronUp size={13} className="asv-plan-dock-chevron" aria-hidden="true" />}
+      </button>
+      {open && (
+        <ul className="asv-plan-dock-steps">
+          {plan.steps.map((step, index) => (
+            <li key={index} className={`is-${step.status}`}>
+              {step.status === 'completed' ? <Check size={12} /> : step.status === 'in_progress' ? <CircleDot size={12} /> : <Circle size={12} />}
+              <span>{step.step}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -249,6 +280,8 @@ export interface SessionComposerProps {
   interruptLabel?: string;
   interrupting: boolean;
   approvals: readonly ApprovalItem[];
+  /** The newest turn's unfinished step plan, docked at the top of the composer. */
+  plan?: PlanItem | null;
   readOnly?: boolean;
   /** The permission level, switchable between turns for direct sessions and live headless Workers. */
   policy?: AgentSessionPolicy;
@@ -285,6 +318,8 @@ export interface SessionComposerProps {
   contextUsage?: SessionContextUsage | null;
   /** Project memory the latest memory-loading turn carried (local view only). */
   brainContext?: SessionBrainContext | null;
+  /** The model's own memory tool calls in the loaded turns. */
+  memoryUse?: { reads: number; writes: number } | null;
   /** Workstream Orchestrators: compact / stateless rollover from the context chip. */
   contextMaintenance?: ContextMaintenanceControl;
   /** Direct sessions: model and effort, `/` slash commands, `$` skills, `@` files, attachments, and the plugin panel. */
@@ -294,7 +329,7 @@ export interface SessionComposerProps {
   /** Keeps the unsent draft across tab switches (and its text across restarts) under this key. */
   draftKey?: string;
   /** Resolves true once the message was accepted, which clears the draft. */
-  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean; brainQuote?: BrainQuote }) => Promise<boolean>;
+  onSend: (text: string, attachments: AgentTurnAttachment[], options?: { freshContext?: boolean }) => Promise<boolean>;
   onInterrupt: () => void;
   onSteer?: (text: string) => Promise<boolean>;
   handleRef?: Ref<ComposerHandle>;
@@ -323,6 +358,8 @@ export interface ComposerSlashControl {
   onRefreshUsageLimits: () => void;
   onCloseUsageLimits: () => void;
   onOpenHistory: () => void;
+  /** Set where the conversation can hold widgets (`/widget`). */
+  onOpenWidgets?: () => void;
   onRename: (title: string) => Promise<boolean>;
   /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
   onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
@@ -447,7 +484,6 @@ function useComposerCatalog(
 // Memoized: during streaming the session view re-renders on every patch while these props stay the same.
 export const SessionComposer = memo(function SessionComposer(props: SessionComposerProps) {
   const { toolbar, slash, draftKey } = props;
-  const [brainQuote, setBrainQuote] = useState<BrainQuote | 'invalid' | null>(() => draftKey ? composerDrafts.get(draftKey).brainQuote ?? null : null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(() => (draftKey ? composerDrafts.get(draftKey).text : ''));
   const fillBrainDraft = useCallback((text: string) => {
@@ -463,7 +499,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const brainTargetValue = useMemo(() => props.direct && draftKey ? { kind: 'session' as const, id: draftKey } : null, [props.direct, draftKey]);
   const brain = useBrainReceipt(brainTargetValue, fillBrainDraft);
   const brainTarget = Boolean(brainTargetValue);
-  const showBrainEntry = () => { openBrainPanel(); };
+  const showBrainEntry = (id?: string) => {
+    openBrainPanel({ tab: 'facts', ...(id === 'USER_MEMORY.md' ? { scope: 'user' as const } : id === 'MEMORY.md' ? { scope: 'project' as const } : {}) });
+  };
   const brainDraft = isBrainBoardMessage(draft);
   const brainArguments = brainDraft && !/^\s*\/(?:brain|memory)$/iu.test(draft);
   const [attached, setAttached] = useState<ComposerDraftAttachment[]>(() => (draftKey ? composerDrafts.get(draftKey).attachments : []));
@@ -473,6 +511,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const [trigger, setTriggerState] = useState<ComposerTrigger | null>(null);
   const activeTriggerRef = useRef<ComposerTrigger | null>(null);
   const dismissedTriggerRef = useRef<ComposerTrigger | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
   const [files, setFiles] = useState<CodexFileMatch[]>([]);
   const [fileSearching, setFileSearching] = useState(false);
   const [highlight, setHighlight] = useState<{ itemId: string | null; searchKey: string | null }>({ itemId: null, searchKey: null });
@@ -587,8 +626,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const attachedRef = useRef(attached);
   attachedRef.current = attached;
   useEffect(() => {
-    if (draftKey) composerDrafts.set(draftKey, { text: brainDraft ? '' : draft, attachments: attached, brainQuote });
-  }, [draftKey, draft, attached, brainDraft, brainQuote]);
+    if (draftKey) composerDrafts.set(draftKey, { text: brainDraft ? '' : draft, attachments: attached });
+  }, [draftKey, draft, attached, brainDraft]);
 
   useEffect(() => {
     if (!toolbar || brainDraft || trigger?.kind !== 'file' || !trigger.query) {
@@ -614,6 +653,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     return () => clearTimeout(timer);
   }, [toolbar?.sessionId, trigger?.kind, trigger?.query, brainDraft]);
 
+  const widgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
   const suggestions = useMemo<ComposerSuggestion[]>(() => {
     if (!trigger || brainArguments) return [];
     if (trigger.kind === 'slash') {
@@ -638,6 +678,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         canRename: slash.canRename,
         canSwarm: Boolean(slash.onSwarmCommand),
         canBrain: Boolean(window.vibeMeet?.memory),
+        canWidget: Boolean(slash.onOpenWidgets),
         skills: catalog.skills ?? [],
         ...(slash.canGoal === false ? { canGoal: false } : {}),
         ...(slash.canFeedback === false ? { canFeedback: false } : {}),
@@ -657,13 +698,18 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         sourceKind: resolveSkillSourceKind(skill),
       }));
     }
-    return files.map((file) => ({ kind: 'file' as const, id: `file:${file.path}`, file }));
-  }, [trigger, slash, draft, brainArguments, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files]);
+    const query = trigger.query.trim().toLowerCase();
+    return [
+      ...widgets.filter((widget) => widget.name.toLowerCase().includes(query)).slice(0, 5)
+        .map((widget) => ({ kind: 'widget' as const, id: `widget:${widget.id}`, widget })),
+      ...(query ? files.map((file) => ({ kind: 'file' as const, id: `file:${file.path}`, file })) : []),
+    ];
+  }, [trigger, slash, draft, brainArguments, attached.length, props.running, props.approvals.length, props.directQuestions?.length, catalog.skills, files, widgets]);
 
   const menuOpen = !brainArguments && (!brainDraft || suggestions.length > 0) && Boolean(trigger) && (
     (trigger!.kind === 'slash' && Boolean(slash)) ||
     trigger!.kind === 'skill' ||
-    (trigger!.kind === 'file' && Boolean(trigger!.query))
+    (trigger!.kind === 'file' && (Boolean(trigger!.query) || suggestions.length > 0))
   );
   const menuLoading =
     ((trigger?.kind === 'skill' || trigger?.kind === 'slash') && !catalog.skills) ||
@@ -688,6 +734,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     canHistory: Boolean(slash?.canHistory),
     canRename: Boolean(slash?.canRename),
     canSwarm: Boolean(slash?.onSwarmCommand),
+    canWidget: Boolean(slash?.onOpenWidgets),
     canGoal: slash?.canGoal !== false,
     canFeedback: slash?.canFeedback !== false,
     canModel: slash?.canModel !== false,
@@ -696,7 +743,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const { queue } = props;
   const queueing = Boolean(queue && props.running && !localSlashCommand);
   const blocked = Boolean(props.direct && props.running && !queue && !localSlashCommand);
-  const canSteer = Boolean(props.running && props.onSteer && !brainQuote && !localSlashCommand && !slash?.freshSessionArmed);
+  const canSteer = Boolean(props.running && props.onSteer && !localSlashCommand && !slash?.freshSessionArmed);
   const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
@@ -746,16 +793,22 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     });
   }, [props.running, catalog.models.length, catalog.reloadModels, toolbar]);
 
+  // Placed in the same commit as the text: a frame later, keys typed meanwhile would end up out of order.
+  useLayoutEffect(() => {
+    const caret = pendingCaretRef.current;
+    if (caret === null) return;
+    pendingCaretRef.current = null;
+    inputRef.current?.focus();
+    inputRef.current?.setSelectionRange(caret, caret);
+  });
+
   const replaceTrigger = (insertion: string) => {
     if (!trigger) return;
     const next = applyCompletion(draft, trigger, insertion);
     setDraft(next.text);
     resetTrigger(null);
     setHighlight({ itemId: null, searchKey: null });
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(next.caret, next.caret);
-    });
+    pendingCaretRef.current = next.caret;
   };
 
   const stripTrigger = (focusAfter = true) => {
@@ -764,17 +817,16 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     setDraft(next.text);
     resetTrigger(null);
     setHighlight({ itemId: null, searchKey: null });
-    if (focusAfter) {
-      requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.setSelectionRange(next.caret, next.caret);
-      });
-    }
+    if (focusAfter) pendingCaretRef.current = next.caret;
   };
 
   const choose = useCallback((item: ComposerSuggestion) => {
     if (item.kind === 'file') {
       replaceTrigger(fileMention(item.file.path));
+      return;
+    }
+    if (item.kind === 'widget') {
+      replaceTrigger(widgetMention(item.widget));
       return;
     }
     if (item.kind === 'skill') {
@@ -800,6 +852,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (cmd.command === 'history') {
         stripTrigger(false);
         slash?.onOpenHistory();
+        return;
+      }
+      if (cmd.command === 'widget') {
+        stripTrigger(false);
+        slash?.onOpenWidgets?.();
         return;
       }
       if (cmd.command === 'brain') {
@@ -953,7 +1010,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       if (await brain.run(text) && draftRef.current === draft) clearDraft();
       return;
     }
-    if (brainQuote === 'invalid' || (!text && attached.length === 0) || blocked || preparing > 0) return;
+    if ((!text && attached.length === 0) || blocked || preparing > 0) return;
     if (slash && attached.length === 0 && text) {
       if (isModelCommand(text)) {
         clearDraft();
@@ -981,6 +1038,11 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
         }
         clearDraft();
         slash.onOpenHistory();
+        return;
+      }
+      if (slash.onOpenWidgets && isWidgetCommand(text)) {
+        clearDraft();
+        slash.onOpenWidgets();
         return;
       }
       const renameCmd = parseRenameCommand(text);
@@ -1041,16 +1103,8 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       ...attached.map((item) => item.attachment),
     ];
     const freshContext = Boolean(slash?.freshSessionArmed);
-    const options = freshContext || brainQuote
-      ? { ...(freshContext ? { freshContext: true } : {}), ...(brainQuote ? { brainQuote } : {}) }
-      : undefined;
+    const options = freshContext ? { freshContext: true } : undefined;
     if (await props.onSend(text, attachments, options)) {
-      // A tab can unmount before delivery resolves. Retire only this draft's reference.
-      if (draftKey && brainQuote && composerDrafts.get(draftKey).brainQuote === brainQuote) {
-        composerDrafts.set(draftKey, { brainQuote: null });
-      }
-      brain.dismissQuote();
-      setBrainQuote(null);
       if (draftRef.current === draft) clearDraft();
       if (freshContext) slash?.onDisarmFreshSession();
     }
@@ -1061,7 +1115,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   draftRef.current = draft;
   const takeQueued = useCallback(async (id: string, edit: boolean) => {
     if (!queue) return;
-    if (edit && (draftRef.current.trim() || attachedRef.current.length || brainQuote)) {
+    if (edit && (draftRef.current.trim() || attachedRef.current.length)) {
       toolbar?.onNotify?.('输入框里还有内容，先发送或清空后再取回');
       return;
     }
@@ -1069,7 +1123,6 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     const message = await queue.take(id).finally(() => setQueueBusy(false));
     if (!message || !edit) return;
     setDraft(message.text);
-    setBrainQuote(message.brainQuoteInvalid ? 'invalid' : message.brainQuote ?? null);
     if (message.freshContext) slash?.onArmFreshSession();
     setAttached(message.attachments.flatMap((attachment): ComposerDraftAttachment[] => attachment.type === 'skill' ? [] : [{
       key: attachment.path, kind: attachment.type === 'localImage' ? 'image' : 'file',
@@ -1080,7 +1133,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       el?.focus();
       el?.setSelectionRange(message.text.length, message.text.length);
     });
-  }, [queue, toolbar, slash, brainQuote]);
+  }, [queue, toolbar, slash]);
   const editQueued = useCallback((id: string) => void takeQueued(id, true), [takeQueued]);
   const removeQueued = useCallback((id: string) => void takeQueued(id, false), [takeQueued]);
 
@@ -1112,7 +1165,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     (props.usageLimits ? 86 : 0) +
     (props.usage ? 98 : 0) +
     (props.contextUsage ? 96 : 0) +
-    (props.brainContext ? 92 : 0) +
+    (props.brainContext || (props.memoryUse && props.memoryUse.reads + props.memoryUse.writes > 0) ? 92 : 0) +
     (showSteer ? 76 : 0) +
     (props.running && showSendBtn ? 38 : 0) +
     48;
@@ -1121,15 +1174,33 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     if (!compactSecondary && overflowOpen) setOverflowOpen(false);
   }, [compactSecondary, overflowOpen]);
 
+  // Left of the bar beside the attach menu (Factory order); right-aligned when there is no toolbar.
+  const policyControl = props.permission ? (
+                <ComposerPermissionPicker
+                  align={toolbar ? 'start' : 'end'}
+                  control={props.permission}
+                  disabled={Boolean(props.controlsBusy)}
+                  hideReadOnlyChip={compactSecondary && foldReadOnly}
+                />
+              ) : props.policy && props.onPolicyChange ? (
+                <ComposerPolicyPicker
+                  align={toolbar ? 'start' : 'end'}
+                  policy={props.policy}
+                  choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
+                  disabled={Boolean(props.running || props.controlsBusy)}
+                  onChange={props.onPolicyChange}
+                />
+              ) : props.policy ? (
+                <Chip icon={<Lock size={12} />} {...(props.policyLockedReason ? { title: props.policyLockedReason } : {})}>
+                  {POLICY_LABELS[props.policy]}
+                </Chip>
+              ) : !props.direct && props.readOnly !== undefined ? (
+                <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>
+              ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>;
+
   return (
     <div className="asv-dock-inner">
       {brain.card}
-      {brainQuote && <div className="brain-receipt">
-        <header>{brainQuote === 'invalid' ? '引用已失效，请重新引用或移除后发送' :
-          <>下一条消息将引用记忆 {brainQuote.id.slice(0, 8)} · 第 {brainQuote.revision} 版</>}
-          <button type="button" disabled={props.sending || brain.isBusy()} onClick={() => { brain.dismissQuote(); setBrainQuote(null); }}>移除引用</button>
-        </header>
-      </div>}
       {hasBannerLane && (
         <div className="asv-banner-lane">
           {props.autoReviewDenial && (
@@ -1202,6 +1273,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
             void addFiles(dropped);
           }}
         >
+          {props.plan && <ComposerPlanDock plan={props.plan} />}
           {menuOpen && trigger && (
             <ComposerCommandMenu
               triggerKind={trigger.kind}
@@ -1332,47 +1404,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                 {capabilities.plugins && (
                   <ComposerCatalogPanel sessionId={toolbar.sessionId} onNotify={toolbar.onNotify} onUseSkill={useSkill} />
                 )}
-                {capabilities.models && (
-                  <ComposerModelPicker
-                    models={catalog.models}
-                    model={choice.model}
-                    fallbackLabel={toolbar.modelId}
-                    effort={capabilities.efforts ? choice.effort : null}
-                    disabled={props.running}
-                    open={modelPickerOpen}
-                    onOpenChange={(open) => {
-                      if (open) void catalog.reloadModels();
-                      setModelPickerOpen(open);
-                    }}
-                    onModelChange={toolbar.onModelChange}
-                    onEffortChange={toolbar.onEffortChange}
-                  />
-                )}
+                {policyControl}
               </div>
             ) : (
               <span className="asv-composer-hint">Enter 发送 · Shift+Enter 换行</span>
             )}
             <div className="asv-composer-actions">
-              {props.permission ? (
-                <ComposerPermissionPicker
-                  control={props.permission}
-                  disabled={Boolean(props.controlsBusy)}
-                  hideReadOnlyChip={compactSecondary && foldReadOnly}
-                />
-              ) : props.policy && props.onPolicyChange ? (
-                <ComposerPolicyPicker
-                  policy={props.policy}
-                  choices={toolbar ? capabilities.policies : props.policyChoices ?? Object.keys(POLICY_LABELS) as AgentSessionPolicy[]}
-                  disabled={Boolean(props.running || props.controlsBusy)}
-                  onChange={props.onPolicyChange}
-                />
-              ) : props.policy ? (
-                <Chip icon={<Lock size={12} />} {...(props.policyLockedReason ? { title: props.policyLockedReason } : {})}>
-                  {POLICY_LABELS[props.policy]}
-                </Chip>
-              ) : !props.direct && props.readOnly !== undefined ? (
-                <Chip icon={<Lock size={12} />}>{props.readOnly ? POLICY_LABELS['read-only'] : POLICY_LABELS['workspace-write']}</Chip>
-              ) : props.readOnly && <Chip icon={<Lock size={12} />}>{POLICY_LABELS['read-only']}</Chip>}
+              {!toolbar && policyControl}
               {!compactSecondary && props.onNetworkChange && (
                 <button
                   type="button"
@@ -1389,13 +1427,30 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
               {!compactSecondary && !props.direct && !props.onNetworkChange && props.network === true && (
                 <Chip icon={<Globe size={12} />}>联网</Chip>
               )}
-              <BrainContextChip context={props.brainContext} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
+              <BrainContextChip context={props.brainContext} use={props.memoryUse ?? null} {...(brainTarget ? { onShow: showBrainEntry } : {})} />
               <ContextWatermarkChip usage={props.contextUsage} {...(props.contextMaintenance ? { maintenance: props.contextMaintenance } : {})} />
               {!compactSecondary && props.usageLimits && <UsageLimitChip summary={props.usageLimits} />}
               {!compactSecondary && props.usage && (
                 <span className="asv-chip asv-composer-usage" title={`输入 ${props.usage.input} · 输出 ${props.usage.output}`}>
                   {formatTokenCount(props.usage.total)} tokens
                 </span>
+              )}
+            {toolbar && capabilities.models && (
+                <ComposerModelPicker
+                  align="end"
+                  models={catalog.models}
+                  model={choice.model}
+                  fallbackLabel={toolbar.modelId}
+                  effort={capabilities.efforts ? choice.effort : null}
+                  disabled={props.running}
+                  open={modelPickerOpen}
+                  onOpenChange={(open) => {
+                    if (open) void catalog.reloadModels();
+                    setModelPickerOpen(open);
+                  }}
+                  onModelChange={toolbar.onModelChange}
+                  onEffortChange={toolbar.onEffortChange}
+                />
               )}
               {compactSecondary && (
                 <ComposerPopover
@@ -1507,7 +1562,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   <button
                     type="button"
                     className="asv-round-btn is-primary"
-                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy || (brainQuote === 'invalid' && !brainDraft)}
+                    disabled={(!draft.trim() && attached.length === 0) || props.sending || props.steering || blocked || preparing > 0 || brain.isBusy() || queueBusy}
                     onClick={() => void send()}
                     aria-label={localSlashCommand ? '执行命令' : queueing ? '加入队列' : '发送'}
                     title={localSlashCommand ? '执行斜杠命令（Enter）' : queueing ? '加入队列，本轮结束后发送（Enter）' : '发送（Enter）· Shift+Enter 换行'}

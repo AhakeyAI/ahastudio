@@ -1,20 +1,19 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { resolveRuntimeCwd } from '../dist-electron/orchestration/codex-runtime-diagnostics.js';
-import { WorkspaceStateStore } from '../dist-electron/persistence/workspace-state-store.js';
+import { installWorkspaceState } from '../dist-electron/persistence/workspace-state-store.js';
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import { ipcMain } from 'electron';
 import { registerShellPtyIpc } from '../dist-electron/ipc/shell-pty.js';
 
-test('workspace state IPC hands the renderer only a schema-valid state and reports rejected saves', async (t) => {
+test('workspace state IPC keeps the layout in app-state.db and rejects payloads outside the schema', async (t) => {
   const userData = await mkdtemp(join(tmpdir(), 'aha-ws-ipc-'));
-  const file = join(userData, 'workspace-state.json');
   const handlers = new Map();
   t.mock.method(ipcMain, 'handle', (channel, fn) => handlers.set(channel, fn));
-  const warn = t.mock.method(console, 'warn', () => {});
   const contents = Object.assign(new EventEmitter(), { id: 7, send() {} });
   registerShellPtyIpc({
     liveWindow: () => ({ webContents: contents }),
@@ -22,37 +21,39 @@ test('workspace state IPC hands the renderer only a schema-valid state and repor
     userDataDir: () => userData,
   });
   const call = (name, payload) => handlers.get(`workspace-state:${name}`)({ sender: { id: 7 } }, payload);
-
-  // A hand-edited or older file must not reach the renderer as if it were valid.
-  await writeFile(file, JSON.stringify({ version: 1, windows: 'not-an-array', activeWindowId: null }));
-  assert.equal((await call('get', {})).ok, false);
-  assert.equal(warn.mock.callCount(), 1, 'the ignored state is logged');
-
   const valid = {
     version: 1,
     windows: [{ id: 'activity-default', type: 'activity', title: '工作区' }],
     activeWindowId: 'activity-default',
   };
-  assert.equal((await call('set', valid)).ok, false);
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).windows, 'not-an-array');
-  await unlink(file);
+
+  // Before the Profile is open there is no layout store and nothing is written anywhere.
   assert.deepEqual(await call('get', {}), { ok: true, state: null });
   assert.deepEqual(await call('set', valid), { ok: true });
-  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), valid);
+  assert.deepEqual(await readdir(userData), []);
+
+  let profile = await openProfile(join(userData, 'profile'));
+  t.after(async () => {
+    await profile.close();
+    await rm(userData, { recursive: true, force: true, maxRetries: 4 });
+  });
+  await installWorkspaceState(profile.appState);
+  assert.deepEqual(await call('get', {}), { ok: true, state: null });
+  assert.deepEqual(await call('set', valid), { ok: true });
   assert.deepEqual(await call('get', {}), { ok: true, state: valid });
 
   const rejected = await call('set', { ...valid, windows: [{ ...valid.windows[0], unknownField: 1 }] });
   assert.equal(rejected.ok, false, 'a payload outside the schema is reported, not silently accepted');
-  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), valid, 'a rejected save leaves the stored state intact');
+
+  await profile.close();
+  profile = await openProfile(join(userData, 'profile'));
+  await installWorkspaceState(profile.appState);
+  assert.deepEqual(await call('get', {}), { ok: true, state: valid }, 'a rejected save leaves the stored state intact');
+  assert.deepEqual((await readdir(userData)).sort(), ['profile']);
 });
 
-test('runtime diagnostics use home when the saved layout is corrupt', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'aha-runtime-layout-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, 'workspace-state.json');
-  await writeFile(file, '{broken');
-  const store = new WorkspaceStateStore(() => file);
-  assert.equal(resolveRuntimeCwd(store, dir), dir);
-  assert.throws(() => store.read(), SyntaxError);
-  assert.equal(await readFile(file, 'utf8'), '{broken');
+test('runtime diagnostics use home when the saved layout cannot be read', () => {
+  const home = tmpdir();
+  assert.equal(resolveRuntimeCwd({ read() { throw new SyntaxError('broken'); } }, home), home);
+  assert.equal(resolveRuntimeCwd({ read: () => ({ windows: [{ id: 'a', cwd: home }], activeWindowId: 'a' }) }, '/nowhere'), home);
 });

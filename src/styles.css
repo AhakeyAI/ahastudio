@@ -4,8 +4,8 @@
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  background: var(--bg-app);
-  color: var(--text-primary);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
 }
 
 .settings-window-header {
@@ -13,7 +13,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 20px 24px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
   /* Draggable title bar region for macOS */
   -webkit-app-region: drag;
 }
@@ -27,9 +27,9 @@
 /* Force solid opaque backgrounds inside settings window — no glass effect */
 .settings-window-body .drawer-settings {
   padding: 20px 24px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
   margin: 0;
-  background: var(--bg-panel);
+  background: var(--bg-sidebar);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -40,7 +40,7 @@
 
 /* Override any bg-glass references inside the settings window */
 .settings-window [class*="glass"] {
-  background: var(--bg-panel);
+  background: var(--bg-sidebar);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -83,7 +83,7 @@
   cursor: pointer;
   white-space: nowrap;
   max-width: 160px;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 .stage-tab:hover {
   background: var(--bg-hover);
@@ -118,8 +118,14 @@
   color: var(--ink-muted);
   flex-shrink: 0;
   opacity: 0;
-  transition: opacity var(--dur-fast), background var(--dur-fast), color var(--dur-fast);
+  transition:
+    opacity var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
+.stage-tab-close:active,
+.stage-tab-popout:active { transform: scale(0.88); }
 .stage-tab:hover .stage-tab-close,
 .stage-tab-active .stage-tab-close,
 .stage-tab:hover .stage-tab-popout,
@@ -144,26 +150,35 @@
   height: 26px;
   border-radius: var(--radius-sm);
   color: var(--ink-muted);
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-micro) var(--ease-standard);
 }
 .stage-tab-add-btn:hover {
   background: var(--bg-hover);
   color: var(--ink-strong);
 }
+.stage-tab-add-btn:active { transform: scale(0.92); }
 
 .stage-tab-menu {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  background: var(--bg-popover);
+  background: var(--bg-floating);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-menu);
   padding: 4px;
   min-width: 240px;
   max-height: min(520px, 70vh);
   overflow-y: auto;
   z-index: 100;
   box-shadow: var(--shadow-floating);
+  transform-origin: 100% 0;
+  --pop-y: calc(var(--pop-offset) * -1);
+  animation: aha-ui-pop-in var(--dur-base) var(--ease-out-expo);
 }
 
 .stage-tab-menu-item {
@@ -175,9 +190,10 @@
   color: var(--ink-primary);
   border-radius: var(--radius-sm);
   font-size: var(--fs-meta);
-  transition: background var(--dur-fast);
+  transition: background-color var(--dur-micro) var(--ease-standard);
 }
 .stage-tab-menu-item:hover { background: var(--bg-hover); }
+.stage-tab-menu-item:active { background: var(--bg-selected); }
 
 .stage-tab-menu-section {
   border-top: 1px solid var(--border-subtle);
@@ -253,7 +269,7 @@
 .voice-lock-progress-bar {
   height: 100%;
   background: var(--accent);
-  transition: width 200ms ease;
+  transition: width var(--dur-base) var(--ease-standard);
 }
 
 .voice-lock-toast {
@@ -282,7 +298,7 @@
   border-radius: 50%;
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
-  transition: transform var(--dur-fast), background var(--dur-fast);
+  transition: transform var(--dur-base) var(--ease-spring-soft), background-color var(--dur-fast) var(--ease-standard);
 }
 .drawer-toggle-on {
   background: var(--accent);
@@ -316,8 +332,11 @@
   max-width: 100%;
   padding: 7px 10px;
   border: 1px solid color-mix(in srgb, var(--status-warning) 50%, transparent);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--status-warning-soft) 94%, transparent);
+  border-radius: var(--radius-md);
+  -webkit-backdrop-filter: var(--blur-floating);
+  backdrop-filter: var(--blur-floating);
+  animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo);
+  background: color-mix(in srgb, var(--status-warning-soft) 90%, transparent);
   color: var(--ink-strong);
   box-shadow: var(--shadow-floating);
   font-size: var(--fs-meta);
@@ -343,17 +362,243 @@
 
 .orchestration-persistence-banner button:hover { background: var(--bg-hover); }
 
+.orchestration-persistence-banner--storage_failed {
+  border-color: color-mix(in srgb, var(--status-danger) 50%, transparent);
+  background: color-mix(in srgb, var(--status-danger-soft) 95%, transparent);
+}
+
+.orchestration-persistence-banner .orchestration-persistence-banner-action {
+  width: auto;
+  height: auto;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/* ----- Error boundaries (region fallback + whole-window fallback) ----- */
+.recoverable-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  margin: 12px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--status-danger) 35%, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-soft);
+  color: var(--ink-primary);
+  overflow: auto;
+}
+
+.recoverable-error.is-fill { flex: 1; align-self: flex-start; }
+
+.recoverable-error-title {
+  color: var(--ink-strong);
+  font-weight: 600;
+}
+
+.recoverable-error-message {
+  color: var(--ink-primary);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-meta);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.recoverable-error-hint {
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+}
+
+.recoverable-error-actions,
+.app-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.recoverable-error-button {
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: var(--fs-meta);
+  cursor: pointer;
+}
+
+.recoverable-error-button:hover:not(:disabled) { background: var(--bg-hover); }
+
+.recoverable-error-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.recoverable-error-button.is-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.recoverable-error-button.is-primary:hover:not(:disabled) { background: var(--accent-hover); }
+
+.recoverable-error-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.app-error-screen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  padding: 40px;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+.app-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 520px;
+  padding: 24px 28px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.app-error-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 20px;
+}
+
+.app-error-message {
+  margin: 0;
+  color: var(--status-danger);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-meta);
+  overflow-wrap: anywhere;
+}
+
+.app-error-hint {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: var(--fs-meta);
+  line-height: 1.6;
+}
+
+/* ----- Application update floating banner ----- */
+.app-update-banner-stack {
+  position: fixed;
+  top: 42px;
+  right: 16px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(560px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.app-update-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--ink-strong);
+  box-shadow: var(--shadow-floating);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  pointer-events: auto;
+  animation: aha-ui-toast-in var(--dur-panel) var(--ease-out-expo);
+}
+
+.app-update-banner--ready {
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 92%, var(--bg-surface));
+}
+
+.app-update-banner--warning {
+  border-color: color-mix(in srgb, var(--status-warning) 55%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 16%, var(--bg-surface));
+}
+
+.app-update-banner-action {
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard), transform var(--dur-micro) var(--ease-standard);
+}
+
+.app-update-banner-action:active { transform: scale(var(--press-scale)); }
+
+.app-update-banner-action:hover {
+  background: var(--bg-hover);
+}
+
+.app-update-banner-action.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.app-update-banner-action.is-primary:hover {
+  background: var(--accent-hover);
+}
+
+.app-update-banner-close {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.app-update-banner-close:hover {
+  background: var(--bg-hover);
+  color: var(--ink-strong);
+}
+
 /* ----- Shared modal base (components/Modal.tsx) ----- */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: color-mix(in srgb, var(--seed-bg) 40%, rgb(0 0 0 / 0.45));
-  backdrop-filter: blur(6px);
+  background: var(--overlay-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
+  animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
 }
+
+.modal-backdrop > [role="dialog"] { animation: aha-ui-rise-in var(--dur-panel) var(--ease-out-expo); }
 
 /* Dialog panel itself is focusable (fallback when nothing inside is) —
    suppress the default outline; keyboard focus is visible on inner controls. */
@@ -373,42 +618,6 @@
   align-items: flex-end;
   gap: 8px;
   max-width: min(380px, 80vw);
-}
-
-.toast {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: var(--radius-lg);
-  font-size: var(--fs-meta);
-  line-height: 1.45;
-  color: var(--ink-primary);
-  background: var(--bg-popover);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-floating);
-  animation: toast-in 160ms ease-out;
-}
-
-.toast-error { border-color: color-mix(in srgb, var(--status-danger) 45%, transparent); }
-.toast-success { border-color: color-mix(in srgb, var(--status-success) 45%, transparent); }
-.toast-info { border-color: color-mix(in srgb, var(--status-info) 40%, transparent); }
-
-.toast-text { flex: 1; word-break: break-word; }
-
-.toast-close {
-  appearance: none;
-  opacity: 0.6;
-  padding: 2px;
-  display: flex;
-  align-items: center;
-}
-
-.toast-close:hover { opacity: 1; }
-
-@keyframes toast-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
 }
 
 /* BackendAvatar SVG in participant panel */
@@ -436,7 +645,7 @@
   animation: avatar-pulse 1.2s ease-in-out infinite;
 }
 /* ==========================================================================
-   Phase 5 — Handheld UI mode (§3.3). APPEND-ONLY block.
+   Handheld UI mode. APPEND-ONLY block.
    All overrides hang off the root .handheld class driven by useHandheldMode
    (settings three-way override + auto heuristic); raw width breakpoints are
    NOT used to pick the mode, only for in-mode fine-tuning below.
@@ -453,7 +662,7 @@
   min-height: 44px;
 }
 
-/* Stage popout entry is disabled in handheld mode (§3.3). */
+/* Stage popout entry is disabled in handheld mode. */
 .handheld .stage-tab-popout { display: none; }
 
 /* ----- In-app directory picker (handheld mode) -----
@@ -464,8 +673,10 @@
 
 .aha-ui-dialog-overlay.dirpicker-backdrop {
   position: fixed; inset: 0;
-  background: color-mix(in srgb, var(--seed-bg) 40%, rgb(0 0 0 / 0.45));
-  backdrop-filter: blur(6px);
+  background: var(--overlay-scrim);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
   display: flex; align-items: center; justify-content: center;
   z-index: 2010;
 }
@@ -476,7 +687,7 @@
   gap: 0;
   width: min(560px, 92vw);
   height: min(520px, 86vh);
-  background: var(--bg-tile);
+  background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   display: flex; flex-direction: column;
@@ -487,33 +698,33 @@
 .dirpicker-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 14px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.dirpicker-title { font-weight: 600; font-size: 14px; color: var(--text-primary); }
+.dirpicker-title { font-weight: 600; font-size: 14px; color: var(--ink-primary); }
 
 .dirpicker-close {
   width: 32px; height: 32px;
   display: flex; align-items: center; justify-content: center;
   border: none; border-radius: 8px; background: transparent;
-  color: var(--text-secondary); cursor: pointer;
+  color: var(--ink-primary); cursor: pointer;
 }
-.dirpicker-close:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-close:hover { background: var(--bg-surface); color: var(--ink-primary); }
 
 .dirpicker-nav {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .dirpicker-up {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 10px;
-  border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-secondary);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  background: transparent; color: var(--ink-primary);
   font-size: 12px; cursor: pointer;
   flex-shrink: 0;
 }
-.dirpicker-up:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-up:hover:not(:disabled) { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-up:disabled { opacity: 0.4; cursor: default; }
 
 .dirpicker-crumbs {
@@ -523,25 +734,25 @@
   font-size: 12px;
 }
 .dirpicker-crumb-wrap { display: flex; align-items: center; flex-shrink: 0; }
-.dirpicker-crumb-sep { color: var(--text-muted); margin: 0 2px; }
+.dirpicker-crumb-sep { color: var(--ink-muted); margin: 0 2px; }
 .dirpicker-crumb {
   border: none; background: transparent;
-  color: var(--text-secondary);
+  color: var(--ink-primary);
   padding: 4px 6px; border-radius: var(--radius-xs);
   font-size: 12px; cursor: pointer;
   max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.dirpicker-crumb:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
-.dirpicker-crumb-current { color: var(--text-primary); font-weight: 600; }
+.dirpicker-crumb:hover:not(:disabled) { background: var(--bg-surface); color: var(--ink-primary); }
+.dirpicker-crumb-current { color: var(--ink-primary); font-weight: 600; }
 
 .dirpicker-hidden-toggle {
   flex-shrink: 0;
   padding: 6px 10px;
-  border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-secondary);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+  background: transparent; color: var(--ink-primary);
   font-size: 12px; cursor: pointer;
 }
-.dirpicker-hidden-toggle:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.dirpicker-hidden-toggle:hover { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-hidden-toggle-on {
   background: var(--accent-soft); border-color: var(--accent);
   color: var(--accent-text);
@@ -555,7 +766,7 @@
 
 .dirpicker-status {
   padding: 24px; text-align: center;
-  color: var(--text-secondary); font-size: 13px;
+  color: var(--ink-primary); font-size: 13px;
 }
 .dirpicker-error { color: var(--status-danger-ink); }
 
@@ -564,10 +775,10 @@
   width: 100%;
   padding: 10px 12px;
   border: none; border-radius: var(--radius-sm);
-  background: transparent; color: var(--text-primary);
+  background: transparent; color: var(--ink-primary);
   font-size: 13px; text-align: left; cursor: pointer;
 }
-.dirpicker-row:hover { background: var(--bg-elevated); }
+.dirpicker-row:hover { background: var(--bg-surface); }
 .dirpicker-row-name {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -575,7 +786,7 @@
 .dirpicker-foot {
   display: flex; justify-content: flex-end; gap: 10px;
   padding: 12px 16px;
-  border-top: 1px solid var(--border-soft);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .dirpicker-btn {
@@ -585,9 +796,9 @@
   border: 1px solid var(--border-strong);
 }
 .dirpicker-btn-cancel {
-  background: var(--bg-stage); color: var(--text-secondary);
+  background: var(--bg-surface); color: var(--ink-primary);
 }
-.dirpicker-btn-cancel:hover { background: var(--bg-tile); color: var(--text-primary); }
+.dirpicker-btn-cancel:hover { background: var(--bg-surface); color: var(--ink-primary); }
 .dirpicker-btn-primary {
   background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
 }

@@ -1,13 +1,11 @@
-// P2: a Swarm lives in its owning Workstream's records: the session in `workstream.json` `swarms`,
-// each member as a `swarm-member` agent (`mesh` holds the protocol fields), each post as a board
-// event. The legacy `swarm-state.json` is imported read-only once and never written, moved or deleted.
+// Runtime Swarms: one member per agent, one Board row per post, no legacy import.
+import { runtimeStore } from './helpers/sqlite-runtime.mjs';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { SWARM_LEGACY_IMPORT_MARKER, WorkstreamMeshStore } from '../dist-electron/workstream/workstream-mesh-store.js';
-import { WorkstreamStore } from '../dist-electron/workstream/workstream-store.js';
+import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
 import { makeRepo, makeRuntime, tmpDir } from './helpers/workstream-harness.mjs';
 
 function session(id, extra = {}) {
@@ -30,35 +28,33 @@ function member(id, swarmId, state = 'waiting', extra = {}) {
   };
 }
 
-const post = (swarmId, seq, text) => ({ seq, swarmId, channel: 'main', from: 'user', text, mentions: [], channelMentions: [], refs: [], isDone: false, createdAt: '2026-12-01T00:00:00.000Z' });
-
-function setup(t) {
+async function setup(t) {
   const root = tmpDir(t, 'aha-mesh-store-');
   const userData = join(root, 'userData');
   const wsRoot = join(userData, 'workstreams');
   const legacy = join(userData, 'swarm-state.json');
   const owners = {};
-  const open = () => {
-    const store = new WorkstreamStore({ rootDir: () => wsRoot });
-    store.load();
-    const mesh = new WorkstreamMeshStore({
+  const open = async () => {
+    const store = await runtimeStore(t, root);
+    const mesh = new RuntimeSwarms({
       store,
       ownerFor: (s) => store.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(s.id))?.id ?? owners[s.coordinatorSessionId] ?? store.getDefaultWorkstreamId(),
-      legacyFile: () => legacy,
     });
-    return { store, mesh, notice: mesh.load() };
+    await mesh.hydrate();
+    return { store, mesh };
   };
-  const first = open();
+  const first = await open();
   const def = first.store.ensureUncategorizedWorkstream({ orchestratorCwd: root, cliId: 'codex' });
   const feature = first.store.createWorkstream({ title: 'Feature', orchestratorCwd: root });
+  await first.store.flushDurable();
   first.store.close();
   return { root, userData, wsRoot, legacy, owners, open, defId: def.id ?? first.store.getDefaultWorkstreamId(), featureId: feature.id };
 }
 
 test('a Swarm is one set of Workstream records: session in swarms, members as agents, posts as board events', async (t) => {
-  const env = setup(t);
+  const env = await setup(t);
   env.owners['conv-feature'] = env.featureId;
-  const { store, mesh } = env.open();
+  const { store, mesh } = await env.open();
   mesh.insertSession(session('sw_conv', { coordinatorSessionId: 'conv-feature' }));
   const m = member('swm_writer', 'sw_conv');
   mesh.insertMember(m);
@@ -79,12 +75,11 @@ test('a Swarm is one set of Workstream records: session in swarms, members as ag
   assert.equal(events[0].post.text, '@writer go');
   assert.equal(events[0].swarmSeq, 1);
   await store.flushDurable();
-  const persisted = JSON.parse(readFileSync(join(env.wsRoot, env.featureId, 'workstream.json'), 'utf8'));
-  assert.equal(persisted.version, 2);
-  assert.deepEqual(persisted.swarms.map((s) => s.id), ['sw_conv']);
+  assert.deepEqual((await store.db.listSwarms({ workstreamId: env.featureId })).map(s => s.id), ['sw_conv']);
+  assert.deepEqual((await store.db.getWorkstream({ id: env.featureId })).swarmSessionIds, [], 'plain is not nested');
   store.close();
 
-  const reopened = env.open();
+  const reopened = await env.open();
   const back = reopened.mesh.getMember('swm_writer');
   assert.equal(back.state, 'stopped', 'no process survives a restart');
   assert.equal(back.lastOutcomeUnknown, true, 'a mid-turn member is flagged unknown (I4)');
@@ -97,11 +92,11 @@ test('a Swarm is one set of Workstream records: session in swarms, members as ag
 });
 
 test('remote mesh identity, revoked permissions and per-turn receipts survive restart', async (t) => {
-  const env = setup(t);
-  const { store, mesh } = env.open();
+  const env = await setup(t);
+  const { store, mesh } = await env.open();
   mesh.insertSession(session('sw_remote'));
   const remote = member('swm_remote', 'sw_remote', 'working', {
-    remoteTaskId: 'remote-task', remoteReceiptKeys: ['first'],
+    remoteDeviceId: 'B', remoteOrigin: 'owner', remoteAttemptId: 'attempt', remoteTaskId: 'remote-task', remoteReceiptKeys: ['first'],
   });
   mesh.insertMember(remote);
   mesh.runMutation(() => {
@@ -112,7 +107,7 @@ test('remote mesh identity, revoked permissions and per-turn receipts survive re
   await store.flushDurable();
   store.close();
 
-  const reopened = env.open();
+  const reopened = await env.open();
   const back = reopened.mesh.getMember(remote.id);
   assert.equal(back.remoteTaskId, 'remote-task');
   assert.equal(back.state, 'working');
@@ -122,81 +117,14 @@ test('remote mesh identity, revoked permissions and per-turn receipts survive re
   reopened.store.close();
 });
 
-test('the legacy swarm-state.json is imported read-only once; an old bridge mirror merges into the member', async (t) => {
-  const env = setup(t);
-  // An older build mirrored the nested member into the Feature Workstream and projected one post.
-  const pre = env.open();
-  pre.store.linkSwarmSession(env.featureId, 'sw_nested');
-  pre.store.insertAgent(env.featureId, { role: 'swarm-member', title: '@writer（nested）', handle: 'writer', cliId: 'codex', readOnly: false, cwd: '/wt', swarmSessionId: 'sw_nested', swarmMemberId: 'swm_writer' });
-  pre.store.appendBoardEvent(env.featureId, { kind: 'swarm-post', channel: 'main', from: 'user', summary: 'first (projected)', swarmSessionId: 'sw_nested', swarmSeq: 1, refs: [] });
-  pre.store.close();
-  const legacyText = `${JSON.stringify({
-    version: 1,
-    sessions: [session('sw_nested', { nextSeq: 3 }), session('sw_plain')],
-    members: [member('swm_writer', 'sw_nested', 'working'), member('swm_old', 'sw_plain')],
-    posts: [post('sw_nested', 1, 'first'), post('sw_nested', 2, 'second'), post('sw_plain', 1, 'plain post')],
-  })}\n`;
-  writeFileSync(env.legacy, legacyText);
-
-  const { store, mesh, notice } = env.open();
-  assert.match(notice, /Imported 2 Swarm/);
-  assert.equal(mesh.ownerOf('sw_nested'), env.featureId);
-  assert.equal(mesh.ownerOf('sw_plain'), env.defId);
-  const writers = store.listAgents(env.featureId, { includeArchived: true }).filter((a) => a.swarmMemberId === 'swm_writer');
-  assert.equal(writers.length, 1, 'the mirror and the member became one record');
-  assert.equal(writers[0].id, 'swm_writer');
-  assert.equal(writers[0].handle, 'writer', 'it keeps the handle the person knew');
-  assert.equal(writers[0].lastOutcomeUnknown, true);
-  assert.deepEqual(mesh.listPosts('sw_nested').map((p) => [p.seq, p.text]), [[1, 'first (projected)'], [2, 'second']], 'projected posts are not duplicated');
-  assert.equal(store.listBoardEvents(env.featureId).filter((e) => e.kind === 'swarm-post').length, 2);
-  await store.flushDurable();
-  store.close();
-  assert.equal(readFileSync(env.legacy, 'utf8'), legacyText, 'the legacy file is never written');
-  assert.equal(existsSync(`${env.legacy}.bak`), false, 'nor backed up or rotated');
-  assert.deepEqual(JSON.parse(readFileSync(join(env.wsRoot, SWARM_LEGACY_IMPORT_MARKER), 'utf8')).sessions.sort(), ['sw_nested', 'sw_plain']);
-
-  const second = env.open();
-  assert.equal(second.notice, null, 'never imported twice');
-  second.mesh.removeSession('sw_plain');
-  await second.store.flushDurable();
-  second.store.close();
-  const third = env.open();
-  assert.equal(third.mesh.getSession('sw_plain'), undefined);
-  assert.ok(third.mesh.getSession('sw_nested'));
-  third.store.close();
-});
-
-test('Swarms of a read-only Workstream refuse writes and get no recovery side effects', async (t) => {
-  const env = setup(t);
-  const { store, mesh } = env.open();
-  mesh.insertSession(session('sw_ro'));
-  mesh.insertMember(member('swm_ro', 'sw_ro', 'working'));
-  await store.flushDurable();
-  store.close();
-  // A newer build bumped this Workstream's schema.
-  const file = join(env.wsRoot, env.defId, 'workstream.json');
-  const newer = JSON.parse(readFileSync(file, 'utf8'));
-  newer.version = 99;
-  writeFileSync(file, JSON.stringify(newer));
-  const text = readFileSync(file, 'utf8');
-  const reopened = env.open();
-  assert.equal(reopened.mesh.isSessionReadOnly('sw_ro'), true);
-  assert.equal(reopened.mesh.getMember('swm_ro').state, 'working', 'no recovery on a read-only Workstream');
-  assert.throws(() => reopened.mesh.runMutation(() => { reopened.mesh.getMember('swm_ro').state = 'stopped'; }), (error) => error.code === 'state_read_only');
-  assert.throws(() => reopened.mesh.getSession('sw_ro').nextSeq = 5, TypeError);
-  await reopened.store.flushDurable();
-  reopened.store.close();
-  assert.equal(readFileSync(file, 'utf8'), text);
-});
-
 test('deleting a Workstream retires and removes the plain Swarms it owns, and never recreates its folder', async (t) => {
   const { SwarmService } = await import('../dist-electron/swarm/swarm-service.js');
   const root = tmpDir(t);
   const repo = makeRepo(root);
   const rt = await makeRuntime(t, { root, repo });
   const victim = rt.store.createWorkstream({ title: 'Doomed', goal: 'g', repos: [{ rootPath: repo, label: 'app' }] });
-  const mesh = new WorkstreamMeshStore({ store: rt.store, ownerFor: () => victim.id });
-  mesh.load();
+  const mesh = new RuntimeSwarms({ store: rt.store, ownerFor: () => victim.id });
+  await mesh.hydrate();
   const swarm = new SwarmService({ store: mesh, launchDriver: () => { throw new Error('no members here'); }, endpointUrl: () => 'http://127.0.0.1:1/swarm', availableClis: () => ['codex'] });
   t.after(() => swarm.dispose());
   rt.service.attachSwarm(swarm);
@@ -204,8 +132,8 @@ test('deleting a Workstream retires and removes the plain Swarms it owns, and ne
   assert.equal(mesh.ownerOf(plain.id), victim.id);
   await rt.service.deleteWorkstream(victim.id);
   assert.equal(mesh.getSession(plain.id), undefined, 'an owned plain Swarm goes with its Workstream');
-  await assert.rejects(swarm.createSwarm({ title: 'later', objective: 'o', repoPath: repo }), /没有可写的 Workstream/, 'a removed Workstream owns nothing new');
+  await assert.rejects(swarm.createSwarm({ title: 'later', objective: 'o', repoPath: repo }), /Workstream 不存在/, 'a removed Workstream owns nothing new');
   await rt.store.flushDurable();
-  assert.equal(existsSync(rt.store.workstreamDir(victim.id)), false, 'the removed folder is never written again');
-  rmSync(join(root, 'nothing'), { force: true });
+  assert.equal(await rt.store.db.getWorkstream({ id: victim.id }), null);
+  assert.equal(existsSync(join(root, 'shared-space', victim.id)), false);
 });

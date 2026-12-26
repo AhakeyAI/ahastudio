@@ -637,7 +637,11 @@ export class RemoteWorkerHost {
       await this.event(task, 'rejected', { dispatchFailure: { code: 'UNSUPPORTED_REMOTE_DRIVER', message: '远端仅支持可验证工具隔离的 Codex 和受限权限。' } });
       return;
     }
-    if (!this.hasCapacity(task) || !FULL_GIT_OID.test(base)) return;
+    const rejectFull = () => this.event(task, 'rejected', {
+      dispatchFailure: { code: 'WORKER_CAPACITY', message: '执行设备已暂停接单或并发名额已满，请稍后重新派发。' },
+    });
+    if (!this.hasCapacity(task)) return rejectFull();
+    if (!FULL_GIT_OID.test(base)) return;
     const grant = await this.service.configuration.resolveProject(String(task.projectId)).catch(() => undefined);
     if (!grant?.authorized) return;
     const local = this.ceiling();
@@ -649,7 +653,7 @@ export class RemoteWorkerHost {
       await runNetworkGitCommand(['-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-recurse-submodules', '--no-tags', 'origin', base], { cwd: grant.mount.path });
       if (!await hasBundleCommit(grant.mount.path, base)) return;
     }
-    if (!this.hasCapacity(task)) return;
+    if (!this.hasCapacity(task)) return rejectFull();
     const offer = this.service.getTask(task.id);
     if (!offer || offer.status !== 'offered' || offer.stopRequested || offer.releaseRequested ||
         offer.attemptId !== task.attemptId || this.service.configuration.getProjectGrant(grant.projectId)?.revision !== grant.revision) return;
@@ -659,6 +663,7 @@ export class RemoteWorkerHost {
       if (storage.path('workers', workerIntentKey(account, deviceId, task), true) !== directory) {
         throw new Error('执行目录已变化。');
       }
+      await storage.flush();
     } else await mkdir(this.directory, { recursive: true });
     // The exclusive directory is a persistent execution fence. Restart never replays a claimed offer.
     await mkdir(directory);

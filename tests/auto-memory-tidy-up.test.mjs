@@ -11,15 +11,15 @@ import { checkTidyUpOps, memorySnapshot, parseTidyUpOps, statusMigrationPlan } f
 import { tidyUpFormat } from '../dist-electron/project-brain/tidy-up-apply.js'
 import { TidyUpRunner } from '../dist-electron/project-brain/tidy-up-runner.js'
 import { TIDY_UP_FAILURES } from '../dist-electron/project-brain/tidy-up.js'
+import { memoryProfile } from './helpers/memory-profile.mjs'
 
 const PROJECT = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const DAY = 24 * 60 * 60 * 1000
 
-function fixture(t, lines) {
-  const root = mkdtempSync(join(tmpdir(), 'aha-tidy-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+async function fixture(t, lines) {
+  const { root, database } = await memoryProfile(t, 'aha-tidy-')
   let now = Date.parse('2026-12-15T10:00:00')
-  const memory = new AutoMemory(root, { now: () => now })
+  const memory = new AutoMemory(root, { database, now: () => now })
   const file = memory.paths(PROJECT).file
   return { root, memory, file, now: () => now, advance: ms => { now += ms },
     seed: async () => { await memory.ensure(PROJECT); writeFileSync(file, `# MEMORY\n\n${lines.join('\n')}\n`) } }
@@ -46,7 +46,7 @@ test('a draft that drops more than a fifth of the lines is refused', () => {
 })
 
 test('a tidy-up writes memory/ first, is one History row, and one Undo restores MEMORY.md exactly', async t => {
-  const { memory, file, seed } = fixture(t, ['- 2026-01-01 Fact: release steps one', '- 2026-01-02 Fact: release steps two',
+  const { memory, file, seed } = await fixture(t, ['- 2026-01-01 Fact: release steps one', '- 2026-01-02 Fact: release steps two',
     '- 2026-01-03 Fact: keep me', '- 2026-01-04 Fact: and me', '- 2026-01-05 Fact: and also me', '- Rule: 禁止宿主合并'])
   await seed()
   const before = readFileSync(file, 'utf8')
@@ -71,7 +71,7 @@ test('a tidy-up writes memory/ first, is one History row, and one Undo restores 
 })
 
 test('a line changed in a conversation while the tidy-up ran wins: the tidy-up writes nothing', async t => {
-  const { memory, file, seed } = fixture(t, ['- 2026-01-01 Fact: old wording', '- 2026-01-02 Fact: b', '- 2026-01-03 Fact: c', '- 2026-01-04 Fact: d', '- 2026-01-05 Fact: e'])
+  const { memory, file, seed } = await fixture(t, ['- 2026-01-01 Fact: old wording', '- 2026-01-02 Fact: b', '- 2026-01-03 Fact: c', '- 2026-01-04 Fact: d', '- 2026-01-05 Fact: e'])
   await seed()
   const { text } = await memory.read(PROJECT)
   const format = tidyUpFormat({ memory: text, files: [], chats: [], today: '2026-12-15' })
@@ -110,7 +110,7 @@ test('ops skip protected lines, honour the loss cap, and the status move needs n
 })
 
 test('the runner: nothing new skips the slot, failures in a row turn the schedule off', async t => {
-  const { memory, seed, now, advance } = fixture(t, ['- 2026-01-01 Fact: x'])
+  const { memory, seed, now, advance } = await fixture(t, ['- 2026-01-01 Fact: x'])
   await seed()
   let chats = []
   let calls = 0
@@ -135,11 +135,12 @@ test('the runner: nothing new skips the slot, failures in a row turn the schedul
   await runner.tick()
   await new Promise(r => setTimeout(r, 50))
   assert.equal(calls, 10)
-  assert.ok(existsSync(join(memory.paths(PROJECT).folder, '..', 'tidy-up-state.json')))
+  assert.equal(existsSync(join(memory.paths(PROJECT).folder, '..', 'tidy-up-state.json')), false)
+  assert.ok((await memory.database.readTidy(PROJECT)).revision > 0)
 })
 
 test('session sync: a thread hears MEMORY.md once, then only outside changes, never its own', async t => {
-  const { memory, file, seed } = fixture(t, ['- 2026-01-01 Fact: first'])
+  const { memory, file, seed } = await fixture(t, ['- 2026-01-01 Fact: first'])
   await seed()
   const projects = { bind: async () => PROJECT }
   const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => '/repo' })

@@ -6,7 +6,7 @@ import type { ChildProcess } from 'node:child_process';
  */
 export const SPAWN_AGENT_PROCESS_GROUP = process.platform !== 'win32';
 
-/** Children AhaStation started as the leader of their own process group. */
+/** Children AhaStudio started as the leader of their own process group. */
 const groupLeaders = new WeakSet<object>();
 
 /** Records that `child` was spawned with `detached: SPAWN_AGENT_PROCESS_GROUP`, so it leads its group. */
@@ -26,7 +26,7 @@ export function markProcessGroupLeader<T extends ChildProcess>(child: T): T {
 }
 
 /**
- * Stops `child` and, when AhaStation made it a process group leader, every process in its group.
+ * Stops `child` and, when AhaStudio made it a process group leader, every process in its group.
  * Signalling `-pid` for any other child could hit an unrelated group that happens to share the id.
  */
 export function killProcessTree(child: Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode' | 'kill'>): void {

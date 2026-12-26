@@ -1,22 +1,22 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
+import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { augmentedPath, resolveBinaryFromPath } from '../bin-resolve.js';
+import { localTools, requireMcpNode } from '../local-tools/service.js';
+import { appClientInfo } from '../app-identity.js';
 import type {
   AgentGoalStatus, AgentOutputSlice, AgentSessionDriver, AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from './agent-session-driver.js';
-import { DriverSteerError } from './agent-session-driver.js';
+import { DriverSteerError, validateAhaMcpTools, validateApprovedTools, type AhaMcpToolConfig } from './agent-session-driver.js';
 import {
   CODEX_SANDBOX_TYPE, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, codexPermissionPolicy, effectivePermissionState,
   isMethodNotFoundError, permissionStateFrom, projectCodexAutoSandbox, readCodexAutoReviewDenial, samePermissionState,
   type AgentPermissionState, type CodexPermissionPolicy, type CodexWorkspaceSandbox, type EffectivePermissionState,
   type PermissionExecutionScope,
 } from './agent-permissions.js';
-import { MCP_TOOL_PERMISSIONS, mcpSubWorkerTools, mcpToolsForRole, type McpToolRole } from './mcp-tool-permissions.js';
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
 import {
@@ -35,6 +35,8 @@ const AUTO_SANDBOX_TIMEOUT_MS = 2_000;
  */
 export const CODEX_QUERY_METHODS = new Set([
   'model/list', 'skills/list', 'skills/config/write', 'plugin/installed', 'fuzzyFileSearch', 'account/rateLimits/read',
+  // Read-only, called with refreshToken: false so it never refreshes or rewrites the stored login.
+  'account/read',
   'thread/list', 'thread/read', 'thread/archive', 'thread/unarchive', 'feedback/upload', 'config/read', 'mcpServerStatus/list',
 ]);
 const OUTPUT_LIMIT = 512 * 1024;
@@ -192,7 +194,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
       return {
         id, kind: 'command', command: codexCommandText(item.command) ?? string(item.command) ?? '', cwd: string(item.cwd) ?? null,
         status: codexStatus(item.status),
-        ...(typeof item.aggregatedOutput === 'string' ? { output: item.aggregatedOutput } : {}),
+        ...(typeof item.aggregatedOutput === 'string' && item.aggregatedOutput ? { output: item.aggregatedOutput } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
         ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
         ...done,
@@ -294,47 +296,6 @@ export function codexTimelineEvents(method: string, params: Obj): WorkerTimeline
       return [];
   }
 }
-export function enabledCodexPilot(platform: NodeJS.Platform, setting: boolean, override?: string): boolean {
-  return platform === 'win32' && (override === '1' || (override !== '0' && setting));
-}
-
-// These calls are part of the Worker dispatch contract and still use Worker-scoped auth.
-export const WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('writable-worker');
-
-/** Coordinator tools a Worker allowed to start sub-Workers runs to manage them; none is destructive. */
-export const SUB_WORKER_APPROVED_MCP_TOOLS: readonly string[] = mcpSubWorkerTools('writable-worker');
-
-/**
- * Aha tools a headless Worker runs without a driver prompt: the dispatch contract (the same for
- * every tier, so a Worker switched to full-auto between turns keeps them), plus the sub-Worker
- * tools when the person let this Worker start sub-Workers. Sub-Worker starts stay gated by the
- * orchestration service (depth limit and dispatch confirmation), not by the driver.
- */
-export function workerApprovedMcpTools(options?: {
-  policy?: AgentSessionPolicy;
-  allowSubWorkers?: boolean;
-  role?: Exclude<McpToolRole, 'coordinator'>;
-}): readonly string[] {
-  return mcpToolsForRole(options?.role ?? 'writable-worker', { canDelegate: options?.allowSubWorkers === true });
-}
-
-/**
- * Coordinator tools a session runs without a Codex prompt: reads, plus calls the orchestration
- * service already gates (delegate_task waits for the person's confirmation in chat or in the UI).
- * Argument-sensitive tools go through the authenticated service gate.
- */
-export const COORDINATOR_APPROVED_MCP_TOOLS: readonly string[] = mcpToolsForRole('coordinator')
-  .filter((name) => MCP_TOOL_PERMISSIONS[name].permission !== 'gated');
-
-/**
- * The launch list is independent of the current tier. The host authorizes management and
- * integration requests at call time, including the resolved Git publication target.
- */
-export function coordinatorApprovedMcpTools(_policy: AgentSessionPolicy): readonly string[] {
-  // Argument-sensitive authorization runs in the authenticated orchestration service.
-  return mcpToolsForRole('coordinator');
-}
-
 /**
  * `turn/start` input for a message. Images go as image items; every saved file, images included,
  * is also named with its path in the text so the agent can open it with its own tools.
@@ -356,8 +317,9 @@ export function codexTurnInput(prompt: string, attachments: readonly AgentTurnAt
 }
 
 export function codexMcpConfigArgs(
-  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
+  node: string, mcp: { serverPath: string; env: Record<string, string>; approvedTools: readonly string[]; optional?: boolean },
 ): string[] {
+  validateApprovedTools(mcp.approvedTools);
   const mcpEnv = Object.entries(mcp.env).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(', ');
   return [
     '-c', `mcp_servers.aha.command=${JSON.stringify(node)}`,
@@ -367,7 +329,7 @@ export function codexMcpConfigArgs(
     // An optional server (project memory in a plain conversation) must never fail the conversation
     // or change how Codex itself works.
     ...(mcp.optional ? [] : codexCoordinationArgs),
-    ...(mcp.approvedTools ?? WORKER_APPROVED_MCP_TOOLS)
+    ...mcp.approvedTools
       .flatMap((tool) => ['-c', `mcp_servers.aha.tools.${tool}.approval_mode="approve"`]),
   ];
 }
@@ -385,7 +347,7 @@ const codexCoordinationArgs = [
 ];
 
 export function codexAppServerArgs(
-  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools?: readonly string[]; optional?: boolean },
+  node: string | null, mcp?: { serverPath: string; env: Record<string, string>; approvedTools: readonly string[]; optional?: boolean },
 ): string[] {
   return ['app-server', '--stdio', ...(mcp ? codexMcpConfigArgs(node!, mcp) : [])];
 }
@@ -402,29 +364,28 @@ export function launchCodexPilot(options: {
   env?: Record<string, string>;
   unattendedWorktree?: { gitCommonDir?: string };
   /**
-   * Aha MCP wiring for an orchestration Worker or an orchestrating session; a plain session runs
-   * without it. `requiredTool` must be listed before the thread is usable (default report_done) and
-   * `approvedTools` run without a Codex approval prompt (default report_done, read_board, ask_coordinator, and post_message).
+   * Aha MCP wiring for a Workstream/Swarm sub-agent or coordinating session; a plain session runs
+   * without it. Callers on the Workstream and Swarm planes pass explicit `requiredTool` and
+   * `approvedTools` for each mounted server.
    * `secrets` adds explicit secret strings to redact alongside standard `AHA_*` tokens in `env`.
    */
-  mcp?: {
+  mcp?: AhaMcpToolConfig & {
     serverPath: string;
     env: Record<string, string>;
-    requiredTool?: string | null;
-    approvedTools?: readonly string[];
+    /** Non-fatal MCP tool to warm up before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
+    warmTool?: string | null;
     secrets?: readonly string[];
     /** Not required at startup and no change to Codex's own multi-agent defaults. */
     optional?: boolean;
   };
   events: AgentSessionEvents;
 }): CodexAppServerPilot {
-  const codex = resolveBinaryFromPath('codex');
-  if (!codex) throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
-  const wrapper = /\.(cmd|bat)$/i.test(codex);
-  const node = wrapper || options.mcp ? resolveBinaryFromPath('node') : null;
-  if ((wrapper || options.mcp) && !node) throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
-  const entry = join(dirname(codex), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-  if (wrapper && !existsSync(entry)) throw new Error('Codex npm entry point was not found');
+  if (options.mcp) validateAhaMcpTools(options.mcp);
+  const codex = localTools.get('codex', { fresh: true });
+  if (codex.problem === 'not-found') throw new Error('未找到本机 Codex，请先安装 CLI 或检查启动路径');
+  if (codex.problem === 'node-missing') throw new Error('当前 Codex 启动方式需要 Node，请检查依赖安装');
+  if (!codex.launch) throw new Error(codex.problemText ?? '无法启动 Codex');
+  const node = options.mcp ? requireMcpNode() : null;
 
   const unattended = options.unattendedWorktree;
   const args = [
@@ -436,15 +397,15 @@ export function launchCodexPilot(options: {
       ...(unattended.gitCommonDir ? ['--add-dir', unattended.gitCommonDir] : [])] : []),
     ...codexAppServerArgs(node, options.mcp),
   ];
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: augmentedPath() };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith('AHA_') || (unattended && /^CODEX_(APP|MCP|PLUGIN)_/i.test(key))) delete env[key];
   }
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ASAR;
   Object.assign(env, options.env);
-  const executable = wrapper ? node! : codex;
-  const argv = wrapper ? [entry, ...args] : args;
+  const executable = codex.launch.file;
+  const argv = [...codex.launch.args, ...args];
   const child = process.platform === 'win32'
     ? spawnWindowsCodexJob(executable, argv, options.cwd, env)
     : markProcessGroupLeader(spawn(executable, argv, { cwd: options.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));
@@ -453,8 +414,9 @@ export function launchCodexPilot(options: {
     options.events,
     30_000,
     ahaMcpSecrets(options.mcp?.env, options.mcp?.secrets),
-    options.mcp ? (options.mcp.requiredTool === undefined ? 'report_done' : options.mcp.requiredTool) : null,
+    options.mcp?.requiredTool ?? null,
     options.diagnostics === true, !!unattended,
+    options.mcp?.warmTool ?? null,
   );
 }
 
@@ -497,11 +459,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private stopPromise: Promise<void> | null = null;
   private initialized: Promise<void> | null = null;
   private readonly childClosed: Promise<void>;
+  private readonly untrackOutput: () => void;
   private exited = false;
   /** Resolves only when the OS reports the app-server gone; transport loss alone never resolves it. */
   readonly exitConfirmed: Promise<void>;
   effectiveModel: string | null = null;
   effectiveEffort: string | null = null;
+  /** Thread start and resume take no effort, so the last one asked for goes with every turn that names none. */
+  private wantedEffort: string | null = null;
+  private _optionalMcpReady: boolean | undefined = undefined;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -509,9 +475,11 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     private readonly requestTimeoutMs = 30_000,
     private readonly secrets: readonly string[] = [],
     /** Aha MCP tool the thread must expose before it is usable; null for sessions without Aha MCP. */
-    private readonly requiredMcpTool: string | null = 'report_done',
+    private readonly requiredMcpTool: string | null = null,
     private readonly diagnostics = false,
     private readonly remote = false,
+    /** Non-fatal Aha MCP tool warmed up in `open()` so Codex never caches an empty catalog before Turn 1. */
+    private readonly warmMcpTool: string | null = null,
   ) {
     this.outputBuffer = new RedactedOutputBuffer(secrets, OUTPUT_LIMIT);
     this.exitConfirmed = new Promise((resolve) => {
@@ -544,6 +512,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       this.stderrTail = (this.stderrTail + this.stderrRedactor.push(text)).slice(-STDERR_LIMIT);
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.untrackOutput = trackAgentOutput(child.stdout);
     lines.on('line', (line) => {
       try {
         this.receive(object(JSON.parse(line)));
@@ -570,6 +539,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get busy(): boolean { return this.active !== null; }
   get closing(): boolean { return this.stopping; }
   get latestTurnKey(): string | null { return this.outputTurnKey; }
+  get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
   // Codex merges TOML tables. An empty mcp_servers override leaves user servers enabled.
   private async remoteSettings(cwd: string) {
@@ -598,11 +568,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     })) throw new Error('无法确认远端 Codex 工具隔离，已阻止执行。');
   }
 
-  async open({ cwd, model, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
-    cwd: string; model: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
+  async open({ cwd, model, effort, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
+    cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
     this.scope = executionScope ?? 'sandboxed-worker';
+    this.wantedEffort = effort ?? null;
     this.requestedPermission = permissionStateFrom({ permission, policy });
     const effective = this.clamp(this.requestedPermission).state;
     const wanted = codexPermissionPolicy(effective, this.scope);
@@ -645,17 +616,12 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       // The resumed thread's running token total is unknown until Codex reports it.
       if (resumeSessionId) this.tokenTotal = null;
       this.threadId = id;
-      if (!this.requiredMcpTool) return id;
-      // Codex may cache an empty MCP catalog prepared before the first turn.
-      const inventory = object(await this.request('mcpServerStatus/list', {
-        threadId: id, serverName: 'aha', detail: 'toolsAndAuthOnly',
-      }));
-      const servers: unknown[] = Array.isArray(inventory.data) ? inventory.data : [];
-      const aha = servers.map(object).find((server) => server.name === 'aha');
-      const tools = Object.values(object(aha?.tools)).map(object);
-      const required = this.requiredMcpTool;
-      if (!tools.some((tool) => tool.name === required || tool.name === `mcp__aha__${required}`)) {
-        throw new Error(`Aha MCP did not expose ${required} to the Codex thread`);
+      if (this.requiredMcpTool) {
+        // Codex may cache an empty MCP catalog prepared before the first turn.
+        const found = await this.checkAhaMcpTool(id, this.requiredMcpTool);
+        if (!found) throw new Error(`Aha MCP did not expose ${this.requiredMcpTool} to the Codex thread`);
+      } else if (this.warmMcpTool) {
+        this._optionalMcpReady = await this.warmOptionalAhaMcp(id, this.warmMcpTool);
       }
       return id;
     } catch (error) {
@@ -669,6 +635,38 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       if (picked) this.requestedPermission = picked;
       this.emitPermissionState();
     }
+  }
+
+  private async checkAhaMcpTool(threadId: string, toolName: string, timeoutMs?: number): Promise<boolean> {
+    const inventory = object(await this.request('mcpServerStatus/list', {
+      threadId, serverName: 'aha', detail: 'toolsAndAuthOnly',
+    }, timeoutMs));
+    const servers: unknown[] = Array.isArray(inventory.data) ? inventory.data : [];
+    const aha = servers.map(object).find((server) => server.name === 'aha');
+    const tools = Object.values(object(aha?.tools)).map(object);
+    return tools.some((tool) => tool.name === toolName || tool.name === `mcp__aha__${toolName}`);
+  }
+
+  /** Non-fatal bounded warmup so optional Aha MCP (project memory) is listed before Turn 1. */
+  private async warmOptionalAhaMcp(threadId: string, toolName: string, budgetMs = 4_000): Promise<boolean> {
+    const deadline = Date.now() + budgetMs;
+    while (this.alive) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        if (await this.checkAhaMcpTool(threadId, toolName, Math.min(remaining, 3_000))) return true;
+      } catch (error) {
+        // A slow first listing is retried inside the budget; only a lost app-server ends the warm-up.
+        if (this.disconnected) {
+          console.warn('[codex] optional Aha MCP warmup skipped:', error instanceof Error ? error.message : String(error));
+          return false;
+        }
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, left)));
+    }
+    return false;
   }
 
   private clamp(state: AgentPermissionState) {
@@ -788,7 +786,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   /** One handshake per process, shared by `open` and `query`; a failed one may be retried. */
   private initialize(): Promise<void> {
     this.initialized ??= this.request('initialize', {
-      clientInfo: { name: 'ahastation', title: 'AhaStation', version: '0.1.0' },
+      clientInfo: appClientInfo(),
       ...(this.diagnostics ? { capabilities: { experimentalApi: true } } : {}),
     }).then(
       () => this.write({ method: 'initialized' }),
@@ -872,6 +870,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       usageBaseline: this.tokenTotal, idle, finish, ended: new AbortController(),
     };
     this.active = turn;
+    const turnEffort = effort === undefined ? this.wantedEffort : effort;
     if (this.outputTurnKey !== turnKey) {
       this.outputTurnKey = turnKey;
       this.outputBuffer.reset();
@@ -880,7 +879,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       const result = object(await this.request('turn/start', {
         threadId: this.threadId,
         input: codexTurnInput(prompt, attachments),
-        ...(effort ? { effort } : {}),
+        ...(turnEffort ? { effort: turnEffort } : {}),
         ...(model ? { model } : {}),
         ...(sandboxPolicy ? { sandboxPolicy } : {}),
         ...(wanted ? {
@@ -890,6 +889,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       }));
       const id = string(object(result.turn).id);
       if (!id) throw new Error('Codex did not acknowledge a turn ID');
+      this.wantedEffort = turnEffort;
+      if (model) this.effectiveModel = model;
+      if (turnEffort) this.effectiveEffort = turnEffort;
       this.requestedPermission = requested;
       this.appliedPermission = effectivePermission;
       if (wanted) this.appliedPolicy = wanted;
@@ -1023,6 +1025,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.untrackOutput();
     this.stopPromise = Promise.resolve().then(() => this.stop(interrupt));
     return this.stopPromise;
   }
@@ -1172,6 +1175,9 @@ export class CodexAppServerPilot implements AgentSessionDriver {
         const error = string(object(item.error).message);
         this.append(`\n[MCP ${string(item.server) ?? ''}/${string(item.tool) ?? ''}: ${string(item.status) ?? 'finished'}${error ? ': ' + error : ''}]\n`);
       }
+      if (item.type === 'contextCompaction') {
+        try { this.events.onContextCompacted?.(); } catch { /* ignore listener errors */ }
+      }
     }
     if (method === 'thread/tokenUsage/updated') {
       const tokenUsage = object(params.tokenUsage);
@@ -1317,7 +1323,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       mcpConfirmation;
     if (!approval) {
       if (turn) this.append(`\n[Unsupported Codex request: ${method}]\n`);
-      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStation pilot' } });
+      this.write({ id, error: { code: -32601, message: 'Unsupported request in the AhaStudio pilot' } });
       return;
     }
     const schema = object(params.requestedSchema);

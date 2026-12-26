@@ -8,6 +8,7 @@ export const INTEGRATED_WORKER_CLI_IDS = [
   'opencode',
   'antigravity',
   'grok',
+  'pi',
 ] as const;
 
 export type IntegratedWorkerCliId = (typeof INTEGRATED_WORKER_CLI_IDS)[number];
@@ -25,6 +26,7 @@ const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 const ANTIGRAVITY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const GROK_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
+const PI_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export const WORKER_LAUNCH_OPTION_CATALOG: Record<
   IntegratedWorkerCliId,
@@ -93,6 +95,14 @@ export const WORKER_LAUNCH_OPTION_CATALOG: Record<
     supportsEffort: true,
     effortLevels: GROK_EFFORTS,
     seedModels: ['grok-4.6-beta', 'grok-4.5', 'grok-code-fast-1'],
+  },
+  pi: {
+    cliId: 'pi',
+    command: 'pi',
+    modelFlag: '--model',
+    supportsEffort: true,
+    effortLevels: PI_EFFORTS,
+    seedModels: [],
   },
 };
 
@@ -240,6 +250,9 @@ export function resolveWorkerLaunchConfig(input: {
         break;
       case 'grok':
         extraArgs.push('--reasoning-effort', effort);
+        break;
+      case 'pi':
+        extraArgs.push('--thinking', effort);
         break;
     }
   }

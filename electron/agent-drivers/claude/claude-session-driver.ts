@@ -17,7 +17,7 @@ import type {
   PermissionApplyResult,
   TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
-import { DriverSteerError } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError, validateAhaMcpTools } from '../../orchestration/agent-session-driver.js';
 import {
   DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, claudePermissionPlan, classifyClaudeModeRefusal, effectivePermissionState,
   permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
@@ -136,18 +136,13 @@ export interface ClaudeDriverOptions {
   gracefulCloseMs?: number;
   requestTimeoutMs?: number;
   setupTimeoutMs?: number;
-  /**
-   * The process was launched with the Aha MCP server (`--mcp-config`). A Coordinator's Aha tools all
-   * run unprompted (the orchestration service gates the ones that change Workers or Git history);
-   * a Worker's run unprompted only for its dispatch contract. `requiredTool` must be listed before
-   * the session is usable.
-   */
+  /** Mounted Aha server with explicit readiness and worker permissions. */
   ahaMcp?: {
     role: 'coordinator' | 'worker';
-    requiredTool?: string | null;
-    allowSubWorkers?: boolean;
-    /** Explicit Aha MCP tools auto-approved for a worker; omitted falls back to the legacy dispatch contract. */
-    approvedTools?: readonly string[];
+    requiredTool: string | null;
+    /** Non-fatal tool to wait briefly for before Turn 1 when `requiredTool` is null (e.g. optional project memory). */
+    warmTool?: string | null;
+    approvedTools: readonly string[];
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
@@ -223,6 +218,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private modelOptions: CodexModelOption[] = [];
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
+  private _optionalMcpReady: boolean | undefined = undefined;
   /** Context window Claude Code reported in a result's `modelUsage`, once seen. */
   private contextWindow: number | null = null;
   private lastCallUsage: Record<string, number> | null = null;
@@ -238,6 +234,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     private readonly events: AgentSessionEvents,
     options: ClaudeDriverOptions = {},
   ) {
+    if (options.ahaMcp) validateAhaMcpTools(options.ahaMcp);
     this.claudeSessionId = options.sessionId ?? null;
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.requestedPermission = permissionStateFrom({ permission: options.permission, policy: options.policy ?? 'workspace-write' });
@@ -277,6 +274,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   get latestTurnKey(): string | null { return this.outputTurnKey; }
   get effectiveModel(): string | null { return this.currentModel; }
   get effectiveEffort(): string | null { return this.currentEffort; }
+  get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
   models(): CodexModelOption[] {
     return this.modelOptions;
@@ -348,7 +346,16 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         await this.setEffort(effort);
       }
       await this.applyPermission(permissionStateFrom({ permission, policy }));
-      if (this.ahaMcp?.requiredTool) await this.waitForAhaTool(this.ahaMcp.requiredTool);
+      if (this.ahaMcp?.requiredTool) {
+        await this.waitForAhaTool(this.ahaMcp.requiredTool);
+      } else if (this.ahaMcp?.warmTool) {
+        this._optionalMcpReady = await this.waitForAhaTool(this.ahaMcp.warmTool, 5_000)
+          .then(() => true)
+          .catch((error) => {
+            console.warn('[claude] optional Aha MCP did not become ready before turn 1:', error instanceof Error ? error.message : String(error));
+            return false;
+          });
+      }
       while (this.pickedWhileStarting) {
         const picked = this.pickedWhileStarting;
         this.pickedWhileStarting = null;
@@ -427,17 +434,18 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   /** Claude connects MCP servers in the background; poll until Aha lists the tool or settles without it. */
-  private async waitForAhaTool(tool: string): Promise<void> {
-    const deadline = Date.now() + this.setupTimeoutMs;
+  private async waitForAhaTool(tool: string, timeoutMs = this.setupTimeoutMs): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
     let state = 'missing';
     for (;;) {
-      const status = asObject(await this.rpc.request('mcp_status', {}, { timeoutMs: 15_000 }));
+      const remaining = Math.max(1_000, deadline - Date.now());
+      const status = asObject(await this.rpc.request('mcp_status', {}, { timeoutMs: Math.min(15_000, remaining) }));
       const aha = asArray(status.mcpServers).map(asObject).find((server) => server.name === 'aha');
       state = asNonEmptyText(aha?.status) ?? 'missing';
       const names = asArray(aha?.tools).map((entry) => (typeof entry === 'string' ? entry : asText(asObject(entry).name)));
       if (names.some((name) => name === tool || name === `mcp__aha__${tool}`)) return;
       if (AHA_MCP_FINAL_STATES.has(state) || Date.now() >= deadline) break;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(10, deadline - Date.now()))));
     }
     throw new Error(`Aha MCP did not expose ${tool} to Claude Code (${state})`);
   }
@@ -446,8 +454,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private ahaDecision(toolName: string): 'allow' | 'ask' | 'deny' | null {
     const tool = this.ahaMcp ? parseAhaMcpToolName(toolName) : null;
     return tool ? ahaToolDecision(this.ahaMcp!.role, tool, this.policy, {
-      allowSubWorkers: this.ahaMcp!.allowSubWorkers,
-      ...(this.ahaMcp!.approvedTools !== undefined ? { approvedTools: this.ahaMcp!.approvedTools } : {}),
+      approvedTools: this.ahaMcp!.approvedTools,
     }) : null;
   }
 
@@ -932,6 +939,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       } else if (record.compact_result === 'success' && !turn.compactBoundarySeen) {
         turn.compactNoticeSeen = true;
         this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+        try { this.events.onContextCompacted?.(); } catch { /* ignore listener errors */ }
       } else if (record.compact_result === 'failed' && !turn.cancelRequested) {
         turn.compactNoticeSeen = true;
         const detail = asNonEmptyText(record.compact_error);
@@ -953,6 +961,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
         level: 'info',
         text: formatClaudeCompactNotice(record.compact_metadata),
       });
+      try { this.events.onContextCompacted?.(); } catch { /* ignore listener errors */ }
       return;
     }
     if (subtype === 'api_retry') {
@@ -1438,9 +1447,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     const event = input.hook_event_name;
     const turn = this.active;
     const pending = turn?.steer;
-    const toolName = asNonEmptyText(input.tool_name) ?? '';
-    const settledByReportDone = event === 'PostToolUse' && /(?:^|__)report_done$/i.test(toolName);
-    const deliver = pending && !signal.aborted && this.alive && !turn.cancelRequested && !settledByReportDone &&
+    const deliver = pending && !signal.aborted && this.alive && !turn.cancelRequested &&
       !input.agent_id && (!input.session_id || input.session_id === this.claudeSessionId) &&
       (event === 'Stop' || event === 'PostToolUse');
     let response: Obj = {};
@@ -1505,7 +1512,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
           hookEventName: 'PreToolUse',
           permissionDecision: decision,
           permissionDecisionReason: decision === 'allow'
-            ? 'AhaStation orchestration tool for this role.'
+            ? 'AhaStudio orchestration tool for this role.'
             : AHA_TOOL_DENIED,
         },
       };
@@ -1537,7 +1544,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             permissionDecision: 'ask',
-            permissionDecisionReason: 'Read-only mode: AhaStation checks this command.',
+            permissionDecisionReason: 'Read-only mode: AhaStudio checks this command.',
           },
         };
       }
@@ -1576,7 +1583,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
     this.sawEvidence(turn);
 
-    // The role's Aha tools never wait on a prompt, read-only included: report_done must always work.
+    // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     // A request only the person may answer skips every allowlist below and goes to the person.
     const personOnly = claudeRequestRequiresPerson(toolName, req);

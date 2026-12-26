@@ -1,5 +1,5 @@
 // W2a.1 review fixes: Orchestrator turns persisted for crash recovery (P1-3), read-only gates (P1-5),
-// D1 ownership + read-only legacy session import (P1-7), the workstreamsEnabled rollback (P1-8),
+// D1 ownership (P1-7), Orchestrators never acting as a Swarm lobby (P1-8),
 // shared attachment checks (P1-9), queuedAt-based person confirmation (P1-10),
 // and busy / cross-repo re-assignment (P2-2).
 import assert from 'node:assert/strict';
@@ -17,7 +17,6 @@ import { AgentSessionManager } from '../dist-electron/orchestration/agent-sessio
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { WorkstreamAgentRunner } from '../dist-electron/workstream/workstream-agent-runner.js';
 import {
-  resolveAgentSessionStorageFiles,
   shutdownWorkstreamRuntime,
   WorkstreamSessionSync,
 } from '../dist-electron/workstream/workstream-session-sync.js';
@@ -97,87 +96,38 @@ test('P1-10: host-composed text runs as a system turn and is never a person turn
   await manager.interrupt(session.id);
 });
 
-test('P1-7: sessions belong to the active Workstream; the legacy agent-sessions.json is imported read-only and never written', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-agent-session-legacy-'));
-  // Runs last (after both managers are disposed) and waits out any pending snapshot write.
-  t.after(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 100 });
-  });
-  const legacy = join(dir, 'agent-sessions.json');
-  const legacyBody = JSON.stringify({
-    version: 1,
-    sessions: [{
-      id: 'agent-session-00000000-0000-4000-8000-000000000001', provider: 'codex', title: 'old chat', cwd, model: null, effort: null,
-      policy: 'workspace-write', network: false, orchestration: false, providerSessionId: 'thread-old', createdAt: 1,
-      timeline: { header: { workerHandle: 'x', providerSessionId: 'thread-old', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0 }, turns: [] },
-    }],
-  });
-  writeFileSync(legacy, legacyBody);
-  mkdirSync(join(dir, 'workstreams'));
-  const own = join(dir, 'workstreams', 'agent-sessions.json');
-  const { manager } = mockManager(t, {
-    storageFile: () => own, legacyStorageFile: () => legacy, workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_default01',
-  });
-  const imported = manager.list().find((s) => s.providerSessionId === 'thread-old');
-  assert.ok(imported, 'the legacy session is imported');
-  assert.deepEqual([imported.workstreamId, imported.sessionRole], ['ws_default01', 'standalone']);
+test('P1-7: every new session belongs to the active Workstream', async (t) => {
+  const { manager } = mockManager(t, { defaultWorkstreamId: () => 'ws_default01' });
   const fresh = await manager.create({ cwd, policy: 'workspace-write' });
   assert.deepEqual([fresh.workstreamId, fresh.sessionRole], ['ws_default01', 'standalone'], 'D1: every new session has a Workstream');
-  assert.equal((await manager.send(fresh.id, { text: 'hello' })).status, 'accepted');
-  await waitFor(() => existsSync(own) && readFileSync(own, 'utf8').includes(fresh.id), { label: 'new store written' });
-  await manager.dispose();
-  assert.equal(readFileSync(legacy, 'utf8'), legacyBody, 'the legacy file is byte-for-byte unchanged');
-  // A restart reads the Workstream-owned file, not the legacy one.
-  const { manager: again } = mockManager(t, {
-    storageFile: () => own, legacyStorageFile: () => legacy, workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_default01',
-  });
-  assert.ok(again.list().some((s) => s.id === fresh.id));
-  assert.ok(again.list().every((s) => s.workstreamId === 'ws_default01'));
-  assert.equal(readFileSync(legacy, 'utf8'), legacyBody);
 });
 
-test('P1-8: with Workstreams off a stored Orchestrator falls back to a plain S2 conversation (lobby), and back when on again', async (t) => {
-  let enabled = true;
-  const { manager, launches } = mockManager(t, { workstreamsEnabled: () => enabled });
+test('an Orchestrator never becomes a Swarm lobby', async (t) => {
+  const { manager, launches } = mockManager(t);
   const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: 'ws_toggle01', sessionRole: 'orchestrator' });
   assert.deepEqual([launches.at(-1).workstreamId, launches.at(-1).swarmLobby], ['ws_toggle01', undefined]);
-  enabled = false;
-  assert.equal((await manager.send(session.id, { text: '/compact' })).status !== undefined, true);
-  await manager.interrupt(session.id);
-  // A fresh process (as after a restart with the switch off) mounts the S2 lobby, keeping the ownership data.
-  assert.equal((await manager.setSwarm(session.id, 'sw_fallback')).ok, true, 'S2 Swarm binding works again');
-  assert.equal(launches.at(-1).workstreamId, undefined);
-  assert.equal(manager.list()[0].workstreamId, 'ws_toggle01', 'the ownership data is kept');
-  assert.equal(launches.at(-1).swarmId, 'sw_fallback');
-  assert.equal((await manager.setSwarm(session.id, null)).ok, true);
-  enabled = true;
-  assert.equal((await manager.setWorkstream(session.id, 'ws_toggle01')).ok, true);
-  assert.deepEqual([launches.at(-1).workstreamId, launches.at(-1).swarmLobby], ['ws_toggle01', undefined]);
+  assert.equal((await manager.setSwarm(session.id, 'sw_fallback')).ok, false);
 });
-
 test('P1-3: a real Orchestrator turn is persisted as running; a crash mid-turn reopens with an unknown outcome and suspended wakes', async (t) => {
   const root = tmpDir(t);
   const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
-  const { manager } = mockManager(t);
+  const { manager } = mockManager(t, { flushOrchestration: () => rt.store.flushDurable() });
   const session = await manager.create({ cwd, policy: 'workspace-write', workstreamId: rt.ws.id, sessionRole: 'orchestrator' });
   rt.service.restoreOrchestratorSession(rt.ws.id, session.id);
   const sync = new WorkstreamSessionSync(rt.service, (id) => manager.activeTurnOrigin(id));
   const off = manager.onSessionsChanged((sessions) => sync.onSessionsChanged(sessions));
   t.after(off);
   assert.equal((await manager.send(session.id, { text: 'WAIT_FOR_INTERRUPT' })).status, 'accepted');
-  const file = join(root, 'workstreams', rt.ws.id, 'workstream.json');
-  const onDisk = () => JSON.parse(readFileSync(file, 'utf8')).agents.find((a) => a.id === rt.ws.orchestratorAgentId);
-  assert.equal(onDisk().status, 'running', 'running is on disk before the turn can do anything');
-  // Crash: a fresh store loads the files as they are (no clean shutdown).
-  const reloaded = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  reloaded.load();
+  const onDisk = () => rt.store.db.getAgent({ workstreamId: rt.ws.id, agentId: rt.ws.orchestratorAgentId });
+  assert.equal((await onDisk()).status, 'running');
+  const reloaded = new WorkstreamStore({ db: rt.store.db, rootDir: () => root });
+  await reloaded.load();
   t.after(() => reloaded.close());
   assert.equal(reloaded.getAgent(rt.ws.id, rt.ws.orchestratorAgentId).lastOutcomeUnknown, true);
   assert.equal(reloaded.isWakeSuspended(rt.ws.id), true, 'system wakes wait for the person');
-  // A turn that ends normally returns the record to idle.
+  off();
   await manager.interrupt(session.id);
-  await waitFor(() => onDisk().status === 'idle', { label: 'idle persisted' });
+  assert.equal((await onDisk()).lastOutcomeUnknown, true);
 });
 
 function captureIpc(t) {
@@ -225,7 +175,7 @@ test('P1-5 / P1-9: read-only Workstreams start nothing; Orchestrator attachments
   const realReadOnly = rt.store.isWorkstreamReadOnly.bind(rt.store);
   rt.store.isWorkstreamReadOnly = (id) => id === rt.ws.id || realReadOnly(id);
   t.after(() => { rt.store.isWorkstreamReadOnly = realReadOnly; });
-  const before = readFileSync(join(root, 'workstreams', rt.ws.id, 'workstream.json'), 'utf8');
+  const before = await rt.store.db.getWorkstream({ id: rt.ws.id });
   for (const [ch, payload] of [
     ['ensure-orchestrator', { workstreamId: rt.ws.id }],
     ['send-to-agent', { workstreamId: rt.ws.id, agentId: orchestrator, text: 'hi' }],
@@ -236,7 +186,7 @@ test('P1-5 / P1-9: read-only Workstreams start nothing; Orchestrator attachments
   }
   assert.equal(calls.ensure, 0, 'no Orchestrator CLI was started');
   assert.equal(calls.sent, 0);
-  assert.equal(readFileSync(join(root, 'workstreams', rt.ws.id, 'workstream.json'), 'utf8'), before, 'the snapshot file is untouched');
+  assert.deepEqual(await rt.store.db.getWorkstream({ id: rt.ws.id }), before);
 });
 
 test('P2-2: SendMessage(taskId) refuses a busy agent and a task of another repository', async (t) => {
@@ -318,7 +268,7 @@ test('N-1: Orchestrator turns ending in failed or suspended mark lastOutcomeUnkn
   assert.equal(afterIdle.lastOutcomeUnknown, false);
 });
 
-test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally', async (t) => {
+test('N-2: shutdownWorkstreamRuntime always flushes and closes store in finally', async () => {
   const order = [];
   const warnings = [];
   await shutdownWorkstreamRuntime({
@@ -425,6 +375,7 @@ test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write ga
   let swarmWrites = 0;
   const fakeSwarmService = {
     store: {
+      flushDurable: async () => {},
       listSessions: () => [],
       getSession: () => undefined,
       getMember: () => undefined,
@@ -465,72 +416,12 @@ test('N-5(1): legacy agent-sessions:* and swarm:* IPC enforce read-only write ga
   assert.equal(swarmWrites, 0, 'no Swarm mutation reached the service');
 });
 
-test('N-5(2): main session file selection preserves sessions across on → off → on roundtrips without touching legacy file', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aha-session-roundtrip-'));
-  t.after(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    rmSync(dir, { force: true, recursive: true, maxRetries: 10, retryDelay: 100 });
-  });
-  const legacy = join(dir, 'agent-sessions.json');
-  const own = join(dir, 'workstreams', 'agent-sessions.json');
-  const legacyBody = JSON.stringify({
-    version: 1,
-    sessions: [{
-      id: 'agent-session-00000000-0000-4000-8000-000000000009', provider: 'codex', title: 'legacy chat', cwd, model: null, effort: null,
-      policy: 'workspace-write', network: false, orchestration: false, providerSessionId: 'thread-legacy', createdAt: 1,
-      timeline: { header: { workerHandle: 'x', providerSessionId: 'thread-legacy', cliId: 'codex', model: null, readOnly: false, alive: false, seq: 0 }, turns: [] },
-    }],
-  });
-  writeFileSync(legacy, legacyBody);
-
-  // Off before migration: reads legacy directly.
-  assert.deepEqual(
-    resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: false }),
-    { storageFile: legacy, ensureWorkstreamsDir: false },
-  );
-
-  // Step 1: ON — imports legacy read-only, writes new session into workstreams/agent-sessions.json.
-  const on1 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: true });
-  assert.deepEqual(on1, { storageFile: own, legacyStorageFile: legacy, ensureWorkstreamsDir: true });
-  mkdirSync(join(dir, 'workstreams'), { recursive: true });
-  const { manager: m1 } = mockManager(t, {
-    storageFile: () => on1.storageFile, legacyStorageFile: () => on1.legacyStorageFile,
-    workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_rt01',
-  });
-  const sOn = await m1.create({ cwd, policy: 'workspace-write' });
-  assert.equal((await m1.send(sOn.id, { text: 'created while on' })).status, 'accepted');
-  await waitFor(() => existsSync(own) && readFileSync(own, 'utf8').includes(sOn.id), { label: 'workstream sessions saved' });
-  await m1.dispose();
-
-  // Step 2: OFF — workstreams/agent-sessions.json exists, so storage stays there and keeps sOn + adds sOff.
-  const off2 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: false });
-  assert.deepEqual(off2, { storageFile: own, ensureWorkstreamsDir: true });
-  const { manager: m2 } = mockManager(t, { storageFile: () => off2.storageFile, workstreamsEnabled: () => false });
-  assert.ok(m2.list().some((s) => s.id === sOn.id), 'sessions created while ON remain visible when OFF');
-  const sOff = await m2.create({ cwd, policy: 'workspace-write' });
-  assert.equal((await m2.send(sOff.id, { text: 'created while off' })).status, 'accepted');
-  await waitFor(() => readFileSync(own, 'utf8').includes(sOff.id), { label: 'off session saved' });
-  await m2.dispose();
-
-  // Step 3: ON again — both sOn, sOff and imported legacy chat survive, legacy file untouched.
-  const on3 = resolveAgentSessionStorageFiles({ userDataDir: dir, workstreamsEnabled: true });
-  assert.deepEqual(on3, { storageFile: own, legacyStorageFile: legacy, ensureWorkstreamsDir: true });
-  const { manager: m3 } = mockManager(t, {
-    storageFile: () => on3.storageFile, legacyStorageFile: () => on3.legacyStorageFile,
-    workstreamsEnabled: () => true, defaultWorkstreamId: () => 'ws_rt01',
-  });
-  assert.ok(m3.list().some((s) => s.providerSessionId === 'thread-legacy'));
-  assert.ok(m3.list().some((s) => s.id === sOn.id));
-  assert.ok(m3.list().some((s) => s.id === sOff.id));
-  assert.equal(readFileSync(legacy, 'utf8'), legacyBody, 'legacy agent-sessions.json stays byte-for-byte intact');
-});
-
 test('N-5(4): measureOutcome rejects with outcome_unmeasurable when an untracked path vanishes (ENOENT)', async (t) => {
   const root = tmpDir(t);
   const repo = makeRepo(root, { 'base.txt': 'ok\n' });
   writeFileSync(join(repo, 'ephemeral.tmp'), 'gone mid-check');
-  const store = new WorkstreamStore({ rootDir: () => join(root, 'workstreams') });
-  store.load();
+  const { runtimeStore } = await import('./helpers/sqlite-runtime.mjs');
+  const store = await runtimeStore(t, root);
   t.after(() => store.close());
   const runner = new WorkstreamAgentRunner({
     store,
@@ -593,7 +484,6 @@ test('P1-07: real provider onTurnCompleted failure keeps status failed (not idle
   };
   const manager = new AgentSessionManager({
     launch: (_sid, _cwd, events) => { driverEvents = events; return fakeDriver; },
-    workstreamsEnabled: () => true,
     workstreamInstructions: () => 'orchestrator rules',
     onSessionIdle: () => { idleSignals += 1; },
   });

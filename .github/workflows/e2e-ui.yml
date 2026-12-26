@@ -1,0 +1,117 @@
+name: UI E2E
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Target runner OS matrix
+        type: choice
+        default: default-matrix
+        options:
+          - default-matrix
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+          - all
+
+concurrency:
+  group: e2e-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  ui-e2e:
+    name: UI E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # pull_request: ubuntu + windows; push to main and "all": + macOS; single-OS choices as named.
+        os: ${{ fromJSON(inputs.os == 'all' && '["ubuntu-latest","macos-latest","windows-latest"]' || inputs.os == 'ubuntu-latest' && '["ubuntu-latest"]' || inputs.os == 'windows-latest' && '["windows-latest"]' || inputs.os == 'macos-latest' && '["macos-latest"]' || (github.event_name == 'push' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","windows-latest"]')) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Configure git defaults for test repos
+        run: |
+          git config --global user.name "AhaStudio CI"
+          git config --global user.email "ci@ahastudio.local"
+          git config --global init.defaultBranch main
+          git config --global core.autocrlf input
+          git config --global core.longpaths true
+
+      - name: Cache speaker model asset
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vibe-meet-cache
+          key: speaker-model-campplus-v1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Cache Electron binary download
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: electron-bin-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-bin-${{ runner.os }}-
+
+      - name: Ensure Electron binary is present
+        env:
+          electron_config_cache: ${{ runner.temp }}/electron-cache
+        run: node node_modules/electron/install.js
+
+      - name: Production build (Vite & Electron)
+        env:
+          VIBE_MEET_CACHE_DIR: ${{ runner.temp }}/vibe-meet-cache
+        run: npm run build
+
+      - name: Allow Electron's sandbox in unprivileged user namespaces (Ubuntu 24.04)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run UI E2E suite (Linux, xvfb)
+        if: runner.os == 'Linux'
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          AHA_E2E_ARTIFACTS_DIR: ${{ runner.temp }}/e2e-ui-artifacts
+        run: xvfb-run -a npm run test:e2e:ui
+
+      - name: Run UI E2E suite
+        if: runner.os != 'Linux'
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          AHA_E2E_ARTIFACTS_DIR: ${{ runner.temp }}/e2e-ui-artifacts
+        run: npm run test:e2e:ui
+
+      - name: Upload UI E2E artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-ui-artifacts-${{ matrix.os }}
+          path: ${{ runner.temp }}/e2e-ui-artifacts
+          if-no-files-found: ignore
+          retention-days: 7

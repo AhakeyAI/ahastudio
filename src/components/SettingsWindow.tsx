@@ -1,20 +1,17 @@
 import { X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
+import { SETTINGS_SECTIONS } from '../lib/settings-sections';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
+import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
+import { SettingsAppInfo } from './SettingsAppInfo';
 import { TerminalSettingsPanel } from './TerminalSettingsPanel';
 import { VoiceInputSettingsPanel } from './VoiceInputSettingsPanel';
 import './settings-window.css';
 
-export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
-  { id: 'appearance', label: '外观' },
-  { id: 'terminal', label: '终端' },
-  { id: 'voice-input', label: '语音输入' },
-  { id: 'cli-agents', label: 'CLI 与 Agent' },
-  { id: 'collaboration', label: '跨设备协作' },
-];
+export { SETTINGS_SECTIONS };
 
 function initialSection(): SettingsSection {
   const focus = new URLSearchParams(window.location.search).get('focus');
@@ -47,6 +44,7 @@ export function SettingsWindow() {
               {section.label}
             </button>
           ))}
+          <SettingsAppInfo onOpenUpdates={() => setActiveSection('updates')} />
         </nav>
         <main className="settings-content">
           {activeSection === 'appearance' && <AppearanceSettingsPanel />}
@@ -54,6 +52,7 @@ export function SettingsWindow() {
           {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
           {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
           {activeSection === 'collaboration' && <CollaborationSettingsPanel />}
+          {activeSection === 'updates' && <AppUpdateSettingsPanel />}
         </main>
       </div>
     </div>

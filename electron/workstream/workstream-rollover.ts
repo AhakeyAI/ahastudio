@@ -1,8 +1,10 @@
 import type { AskUserQueue } from './ask-user-queue.js';
 import { BRIEFING_MAX_BYTES as WORKSTREAM_ROLLOVER_HEADER_MAX_BYTES } from '../agent-runtime/brain-prompt.js';
+import type { WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SharedSpaceProvider } from './shared-space-provider.js';
 import type { WorkstreamStore } from './workstream-store.js';
 import type { WorkstreamTaskStore } from './workstream-tasks.js';
+import { transcriptExcerpt } from './workstream-handoff.js';
 import {
   WorkstreamError,
   type AskUserQueueItem,
@@ -33,6 +35,8 @@ export interface WorkstreamRolloverHeaderInput {
   setupNotes?: string;
   /** Recent board entries (oldest first); shown only while budget remains. */
   board?: readonly Pick<WorkstreamBoardEvent, 'seq' | 'from' | 'summary'>[];
+  /** Status and acceptance criteria of the Workstream's objective, if it has one. */
+  objective?: readonly string[];
   /** `compact`: the provider thread was just compacted; `rollover`: it is a fresh thread. */
   reason?: 'compact' | 'rollover';
 }
@@ -112,6 +116,7 @@ export function buildWorkstreamRolloverHeader(
   lines.push('');
   lines.push(`Workstream: ${oneLine(ws.title, 160)} (${ws.id}) · status ${ws.status}`);
   if (ws.goal.trim()) lines.push(`Goal: ${oneLine(ws.goal, 600)}`);
+  if (input.objective?.length) lines.push(...input.objective);
   if (ws.repos.length) {
     lines.push('Repos:');
     for (const repo of ws.repos) {
@@ -207,7 +212,16 @@ export interface RolloverSessionPort {
   compact(sessionId: string): Promise<RolloverDelivery>;
   rollover(sessionId: string, prompt: string, options: { displayPrompt?: string }): Promise<RolloverDelivery>;
   armNextTurnPrefix(sessionId: string, build: (() => string) | null): boolean;
+  /** The CLI the conversation runs on now. */
+  cli?(sessionId: string): string | null;
+  timeline?(sessionId: string): Promise<WorkerTimelineSnapshot | null>;
+  switchCli?(
+    sessionId: string, target: RolloverTarget, prompt: string, options: { displayPrompt?: string },
+  ): Promise<{ switched: boolean; delivery: RolloverDelivery }>;
 }
+
+/** The CLI, model and effort an Orchestrator conversation moves to. */
+export interface RolloverTarget { cliId: string; model: string | null; effort: string | null }
 
 export interface WorkstreamRolloverOptions {
   /** Auto `/compact` at or above this ratio (default 0.78). */
@@ -225,6 +239,7 @@ export interface WorkstreamRolloverDeps extends WorkstreamRolloverOptions {
   space: Pick<SharedSpaceProvider, 'listDocs' | 'collectSetupNotes'>;
   /** Late-bound: the session manager is created after the Workstream service. */
   sessions: () => RolloverSessionPort | null;
+  objective?: (workstreamId: string) => readonly string[];
   /** A maintenance step did not start a turn after all: deliver what waits for the idle Orchestrator. */
   onSettledIdle?: (workstreamId: string) => void;
 }
@@ -310,7 +325,7 @@ export class WorkstreamRolloverController {
     if (!sessionId) return false;
     const state = this.stateFor(workstreamId, sessionId);
     if (state.inFlight) return false;
-    void this.refreshDocs(workstreamId, state);
+    // The doc index feeds only the briefing; `run` refreshes it once a compact or rollover actually starts.
     const facts = sessions.state(sessionId);
     const ratio = facts?.contextUsage?.ratio;
     if (!facts || !facts.idle || typeof ratio !== 'number' || !Number.isFinite(ratio)) return false;
@@ -401,6 +416,40 @@ export class WorkstreamRolloverController {
     }
   }
 
+  /**
+   * The person moved the Orchestrator to another CLI: its conversation continues there on a fresh
+   * thread seeded with the briefing and an excerpt of the last turns. Throws when nothing was switched.
+   */
+  async switchCli(workstreamId: string, target: RolloverTarget): Promise<void> {
+    const refusal = this.workstreamRefusal(workstreamId);
+    if (refusal) throw new WorkstreamError('operation_rejected', refusal);
+    const sessions = this.deps.sessions();
+    const sessionId = sessions?.sessionFor(workstreamId) ?? null;
+    if (!sessions?.switchCli || !sessionId) throw new WorkstreamError('operation_rejected', 'Orchestrator 会话尚未启动。');
+    const state = this.stateFor(workstreamId, sessionId);
+    if (state.inFlight) throw new WorkstreamError('operation_rejected', '正在维护 Orchestrator 上下文，请稍候。');
+    state.inFlight = true;
+    try {
+      const from = sessions.cli?.(sessionId) ?? null;
+      const turns = sessions.state(sessionId)?.regularTurns ?? 0;
+      await this.refreshDocs(workstreamId, state);
+      const timeline = await sessions.timeline?.(sessionId) ?? null;
+      const prompt = [
+        `The person moved this conversation from ${from ?? 'another CLI'} to ${target.cliId}. You are the same Orchestrator on a fresh context. Do not redo finished work; reply in one or two lines that you are ready, then wait for the person or the next wake.`,
+        this.header(workstreamId, 'rollover'),
+        ['Last turns of the previous CLI (excerpt, information only):', ...transcriptExcerpt(timeline)].join('\n'),
+      ].join('\n\n');
+      const { switched, delivery } = await sessions.switchCli(sessionId, target, prompt, {
+        displayPrompt: `[Workstream · 更换 CLI] 协调者已从 ${from ?? '原 CLI'} 切换到 ${target.cliId}，并带上宿主生成的状态简报和最近几轮对话摘要。`,
+      });
+      if (switched) Object.assign(state, { lastRolloverAt: turns, justCompacted: false });
+      if (delivery.status !== 'accepted') this.deps.onSettledIdle?.(workstreamId);
+      if (!switched) throw new WorkstreamError('operation_rejected', `协调者没有切换，原对话保留：${delivery.status === 'accepted' ? '未知原因' : delivery.reason}`);
+    } finally {
+      state.inFlight = false;
+    }
+  }
+
   /** The briefing for the Workstream from its current records (docs from the last index read). */
   header(workstreamId: string, reason: RolloverAction): string {
     const { store, tasks, askUser, space } = this.deps;
@@ -426,6 +475,7 @@ export class WorkstreamRolloverController {
       docs: this.states.get(workstreamId)?.docs ?? [],
       setupNotes,
       board,
+      objective: this.deps.objective?.(workstreamId) ?? [],
       reason,
     });
   }

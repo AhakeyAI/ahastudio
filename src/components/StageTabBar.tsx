@@ -1,8 +1,8 @@
 import { agentSessionClient } from '../lib/agent-session-client';
 import { useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
-import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History, MessageSquarePlus, Search, SquareTerminal } from 'lucide-react';
+import { Activity, Globe, Terminal, FileText, X, Plus, SquareArrowOutUpRight, MessagesSquare, History, Layers, MessageSquarePlus, Search, SquareTerminal } from 'lucide-react';
 import type { StageWindow, StageWindowType, StageWindowOptions } from '../lib/stage-window-store';
-import { filterLauncherAgents, launcherAgents, launcherCatalog, type LauncherAgent } from '../lib/launcher-catalog';
+import { filterLauncherAgents, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { sessionTabStatus } from '../lib/session-tab-status';
 import { terminalSessionStore } from '../lib/terminal-session-store';
 import { TerminalProfileIcon } from './TerminalProfileIcon';
@@ -12,6 +12,8 @@ import { Badge, Popover, PopoverContent, PopoverTrigger, ShortcutChip, Tooltip, 
 interface StageTabBarProps {
   windows: StageWindow[];
   activeWindowId: string | null;
+  /** The tab shown in the main stage's secondary split pane, marked beside the active one. */
+  splitWindowId?: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onCreate: (type: StageWindowType, opts?: StageWindowOptions) => void;
@@ -21,8 +23,9 @@ interface StageTabBarProps {
   renderTabBadge?: (win: StageWindow) => ReactNode;
   /** Shows the folder's past Codex conversations; without it the menu does not offer them. */
   onOpenHistory?: () => void;
-  /** Top row of the + menu: the full new-conversation dialog. */
+  /** Top rows of the + menu: a conversation with the default agent, or the Workstream template dialog. */
   onNewConversation?: () => void;
+  onNewWorkstream?: () => void;
 }
 
 const ACTIVITY_TAB_ID = 'activity-default';
@@ -42,6 +45,7 @@ const matchesQuery = (text: string, query: string) => text.toLowerCase().include
 export function StageTabBar({
   windows,
   activeWindowId,
+  splitWindowId = null,
   onSelect,
   onClose,
   onCreate,
@@ -50,13 +54,15 @@ export function StageTabBar({
   renderTabBadge,
   onOpenHistory,
   onNewConversation,
+  onNewWorkstream,
 }: StageTabBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [query, setQuery] = useState('');
-  useSyncExternalStore(terminalSessionStore.subscribe, terminalSessionStore.getSnapshot);
-  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
+  useSyncExternalStore(terminalSessionStore.subscribeOverview, terminalSessionStore.getOverviewSnapshot);
+  const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   // The catalog is cached app-wide, so the menu opens with the last lists while a rescan runs.
   const catalog = useSyncExternalStore(launcherCatalog.subscribe, launcherCatalog.getSnapshot);
+  const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
 
   const setOpen = (open: boolean) => {
     setMenuOpen(open);
@@ -73,10 +79,11 @@ export function StageTabBar({
   };
   const desktopAvailable = agentSessionClient.available();
   const sessionAgents = launcherAgents(catalog, 'session')
-    .filter((agent) => agent.installed && (agent.terminal || (desktopAvailable && agent.desktop)));
+    .filter((agent) => agent.installed && isCliEnabled(agent.id, prefs) && (agent.terminal || (desktopAvailable && agent.desktop)));
   const agents = filterLauncherAgents(sessionAgents, query);
   const shells = catalog.shells.filter((shell) => matchesQuery(`${shell.label} ${shell.command} ${shell.id}`, query));
-  const showNew = Boolean(onNewConversation) && matchesQuery('新建对话 编排 workstream 单聊 new', query);
+  const showNew = Boolean(onNewConversation) && matchesQuery('新建对话 单聊 new chat', query);
+  const showNewWorkstream = Boolean(onNewWorkstream) && matchesQuery('新建 workstream 编排 模板 new', query);
   const showHistory = Boolean(onOpenHistory && desktopAvailable) && sessionAgents.some((agent) => agent.id === 'codex' && agent.desktop)
     && matchesQuery('codex 历史 history 从历史打开', query);
   const showBrowser = !localOnly && matchesQuery('新建浏览器 browser', query);
@@ -105,7 +112,7 @@ export function StageTabBar({
     }
   };
 
-  const nothing = !showNew && !agents.length && !shells.length && !showHistory && !showBrowser;
+  const nothing = !showNew && !showNewWorkstream && !agents.length && !shells.length && !showHistory && !showBrowser;
 
   return (
     <div className="stage-tab-bar">
@@ -121,7 +128,7 @@ export function StageTabBar({
           return (
             <div
               key={win.id}
-              className={`stage-tab ${win.id === activeWindowId ? 'stage-tab-active' : ''}`}
+              className={`stage-tab ${win.id === activeWindowId ? 'stage-tab-active' : ''}${splitWindowId && win.id === splitWindowId ? ' stage-tab-split' : ''}`}
               onClick={() => onSelect(win.id)}
               role="tab"
               aria-selected={win.id === activeWindowId}
@@ -197,9 +204,15 @@ export function StageTabBar({
                 <button type="button" role="menuitem" data-menu-row className="stm-row is-primary"
                   onClick={() => { setMenuOpen(false); onNewConversation?.(); }}>
                   <MessageSquarePlus size={15} aria-hidden="true" />
-                  <span className="stm-row-label">新建对话…</span>
-                  <span className="stm-row-meta">编排或单 Agent</span>
+                  <span className="stm-row-label">新建对话</span>
                   <ShortcutChip keys={['Mod', 'N']} />
+                </button>
+              )}
+              {showNewWorkstream && (
+                <button type="button" role="menuitem" data-menu-row className="stm-row"
+                  onClick={() => { setMenuOpen(false); onNewWorkstream?.(); }}>
+                  <Layers size={15} aria-hidden="true" />
+                  <span className="stm-row-label">新建 Workstream…</span>
                 </button>
               )}
               {showBrowser && (
@@ -210,24 +223,27 @@ export function StageTabBar({
               )}
               {(agents.length > 0 || showHistory) && <div className="stm-section" role="presentation">Agent</div>}
               {agents.map((agent) => {
-                const desktop = desktopAvailable && agent.desktop;
+                const primarySurface = resolveSessionSurface(agent, prefs, desktopAvailable);
+                const desktop = primarySurface === 'desktop';
+                const canAlt = desktop ? agent.terminal : (desktopAvailable && agent.desktop);
                 return (
                   <div className="stm-agent" key={agent.id} role="none">
                     <button type="button" role="menuitem" data-menu-row className="stm-row"
-                      onClick={() => openAgent(agent, desktop ? 'desktop' : 'terminal')}>
+                      onClick={() => openAgent(agent, primarySurface)}>
                       <TerminalProfileIcon id={agent.id} />
                       <span className="stm-row-label">{agent.label}</span>
-                      {desktop ? <span className="stm-row-meta">桌面对话</span> : <Badge>仅终端</Badge>}
+                      {desktop ? <span className="stm-row-meta">桌面对话</span> : agent.desktop ? <span className="stm-row-meta">终端 CLI</span> : <Badge>仅终端</Badge>}
                     </button>
-                    {desktop && agent.terminal && (
+                    {canAlt && (
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <button type="button" role="menuitem" data-menu-row className="stm-row-action"
-                            aria-label={`在终端中打开 ${agent.label} CLI`} onClick={() => openAgent(agent, 'terminal')}>
-                            <SquareTerminal size={14} aria-hidden="true" />
+                            aria-label={desktop ? `在终端中打开 ${agent.label} CLI` : `以桌面对话打开 ${agent.label}`}
+                            onClick={() => openAgent(agent, desktop ? 'terminal' : 'desktop')}>
+                            {desktop ? <SquareTerminal size={14} aria-hidden="true" /> : <MessagesSquare size={14} aria-hidden="true" />}
                           </button>
                         </TooltipTrigger>
-                        <TooltipContent side="right">以终端 CLI 打开</TooltipContent>
+                        <TooltipContent side="right">{desktop ? '以终端 CLI 打开' : '以桌面对话打开'}</TooltipContent>
                       </Tooltip>
                     )}
                   </div>
