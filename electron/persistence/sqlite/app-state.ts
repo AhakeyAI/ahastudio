@@ -95,6 +95,21 @@ function modelCache<T>(root: string, use: (db: DatabaseSync) => T) {
   }
 }
 
+const recoveryPrefix = 'recovery:collaboration:';
+
+function recoveryGeneration(db: DatabaseSync) {
+  const row = db.prepare(`SELECT max(cast(substr(domain, ?) AS INTEGER)) AS generation
+    FROM state_documents WHERE domain GLOB ?`).get(recoveryPrefix.length + 1, recoveryPrefix + '*');
+  return Number(row?.generation ?? 0);
+}
+
+// Called only on the standalone snapshot. Preserve earlier generations across successive restores.
+export function archiveCollaboration(db: DatabaseSync) {
+  const prefix = recoveryPrefix + (recoveryGeneration(db) + 1) + ':';
+  db.prepare(`UPDATE state_documents SET domain=? || substr(domain,?)
+    WHERE domain IN ('collaboration:devices','collaboration:storage')`).run(prefix, 'collaboration:'.length + 1);
+}
+
 export function appRepository(db: DatabaseSync, root: string) {
   const read = (domain: string) => {
     const row = db.prepare('SELECT revision,payload FROM state_documents WHERE domain=?').get(domain);
@@ -122,6 +137,18 @@ export function appRepository(db: DatabaseSync, root: string) {
       .run(scope, row.id, row.at, Number(row.undoable), JSON.stringify(row));
   };
   return {
+    readCollaborationRecovery(generation?: number) {
+      const count = recoveryGeneration(db);
+      if (!generation) return { count };
+      const prefix = recoveryPrefix + generation + ':';
+      return { count, devices: read(prefix + 'devices').document, storage: read(prefix + 'storage').document };
+    },
+    readCollaboration(domain: 'devices' | 'storage') {
+      return read('collaboration:' + domain);
+    },
+    saveCollaboration(domain: 'devices' | 'storage', revision: number, document: Json) {
+      return immediate(db, () => save('collaboration:' + domain, revision, document));
+    },
     readSettings() {
       const secrets: Record<string, string> = {};
       for (const row of db.prepare('SELECT * FROM app_secrets').all()) secrets[String(row.name)] = String(row.ciphertext);

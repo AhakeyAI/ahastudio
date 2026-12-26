@@ -134,6 +134,7 @@ const channelSuffixOverrides = {
     renameWorkstream: 'rename',
     archiveWorkstream: 'archive',
     restoreWorkstream: 'restore',
+    deletionBlockers: 'delete-blockers',
     deleteWorkstream: 'delete',
     respondAgentPermission: 'respond-permission',
     postBoardMessage: 'post-board',

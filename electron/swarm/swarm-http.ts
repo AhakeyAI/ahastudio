@@ -81,6 +81,7 @@ export async function dispatchSwarmTool(
           name: str(args.name) ?? '', brief: str(args.brief) ?? '',
           cli: str(args.cli) ?? '', model: str(args.model) ?? null, effort: str(args.effort) ?? null, readOnly: args.readOnly === true || args.policy === 'read-only',
           ...(args.workspace === 'inherit' || args.workspace === 'worktree' || args.workspace === 'integration' ? { workspace: args.workspace } : {}),
+          ...('remoteDeviceId' in args ? { remoteDeviceId: str(args.remoteDeviceId) ?? '' } : {}),
           ...(str(args.inheritFrom) ? { inheritFrom: str(args.inheritFrom) } : {}),
           ...(Array.isArray(args.channels) ? { channels: args.channels.map(String) } : {}),
           ...(isWorkerPolicyCap(args.policy) ? { policy: args.policy } : {}),

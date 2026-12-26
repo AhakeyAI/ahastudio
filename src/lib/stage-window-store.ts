@@ -9,7 +9,7 @@ import type { PersistedWorkspaceState } from '../types';
 import { decodeStagePreview, encodeStagePreview, stagePreviewIdentity, stagePreviewTitle, type StagePreview } from './stage-preview';
 import { collectLayoutLeafIdsInOrder, equalizePaneTree, findLeafInLayout, findNeighborLeafId, removeLeafFromLayout, setSplitRatioAtPath, splitLeafInLayout, type PaneLayoutNode, type PaneNavigateDirection, type SplitDirection, type SplitNodePath } from './terminal-pane-tree';
 
-export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session';
+export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session' | 'remote-worker';
 
 export interface StageWindowOptions {
   workerId?: string;
@@ -38,6 +38,28 @@ export interface StageWindow {
   id: string;
   type: StageWindowType;
   title: string;
+  remote?: {
+    owner?: { workstreamId: string } | { swarmId: string };
+    dispatchId: string;
+    attemptId: string;
+    projectRoot: string;
+    taskId?: string;
+    status?: string;
+    attention?: 'approval' | 'question';
+    pending?: boolean;
+    tooLarge?: boolean;
+    stopping?: boolean;
+    offline?: boolean;
+    snapshotOid?: string;
+    ended?: boolean;
+    released?: boolean;
+    availability?: 'waiting' | 'revoked';
+    deviceId: string;
+    deviceName: string;
+    mode: 'headless' | 'pty';
+    path?: import('../../electron/collaboration/peer-data-channel').TransportPathKind;
+    detail?: string;
+  };
   browserTabId?: string;
   filePath?: string;
   /** Terminal: worker whose activity is displayed. Agent session: headless worker handle. */
@@ -170,6 +192,7 @@ class StageWindowStore {
     const api = typeof window !== 'undefined' ? window.vibeMeet?.workspaceState : undefined;
     if (this.settingsOnly || !api || !this.hydrated) return;
     const windows = this.state.windows
+      .filter((w): w is StageWindow & { type: Exclude<StageWindowType, 'remote-worker'> } => w.type !== 'remote-worker')
       .filter((w) =>
         w.type === 'activity' ||
         (w.type === 'terminal' && Boolean(w.localCliId || w.shellId)) ||
@@ -239,7 +262,64 @@ class StageWindowStore {
     return collectLayoutLeafIdsInOrder(tree)[0] ?? win.id;
   }
 
+  async openRemoteWorker(title: string, target: NonNullable<StageWindow['remote']>) {
+    const id = 'remote-worker:' + target.dispatchId;
+    const existing = this.state.windows.find(win => win.id === id);
+    if (existing?.remote?.attemptId === target.attemptId) {
+      // Keep the live status when the same attempt was first opened from the project list.
+      if (target.owner) {
+        const remote = { ...existing.remote, owner: target.owner };
+        this.update({ windows: this.state.windows.map(win => win.id === id ? { ...win, remote } : win) }, false);
+      }
+      await this.setActiveWindow(id);
+      return;
+    }
+    if (this.state.windows.find(win => win.id === this.state.activeWindowId)?.type === 'browser') {
+      await browserStore.setVisible(false);
+    }
+    this.update({
+      windows: [...this.state.windows.filter(win => win.id !== id),
+        { id, type: 'remote-worker', title, cwd: target.projectRoot, remote: target }],
+      activeWindowId: id,
+    }, false);
+  }
+
+  setRemotePath(id: string, path: NonNullable<StageWindow['remote']>['path'], detail?: string) {
+    const win = this.state.windows.find(item => item.id === id);
+    if (!win?.remote || (win.remote.path === path && win.remote.detail === detail)) return;
+    const remote = { ...win.remote, path, detail };
+    this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteStatus(row: Awaited<ReturnType<Window['vibeMeet']['collaboration']['listRemoteTasks']>>[number]) {
+    const win = this.state.windows.find(item => item.remote?.dispatchId === row.dispatchId &&
+      item.remote.attemptId === row.attemptId);
+    if (!win?.remote) return;
+    const { status, ended, released, attention, pending, tooLarge, stopping, offline, path, snapshotOid } = row;
+    const patch = { status, ended, released, attention, pending, tooLarge, stopping, offline, path, snapshotOid,
+      deviceName: row.name, availability: undefined };
+    const previous = win.remote;
+    if (Object.entries(patch).every(([key, value]) => previous[key as keyof typeof previous] === value)) return;
+    const remote = { ...previous, ...patch };
+    this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteAvailability(dispatchId: string, availability: 'waiting' | 'revoked') {
+    const win = this.state.windows.find(item => item.remote?.dispatchId === dispatchId);
+    if (!win?.remote || win.remote.availability === availability) return;
+    const remote = { ...win.remote, availability };
+    this.update({ windows: this.state.windows.map(item => item.id === win.id ? { ...item, remote } : item) }, false);
+  }
+
+  setRemoteName(id: string, deviceName: string) {
+    const win = this.state.windows.find(item => item.id === id);
+    if (!win?.remote || win.remote.deviceName === deviceName) return;
+    const remote = { ...win.remote, deviceName };
+    this.update({ windows: this.state.windows.map(item => item.id === id ? { ...item, remote } : item) }, false);
+  }
+
   async createWindow(type: StageWindowType, opts?: StageWindowOptions): Promise<void> {
+    if (type === 'remote-worker') return;
     if (type === 'activity') {
       await this.setActiveWindow(ACTIVITY_TAB_ID);
       return;

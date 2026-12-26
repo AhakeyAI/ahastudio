@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
-import { isAgentPermissionChoice, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
+import { isAgentPermissionChoice, workerCeilingLowered, type WorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import type { AgentSessionPolicy } from '../orchestration/agent-session-driver.js';
 import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.js';
 import type { PersistenceHealth } from '../persistence/persistence-health.js';
@@ -136,6 +136,8 @@ export interface CreateWorkstreamInput {
 }
 
 export interface NewAgentInput {
+  remoteDeviceId?: string;
+  remoteOrigin?: string;
   role: Exclude<WorkstreamAgentRole, 'orchestrator'>;
   title: string;
   handle: string;
@@ -164,6 +166,9 @@ export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'renamedByUser'
   | 'status'
   | 'waitingOn'
+  | 'remoteTaskId'
+  | 'remoteAttemptId'
+  | 'remoteReceiptKeys'
   | 'cliId'
   | 'model'
   | 'effort'
@@ -197,6 +202,7 @@ export interface WorkstreamGitPatch {
 
 const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'swarmSessionId', 'createdAt', 'hostId']);
 const ALLOWED_AGENT_PATCH_FIELDS = new Set([
+  'remoteTaskId', 'remoteReceiptKeys', 'remoteAttemptId',
   'lastBoundaryAudit', 'title', 'renamedByUser', 'status', 'waitingOn', 'cliId', 'model', 'effort', 'policyCap', 'readOnly',
   'repoId', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch', 'baseCommit', 'taskId', 'swarmMemberId',
   'providerSessionId', 'lastError', 'lastTurnText', 'turnCount', 'pendingMessageCount', 'gitBaseline', 'gitPendingAction', 'integrationId',
@@ -723,7 +729,17 @@ export class WorkstreamStore {
       const ws = state.workstream;
       if (title !== undefined) ws.title = title;
       if (patch.goal !== undefined) ws.goal = String(patch.goal).trim();
-      if (autonomy) ws.autonomy = autonomy;
+      if (autonomy) {
+        for (const agent of state.agents.values()) {
+          if (agent.role !== 'swarm-member' && (agent.remoteDeviceId || agent.remoteTaskId) &&
+              workerCeilingLowered(ws.autonomy.memberCeiling, autonomy.memberCeiling, agent)) {
+            this.stage({ method: 'updateAgent', input: { workstreamId, agentId: agent.id,
+              patch: { remotePermissionRevoked: true }, at: this.now() } });
+            agent.remotePermissionRevoked = true;
+          }
+        }
+        ws.autonomy = autonomy;
+      }
       if (patch.status !== undefined && patch.status !== ws.status) {
         ws.status = patch.status;
         ws.archivedAt = patch.status === 'archived' ? this.nowIso() : null;
@@ -845,6 +861,7 @@ export class WorkstreamStore {
       workstreamId,
       role: input.role,
       title: requireText(input.title, 'title', 200),
+      ...(input.remoteDeviceId ? { remoteDeviceId: input.remoteDeviceId, remoteOrigin: input.remoteOrigin } : {}),
       handle: input.handle,
       status: 'idle',
       waitingOn: null,

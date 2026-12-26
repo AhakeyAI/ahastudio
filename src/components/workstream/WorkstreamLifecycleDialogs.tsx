@@ -47,6 +47,7 @@ export function WorkstreamLifecycleDialogs({
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [blockers, setBlockers] = useState<string[] | null>(null);
   const [dirty, setDirty] = useState<{ count: number; paths: string[] } | null>(null);
 
   useEffect(() => {
@@ -59,11 +60,23 @@ export function WorkstreamLifecycleDialogs({
       setDraft(ws.title);
       setError(null);
       setDirty(null);
+      setBlockers(null);
       setBusy(false);
     };
     window.addEventListener(LIFECYCLE_EVENT, onRequest);
     return () => window.removeEventListener(LIFECYCLE_EVENT, onRequest);
   }, []);
+
+  useEffect(() => {
+    if (request?.kind !== 'delete') return;
+    let current = true;
+    void getWorkstreamTransport().deletionBlockers({ workstreamId: request.workstreamId }).then(result => {
+      if (!current) return;
+      if (result.ok) setBlockers(result.blockers);
+      else setError('无法核对远端任务，请重新打开后重试。' + result.error);
+    });
+    return () => { current = false; };
+  }, [request]);
 
   const workstream = request ? state.snapshot?.workstreams.find((ws) => ws.id === request.workstreamId) ?? null : null;
   const open = Boolean(request && workstream);
@@ -97,7 +110,7 @@ export function WorkstreamLifecycleDialogs({
   };
 
   const remove = async (force: boolean) => {
-    if (!workstream) return;
+    if (!workstream || blockers?.length !== 0) return;
     setBusy(true);
     setError(null);
     const res = await getWorkstreamTransport().deleteWorkstream({ workstreamId: workstream.id, ...(force ? { force: true } : {}) });
@@ -154,6 +167,13 @@ export function WorkstreamLifecycleDialogs({
               </DialogDescription>
             </DialogHeader>
           )}
+          {kind === 'delete' && blockers && blockers.length > 0 && (
+            <div className="ws-lifecycle-warning ws-remote-blockers" role="alert">
+              <strong>以下远端成员阻止删除</strong>
+              <ul>{blockers.map((message) => <li key={message}>{message}</li>)}</ul>
+              <span>取消后用原发起设备连接协作服务，在「设置 → 跨设备协作 → 本机发起」按任务编号末 8 位核对，处理后再删除。</span>
+            </div>
+          )}
           {kind === 'delete' && dirty && (
             <div className="ws-lifecycle-warning" role="alert">
               <strong>{dirty.count} 个工作树还有未提交的改动</strong>
@@ -174,8 +194,8 @@ export function WorkstreamLifecycleDialogs({
               <Button disabled={busy} onClick={() => void archive()}>{busy ? '正在归档…' : '归档'}</Button>
             )}
             {kind === 'delete' && (
-              <Button variant="destructive" disabled={busy} onClick={() => void remove(Boolean(dirty))}>
-                {busy ? '正在删除…' : dirty ? '仍然删除' : '永久删除'}
+              <Button variant="destructive" disabled={busy || blockers?.length !== 0} onClick={() => void remove(Boolean(dirty))}>
+                {busy ? '正在删除…' : !blockers && !error ? '正在核对远端任务…' : dirty ? '仍然删除' : '永久删除'}
               </Button>
             )}
           </DialogFooter>

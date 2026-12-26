@@ -429,7 +429,7 @@ function NewWorkstreamBody({
                 })}
                 {folders.length > 0 && <DropdownMenuSeparator />}
                 <DropdownMenuItem onSelect={() => void addFolder()}>
-                  <FolderPlus size={14} aria-hidden="true" /> 选择其他目录…
+                  <FolderPlus size={14} aria-hidden="true" /> 选择其他目录…（开启跨设备后可选空目录）
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

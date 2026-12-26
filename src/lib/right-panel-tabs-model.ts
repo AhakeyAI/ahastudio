@@ -86,8 +86,10 @@ export function isToolAllowedInMode(
 export function toolMetaForMode(
   id: RightPanelToolId,
   mode: RightPanelMode = 'workstream',
+  projectRemote = false,
 ): { label: string; description: string } {
   if (mode === 'project' && id === 'agents') {
+    if (projectRemote) return { label: '远端成员', description: '从当前项目派发的远端任务' };
     return { label: 'Swarm', description: '这个对话协调的 Swarm 团队' };
   }
   return RIGHT_PANEL_TOOL_META[id];
@@ -192,13 +194,13 @@ export interface LauncherItem {
 /** `[+]` menu rows: every tool allowed in this mode, `OPEN` when already in the strip, Git tools disabled outside a repo. */
 export function launcherItems(
   open: readonly RightPanelToolId[],
-  opts: { gitAvailable: boolean; mode?: RightPanelMode; hasSwarm?: boolean },
+  opts: { gitAvailable: boolean; mode?: RightPanelMode; hasSwarm?: boolean; projectRemote?: boolean },
 ): LauncherItem[] {
   const mode = opts.mode ?? 'workstream';
   const base = normalizeOpenTools(open, mode, { hasSwarm: opts.hasSwarm });
   return allowedToolsForMode(mode, { hasSwarm: opts.hasSwarm }).map((id) => ({
     id,
-    ...toolMetaForMode(id, mode),
+    ...toolMetaForMode(id, mode, opts.projectRemote),
     open: base.includes(id),
     disabled: GIT_TOOLS.has(id) && !opts.gitAvailable,
   }));

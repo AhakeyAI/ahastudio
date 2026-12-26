@@ -16,7 +16,7 @@ import {
 } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
 import { EMPTY_NAV_HISTORY, navStep, navTarget, navVisit } from '../lib/nav-history';
-import { useStageWindows } from '../hooks/useStageWindows';
+import { useRemoteTabSync, useRemoteTasks, useStageWindows } from '../hooks/useStageWindows';
 import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
 import { agentStatusClient } from '../lib/agent-status-client';
@@ -115,6 +115,8 @@ import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, 
 import type { SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
+import { RunningDeviceResources } from './RunningDeviceResources';
+import { deriveSessionStageBadge } from '../lib/worker-timeline-model';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
 import { WorkspaceSidebar } from './workspace/WorkspaceSidebar';
 import { WorkspaceStage, type StageSplitActions, type StageSplitView, type TerminalStageActions } from './workspace/WorkspaceStage';
@@ -238,6 +240,14 @@ export function LocalTerminalWorkspace({
 }) {
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
+  const [reviewRoots, setReviewRoot] = useState<string[]>([]);
+  useEffect(() => {
+    void window.vibeMeet?.collaboration?.reviewRoot?.().then(roots => {
+      if (Array.isArray(roots)) setReviewRoot(roots.filter(root => typeof root === 'string'));
+    }).catch(() => {});
+  }, []);
+  const isReview = (path: string) => reviewRoots.some(reviewRoot => isSamePath(path.replace(/[\\/][a-f0-9]{20}$/i, ''), reviewRoot)
+    && !isSamePath(path, reviewRoot));
   const [directories, setDirectories] = useState(readDirectories);
   const [cwd, setCwd] = useState<string | undefined>(
     () => localStorage.getItem('aha.terminal.cwd') ?? undefined,
@@ -298,8 +308,9 @@ export function LocalTerminalWorkspace({
   const swarmState = useSyncExternalStore(subscribeWorkspaceSwarms, swarmClient.getSnapshot);
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
-  const windows = stage.windows.filter((win) => !win.archived && (win.localCliId || isStagePreviewWindow(win)));
+  const windows = stage.windows.filter((win) => !win.archived && (win.remote || win.localCliId || isStagePreviewWindow(win)));
   const archivedWindows = stage.windows.filter((win) => win.archived && (win.localCliId || isStagePreviewWindow(win)));
+  useRemoteTabSync(windows);
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),
@@ -309,9 +320,13 @@ export function LocalTerminalWorkspace({
   const activeGlobalWin = windows.find((win) => win.id === stage.activeWindowId);
   const selectedCwd =
     cwd ?? (activeGlobalWin ? windowFolder(activeGlobalWin) : undefined) ?? defaultCwd;
+  useLayoutEffect(() => {
+    void window.vibeMeet?.collaboration?.setRepositoryDirectory?.(selectedCwd ?? null).catch(() => {});
+  }, [selectedCwd]);
   // Each project folder owns the CLIs opened in it plus child workers spawned beneath them.
   const folderLineage = filterLineageForFolder(windowLineage, selectedCwd);
-  const folderWindows = folderLineage.map((item) => item.win);
+  const folderWindows = folderLineage.map((item) => item.win).filter(win =>
+    !win.remote || Boolean(selectedCwd && isSamePath(win.remote.projectRoot, selectedCwd)));
   const lastActiveByFolder = useRef(new Map<string, string>());
   const navNonceRef = useRef(0);
   const rememberedId = selectedCwd ? lastActiveByFolder.current.get(selectedCwd.toLowerCase()) : undefined;
@@ -332,7 +347,7 @@ export function LocalTerminalWorkspace({
   );
   useSyncExternalStore(subscribeActiveTerminalLeaves, terminalSessionStore.getSnapshot);
   // The tab the main stage shows (the split's primary pane); null shows the landing.
-  const stagePrimaryId = active && (activeIsSession || activeIsPreview || activeLeafId) ? active.id : null;
+  const stagePrimaryId = active && (activeIsSession || activeIsPreview || active.remote || activeLeafId) ? active.id : null;
   // Visited tabs, for the titlebar ‹ › buttons.
   const navHistoryRef = useRef(EMPTY_NAV_HISTORY);
   const [, setNavVersion] = useState(0);
@@ -380,22 +395,27 @@ export function LocalTerminalWorkspace({
   const stageContext = resolveStageContext({ activeWindowId: active?.id ?? null, orchestratorWorkstreamOf, state: stageTabs });
   const stageEntry = contextTabs(stageTabs, stageContext?.key);
   const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
-  const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId : null;
+  const remoteOwner = active?.remote?.owner;
+  const remoteSwarmId = remoteOwner && 'swarmId' in remoteOwner ? remoteOwner.swarmId : undefined;
+  const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId
+    : remoteOwner && 'workstreamId' in remoteOwner ? remoteOwner.workstreamId : null;
   const rightPanelMode: RightPanelMode = stageWorkstreamId ? 'workstream' : 'project';
   const nestedSwarmIds = useMemo(
     () => new Set(workstreamSnapshot?.workstreams.flatMap((ws) => ws.swarmSessionIds) ?? []),
     [workstreamSnapshot],
   );
-  const activeStandaloneSwarmId = !stageWorkstreamId && activeIsSession && active?.workerId
+  const activeStandaloneSwarmId = remoteSwarmId ?? (!stageWorkstreamId && activeIsSession && active?.workerId
     ? swarmState.swarms.find((sw) => sw.coordinatorSessionId === active.workerId && !nestedSwarmIds.has(sw.id))?.id ?? null
-    : null;
+    : null);
   const hasStandaloneSwarm = Boolean(
     activeStandaloneSwarmId || (swarmRequest?.swarmId && !nestedSwarmIds.has(swarmRequest.swarmId)),
   );
+  const hasProjectTasks = useRemoteTasks(rightPanel && rightPanelMode === 'project' && !hasStandaloneSwarm && !!selectedCwd)
+    .some(task => selectedCwd && task.sourceRoot && isSamePath(task.sourceRoot, selectedCwd));
   const rightTab: RightPanelTab = sanitizeViewForMode(
     rightPanelMode === 'workstream' ? workstreamRightTab : projectRightTab,
     rightPanelMode,
-    { hasSwarm: hasStandaloneSwarm },
+    { hasSwarm: hasStandaloneSwarm || hasProjectTasks },
   );
   const rightPanelModeRef = useRef<RightPanelMode>(rightPanelMode);
   rightPanelModeRef.current = rightPanelMode;
@@ -451,10 +471,13 @@ export function LocalTerminalWorkspace({
   );
 
   // D1: the sidebar groups folders by the active Workstream's repos; the built-in default keeps the rest.
-  const visibleFolders = workstreamFolders(folders, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
+  const projects = folders.filter(path => !isReview(path));
+  const visibleFolders = workstreamFolders(projects, activeWorkstream, workstreamSnapshot?.workstreams ?? []);
+  const reviews = folders.filter(path => isReview(path) && (directories.includes(path) ||
+    path === selectedCwd || windowLineage.some(item => item.effectiveFolder === path)));
   // Launchers offer every known project, whichever Workstream the sidebar is showing.
   const projectFolders = uniqueFolders(
-    folders,
+    projects,
     (workstreamSnapshot?.workstreams ?? []).filter((ws) => ws.status !== 'archived').flatMap((ws) => ws.repos.map((repo) => repo.rootPath)),
   );
 
@@ -749,7 +772,7 @@ export function LocalTerminalWorkspace({
   const selectFolder = (path: string, explicit = false) => {
     setCwd(path);
     localStorage.setItem('aha.terminal.cwd', path);
-    if (!explicit && isInternalFolder(path, internalCwds, directories)) return;
+    if (!explicit && (isReview(path) || isInternalFolder(path, internalCwds, directories))) return;
     setDirectories((previous) => {
       const next = rememberProjectDirectory(previous, path);
       if (next.length !== previous.length) localStorage.setItem('aha.terminal.directories', JSON.stringify(next));
@@ -1571,7 +1594,7 @@ export function LocalTerminalWorkspace({
   }), []);
   const getLeafCount = useCallback((windowId: string) => stageWindowStore.getWindowLeafIds(windowId).length, []);
   // Every conversation / terminal tab across folders; switching folders keeps the others retained.
-  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file');
+  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file' || win.type === 'remote-worker');
   const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
   const activeSessionId = activeIsSession ? active?.workerId : undefined;
 
@@ -1803,6 +1826,7 @@ export function LocalTerminalWorkspace({
         <WorkspaceSidebar
           windowLineage={windowLineage}
           visibleFolders={visibleFolders}
+          reviews={reviews}
           selectedCwd={selectedCwd}
           activeWindowId={active?.id ?? null}
           collapsedProjects={collapsedProjects}
@@ -1847,7 +1871,9 @@ export function LocalTerminalWorkspace({
         splitWindowId={splitView.secondaryId}
         onSelect={selectTab}
         onClose={closeTab}
-        renderTabBadge={(win) => (isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null)}
+        renderTabBadge={(win) => win.remote
+          ? <span className="device-resource-badge" title={win.remote.detail}>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</span>
+          : isPtyStageWindow(win) ? <AgentStatusBadge status={windowAgentStatus(win)} /> : null}
         {...(selectedCwd && window.vibeMeet?.agentSessions?.history ? { onOpenHistory: () => { dismissOverlay(); setHistoryOpen(true); } } : {})}
         onNewConversation={() => void startConversation(selectedCwd)}
         onNewWorkstream={() => openNewWorkstream({ cwd: selectedCwd })}
@@ -1900,6 +1926,10 @@ export function LocalTerminalWorkspace({
         open={rightPanel}
         mode={rightPanelMode}
         workstreamId={stageWorkstreamId}
+        remoteSwarmId={remoteSwarmId}
+        hasProjectTasks={hasProjectTasks}
+        resources={<RunningDeviceResources win={active} ptyId={activePtyId}
+          remoteTaskId={active?.remote?.taskId} ended={active?.remote?.ended === true} />}
         swarmRequest={swarmRequest}
         onConsumeSwarmRequest={consumeSwarmRequest}
         workstreamNavRequest={workstreamNavRequest}
@@ -1908,6 +1938,7 @@ export function LocalTerminalWorkspace({
         onConsumeBrainRequest={consumeBrainRequest}
         activeSessionId={activeIsSession ? active?.workerId : undefined}
         cwd={panelCwd}
+        projectRoot={selectedCwd}
         tab={rightTab}
         onTabChange={changeRightTab}
         width={rightWidth}

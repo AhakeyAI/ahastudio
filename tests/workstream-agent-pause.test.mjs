@@ -106,6 +106,25 @@ test('objective: pausing it alone leaves agents working; with stopAgents they st
   assert.equal(rt.prompts('mine').length, 1);
 });
 
+test('objective: local pause reports a remote writer still running and never restarts it here', async (t) => {
+  const remote = {
+    origin: () => 'source', attempt: () => 'attempt', dispatch: async () => 'peer-task',
+    status: () => ({ status: 'running', text: null }),
+  };
+  const rt = await runtime(t, { extra: { remote } });
+  await rt.service.setObjective(rt.id, GOAL);
+  await rt.running('local');
+  const { agentId } = await rt.service.spawnAgent(rt.orch, { handle: 'away', cli: 'codex', brief: 'inspect', remoteDeviceId: 'B' });
+  await assert.rejects(rt.service.personPauseAgent(rt.id, agentId), /远端/);
+  await assert.rejects(rt.service.actOnObjective(rt.id, 'pause', undefined, { stopAgents: true }), /@away.*远端/);
+  assert.equal(rt.service.objectiveView(rt.id).objective.status, 'paused');
+  assert.deepEqual([rt.pausedBy('local'), rt.pausedBy('away')], ['objective', null]);
+  await rt.service.actOnObjective(rt.id, 'resume');
+  await waitFor(() => rt.prompts('local').length === 2, { label: 'local resumes' });
+  assert.equal(rt.agent('away').status, 'running');
+  assert.deepEqual(rt.prompts('away'), []);
+});
+
 test('objective: removing it leaves its agents paused for the person; pausing one alone detaches it', async (t) => {
   const rt = await runtime(t);
   await rt.service.setObjective(rt.id, GOAL);

@@ -12,6 +12,8 @@ import {
   takeoverGitIntegration, resumeGitIntegrationByPerson, settleIntegrationPendingByPerson, settleActorPendingByPerson,
   settleActorPending,
 } from '../dist-electron/agent-runtime/git-delivery-tools.js';
+import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
+import { inspectProjectMount } from '../dist-electron/collaboration/local-project-access.js';
 import { pushPinnedCommit, readRemoteIdentity, stripCredentials } from '../dist-electron/git/git-push.js';
 import { readGitDeliveryConfig } from '../dist-electron/agent-runtime/git-delivery-policy.js';
 import { captureWorktreeBaseline } from '../dist-electron/git/git-controlled-commit.js';
@@ -147,6 +149,71 @@ function edit(path, file, content) {
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(join(path, file), content);
 }
+
+test('managed Git previews and merges only a confirmed current remote receipt in the dispatch repository', async t => {
+  const fx = fixture(t);
+  const h = host(fx);
+  const baseCommit = fx.head();
+  fx.git('remote', 'remove', 'origin');
+  const source = fx.worktree('source', 'worker');
+  edit(source, 'result.txt', 'delivered');
+  run(source, 'add', 'result.txt');
+  run(source, 'commit', '-qm', 'remote result');
+  const snapshotOid = fx.head(source);
+  const project = { id: 'project', repositoryIdentity: { provider: 'none', initialCommit: baseCommit, objectFormat: 'sha1' } };
+  const mount = await inspectProjectMount(project, fx.repo);
+  const member = { id: 'member', remoteOrigin: 'source', remoteDeviceId: 'B', remoteTaskId: 'task', remoteAttemptId: 'attempt' };
+  const task = {
+    id: 'task', requestId: 'member', projectId: 'project', sourceDeviceId: 'A', targetDeviceId: 'B',
+    attemptId: 'attempt', status: 'snapshot-ready', snapshotReceiptId: 'first', snapshotRound: 0, baseCommit,
+    snapshots: [{ attemptId: 'attempt', baseCommit, snapshotOid, branch: 'aha/remote/member/' + snapshotOid.slice(0, 12) }],
+  };
+  let grant = true;
+  let consent = false;
+  const confirm = t.mock.fn(async () => consent);
+  const remote = new RemoteSwarmDispatch({
+    getStatus: () => ({ connected: true, deviceId: 'A' }), dispatchOrigin: () => 'source',
+    getTask: () => task, getSnapshot: () => ({ entities: { task: [task], project: [project] } }),
+    configuration: { getProjectGrant: () => ({ mount, authorized: grant, revision: 1 }) },
+    assertRemotePermission: () => {}, setBundleResultTarget: () => () => {}, subscribe: () => () => {},
+  }, join(fx.base, 'reviews'), () => true, undefined, undefined, undefined, undefined, confirm);
+  t.after(() => remote.close());
+  remote.importResults();
+  await waitFor(() => remote.importStatus('task')?.branch, { timeoutMs: 20_000 });
+  h.ports.resolveSource = () => remote.gitSource(member, 'worker');
+  const bound = h.ports.resolveSource();
+  assert.equal(bound.worktreePath, null);
+  await assert.rejects(bound.remote.validate(source), /交付仓库/);
+  const [preview] = (await h.call('orchestrator', 'GitMergePreview', { sources: ['worker'] })).sources;
+  assert.equal(preview.sourceOid, snapshotOid);
+  assert.equal(preview.requiresConfirmation, true);
+  assert.match(preview.branch, /^aha\/remote-import\//);
+  await h.call('orchestrator', 'GitMerge', { action: 'prepare' });
+  const merge = { action: 'merge', source: 'worker', expectedSourceOid: snapshotOid, expectedReceipt: preview.receipt };
+  await h.refused('orchestrator', 'GitMerge', { ...merge, expectedReceipt: 'stale' }, 'operation_rejected', 'stale_receipt');
+  assert.equal(confirm.mock.callCount(), 0);
+  await h.refused('orchestrator', 'GitMerge', merge, 'operation_rejected');
+  assert.equal(confirm.mock.callCount(), 1);
+  assert.equal(fx.head(h.state.integration.worktreePath), baseCommit);
+  grant = false;
+  assert.equal(h.ports.resolveSource(), null);
+  grant = true;
+  task.snapshotReceiptId = 'second';
+  assert.equal(h.ports.resolveSource(), null);
+  task.snapshotReceiptId = 'first';
+  task.snapshotRound = 1;
+  assert.equal(h.ports.resolveSource(), null);
+  task.snapshotRound = 0;
+  task.attemptId = 'other';
+  assert.equal(h.ports.resolveSource(), null);
+  task.attemptId = 'attempt';
+  consent = true;
+  const merged = await h.call('orchestrator', 'GitMerge', merge);
+  assert.equal(merged.status, 'fast-forward');
+  assert.equal(fx.head(h.state.integration.worktreePath), snapshotOid);
+  assert.equal(fx.head(), baseCommit);
+  assert.equal(fx.head(fx.repo, preview.branch), snapshotOid);
+});
 
 test('three agents deliver through the integration worktree with WAL before every side effect', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);

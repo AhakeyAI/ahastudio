@@ -324,7 +324,8 @@ test('composer: running locks the model, paused and idle open it, and every lock
   assert.deepEqual(pick({ status: 'pending', pausedByPerson: true }), [false, true, null]);
   assert.equal(ui.subAgentControls({ ...agent, pausedByPerson: true, pendingMessageCount: 2 }, false).hint, '已暂停 · 2 条排队');
   assert.deepEqual(pick({ pausedByPerson: true, lastOutcomeUnknown: true }), [false, false, '先确认上一轮结果，再切换模型']);
-  for (const [extra, readOnly] of [[{ role: 'swarm-member', status: 'running' }], [{ archived: 'archived' }], [{ worktreePath: null, status: 'pending' }], [{ status: 'running' }, true]]) {
+  for (const [extra, readOnly] of [[{ remoteDeviceId: 'B', status: 'pending' }], [{ remoteTaskId: 'peer', status: 'running' }],
+    [{ role: 'swarm-member', status: 'running' }], [{ archived: 'archived' }], [{ worktreePath: null, status: 'pending' }], [{ status: 'running' }, true]]) {
     const [canPause, canResume, lock] = pick(extra, readOnly);
     assert.deepEqual([canPause, canResume, Boolean(lock)], [false, false, true], JSON.stringify(extra));
   }

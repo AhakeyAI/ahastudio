@@ -63,6 +63,16 @@ for await (const line of history) {
     send(scenario === 'initialize-error'
       ? { id, error: { code: -32602, message: 'mock initialization rejected' } }
       : { id, result: { userAgent: 'mock-codex' } });
+  } else if (method === 'config/read' && scenario.startsWith('remote-')) {
+    send({ id, result: { config: {
+      web_search: 'disabled', agents: { enabled: false },
+      features: { apps: false, plugins: false, remote_plugin: false, hooks: false, memories: false,
+        multi_agent: false, multi_agent_v2: false, skill_mcp_dependency_install: false, tool_suggest: false,
+        mcp_connection_sharing: false, plugin_sharing: false, browser_use: false, browser_use_external: false,
+        computer_use: false, in_app_browser: false, in_app_local_automation: false, enable_mcp_apps: false,
+        codex_apps_mcp_2026_07_28: false, image_generation: false },
+      mcp_servers: { testonly: { enabled: true }, external: { enabled: true } },
+    } } });
   } else if (method === 'config/read') {
     send({ id, result: { config: { sandbox_workspace_write: { writable_roots: ['/person/extra-root'], network_access: false } } } });
   } else if (method === 'configRequirements/read') {
@@ -82,9 +92,13 @@ for await (const line of history) {
     const granted = scenario === 'sandbox-mismatch' ? 'workspace-write' : params.sandbox;
     send({ id, result: {
       thread: { id: threadId },
-      sandbox: { type: granted === 'read-only' ? 'readOnly' : granted === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' },
+      sandbox: { networkAccess: false, type: granted === 'read-only' ? 'readOnly' : granted === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' },
       approvalPolicy: params.approvalPolicy,
     } });
+  } else if (method === 'mcpServerStatus/list' && scenario.startsWith('remote-')) {
+    const leak = scenario === 'remote-leak' || (scenario === 'remote-late' && turnNumber);
+    send({ id, result: { nextCursor: null, data: [{ name: 'testonly', runtimeStatus: leak ? 'ready' : 'disabled',
+      tools: leak ? { create_page: {} } : {}, resources: [], resourceTemplates: [] }] } });
   } else if (method === 'mcpServerStatus/list') {
     assert.equal(params.threadId, threadId);
     assert.equal(params.serverName, 'aha');

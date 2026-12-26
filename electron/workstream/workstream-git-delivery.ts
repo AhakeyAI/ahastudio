@@ -45,6 +45,7 @@ import { WorkstreamError, type Workstream, type WorkstreamAgent } from './workst
 
 /** What the Workstream Git plane needs from the service and runner (identity and liveness live there). */
 export interface WorkstreamGitHost {
+  remoteSource?: import('../agent-runtime/git-delivery-tools.js').ResolveRemoteSource;
   store: WorkstreamStore;
   resolveAgent(workstreamId: string, ref: unknown): WorkstreamAgent;
   /** A process of the agent may still write (runner fence or nested Swarm fence). */
@@ -121,6 +122,7 @@ export async function cleanupWorkstreamAgent(input: {
   activity: { users: boolean; terminals: boolean };
 }): Promise<SafeCleanupResult | { ok: false; error: string }> {
   const { ws, agent } = input;
+  if (agent.remoteDeviceId || agent.remoteTaskId) return { ok: false, error: '远端审查目录不能通过 GitCleanup 清理。' };
   const target = workstreamDeliveryTarget(ws, agent.repoId);
   return cleanupAgentWorktree({
     repoPath: input.repoRootPath,
@@ -235,7 +237,11 @@ export class WorkstreamGitDelivery {
     } catch {
       return null;
     }
-    if (!agent.branch || agent.role === 'orchestrator' || agent.integrationId) return null;
+    if (agent.role === 'orchestrator' || agent.integrationId) return null;
+    if (agent.remoteDeviceId || agent.remoteTaskId) {
+      return this.host.remoteSource?.(agent, agent.handle) ?? null;
+    }
+    if (!agent.branch) return null;
     return { agentId: agent.id, label: agent.handle, branch: agent.branch, worktreePath: agent.worktreePath && existsSync(agent.worktreePath) ? agent.worktreePath : null };
   }
 

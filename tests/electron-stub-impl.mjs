@@ -20,7 +20,7 @@ export const app = {
   isPackaged: false,
   setBadgeCount: () => true,
 };
-export const ipcMain = { handle: () => {}, on: () => {} };
+export const ipcMain = { handle: () => {}, on: () => {}, removeHandler: () => {} };
 export const desktopCapturer = {};
 export const systemPreferences = {
   getMediaAccessStatus: () => 'granted',

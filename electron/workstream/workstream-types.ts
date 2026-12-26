@@ -142,6 +142,13 @@ export interface WorkstreamAgent {
   /** Non-null when role is 'swarm-member'. */
   swarmSessionId: string | null;
   swarmMemberId: string | null;
+  /** Persist placement before dispatch returns a task ID. */
+  remoteDeviceId?: string;
+  remoteOrigin?: string;
+  remoteTaskId?: string;
+  remoteAttemptId?: string;
+  remotePermissionRevoked?: boolean;
+  remoteReceiptKeys?: string[];
   providerSessionId: string | null;
   /** Sticky crash flag (I4): only a person ack or a matching `ackToken` clears it; archiving never does. */
   lastOutcomeUnknown: boolean;
@@ -333,6 +340,7 @@ export interface WorkstreamMeshMemberState {
   /** Board posts that woke this member and have not been delivered in a turn yet. */
   pendingWakeSeqs: number[];
   postsThisTurn: number;
+  remoteReceiptKeys?: string[];
   grantRequests?: SwarmGrantRequest[];
   grants?: string[];
   killedAt: string | null;

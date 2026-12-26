@@ -1,3 +1,5 @@
+import { inspectGitRepo } from '../git/git-service.js';
+import { initializeLocalCollaborationRepository } from '../collaboration/repository-creation.js';
 import { z } from 'zod';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
@@ -31,7 +33,7 @@ const askAnswers = z.record(
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
-  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective',
+  'snapshot', 'delete-blockers', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -49,7 +51,7 @@ export interface WorkstreamIpcHost {
   orchestratorTimeline?: (sessionId: string) => WorkerTimelineSnapshot | null | Promise<WorkerTimelineSnapshot | null>;
   /** Live timeline patches of standalone sub-agents. */
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
-  /** Resolves a folder to its Git root and default branch (null: not a repository). */
+  crossDeviceEnabled?: () => boolean;
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
@@ -179,9 +181,18 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   });
 
   // Workstreams and repositories ------------------------------------------------------------------
-  const resolveRepo = async (path: string) => {
-    const resolved = host.resolveRepo ? await host.resolveRepo(path) : { rootPath: path, defaultBranch: 'main' };
-    if (!resolved) throw new WorkstreamError('invalid_argument', `不是 Git 仓库：${path}`);
+  const resolveRepo = async (path: string, creating = false) => {
+    if (!host.resolveRepo) {
+      let repo = await inspectGitRepo(path);
+      if (creating && host.crossDeviceEnabled?.() && repo.ok && !repo.head) {
+        await initializeLocalCollaborationRepository(path);
+        repo = await inspectGitRepo(path);
+      }
+      if (!repo.ok || !repo.isGitRepo || !repo.rootPath) throw new WorkstreamError('invalid_argument', '不是 Git 仓库：' + path);
+      return { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' };
+    }
+    const resolved = await host.resolveRepo(path);
+    if (!resolved) throw new WorkstreamError('invalid_argument', '不是 Git 仓库：' + path);
     return resolved;
   };
   secure('set-active', z.object({ workstreamId }).strict(), (input) => {
@@ -195,7 +206,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
-      const repo = await resolveRepo(path);
+      const repo = await resolveRepo(path, true);
       repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
@@ -222,6 +233,9 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     writable(input.workstreamId);
     return service.restoreWorkstream(input.workstreamId);
   });
+  secure('delete-blockers', z.object({ workstreamId }).strict(), ({ workstreamId }) => ({
+    blockers: service.remoteDeletionBlockers(workstreamId),
+  }));
   // A refusal keeps its code and data (e.g. `dirty_worktrees` with the paths) so the UI can offer force.
   handleSecure('workstream:delete', {
     authorize,

@@ -91,6 +91,32 @@ test('a Swarm is one set of Workstream records: session in swarms, members as ag
   reopened.store.close();
 });
 
+test('remote mesh identity, revoked permissions and per-turn receipts survive restart', async (t) => {
+  const env = await setup(t);
+  const { store, mesh } = await env.open();
+  mesh.insertSession(session('sw_remote'));
+  const remote = member('swm_remote', 'sw_remote', 'working', {
+    remoteDeviceId: 'B', remoteOrigin: 'owner', remoteAttemptId: 'attempt', remoteTaskId: 'remote-task', remoteReceiptKeys: ['first'],
+  });
+  mesh.insertMember(remote);
+  mesh.runMutation(() => {
+    remote.remotePermissionRevoked = true;
+    remote.remoteReceiptKeys = [...remote.remoteReceiptKeys, 'second'];
+  });
+  assert.equal(store.getAgent(env.defId, remote.id).remotePermissionRevoked, true);
+  await store.flushDurable();
+  store.close();
+
+  const reopened = await env.open();
+  const back = reopened.mesh.getMember(remote.id);
+  assert.equal(back.remoteTaskId, 'remote-task');
+  assert.equal(back.state, 'working');
+  assert.equal(back.lastOutcomeUnknown, false);
+  assert.equal(back.remotePermissionRevoked, true);
+  assert.deepEqual(back.remoteReceiptKeys, ['first', 'second']);
+  reopened.store.close();
+});
+
 test('deleting a Workstream retires and removes the plain Swarms it owns, and never recreates its folder', async (t) => {
   const { SwarmService } = await import('../dist-electron/swarm/swarm-service.js');
   const root = tmpDir(t);

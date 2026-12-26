@@ -1,4 +1,108 @@
+import { createHash } from 'node:crypto';
 import { EXIT_CONFIRM_MS, waitForProcessExit, type AgentSessionDriver } from '../orchestration/agent-session-driver.js';
+
+export interface RemoteBinding {
+  id: string;
+  remoteDeviceId?: string;
+  remoteOrigin?: string;
+  remoteTaskId?: string;
+  remoteAttemptId?: string;
+  remotePermissionRevoked?: boolean;
+  remoteReceiptKeys?: string[];
+}
+
+export interface RemoteExecutionState {
+  status?: string;
+  phase?: string;
+  exitConfirmed?: boolean;
+  stopRequested?: boolean;
+  received?: boolean;
+  releaseRequested?: boolean;
+  undelivered?: boolean;
+}
+
+interface RemoteWriter {
+  origin(): string;
+  findDispatch?(id: string, device: string, origin: string): string | null | undefined;
+  attempt(memberId: string, device: string, origin: string | undefined, id: string): string | undefined;
+  status(id: string): RemoteExecutionState;
+  operate(id: string, operation: 'stop'): Promise<void>;
+}
+
+/** A task id alone cannot authorize a read, control operation or process-exit decision. */
+export function verifiedRemote<T extends RemoteWriter>(remote: T | undefined, member: RemoteBinding): T | undefined {
+  const { id, remoteDeviceId: device, remoteOrigin: origin, remoteTaskId: task, remoteAttemptId: attempt } = member;
+  if (!remote || !device || !origin || !task || !attempt) return;
+  try {
+    if (remote.origin() === origin && remote.attempt(id, device, origin, task) === attempt) return remote;
+  } catch { /* The original device may be disconnected. */ }
+}
+
+// A local lifecycle receipt is never an authorization to operate, import or read the task.
+// Ordinary remote notification keys are JSON arrays and cannot collide with this namespace.
+function lifecycleReceipt(member: RemoteBinding, kind: 'settled' | 'exited') {
+  const { id, remoteDeviceId, remoteOrigin, remoteTaskId, remoteAttemptId } = member;
+  if (!id || !remoteDeviceId || !remoteOrigin || !remoteTaskId || !remoteAttemptId) return;
+  const binding = JSON.stringify([kind, id, remoteOrigin, remoteDeviceId, remoteTaskId, remoteAttemptId]);
+  return 'local-terminal:' + createHash('sha256').update(binding).digest('hex');
+}
+
+function hasReceipt(member: RemoteBinding, kind: 'settled' | 'exited'): boolean {
+  const key = lifecycleReceipt(member, kind);
+  return !!key && member.remoteReceiptKeys?.includes(key) === true;
+}
+
+export function deliveryIncomplete(state: RemoteExecutionState) {
+  return state.undelivered || state.phase === 'importing' || state.phase === 'queued' ||
+    (state.undelivered === undefined && state.status === 'stopped' && state.received !== false && state.phase === 'error');
+}
+
+function settlement(state: RemoteExecutionState) {
+  if (deliveryIncomplete(state)) return;
+  if (state.status === 'rejected') return 'settled';
+  if (!state.exitConfirmed) return;
+  if (state.status === 'released') return 'settled';
+  if (state.status === 'stopped' || state.status === 'failed') {
+    return state.received === false ? 'settled' : 'exited';
+  }
+}
+
+/** Called only after verifiedRemote has checked the original source and attempt. */
+export function newLifecycleReceipt(member: RemoteBinding, state: RemoteExecutionState) {
+  const kind = settlement(state);
+  if (!kind || hasReceipt(member, kind)) return;
+  return lifecycleReceipt(member, kind);
+}
+
+export function hasSettlementReceipt(member: RemoteBinding) {
+  return hasReceipt(member, 'settled');
+}
+
+export function remoteSettled(remote: RemoteWriter | undefined, member: RemoteBinding): boolean {
+  const state = verifiedRemote(remote, member)?.status(member.remoteTaskId!);
+  return state?.status ? settlement(state) === 'settled' : hasReceipt(member, 'settled');
+}
+
+export function remoteExited(remote: RemoteWriter | undefined, member: RemoteBinding): boolean {
+  const state = verifiedRemote(remote, member)?.status(member.remoteTaskId!);
+  if (!state?.status) return hasReceipt(member, 'settled') || hasReceipt(member, 'exited');
+  return state.status === 'rejected' || (state.exitConfirmed === true &&
+    ['stopped', 'released', 'failed'].includes(state.status));
+}
+
+// A successful control call means queued. Only the target can confirm process exit.
+export async function stopRemoteWriter(remote: RemoteWriter | undefined, member: RemoteBinding) {
+  // A restarted, never-sent intent can be retired only when its originating device
+  // confirms there is no dispatch. Null means the device cannot prove that.
+  if (!member.remoteTaskId && member.remoteDeviceId && member.remoteOrigin && remote?.findDispatch &&
+      remote.findDispatch(member.id, member.remoteDeviceId, member.remoteOrigin) === undefined) return;
+  if (remoteExited(remote, member)) return;
+  const writer = verifiedRemote(remote, member);
+  if (!writer) throw new Error('跨设备服务不可用或远端任务身份不匹配，无法确认远端进程退出。');
+  const id = member.remoteTaskId!;
+  if (!writer.status(id).stopRequested) await writer.operate(id, 'stop');
+  if (!remoteExited(writer, member)) throw new Error('远端进程尚未确认退出，请在设备重连并确认停止后重试。');
+}
 
 /** The part of a sub-agent runtime the fence owns: its driver and whether a stop has begun. */
 export interface FencedRuntime {

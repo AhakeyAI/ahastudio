@@ -64,14 +64,14 @@ export function pickSwarm(swarms: readonly SwarmSummaryView[], opts: { requested
   }
   if (opts.sessionId) {
     const bound = swarms.find((s) => s.coordinatorSessionId === opts.sessionId);
-    if (bound) return bound;
+    return bound ?? null;
   }
   if (opts.cwd) {
     const cwd = normalizePath(opts.cwd);
     const local = swarms.find((s) => cwd === normalizePath(s.repoRootPath) || cwd.startsWith(`${normalizePath(s.repoRootPath)}/`));
     if (local) return local;
   }
-  return swarms[0] ?? null;
+  return null;
 }
 
 interface SubbarTab<T extends string> {
@@ -213,6 +213,7 @@ export function SwarmPanel({
   if (selected && !nested.has(selected.id)) {
     return (
       <ConversationSwarmPanel
+        activeTab={mode === 'workstream' ? activeTab : undefined}
         cwd={cwd}
         activeSessionId={activeSessionId}
         requestedSwarmId={requestedSwarmId}
@@ -442,7 +443,7 @@ function WorkstreamFusedPanel({
 
   const tasks = activeSpace?.tasks ?? [];
   const unreadableTasks = activeSpace?.unreadableTasks ?? [];
-  const agents = activeSpace?.agents ?? [];
+  const agents = activeSpace?.agents.filter(agent => agent.workstreamId === activeWorkstreamId) ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
   const readOnly = Boolean(activeSpace?.readOnly);
@@ -643,8 +644,9 @@ function WorkstreamFusedPanel({
 
 /** Plain conversation Swarms use the same runtime, but their coordinator owns their Git scope. */
 function ConversationSwarmPanel({
-  cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
+  activeTab, cwd, activeSessionId, requestedSwarmId, onOpenMember, onNotify,
 }: {
+  activeTab?: SwarmPanelTab;
   cwd?: string;
   activeSessionId?: string;
   requestedSwarmId?: string | null;
@@ -657,7 +659,11 @@ function ConversationSwarmPanel({
   const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'settings'>>('overview');
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
-  const current = pickSwarm(swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
+  const sessions = swarms.filter(s => requestedSwarmId ? s.id === requestedSwarmId :
+    activeSessionId ? s.coordinatorSessionId === activeSessionId : cwd && normalizePath(s.repoRootPath) === normalizePath(cwd));
+  const current = requestedSwarmId && !chosen
+    ? sessions.find(s => s.id === requestedSwarmId)
+    : pickSwarm(sessions, { requested: chosen, sessionId: activeSessionId, cwd });
   const swarmId = current?.id ?? null;
   useEffect(() => (swarmId ? swarmClient.watch(swarmId) : undefined), [swarmId]);
   const subscribeSwarm = useCallback(
@@ -692,6 +698,9 @@ function ConversationSwarmPanel({
   const team = teamMembers(detail.members);
   const activeCount = team.filter((m) => m.state !== 'killed').length;
   const openMember = (memberId: string) => onOpenMember(detail.session.id, memberId);
+  if (activeTab === 'members') {
+    return <SwarmMembers detail={detail} onOpenMember={openMember} onNotify={onNotify} />;
+  }
   const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs' | 'settings'>; label: string; count?: number }> = [
     { id: 'overview', label: '总览' },
     { id: 'board', label: '看板', count: detail.posts.length },
@@ -702,9 +711,9 @@ function ConversationSwarmPanel({
   return (
     <div className="swarm-panel">
       <PanelSubbar tabs={tabs} active={tab} onSelect={setTab} label="Swarm 视图">
-        {swarms.length > 1 && (
+        {sessions.length > 1 && (
           <SwarmSwitcher
-            items={swarms.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
+            items={sessions.map((sw) => ({ id: sw.id, title: sw.title, ...(sw.phase === 'completed' ? { hint: '已完成' } : {}) }))}
             currentId={current.id}
             onChoose={setChosen}
             label="切换 Swarm"

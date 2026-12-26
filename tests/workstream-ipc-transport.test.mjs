@@ -4,7 +4,7 @@
 // onSessionIdle / wakeSession, person-turn signal).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
@@ -13,7 +13,7 @@ import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-el
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
-import { delay, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
+import { delay, git, makeRepo, makeRuntime, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const MAIN_WINDOW_ID = 7;
 
@@ -70,6 +70,83 @@ async function setup(t, { behaviors = {}, host = {}, extra = {} } = {}) {
   t.after(() => registration.dispose());
   return { ...rt, ...ipc, repo, root, registration, orchestratorMessages };
 }
+
+test('delete-blockers is a person-only, read-only preview, including archived remote agents', async t => {
+  let state = { status: 'running', received: true };
+  let attempt = 'first';
+  const remote = { origin: () => 'source', attempt: () => attempt, status: () => state,
+    dispatch: async () => 'job', operate: t.mock.fn(), timeline: () => null };
+  const { service, store, ws, invoke } = await setup(t, { extra: { remote } });
+  const input = { workstreamId: ws.id };
+  const preview = () => invoke('delete-blockers', input);
+  assert.deepEqual(await preview(), { ok: true, blockers: [] });
+  assert.equal((await invoke('delete-blockers', input, 999)).ok, false);
+  assert.equal((await invoke('delete-blockers', { ...input, force: true })).ok, false);
+  const caller = service.personCaller(ws.id);
+  const { agentId } = await service.spawnAgent(caller, { handle: 'away', cli: 'codex', brief: 'inspect', remoteDeviceId: 'B' });
+  const check = async pattern => {
+    const before = store.getAgent(ws.id, agentId);
+    const result = await preview();
+    assert.equal(result.blockers.length, 1);
+    assert.match(result.blockers[0], /away.*B.*job/);
+    assert.match(result.blockers[0], pattern);
+    assert.deepEqual(store.getAgent(ws.id, agentId), before);
+    assert.equal(remote.operate.mock.callCount(), 0);
+  };
+  await check(/仍在执行/);
+  state = { ...state, stopRequested: true };
+  await check(/等待退出/);
+  state = { status: 'stopped', received: true, exitConfirmed: true };
+  attempt = 'other';
+  await check(/无法核实/);
+  attempt = 'first';
+  service.refreshRemoteAgents();
+  await service.archiveAgent(caller, { sessionId: agentId });
+  await service.archiveWorkstream(ws.id);
+  await check(/待释放/);
+  state.undelivered = true;
+  await check(/未交付/);
+  state = { ...state, undelivered: false, releaseRequested: true };
+  await check(/等待释放回执/);
+  state.status = 'released';
+  assert.deepEqual(await preview(), { ok: true, blockers: [] });
+  // A changed state must still be enforced by both deletion paths.
+  state.status = 'stopped';
+  for (const force of [false, true]) {
+    const refused = await invoke('delete', { ...input, force });
+    assert.equal(refused.data.reason, 'remote_release_required');
+  }
+  assert.equal(remote.operate.mock.callCount(), 0);
+});
+
+test('workstream:create initializes empty local roots only when enabled and preserves the unborn index', async t => {
+  let enabled = false;
+  const { invoke, root } = await setup(t, { host: { resolveRepo: undefined, crossDeviceEnabled: () => enabled } });
+  const create = path => invoke('create', { title: 'New', goal: '', repoPaths: [path] });
+  const plain = join(root, 'plain');
+  mkdirSync(plain);
+  assert.equal((await create(plain)).ok, false);
+  enabled = true;
+  assert.equal((await create(plain)).ok, true);
+  assert.equal(git(plain, 'ls-tree', 'HEAD'), '');
+  const unborn = join(root, 'unborn');
+  mkdirSync(unborn);
+  git(unborn, 'init', '-q', '-b', 'topic');
+  writeFileSync(join(unborn, 'staged'), 'one');
+  git(unborn, 'add', 'staged');
+  writeFileSync(join(unborn, 'staged'), 'two');
+  writeFileSync(join(unborn, 'extra'), 'three');
+  const index = git(unborn, 'ls-files', '-s');
+  const status = git(unborn, 'status', '--porcelain');
+  const child = join(unborn, 'child');
+  mkdirSync(child);
+  assert.equal((await create(child)).ok, false);
+  assert.equal((await create(unborn)).workstream.repos[0].defaultBranch, 'topic');
+  assert.equal(git(unborn, 'ls-tree', 'HEAD'), '');
+  assert.equal(git(unborn, 'ls-files', '-s'), index);
+  assert.equal(git(unborn, 'status', '--porcelain'), status);
+  assert.equal((await create(root)).ok, false);
+});
 
 test('IPC: only the main window may call, payloads are strict, and the caller is always the person', async (t) => {
   const rt = await setup(t);

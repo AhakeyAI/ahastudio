@@ -9,6 +9,8 @@ import {
 } from '../../lib/stage-split-model';
 import { collectLayoutLeafIdsInOrder, type PaneLayoutNode, type SplitDirection, type SplitNodePath } from '../../lib/terminal-pane-tree';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
+import { RemoteWorkerStage } from '../RemoteWorkerStage';
+import { RemoteTerminalStage } from '../RemoteTerminalStage';
 import { AgentSessionView } from '../AgentSessionView';
 import { SplitPaneContainer } from '../SplitPaneContainer';
 import type { AgentPromptDelivery, AgentPromptTarget } from '../PanelPreview';
@@ -294,6 +296,10 @@ export function WorkspaceStage({
           ) : null)}
           renderItem={(win, { hidden, interactive, slot }) => (win.type === 'agent-session'
             ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
+            : win.remote ? (hidden ? null : win.remote.mode === 'headless'
+              ? <RemoteWorkerStage key={win.remote.attemptId} win={win} ended={win.remote.ended === true} onNotify={onNotify} />
+              : win.remote.availability ? <div role="status">{win.remote.availability === 'revoked'
+                ? '共享项目授权已撤销。' : '正在等待 Hub 重新连接…'}</div> : <RemoteTerminalStage key={win.remote.attemptId} win={win} />)
             : win.type === 'file' ? (
               <Suspense fallback={null}>
                 <LazyStagePreviewTab

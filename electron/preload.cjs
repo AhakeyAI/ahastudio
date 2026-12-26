@@ -211,6 +211,52 @@ const api = {
 
   requestMicPermission: () => ipcRenderer.invoke('mic:request-permission'),
 
+  systemMetrics: {
+    setSubscribed: (enabled) => ipcRenderer.invoke('system-metrics:set-subscribed', enabled),
+    setDetailActive: (enabled) => ipcRenderer.invoke('system-metrics:set-detail-active', enabled),
+    onUpdate: (cb) => {
+      const listener = (_event, snapshot) => cb(snapshot);
+      ipcRenderer.on('system-metrics:update', listener);
+      return () => ipcRenderer.removeListener('system-metrics:update', listener);
+    },
+  },
+  collaboration: {
+    setRepositoryDirectory: (cwd) => ipcRenderer.invoke('collaboration:repository-directory', cwd),
+    getRepositorySetup: (cwd) => ipcRenderer.invoke('collaboration:repository-setup', cwd),
+    createPrivateRepository: (input) => ipcRenderer.invoke('collaboration:create-private-repository', input),
+    prepareLocalProject: () => ipcRenderer.invoke('collaboration:prepare-local-project'),
+    storage: (input) => ipcRenderer.invoke('collaboration:storage', input),
+    reviewRoot: () => ipcRenderer.invoke('collaboration:review-root'),
+    cleanReviews: input => ipcRenderer.invoke('collaboration:clean-reviews', input),
+    resolveReview: input => ipcRenderer.invoke('collaboration:resolve-review', input),
+    listRemoteTasks: () => ipcRenderer.invoke('collaboration:list-remote-tasks'),
+    controlRemoteWorker: (input) => ipcRenderer.invoke('collaboration:remote-worker-control', input),
+    openTerminalView: (dispatchId, viewerId) => ipcRenderer.invoke('collaboration:open-terminal-view', { dispatchId, viewerId }),
+    getRemoteDeviceName: (dispatchId) => ipcRenderer.invoke('collaboration:remote-device-name', { dispatchId }),
+    watchDeviceMetrics: (input) => ipcRenderer.invoke('collaboration:device-metrics-watch', input),
+    latestDeviceMetrics: (deviceId) => ipcRenderer.invoke('collaboration:device-metrics-latest', { deviceId }),
+    getRemoteWorkerView: (dispatchId, synchronize) => ipcRenderer.invoke('collaboration:worker-view', { dispatchId, synchronize }),
+    replyRemoteWorker: (dispatchId, reply) => ipcRenderer.invoke('collaboration:worker-reply', { dispatchId, reply }),
+    ackTerminalView: (viewerId, streamId, sequence) =>
+      ipcRenderer.invoke('collaboration:ack-terminal-view', { viewerId, streamId, sequence }),
+    onTerminalView: (callback) => {
+      const listener = (_event, update) => callback(update);
+      ipcRenderer.on('collaboration:terminal-view', listener);
+      return () => ipcRenderer.removeListener('collaboration:terminal-view', listener);
+    },
+    closeTerminalView: (viewerId) => ipcRenderer.invoke('collaboration:close-terminal-view', viewerId),
+    getState: () => ipcRenderer.invoke('collaboration:get-state'),
+    signIn: (payload) => ipcRenderer.invoke('collaboration:sign-in', payload),
+    registerAccount: (payload) => ipcRenderer.invoke('collaboration:register-account', payload),
+    disconnect: () => ipcRenderer.invoke('collaboration:disconnect'),
+    configureDevice: (payload) => ipcRenderer.invoke('collaboration:configure-device', payload),
+    configureAutoPrepare: (payload) => ipcRenderer.invoke('collaboration:configure-auto-prepare', payload),
+    authorizeProject: (payload) => ipcRenderer.invoke('collaboration:authorize-project', payload),
+    manageWorker: (id, attempt, operation) => ipcRenderer.invoke('collaboration:manage-worker', { id, attempt, operation }),
+    retainResult: (id, attempt) => ipcRenderer.invoke('collaboration:retain-result', { id, attempt }),
+    retryDelivery: (id, attempt) => ipcRenderer.invoke('collaboration:retry-delivery', { id, attempt }),
+    revokeProject: (projectId) => ipcRenderer.invoke('collaboration:revoke-project', projectId),
+  },
   settingsWindow: {
     open: (focus) => ipcRenderer.invoke('settings:open-window', { focus }),
     close: () => ipcRenderer.invoke('settings:close-window'),
@@ -459,6 +505,7 @@ const api = {
     renameWorkstream: (opts) => ipcRenderer.invoke('workstream:rename', opts),
     archiveWorkstream: (opts) => ipcRenderer.invoke('workstream:archive', opts),
     restoreWorkstream: (opts) => ipcRenderer.invoke('workstream:restore', opts),
+    deletionBlockers: (opts) => ipcRenderer.invoke('workstream:delete-blockers', opts),
     deleteWorkstream: (opts) => ipcRenderer.invoke('workstream:delete', opts),
     bindRepo: (opts) => ipcRenderer.invoke('workstream:bind-repo', opts),
     unbindRepo: (opts) => ipcRenderer.invoke('workstream:unbind-repo', opts),

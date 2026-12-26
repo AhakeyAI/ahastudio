@@ -311,7 +311,16 @@ export interface WorkstreamRecord {
   hostId: string; gitDeliveryConfig: Json | null; gitDeliveryGoal: string | null; gitIntegration: Json | null;
   revision: number; createdAt: number; updatedAt: number; archivedAt: number | null;
 }
-export interface AgentRecord {
+interface RemoteFields {
+  remoteDeviceId?: string;
+  remoteOrigin?: string;
+  remoteTaskId?: string;
+  remoteAttemptId?: string;
+  remotePermissionRevoked?: boolean;
+  remoteReceiptKeys?: string[];
+}
+
+export interface AgentRecord extends RemoteFields {
   id: string; workstreamId: string; role: typeof AGENT_ROLES[number]; title: string; renamedByUser: boolean; handle: string;
   status: typeof AGENT_STATUSES[number]; waitingOn: typeof AGENT_WAITING_ON[number] | null;
   archived: typeof AGENT_ARCHIVE_STATES[number] | null; archivedAt: number | null;
@@ -369,7 +378,7 @@ export type OutcomeSnapshot = Partial<Record<typeof OUTCOME_SNAPSHOT_KEYS[number
 export type OutcomeRefusal = 'not_unknown' | 'person_ack_required' | 'agent_deleted' | 'not_inspected' | 'ack_token_mismatch' | 'outcome_changed';
 
 export interface RepoInput { repoId: string; label: string; rootPath: string; defaultBranch: string; hostId?: string; addedAt: number }
-export interface AgentInput {
+export interface AgentInput extends RemoteFields {
   id: string; role: string; title: string; renamedByUser?: boolean; handle: string; status?: string; waitingOn?: string | null;
   cliId: string; model?: string | null; effort?: string | null; policyCap?: string | null; readOnly: boolean; repoId?: string | null;
   workspaceMode: string; cwd: string; worktreePath?: string | null; branch?: string | null; ownsBranch?: boolean;
@@ -416,6 +425,8 @@ const WORKSTREAM_PATCH_FIELDS = new Set(['title', 'goal', 'status', 'primaryRepo
 
 /** Fields a runtime may patch directly; outcome and archive state change only through their own commands. */
 const AGENT_PATCH_COLUMNS = {
+  remoteTaskId: 'remote_task_id', remoteAttemptId: 'remote_attempt_id',
+  remotePermissionRevoked: 'remote_permission_revoked', remoteReceiptKeys: 'remote_receipt_keys',
   title: 'title', renamedByUser: 'renamed_by_user', status: 'status', waitingOn: 'waiting_on', cliId: 'cli_id', model: 'model',
   effort: 'effort', policyCap: 'policy_cap', readOnly: 'read_only', repoId: 'repo_id', workspaceMode: 'workspace_mode',
   cwd: 'cwd', worktreePath: 'worktree_path', branch: 'branch', ownsBranch: 'owns_branch', baseCommit: 'base_commit',
@@ -425,9 +436,9 @@ const AGENT_PATCH_COLUMNS = {
   pendingMessageCount: 'pending_message_count',
 } as const;
 export type AgentPatch = Partial<Pick<AgentInput, keyof typeof AGENT_PATCH_COLUMNS>>;
-const JSON_COLUMNS = new Set(['mesh', 'git_baseline', 'git_pending_action', 'plan', 'member_ceiling', 'git_delivery_config',
+const JSON_COLUMNS = new Set(['remote_receipt_keys', 'mesh', 'git_baseline', 'git_pending_action', 'plan', 'member_ceiling', 'git_delivery_config',
   'git_integration', 'channels', 'peer_wake_counts', 'fields', 'links', 'read_connectors']);
-const BOOL_COLUMNS = new Set(['renamed_by_user', 'read_only', 'owns_branch', 'isolate_writable_tasks', 'auto_team', 'auto_cleanup']);
+const BOOL_COLUMNS = new Set(['remote_permission_revoked', 'renamed_by_user', 'read_only', 'owns_branch', 'isolate_writable_tasks', 'auto_team', 'auto_cleanup']);
 
 // ---------------------------------------------------------------------------------------------
 
@@ -555,6 +566,14 @@ export function orchestrationRepository(db: DatabaseSync) {
       renamedByUser: row.renamed_by_user === 1, handle: String(row.handle), status: row.status as AgentRecord['status'],
       waitingOn: str(row.waiting_on) as AgentRecord['waitingOn'], archived: str(row.archived) as AgentRecord['archived'],
       archivedAt: numOrNull(row.archived_at), cliId: String(row.cli_id), model: str(row.model), effort: str(row.effort),
+      ...(row.remote_device_id ? {
+        remoteDeviceId: String(row.remote_device_id),
+        remoteOrigin: str(row.remote_origin) ?? undefined,
+        remoteTaskId: str(row.remote_task_id) ?? undefined,
+        remoteAttemptId: str(row.remote_attempt_id) ?? undefined,
+        remotePermissionRevoked: row.remote_permission_revoked === 1,
+        remoteReceiptKeys: parseOrNull<string[]>(row.remote_receipt_keys) ?? [],
+      } : {}),
       policyCap: str(row.policy_cap), readOnly: row.read_only === 1, repoId: str(row.repo_id),
       workspaceMode: row.workspace_mode as AgentRecord['workspaceMode'], cwd: String(row.cwd), worktreePath: str(row.worktree_path),
       branch: str(row.branch), ownsBranch: row.owns_branch === 1, baseCommit: str(row.base_commit), taskId: str(row.task_id),
@@ -676,6 +695,9 @@ export function orchestrationRepository(db: DatabaseSync) {
     const columns: Record<string, unknown> = {
       id: text(a.id, 'agent id', 128), workstream_id: workstreamId, role: a.role, title: a.title, renamed_by_user: a.renamedByUser ?? false,
       handle: a.handle, status: a.status ?? 'idle', waiting_on: a.waitingOn ?? null, cli_id: a.cliId, model: a.model ?? null,
+      remote_device_id: a.remoteDeviceId ?? null, remote_origin: a.remoteOrigin ?? null,
+      remote_task_id: a.remoteTaskId ?? null, remote_attempt_id: a.remoteAttemptId ?? null,
+      remote_permission_revoked: a.remotePermissionRevoked ?? false, remote_receipt_keys: a.remoteReceiptKeys ?? null,
       effort: a.effort ?? null, policy_cap: a.policyCap ?? null, read_only: a.readOnly, repo_id: a.repoId ?? null,
       workspace_mode: a.workspaceMode, cwd: a.cwd, worktree_path: a.worktreePath ?? null, branch: a.branch ?? null,
       owns_branch: a.ownsBranch ?? false, base_commit: a.baseCommit ?? null, task_id: a.taskId ?? null, swarm_id: a.swarmSessionId ?? null,
@@ -802,6 +824,8 @@ export function orchestrationRepository(db: DatabaseSync) {
           OR outcome_inspection IS NOT NULL OR json_extract(mesh,'$.state') IN ('working','waiting')`).all();
         for (const row of rows) {
           const a = agentRow(row);
+          // The local process has no knowledge of an execution device's lifetime.
+          if (a.remoteDeviceId) continue;
           const crashed = a.status === 'running' || a.mesh?.state === 'working';
           if (a.mesh && (a.mesh.state === 'working' || a.mesh.state === 'waiting')) a.mesh.state = 'stopped';
           const pending = num(sql(`SELECT count(*) AS n FROM system_wakes WHERE queue_key=? AND state='queued' AND kind='agent-message'`)
@@ -997,6 +1021,11 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         const row = requireAgent(input.workstreamId, input.agentId);
         if (input.expectedRevision !== undefined && num(row.revision) !== input.expectedRevision) conflict(`Agent ${input.agentId} changed`);
+        if ((row.remote_permission_revoked === 1 && input.patch.remotePermissionRevoked === false) ||
+            (row.remote_task_id && input.patch.remoteTaskId !== undefined && row.remote_task_id !== input.patch.remoteTaskId) ||
+            (row.remote_attempt_id && input.patch.remoteAttemptId !== undefined && row.remote_attempt_id !== input.patch.remoteAttemptId)) {
+          conflict('Remote execution identity cannot be replaced');
+        }
         const wakes = input.patch?.status === 'running' || input.patch?.status === 'pending'
           || (input.patch?.waitingOn !== undefined && input.patch.waitingOn !== null);
         if (wakes && row.archived === 'computer-deleted') conflict(`Agent ${input.agentId} is archived and its workspace is deleted`);

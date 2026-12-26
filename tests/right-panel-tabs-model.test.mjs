@@ -109,6 +109,8 @@ test('project mode pins Changes / Files / Memory, hides Workstream-only tools, a
   assert.equal(m.isPinnedTool('agents', 'project'), false);
   assert.equal(m.toolForView('swarm', 'overview', 'project'), 'agents');
   assert.equal(m.toolMetaForMode('agents', 'project').label, 'Swarm');
+  const remote = m.launcherItems([], { gitAvailable: true, mode: 'project', hasSwarm: true, projectRemote: true });
+  assert.equal(remote.find(item => item.id === 'agents').label, '远端成员');
   assert.equal(m.toolMetaForMode('agents', 'workstream').label, '代理');
 
   const noSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: false });
@@ -158,11 +160,11 @@ test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps th
   const src = readFileSync(new URL('../src/components/WorkspaceRightPanel.tsx', import.meta.url), 'utf8');
   assert.match(src, /className="wrp-add-tab"/);
   assert.match(src, /wrp-launcher/);
-  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\), mode, hasSwarm: hasStandaloneSwarm \}\)/);
+  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\), mode, hasSwarm: hasProjectAgents, projectRemote: hasProjectTasks \}\)/);
   assert.match(src, /PanelRightClose/);
   assert.match(src, /Maximize2/);
   for (const contract of ['openGitTarget', 'openDocInPanel', 'onTabChange(view)']) assert.ok(src.includes(contract), contract);
-  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab, mode\), mode, \{ hasSwarm: hasStandaloneSwarm \}\)/);
+  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab, mode\), mode, \{ hasSwarm: hasProjectAgents \}\)/);
   const panel = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
   const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function ConversationSwarmPanel'));
   assert.ok(fused.length > 0);

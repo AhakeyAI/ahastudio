@@ -671,19 +671,20 @@
    is in-app — selection still ends at the native grant-confirmation
    messagebox (dialog:confirm-cwd). */
 
-.dirpicker-backdrop {
+.aha-ui-dialog-overlay.dirpicker-backdrop {
   position: fixed; inset: 0;
   background: var(--overlay-scrim);
   -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
   animation: aha-ui-fade-in var(--dur-base) var(--ease-standard);
   display: flex; align-items: center; justify-content: center;
-  z-index: 110;
-  /* Overlays may render over a drag region; without no-drag every mouse event is consumed by window dragging. */
-  -webkit-app-region: no-drag;
+  z-index: 2010;
 }
 
-.dirpicker {
+.aha-ui-dialog.dirpicker {
+  z-index: 2011;
+  padding: 0;
+  gap: 0;
   width: min(560px, 92vw);
   height: min(520px, 86vh);
   background: var(--bg-surface);

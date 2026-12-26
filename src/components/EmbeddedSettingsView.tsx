@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { requestHideBrowser } from '../lib/browser-store';
 import type { SettingsSection } from '../types';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
 import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel, type CliAgentFocus } from './CliAgentSettingsPanel';
 import { SettingsAppInfo } from './SettingsAppInfo';
@@ -94,6 +95,7 @@ export function EmbeddedSettingsView({
           />
         )}
         {section === 'updates' && <AppUpdateSettingsPanel />}
+        {section === 'collaboration' && <CollaborationSettingsPanel />}
       </main>
     </div>
   );

@@ -104,6 +104,7 @@ export const GIT_DELIVERY_TOOL_DEFS: Record<GitDeliveryToolName, AgentToolDef> =
         targetRef: { type: 'string' },
         source: { type: 'string', description: 'merge: agent (@handle / member name / id) whose branch to merge.' },
         expectedSourceOid: OID_SCHEMA,
+        expectedReceipt: { type: 'string', description: 'For an imported remote result, copy receipt from GitMergePreview. The person confirms this merge separately.' },
         strategy: { type: 'string', enum: ['auto', 'no-ff', 'ff-only'] },
         resolvedFiles: { type: 'array', items: { type: 'string' } },
         verifiedOid: OID_SCHEMA,
@@ -324,7 +325,16 @@ export interface GitDeliveryScope {
   integration: GitIntegrationRecord | null;
 }
 
+export type ResolveRemoteSource = (member: import('./writer-fence.js').RemoteBinding, label: string) => GitDeliverySource | null;
+
 export interface GitDeliverySource {
+  remote?: {
+    oid: string;
+    receipt: string;
+    current(): boolean;
+    validate(cwd: string): Promise<void>;
+    approve(target: string): Promise<boolean>;
+  };
   agentId: string;
   label: string;
   branch: string;
@@ -1326,11 +1336,16 @@ export class GitDeliveryEngine {
     });
     const results = [];
     for (const source of sources) {
+      await source.remote?.validate(cwd);
       const [comparison, preview] = await Promise.all([
         compareBranches({ cwd, sourceRef: source.branch, targetRef, sourceWorktreePath: source.worktreePath }),
         previewGitMerge({ cwd, sourceRef: source.branch, targetRef }),
       ]);
+      if (source.remote && (!comparison.ok || comparison.sourceOid !== source.remote.oid || !source.remote.current())) {
+        refuse('operation_rejected', '远端成果已变化，请重新预览。', { reason: 'stale_oid' });
+      }
       results.push({
+        ...(source.remote ? { receipt: source.remote.receipt, requiresConfirmation: true } : {}),
         agent: source.label, agentId: source.agentId, branch: source.branch,
         ...(comparison.ok ? {
           sourceOid: comparison.sourceOid, targetOid: comparison.targetOid, mergeBase: comparison.mergeBase,
@@ -1438,6 +1453,20 @@ export class GitDeliveryEngine {
     if (expectedSourceOid !== tip) {
       refuse('operation_rejected', `@${source.label} 的分支已移动，请重新预览。`, { reason: 'stale_oid', sourceOid: tip });
     }
+    if (source.remote) {
+      if (source.remote.oid !== tip || arg(args, 'expectedReceipt') !== source.remote.receipt) {
+        refuse('operation_rejected', '请使用 GitMergePreview 返回的当前远端回执和提交。', { reason: 'stale_receipt' });
+      }
+      await source.remote.validate(record.repoRootPath);
+      if (!await source.remote.approve(record.targetRef)) refuse('operation_rejected', '未批准本次远端成果合入。');
+      const live = this.ports.scope();
+      this.mutable(live, 'GitMerge');
+      if (this.activeIntegration(live).id !== record.id || live.repoRootPath !== record.repoRootPath ||
+          !(await accessFor(live, this.ports.actor(), record.repoRootPath)).access.can.integrate) {
+        refuse('operation_rejected', '整合目标或权限已变化，请重新预览。');
+      }
+      await source.remote.validate(record.repoRootPath);
+    }
     const strategy = (['auto', 'no-ff', 'ff-only'] as const).find((s) => s === args.strategy) ?? 'auto';
     const headOid = record.headOid;
     const pending: GitPendingAction = {
@@ -1452,6 +1481,7 @@ export class GitDeliveryEngine {
     const result = await mergeIntoIntegration({
       cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, operationId: pending.operationId,
       expectedHeadOid: headOid, sourceOid: tip, sourceRef: source.branch, strategy: strategy as MergeStrategy,
+      sourceCurrent: source.remote?.current,
     });
     const next = await this.settleIntegration(staged, (rec) => {
       if (result.ok) {

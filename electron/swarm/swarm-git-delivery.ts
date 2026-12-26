@@ -60,6 +60,7 @@ export interface SwarmGitOwnerSettings {
 
 /** What the Swarm Git plane needs from `SwarmService` (identity, liveness and the single-writer fence). */
 export interface SwarmGitHost {
+  remoteSource?: import('../agent-runtime/git-delivery-tools.js').ResolveRemoteSource;
   store: SwarmRepository;
   /** A process of this member may still write (registered or stopping, I1). */
   hasLiveWriter(memberId: string): boolean;
@@ -220,7 +221,11 @@ export class SwarmGitDelivery {
 
   private source(session: SwarmSession, ref: string): GitDeliverySource | null {
     const member = this.findByName(session, ref);
-    if (!member || !member.branch || member.integrationId || member.roleKind !== 'member') return null;
+    if (!member || member.integrationId || member.roleKind !== 'member') return null;
+    if (member.remoteDeviceId || member.remoteTaskId) {
+      return this.host.remoteSource?.(member, member.name) ?? null;
+    }
+    if (!member.branch) return null;
     return { agentId: member.id, label: member.name, branch: member.branch, worktreePath: member.worktreePath && existsSync(member.worktreePath) ? member.worktreePath : null };
   }
 
@@ -340,7 +345,7 @@ export class SwarmGitDelivery {
     member: SwarmMember,
     opts: { ignoreOtherMembers?: boolean; deliveryTarget?: string | null } = {},
   ): Promise<SafeCleanupResult | { ok: false; error: string } | null> {
-    if (!member.worktreePath || member.integrationId || member.workspaceMode !== 'worktree') return null;
+    if (member.remoteDeviceId || member.remoteTaskId || !member.worktreePath || member.integrationId || member.workspaceMode !== 'worktree') return null;
     if (!existsSync(member.worktreePath)) return null;
     const others = opts.ignoreOtherMembers
       ? false

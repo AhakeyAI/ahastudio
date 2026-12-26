@@ -481,19 +481,39 @@ export const STANDALONE_SESSION_STATUS_LABELS: Record<AgentSessionInfo['status']
   failed: '失败',
 };
 
-/**
- * Derives the header stage pill tone and Chinese label. The v1 dispatch-stage badges are retired
- * with the orchestration runtime (W4b); Swarm member views derive their own labels.
- */
+/** Task events delimit remote turns. Timeline snapshots can still describe the previous turn. */
 export function deriveSessionStageBadge(opts: {
-  direct: boolean;
   infoStatus?: AgentSessionInfo['status'];
-  hasOpenApproval: boolean;
-  hasTimeline: boolean;
-  alive: boolean;
-}): { stageTone?: 'dormant'; stageLabel: string } {
+  remote?: import('./stage-window-store').StageWindow['remote'];
+  hasOpenApproval?: boolean;
+  hasOpenQuestion?: boolean;
+}) {
+  const { remote } = opts;
+  if (remote) {
+    if (remote.availability === 'revoked') return { stageLabel: '授权已撤销', stageTone: 'failed' };
+    if (remote.availability === 'waiting') return { stageLabel: '等待重连', stageTone: 'waiting_input' };
+    if (remote.stopping && remote.status !== 'stop-unconfirmed') return { stageLabel: '停止中', stageTone: 'awaiting_review' };
+    if (remote.tooLarge) return { stageLabel: '成果超出 32 MiB', stageTone: 'failed' };
+    if (remote.pending) return { stageLabel: '成果待回传', stageTone: 'awaiting_review' };
+    if (remote.offline) return { stageLabel: '等待重连', stageTone: 'waiting_input' };
+    switch (remote.status) {
+      case 'received': return { stageLabel: '启动中', stageTone: 'starting' };
+      case 'running':
+        if (remote.attention === 'approval' || opts.hasOpenApproval) return { stageLabel: '等待确认', stageTone: 'waiting_permission' };
+        if (remote.attention === 'question' || opts.hasOpenQuestion) return { stageLabel: '等待答复', stageTone: 'waiting_input' };
+        return { stageLabel: '工作中', stageTone: 'working' };
+      case 'snapshot-ready': return { stageLabel: '待命', stageTone: 'done' };
+      case 'stop-unconfirmed': return { stageLabel: '退出待确认', stageTone: 'awaiting_review' };
+      case 'stopped': return { stageLabel: '已停止', stageTone: 'dormant' };
+      case 'released': return { stageLabel: '已释放', stageTone: 'dormant' };
+      case 'failed': return { stageLabel: '失败', stageTone: 'failed' };
+      case 'rejected': return { stageLabel: '已拒绝', stageTone: 'failed' };
+      case 'reconcile': return { stageLabel: '待核对', stageTone: 'awaiting_review' };
+      default: return { stageLabel: '连接中', stageTone: 'starting' };
+    }
+  }
   return {
-    stageTone: undefined,
+    stageTone: opts.infoStatus === 'running' ? 'working' : opts.infoStatus === 'failed' ? 'failed' : undefined,
     stageLabel: opts.infoStatus ? STANDALONE_SESSION_STATUS_LABELS[opts.infoStatus] : '已结束',
   };
 }

@@ -20,14 +20,15 @@ export interface PtyTerminalHandle {
     }
     | { ok: false; error: string }
   >;
-  input: (ptyId: string, data: string) => void | Promise<void>;
-  resize: (ptyId: string, rows: number, cols: number) => void;
+  input?: (ptyId: string, data: string) => void | Promise<void>;
+  resize?: (ptyId: string, rows: number, cols: number) => void;
   onData: (cb: (event: { ptyId: string; data: string | Uint8Array; sequence?: number }) => void) => () => void;
   onRestore?: (cb: (snapshot: TerminalRestoreEvent) => void) => () => void;
   onExit: (cb: (event: { ptyId: string; exitCode: number | null }) => void) => () => void;
   dispose: (ptyId: string) => void | Promise<void>;
   /** A tab has a stable process id before create resolves. */
   expectedPtyId?: string;
+  remoteGeometry?: boolean;
 }
 
 export interface TerminalSessionState {
@@ -159,7 +160,7 @@ export class TerminalSession {
       // Includes xterm's device/cursor replies, including the initial replay.
       if (this.ptyId && !this.closeRequested && this.state.phase === 'running') {
         void Promise.resolve().then(() => {
-          if (!this.closeRequested && this.state.phase === 'running') return this.transport.input(this.ptyId!, data);
+          if (!this.closeRequested && this.state.phase === 'running') return this.transport.input?.(this.ptyId!, data);
         }).catch((error) => this.setState({ error: String(error) }));
       }
     });
@@ -323,7 +324,7 @@ export class TerminalSession {
     const targetPtyId = this.ptyId;
     void Promise.resolve().then(() => {
       if (!this.closeRequested && !this.destroyed && this.state.phase === 'running' && this.ptyId === targetPtyId) {
-        return this.transport.input(targetPtyId, reply);
+        return this.transport.input?.(targetPtyId, reply);
       }
     }).catch((error) => this.setState({ error: String(error) }));
   }
@@ -395,6 +396,9 @@ export class TerminalSession {
   private restoreScreen(result: TerminalRestoreEvent, replacing: boolean): void {
     this.sequence = result.sequence ?? 0;
     const snapshot = result.screenSnapshot;
+    if (this.transport.remoteGeometry && result.cols && result.rows) {
+      this.terminal.resize(result.cols, result.rows);
+    }
     if (replacing) {
       this.oscTracker.reset();
       this.decoder = new TextDecoder('utf-8', { fatal: false });
@@ -453,6 +457,7 @@ export class TerminalSession {
 
   /** Fits xterm locally; the PTY follows after `PTY_RESIZE_DEBOUNCE_MS` unless `immediate`. */
   private fitVisible(immediate = false) {
+    if (this.transport.remoteGeometry) return;
     // A hidden (display:none) retained host measures 0×0: never shrink the PTY to that.
     if (!this.host?.isConnected || !this.host.clientWidth || !this.host.clientHeight) return;
     this.fit.fit();
@@ -488,7 +493,7 @@ export class TerminalSession {
     if (!(rows > 0) || !(cols > 0)) return;
     const size = `${cols}:${rows}`;
     if (this.ptyId && !this.destroyed && !this.closeRequested && this.state.phase === 'running' && size !== this.lastSize) {
-      this.transport.resize(this.ptyId, rows, cols);
+      this.transport.resize?.(this.ptyId, rows, cols);
       this.lastSize = size;
     }
   }

@@ -39,6 +39,7 @@ export interface OrchestrationSettings {
    * default on; stored only when off). Off, it starts one only on the person's /swarm or /teamwork.
    */
   workstreamAutoTeam?: false;
+  defaultCrossDevice?: boolean;
   /** Swarm/Workstream: end members and remove clean worktrees when they are done (default on; stored only when off). */
   swarmAutoCleanup?: false;
   /** Auto memory: MEMORY.md is loaded into conversations and agents may write it (default on; stored only when off). */
@@ -99,6 +100,7 @@ export function normalizeOrchestrationSettings(
     ...(raw.swarmAutoTeam === true ? { swarmAutoTeam: true as const } : {}),
     // Before the two switches were split, a stored `swarmAutoTeam: false` also turned Workstream auto-teaming off.
     ...(raw.workstreamAutoTeam === false || (raw.swarmAutoTeam as unknown) === false ? { workstreamAutoTeam: false as const } : {}),
+    ...(raw.defaultCrossDevice === true ? { defaultCrossDevice: true } : {}),
     ...(raw.swarmAutoCleanup === false ? { swarmAutoCleanup: false as const } : {}),
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),

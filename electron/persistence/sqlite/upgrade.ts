@@ -22,7 +22,32 @@ export interface SchemaPlan {
 }
 
 /** v1 is created directly; later versions are reached only through these steps. */
-export const SCHEMA_PLAN: SchemaPlan = { target: SCHEMA_VERSION, steps: [] };
+export const SCHEMA_PLAN: SchemaPlan = {
+  target: SCHEMA_VERSION,
+  steps: [{
+    to: 2,
+    migrate: {
+      'app-state': () => {}, // Device records use the existing CAS documents.
+      runtime(db) {
+        db.exec(`
+          ALTER TABLE workstream_agents ADD COLUMN remote_device_id TEXT CHECK(length(remote_device_id)>0);
+          ALTER TABLE workstream_agents ADD COLUMN remote_origin TEXT CHECK(remote_origin IS NULL OR remote_device_id IS NOT NULL);
+          ALTER TABLE workstream_agents ADD COLUMN remote_task_id TEXT CHECK(remote_task_id IS NULL OR remote_device_id IS NOT NULL);
+          ALTER TABLE workstream_agents ADD COLUMN remote_attempt_id TEXT CHECK(remote_attempt_id IS NULL OR remote_task_id IS NOT NULL);
+          ALTER TABLE workstream_agents ADD COLUMN remote_permission_revoked INTEGER NOT NULL DEFAULT 0 CHECK(remote_permission_revoked IN (0,1));
+          ALTER TABLE workstream_agents ADD COLUMN remote_receipt_keys TEXT CHECK(remote_receipt_keys IS NULL OR
+            (json_valid(remote_receipt_keys) AND json_type(remote_receipt_keys)='array'));
+        `);
+      },
+    },
+    verify: {
+      runtime(db) {
+        db.prepare(`SELECT remote_device_id,remote_origin,remote_task_id,remote_attempt_id,
+          remote_permission_revoked,remote_receipt_keys FROM workstream_agents LIMIT 0`).all();
+      },
+    },
+  }],
+};
 
 export function checkPlan(plan: SchemaPlan) {
   const ok = Number.isSafeInteger(plan.target) && plan.target >= 1 && plan.steps.length === plan.target - 1

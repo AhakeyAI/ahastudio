@@ -5,6 +5,7 @@ import type { NativeChatFileLinkExistence } from '../../lib/shared/native-chat/n
 export interface AgentSessionContextValue {
   /** Directory that relative file links and changed-file paths resolve against. */
   cwd: string | null;
+  remote?: import('../../lib/stage-window-store').StageWindow['remote'];
   hidden?: boolean;
   /** Picks the syntax theme for code blocks and diffs. */
   appearance: CodeHighlightAppearance;
@@ -28,6 +29,22 @@ export const useAgentSession = () => useContext(AgentSessionContext);
 
 /** Same path as terminal links: the main process validates the target, then opens or reveals it. */
 export async function openSessionTarget(target: string, session: AgentSessionContextValue): Promise<void> {
+  if (session.remote && !/^https?:\/\//i.test(target)) {
+    const { dispatchId, attemptId, snapshotOid, projectRoot } = session.remote;
+    if (!snapshotOid) return session.onNotify?.('成果尚未导入，请在回传完成后打开文件。');
+    try {
+      const review = await window.vibeMeet.collaboration.resolveReview({ dispatchId, attemptId, oid: snapshotOid, file: target });
+      if ('error' in review) return session.onNotify?.(review.error);
+      const { rootPath, relativePath } = review;
+      if (!relativePath) throw new Error('无法定位成果文件。');
+      const { stageWindowStore } = await import('../../lib/stage-window-store');
+      const opened = await stageWindowStore.openPreview({ rootPath, target: { kind: 'file', rootPath, relativePath } }, projectRoot);
+      if (!opened) throw new Error('无法打开审查文件。');
+    } catch (error) {
+      session.onNotify?.(error instanceof Error ? error.message : '无法打开审查文件。');
+    }
+    return;
+  }
   const openLink = window.vibeMeet?.shellPty?.openLink;
   if (!openLink) {
     session.onNotify?.('当前环境不支持打开链接');

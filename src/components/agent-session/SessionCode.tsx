@@ -37,13 +37,14 @@ export function CopyButton({ text, label = '复制', className = 'asv-copy' }: {
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = async () => {
     if (copying.current) return;
-    if (!navigator.clipboard?.writeText) {
+    if (!window.vibeMeet?.writeClipboardText && !navigator.clipboard?.writeText) {
       onNotify?.('当前环境无法复制');
       return;
     }
     copying.current = true;
     try {
-      await navigator.clipboard.writeText(typeof text === 'string' ? text : await text());
+      const value = typeof text === 'string' ? text : await text();
+      await (window.vibeMeet?.writeClipboardText?.(value) ?? navigator.clipboard.writeText(value));
       setCopied(true);
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1400);

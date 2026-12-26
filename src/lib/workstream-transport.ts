@@ -52,6 +52,7 @@ export interface WorkstreamTransport {
   /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
   archiveWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
   restoreWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
+  deletionBlockers(input: { workstreamId: string }): Promise<TransportResult<{ blockers: string[] }>>;
   /** Refused with `data.reason === 'dirty_worktrees'` unless `force`; dirty worktrees always stay on disk. */
   deleteWorkstream(input: { workstreamId: string; force?: boolean }): Promise<WorkstreamDeleteResult>;
   bindRepo(input: { workstreamId: string; repoPath: string; label?: string }): Promise<TransportResult<{ repo: WorkstreamRepoBinding }>>;
@@ -132,6 +133,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   renameWorkstream: via('renameWorkstream'),
   archiveWorkstream: via('archiveWorkstream'),
   restoreWorkstream: via('restoreWorkstream'),
+  deletionBlockers: via('deletionBlockers'),
   deleteWorkstream: via('deleteWorkstream') as WorkstreamTransport['deleteWorkstream'],
   bindRepo: via('bindRepo'),
   unbindRepo: via('unbindRepo'),

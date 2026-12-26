@@ -2,7 +2,7 @@ import type { CodexModelOption, ProviderModels, WorkstreamAgentView } from '../t
 import { effortLabel } from './composer-tokens';
 
 type ComposerAgent = Pick<WorkstreamAgentView,
-  'role' | 'status' | 'waitingOn' | 'archived' | 'lastOutcomeUnknown' | 'pendingMessageCount' | 'pausedByPerson' | 'workspaceMode' | 'worktreePath' | 'integrationId'>;
+  'remoteDeviceId' | 'remoteTaskId' | 'role' | 'status' | 'waitingOn' | 'archived' | 'lastOutcomeUnknown' | 'pendingMessageCount' | 'pausedByPerson' | 'workspaceMode' | 'worktreePath' | 'integrationId'>;
 
 export interface SubAgentControls {
   paused: boolean;
@@ -16,6 +16,9 @@ export interface SubAgentControls {
 }
 
 export function subAgentControls(agent: ComposerAgent, readOnly: boolean): SubAgentControls {
+  if (agent.remoteDeviceId || agent.remoteTaskId) {
+    return { paused: false, canPause: false, canResume: false, modelLock: '远端 Agent 不支持本地切换模型', hint: null };
+  }
   const standalone = agent.role === 'task-agent' || agent.role === 'listener';
   const preparing = standalone && agent.workspaceMode === 'worktree' && !agent.worktreePath && !agent.integrationId;
   const usable = standalone && !agent.archived && !readOnly && !preparing;

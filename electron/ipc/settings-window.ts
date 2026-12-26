@@ -21,13 +21,14 @@ export const getSettingsWindow = () => (
 );
 export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id ?? null;
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
+export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'collaboration' | 'updates';
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {
   return value === 'appearance'
     || value === 'terminal'
     || value === 'voice-input'
     || value === 'cli-agents'
+    || value === 'collaboration'
     || value === 'updates'
     ? value
     : null;

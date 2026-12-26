@@ -1,5 +1,6 @@
 import { GIT_DELIVERY_TOOL_DEFS } from '../agent-runtime/git-delivery-tools.js';
 import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
+import { REMOTE_DEVICE_ID } from '../swarm/swarm-tool-defs.js';
 
 const LINK_SCHEMA = {
   type: 'object',
@@ -106,6 +107,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         effort: { type: 'string' },
         repoId: { type: 'string' },
         readOnly: { type: 'boolean' },
+        remoteDeviceId: { type: 'string', description: 'Optional deviceId from ListAgents.remoteDevices.devices. Check its agents and availableSlots before dispatch.' },
         policyCap: {
           type: 'string',
           enum: ['read-only', 'workspace-write', 'full-auto', 'ask', 'accept-edits', 'auto', 'full-access'],
@@ -311,6 +313,7 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
         request: { type: 'string' },
         name: { type: 'string' },
         cli: { type: 'string' },
+        remoteDeviceId: REMOTE_DEVICE_ID,
         brief: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },

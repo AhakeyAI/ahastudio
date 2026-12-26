@@ -1,3 +1,4 @@
+import { RemoteLocation } from '../RemoteTaskList';
 import { useEffect, useMemo, useState } from 'react';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import {
@@ -212,6 +213,7 @@ function TaskLinkChips({
               }}
             >
               <Bot size={12} />
+              {chip.agent.remoteTaskId && <span className="sr-only"><RemoteLocation id={chip.agent.remoteTaskId} /></span>}
             </button>
           );
         }
@@ -552,6 +554,7 @@ function WorkstreamTasksOverview({
                         <button type="button" className="ws-task-main" title={`@${row.member.name} · ${row.title}`} onClick={() => onOpenMember?.(row.member.id)}>
                           <TaskStatusGlyph kind={row.done ? 'done' : 'in_progress'} live={!row.done && row.member.state === 'working'} />
                           <span className="ws-task-id">@{row.member.name}</span>
+                          <RemoteLocation id={row.member.remoteTaskId} />
                           <span className="ws-task-title">{row.title}</span>
                         </button>
                       </li>
@@ -712,6 +715,7 @@ function S2SwarmOverview({
               >
                 <SwarmAvatar name={member.name} size={40} activity={activity} retired={activity === 'retired'} />
                 <span>@{member.name}</span>
+                <RemoteLocation id={member.remoteTaskId} />
               </button>
             );
           })}

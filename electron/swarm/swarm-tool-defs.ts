@@ -1,6 +1,8 @@
 import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
 import { GIT_DELIVERY_TOOL_DEFS } from '../agent-runtime/git-delivery-tools.js';
 
+export const REMOTE_DEVICE_ID = { type: 'string', description: 'For add, use a deviceId from status.remoteDevices.devices with the required CLI and a free slot.' };
+
 /** Swarm MCP tools (members, coordinators, lobby conversations). */
 export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
   start_swarm: {
@@ -25,6 +27,7 @@ export const SWARM_TOOL_DEFS: Record<string, AgentToolDef> = {
         request: { type: 'string', description: 'grant: the request id from a [permission] board notice.' },
         name: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok. Required for add unless the person chose a CLI for Swarm members.' },
+        remoteDeviceId: REMOTE_DEVICE_ID,
         brief: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },

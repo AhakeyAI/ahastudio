@@ -189,6 +189,8 @@ button.ws-msgpill:focus-visible { outline: 2px solid var(--focus-ring); outline-
 .ws-lifecycle-warning { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-warning) 45%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--status-warning) 10%, transparent); color: var(--ink, var(--workspace-ink)); font-size: var(--fs-meta, 12px); }
 .ws-lifecycle-warning ul { margin: 0; padding-left: 18px; max-height: 140px; overflow: auto; font-family: var(--font-mono); font-size: 11px; }
 .ws-lifecycle-warning li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-remote-blockers li { white-space: normal; overflow-wrap: anywhere; }
+.ws-remote-blockers li + li { margin-top: 6px; }
 .ws-lifecycle-error { margin: 0; color: var(--status-danger); font-size: var(--fs-meta, 12px); }
 
 /* ---- Craft & motion (docs/UI-STYLEGUIDE.md §3, §9) ---- */

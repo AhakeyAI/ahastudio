@@ -7,7 +7,7 @@ import { writeFileDurableSync } from '../durable-file-write.js';
 import { runFileOperationWithWindowsRetry } from '../../shared/windows-retry-file-operations.js';
 import { checkIntegrity, configureWriter, connect, immediate, probe } from './kernel.js';
 import { StorageError } from './errors.js';
-import { appRepository, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
+import { appRepository, archiveCollaboration, createAppTables, verifyAppTables, type AppCall, type AppRepository } from './app-state.js';
 import { createRuntimeTables, historyRepository, verifyRuntimeTables, type HistoryCall, type HistoryRepository } from './runtime-sessions.js';
 import { createOrchestrationTables, orchestrationRepository, verifyOrchestrationTables, type OrchestrationCall,
   type OrchestrationRepository } from './runtime-orchestration.js';
@@ -147,6 +147,10 @@ async function writeSnapshot(destination: string, meta: Identity, plan: SchemaPl
       }
       if (kind === 'runtime') {
         copy.prepare(`INSERT INTO domain_revisions VALUES (?,1) ON CONFLICT(domain) DO UPDATE SET revision=1`).run(RESTORE_MARKER);
+      } else {
+        // An imported backup must never reactivate device credentials, pending sends or machine-local paths.
+        // Keep evidence of retained results, revoked grants and prior locations, separate from live records.
+        archiveCollaboration(copy);
       }
     } finally { copy.close(); }
     inspect(destination, meta, kind, plan, true);

@@ -1,3 +1,5 @@
+import { useRemoteTasks } from '../../hooks/useStageWindows';
+import { finished, HistoryActions, historyKey, RemoteLocation, RemoteRow, useAgentHistory } from '../RemoteTaskList';
 import { useMemo, useState } from 'react';
 import { useOffscreenAnimationRef } from '../../hooks/useOffscreenAnimationRef';
 import { BRAIN_LOCAL_NOTICE, isBrainBoardMessage } from '../../lib/composer-slash-commands';
@@ -107,10 +109,21 @@ function WorkstreamUnifiedMembers({
   const [handoffCli, setHandoffCli] = useState('');
   const [handoffReason, setHandoffReason] = useState('');
 
-  const groups = useMemo(
-    () => groupUnifiedMembers(ws.agents, detail?.members ?? [], query),
-    [ws.agents, detail?.members, query],
-  );
+  const history = useAgentHistory();
+  const tasks = useRemoteTasks();
+  const agents = ws.agents.filter(agent => agent.workstreamId === ws.workstreamId);
+  const remote = (agent: WorkstreamAgentView) => tasks.find(t => t.taskId === agent.remoteTaskId);
+  const record = (agent: WorkstreamAgentView) => {
+    if (agent.role === 'orchestrator' || agent.pendingPermissions.length || agent.pendingMessageCount) return;
+    const task = remote(agent);
+    if (agent.remoteTaskId) return !task || finished(task) ? historyKey(agent.remoteTaskId) : undefined;
+    if (agent.archived && agent.archived !== 'computer-kept' && agent.status === 'idle' && !agent.lastOutcomeUnknown) return JSON.stringify([ws.workstreamId, agent.id]);
+  };
+  const groups = groupUnifiedMembers(agents.filter(agent => {
+    const key = record(agent);
+    if (agent.remoteTaskId && !remote(agent)) return history.state(historyKey(agent.remoteTaskId)) !== 'deleted';
+    return !key || history.visible(key);
+  }), detail?.members ?? [], query);
   const readOnly = ws.readOnly;
 
   const refreshWs = () => {
@@ -274,6 +287,8 @@ function WorkstreamUnifiedMembers({
   const renderRow = (entry: UnifiedMemberEntry) => {
     const { agent, swarmMember, tier } = entry;
     const archived = Boolean(agent.archived);
+    const task = remote(agent);
+    const key = record(agent);
     const isRenaming = renamingId === agent.id;
     const isReviving = revivingId === agent.id;
     const isHandingOff = handoffId === agent.id;
@@ -353,6 +368,7 @@ function WorkstreamUnifiedMembers({
                 <DropdownMenuItem onSelect={() => openEntry(entry)}>
                   <PanelRightOpen size={13} /> Open session
                 </DropdownMenuItem>
+                {key && (!agent.remoteTaskId || task) && <HistoryActions id={key} history={history} />}
                 {agent.taskId && ws.onOpenTask && (
                   <DropdownMenuItem onSelect={() => ws.onOpenTask?.(agent.taskId!)}>
                     <ListTodo size={13} /> Open {agent.taskId}
@@ -363,17 +379,17 @@ function WorkstreamUnifiedMembers({
                     <Pencil size={13} /> Rename
                   </DropdownMenuItem>
                 )}
-                {(entry.canPause || entry.canResume) && (
+                {!agent.remoteDeviceId && !agent.remoteTaskId && (entry.canPause || entry.canResume) && (
                   <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => void handlePause(agent, entry.canPause)}>
                     {entry.canPause ? <><Pause size={12} /> 暂停</> : <><Play size={12} /> 继续</>}
                   </DropdownMenuItem>
                 )}
-                {entry.canInterrupt && (
+                {!agent.remoteTaskId && entry.canInterrupt && (
                   <DropdownMenuItem disabled={busyOrReadOnly} onSelect={() => void handleInterrupt(agent)}>
                     <Square size={12} /> Interrupt turn
                   </DropdownMenuItem>
                 )}
-                {handoff && handoff.targets.length > 0 && (
+                {!agent.remoteTaskId && handoff && handoff.targets.length > 0 && (
                   <DropdownMenuItem
                     disabled={busy !== null || handoff.disabledReason !== null}
                     title={handoff.disabledReason ?? `在同一 worktree 换用其他 CLI 继续（当前 ${agent.cliId}）`}
@@ -382,12 +398,12 @@ function WorkstreamUnifiedMembers({
                     <Repeat2 size={13} /> 切换 CLI 接力
                   </DropdownMenuItem>
                 )}
-                {entry.canRevive && (
+                {!agent.remoteTaskId && entry.canRevive && (
                   <DropdownMenuItem disabled={busyOrReadOnly || agent.lastOutcomeUnknown} onSelect={() => { setRevivingId(agent.id); setReviveText(''); }}>
                     <RotateCcw size={13} /> Message to revive
                   </DropdownMenuItem>
                 )}
-                {entry.canSyncLandKill && swarmMember && (
+                {!agent.remoteTaskId && entry.canSyncLandKill && swarmMember && (
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem variant="destructive" disabled={busyOrReadOnly || Boolean(detail?.readOnly)} onSelect={() => setConfirmKill(swarmMember.id)}>
@@ -401,6 +417,8 @@ function WorkstreamUnifiedMembers({
           <span className="ws-agent-time" title={new Date(agent.updatedAt).toLocaleString()}>{time}</span>
         </div>
 
+        {task ? <RemoteRow inline task={task} onNotify={onNotify} /> :
+          <RemoteLocation id={agent.remoteTaskId ?? swarmMember?.remoteTaskId} />}
         {firstPerm && (
           <div className="ws-agent-sub">
             <ShieldAlert size={12} />
@@ -513,6 +531,7 @@ function WorkstreamUnifiedMembers({
         {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}><X size={12} /></button>}
       </label>
 
+      {agents.some(record) && history.toggle}
       {groups.length === 0 && (
         <div className="ws-empty">
           <p>{query ? '没有匹配的代理' : '还没有代理'}</p>
@@ -602,8 +621,23 @@ function S2SwarmMembers({
   const [confirmKill, setConfirmKill] = useState<string | null>(null);
   const q = query.trim().toLowerCase();
   const team = useMemo(() => teamMembers(members).filter((m) => !q || m.name.includes(q) || m.cliId.includes(q)), [members, q]);
-  const live = team.filter((m) => m.state !== 'killed');
-  const retired = team.filter((m) => m.state === 'killed');
+  const tasks = useRemoteTasks();
+  const history = useAgentHistory();
+  const remote = (m: SwarmMemberView) => tasks.find(task => task.taskId === m.remoteTaskId);
+  const record = (m: SwarmMemberView) => {
+    const task = remote(m);
+    if (m.remoteTaskId) return !task || finished(task) ? historyKey(m.remoteTaskId) : undefined;
+    if (m.state === 'killed' && !m.worktreePath) return JSON.stringify([session.id, m.id]);
+  };
+  const live = team.filter(m => {
+    const key = record(m);
+    if (m.remoteTaskId && !remote(m)) return history.state(historyKey(m.remoteTaskId)) !== 'deleted';
+    return !key || history.state(key) === 'shown';
+  });
+  const retired = team.filter(m => {
+    const key = record(m);
+    return key && (!m.remoteTaskId || remote(m)) && history.state(key) !== 'shown' && history.visible(key);
+  });
   const coordinatorPost = latestPostBy(posts, COORDINATOR);
   const showCoordinator = !q || COORDINATOR.includes(q);
 
@@ -641,6 +675,8 @@ function S2SwarmMembers({
 
   const row = (member: SwarmMemberView) => {
     const activity = memberActivity(member);
+    const task = remote(member);
+    const key = record(member);
     const latest = latestPostBy(posts, member.name);
     const retiredRow = member.state === 'killed';
     const memberBadge = memberTierBadge(member);
@@ -657,8 +693,13 @@ function S2SwarmMembers({
             <span className="swarm-spacer" />
             <span className="swarm-member-model swarm-tnum">{member.cliId}{member.model ? ` · ${member.model}` : ''}{latest ? ` · #${latest.seq}` : ''}</span>
           </div>
+          {task ? <RemoteRow inline task={task} onNotify={onNotify} /> : <RemoteLocation id={member.remoteTaskId} />}
+          {key && (!member.remoteTaskId || task) && <DropdownMenu>
+            <DropdownMenuTrigger asChild><button type="button" aria-label="历史操作"><MoreHorizontal size={14} /></button></DropdownMenuTrigger>
+            <DropdownMenuContent><HistoryActions id={key} history={history} /></DropdownMenuContent>
+          </DropdownMenu>}
           <p className="swarm-member-last">{latest ? postHeadline(latest.text) : postHeadline(member.brief)}</p>
-          {!retiredRow && (
+          {!retiredRow && !member.remoteTaskId && (
             <div className="swarm-member-foot">
               <span className={`swarm-state is-${activity}`}><i />{ACTIVITY_LABELS[activity]}</span>
               {memberBadge && (
@@ -713,6 +754,7 @@ function S2SwarmMembers({
         <Search size={13} />
         <input value={query} placeholder="搜索成员" onChange={(e) => setQuery(e.target.value)} />
       </label>
+      {team.some(record) && history.toggle}
       <ul className="swarm-member-list">
         {showCoordinator && (
           <li className="swarm-member is-coordinator">

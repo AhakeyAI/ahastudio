@@ -277,6 +277,7 @@ export interface SessionComposerProps {
   running: boolean;
   sending: boolean;
   steering?: boolean;
+  interruptLabel?: string;
   interrupting: boolean;
   approvals: readonly ApprovalItem[];
   /** The newest turn's unfinished step plan, docked at the top of the composer. */
@@ -1553,7 +1554,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                     }}>{props.steering ? '等待送达…' : '立即引导'}</button>
                 )}
                 {props.running && (
-                  <button type="button" className="asv-round-btn" disabled={props.interrupting} onClick={props.onInterrupt} aria-label="中断本轮" title="中断本轮">
+                  <button type="button" className="asv-round-btn" disabled={props.interrupting} onClick={props.onInterrupt} aria-label={props.interruptLabel ?? '中断本轮'} title={props.interruptLabel ?? '中断本轮'}>
                     <Square size={12} fill="currentColor" />
                   </button>
                 )}

@@ -25,7 +25,7 @@ type Access = { domain: Domain; write: boolean };
 // Only an acknowledged authority write can lift a transient suspension. A model
 // cache update, a successful read or a write to the other file proves nothing.
 const appWrites = new Set<keyof AppState>([
-  'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
+  'saveCollaboration', 'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
   'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
   'saveWidget', 'saveWidgetState', 'deleteWidgets',
 ]);
@@ -225,6 +225,8 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
     const operation = <K extends keyof AppState>(method: K) => (...args: Parameters<AppState[K]>) =>
       send<Awaited<ReturnType<AppState[K]>>>({ type: 'application', call: { method, args } as AppCall });
     const appState: AppState = {
+      readCollaborationRecovery: operation('readCollaborationRecovery'),
+      readCollaboration: operation('readCollaboration'), saveCollaboration: operation('saveCollaboration'),
       readSettings: operation('readSettings'), saveSettings: operation('saveSettings'),
       readWorkspace: operation('readWorkspace'), saveWorkspace: operation('saveWorkspace'),
       readSetup: operation('readSetup'), saveSetup: operation('saveSetup'), trustSetup: operation('trustSetup'),

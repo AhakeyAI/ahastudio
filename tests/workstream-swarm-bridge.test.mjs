@@ -10,6 +10,8 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { RemoteSwarmDispatch } from '../dist-electron/collaboration/remote-swarm-dispatch.js';
+import { inspectProjectMount } from '../dist-electron/collaboration/local-project-access.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
@@ -104,10 +106,10 @@ class SwarmMemberDriver {
 
 const CALC = { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" };
 
-async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
+async function makeBridged(t, { autonomy, behaviors = {}, remote } = {}) {
   const root = tmpDir(t, 'aha-ws-bridge-');
   const repo = makeRepo(root, CALC);
-  const rt = await makeRuntime(t, { root, repo, autonomy });
+  const rt = await makeRuntime(t, { root, repo, autonomy, extra: { remote } });
   // P2: the nested Swarm lives in the Workstream's own records (members are its agents).
   const swarmStore = new RuntimeSwarms({
     store: rt.store,
@@ -117,7 +119,7 @@ async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
   await swarmStore.hydrate();
   let swarmHttp;
   const swarm = new SwarmService({
-    store: swarmStore,
+    store: swarmStore, remote,
     launchDriver: (spec) => new SwarmMemberDriver(spec, behaviors[spec.memberName] ?? (async ({ call }) => { await call('post_message', { text: 'standing by' }); return 'idle'; })),
     endpointUrl: () => swarmHttp.url,
     availableClis: () => ['codex', 'claude', 'grok'],
@@ -563,4 +565,147 @@ test('deleting a task closes its nested Swarm; an older closed task is reconcile
   assert.match(notes[0].summary, new RegExp(second.taskId));
   service.bridge.attach(swarm);
   assert.equal(store.listBoardEvents(ws.id).filter(e => /启动时关闭了/.test(e.summary)).length, 1, 'nothing to report the second time');
+});
+
+test('deletion preview distinguishes pending nested dispatch from a proven unsent failure', async t => {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const remote = {
+    origin: () => 'source', findDispatch: () => undefined, attempt: () => undefined,
+    dispatch: async input => { started.resolve(input); return result.promise; },
+    operate: t.mock.fn(),
+  };
+  const { orch, service, ws } = await makeBridged(t, { remote });
+  await orch.call('StartTaskSwarm', { objective: 'pending' });
+  const add = orch.call('swarm', { action: 'add', name: 'transit', remoteDeviceId: 'B', cli: 'codex', brief: 'inspect' });
+  await started.promise;
+  const pending = service.remoteDeletionBlockers(ws.id);
+  result.reject(new Error('not sent'));
+  await assert.rejects(add, /not sent/);
+  assert.equal(pending.length, 1);
+  assert.match(pending[0], /transit.*B.*正在派发/);
+  assert.deepEqual(service.remoteDeletionBlockers(ws.id), []);
+  assert.equal(remote.operate.mock.callCount(), 0);
+});
+
+test('managed MCP discovers the optional device, routes to B and never substitutes a local worker', async t => {
+  const device = { id: 'B', online: true, agents: [{ agentId: 'codex', available: true }] };
+  const capacity = { acceptingTasks: true, maxSlots: 1, availableSlots: 1 };
+  const project = { id: 'shared' };
+  const binding = { id: 'binding', projectId: project.id, deviceId: device.id, state: 'ready', bindingRevision: 1 };
+  const grant = { authorized: true, revision: 1 };
+  const offers = [];
+  const service = {
+    getStatus: () => ({ connected: true, deviceId: 'A' }), dispatchOrigin: () => 'source',
+    getSnapshot: () => ({ entities: { device: [device], project: [project], binding: [binding], task: offers } }),
+    getTask: id => offers.find(task => task.id === id),
+    findLocalDispatch: (request, target) => offers.find(t => t.requestId === request && t.targetDeviceId === target)?.id,
+    supportsWorkstreamWorker: id => id === device.id, getPeerCapacity: () => capacity,
+    getDeviceMetricsName: () => 'worker', getPeerPath: () => 'lan-direct',
+    configuration: { getProjectGrant: () => grant, resolveProject: async () => grant },
+    setBundleResultTarget: () => () => {}, subscribe: () => () => {},
+    recordDispatchSource: async () => {}, transferGitBundle: async id => id === device.id,
+    async send(method, args, requestId) {
+      if (method === 'project.resolve') return { status: 'sent', value: project };
+      assert.equal(method, 'dispatch.create');
+      const task = { ...args, requestId, sourceDeviceId: 'A', id: 'job', attemptId: 'first', status: 'running' };
+      offers.push(task);
+      return { status: 'sent', value: task };
+    },
+  };
+  const remote = new RemoteSwarmDispatch(service, tmpDir(t), () => true);
+  t.after(() => remote.close());
+  const { orch, repo, swarm } = await makeBridged(t, { remote });
+  project.repositoryIdentity = { provider: 'none', objectFormat: 'sha1', initialCommit: git(repo, 'rev-parse', 'HEAD') };
+  grant.mount = await inspectProjectMount(project, repo);
+  const { swarmId } = await orch.call('StartTaskSwarm', { objective: 'inspect' });
+  const { inputSchema } = (await orch.rpc('tools/list')).result.tools.find(tool => tool.name === 'swarm');
+  assert.equal(inputSchema.properties.remoteDeviceId.type, 'string');
+  assert.match(inputSchema.properties.remoteDeviceId.description, /status\.remoteDevices\.devices/);
+  assert.ok(!inputSchema.required.includes('remoteDeviceId'));
+  const { remoteDevices } = await orch.call('swarm', { action: 'status' });
+  const target = remoteDevices.devices.find(d => d.agents.includes('codex') && d.availableSlots > 0);
+  assert.equal(target.deviceId, 'B');
+  const add = (name, remoteDeviceId = target.deviceId) =>
+    orch.call('swarm', { action: 'add', name, remoteDeviceId, cli: 'codex', brief: 'inspect' });
+  await assert.rejects(add('bad', ' '), /设备 ID 无效/);
+  await assert.rejects(add('unknown', 'missing'), /未启用/);
+  device.online = false;
+  await assert.rejects(add('offline'), /离线/);
+  device.online = true;
+  grant.authorized = false;
+  await assert.rejects(add('revoked'), /授权已撤销/);
+  grant.authorized = true;
+  capacity.availableSlots = 0;
+  await assert.rejects(add('full'), /槽位/);
+  assert.equal(offers.length, 0);
+  capacity.availableSlots = 1;
+  await add('away');
+  const member = swarm.store.findMember(swarmId, 'away');
+  assert.deepEqual(offers.map(task => [task.targetDeviceId, task.requestId]), [['B', member.id]]);
+  assert.equal(member.remoteTaskId, 'job');
+  assert.equal(member.remoteAttemptId, 'first');
+  assert.ok(swarm.store.listMembers(swarmId).every(m => m.remoteDeviceId && !m.worktreePath && !m.turnCount));
+  await assert.rejects(orch.call('swarm', { action: 'complete' }), /暂时不能结束/);
+});
+
+test('real MCP and Workstream closure wait for verified remote delivery and a seen coordinator receipt', async t => {
+  const operations = [];
+  let attempt = 'attempt';
+  let state = { status: 'running', received: true, text: null };
+  const remote = { origin: () => 'source', attempt: () => attempt,
+    dispatch: async () => 'remote-task', status: () => state,
+    operate: async (...args) => { operations.push(args); },
+  };
+  const { orch, swarm, ws, service, store } = await makeBridged(t, { remote });
+  const { swarmId, taskId } = await orch.call('StartTaskSwarm', { objective: 'remote' });
+  await orch.call('swarm', { action: 'add', name: 'away', cli: 'codex', remoteDeviceId: 'B', brief: 'inspect' });
+  const member = swarm.store.findMember(swarmId, 'away');
+  assert.equal(member.state, 'waiting');
+  const team = swarm.store.getSession(swarmId);
+  const complete = () => orch.call('swarm', { action: 'complete' });
+  await assert.rejects(complete(), /暂时不能结束/);
+  await orch.call('UpdateTask', { taskId, status: 'done' });
+  assert.equal(team.phase, 'executing');
+  for (const phase of ['approval', 'question', 'queued', 'importing', 'exit-unconfirmed']) {
+    state = { status: 'snapshot-ready', phase, received: true, text: null };
+    swarm.refreshRemoteMembers();
+    assert.equal(swarm.tryComplete(swarmId), false);
+  }
+  for (const phase of ['importing', 'error']) {
+    state = { status: 'stopped', exitConfirmed: true, phase, received: true, text: null };
+    swarm.refreshRemoteMembers();
+    assert.equal(swarm.tryComplete(swarmId), false);
+  }
+  state = { status: 'snapshot-ready', received: true, phase: 'imported', receiptKey: 'event:one', resultBranch: 'review', resultOid: 'a'.repeat(40) };
+  for (attempt of [undefined, 'different']) {
+    swarm.refreshRemoteMembers();
+    assert.equal(swarm.tryComplete(swarmId), false);
+  }
+  attempt = 'attempt';
+  assert.equal(swarm.tryComplete(swarmId), false);
+  swarm.refreshRemoteMembers();
+  swarm.refreshRemoteMembers();
+  assert.equal(swarm.store.listPosts(swarmId).filter(post => post.text.includes('远端回执')).length, 1);
+  assert.equal(team.phase, 'executing');
+  assert.deepEqual(operations, []);
+  await service.wakeQueue.flush(ws.id);
+  await waitFor(() => team.phase === 'completed' && operations.length);
+  assert.deepEqual(operations, [['remote-task', 'stop']]);
+  state = { status: 'stopped', exitConfirmed: true, received: true, text: null };
+  swarm.refreshRemoteMembers();
+  await assert.rejects(service.deleteWorkstream(ws.id, { force: true }), /尚未确认释放/);
+  const blockers = service.remoteDeletionBlockers(ws.id);
+  assert.equal(blockers.length, 1, 'a nested member and its mirror are one blocker');
+  assert.match(blockers[0], /away.*B.*remote-task.*待释放/);
+  await swarm.retireMember(member, 'test');
+  assert.deepEqual(service.remoteDeletionBlockers(ws.id), blockers);
+  await assert.rejects(service.deleteWorkstream(ws.id, { force: true }), /尚未确认释放/);
+  state = { ...state, status: 'released', releaseRequested: true };
+  swarm.refreshRemoteMembers();
+  await store.flushDurable();
+  attempt = undefined;
+  assert.deepEqual(service.remoteDeletionBlockers(ws.id), []);
+  assert.equal((await service.deleteWorkstream(ws.id, { force: true })).deleted, true);
+  assert.deepEqual(operations, [['remote-task', 'stop']]);
 });

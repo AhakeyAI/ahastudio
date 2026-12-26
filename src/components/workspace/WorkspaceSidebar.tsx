@@ -1,5 +1,6 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ChevronRight, FolderOpen, FolderPlus, ListFilter, MoreHorizontal, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { deriveSessionStageBadge } from '../../lib/worker-timeline-model';
 import { useFolderBranches } from '../../hooks/useFolderBranches';
 import { agentStatusLabel, isAgentStatusVisible } from '../../lib/agent-status-view';
 import { isSamePath } from '../../lib/git-panel-model';
@@ -122,6 +123,7 @@ function hasDraggedFiles(event: DragEvent<HTMLElement>) {
 export interface WorkspaceSidebarProps {
   windowLineage: WindowLineage;
   visibleFolders: string[];
+  reviews?: string[];
   selectedCwd: string | undefined;
   activeWindowId: string | null;
   collapsedProjects: ReadonlySet<string>;
@@ -164,7 +166,7 @@ export interface WorkspaceSidebarProps {
 /** Left column: search trigger, quick entries, the flat Workstreams list, then conversations (by time or by project) and project folders. */
 export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
   const {
-    windowLineage, visibleFolders, selectedCwd, activeWindowId, collapsedProjects, agentSessions,
+    windowLineage, visibleFolders, reviews = [], selectedCwd, activeWindowId, collapsedProjects, agentSessions,
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, footer,
@@ -304,6 +306,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     const launchName = directSession ? `${DRIVER_LABELS[directSession.provider]} 会话` : null;
     const title = directSession && win.title === launchName ? directSession.title || '新对话' : win.title;
     const status = (() => {
+      if (win.remote) return <small title={win.remote.detail}>{deriveSessionStageBadge({ remote: win.remote }).stageLabel}</small>;
       if (isSession) {
         if (directSession && (directSession.status === 'running' || directSession.status === 'starting')) return <small className="is-agent">运行中</small>;
         if (directSession?.status === 'failed') return <small>错误</small>;
@@ -425,11 +428,11 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
             {(grouping === 'project' || recencyBuckets.length === 0) && listTools}
           </div>
         )}
-        {visibleFolders.map((path) => {
+        {[...visibleFolders, ...reviews].map((path) => {
           const lineageItems = grouping === 'project' ? filterLineageForFolder(projectLineage, path) : [];
           const tabs = filterLineageForFolder(projectLineage, path).map((item) => item.win);
           const collapsed = isProjectCollapsed(collapsedProjects, path);
-          const name = folderName(path);
+          const name = reviews.includes(path) ? '成果审查 · ' + folderName(path).slice(0, 7) : folderName(path);
           const menu = projectMenuModel(path);
           const unread = tabs.reduce(
             (count, win) => count + getWindowLeafIds(win.id).filter(isLeafUnread).length,
@@ -499,7 +502,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
             </div>
           );
         })}
-        {!visibleFolders.length && (
+        {!visibleFolders.length && !reviews.length && (
           <p className="terminal-directory-hint">添加项目目录，或把文件夹拖到这里。</p>
         )}
         {windowActions && shownArchived.length > 0 && (

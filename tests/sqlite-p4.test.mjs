@@ -625,7 +625,7 @@ test('P4: restore refuses newer and incomplete generations and preserves a corru
   const future = join(root, 'future');
   cpSync(newest.dir, future, { recursive: true });
   const db = new DatabaseSync(join(future, 'db', 'runtime.db'));
-  db.exec('PRAGMA user_version=2');
+  db.exec('PRAGMA user_version=3');
   db.close();
   const manifest = JSON.parse(readFileSync(join(future, 'manifest.json'), 'utf8'));
   manifest.db['runtime.db'] = sha(readFileSync(join(future, 'db', 'runtime.db')));

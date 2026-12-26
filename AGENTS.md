@@ -346,7 +346,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   - SQLite P6 (`docs/sqlite-storage.md`). The formal Profile is `<userData>/profiles/default/`; `app-paths.ts`
     keeps runtime discovery, Chromium session data and launch shims under `<userData>/runtime/`. Retired JSON
     stores, importers and fallback switches are gone; `scripts/check-architecture.mjs` rejects their return.
-    Production remains Schema v1. `sqlite/upgrade.ts` and `Profile` run future v1→vN steps in order, each in
+    Production uses Schema v2. `sqlite/upgrade.ts` and `Profile` run v1→vN steps in order, each in
     its own transaction after a verified whole-group pre-upgrade backup; an unfinished upgrade can resume or
     roll back as a group, and a newer Profile is read-only with zero side effects. `profile-startup.ts` and
     native startup dialogs provide first-start/new-workspace, explicit backup selection, retry, whole-group

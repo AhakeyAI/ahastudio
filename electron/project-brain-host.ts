@@ -38,13 +38,13 @@ export function brainContext(deps: BrainHostDeps, ws?: WorkstreamService) {
     }
     if (target.kind === 'agent') {
       const agent = ws?.store.getAgent(target.workstreamId, target.id)
-      if (!agent || agent.archived || ws?.store.isWorkstreamReadOnly(target.workstreamId)) return unavailable()
+      if (!agent || agent.archived || agent.remoteDeviceId || agent.remoteTaskId || ws?.store.isWorkstreamReadOnly(target.workstreamId)) return unavailable()
       const label = `@${agent.handle}${agent.taskId ? ` (${agent.taskId})` : ''}`
       return { sessionId: agent.id, agentId: agent.id, role: 'member', cwd: agent.worktreePath ?? agent.cwd,
         workstreamId: target.workstreamId, task: agent.taskId ?? undefined, label }
     }
     const member = deps.swarm.getMember(target.id)
-    if (!member || member.swarmId !== target.swarmId || member.state === 'killed' ||
+    if (!member || member.remoteDeviceId || member.remoteTaskId || member.swarmId !== target.swarmId || member.state === 'killed' ||
         deps.swarm.isSessionReadOnly(target.swarmId)) return unavailable()
     const workstreamId = ws ? deps.swarm.ownerOf(member.swarmId) : null
     const agent = workstreamId ? ws?.store.getAgent(workstreamId, member.id) : undefined

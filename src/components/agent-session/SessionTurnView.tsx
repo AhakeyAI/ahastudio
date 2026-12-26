@@ -480,6 +480,7 @@ export const TurnView = memo(function TurnView({
   /** The newest turn never folds; the turn list passes false for older settled turns, which fold their steps. */
   latest?: boolean;
 }) {
+  const { remote } = useAgentSession();
   const running = turn.status === 'running';
   const answerItemIds = useMemo(() => selectTurnAnswerItemIds(turn.items), [turn.items]);
   const activity = useMemo(() => describeTurnActivity(turn, { stopping: running && stopping }), [turn, running, stopping]);
@@ -550,7 +551,7 @@ export const TurnView = memo(function TurnView({
         {!running && turn.error && (
           <SessionNoticeRow level={turn.status === 'failed' ? 'error' : 'warning'} text={turn.error} />
         )}
-        {widgetNotes.map(({ key, ...note }) => <WidgetCard key={key} note={note} />)}
+        {!remote && widgetNotes.map(({ key, ...note }) => <WidgetCard key={key} note={note} />)}
         {memoryNotes.map((note) => <MemoryUpdatedRow key={note.id} note={note.memory} />)}
         {activity && <SessionTurnActivityLine turnKey={turn.key} activity={activity} />}
         {completedAt !== null && <TurnTimestamp completedAt={completedAt} quiet={quietTime} />}

@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { applyPeerWakeLimit, parsePostText, resolveWakeTargets } from '../dist-electron/swarm/swarm-board.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
+import { buildSwarmSnapshot } from '../dist-electron/swarm/swarm-view.js';
 import { SwarmStore } from '../dist-electron/swarm/swarm-store.js';
 
 const MCP_SERVER = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -134,7 +135,7 @@ class FakeDriver {
   }
 }
 
-async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, brainPrompt, extra = {} }) {
+async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'grok'], peerWakeLimit, remote, brainPrompt, extra = {} }) {
   const drivers = [];
   const store = new SwarmStore();
   store.load();
@@ -145,6 +146,7 @@ async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'gr
     launchDriver: (spec) => new FakeDriver(spec, behaviors[spec.memberName] ?? behaviors[spec.roleKind] ?? (async () => ''), drivers),
     endpointUrl: () => http.url,
     availableClis: () => availableClis,
+    remote,
     ...(peerWakeLimit ? { peerWakeLimit } : {}),
     ...extra,
   });
@@ -157,6 +159,75 @@ async function makeSwarm(t, { behaviors, availableClis = ['codex', 'claude', 'gr
   });
   return { service, store, drivers, http };
 }
+
+test('a pending Swarm placement cannot escape downgrade or be retired before exit', async t => {
+  const { repo } = makeRepo(t, { 'README.md': 'remote' });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const state = { status: 'running', text: null };
+  const remote = { origin: () => 'source', attempt: () => 'attempt',
+    async dispatch(input) { started.resolve(input); return gate.promise; },
+    status: () => state,
+    async operate(id, op) { assert.equal(op, 'stop'); state.stopRequested = true; },
+  };
+  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote });
+  const swarm = await service.createSwarm({ title: 'remote', objective: 'test', repoPath: repo });
+  const caller = { role: 'coordinator', swarmId: swarm.id, name: 'coordinator', memberId: null };
+  const adding = service.addMember(caller, { name: 'scout', cli: 'codex', brief: 'test', remoteDeviceId: 'B' });
+  const { memberId } = await started.promise;
+  service.setMemberCeiling(swarm.id, { policy: 'read-only', network: false });
+  assert.equal(service.remoteRevoked(memberId), true);
+  await assert.rejects(service.suspendSwarm(swarm.id), /派发尚未确认/);
+  gate.resolve('task');
+  await adding;
+  assert.equal(state.stopRequested, true);
+  assert.equal(service.remoteRevoked(memberId), true);
+  assert.match(service.postMessage(caller, { text: '@scout continue' }).skipped[0].reason, /权限已降低/);
+  await assert.rejects(service.killMember(swarm.id, 'scout', { force: true }), /尚未确认退出/);
+  await assert.rejects(service.suspendSwarm(swarm.id), /尚未确认退出/);
+  assert.notEqual(service.store.getMember(memberId).state, 'killed');
+  state.status = 'stopped';
+  state.exitConfirmed = true;
+  await service.killMember(swarm.id, 'scout');
+  assert.equal(service.store.getMember(memberId).state, 'killed');
+  assert.equal(drivers.length, 0);
+});
+
+test('Swarm MCP discovers and dispatches a remote-only CLI under a read-only cap', async t => {
+  const { repo } = makeRepo(t, { 'README.md': 'remote' });
+  const sent = [];
+  const remote = { origin: () => 'source', attempt: () => 'attempt',
+    listDevices: () => ({ devices: [{ deviceId: 'B', availableSlots: 1, agents: ['codex'] }] }),
+    dispatch: async input => { sent.push(input); return 'peer-task'; },
+    status: () => ({ status: 'running', text: null }),
+    operate: async (...args) => sent.push(args),
+  };
+  const brainPrompt = t.mock.fn(async () => 'member-private-index');
+  const { service, drivers } = await makeSwarm(t, { repo, availableClis: [], remote, brainPrompt });
+  const swarm = await service.createSwarm({ title: 'remote', objective: 'test', repoPath: repo });
+  const { url, token } = service.coordinatorCredentials(swarm.id);
+  const coord = startMcp({ AHA_SWARM_URL: url, AHA_SWARM_TOKEN: token });
+  t.after(() => coord.close());
+  const tool = (await coord.tools()).find(tool => tool.name === 'swarm');
+  assert.equal(tool.inputSchema.properties.remoteDeviceId.type, 'string');
+  const { remoteDevices } = await coord.call('swarm', { action: 'status' });
+  const args = { action: 'add', cli: 'codex', name: 'scout', brief: 'read', policy: 'read-only' };
+  await assert.rejects(coord.call('swarm', { ...args, remoteDeviceId: ' ' }), /设备 ID/);
+  await coord.call('swarm', { ...args, remoteDeviceId: remoteDevices.devices[0].deviceId });
+  assert.equal(sent[0].deviceId, 'B');
+  assert.equal(sent[0].permission.readOnly, true);
+  const snapshot = buildSwarmSnapshot(service, swarm.id, 0, id => id);
+  assert.equal(snapshot.members.find(member => member.name === 'scout').remoteTaskId, 'peer-task');
+  await coord.call('post_message', { text: '@scout continue' });
+  assert.equal(sent[1][1], 'supplement');
+  assert.equal(sent[1][3], '@scout continue');
+  assert.equal(brainPrompt.mock.callCount(), 0);
+  assert.doesNotMatch(JSON.stringify(sent), /member-private-index|MemoryRead|MemoryRemember|MemoryForget/);
+  service.deps.remote = undefined;
+  await assert.rejects(service.killMember(swarm.id, 'scout'), /跨设备服务不可用/);
+  assert.notEqual(service.store.findMember(swarm.id, 'scout').state, 'killed');
+  assert.equal(drivers.length, 0);
+});
 
 test('member receives project hints only on a fresh thread and never in its local timeline', async t => {
   const { repo } = makeRepo(t, { 'a.txt': 'a\n' });

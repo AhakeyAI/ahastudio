@@ -430,6 +430,11 @@ export class AgentSessionManager {
     return [...this.sessions.values()].map((session) => structuredClone(session.info));
   }
 
+  getLivePid(id: string): number | undefined {
+    const driver = this.sessions.get(id)?.driver;
+    return driver?.alive ? driver.pid ?? undefined : undefined;
+  }
+
   async activity(id: string): Promise<WorkerTimelineSnapshot | null> {
     const session = this.sessions.get(id);
     if (!session) return null;

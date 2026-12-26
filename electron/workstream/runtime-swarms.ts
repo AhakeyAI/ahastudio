@@ -15,6 +15,7 @@ interface RuntimeSwarmDeps {
 
 /** Fields of a `SwarmMember` that are the agent's own fields. */
 const AGENT_FIELDS = [
+  'remoteDeviceId', 'remoteOrigin', 'remoteTaskId', 'remoteAttemptId', 'remotePermissionRevoked', 'remoteReceiptKeys',
   'id', 'cliId', 'model', 'effort', 'readOnly', 'policyCap', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch',
   'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastError', 'lastTurnText', 'turnCount',
   'createdAt', 'updatedAt', 'gitBaseline', 'gitPendingAction', 'integrationId',
@@ -322,6 +323,12 @@ export class RuntimeSwarms extends SwarmStore {
       handle: this.store.uniqueHandle(owner, member.name),
       status: 'idle',
       waitingOn: null,
+      remoteDeviceId: member.remoteDeviceId,
+      remoteOrigin: member.remoteOrigin,
+      remoteTaskId: member.remoteTaskId,
+      remoteAttemptId: member.remoteAttemptId,
+      remotePermissionRevoked: member.remotePermissionRevoked,
+      remoteReceiptKeys: member.remoteReceiptKeys,
       cliId: member.cliId,
       model: member.model,
       effort: member.effort,

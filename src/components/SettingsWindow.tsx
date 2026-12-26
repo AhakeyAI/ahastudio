@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { SettingsSection } from '../types';
 import { SETTINGS_SECTIONS } from '../lib/settings-sections';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { CollaborationSettingsPanel } from './CollaborationSettingsPanel';
 import { AppUpdateSettingsPanel } from './AppUpdateSettingsPanel';
 import { CliAgentSettingsPanel } from './CliAgentSettingsPanel';
 import { SettingsAppInfo } from './SettingsAppInfo';
@@ -50,6 +51,7 @@ export function SettingsWindow() {
           {activeSection === 'terminal' && <TerminalSettingsPanel />}
           {activeSection === 'voice-input' && <VoiceInputSettingsPanel />}
           {activeSection === 'cli-agents' && <CliAgentSettingsPanel />}
+          {activeSection === 'collaboration' && <CollaborationSettingsPanel />}
           {activeSection === 'updates' && <AppUpdateSettingsPanel />}
         </main>
       </div>

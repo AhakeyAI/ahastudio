@@ -1,6 +1,6 @@
 # SQLite 存储、检索与恢复契约
 
-本文档整合了 AhaStudio SQLite Profile 架构（原 P0–P6 阶段实现）的现行目录布局、数据库 Schema、投递与崩溃恢复、全文检索、整组备份恢复及 Schema 升级合同。生产环境当前版本为 **Schema v1**。
+本文档整合了 AhaStudio SQLite Profile 架构（原 P0–P6 阶段实现）的现行目录布局、数据库 Schema、投递与崩溃恢复、全文检索、整组备份恢复及 Schema 升级合同。生产环境当前版本为 **Schema v2**。
 
 ---
 
@@ -150,7 +150,11 @@ Shared Space 正文（`electron/persistence/sqlite-shared-space.ts`）与 Memory
 
 ### 7.2 Schema v1 → vN 升级合同（`sqlite/upgrade.ts`）
 
-生产环境当前为 `SCHEMA_VERSION = 1`。未来新增迁移步骤时遵守以下合同：
+生产环境当前为 `SCHEMA_VERSION = 2`。v1 → v2 为 `workstream_agents` 增加远端设备、来源、任务、执行尝试、撤权和去重字段。远端成员不走本机排队和进程恢复。设备状态与目录分别使用 `app-state.db` 的 `collaboration:devices`、`collaboration:storage` 文档，按版本独立写入。两库之间没有原子提交，派发必须先持久化成员，再按来源和请求标识核对回执。
+
+生成独立快照时，仅在副本中将两份协作文档移到 `recovery:collaboration:<代次>:devices|storage`。恢复的旧凭据、任务和路径不再自动生效。主进程可用 `readCollaborationRecovery(代次)` 只读核对原记录，代次从 1 开始。设置界面仅显示隔离记录组数。
+
+未来新增迁移步骤时遵守以下合同：
 
 1. 升级前在同一 Worker 中对两库制作可校验的整组备份至 `upgrade/v<from>-<uuid>/`，并将 `profile.json` 置为 `upgrading`；
 2. 每库、每版本在独立同步 `BEGIN IMMEDIATE` 事务中执行迁移、更新 `user_version` 并校验；

@@ -15,12 +15,15 @@ after(async () => {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   }
 });
-export async function runtimeStore(_t, root) {
+export async function runtimeProfile(root) {
   if (!profiles.has(root)) {
     const dir = mkdtempSync(join(tmpdir(), 'aha-runtime-'));
     profiles.set(root, { profile: await openProfile(dir), dir });
   }
-  const { profile } = profiles.get(root);
+  return profiles.get(root).profile;
+}
+export async function runtimeStore(_t, root) {
+  const profile = await runtimeProfile(root);
   const store = new WorkstreamStore({ rootDir: () => root, db: profile.orchestration });
   await store.load({ orchestratorCwd: root, cliId: 'codex' });
   return store;

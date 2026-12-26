@@ -1030,6 +1030,12 @@ export function workerAutonomyTier(
   return cap ? lowerTier(tier, cap) : tier;
 }
 
+export function workerCeilingLowered(previous: PermissionCeiling | undefined, next: PermissionCeiling,
+  agent: { readOnly?: boolean; policyCap?: unknown }): boolean {
+  return WORKER_AUTONOMY_TIERS.indexOf(workerAutonomyTier(next, agent)) <
+    WORKER_AUTONOMY_TIERS.indexOf(workerAutonomyTier(previous, agent));
+}
+
 export function legacyPolicyForWorkerTier(tier: WorkerAutonomyTier): LegacySessionPolicy {
   return legacyPolicyForTier(tier);
 }

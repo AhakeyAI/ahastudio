@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SCHEMA_VERSION } from '../dist-electron/persistence/sqlite/schema-version.js';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 
 async function setup(t) {
@@ -71,7 +72,7 @@ test('new version in uncheckpointed WAL takes precedence over the old DB header'
   const db = new DatabaseSync(join(dir, 'runtime.db'));
   try {
     db.exec('PRAGMA wal_autocheckpoint=0; PRAGMA user_version=77');
-    assert.equal(readFileSync(join(dir, 'runtime.db')).readInt32BE(60), 1);
+    assert.equal(readFileSync(join(dir, 'runtime.db')).readInt32BE(60), SCHEMA_VERSION);
     const before = contents(dir);
     const p = await openProfile(dir);
     try { assert.equal(p.readOnly, true); } finally { await p.close(); }

@@ -488,6 +488,7 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
   expectedHeadOid: string;
   sourceOid: string;
   sourceRef?: string | null;
+  sourceCurrent?: () => boolean;
   strategy?: MergeStrategy;
   message?: string;
 }): Promise<IntegrationMergeResult> {
@@ -521,6 +522,7 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
     if (merged) return { ok: true, status: 'already-merged', worktreePath: cwd, headOid: expectedHead };
     const ff = await isAncestor(cwd, expectedHead, sourceOid);
     if (ff === null) return fail('unknown', '无法判断快进关系');
+    if (input.sourceCurrent && !input.sourceCurrent()) return fail('source_mismatch', '远端成果或授权已变化，请重新预览');
     if (ff && strategy !== 'no-ff') {
       const res = await runGitCommand(['merge', '--ff-only', '--no-edit', sourceOid], { cwd, timeoutMs: 60_000 });
       const now = await headOid(cwd);
@@ -534,6 +536,10 @@ export async function mergeIntoIntegration(input: IntegrationHandle & {
       operationId: input.operationId, sourceOid, headOid: expectedHead, mergeHeadOid: null, conflictFiles: [], touched: [], startedAt: new Date().toISOString(),
     };
     await writeMarker(cwd, { ...owned.marker, pendingMerge: pending });
+    if (input.sourceCurrent && !input.sourceCurrent()) {
+      await writeMarker(cwd, owned.marker);
+      return fail('source_mismatch', '远端成果或授权已变化，请重新预览');
+    }
     const message = (input.message?.trim() || `Merge ${input.sourceRef ?? sourceOid} into ${loc.branch}`).slice(0, 4000);
     const res = await runGitCommand(['merge', '--no-ff', '--no-edit', '-m', message, sourceOid], { cwd, timeoutMs: 120_000 });
     const now = await headOid(cwd);
