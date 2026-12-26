@@ -81,6 +81,7 @@ import type { CodexModelOption } from './orchestration/codex-catalog.js';
 import { appPaths } from './app-paths.js';
 import { localTools, requireMcpNode } from './local-tools/service.js';
 import { safeCliEnvOverlay } from './local-tools/cli-env.js';
+import { cliSkillStatus } from './local-tools/cli-skills.js';
 import { setLocalCliEnvProvider } from './local-cli.js';
 import { registerLocalToolsIpc } from './ipc/local-tools.js';
 import { registerOnboardingIpc } from './ipc/onboarding.js';
@@ -978,6 +979,7 @@ async function startApp() {
   const workstreamService = new WorkstreamService({
     agentModels,
     objectives,
+    saveTemplate: (input) => db.saveWorkstreamTemplate(input),
     admission: agentAdmission,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
@@ -1550,6 +1552,9 @@ async function startApp() {
       const repo = await inspectGitRepo(path);
       return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
     },
+    skillStatus: (cliId, skill) => cliSkillStatus(cliId, skill, {
+      env: { ...process.env, ...safeCliEnvOverlay(getCliEnv(normalizeDriverId(cliId))) },
+    }),
     defaultOrchestratorCli: () => {
       const chosen = agentModels.global().coordinator?.cliId;
       return chosen && canServeAsOrchestrator(chosen) && swarmAvailableClis().includes(chosen) ? chosen : defaultOrchestratorCli();

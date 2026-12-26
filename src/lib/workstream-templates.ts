@@ -7,12 +7,21 @@
 /** Every note under `setup-notes/` shares one 4 KiB budget; a playbook leaves room for the person's own. */
 export const PLAYBOOK_MAX_BYTES = 2_400;
 export const PLAYBOOK_PATH = 'setup-notes/playbook.md';
+/** All answers of the person together; they come on top of `PLAYBOOK_MAX_BYTES`. */
+export const ANSWERS_MAX_BYTES = 1_200;
 
 export type WorkstreamTemplateArt =
   | 'branch' | 'scan' | 'migrate' | 'explore' | 'overlap' | 'hub' | 'pen' | 'launch' | 'check' | 'blank';
 
+export interface WorkstreamQuestion {
+  label: string;
+  placeholder: string;
+}
+
 export interface WorkstreamTemplate {
   id: string;
+  /** Raised when the playbook changes in substance; absent: 1. */
+  version?: number;
   title: string;
   summary: string;
   art: WorkstreamTemplateArt;
@@ -22,6 +31,10 @@ export interface WorkstreamTemplate {
   rules: readonly string[];
   /** What must exist before a task counts as done. */
   done: readonly string[];
+  /** Asked before the start, all optional. The first answer is also the Workstream's goal. */
+  questions?: readonly WorkstreamQuestion[];
+  /** A skill of the CLIs this work goes better with, and what to tell the coordinator about it. */
+  skill?: { name: string; steps: string };
 }
 
 export type WorkstreamCategoryId = 'general' | 'engineering' | 'security' | 'data' | 'product' | 'design';
@@ -112,14 +125,21 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
         title: '研究',
         summary: '多路调查一个问题，留下有依据的结论。',
         art: 'explore',
+        version: 2,
+        questions: [
+          { label: '想回答什么问题？', placeholder: '例如：我们该不该换掉现在的构建工具' },
+          { label: '结论用来做什么决定？', placeholder: '例如：决定下个季度要不要安排迁移' },
+          { label: '有没有指定的范围或资料？', placeholder: '例如：只看官方文档和本仓库的代码' },
+        ],
         steps: [
-          '把问题拆成几个可以独立回答的小问题',
-          '每个小问题派一个只读子 Agent 调查，可以并行',
+          '把问题拆成几个可以独立回答的小问题，先查会影响决定的，不影响决定的少查或不查',
+          '写下目前的假设，以及什么证据会推翻它',
+          '每个小问题派一个只读子 Agent 调查，可以并行；也要主动找反面的证据',
           '对照各路结果，互相矛盾的地方再查一次',
           '汇总成一份报告：结论、依据、不确定之处和建议',
         ],
         rules: ['默认不修改项目代码', '区分事实、推断和猜测，事实要写来源'],
-        done: ['报告已写进共享文档', '每条关键结论都能追到来源'],
+        done: ['报告已写进共享文档', '每条关键结论都能追到来源', '每个假设都标明成立、被推翻或证据不足'],
       },
       blank('general'),
     ],
@@ -162,14 +182,31 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
         title: '自动化实验',
         summary: '反复试验性能、算法或模型方案，记录每次结果。',
         art: 'explore',
-        steps: [
-          '先定好指标和测量方法，测出基线',
-          '列出假设，每个假设一个任务，在独立工作树里试验',
-          '用同一套测量方法比较，保留有效的，记录无效的',
-          '最好的方案整理成可以合并的改动',
+        version: 2,
+        questions: [
+          { label: '想优化什么指标，目标是多少？', placeholder: '例如：完整构建时间，从 7 分钟降到 4 分钟以内' },
+          { label: '用什么命令或方法测量？', placeholder: '例如：npm run build，清掉缓存后跑 3 次取中位数' },
+          { label: '哪些不能变差或不能改？', placeholder: '例如：测试要全部通过，产物内容不变' },
         ],
-        rules: ['一次只改一个变量', '同时测量会互相干扰的实验不要并行', '失败的实验也要记录'],
-        done: ['实验记录包含假设、改动、数据和结论', '最终结果重复测量过，不只是一次最好成绩'],
+        skill: {
+          name: 'autoresearch',
+          steps: '开始前先加载 autoresearch skill 并按它推进；派实验子 Agent 时，在任务说明里写明也要加载。和本应用的规则冲突时（例如 Git 操作和权限）以本应用为准。找不到它就告诉我，再按下面的步骤做。',
+        },
+        steps: [
+          '先和我确认指标、测量方法和预算；测量命令要先在没改过的代码上跑通',
+          '重复测量基线，记下结果和波动范围，查清指标主要耗在哪里',
+          '按预期收益列出假设，每个假设一个任务，在独立工作树里试验',
+          '用同一套方法测量，提升超过波动范围才保留；无效的写明原因',
+          '连续几次无效就换方向；达到目标、预算用完或剩下的想法不值得试时停下',
+          '最好的方案整理成可以合并的改动，再和基线并排测一次',
+        ],
+        rules: [
+          '一次只改一个变量',
+          '同时测量会互相干扰的实验不要并行',
+          '不改评分脚本、测试和测量条件来换取好成绩；提升异常大时先查原因',
+          '失败的实验也要记录',
+        ],
+        done: ['实验记录包含假设、改动、数据和结论', '最终结果重复测量过，不只是一次最好成绩', '不能变差的地方也测过'],
       },
       blank('engineering'),
     ],
@@ -420,15 +457,43 @@ export function workstreamCategory(id: string | null | undefined): WorkstreamCat
 
 const bullets = (items: readonly string[]) => items.map((item) => `- ${item}`);
 
+/** An answer on one line, so it can never add a heading or a list to the playbook. */
+const oneLine = (text: string | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
+
+export interface WorkstreamTemplateSetup {
+  /** In the order of the template's questions. */
+  answers?: readonly string[];
+  useSkill?: boolean;
+}
+
+export function answersBytes(answers: readonly string[]): number {
+  return new TextEncoder().encode(answers.map(oneLine).join('')).length;
+}
+
+/** What the Workstream is for, when the person said so before the start. */
+export function workstreamGoal(template: WorkstreamTemplate, answers: readonly string[] = []): string {
+  return template.questions?.length ? oneLine(answers[0]) : '';
+}
+
+function requirements(template: WorkstreamTemplate, answers: readonly string[]): string[] {
+  const questions = template.questions ?? [];
+  if (!questions.length) return [];
+  const given = questions.flatMap((question, index) => (oneLine(answers[index]) ? [`${question.label}${oneLine(answers[index])}`] : []));
+  const open = questions.filter((_, index) => !oneLine(answers[index])).map((question) => question.label);
+  return ['## 这次的要求', ...bullets(given), ...(open.length ? [`- 我还没说明，协调者开工前先问我：${open.join('')}`] : []), ''];
+}
+
 /** The shared document a template starts with, or null for a blank one. */
-export function workstreamPlaybook(template: WorkstreamTemplate): string | null {
+export function workstreamPlaybook(template: WorkstreamTemplate, { answers = [], useSkill = false }: WorkstreamTemplateSetup = {}): string | null {
   if (!template.steps.length) return null;
   return [
     `# ${template.title}：工作方式`,
     '',
     '这个 Workstream 按下面的方式分工。我在对话里另有要求时，以对话为准。',
     '',
+    ...requirements(template, answers),
     '## 协调者怎么分工',
+    ...(useSkill && template.skill ? [template.skill.steps, ''] : []),
     ...template.steps.map((step, index) => `${index + 1}. ${step}`),
     '',
     '任务很小、用不上完整流程时，可以跳过不需要的步骤，但要告诉我。',

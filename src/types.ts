@@ -2315,13 +2315,18 @@ export type WorkstreamDeleteResult =
 
 export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 
+/** `unknown`: the skill folders of this CLI are not known, or could not be read. */
+export type CliSkillStatus = 'installed' | 'missing' | 'unknown';
+
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
   setActive: (opts: { workstreamId: string }) => WorkstreamResult;
   boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
   askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
-  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }) => WorkstreamResult<{ workstream: Workstream }>;
+  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState; template?: { id: string; version: number } }) => WorkstreamResult<{ workstream: Workstream }>;
+  /** Whether a skill is in the person's own skill folders of each CLI. */
+  skillStatus?: (opts: { skill: string; cliIds: string[] }) => WorkstreamResult<{ status: Record<string, CliSkillStatus> }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
   archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
   restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
