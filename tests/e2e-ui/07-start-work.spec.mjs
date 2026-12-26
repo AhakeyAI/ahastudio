@@ -105,8 +105,15 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   await dialog.getByRole('checkbox', { name: /相同的模型/ }).uncheck();
   assert.match(await agentModel.innerText(), /由协调者决定/);
   await dialog.getByRole('checkbox', { name: /相同的模型/ }).check();
-  await dialog.getByRole('button', { name: /^自主程度/ }).click();
-  await page.getByRole('menuitemradio', { name: /智能代审/ }).click();
+  const autonomy = dialog.getByRole('button', { name: /^自主程度/ });
+  assert.match(await autonomy.innerText(), /标准/);
+  await autonomy.click();
+  await page.getByRole('menuitemradio', { name: /^高自治/ }).waitFor();
+  await shot('07-autonomy-menu');
+  await page.getByRole('menuitemradio', { name: /^高自治/ }).click();
+  await shot('07-autonomy-high');
+  await autonomy.click();
+  await page.getByRole('menuitemradio', { name: /^标准/ }).click();
   await shot('07-setup-done');
 
   const before = threads().length;
@@ -120,12 +127,16 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   const saved = await page.evaluate(async () => {
     const { snapshot } = await window.vibeMeet.workstream.snapshot({});
     const id = snapshot.activeWorkstreamId;
+    const { autonomy, gitDeliveryConfig, gitDeliveryGoal } = snapshot.workstreams.find((one) => one.id === id);
     return {
-      ceiling: snapshot.workstreams.find((one) => one.id === id).autonomy.memberCeiling.permission.permissionMode,
+      ceiling: autonomy.memberCeiling.permission.permissionMode, network: autonomy.memberCeiling.network,
+      git: [gitDeliveryGoal, gitDeliveryConfig.allowedRemotes, gitDeliveryConfig.pushApproval],
       models: (await window.vibeMeet.workstream.agentModels({ workstreamId: id })).agentModels.override,
     };
   });
   assert.equal(saved.ceiling, 'auto');
+  assert.equal(saved.network, true);
+  assert.deepEqual(saved.git, ['push-branch', ['origin'], 'always']);
   assert.equal(saved.models.coordinator.model, saved.models.task.model);
   assert.equal(started.params.model, saved.models.coordinator.model, 'the Orchestrator was started on the picked model');
   await composer.click();

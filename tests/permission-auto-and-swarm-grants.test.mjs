@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { answerOrHold } from './helpers/held-approval.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,7 +57,7 @@ test('worker Git rejects commits and pushes including previously configured push
   assert.equal(guarded('status', '--porcelain').status, 0);
   const commit = guarded('commit', '--allow-empty', '-m', 'probe');
   assert.notEqual(commit.status, 0);
-  assert.match(commit.stderr, /Leave changes uncommitted/);
+  assert.match(commit.stderr, /Use the GitCommit tool/);
   for (const name of ['origin', 'backup']) {
     const push = guarded('push', name, 'HEAD:refs/heads/probe');
     assert.notEqual(push.status, 0);
@@ -282,10 +283,9 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
 
   // Switch ceiling to ask, queue a grantRequest on writer, verify WorkstreamSnapshotView.permissionRequests mirrors it, then kill writer and confirm grantRequests clear & respondGrantRequest refuses.
   swarmService.setMemberCeiling(swarm.id, snapshotRunningPermission({ permission: askState }));
-  const denied = await swarmService.onRequest(writer.id, {
+  const waiting = swarmService.onRequest(writer.id, {
     kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm run custom', command: 'npm run custom', cwd: writer.cwd, signal,
   });
-  assert.equal(denied.decision, 'decline');
   const reqId = swarmStore.getMember(writer.id).grantRequests[0]?.id;
   assert.ok(reqId);
 
@@ -296,6 +296,7 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   assert.ok(snapBeforeKill.permissionRequests.some((r) => r.id === reqId), 'top-level permissionRequests mirrors nested Swarm grantRequests');
 
   await swarmService.killMember(swarm.id, 'writer');
+  assert.equal((await waiting).decision, 'decline', 'stopping the member settles its waiting request');
   assert.deepEqual(swarmStore.getMember(writer.id).grantRequests, []);
   assert.throws(() => swarmService.respondGrantRequest(swarm.id, writer.id, reqId, true), /不存在或已结束/);
   const snapAfterKill = await buildWorkstreamSnapshot(rt.service, { workstreamId: rt.ws.id, swarm: swarmService });

@@ -9,6 +9,7 @@ import {
   gitApprovalFacts,
   gitApprovalOutcomeText,
   gitApprovalTitle,
+  gitApprovalTrust,
   pendingKindLabel,
   pendingSteps,
   settleOutcomeLabel,
@@ -231,7 +232,7 @@ export function GitApprovalFacts({ view, variant }: { view: GitDeliveryApprovalV
           </ul>
         </div>
       )}
-      <p className="gda-hint">{GIT_APPROVAL_HINT}</p>
+      <p className="gda-hint">{view.reason}。{GIT_APPROVAL_HINT}</p>
     </div>
   );
 }
@@ -307,8 +308,8 @@ function ApprovalCard({ scope, view, readOnly, actions }: {
         <button type="button" className="wrp-btn is-primary" disabled={busy !== null || readOnly} onClick={() => void run('allow-once')}>
           {busy === 'allow-once' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS['allow-once']}
         </button>
-        <button type="button" className="wrp-btn" disabled={busy !== null || readOnly} title={SESSION_TRUST_HINT} onClick={() => void run('allow-session')}>
-          {busy === 'allow-session' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS['allow-session']}
+        <button type="button" className="wrp-btn" disabled={busy !== null || readOnly} title={gitApprovalTrust(view).hint} onClick={() => void run('allow-session')}>
+          {busy === 'allow-session' ? <LoadingSpinner size={12} /> : null} {gitApprovalTrust(view).label}
         </button>
         <button type="button" className="wrp-btn is-danger" disabled={busy !== null || readOnly} onClick={() => void run('deny')}>
           {busy === 'deny' ? <LoadingSpinner size={12} /> : null} {GIT_APPROVAL_DECISION_LABELS.deny}

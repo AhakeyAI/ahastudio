@@ -63,7 +63,7 @@ test('settings copy, legacy keep-changes and read-only lock', () => {
   const view = ui.deliverySettingsView(legacy);
   assert.equal(view.disabled, false);
   assert.ok(view.notices.some((n) => n.text === ui.LEGACY_HINT));
-  assert.ok(view.notices.some((n) => n.text === ui.ISOLATION_HINT && /Windows/.test(n.text)));
+  assert.ok(view.notices.some((n) => n.text === ui.ISOLATION_HINT && /推送/.test(n.text)));
   assert.equal(view.summary, '受管交付 · 仅保留修改');
 
   const locked = ui.deliverySettingsView(snapshot({ readOnly: true }));
@@ -90,9 +90,13 @@ test('draft lists parse, validate and become the updateGitDelivery payload', () 
   const ok = ui.checkDeliveryDraft({ ...draft, allowedTargetBranches: 'main, release/1.2' });
   assert.deepEqual(ok.errors, []);
   assert.deepEqual(ok.update, {
-    config: { ceiling: 'deliver-target', allowedRepos: [], allowedRemotes: ['origin'], allowedTargetBranches: ['main', 'release/1.2'], protectedBranches: ['main'] },
-    goal: null,
+    config: { ceiling: 'deliver-target', allowedRepos: [], allowedRemotes: ['origin'], allowedTargetBranches: ['main', 'release/1.2'], protectedBranches: ['main'], pushApproval: 'sub-agents' },
+    goal: 'local-commit',
   });
+  // "Follow the ceiling" is saved as that level: the host reads a missing goal as local commits only.
+  assert.equal(ui.checkDeliveryDraft({ ...draft, goal: null }).update.goal, 'deliver-target');
+  assert.equal(ui.draftFromSnapshot(snapshot({ goal: 'deliver-target' })).goal, null);
+  assert.equal(ui.deliverySettingsView(snapshot()).summary, '受管交付 · 本地提交（上限 交付最终目标）');
   assert.ok(ok.warnings.some((w) => w.includes('main') && w.includes('受保护')));
 
   const bad = ui.checkDeliveryDraft({ ...draft, ceiling: 'local-commit', goal: 'push-branch', allowedRemotes: 'https://example.com/x.git', allowedTargetBranches: 'feat..x' });
@@ -101,7 +105,7 @@ test('draft lists parse, validate and become the updateGitDelivery payload', () 
   assert.ok(bad.errors.some((e) => e.includes('不要填写 URL')));
   assert.ok(bad.errors.some((e) => e.includes('feat..x')));
 
-  const noRemote = ui.checkDeliveryDraft({ ...draft, ceiling: 'push-branch', allowedRemotes: '' });
+  const noRemote = ui.checkDeliveryDraft({ ...draft, ceiling: 'push-branch', goal: null, allowedRemotes: '' });
   assert.ok(noRemote.warnings.some((w) => w.includes('推送会被拒绝')));
 });
 
@@ -430,6 +434,7 @@ test('buildActivityItems dedupes a nested Swarm sharing the Workstream record an
 // ---- ASK approvals: Activity Center rows and display model ----
 
 const approvalView = (extra = {}) => ({
+  cause: 'hooks', hooks: [],
   id: 'gap_0123456789abcdef', tool: 'GitCommit', actorId: 'wsa_dev', actorLabel: 'dev', role: 'task-agent', plane: 'workstream', swarmId: null,
   worktreePath: 'C:\\repo-wt\\dev', branch: 'aha/dev', headOid: OID('a'), paths: ['src/a.ts', 'src/b.ts'], message: 'feat: a',
   sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'f'.repeat(64), requiredLevel: 'local-commit',
@@ -478,7 +483,7 @@ test('ASK approvals become needs rows, deduped by approval id across a Workstrea
 
 test('approval display model: exact facts, decision labels, outcome text', () => {
   assert.deepEqual(ui.GIT_APPROVAL_DECISION_LABELS, { 'allow-once': '允许本次', 'allow-session': '本次会话信任', deny: '拒绝' });
-  assert.equal(ui.SESSION_TRUST_LABEL, '当前会话已信任受控 Git 提交/推送');
+  assert.equal(ui.SESSION_TRUST_LABEL, '当前会话已信任受控 Git 推送');
   const commitFacts = Object.fromEntries(ui.gitApprovalFacts(approvalView()).map((f) => [f.label, f.value]));
   assert.equal(commitFacts['请求者'], '@dev');
   assert.equal(commitFacts.CLI, 'codex · win32 · autonomous');
@@ -493,7 +498,7 @@ test('approval display model: exact facts, decision labels, outcome text', () =>
   assert.equal(pushFacts['提交'], OID('b').slice(0, 7));
   assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'deny', result: null }), '已拒绝，Agent 会收到通知');
   assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-once', result: { ok: true, commitOid: OID('c') } }), `已执行 ${OID('c').slice(0, 7)}`);
-  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-session', result: { ok: true, sourceOid: OID('d') } }), `已执行 ${OID('d').slice(0, 7)}，并信任本次会话`);
+  assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-session', result: { ok: true, sourceOid: OID('d') } }), `已执行 ${OID('d').slice(0, 7)}，并记住了信任`);
   assert.equal(ui.gitApprovalOutcomeText({ approvalId: 'x', decision: 'allow-once', result: { ok: false, code: 'content_changed', error: '内容变了' } }), '未执行（content_changed）：内容变了');
 });
 

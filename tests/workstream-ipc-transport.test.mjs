@@ -2,6 +2,7 @@
 // that renderer input can never forge, 120 ms change throttle, 40 ms timeline coalescing) and the
 // AgentSessionManager generalization the desktop wiring relies on (Workstream MCP without the lobby,
 // onSessionIdle / wakeSession, person-turn signal).
+import { isCommandTrusted, trustCommand, workstreamCommandScope } from '../dist-electron/shared/person-trust.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -447,4 +448,45 @@ test('IPC: Workstream lifecycle channels are strict and act as the person', asyn
   assert.equal(deleted.ok, true);
   assert.equal(store.getWorkstream(other.id), undefined);
   assert.equal(deleted.activeWorkstreamId, ws.id);
+});
+
+test('IPC: create takes network and Git delivery together with the permission; without them nothing is loosened', async (t) => {
+  const { invoke, repo } = await setup(t);
+  const base = { title: 'New', goal: '', repoPaths: [repo], cliId: 'codex', permission: { permissionMode: 'auto', readOnly: false } };
+  const plain = (await invoke('create', base)).workstream;
+  assert.equal(plain.autonomy.memberCeiling.network, false);
+  assert.equal(plain.gitDeliveryConfig.ceiling, 'local-commit');
+  const set = (await invoke('create', {
+    ...base, title: 'Preset', network: true, gitDelivery: { config: { ceiling: 'push-branch', allowedRemotes: ['origin'], pushApproval: 'always' }, goal: 'push-branch' },
+  })).workstream;
+  assert.equal(set.autonomy.memberCeiling.network, true);
+  assert.equal(set.gitDeliveryGoal, 'push-branch');
+  assert.deepEqual([set.gitDeliveryConfig.ceiling, set.gitDeliveryConfig.allowedRemotes, set.gitDeliveryConfig.pushApproval], ['push-branch', ['origin'], 'always']);
+  const readOnly = (await invoke('create', { ...base, title: 'RO', network: true, permission: { permissionMode: 'auto', readOnly: true } })).workstream;
+  assert.equal(readOnly.autonomy.memberCeiling.policy, 'read-only');
+  assert.deepEqual(await invoke('create', { ...base, gitDelivery: { config: { pushApproval: 'sometimes' }, goal: 'push-branch' } }), { ok: false, error: 'Invalid IPC payload' });
+});
+
+test('IPC: a remembered command is listed, taken back and forgotten with its Workstream', async (t) => {
+  const { invoke, store, root } = await setup(t, { host: { closeOrchestratorSession: async () => {} } });
+  const other = store.createWorkstream({ title: 'Other', orchestratorCwd: root });
+  const setCli = (cliId) => store.updateAgent(other.id, store.getWorkstream(other.id).orchestratorAgentId, { cliId });
+  setCli('claude');
+  assert.equal((await invoke('set-network', { workstreamId: other.id, network: true })).ok, true);
+  assert.equal(store.getWorkstream(other.id).autonomy.memberCeiling.network, true);
+  assert.equal((await invoke('set-network', { workstreamId: other.id, network: false }, 99)).ok, false, 'person only');
+  setCli('codex');
+  assert.equal((await invoke('set-network', { workstreamId: other.id, network: false })).ok, false, 'Codex keeps its own switch');
+  const scope = workstreamCommandScope(other.id);
+  await trustCommand(scope, 'npm ci', 'bash: npm ci');
+  await trustCommand(scope, 'npm test', 'bash: npm test');
+  const listed = await invoke('trusted-commands', { workstreamId: other.id });
+  assert.deepEqual(listed.commands.map((c) => c.summary), ['bash: npm ci', 'bash: npm test']);
+  const left = await invoke('forget-trusted-command', { workstreamId: other.id, id: listed.commands[0].id });
+  assert.deepEqual(left.commands.map((c) => c.summary), ['bash: npm test']);
+  assert.equal(isCommandTrusted(scope, 'npm ci'), false);
+  assert.equal((await invoke('forget-trusted-command', { workstreamId: other.id, id: 'x' })).ok, false);
+  assert.equal((await invoke('trusted-commands', { workstreamId: other.id }, 99)).ok, false);
+  assert.equal((await invoke('delete', { workstreamId: other.id })).ok, true);
+  assert.equal(isCommandTrusted(scope, 'npm test'), false);
 });

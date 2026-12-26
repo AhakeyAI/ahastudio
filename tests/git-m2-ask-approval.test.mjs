@@ -1,5 +1,5 @@
-// Git Workflow 2.0 M2 ASK approvals (ADR D7.1): a sub-agent's managed GitCommit / GitPush that
-// only unverified driver isolation blocks waits for the person instead of failing. Real Git throughout:
+// Git Workflow 2.0 M2 ASK approvals (ADR D7.1): a sub-agent's push from an unverified CLI, and any
+// commit or push that would run repository hooks the person has not trusted, waits for the person. Real Git throughout:
 // the engine with an in-memory approval queue, the plain Swarm plane, a Workstream with a nested
 // Swarm sharing its queue, and the person-only strict IPC channels.
 import assert from 'node:assert/strict';
@@ -13,7 +13,10 @@ import test from 'node:test';
 import { ipcMain } from 'electron';
 import { GitDeliveryEngine, GitDeliveryRefusal } from '../dist-electron/agent-runtime/git-delivery-tools.js';
 import { GitDeliveryApprovals, GIT_APPROVAL_ID, canonicalHash, sanitizeRemoteUrl } from '../dist-electron/agent-runtime/git-delivery-approvals.js';
+import { hookTrustScope, personTrust } from '../dist-electron/shared/person-trust.js';
+import { repoIdentityOf } from '../dist-electron/git/git-compare.js';
 import { readGitDeliveryConfig } from '../dist-electron/agent-runtime/git-delivery-policy.js';
+import { readTurnGitSnapshot, turnGitChanges } from '../dist-electron/git/worker-git.js';
 import { captureWorktreeBaseline } from '../dist-electron/git/git-controlled-commit.js';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
@@ -31,6 +34,11 @@ const tryRun = (cwd, ...args) => { try { return run(cwd, ...args); } catch { ret
 
 const AUTO_NET = { policy: 'workspace-write', network: true, permission: { permissionMode: 'auto', readOnly: false } };
 const ISOLATED = { isolatedIndex: true, sharedRefsGuarded: true, siblingWorktreesGuarded: true };
+const HOOK = '#!/bin/sh\nexit 0\n';
+const installHook = (repo, text = HOOK, name = 'pre-commit') => writeFileSync(join(repo, '.git', 'hooks', name), text, { mode: 0o755 });
+const hookTrusts = async (repo) => personTrust.list(hookTrustScope(await repoIdentityOf(join(repo, '.git'))));
+/** A commit made outside the managed tools, so a test has something to push. */
+const plainCommit = (cwd, file) => { run(cwd, 'add', file); run(cwd, 'commit', '-q', '--no-verify', '-m', `plain ${file}`); };
 const DRIVER = { cliId: 'codex', platform: 'win32', mode: 'autonomous' };
 const DELIVER = readGitDeliveryConfig({ ceiling: 'deliver-target', allowedRemotes: ['origin'], allowedTargetBranches: ['main'], protectedBranches: ['release'] });
 const SCOPE = 'workstream:ws_test';
@@ -80,11 +88,11 @@ function host(fx, { config = DELIVER, goal = 'deliver-target', parent = AUTO_NET
   const ports = {
     scope: () => ({
       readOnly: state.readOnly, repoRootPath: fx.repo, config: state.config, goal: state.goal, parentCeiling: state.parent,
-      deliveryTarget: 'main', integration: null,
+      deliveryTarget: 'main', integration: state.integration ?? null,
     }),
     actor: () => ({ ...state.actors[state.as], pendingAction: state.pending[state.as] ?? null }),
     resolveSource: () => null,
-    saveIntegration: async () => {},
+    saveIntegration: async (next) => { state.integration = structuredClone(next); },
     saveActorPending: async (next) => { state.pending[state.as] = next ? structuredClone(next) : null; },
     assertWriter: () => true,
     scopeKey: () => `test:${fx.repo}`,
@@ -93,7 +101,7 @@ function host(fx, { config = DELIVER, goal = 'deliver-target', parent = AUTO_NET
     approvals: {
       trusted: () => center.isTrusted(SCOPE),
       request: (input) => center.request(SCOPE, {
-        view: { ...input.view, plane: 'workstream', swarmId: null }, execute: input.execute, notify: (text) => notices.push(text),
+        view: { ...input.view, plane: 'workstream', swarmId: null }, execute: input.execute, remember: input.remember, notify: (text) => notices.push(text),
       }),
     },
   };
@@ -155,12 +163,10 @@ test('non-isolation denials refuse immediately and never create an approval', { 
   await h.refused('int', 'GitCommit', commitArgs(fx, A, 'a.txt'), 'permission_denied');
   none('integration agent');
 
-  // Pushes: commit once with verified isolation so there is something to push.
-  h.state.actors.a = { ...A, isolation: ISOLATED };
+  // A commit on the agent's own branch needs no verified isolation and, without hooks, no prompt.
   const committed = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
   assert.equal(committed.ok, true, JSON.stringify(committed));
-  assert.equal(committed.approvedBy, undefined, 'verified isolation: zero prompts');
-  h.state.actors.a = A;
+  assert.equal(committed.approvedBy, undefined, 'zero prompts');
   const tip = fx.head(A.worktreePath);
   // Default branch, protected branch and a non-allowed remote are destination guards, not isolation.
   await h.refused('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'main' }, 'operation_rejected');
@@ -179,6 +185,7 @@ test('non-isolation denials refuse immediately and never create an approval', { 
 
 test('approval_required is immediate and exact; duplicates dedupe; allow-once commits and wakes the agent', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
+  installHook(fx.repo);
   const h = host(fx);
   const A = await agentFor(fx, 'a');
   h.state.actors.a = A;
@@ -207,6 +214,8 @@ test('approval_required is immediate and exact; duplicates dedupe; allow-once co
   assert.deepEqual(view.paths, ['a.txt']);
   assert.equal(view.message, 'feat: add a');
   assert.equal(view.requiredLevel, 'local-commit');
+  assert.equal(view.cause, 'hooks');
+  assert.deepEqual(view.hooks, ['pre-commit']);
   assert.deepEqual(view.driver, DRIVER);
   assert.match(view.payloadHash, /^[a-f0-9]{64}$/);
 
@@ -237,6 +246,7 @@ test('approval_required is immediate and exact; duplicates dedupe; allow-once co
   assert.match(h.notices[0], /\[git approval\] 人批准了你的 GitCommit/);
   assert.ok(h.notices[0].includes(oid), 'the agent is told the commit OID');
   assert.equal(h.center.isTrusted(SCOPE), false, 'allow-once never trusts the session');
+  assert.deepEqual(await hookTrusts(fx.repo), [], 'nor the hooks');
   // A second click finds nothing.
   assert.equal(await h.center.respond(SCOPE, asked.approvalId, 'allow-once'), null);
   // The other request was bound to the old HEAD: approving it now refuses safely.
@@ -249,6 +259,7 @@ test('approval_required is immediate and exact; duplicates dedupe; allow-once co
 
 test('TOCTOU: an edited file or an advanced HEAD refuses the approved commit; a moved tip refuses the push', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
+  installHook(fx.repo);
   const h = host(fx);
   const A = await agentFor(fx, 'a');
   h.state.actors.a = A;
@@ -269,10 +280,17 @@ test('TOCTOU: an edited file or an advanced HEAD refuses the approved commit; a 
   assert.equal(advanced.result.code, 'head_mismatch');
   assert.equal(run(A.worktreePath, 'log', '-1', '--format=%s'), 'someone else moved HEAD');
 
+  // A hook swapped after the person looked never runs.
+  const third = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  installHook(fx.repo, '#!/bin/sh\ntouch hook-ran\n');
+  const swappedHook = await h.center.respond(SCOPE, third.approvalId, 'allow-session');
+  assert.equal(swappedHook.result.ok, false, JSON.stringify(swappedHook.result));
+  assert.equal(tryRun(A.worktreePath, 'ls-files', '--others', 'hook-ran'), '', 'the new hook did not run');
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).code, 'approval_required', 'the trusted hook was the old one');
+  h.center.clear(SCOPE);
+
   // Push: approved for one tip, executed only for that tip.
-  h.state.actors.a = { ...A, isolation: ISOLATED };
-  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).ok, true);
-  h.state.actors.a = A;
+  plainCommit(A.worktreePath, 'a.txt');
   const tip = fx.head(A.worktreePath);
   const push = await h.call('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'aha/a' });
   assert.equal(push.code, 'approval_required');
@@ -283,10 +301,9 @@ test('TOCTOU: an edited file or an advanced HEAD refuses the approved commit; a 
   assert.equal(view.targetRef, 'refs/heads/aha/a');
   assert.equal(view.requiredLevel, 'push-branch');
   assert.ok(view.remoteUrl && !/@/.test(view.remoteUrl), 'the pinned URL carries no credentials');
-  h.state.actors.a = { ...A, isolation: ISOLATED };
+  assert.equal(view.cause, 'push');
   write(A.worktreePath, 'b.txt', 'b\n');
-  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'b.txt'))).ok, true);
-  h.state.actors.a = A;
+  plainCommit(A.worktreePath, 'b.txt');
   const moved = await h.center.respond(SCOPE, push.approvalId, 'allow-once');
   assert.equal(moved.result.ok, false);
   assert.equal(moved.result.code, 'stale_oid');
@@ -302,25 +319,25 @@ test('TOCTOU: an edited file or an advanced HEAD refuses the approved commit; a 
   assert.match(h.notices.at(-1), /已推送/);
 });
 
-test('allow-session skips prompts but keeps every guard; revoke and deny; ceiling prune', { timeout: 300_000 }, async (t) => {
+test('allow-session skips push prompts but keeps every guard; revoke and deny; ceiling prune', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
   const h = host(fx);
   const A = await agentFor(fx, 'a');
   h.state.actors.a = A;
+  const pushArgs = () => ({ sourceOid: fx.head(A.worktreePath), remote: 'origin', targetRef: 'aha/a' });
 
   write(A.worktreePath, 'a.txt', 'a\n');
-  const asked = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).ok, true);
+  const asked = await h.call('a', 'GitPush', pushArgs());
   const trusted = await h.center.respond(SCOPE, asked.approvalId, 'allow-session');
   assert.equal(trusted.result.ok, true);
   assert.equal(h.center.isTrusted(SCOPE), true);
   assert.equal(typeof h.center.snapshot(SCOPE).sessionTrustedAt, 'number');
   assert.match(h.notices[0], /信任本次会话/);
 
-  // Trusted: commits and pushes run at once, tagged as session trust.
+  // Trusted: pushes run at once, tagged as session trust.
   write(A.worktreePath, 'b.txt', 'b\n');
-  const direct = await h.call('a', 'GitCommit', commitArgs(fx, A, 'b.txt'));
-  assert.equal(direct.ok, true, JSON.stringify(direct));
-  assert.equal(direct.approvedBy, 'session-trust');
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'b.txt'))).ok, true);
   const tip = fx.head(A.worktreePath);
   const pushed = await h.call('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'aha/a' });
   assert.equal(pushed.ok, true, JSON.stringify(pushed));
@@ -341,6 +358,7 @@ test('allow-session skips prompts but keeps every guard; revoke and deny; ceilin
   // Revoked: back to asking.
   assert.equal(h.center.revokeTrust(SCOPE), true);
   assert.equal(h.center.revokeTrust(SCOPE), false);
+  installHook(fx.repo);
   const askedAgain = await h.call('a', 'GitCommit', commitArgs(fx, A, 'c.txt'));
   assert.equal(askedAgain.code, 'approval_required');
 
@@ -362,16 +380,100 @@ test('allow-session skips prompts but keeps every guard; revoke and deny; ceilin
   h.center.clear(SCOPE);
   assert.deepEqual(h.center.snapshot(SCOPE), { approvals: [], sessionTrusted: false, sessionTrustedAt: null });
 
-  // Verified isolation later: the zero-prompt path, no approval, no tag.
-  h.state.actors.a = { ...A, isolation: ISOLATED };
-  const open = await h.call('a', 'GitCommit', commitArgs(fx, A, 'c.txt'));
-  assert.equal(open.ok, true);
-  assert.equal(open.approvedBy, undefined);
+  // Verified isolation, or the person's standing permission, pushes without a prompt; the guards stay.
+  for (const [actor, config] of [[{ ...A, isolation: ISOLATED }, DELIVER], [A, { ...DELIVER, pushApproval: 'never' }]]) {
+    h.state.actors.a = actor;
+    h.state.config = config;
+    write(A.worktreePath, 'd.txt', `${config.pushApproval}\n`);
+    plainCommit(A.worktreePath, 'd.txt');
+    const open = await h.call('a', 'GitPush', pushArgs());
+    assert.equal(open.ok, true, JSON.stringify(open));
+    assert.equal(open.approvedBy, undefined);
+    await h.refused('a', 'GitPush', { ...pushArgs(), targetRef: 'main' }, 'operation_rejected');
+    await h.refused('a', 'GitPush', { ...pushArgs(), remote: 'upstream' }, 'operation_rejected');
+  }
+  // A pre-push hook is asked about even then.
+  installHook(fx.repo, HOOK, 'pre-push');
+  write(A.worktreePath, 'd.txt', 'hooked\n');
+  plainCommit(A.worktreePath, 'd.txt');
+  const hooked = await h.call('a', 'GitPush', pushArgs());
+  assert.equal(hooked.code, 'approval_required');
+  assert.equal(h.center.list(SCOPE)[0].cause, 'hooks');
+});
+
+test('pushApproval: always asks for a coordinator push too, never pushes unasked but unlocks no other target; host commits are not audit alarms', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const config = (pushApproval) => readGitDeliveryConfig({ ceiling: 'push-branch', allowedRemotes: ['origin'], pushApproval });
+  const h = host(fx, { config: config('always'), goal: 'push-branch' });
+  const A = await agentFor(fx, 'a');
+  h.state.actors.a = A;
+  const turnStart = await readTurnGitSnapshot(A.worktreePath);
+  write(A.worktreePath, 'a.txt', 'a\n');
+  const committed = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  assert.equal(committed.ok, true, 'a commit on the own branch never asks');
+  assert.deepEqual(await turnGitChanges(A.worktreePath, turnStart), []);
+  const push = () => ({ sourceOid: fx.head(A.worktreePath), remote: 'origin', targetRef: 'aha/a' });
+  h.state.actors.o = { ...A, role: 'orchestrator', label: 'orchestrator', agentId: 'orchestrator', worktreePath: null, branch: null };
+  const prepared = await h.call('o', 'GitMerge', { action: 'prepare' });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared));
+  const integration = h.state.integration;
+  const integrationPush = { sourceOid: integration.headOid, remote: 'origin', targetRef: integration.integrationBranch };
+  const asked = await h.call('o', 'GitPush', integrationPush);
+  assert.equal(asked.code, 'approval_required', JSON.stringify(asked));
+  assert.equal(h.center.list(SCOPE)[0].cause, 'push');
+  await h.center.respond(SCOPE, asked.approvalId, 'deny');
+  assert.equal(fx.remoteTip(`refs/heads/${integration.integrationBranch}`), null);
+
+  h.state.config = config('never');
+  assert.equal((await h.call('o', 'GitPush', integrationPush)).ok, true);
+  const pushed = await h.call('a', 'GitPush', push());
+  assert.equal(pushed.ok, true, JSON.stringify(pushed));
+  assert.equal(fx.remoteTip('refs/heads/aha/a'), fx.head(A.worktreePath));
+  await assert.rejects(h.call('a', 'GitPush', { ...push(), targetRef: 'main' }), GitDeliveryRefusal);
+  await assert.rejects(h.call('a', 'GitPush', { ...push(), remote: 'elsewhere' }), GitDeliveryRefusal);
   assert.equal(h.center.list(SCOPE).length, 0);
+
+  const later = await readTurnGitSnapshot(A.worktreePath);
+  write(A.worktreePath, 'b.txt', 'b\n');
+  plainCommit(A.worktreePath, 'b.txt');
+  assert.equal((await turnGitChanges(A.worktreePath, later)).length, 1, 'a commit made behind the host is still reported');
+});
+
+test('trusted hooks are remembered per repository until any hook file changes, also when the hook refuses the commit', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  const A = await agentFor(fx, 'a');
+  h.state.actors.a = A;
+  installHook(fx.repo, '#!/bin/sh\ntest ! -f refuse\n');
+  write(A.worktreePath, 'refuse', '');
+  write(A.worktreePath, 'a.txt', 'a\n');
+  const asked = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
+  const answer = await h.center.respond(SCOPE, asked.approvalId, 'allow-session');
+  assert.equal(answer.result.code, 'hook_failed', JSON.stringify(answer.result));
+  assert.equal(h.center.isTrusted(SCOPE), false, 'trusting hooks never trusts pushes');
+  assert.equal((await hookTrusts(fx.repo)).length, 1);
+
+  rmSync(join(A.worktreePath, 'refuse'));
+  run(A.worktreePath, 'reset', '-q');
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).ok, true, 'no second question');
+
+  // Husky layout: Git runs stubs in `.husky/_`, the real hook sits one level up.
+  mkdirSync(join(A.worktreePath, '.husky', '_'), { recursive: true });
+  writeFileSync(join(A.worktreePath, '.husky', '_', 'pre-commit'), '#!/bin/sh\nsh .husky/pre-commit\n', { mode: 0o755 });
+  write(A.worktreePath, '.husky/pre-commit', 'exit 0\n');
+  run(A.worktreePath, 'config', 'core.hooksPath', '.husky/_');
+  write(A.worktreePath, 'b.txt', 'b\n');
+  const husky = await h.call('a', 'GitCommit', commitArgs(fx, A, 'b.txt'));
+  assert.equal(husky.code, 'approval_required');
+  assert.equal((await h.center.respond(SCOPE, husky.approvalId, 'allow-session')).result.ok, true);
+  write(A.worktreePath, '.husky/pre-commit', 'touch ran-changed-hook\n');
+  write(A.worktreePath, 'c.txt', 'c\n');
+  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'c.txt'))).code, 'approval_required', 'an edited hook is asked about again');
 });
 
 test('hard cases: drifted allow-session never trusts; staging, remote swap, mode / symlink changes refuse; concurrent answers run once', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
+  installHook(fx.repo);
   const h = host(fx);
   const A = await agentFor(fx, 'a');
   h.state.actors.a = A;
@@ -388,6 +490,7 @@ test('hard cases: drifted allow-session never trusts; staging, remote swap, mode
   const drifted = await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'));
   write(A.worktreePath, 'a.txt', 'swapped\n');
   const session = await h.center.respond(SCOPE, drifted.approvalId, 'allow-session');
+  await personTrust.clear(hookTrustScope(await repoIdentityOf(join(fx.repo, '.git'))));
   assert.equal(session.result.ok, false);
   assert.equal(session.result.code, 'content_changed');
   assert.equal(h.center.isTrusted(SCOPE), false, 'a refused allow-session grants no trust');
@@ -396,7 +499,7 @@ test('hard cases: drifted allow-session never trusts; staging, remote swap, mode
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const slow = h.center.request(SCOPE, {
-    view: { tool: 'GitCommit', actorId: 'x', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'slow', requiredLevel: 'local-commit', driver: null, reason: '' },
+    view: { tool: 'GitCommit', actorId: 'x', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'slow', requiredLevel: 'local-commit', driver: null, cause: 'push', hooks: [], reason: '' },
     execute: async () => { await gate; return { ok: true }; }, notify: () => {},
   });
   const running = h.center.respond(SCOPE, slow.approvalId, 'allow-session');
@@ -458,9 +561,7 @@ test('hard cases: drifted allow-session never trusts; staging, remote swap, mode
   rmSync(join(A.worktreePath, 'a.txt'), { force: true });
   write(A.worktreePath, 'a.txt', 'edited again\n');
   h.center.clear(SCOPE);
-  h.state.actors.a = { ...A, isolation: ISOLATED };
-  assert.equal((await h.call('a', 'GitCommit', commitArgs(fx, A, 'a.txt'))).ok, true);
-  h.state.actors.a = A;
+  plainCommit(A.worktreePath, 'a.txt');
   const tip = fx.head(A.worktreePath);
   const push = await h.call('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'aha/a' });
   assert.equal(push.code, 'approval_required');
@@ -570,6 +671,7 @@ class ScriptedMember {
 
 test('plain Swarm plane: a member asks, the person allows for the session, trust ends on revoke, demotion and takeover', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
+  installHook(fx.repo);
   const store = new SwarmStore();
   store.load();
   const log = { prompts: [], results: [] };
@@ -615,7 +717,7 @@ test('plain Swarm plane: a member asks, the person allows for the session, trust
   assert.equal(snap.sessionTrusted, false);
   const base = fx.head(m.worktreePath);
 
-  // Session trust: the commit runs now, the member is woken with the result and pushes without asking.
+  // Trusted hooks: the commit runs now and the member is woken with the result. Its push asks on its own.
   const outcome = await service.respondGitApproval(swarm.id, snap.approvals[0].id, 'allow-session');
   assert.equal(outcome.result.ok, true, JSON.stringify(outcome.result));
   const oid = fx.head(m.worktreePath);
@@ -623,8 +725,10 @@ test('plain Swarm plane: a member asks, the person allows for the session, trust
   assert.ok(store.listPosts(swarm.id).some((p) => p.from === 'host' && p.text.startsWith('@m [git approval]') && p.text.includes(oid)));
   await waitFor(() => log.results.length === 2 && !service.isMemberBusy(store.getMember(m.id)), { label: 'member pushed' });
   assert.ok(log.prompts[1].includes('[git approval]'), 'the wake carries the notice');
-  assert.equal(log.results[1].ok, true, JSON.stringify(log.results[1]));
-  assert.equal(log.results[1].approvedBy, 'session-trust');
+  assert.equal(log.results[1].code, 'approval_required', JSON.stringify(log.results[1]));
+  assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, false);
+  const push = await service.respondGitApproval(swarm.id, service.gitDeliverySnapshot(swarm.id).approvals[0].id, 'allow-session');
+  assert.equal(push.result.ok, true, JSON.stringify(push.result));
   assert.equal(fx.remoteTip(`refs/heads/${m.branch}`), oid);
   assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, true);
 
@@ -635,12 +739,12 @@ test('plain Swarm plane: a member asks, the person allows for the session, trust
   // Demotion ends trust; takeover ends trust even when there is no integration to take over.
   const approvals = service.git.approvalsFor(swarm.id);
   const scope = service.git.scopeKey(swarm.id);
-  approvals.request(scope, { view: { tool: 'GitCommit', actorId: m.id, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'x', requiredLevel: 'local-commit', driver: null, reason: '' }, execute: async () => ({ ok: true }), notify: () => {} });
+  approvals.request(scope, { view: { tool: 'GitCommit', actorId: m.id, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'x', requiredLevel: 'local-commit', driver: null, cause: 'push', hooks: [], reason: '' }, execute: async () => ({ ok: true }), notify: () => {} });
   await service.respondGitApproval(swarm.id, approvals.list(scope)[0].id, 'allow-session');
   assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, true);
   await service.updateGitDelivery(swarm.id, { config: { ceiling: 'local-commit' } });
   assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, false, 'a lowered ceiling ends trust');
-  approvals.request(scope, { view: { tool: 'GitCommit', actorId: m.id, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'y', requiredLevel: 'local-commit', driver: null, reason: '' }, execute: async () => ({ ok: true }), notify: () => {} });
+  approvals.request(scope, { view: { tool: 'GitCommit', actorId: m.id, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: 'y', requiredLevel: 'local-commit', driver: null, cause: 'push', hooks: [], reason: '' }, execute: async () => ({ ok: true }), notify: () => {} });
   await service.respondGitApproval(swarm.id, approvals.list(scope)[0].id, 'allow-session');
   await assert.rejects(service.takeoverIntegration(swarm.id), /没有进行中的整合/);
   assert.equal(service.gitDeliverySnapshot(swarm.id).sessionTrusted, false, 'takeover ends trust');
@@ -657,6 +761,7 @@ test('Workstream: a task-agent and a nested Swarm member ask the same person que
   run(repo, 'remote', 'add', 'origin', remote);
   run(repo, 'push', '-q', '-u', 'origin', 'main');
   run(repo, 'remote', 'set-head', 'origin', 'main');
+  installHook(repo);
 
   const results = { dev: [], sm: [] };
   const rt = await makeRuntime(t, {
@@ -747,13 +852,13 @@ test('Workstream: a task-agent and a nested Swarm member ask the same person que
   await waitFor(() => devDriver().prompts.some((p) => p.includes('已撤回')), { label: 'withdrawn notice' });
   assert.equal(run(repo, '--git-dir', remote, 'for-each-ref', '--format=%(refname)', 'refs/heads'), 'refs/heads/main', 'nothing pushed');
 
-  // allow-session, then takeover (no integration) still ends trust.
+  // Trusting the hooks is not session trust; a changed hook makes the next commit ask again.
   await waitFor(() => dev()?.status === 'idle', { label: 'dev idle' });
   const session = await service.respondGitApproval(ws.id, snap.approvals[0].id, 'allow-session');
   assert.equal(session.result.ok, true, JSON.stringify(session.result));
-  assert.equal(service.gitDeliverySnapshot(ws.id).sessionTrusted, true);
-  await assert.rejects(service.takeoverIntegration(ws.id), /没有进行中的整合/);
-  assert.equal(service.gitDeliverySnapshot(ws.id).sessionTrusted, false, 'takeover ends trust');
+  assert.equal(service.gitDeliverySnapshot(ws.id).sessionTrusted, false);
+  assert.equal((await hookTrusts(repo)).length, 1);
+  installHook(repo, '#!/bin/sh\n# changed\nexit 0\n');
 
   // Nested Swarm: the member asks the Workstream's queue; the person may answer from either side.
   await orch.call('CreateTask', { title: 'nested', repoId: ws.primaryRepoId });
@@ -826,7 +931,7 @@ test('requester lifecycle: archive, member kill, nested Swarm removal and a keep
   const scope = `workstream:${ws.id}`;
   let n = 0;
   const ask = (view) => center.request(scope, {
-    view: { tool: 'GitCommit', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `h${n += 1}`, requiredLevel: 'local-commit', driver: null, reason: '', ...view },
+    view: { tool: 'GitCommit', actorLabel: 'x', role: 'task-agent', plane: 'workstream', swarmId: null, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `h${n += 1}`, requiredLevel: 'local-commit', driver: null, cause: 'push', hooks: [], reason: '', ...view },
     execute: async () => ({ ok: true, commitOid: 'c0ffee' }),
     notify: (text) => service.git.host.notifyAgent?.(ws.id, view.actorId, text),
   });
@@ -914,7 +1019,7 @@ test('plain Swarm: a killed member\'s requests are withdrawn and a keep-changes 
   const scope = service.git.scopeKey(swarm.id);
   let n = 0;
   const ask = (actorId) => approvals.request(scope, {
-    view: { tool: 'GitCommit', actorId, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `p${n += 1}`, requiredLevel: 'local-commit', driver: null, reason: '' },
+    view: { tool: 'GitCommit', actorId, actorLabel: 'm', role: 'swarm-member', plane: 'swarm', swarmId: swarm.id, worktreePath: null, branch: null, headOid: null, paths: [], message: null, sourceOid: null, remote: null, remoteUrl: null, targetRef: null, payloadHash: `p${n += 1}`, requiredLevel: 'local-commit', driver: null, cause: 'push', hooks: [], reason: '' },
     execute: async () => ({ ok: true }), notify: () => {},
   });
 

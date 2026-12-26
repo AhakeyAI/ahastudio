@@ -373,3 +373,16 @@ test('policy: the renderer fallback tiers mirror the host driver capabilities', 
     assert.equal(catalogMod.ORCHESTRATOR_DRIVER_IDS.includes(id), capabilities.orchestration, `${id} orchestration`);
   }
 });
+
+test('autonomy presets: standard by default, only the person’s named remotes push unasked, cautious keeps work uncommitted', async () => {
+  const presets = await import(emit('autonomy-presets'));
+  assert.equal(presets.DEFAULT_AUTONOMY_PRESET, 'standard');
+  assert.deepEqual(presets.autonomySetup('standard'), {
+    permissionMode: 'auto', network: true, gitDelivery: { config: { ceiling: 'push-branch', allowedRemotes: ['origin'], pushApproval: 'always' }, goal: 'push-branch' },
+  });
+  assert.deepEqual(presets.autonomySetup('autonomous', ['upstream']).gitDelivery.config, { ceiling: 'push-branch', allowedRemotes: ['upstream'], pushApproval: 'never' });
+  assert.deepEqual(presets.autonomySetup('autonomous').gitDelivery.config.allowedRemotes, [], 'no remote named, nowhere to push');
+  const cautious = presets.autonomySetup('supervised');
+  assert.deepEqual([cautious.permissionMode, cautious.network, cautious.gitDelivery.goal], ['accept-edits', false, 'keep-changes']);
+  for (const id of presets.AUTONOMY_PRESET_IDS) assert.notEqual(presets.autonomySetup(id, ['origin']).gitDelivery.goal, 'deliver-target', 'no preset merges into the target branch');
+});

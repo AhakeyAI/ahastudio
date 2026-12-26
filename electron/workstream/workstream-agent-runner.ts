@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID, type Hash } from 'node:crypto';
+import { expectsAgentCommits } from '../agent-runtime/git-delivery-policy.js';
+import { isCommandTrusted, trustCommand, workstreamCommandScope } from '../shared/person-trust.js';
 import type { OutboxPort } from '../agent-runtime/delivery-ports.js';
 import { createReadStream, existsSync, type Stats } from 'node:fs';
 import { lstat as lstatAsync, readFile, readlink } from 'node:fs/promises';
@@ -199,6 +201,8 @@ export interface PendingPermissionRequest {
   summary: string;
   reason: string;
   at: string;
+  /** A plain command the person may allow for the whole Workstream. */
+  rememberable?: boolean;
 }
 
 export interface SpawnPlanInput {
@@ -336,7 +340,7 @@ export interface DeliveryRetry {
 /** Twice the default stall reminder, for when the person turned reminders off. */
 const STRANDED_FALLBACK_MS = 20 * 60_000;
 
-export type AgentStallPhase = 'turn' | 'delivering' | 'approval' | 'queued';
+export type AgentStallPhase = 'turn' | 'preparing' | 'delivering' | 'approval' | 'queued';
 export interface AgentStallInfo {
   phase: AgentStallPhase;
   /** At least twice the warning limit: a louder notice, still no forced stop. */
@@ -534,6 +538,7 @@ export class WorkstreamAgentRunner {
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
   readonly admission: AgentAdmission;
   /** Stalls already reported (turn key, `deliver:` or `approval:` key) and at which level. */
+  private readonly preparingSince = new Map<string, { since: number; workstreamId: string }>();
   private readonly stallMarks = new Map<string, { agentId: string; phase: AgentStallPhase; level: 'warned' | 'escalated'; ageMs: number }>();
   /** Automatic retries of deliveries the provider never took (messages still queued). */
   private readonly retries = new Map<string, { attempt: number; timer: ReturnType<typeof setTimeout> | null }>();
@@ -648,9 +653,12 @@ export class WorkstreamAgentRunner {
    * Tracks a worktree being created for a recorded agent: no turn starts until it settles (and, after
    * a crash, until `workspacePending` clears). Queued messages are pumped again when it settles.
    */
-  trackWorkspacePreparation(agentId: string, work: Promise<void>): void {
+  trackWorkspacePreparation(agentId: string, workstreamId: string, work: Promise<void>): void {
+    const since = { since: this.now(), workstreamId };
+    this.preparingSince.set(agentId, since);
     const tracked = work.catch((error) => console.error('[workstream] workspace preparation failed:', error)).finally(() => {
       if (this.preparing.get(agentId) === tracked) this.preparing.delete(agentId);
+      if (this.preparingSince.get(agentId) === since) this.preparingSince.delete(agentId);
       this.repumpQueued(agentId);
     });
     this.preparing.set(agentId, tracked);
@@ -1493,6 +1501,7 @@ export class WorkstreamAgentRunner {
         console.warn('[workstream] stall listener failed:', error);
       }
     };
+    for (const [agentId, { since, workstreamId }] of this.preparingSince) report(`prepare:${agentId}:${since}`, agentId, workstreamId, 'preparing', now - since);
     for (const [agentId, { since, workstreamId }] of this.deliveringSince) {
       // Once the turn key is set the turn clock below covers it.
       if (this.runtimes.get(agentId)?.turnKey) continue;
@@ -1830,6 +1839,7 @@ export class WorkstreamAgentRunner {
     // Only the person answers this exact request (held under its own id); no tier and no earlier
     // same-key grant stands in for that answer.
     if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
+    if (isCommandTrusted(workstreamCommandScope(workstream.id), facts.command)) return { kind: 'accept' };
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
       grants.delete(key);
@@ -1865,6 +1875,7 @@ export class WorkstreamAgentRunner {
     const record: PendingPermissionRequest = {
       id: `perm_${randomBytes(4).toString('hex')}`, workstreamId, agentId, handle: agent.handle, toolName: facts.toolName,
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
+      rememberable: Boolean(facts.command?.trim()) && request.personOnly !== true && !this.effectiveReadOnly(workstreamId, agentId),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
       const onAbort = () => this.settleHeld(record.id, 'decline', 'aborted', 'the turn ended before a decision', false);
@@ -1944,6 +1955,18 @@ export class WorkstreamAgentRunner {
       console.warn('[workstream] permission listener failed:', error);
     }
     return true;
+  }
+
+  /** Allows this exact command for every agent of the Workstream from now on, including requests already waiting. */
+  async trustHeldCommand(requestId: string): Promise<void> {
+    const held = this.held.get(requestId);
+    if (!held?.record.rememberable) throw new WorkstreamError('operation_rejected', '这个请求不能记住，只能放行一次。');
+    const { workstreamId, summary } = held.record;
+    await trustCommand(workstreamCommandScope(workstreamId), held.facts.command!, summary);
+    for (const other of [...this.held.values()]) {
+      if (other.record.id === requestId || other.record.workstreamId !== workstreamId || !other.record.rememberable) continue;
+      if (isCommandTrusted(workstreamCommandScope(workstreamId), other.facts.command)) this.settle(other.record.id, 'accept', 'trusted');
+    }
   }
 
   /** A one-time grant: settles the held request, or lets an identical retry through once. Hard boundaries never reach here. */
@@ -2424,8 +2447,8 @@ export function buildWorkstreamOrchestratorInstructions(
     'Accepting work: never pass on "done" on an agent\'s word alone. Before you report it or close the task, look at the work itself: the diff, the check output, the shared document. Match the effort to the risk: a small text fix needs a glance, a risky change needs its checks run again. Send problems back to the agent that did it. Ask for a separate review only when the person wants one. For a change the person can see on screen, ask the agent in its brief for a screenshot (a short GIF when movement matters; videos cannot be shared), look at it, and link it in your reply. Work with nothing to see needs no picture.',
     '',
     'Limits that always hold:',
-    '- Git delivery (D7.1) follows the person\'s ceiling. The host never merges into the main checkout, never verifies or reviews for you. Under keep-changes the work stays in each agent\'s worktree for the person to review and merge in the Changes / Worktrees tabs; with local-commit or higher, compare branches with GitMergePreview(sources) and combine them with GitMerge in its own integration worktree.',
-    '- A permission request of a sub-agent can be granted once, only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
+    '- Git delivery (D7.1) follows the person\'s ceiling. The host never merges into the main checkout, never verifies or reviews for you. Under keep-changes the work stays in each agent\'s worktree for the person to review and merge in the Changes / Worktrees tabs; with local-commit or higher, compare branches with GitMergePreview(sources) and combine them with GitMerge in its own integration worktree. Do that for finished code work, also from a single agent, and check the combined result before you report it done: the person then merges it into their branch with one click in the app, so do not ask them to run git.',
+    '- A permission request of a sub-agent pauses that agent until the person answers it in the app or you grant it once, only in the turn the person just agreed in chat; worktree and Git boundaries are never grantable.',
     '- An agent the person paused stays paused until they resume it: do not give its task to another agent. After a crash an agent\'s outcome is unknown: InspectAgentOutcome first, then SendMessage with its ackToken.',
     '- Objective: ordinary requests need none, even with acceptance conditions. Only when the person asks you to keep going on your own until something is done, or asks for a goal, agree on the outcome and how it is checked with ReportObjective(status="propose") and wait for their approval. While one is active keep going until every criterion holds, and claim it only after you checked each one yourself. Its newest wake goes before these rules.',
     '- Others see a document or picture only once it is published with SpaceDoc or attached to a message. Link shared docs and pictures in chat as [path](document://path).',
@@ -2463,7 +2486,10 @@ export function buildTaskAgentPreamble(
       ...(agent.integrationId ? [
         '- You are a temporary integration agent: your directory is the Orchestrator\'s integration worktree with a merge stopped on conflicts. Resolve only the conflicted files, never commit, push or run git yourself (except read-only inspection), then tell @orchestrator which files you resolved; it stops you and continues the merge.',
       ] : [
-        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
+        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees.',
+        expectsAgentCommits(workstream.gitDeliveryConfig, workstream.gitDeliveryGoal)
+          ? '- Commit each finished and checked piece of work with the GitCommit tool (exact paths, a message, the HEAD you reviewed); never commit work you know is broken. Use GitPush only when you are asked to, and only for your own branch.'
+          : '- Leave your changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. GitCommit and GitPush are refused at this delivery level unless the person changes it.',
       ]),
     ]),
     ...(listener ? [

@@ -80,7 +80,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - **ADR D7.1 (person-scoped managed Git delivery):** Neither Workstream nor Swarm runs host
   verification, blind review, or the retired v1 `sync` / `land` / `publish_to_main` pipeline. Legacy
   records stay `keep-changes`; new records default to `local-commit`. Within the person's ceiling,
-  task goal, parent policy, network and verified isolation, five managed tools (`GitCommit`, `GitPush`,
+  task goal, parent policy and network (unverified isolation caps sub-agents at local commits; pushes ask per `pushApproval`), five managed tools (`GitCommit`, `GitPush`,
   `GitMergePreview`, `GitMerge`, `GitCleanup`) permit own-branch commits and pushes plus integration in
   a host-owned `aha/integration/<id>` worktree. Only a coordinator under `deliver-target` may finalize
   or push an authorized target. Native Git write restrictions remain in force, durable WAL precedes
@@ -155,8 +155,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `electron/git/git-{push,compare,merge,controlled-commit}.ts`; the unified cleanup proof is `git-merge-proof.ts`
   (re-exported from `agent-runtime/worktree.ts`). `workstream/workstream-git-delivery.ts` and
   `swarm/swarm-git-delivery.ts` bind host identity, durable stores, WriterFence and person-only takeover / resume;
-  nested Swarms share the owning Workstream record. When only unverified isolation blocks a sub-agent's `GitCommit` / `GitPush`,
-  `git-delivery-approvals.ts` holds an in-memory person ASK approval (allow once / trust session / deny). Tests:
+  nested Swarms share the owning Workstream record. Sub-agent commits run without asking; `git-delivery-approvals.ts` holds an in-memory
+  person ASK approval for pushes (config `pushApproval`: `sub-agents` / `always` / `never`) and for repository hooks not yet trusted
+  (`electron/git/git-hooks.ts` fingerprint). Standing answers ("do not ask again": hooks per repository, setup command per repository, exact
+  command per Workstream) live in `electron/shared/person-trust.ts` (`app-state.db` `state_documents`, domain `person-trust:*`), are written only
+  by person-only IPC, and never cover a hard boundary, a read-only tier or a `personOnly` request. Tests:
   `tests/git-m2-{policy,engine,regressions,runtime,ask-approval}.test.mjs`.
 - Sub-agent scheduling (shared by Workstream agents and Swarm members, wired once in `main.ts`):
   `agent-runtime/admission.ts` (`AgentAdmission`: running-turn caps overall and per CLI, waiters started by task
@@ -165,7 +168,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   warning when two live writers changed the same file; never blocks). The gate sits in
   `WorkstreamAgentRunner.deliver` and `SwarmService.deliver`: a refused agent keeps its durable queue and is
   pumped again by the admission table. Waiters age one priority step per `agingMs` (5 min, never past urgent).
-  An agent waiting on the person (held approval / `onMemberRequest`) is parked: it keeps its process and
+  An agent waiting on the person (held approval; Swarm members hold through `SwarmService.holdForPerson`) is parked: it keeps its process and
   WriterFence but its `running()` turns false, and after the answer `AgentAdmission.readmit` (priority -1) gives
   the slot back before the answer reaches the CLI; a stop while resuming declines the answer and cancels the
   readmit. `SpawnAgent` records a writable agent with `worktreePath: null` (`workspacePending`) and returns before
@@ -279,10 +282,17 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
-  (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy (`permission` of `workstream:create`).
+  (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy
+  (`src/lib/autonomy-presets.ts`: 谨慎 / 标准 (default) / 高自治 set `permission`, `network` and `gitDelivery` of `workstream:create` together; new Workstreams only).
+  Only Codex has a network switch of its own; for other CLIs `WorkstreamSessionSync` keeps the Workstream's `memberCeiling.network`, which the person changes in `NetworkSection.tsx`.
   The models and the playbook (`setup-notes/playbook.md`) are saved before the Orchestrator starts, which reads both only at launch; all
   notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`.
   Tests: `tests/launch-flow-models.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
+- Final review and Workstream-level decisions: `WorkstreamGitDelivery.{deliveryReview,deliverToTarget,undoDelivery}` (person-only IPC; history in
+  `workstream/workstream-deliveries.ts`, `app-state.db` domain `git-deliveries:<workstreamId>`) and `WorkstreamService.attention` (objective draft /
+  claim / stop, team blueprint, result ready to merge), which travels in `summaries[id].attention` and feeds the Activity Center and the sidebar count.
+  A new decision that blocks a Workstream on the person belongs in `attention`. Renderer: `ObjectiveReviewDialog` (claim and merge in one card),
+  `workstream/DeliveriesSection.tsx`, `activity/AttentionDetail.tsx`. Tests: `tests/workstream-delivery-review.test.mjs`.
 - `src/components/AgentSessionView.tsx` + `src/components/agent-session/` — direct and sub-agent
   session UI (`ComposerPolicyPicker`, `SessionComposer`, etc.); pure logic lives in
   `src/lib/worker-timeline-model.ts`, `src/lib/session-capabilities.ts`,

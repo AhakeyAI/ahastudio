@@ -18,6 +18,8 @@ const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
 const journalDomain = 'memory:journal';
 const agentModelsPrefix = 'agent-models:';
 const objectivePrefix = 'objective:';
+const trustPrefix = 'person-trust:';
+const deliveriesPrefix = 'git-deliveries:';
 // One HTML widget: its record, its state, and one document per version (big ones are read alone).
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
@@ -197,6 +199,28 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = objectivePrefix + workstreamId;
       immediate(db, () => {
         if (objective) save(domain, read(domain).revision, objective);
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readTrust(): { scope: string; values: unknown }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(trustPrefix.length, trustPrefix)
+        .map(row => ({ scope: String(row.domain).slice(trustPrefix.length), values: parse<Json>(row.payload).values }));
+    },
+    saveTrust({ scope, values }: { scope: string; values: string[] }) {
+      const domain = trustPrefix + scope;
+      immediate(db, () => {
+        if (values.length) save(domain, read(domain).revision, { values });
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    readDeliveries(): { workstreamId: string; entries: unknown }[] {
+      return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(deliveriesPrefix.length, deliveriesPrefix)
+        .map(row => ({ workstreamId: String(row.domain).slice(deliveriesPrefix.length), entries: parse<Json>(row.payload).entries }));
+    },
+    saveDeliveries({ workstreamId, entries }: { workstreamId: string; entries: Json[] }) {
+      const domain = deliveriesPrefix + workstreamId;
+      immediate(db, () => {
+        if (entries.length) save(domain, read(domain).revision, { entries });
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

@@ -14,6 +14,8 @@ import {
 } from '../dist-electron/agent-runtime/git-delivery-tools.js';
 import { pushPinnedCommit, readRemoteIdentity, stripCredentials } from '../dist-electron/git/git-push.js';
 import { readGitDeliveryConfig } from '../dist-electron/agent-runtime/git-delivery-policy.js';
+import { activeGitHooks } from '../dist-electron/git/git-hooks.js';
+import { hookTrustScope, personTrust } from '../dist-electron/shared/person-trust.js';
 import { captureWorktreeBaseline } from '../dist-electron/git/git-controlled-commit.js';
 import { cleanupAgentWorktree } from '../dist-electron/agent-runtime/worktree.js';
 import { cleanupWorkstreamAgent } from '../dist-electron/workstream/workstream-git-delivery.js';
@@ -281,10 +283,10 @@ test('refusals: legacy keep-changes, unverified isolation, read-only, roles, per
   assert.match(run(A.worktreePath, 'status', '--porcelain'), /a\.txt/);
   assert.equal(persistedGitDeliveryConfig(undefined), null);
 
-  // Unverified driver isolation keeps the agent at keep-changes even under a high ceiling.
+  // Unverified driver isolation without anyone to ask: no push, even under a high ceiling.
   h.state.config = DELIVER;
   h.state.actors.a = { ...A, isolation: null };
-  await h.refused('a', 'GitCommit', commit(), 'permission_denied');
+  await h.refused('a', 'GitPush', { sourceOid: tip, remote: 'origin', targetRef: 'aha/a' }, 'permission_denied');
   assert.equal(driverIsolationFor('codex'), null, 'no driver mode is verified yet');
   h.state.actors.a = A;
 
@@ -362,6 +364,8 @@ test('commit post-verification failure keeps WAL until the branch state settles 
   const hook = join(fx.repo, '.git', 'hooks', 'post-commit');
   // The commit itself succeeds, but the hook moves HEAD back before controlledGitCommit verifies it.
   writeFileSync(hook, '#!/bin/sh\ngit reset --soft HEAD^\n', { mode: 0o755 });
+  await h.refused('a', 'GitCommit', { paths: ['a.txt'], message: 'feat: a', expectedHeadOid: reviewedHead }, 'permission_denied', 'untrusted_hooks');
+  await personTrust.add(hookTrustScope(A.baseline.repoIdentity), (await activeGitHooks(A.worktreePath, 'commit')).fingerprint);
   const uncertain = await h.call('a', 'GitCommit', { paths: ['a.txt'], message: 'feat: a', expectedHeadOid: reviewedHead });
   rmSync(hook, { force: true });
   assert.equal(uncertain.ok, false);
@@ -979,11 +983,10 @@ test('isolation refusal names the driver and platform; verified isolation is key
   const h = host(fx);
   const A = await agentFor(fx, 'a');
   h.state.actors.a = { ...A, isolation: null, driver: { cliId: 'grok', platform: 'win32', mode: 'autonomous' } };
-  edit(A.worktreePath, 'a.txt', 'a\n');
-  await assert.rejects(h.call('a', 'GitCommit', { paths: ['a.txt'], message: 'a', expectedHeadOid: fx.head(A.worktreePath) }), (e) => {
+  await assert.rejects(h.call('a', 'GitPush', { sourceOid: fx.head(A.worktreePath), remote: 'origin', targetRef: 'aha/a' }), (e) => {
     assert.ok(e instanceof GitDeliveryRefusal);
     assert.equal(e.code, 'permission_denied');
-    assert.match(e.message, /当前驱动 \(grok\/win32\/autonomous\) 尚未通过受管 Git 写隔离验证，仅保留 keep-changes/);
+    assert.match(e.message, /当前驱动 \(grok\/win32\/autonomous\) 尚未通过受管 Git 写隔离验证，只能在自己的分支本地提交/);
     return true;
   });
   assert.equal(driverIsolationFor('grok', 'win32', 'autonomous'), null);

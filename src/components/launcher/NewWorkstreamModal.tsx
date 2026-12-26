@@ -11,9 +11,11 @@ import { useAgentHarnesses } from '../../hooks/useAgentHarnesses';
 import { useProviderModels } from '../../hooks/useProviderModels';
 import { choiceProblem, cliLabel, findModel, type ModelChoice } from '../../lib/agent-model-settings';
 import {
-  AGENT_PERMISSION_CHOICES, PERMISSION_CHOICE_LABELS, isUnsandboxedChoice, permissionChoiceDescription, sessionPermissionSupport,
+  AGENT_PERMISSION_CHOICES, PERMISSION_CHOICE_LABELS, isUnsandboxedChoice, permissionChoiceDescription, sessionPermissionSupport, fallbackReasonText,
   type AgentPermissionChoice,
 } from '../../lib/agent-permissions';
+import { AUTONOMY_PRESETS, AUTONOMY_PRESET_IDS, DEFAULT_AUTONOMY_PRESET, autonomySetup, type AutonomyPresetId } from '../../lib/autonomy-presets';
+import { parseListInput, remoteNameProblem } from '../../lib/git-delivery-ui-model';
 import { agentPermissionsClient } from '../../lib/agent-permissions-client';
 import { effortLabel } from '../../lib/composer-tokens';
 import {
@@ -44,6 +46,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
@@ -64,10 +67,10 @@ const TEMPLATE_ICONS: Record<ArtName, LucideIcon> = {
 
 const AUTONOMY_LEVEL: Record<AgentPermissionChoice, number> = { own: 0, ask: 1, 'accept-edits': 2, auto: 2, 'full-access': 3 };
 
-function AutonomyBars({ choice }: { choice: AgentPermissionChoice }) {
+function AutonomyBars({ level: on }: { level: number }) {
   return (
     <span className="nws-bars" aria-hidden="true">
-      {[1, 2, 3].map((level) => <i key={level} data-on={level <= AUTONOMY_LEVEL[choice] || undefined} />)}
+      {[1, 2, 3].map((level) => <i key={level} data-on={level <= on || undefined} />)}
     </span>
   );
 }
@@ -190,8 +193,17 @@ function NewWorkstreamBody({
     ?? (!models.sameForAgents && models.agent.cliId ? choiceProblem('task', models.agent, harnesses) : null));
 
   const permissionSettings = useSyncExternalStore(agentPermissionsClient.subscribe, agentPermissionsClient.getSnapshot);
-  const [autonomyPick, setAutonomyPick] = useState<AgentPermissionChoice | null>(null);
-  const { permission } = resolveLaunchPermission(cliId, cli?.capabilities, permissionSettings, autonomyPick && { permissionMode: autonomyPick, readOnly: false });
+  /** A preset, or one tool permission with everything else at its default. */
+  const [autonomy, setAutonomy] = useState<AutonomyPresetId | AgentPermissionChoice>(DEFAULT_AUTONOMY_PRESET);
+  const preset = AUTONOMY_PRESET_IDS.find((id) => id === autonomy) ?? null;
+  const [remotes, setRemotes] = useState('');
+  const remoteList = parseListInput(remotes);
+  const remoteProblem = preset === 'autonomous' ? remoteList.map(remoteNameProblem).find(Boolean) ?? null : null;
+  const setup = preset && autonomySetup(preset, remoteList);
+  const { permission, fallbackReason } = resolveLaunchPermission(cliId, cli?.capabilities, permissionSettings, {
+    permissionMode: setup ? setup.permissionMode : autonomy as AgentPermissionChoice, readOnly: false,
+  });
+  const autonomyLabel = preset ? AUTONOMY_PRESETS[preset].label : PERMISSION_CHOICE_LABELS[permission.permissionMode];
   const autonomyModes = AGENT_PERMISSION_CHOICES.filter((choice) =>
     sessionPermissionSupport({ provider: cliId, capabilities: cli?.capabilities ?? null }).permissionModes.includes(choice));
 
@@ -210,7 +222,7 @@ function NewWorkstreamBody({
         : null;
   const suggestedName = defaultWorkstreamName(template, repos[0] ? folderName(repos[0]) : null);
   const finalName = (name ?? suggestedName).trim();
-  const canStart = !blocker && !modelProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName);
+  const canStart = !blocker && !modelProblem && !remoteProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName);
 
   const chooseCategory = (id: string) => {
     const next = workstreamCategory(id);
@@ -244,7 +256,7 @@ function NewWorkstreamBody({
     try {
       const transport = getWorkstreamTransport();
       if (!run.workstream) {
-        const res = await transport.createWorkstream({ title: finalName, goal: '', repoPaths: repos, cliId, permission });
+        const res = await transport.createWorkstream({ title: finalName, goal: '', repoPaths: repos, cliId, permission, ...(setup ? { network: setup.network, gitDelivery: setup.gitDelivery } : {}) });
         if (!res.ok) return setError(res.error);
         run.workstream = res.workstream;
         setCreated(res.workstream.title);
@@ -467,13 +479,20 @@ function NewWorkstreamBody({
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button type="button" className="nws-select" aria-labelledby="nws-autonomy-label nws-autonomy-value" disabled={locked}>
-                    <AutonomyBars choice={permission.permissionMode} />
-                    <span id="nws-autonomy-value">{PERMISSION_CHOICE_LABELS[permission.permissionMode]}</span>
+                    <AutonomyBars level={preset ? AUTONOMY_PRESETS[preset].level : AUTONOMY_LEVEL[permission.permissionMode]} />
+                    <span id="nws-autonomy-value">{autonomyLabel}</span>
                     <ChevronDown size={14} aria-hidden="true" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="nws-menu">
-                  <DropdownMenuRadioGroup value={permission.permissionMode} onValueChange={(value) => setAutonomyPick(value as AgentPermissionChoice)}>
+                  <DropdownMenuRadioGroup value={autonomy} onValueChange={(value) => setAutonomy(value as AutonomyPresetId | AgentPermissionChoice)}>
+                    {AUTONOMY_PRESET_IDS.map((id) => (
+                      <DropdownMenuRadioItem key={id} value={id}>
+                        <span className="nws-choice"><span>{AUTONOMY_PRESETS[id].label}</span><small>{AUTONOMY_PRESETS[id].description}</small></span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>只选工具权限（不联网，不推送）</DropdownMenuLabel>
                     {autonomyModes.map((choice) => (
                       <DropdownMenuRadioItem key={choice} value={choice}>
                         <span className="nws-choice"><span>{PERMISSION_CHOICE_LABELS[choice]}</span><small>{permissionChoiceDescription(choice, cliId)}</small></span>
@@ -482,7 +501,19 @@ function NewWorkstreamBody({
                   </DropdownMenuRadioGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
-              <p className={`nws-hint${isUnsandboxedChoice(permission.permissionMode, cliId) ? ' is-warning' : ''}`}>{permissionChoiceDescription(permission.permissionMode, cliId)}</p>
+              <p className={`nws-hint${isUnsandboxedChoice(permission.permissionMode, cliId) ? ' is-warning' : ''}`}>
+                {preset ? AUTONOMY_PRESETS[preset].description : permissionChoiceDescription(permission.permissionMode, cliId)}
+              </p>
+              {fallbackReason && (
+                <p className="nws-hint is-warning">{cliLabel(cliId)}{fallbackReasonText(fallbackReason)}，会按「{PERMISSION_CHOICE_LABELS[permission.permissionMode]}」运行，所以审批会更多。</p>
+              )}
+              {preset === 'autonomous' && (
+                <label className="nws-field">
+                  <span className="nws-label">允许自动推送到的远程</span>
+                  <input className="nws-select" value={remotes} placeholder="例如 origin；留空则不推送" spellCheck={false} disabled={locked} onChange={(event) => setRemotes(event.target.value)} />
+                  {remoteProblem && <span className="nws-hint is-warning">{remoteProblem}</span>}
+                </label>
+              )}
             </div>
           </div>
 

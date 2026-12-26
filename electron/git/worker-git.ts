@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { gitBinary, runGitCommand } from './git-exec.js';
@@ -22,12 +22,12 @@ type GitStep = { args: string[]; env: Record<string, string> };
 function hooksDir(userDataDir?: string): string {
   const dir = join(userDataDir ?? (standaloneDataDir ??= mkdtempSync(join(tmpdir(), 'aha-worker-'))), 'worker-git-hooks');
   const hooks: Record<string, string> = {
-    'pre-commit': '#!/bin/sh\necho "Leave changes uncommitted for human review." >&2\nexit 1\n',
-    'pre-push': '#!/bin/sh\necho "Pushing is disabled for sub-agents; leave changes for human review." >&2\nexit 1\n',
+    'pre-commit': '#!/bin/sh\necho "Use the GitCommit tool instead of git commit; when it refuses, leave changes uncommitted." >&2\nexit 1\n',
+    'pre-push': '#!/bin/sh\necho "Pushing is disabled in the shell; use the GitPush tool." >&2\nexit 1\n',
   };
   for (const [name, content] of Object.entries(hooks)) {
     const hook = join(dir, name);
-    if (!existsSync(hook)) {
+    if (!existsSync(hook) || readFileSync(hook, 'utf8') !== content) {
       mkdirSync(dir, { recursive: true });
       writeFileSync(hook, content, { mode: 0o755 });
     }
@@ -160,10 +160,17 @@ export async function readTurnGitSnapshot(cwd: string): Promise<TurnGitSnapshot>
   return snapshot;
 }
 
+/** Commits the host made for an agent this run: a HEAD that stands on one of them was not moved behind the host's back. */
+const hostCommits = new Set<string>();
+export function noteHostCommit(oid: string): void {
+  hostCommits.add(oid);
+  if (hostCommits.size > 500) hostCommits.delete(hostCommits.values().next().value!);
+}
+
 export async function turnGitChanges(cwd: string, before: TurnGitSnapshot): Promise<string[]> {
   const after = await readTurnGitSnapshot(cwd);
   const changes: string[] = [];
-  if (before.head && after.head && before.head !== after.head) changes.push('成员工作树 HEAD 已移动');
+  if (before.head && after.head && before.head !== after.head && !hostCommits.has(after.head)) changes.push('成员工作树 HEAD 已移动');
   for (const [path, status] of after.statuses) {
     if (before.statuses.has(path) && before.statuses.get(path) !== status) changes.push(`工作树状态已变化：${path}`);
   }

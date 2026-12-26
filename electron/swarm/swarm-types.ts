@@ -143,6 +143,8 @@ export interface SwarmGrantRequest {
   summary: string;
   reason: string;
   at: string;
+  /** The person may allow this exact command for the whole Workstream. */
+  rememberable?: boolean;
 }
 
 export interface SwarmPost {

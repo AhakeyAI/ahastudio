@@ -139,3 +139,33 @@ test('bounded execution stops a hanging setup', { timeout: 15000 }, async (t) =>
   writeFileSync(join(cwd, 'hang.cjs'), 'setInterval(() => {}, 1000)');
   assert.match(await runSetup('node hang.cjs', cwd, 500), /超时/);
 });
+
+test('always trusting a setup command covers the main history only, until the command changes or it is taken back', async (t) => {
+  const { dir, cwd, git, common, setup, add } = await fixture(t);
+  const asked = [];
+  let answer = 'always';
+  const service = setup(async (_title, _detail, _action, opts) => { asked.push(opts.always ?? null); return answer; });
+  await service.save(common, 'node setup.cjs');
+  assert.ok((await add('one')).ok);
+  assert.equal(await service.standing(common), true);
+  git('commit', '--allow-empty', '-qm', 'the person moved on');
+  assert.ok((await add('two')).ok);
+  assert.equal(asked.length, 1, 'a newer version of the main history is covered');
+
+  // A commit only an agent branch has may contain a script an agent wrote.
+  const agentGit = (...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.org', ...args], { cwd: join(dir, 'two') });
+  agentGit('commit', '--allow-empty', '-qm', 'agent work');
+  answer = false;
+  const fromAgent = await addGitWorktree({ cwd, worktreePath: join(dir, 'three'), newBranch: 'three', startPoint: 'two' });
+  assert.equal(fromAgent.setupFailed, true);
+  assert.equal(existsSync(join(dir, 'three', 'ready')), false);
+  assert.deepEqual(asked, ['此仓库始终信任', null], 'such a version asks, without offering the standing answer');
+
+  await service.revoke(common);
+  assert.equal(await service.standing(common), false);
+  assert.equal((await add('four')).setupFailed, true, 'taken back: also the last approved version asks again');
+  answer = 'always';
+  assert.ok((await add('five')).ok);
+  await service.save(common, 'node setup.cjs again');
+  assert.equal(await service.standing(common), false, 'a changed command is a new command');
+});

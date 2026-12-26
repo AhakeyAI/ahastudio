@@ -213,7 +213,7 @@ export type IntegrationStatus =
   | 'invalid_input' | 'not_repo' | 'not_owned' | 'head_mismatch' | 'source_mismatch' | 'merge_in_progress'
   | 'no_merge_in_progress' | 'merge_head_mismatch' | 'operation_mismatch' | 'unmerged_paths' | 'unresolved_markers'
   | 'dirty' | 'external_changes' | 'not_fast_forward' | 'target_moved' | 'target_dirty' | 'target_busy'
-  | 'hook_failed' | 'git_failed' | 'unknown';
+  | 'already_pushed' | 'hook_failed' | 'git_failed' | 'unknown';
 
 export interface IntegrationFailure {
   ok: false;
@@ -739,6 +739,8 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
   expectedTargetOid: string;
   /** Reports whether a worktree checking out the target is occupied (agent, terminal, setup). Missing, throwing, or non-false counts as busy. */
   isWorktreeBusy?: (path: string) => boolean | Promise<boolean>;
+  /** The person's own click: their local changes may stay as long as no incoming file touches them. */
+  allowUnrelatedChanges?: boolean;
 }): Promise<{ ok: true; status: 'finalized'; targetOid: string; updatedWorktree: string | null } | IntegrationFailure> {
   const target = validateGitRefName(input.targetBranch);
   if (!target || target.startsWith('refs/')) return fail('invalid_input', '无效的目标分支');
@@ -782,11 +784,14 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
       if (!status) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout.path });
       // Collapsed directory entries (`node_modules/`) keep large ignored trees to one line each.
       const { dirty, ignored } = splitStatus(status);
-      if (dirty.length) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: dirty });
-      if (ignored.length) {
+      if (dirty.length && !input.allowUnrelatedChanges) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: dirty });
+      if (ignored.length || dirty.length) {
         const incoming = await nulList(loc.mainRoot, ['diff', '--name-only', '--no-renames', '-z', expectedTarget, verifiedHead]);
         if (!incoming) return fail('unknown', '无法列出将要更新的文件', { worktreePath: checkout.path });
-        const collisions = ignored.filter((path) => incoming.some((file) => pathsCollide(path, file)));
+        const touched = (paths: string[]) => paths.filter((path) => incoming.some((file) => pathsCollide(path, file)));
+        const edited = touched(dirty);
+        if (edited.length) return fail('target_dirty', '目标工作树里你未提交的修改和要合入的文件重叠', { worktreePath: checkout.path, paths: edited });
+        const collisions = touched(ignored);
         if (collisions.length) {
           return fail('target_dirty', '目标工作树的忽略文件会被更新覆盖，已拒绝', { worktreePath: checkout.path, paths: collisions });
         }
@@ -805,5 +810,51 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
     if (after?.toLowerCase() !== verifiedHead) return fail('unknown', '目标更新结果未知，请核对');
     if (checkout) gitChanged(checkout.path, loc.repo.commonDir);
     return { ok: true as const, status: 'finalized' as const, targetOid: verifiedHead, updatedWorktree: checkout?.path ?? null };
+  }));
+}
+
+/**
+ * Takes one finished delivery back: the target returns to where it was before. Refused once the target moved on
+ * or its remote branch already has the commits. Local changes in the checkout stay (`reset --keep`), or Git refuses.
+ */
+export async function undoIntegrationTarget(input: {
+  cwd: string; targetBranch: string; beforeOid: string; afterOid: string;
+}): Promise<{ ok: true; targetOid: string; updatedWorktree: string | null } | IntegrationFailure> {
+  const target = validateGitRefName(input.targetBranch);
+  if (!target || target.startsWith('refs/')) return fail('invalid_input', '无效的目标分支');
+  if (!FULL_GIT_OID.test(input.beforeOid ?? '') || !FULL_GIT_OID.test(input.afterOid ?? '')) return fail('invalid_input', '必须提供完整 OID');
+  const before = input.beforeOid.toLowerCase();
+  const after = input.afterOid.toLowerCase();
+  const repo = await bindRepository(input.cwd);
+  if ('ok' in repo) return fail('not_repo', repo.error);
+  const ref = `refs/heads/${target}`;
+  const holdersOf = async () => {
+    const listed = await listGitWorktrees(repo.rootPath);
+    return listed.ok ? listed.worktrees.filter((wt) => wt.branchRef === ref).map((wt) => wt.path) : null;
+  };
+  const holders = await holdersOf();
+  if (!holders) return fail('unknown', '无法读取工作树列表');
+  return guard(withGitLocks(repo.commonDir, holders, async () => {
+    if ((await resolveBranchRefOid(repo.rootPath, target))?.toLowerCase() !== after) return fail('target_moved', `${target} 在合入之后又有变化，不能自动撤销`);
+    if (await isAncestor(repo.rootPath, before, after) !== true) return fail('unknown', '无法确认合入前的版本');
+    const remote = await runGitCommand(['for-each-ref', '--format=%(refname:short)', '--contains', after, `refs/remotes/*/${target}`], { cwd: repo.rootPath, readOnly: true });
+    if (remote.exitCode !== 0) return fail('unknown', '无法确认是否已经推送');
+    if (remote.stdout.trim()) return fail('already_pushed', `这次合入已经推送到 ${remote.stdout.trim().split('\n')[0]}，只撤销本地会让两边不一致。请用 git revert 撤销`);
+    const now = await holdersOf();
+    if (!now || now.length !== holders.length || now.some((path) => !holders.some((held) => samePath(held, path)))) return fail('target_busy', '目标分支的检出位置已变化，请重试');
+    if (now.length > 1) return fail('target_busy', '目标分支被多个工作树检出');
+    const checkout = now[0] ?? null;
+    if (checkout) {
+      const ops = await inProgressGitOperations(checkout);
+      if (!ops || ops.length) return fail('target_busy', '目标工作树有未完成的 Git 操作', { worktreePath: checkout });
+      const res = await runGitCommand(['reset', '--keep', before], { cwd: checkout, timeoutMs: 120_000 });
+      if (res.exitCode !== 0) return fail('target_dirty', '目标工作树里的修改和要撤销的文件重叠，没有改动任何文件', { worktreePath: checkout });
+    } else {
+      const res = await runGitCommand(['update-ref', '-m', 'aha: undo delivery', ref, before, after], { cwd: repo.rootPath });
+      if (res.exitCode !== 0) return fail('target_moved', safeGitError(res.stderr || '目标分支已移动'));
+    }
+    if ((await resolveBranchRefOid(repo.rootPath, target))?.toLowerCase() !== before) return fail('unknown', '撤销结果未知，请核对');
+    if (checkout) gitChanged(checkout, repo.commonDir);
+    return { ok: true as const, targetOid: before, updatedWorktree: checkout };
   }));
 }

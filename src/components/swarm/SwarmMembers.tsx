@@ -99,6 +99,8 @@ function WorkstreamUnifiedMembers({
   const [idleRange, setIdleRange] = useState<AgentTimeRange>('all');
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmKill, setConfirmKill] = useState<string | null>(null);
+  /** A member whose worktree kept it alive: only the person may discard that work. */
+  const [forceKill, setForceKill] = useState<{ id: string; reason: string } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [revivingId, setRevivingId] = useState<string | null>(null);
@@ -118,7 +120,7 @@ function WorkstreamUnifiedMembers({
     void workstreamClient.refresh();
   };
 
-  const handlePermission = async (agent: WorkstreamAgentView, requestId: string, allow: boolean) => {
+  const handlePermission = async (agent: WorkstreamAgentView, requestId: string, allow: boolean, remember = false) => {
     if (readOnly) return;
     setBusy(`perm:${requestId}`);
     try {
@@ -127,6 +129,7 @@ function WorkstreamUnifiedMembers({
         agentId: agent.id,
         requestId,
         allow,
+        ...(remember ? { remember } : {}),
       });
       if (!res.ok) onNotify?.(res.error);
       else {
@@ -243,16 +246,18 @@ function WorkstreamUnifiedMembers({
     }
   };
 
-  const actSwarm = async (member: SwarmMemberView, action: 'kill') => {
+  const actSwarm = async (member: SwarmMemberView, action: 'kill', force = false) => {
     if (!detail || readOnly || detail.readOnly) return;
     const key = `${member.id}:${action}`;
     setBusy(key);
     try {
-      const res = await getSwarmTransport().memberAction({ swarmId: detail.session.id, name: member.name, action });
+      const res = await getSwarmTransport().memberAction({ swarmId: detail.session.id, name: member.name, action, ...(force ? { force } : {}) });
       if (!res.ok) {
         onNotify?.(res.error);
+        setForceKill(res.error.includes('worktree') ? { id: member.id, reason: res.error } : null);
         return;
       }
+      setForceKill(null);
       onNotify?.(`@${member.name} 已结束`);
     } finally {
       setBusy(null);
@@ -323,6 +328,9 @@ function WorkstreamUnifiedMembers({
               <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} title={`${firstPerm.summary} · ${firstPerm.reason}`} onClick={() => void handlePermission(agent, firstPerm.id, true)}>
                 <Check size={11} /> Approve
               </button>
+              {firstPerm.rememberable && (
+                <button type="button" className="ws-act-btn" disabled={busyOrReadOnly} title="以后这个 Workstream 里的 Agent 运行完全相同的命令时不再询问，可以在 Workstream 设置里撤销" onClick={() => void handlePermission(agent, firstPerm.id, true, true)}>不再询问</button>
+              )}
               <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} title={`Deny: ${firstPerm.summary}`} onClick={() => void handlePermission(agent, firstPerm.id, false)}>
                 <X size={11} /> Deny
               </button>
@@ -390,7 +398,7 @@ function WorkstreamUnifiedMembers({
                 {entry.canSyncLandKill && swarmMember && (
                   <>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem variant="destructive" disabled={busyOrReadOnly || Boolean(detail?.readOnly)} onSelect={() => setConfirmKill(swarmMember.id)}>
+                    <DropdownMenuItem variant="destructive" disabled={busyOrReadOnly || Boolean(detail?.readOnly)} onSelect={() => (swarmMember.state === 'working' ? setConfirmKill(swarmMember.id) : void actSwarm(swarmMember, 'kill'))}>
                       <Skull size={13} /> Kill Swarm member
                     </DropdownMenuItem>
                   </>
@@ -413,6 +421,7 @@ function WorkstreamUnifiedMembers({
             <span><b>{req.summary}</b> · {req.reason}</span>
             <span className="swarm-spacer" />
             <button type="button" className="ws-act-btn is-approve" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, true)}><Check size={11} /> 允许</button>
+            {req.rememberable && <button type="button" className="ws-act-btn" disabled={busyOrReadOnly} title="以后这个 Workstream 里的 Agent 运行完全相同的命令时不再询问，可以在 Workstream 设置里撤销" onClick={() => void handlePermission(agent, req.id, true, true)}>不再询问</button>}
             <button type="button" className="ws-act-btn is-deny" disabled={busyOrReadOnly} onClick={() => void handlePermission(agent, req.id, false)}><X size={11} /> 拒绝</button>
           </div>
         ))}
@@ -500,6 +509,10 @@ function WorkstreamUnifiedMembers({
             </button>
             <button type="button" className="ws-act-btn" onClick={() => setConfirmKill(null)}>取消</button>
           </div>
+        )}
+        {swarmMember && forceKill?.id === swarmMember.id && (
+          <ForceKillRow name={swarmMember.name} reason={forceKill.reason} disabled={busy !== null || readOnly || Boolean(detail?.readOnly)}
+            onForce={() => void actSwarm(swarmMember, 'kill', true)} onCancel={() => setForceKill(null)} />
         )}
       </li>
     );
@@ -600,6 +613,8 @@ function S2SwarmMembers({
   const [retiredOpen, setRetiredOpen] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmKill, setConfirmKill] = useState<string | null>(null);
+  /** A member whose worktree kept it alive: only the person may discard that work. */
+  const [forceKill, setForceKill] = useState<{ id: string; reason: string } | null>(null);
   const q = query.trim().toLowerCase();
   const team = useMemo(() => teamMembers(members).filter((m) => !q || m.name.includes(q) || m.cliId.includes(q)), [members, q]);
   const live = team.filter((m) => m.state !== 'killed');
@@ -607,15 +622,17 @@ function S2SwarmMembers({
   const coordinatorPost = latestPostBy(posts, COORDINATOR);
   const showCoordinator = !q || COORDINATOR.includes(q);
 
-  const act = async (member: SwarmMemberView, action: 'kill') => {
+  const act = async (member: SwarmMemberView, action: 'kill', force = false) => {
     const key = `${member.id}:${action}`;
     setBusy(key);
     try {
-      const res = await getSwarmTransport().memberAction({ swarmId: session.id, name: member.name, action });
+      const res = await getSwarmTransport().memberAction({ swarmId: session.id, name: member.name, action, ...(force ? { force } : {}) });
       if (!res.ok) {
         onNotify?.(res.error);
+        setForceKill(res.error.includes('worktree') ? { id: member.id, reason: res.error } : null);
         return;
       }
+      setForceKill(null);
       onNotify?.(`@${member.name} 已结束`);
     } finally {
       setBusy(null);
@@ -674,13 +691,17 @@ function S2SwarmMembers({
                 type="button"
                 className={`swarm-mini-btn is-danger${confirmKill === member.id ? ' is-armed' : ''}`}
                 disabled={busy !== null || detail.readOnly}
-                onClick={() => (confirmKill === member.id ? void act(member, 'kill') : setConfirmKill(member.id))}
+                onClick={() => (confirmKill === member.id || member.state !== 'working' ? void act(member, 'kill') : setConfirmKill(member.id))}
                 onBlur={() => setConfirmKill((c) => (c === member.id ? null : c))}
                 title="结束成员；有未合并改动时保留其分支"
               >
                 <Skull size={12} /> {confirmKill === member.id ? '确认 kill' : 'kill'}
               </button>
             </div>
+          )}
+          {forceKill?.id === member.id && !retiredRow && (
+            <ForceKillRow name={member.name} reason={forceKill.reason} disabled={busy !== null || detail.readOnly}
+              onForce={() => void act(member, 'kill', true)} onCancel={() => setForceKill(null)} />
           )}
           {grants.length > 0 && (
             <div className="ws-mem-perm-box">
@@ -741,6 +762,19 @@ function S2SwarmMembers({
         </section>
       )}
       {live.length === 0 && retired.length === 0 && !showCoordinator && <div className="swarm-empty">没有匹配的成员。</div>}
+    </div>
+  );
+}
+
+function ForceKillRow({ name, reason, disabled, onForce, onCancel }: {
+  name: string; reason: string; disabled: boolean; onForce: () => void; onCancel: () => void;
+}) {
+  return (
+    <div className="ws-agent-form is-danger" role="alert">
+      <span>{reason}<br />强制结束会永久丢弃 @{name} 工作树里未提交的改动和未合并的分支。</span>
+      <span className="swarm-spacer" />
+      <button type="button" className="ws-act-btn is-deny" disabled={disabled} onClick={onForce}><Skull size={11} /> 丢弃并强制结束</button>
+      <button type="button" className="ws-act-btn" onClick={onCancel}>保留</button>
     </div>
   );
 }

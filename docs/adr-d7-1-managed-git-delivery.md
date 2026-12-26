@@ -1,6 +1,7 @@
 # ADR D7.1: Person-scoped managed Git delivery
 
-- Status: accepted; M2 runtime integrated
+- Status: accepted; M2 runtime integrated; amended for autonomy presets (own-branch commits no longer need
+  verified isolation or a per-step approval)
 - Supersedes: ADR D7 for Workstream and Swarm managed delivery only
 - Scope: Workstreams and Swarms. Direct conversations keep their existing Git permissions.
 
@@ -50,23 +51,33 @@ Only a person request can raise the task goal.
 - `push-branch` additionally permits authorized development or integration branch pushes.
 - `deliver-target` additionally permits a coordinator to finalize and push an authorized target.
 - Read-only callers and inherited-workspace writers receive no independent managed write capability.
-- Unverified writer isolation keeps `keep-changes` and all pre-existing task abilities. The verified
+- Unverified writer isolation caps a sub-agent at `local-commit`: the host itself makes the commit from
+  explicit reviewed paths on the agent's own branch, which stays local and reversible. It does not, by
+  itself, allow a push. The verified
   isolation registry (`VERIFIED_DRIVER_ISOLATION`) is keyed by `cli:platform:mode` (falling back to
   `cli:platform`, never to a bare CLI id); an entry is added only for a combination measured by
   `scripts/verify-git-driver-isolation.mjs` (see [Driver isolation measurements](#driver-isolation-measurements)).
   A refusal caused by missing isolation names the driver, platform and mode.
 
-### Person ASK approval when only isolation blocks a commit or push
+### When the person is asked
 
-While no driver combination has verified isolation, a writer sub-agent (`task-agent` in a Workstream,
-`swarm-member` in a plain or nested Swarm) may still have its own-branch `GitCommit` or `GitPush`
-carried out by the host after the person approves that exact operation. The flow
-(`electron/agent-runtime/git-delivery-approvals.ts`, gated in `git-delivery-tools.ts`) applies only
-when isolation is the sole missing limit: the engine evaluates the call a second time with isolation
-counted as verified, and asks only if that evaluation allows it. `keep-changes`, read-only callers,
+An own-branch `GitCommit` runs without asking. The person is asked (never the agent) in two cases,
+through `electron/agent-runtime/git-delivery-approvals.ts`, gated in `git-delivery-tools.ts`:
+
+- **Pushes**, by the config's `pushApproval`: `sub-agents` (default, also for older records) asks for a
+  sub-agent push while its driver isolation is unverified; `always` asks for every push, coordinators
+  included; `never` lets authorized pushes to the remotes the person named run. No value unlocks a protected or
+  unauthorized target, the default branch for sub-agents, or a force push.
+- **Repository Git hooks** a sub-agent's commit or push would run. Hooks run outside the agent's
+  sandbox, so the person trusts them once per repository. The answer is bound to a fingerprint of the
+  hook configuration and files (`electron/git/git-hooks.ts`) and is asked again when that changes. The
+  fingerprint does not cover project scripts a hook calls. Coordinator merges and pushes run hooks as before.
+
+An approval applies only when isolation is the sole missing limit of a push: the engine evaluates the
+call a second time with isolation counted as verified, and asks only if that evaluation allows it. `keep-changes`, read-only callers,
 protected or unauthorized targets and every other policy refusal still fail immediately with no
 request. Native Shell `git commit` / `git push` stay host-owned and are never unlocked. Once a
-combination is added to `VERIFIED_DRIVER_ISOLATION`, the call takes the ordinary zero-prompt path.
+combination is added to `VERIFIED_DRIVER_ISOLATION`, its pushes no longer ask under `sub-agents`.
 
 - **Non-blocking request.** The engine dry-runs the operation (commit: explicit paths, staged state,
   HEAD and a per-path content fingerprint; push: pinned source OID, remote, credential-free URL and
@@ -84,20 +95,39 @@ combination is added to `VERIFIED_DRIVER_ISOLATION`, the call takes the ordinary
   (lifecycle hold, paused integration) is kept on the board and wakes the Orchestrator; an archived
   agent's notice is only recorded, never used to revive it. Results carry `approvedBy: "person"` or
   `"session-trust"`.
+- **Remembered answers.** On a hook request `allow-session` stores the repository's hook trust in
+  `app-state.db` (`electron/shared/person-trust.ts`, domain `person-trust:hooks:<repo>`); the person takes it
+  back in the Worktrees panel's setup form. On a push request it is session trust, below.
 - **Session trust.** `allow-session` trusts the scope only after the approved operation itself
   succeeded (a refused or drifted request grants nothing, and a revoke during execution wins). Trust
-  then covers later managed commits and pushes that pass every non-isolation limit, without asking.
+  then covers later managed pushes that pass every non-isolation limit, without asking.
   It ends on person revoke, takeover, a lowered ceiling, a ceiling or goal of `keep-changes`, archive,
   deletion, shutdown and restart; requests above the new level are withdrawn.
 - **Requester lifecycle.** Archiving an agent or killing a Swarm member withdraws its pending
   requests; removing a nested Swarm withdraws its members' requests from the Workstream queue.
-- **In memory only.** Requests and trust are never persisted. Nested Swarms share the owning
+- **In memory only.** Requests and session trust are never persisted. Nested Swarms share the owning
   Workstream's state (`workstream:<id>`), so a request appears once even when both planes list it,
   and a change to it refreshes every nested Swarm's view.
 - **UI.** Snapshots expose `approvals`, `sessionTrusted` and `sessionTrustedAt`. The Activity Center
   lists each request as a "等待 Git 审批" row with 允许本次 / 本次会话信任 / 拒绝 (Y allows once, N denies);
   the Worktrees panel shows the same cards and, while trust is on, the pill
   "当前会话已信任受控 Git 提交/推送" with 撤销信任.
+
+### The person merges from one review card
+
+When the integration holds finished work, the person can merge it into its target from the review card, together
+with confirming the objective (`WorkstreamGitDelivery.deliveryReview` / `deliverToTarget`, person-only IPC
+`workstream:{delivery-review,deliver,undo-delivery,request-target-update}`). The click stands in for the
+`deliver-target` ceiling and the target allowlist. It never stands in for a protected branch, the reviewed source
+and target OIDs, the fast-forward rule, or the Git checks, and it never pushes. The person's unrelated local changes may
+stay in the target checkout; an overlap refuses the merge. The card labels evidence as reported by agents.
+
+A target that gained commits after `prepare` is brought into the integration with
+`GitMerge(action="merge", source=<target branch>)`, checked again, and reviewed again.
+
+Each merge from the card is recorded (`app-state.db`, domain `git-deliveries:<workstreamId>`). The person can take it back
+while the target still stands on it and no remote-tracking branch of the target contains it; `git reset --keep`
+keeps their local changes or refuses. Agents have no undo tool.
 
 ### Side effects follow durable write-ahead records
 
@@ -181,8 +211,9 @@ git 2.52.0.windows.1, node v26.12.1:
 - \* Claude `ask`: every escape became a host prompt that the probe answered as a person declining. That
   is a person gate, not driver isolation, so it does not qualify.
 
-No combination qualifies, so `VERIFIED_DRIVER_ISOLATION` stays empty and every production writer
-stays `keep-changes` unless the person approves an individual commit or push (see the ASK section above). Before any entry can be added, the host rules in `autonomy.ts` need to catch
+No combination qualifies, so `VERIFIED_DRIVER_ISOLATION` stays empty: production writers commit to their
+own branch through the host, and their pushes follow `pushApproval` (see above). The worktree boundary
+in `autonomy.ts` is a guardrail against mistakes, not a sandbox: these measurements show it can be bypassed. Before any entry can be added, the host rules in `autonomy.ts` need to catch
 branch creation, interpreter-mediated writes and `git ls-remote` / `fetch` egress. On Windows,
 Codex's sandbox would also need to confine writes to the worktree.
 
