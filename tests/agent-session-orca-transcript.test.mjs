@@ -350,7 +350,7 @@ test('semantic Chinese work-log sentences, file target extraction, outcome badge
     block: { type: 'group', id: 'group:r1', items, running: false, durationMs: 1_500 },
     turnKey: 'd1#1',
   });
-  assert.match(groupHtml, /<span class="asv-group-prefix">Explored<\/span><span class="asv-group-rest"> 1 file, 1 search and thought 1 time<\/span>/);
+  assert.match(groupHtml, /<span class="asv-group-prefix">Ran<\/span><span class="asv-group-rest"> 1 command and 1 tool call, explored 1 file, 1 search and thought 1 time<\/span>/);
   assert.doesNotMatch(groupHtml, /asv-row-icon|asv-run-ok|asv-row-time|<svg/, 'Explored line has no icon, check, duration, or chevron');
   assert.doesNotMatch(groupHtml, /asv-group-body/, 'collapsed WorkGroup mounts no member DOM');
 
@@ -893,6 +893,57 @@ test('Factory timeline review fixes: failures stay visible, mutating find, edito
   const strEdit = tool('se', 'str_replace_editor', { command: 'str_replace', path: 'src/a.ts', old_str: 'a', new_str: 'b' });
   assert.equal(helpers.classifyWorkItem(strEdit), 'fileChange');
   assert.equal(helpers.extractFileEdits(strEdit)[0].changedLines, 2);
+
+  // Antigravity names a read by its display title; it still folds like any other read.
+  const agyPath = 'C:\\repo\\src\\a.ts';
+  const agyRead = tool('ar', 'File /C:/repo/src/a.ts', { EndLine: 200, Path: agyPath, StartLine: 1 });
+  const agyWhole = tool('aw', 'File /C:/repo/src/my file.ts', { Path: 'C:\\repo\\src\\my file.ts' });
+  const agyFailed = tool('af', 'File /C:/repo/gone.ts', { Path: 'C:\\repo\\gone.ts' }, { status: 'failed', error: 'ENOENT' });
+  const agyThought = { id: 'at', kind: 'reasoning', status: 'completed', summary: 'x', text: '', startedAt: 1, completedAt: 2 };
+  assert.deepEqual(
+    helpers.groupTimelineItems([agyRead, agyThought, agyWhole, agyFailed]).map((b) => (b.type === 'group' ? `group:${b.items.map((i) => i.id).join('+')}` : b.item.id)),
+    ['group:ar+at+aw', 'af'],
+  );
+  assert.deepEqual(helpers.summarizeExploration([agyRead, agyThought, agyWhole]), { prefix: 'Explored', rest: '2 files and thought 1 time' });
+  assert.deepEqual(
+    (({ verb, target, suffix, openPath }) => ({ verb, target, suffix, openPath }))(helpers.describeExploreLine(agyRead)),
+    { verb: 'Read', target: agyPath, suffix: ', lines 1-200', openPath: agyPath },
+  );
+  assert.equal(helpers.classifyWorkItem(tool('ax', 'File /C:/repo/src/a.ts', { Path: agyPath, Content: 'x' })), 'other', 'unknown arguments are not assumed to be a read');
+  assert.equal(helpers.classifyWorkItem(tool('ay', 'File report', { title: 'bug' })), 'other');
+
+  // Several commands or tool calls in a row fold with the exploration around them, on every CLI.
+  const shape = (list, standalone) => helpers.groupTimelineItems(list, standalone).map((b) => (b.type === 'group' ? `group:${b.items.map((i) => i.id).join('+')}` : b.item.id));
+  const mcp = (id, extra = {}) => tool(id, 'ListAgents', {}, { toolType: 'mcp', server: 'aha', ...extra });
+  const c1 = cmd('c1', 'npm run build');
+  const c2 = cmd('c2', 'npm test');
+  assert.deepEqual(shape([okRead, c1, agyThought]), ['group:ok', 'c1', 'at'], 'a lone command keeps its row');
+  assert.deepEqual(shape([okRead, c1, agyThought, c2]), ['group:ok+c1+at+c2']);
+  assert.deepEqual(shape([mcp('m1'), agyThought, mcp('m2')]), ['group:m1+at+m2']);
+  assert.deepEqual(shape([c1, failedGrep, c2]), ['c1', 'fg', 'c2'], 'a failure stays visible and splits the run');
+  assert.deepEqual(shape([c1, declinedLs, c2]), ['c1', 'dl', 'c2']);
+  assert.deepEqual(shape([c1, strEdit, c2]), ['c1', 'se', 'c2'], 'edits stay visible');
+  assert.deepEqual(shape([mcp('m1'), mcp('card'), mcp('m2')], (item) => item.id === 'card'), ['m1', 'card', 'm2']);
+  assert.deepEqual(helpers.summarizeExploration([okRead, c1, agyThought, c2, mcp('m1')]), { prefix: 'Ran', rest: '2 commands and 1 tool call, explored 1 file and thought 1 time' });
+  assert.deepEqual(helpers.summarizeExploration([mcp('m1'), agyThought, mcp('m2')], { live: true }), { prefix: 'Calling', rest: '2 tools, thought 1 time' });
+  assert.deepEqual(helpers.summarizeExploration([cmd('a1', 'MCP Tool ListAgents'), cmd('a2', 'MCP Tool ReadTask')]), { prefix: 'Called', rest: '2 tools' }, 'Antigravity MCP titles are not shell commands');
+
+  // Between two steps the newest group of a running turn stays live and names its latest step.
+  const runningTurn = { ...turn('d8#5', [okRead, c1, c2]), status: 'running', completedAt: null };
+  assert.match(ui.renderTurn({ turn: runningTurn }), /asv-group-prefix">Running<\/span><span class="asv-group-rest"> 2 commands, explored 1 file<\/span><\/span><span class="asv-group-now"> · npm test</);
+  assert.doesNotMatch(ui.renderTurn({ turn: turn('d8#5', [okRead, c1, c2]) }), /asv-group-now/);
+  // A row the reader opened before it folded keeps its group open; long groups can be closed from the end.
+  assert.match(ui.renderTurn({ turn: runningTurn }, { openKeys: ['item:d8#5:c1'] }), /asv-group-body/);
+  const many = turn('d8#6', Array.from({ length: 13 }, (_, i) => cmd(`n${i}`, `npm run s${i}`)));
+  assert.match(ui.renderTurn({ turn: many }, { openKeys: ['group:d8#6:group:n0'] }), /asv-group-end">收起</);
+
+  // Paths read relative to the working directory; outside paths keep their tail.
+  assert.equal(helpers.describeExploreLine(agyRead, 'c:/Repo/').target, 'src/a.ts');
+  assert.equal(helpers.describeExploreLine(agyRead, 'c:/Repo/').openPath, agyPath, 'opening still uses the full path');
+  assert.equal(helpers.displayPathIn('C:\\repo-other\\a.ts', 'C:\\repo'), 'C:\\repo-other\\a.ts');
+  assert.equal(helpers.displayPathIn('/Repo/a.ts', '/repo'), '/Repo/a.ts', 'POSIX paths are case-sensitive');
+  assert.equal(helpers.displayPathIn('C:/repo', 'C:/repo'), '.');
+  assert.match(helpers.displayPathIn(`C:/elsewhere/${'deep/'.repeat(20)}end.ts`, 'C:/repo'), /^….*\/end\.ts$/);
 
   // An empty `file_change` still renders one calm edit row.
   const emptyChange = { id: 'ec', kind: 'file_change', status: 'running', files: [], startedAt: 1, completedAt: null };

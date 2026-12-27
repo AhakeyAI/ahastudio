@@ -542,9 +542,11 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-group-rest { font-weight: 400; }
 .agent-session-view .asv-group-head:hover { color: var(--asv-ink-2); }
 .agent-session-view .asv-group-head:hover .asv-group-prefix { color: var(--asv-ink-strong); }
-.agent-session-view .asv-group-head.asv-shimmer .asv-group-prefix { color: inherit; }
+.agent-session-view .asv-group-head .asv-shimmer .asv-group-prefix { color: inherit; }
 .agent-session-view .asv-group-head:focus-visible { border-radius: 4px; outline-offset: 2px; }
-.asv-group-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 4px 0 2px; padding-left: 14px; border-left: 1px solid var(--asv-line); }
+.asv-group-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 4px 0 2px; padding-left: 15px; position: relative; }
+.asv-group-body::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 1px; background: var(--asv-line); }
+.agent-session-view .asv-group-end { align-self: flex-start; }
 .asv-explore-line .asv-row-label { gap: 14px; }
 .asv-explore-target { color: var(--asv-row-muted); }
 .agent-session-view button.asv-explore-target {
@@ -582,7 +584,8 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 .asv-edit-add, .asv-edit-del { flex: none; font-variant-numeric: tabular-nums; }
 .asv-edit-add { color: var(--asv-add); }
 .asv-edit-del { color: var(--asv-del); margin-left: -2px; }
-.asv-row-label > .asv-edit-chevron { flex: none; margin-left: -2px; color: var(--asv-row-muted); opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
+.asv-row-label > .asv-edit-chevron { flex: none; margin-left: -2px; color: var(--asv-row-muted); opacity: 0; transition: transform var(--dur-base) var(--ease-out-expo), opacity var(--dur-fast) var(--ease-standard); }
+.asv-edit-row[data-open] .asv-edit-chevron { transform: rotate(90deg); }
 .asv-edit-row .asv-row-line:hover .asv-edit-chevron,
 .asv-edit-row .asv-row-line:focus-within .asv-edit-chevron,
 .asv-edit-row[data-open] .asv-edit-chevron { opacity: 1; }
@@ -743,7 +746,7 @@ html.handheld .asv-turn-time.is-quiet { opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
   .asv-shimmer { animation: none; background: none; color: var(--asv-ink); }
   .asv-stage-dot, .asv-spinner { animation: none !important; }
-  .asv-activity-chevron, .asv-row-chevron { transition: none; }
+  .asv-activity-chevron, .asv-row-chevron, .asv-edit-row .asv-row-label > .asv-edit-chevron { transition: none; }
 }
 
 /* ---- Diff ---- */
@@ -1938,16 +1941,21 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
 
 /* Opened details and freshly arrived rows fade in; their boxes are final from the first frame. */
 .asv-row-detail,
-.asv-group-body,
+.asv-group-now,
 .asv-reasoning-body,
 .asv-full-text,
 .asv-plan-dock-steps,
 .asv-findings,
 .asv-settle > .asv-diff { animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
+/* The guide line draws down from the head while the rows beside it fade in. */
+.asv-group-body::before { transform-origin: 50% 0; animation: asv-guide-in var(--dur-panel) var(--ease-out-expo); }
+@keyframes asv-guide-in { from { transform: scaleY(0); } }
+/* Closing content fades out in place, then leaves the layout in one step (`useDisclosureExit`). */
+:is(.asv-group-body, .asv-row-detail)[data-closing] { pointer-events: none; animation: aha-ui-fade-out var(--dur-fast) var(--ease-exit) forwards; }
 @media (prefers-reduced-motion: no-preference) {
-  .asv-turn-body > [data-asv-row] { transition: opacity var(--dur-base) var(--ease-standard); }
+  :is(.asv-turn-body > [data-asv-row], .asv-group-body > *) { transition: opacity var(--dur-base) var(--ease-standard); }
   @starting-style {
-    .asv-turn-body > [data-asv-row] { opacity: 0; }
+    :is(.asv-turn-body > [data-asv-row], .asv-group-body > *) { opacity: 0; }
   }
 }
 
@@ -2044,7 +2052,9 @@ html.handheld .agent-session-view .asv-suggest-row { min-height: 36px; }
   .asv-suggest,
   .asv-history,
   .asv-row-detail,
-  .asv-group-body,
+  .asv-group-now,
+  .asv-group-body::before,
+  :is(.asv-group-body, .asv-row-detail)[data-closing],
   .asv-reasoning-body,
   .asv-full-text,
   .asv-plan-dock-steps,
