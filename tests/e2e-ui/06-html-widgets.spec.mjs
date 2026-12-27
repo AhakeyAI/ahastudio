@@ -22,6 +22,14 @@ document.querySelector('#fill').onclick = () => aha.fill('请解释方案 B');
 document.querySelector('#break').onclick = () => { throw new Error('widget broke'); };
 </script>`;
 
+// A widget scrolled off screen draws no frames, so Playwright would wait forever for its buttons to settle; the person
+// has to scroll to it first too. And a frame that just loaded can be on screen before the browser routes the mouse to it.
+const reachable = (page, card, target) => waitFor('the mouse reaches the widget', async () => {
+  await card.scrollIntoViewIfNeeded();
+  await page.mouse.move(0, 0);
+  return target.hover({ timeout: 2_000 }).then(() => target.evaluate((one) => one.matches(':hover')), () => false);
+});
+
 spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the person sends', async (t, ctx) => {
   const turns = installMockCodex(ctx);
   const prompts = () => turns().filter((one) => one.method === 'turn/start').map((one) => JSON.stringify(one.params.input));
@@ -71,12 +79,6 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   const card = page.locator('.aha-widget');
   const frame = card.frameLocator('iframe');
   const realm = async () => (await card.locator('iframe').elementHandle()).contentFrame();
-  // A frame that just loaded can be on screen before the browser routes the mouse to it, and a click sent then is lost.
-  const reachable = (button) => waitFor('the mouse reaches the widget', async () => {
-    await page.mouse.move(0, 0);
-    await button.hover();
-    return button.evaluate((one) => one.matches(':hover'));
-  });
   await frame.getByText('次数 0').waitFor();
   await shot(page, '01-card');
   assert.deepEqual(await (await realm()).evaluate(() => ({
@@ -97,7 +99,7 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await page.getByRole('menu').waitFor({ state: 'hidden' });
   await waitFor('the widget loaded again', async () => (await card.locator('iframe').getAttribute('src')) !== online);
   await frame.getByText('次数 0').waitFor();
-  await reachable(frame.getByRole('button', { name: '加一' }));
+  await reachable(page, card, frame.getByRole('button', { name: '加一' }));
 
   await frame.getByRole('button', { name: '加一' }).click();
   await frame.getByText('次数 1').waitFor();
@@ -126,6 +128,8 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await page.getByText(/模拟输出 2/).first().waitFor({ timeout: 30_000 });
   assert.deepEqual(await page.locator('.asv-bubble dd').allTextContents(), ['B', '2'], 'the sent message reads as fields');
 
+  // The answer moved the conversation on, past the widget.
+  await reachable(page, card, frame.getByRole('button', { name: '写进输入框' }));
   await frame.getByRole('button', { name: '写进输入框' }).click();
   await waitFor('aha.fill reached the composer', async () => /请解释方案 B/.test(await composer.evaluate((one) => one.value ?? one.textContent)));
   assert.equal(prompts().length, before + 1, 'filling sends nothing');
@@ -146,7 +150,7 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await card.getByRole('button', { name: '放大' }).click();
   const large = dialog.frameLocator('iframe');
   await large.getByText('次数 2').waitFor();
-  await reachable(large.getByRole('button', { name: '加一' }));
+  await reachable(page, dialog, large.getByRole('button', { name: '加一' }));
   await large.getByRole('button', { name: '加一' }).click();
   await large.getByText('次数 3').waitFor();
   await shot(page, '04-enlarged');
@@ -250,11 +254,7 @@ spec('06-workstream-panel', 'a Workstream keeps its panels: template, pasted, pi
   assert.deepEqual(await (await (await checklist.locator('iframe').elementHandle()).contentFrame()).evaluate(() => ({
     bridge: typeof window.vibeMeet, rtc: typeof window.RTCPeerConnection, origin: self.origin, workspace: Object.keys(window.aha.workspace).sort(),
   })), { bridge: 'undefined', rtc: 'undefined', origin: 'null', workspace: ['get', 'readDoc', 'watch'] });
-  await waitFor('the mouse reaches the panel', async () => {
-    await page.mouse.move(0, 0);
-    await list.getByText('验收标准逐条有证据').hover();
-    return list.locator('label').first().evaluate((one) => one.matches(':hover'));
-  });
+  await reachable(page, checklist, list.locator('label').first());
   await list.getByText('验收标准逐条有证据').click();
   await list.getByText('1 / 5').waitFor();
 
@@ -303,23 +303,19 @@ spec('06-workstream-panel', 'a Workstream keeps its panels: template, pasted, pi
   await dialog.waitFor({ state: 'hidden' });
   const card = page.locator('.asv-scroll .aha-widget').filter({ hasText: '计数' });
   const inline = card.frameLocator('iframe');
-  const add = async (frame) => {
+  const add = async (root, frame) => {
     const button = frame.getByRole('button', { name: '加一' });
-    await waitFor('the mouse reaches the widget', async () => {
-      await page.mouse.move(0, 0);
-      await button.hover();
-      return button.evaluate((one) => one.matches(':hover'));
-    });
+    await reachable(page, root, button);
     await button.click();
   };
   await inline.getByText('次数 0').waitFor();
-  await add(inline);
+  await add(card, inline);
   await inline.getByText('次数 1').waitFor();
   await card.getByRole('button', { name: '固定到 Workstream' }).click();
   const counter = panel('计数');
   const pinned = counter.frameLocator('iframe');
   await pinned.getByText('次数 1').waitFor();
-  await add(pinned);
+  await add(counter, pinned);
   await pinned.getByText('次数 2').waitFor();
   await inline.getByText('次数 2').waitFor();
   assert.deepEqual(await page.evaluate(async () => {
