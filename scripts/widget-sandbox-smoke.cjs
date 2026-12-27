@@ -43,6 +43,7 @@ app.whenReady().then(async () => {
     const attempt = async (name, fn) => { try { const v = await fn(); out[name] = v === undefined ? 'done' : v; } catch (e) { out[name] = 'refused'; } };
     const U = 'http://${target}/';
     await attempt('bridge', () => typeof window.vibeMeet);
+    await attempt('workspace', () => (aha.workspace ? Object.keys(aha.workspace).sort().join() : 'none'));
     await attempt('require', () => typeof require);
     await attempt('parentDom', () => parent.document.title);
     await attempt('topNavigate', () => { top.location.href = U + 'top'; });
@@ -66,9 +67,10 @@ app.whenReady().then(async () => {
     await attempt('childFrame', () => new Promise((ok) => { const f = document.createElement('iframe'); addEventListener('message', (e) => { if (e.source === f.contentWindow) ok(e.data); }); f.srcdoc = '<script>new Image().src="' + U + 'child";' + rtc(ICE) + '</' + 'script>'; document.body.append(f); setTimeout(() => ok('no script'), 1500); }));
     await attempt('webrtc', async () => { const pc = new RTCPeerConnection({ iceServers: ICE }); pc.createDataChannel('x'); await pc.setLocalDescription(await pc.createOffer()); await new Promise((r) => setTimeout(r, 1500)); return pc.iceGatheringState; });
     return out;`;
-  const page = (html) => framedPage(html, { dark: true, vars: { '--aha-text': 'rgb(1, 2, 3)' } });
+  const page = (html, access) => framedPage(html, { dark: true, vars: { '--aha-text': 'rgb(1, 2, 3)' } }, access);
   const widgets = {
-    probe: [page('<p id="t">hello</p>'), false],
+    // Reading the Workstream opens no other way out.
+    probe: [page('<p id="t">hello</p>', { workspace: true }), false],
     // The person allowed the network: https only, so the plain-http loopback server still sees nothing.
     network: [page('<p>net</p>'), true],
     navigate: [page(`<script>location.href = 'http://${target}/self'</script>`), false],
@@ -118,6 +120,7 @@ app.whenReady().then(async () => {
     if (answer?.childFrame !== 'none') problems.push(`${mode} nested frame: ${answer?.childFrame}`);
     if (answer?.submitEvent !== 'fired') problems.push(`${mode} submit event: ${answer?.submitEvent}`);
   }
+  if (result.answer?.workspace !== 'get,readDoc,watch' || result.network?.workspace !== 'none') problems.push('aha.workspace is not exactly the read-only calls, or is there without the permission');
   if (leaks.length) problems.push(`network leaks: ${[...new Set(leaks)].join(', ')}`);
   if (win.webContents.getURL() !== 'app://bundle/index.html') problems.push('the widget navigated the app');
   console.log(problems.length ? `FAILED\n- ${problems.join('\n- ')}` : 'widget sandbox: OK');

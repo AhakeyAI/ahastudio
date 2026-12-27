@@ -1,5 +1,6 @@
 // Golden path 6: HTML widgets in a real conversation (a stand-in Codex answers): pasted in, shown sandboxed, state
 // kept across a relaunch, sending only after the person's own click, network off, errors, enlarge, source, mention, delete.
+// Then the panels of a Workstream: from a template, pasted and pinned from the conversation, reading the Workstream, relaunched.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -188,6 +189,174 @@ spec('06-html-widgets', 'widgets run sandboxed in a conversation and only the pe
   await again.getByRole('menuitem', { name: '删除组件' }).click();
   await restored.getByRole('group', { name: '删除组件' }).getByRole('button', { name: '删除', exact: true }).click();
   await again.getByText('组件「方案对比」已删除').waitFor();
+  await quitApp(second);
+  await leakCheck(ctx);
+});
+
+const DOCS = `<!doctype html><meta charset="utf-8">
+<p id="docs">没有读取权限</p><p id="body"></p><p id="escape"></p>
+<script>
+aha.workspace?.watch(({ docs }) => { document.querySelector('#docs').textContent = '文档：' + docs.map((doc) => doc.path).join('、'); });
+aha.workspace?.readDoc('../../app-state.db').then(() => 'open', (error) => error.message).then((text) => { document.querySelector('#escape').textContent = '越界：' + text; });
+window.read = (path) => aha.workspace.readDoc(path).then((doc) => { document.querySelector('#body').textContent = '正文：' + doc.content; });
+</script>`;
+
+spec('06-workstream-panel', 'a Workstream keeps its panels: template, pasted, pinned, read-only access and a relaunch', async (t, ctx) => {
+  const turns = installMockCodex(ctx);
+  const prompts = () => turns().filter((one) => one.method === 'turn/start').map((one) => JSON.stringify(one.params.input));
+  const repo = join(ctx.root, 'demo-app');
+  mkdirSync(repo);
+  writeFileSync(join(repo, 'README.md'), '# demo\n');
+  await git(ctx, ['init', '-b', 'main'], repo);
+  await git(ctx, ['add', '.'], repo);
+  await git(ctx, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-m', 'init'], repo);
+  await initProfile(ctx.userData);
+  const shot = async (page, name) => {
+    if (!process.env.AHA_E2E_SHOTS) return;
+    mkdirSync(process.env.AHA_E2E_SHOTS, { recursive: true });
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: join(process.env.AHA_E2E_SHOTS, `${name}.png`) });
+  };
+
+  const first = await launchApp(ctx, { label: 'first' });
+  const page = first.page;
+  page.setDefaultTimeout(20_000);
+  await page.locator('.wl').waitFor({ state: 'visible', timeout: 30_000 });
+  const native = dialogs(first);
+  await native.nextOpenDialog({ filePaths: [repo] });
+  await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
+  await addFolderViaUi(page);
+  await page.locator('.terminal-directory-row.is-selected', { hasText: 'demo-app' }).waitFor();
+
+  await page.locator('.terminal-workspace-sidebar').getByRole('button', { name: '新建 Workstream' }).first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: /^角色：/ }).click();
+  await page.getByRole('menuitemradio', { name: '产品' }).click();
+  await dialog.getByRole('radio', { name: /功能发布/ }).click();
+  await dialog.getByRole('button', { name: '继续' }).click();
+  await dialog.getByRole('button', { name: '启动 Workstream' }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 60_000 });
+  const composer = page.getByRole('textbox', { name: '消息', exact: true });
+  await composer.waitFor({ state: 'visible', timeout: 30_000 });
+
+  // The template's panel is there, and its tab with it.
+  const right = page.locator('.workspace-right-panel');
+  if (!await right.isVisible()) await page.keyboard.press('ControlOrMeta+Shift+g');
+  await right.getByRole('tab', { name: '面板' }).click();
+  const panel = (name, root = right) => root.locator('.aha-widget.is-panel').filter({ hasText: name });
+  const checklist = panel('发布检查');
+  const list = checklist.frameLocator('iframe');
+  await list.getByText('没有未完成的任务').waitFor();
+  assert.deepEqual(await (await (await checklist.locator('iframe').elementHandle()).contentFrame()).evaluate(() => ({
+    bridge: typeof window.vibeMeet, rtc: typeof window.RTCPeerConnection, origin: self.origin, workspace: Object.keys(window.aha.workspace).sort(),
+  })), { bridge: 'undefined', rtc: 'undefined', origin: 'null', workspace: ['get', 'readDoc', 'watch'] });
+  await waitFor('the mouse reaches the panel', async () => {
+    await page.mouse.move(0, 0);
+    await list.getByText('验收标准逐条有证据').hover();
+    return list.locator('label').first().evaluate((one) => one.matches(':hover'));
+  });
+  await list.getByText('验收标准逐条有证据').click();
+  await list.getByText('1 / 5').waitFor();
+
+  // Sending from the panel asks outside the frame and reaches the Orchestrator.
+  const bar = checklist.getByRole('group', { name: '组件请求发送' });
+  await list.getByRole('button', { name: '把未完成项发给协调者' }).click();
+  await bar.getByText('以你的消息发给协调者？').waitFor();
+  assert.equal(prompts().length, 0, 'nothing goes out before the person agrees');
+  await shot(page, '10-panel-send');
+  await bar.getByRole('button', { name: '发送' }).click();
+  await waitFor('the Orchestrator got the value', () => prompts().some((text) => /\[组件「发布检查」第 1 版发来\]/.test(text) && text.includes('写清回退方法')));
+  await page.getByText(/模拟输出 1/).first().waitFor({ timeout: 30_000 });
+
+  // Pasted by the person: reads nothing until they let it.
+  await right.getByRole('button', { name: '新建' }).click();
+  await dialog.getByLabel('名称').fill('文档清单');
+  await dialog.locator('textarea').fill(DOCS);
+  assert.equal(await dialog.getByRole('checkbox').isChecked(), false);
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  const docs = panel('文档清单');
+  const docsFrame = docs.frameLocator('iframe');
+  await docsFrame.getByText('没有读取权限').waitFor();
+  await docs.getByRole('button', { name: '组件操作' }).click();
+  await page.getByRole('menuitem', { name: '允许读取工作区' }).click();
+  await docsFrame.getByText('setup-notes/playbook.md').waitFor();
+  await docsFrame.getByText('越界：aha.workspace.readDoc: only a relative path inside the Shared Space can be read').waitFor();
+  await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    await window.vibeMeet.workstream.writeDoc({ workstreamId: snapshot.activeWorkstreamId, path: 'plan.md', text: '先灰度' });
+  });
+  await docsFrame.getByText('plan.md').waitFor();
+  await (await (await docs.locator('iframe').elementHandle()).contentFrame()).evaluate(() => window.read('plan.md'));
+  await docsFrame.getByText('正文：先灰度').waitFor();
+
+  // One of the conversation's own widgets becomes a panel, with the state it has; both windows then share it.
+  await composer.click();
+  await composer.fill('/widget');
+  await page.keyboard.press('Enter');
+  await dialog.getByRole('button', { name: '粘贴 HTML 新建' }).click();
+  await dialog.getByLabel('名称').fill('计数');
+  await dialog.locator('textarea').fill(HTML);
+  await dialog.getByRole('button', { name: '创建', exact: true }).click();
+  await dialog.locator('iframe').waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  const card = page.locator('.asv-scroll .aha-widget').filter({ hasText: '计数' });
+  const inline = card.frameLocator('iframe');
+  const add = async (frame) => {
+    const button = frame.getByRole('button', { name: '加一' });
+    await waitFor('the mouse reaches the widget', async () => {
+      await page.mouse.move(0, 0);
+      await button.hover();
+      return button.evaluate((one) => one.matches(':hover'));
+    });
+    await button.click();
+  };
+  await inline.getByText('次数 0').waitFor();
+  await add(inline);
+  await inline.getByText('次数 1').waitFor();
+  await card.getByRole('button', { name: '固定到 Workstream' }).click();
+  const counter = panel('计数');
+  const pinned = counter.frameLocator('iframe');
+  await pinned.getByText('次数 1').waitFor();
+  await add(pinned);
+  await pinned.getByText('次数 2').waitFor();
+  await inline.getByText('次数 2').waitFor();
+  assert.deepEqual(await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    const { value } = await window.vibeMeet.widgets.list({ workstreamId: snapshot.activeWorkstreamId });
+    return value.map((one) => [one.name, one.pinned, one.workspaceRead, one.network]);
+  }), [['发布检查', true, true, false], ['文档清单', true, true, false], ['计数', true, false, false]]);
+  await shot(page, '11-panel');
+  await quitApp(first);
+
+  const second = await launchApp(ctx, { label: 'second' });
+  const again = second.page;
+  again.setDefaultTimeout(20_000);
+  const restored = again.locator('.workspace-right-panel');
+  await restored.getByRole('tab', { name: '面板' }).click({ timeout: 45_000 });
+  await panel('发布检查', restored).frameLocator('iframe').getByText('1 / 5').waitFor();
+  await panel('文档清单', restored).frameLocator('iframe').getByText('plan.md').waitFor();
+  await panel('计数', restored).frameLocator('iframe').getByText('次数 2').waitFor();
+  await again.emulateMedia({ colorScheme: 'dark' });
+  await waitFor('the panel follows the theme', () => panel('发布检查', restored).frameLocator('iframe').locator('html[data-theme=dark]').count());
+  await shot(again, '12-panel-dark');
+
+  // Folding unloads it; unpinning only takes it out of the open ones; deleting is the person's second click.
+  await restored.getByRole('button', { name: '收起「发布检查」' }).click();
+  await panel('发布检查', restored).locator('iframe').waitFor({ state: 'detached' });
+  await panel('计数', restored).getByRole('button', { name: '取消固定' }).click();
+  await panel('计数', restored).waitFor({ state: 'detached' });
+  await restored.getByRole('button', { name: '未固定 1 个' }).click();
+  await panel('计数', restored).getByRole('button', { name: '固定到 Workstream' }).click();
+  await panel('计数', restored).frameLocator('iframe').getByText('次数 2').waitFor();
+  await panel('文档清单', restored).getByRole('button', { name: '组件操作' }).click();
+  await again.getByRole('menuitem', { name: '不再允许读取工作区' }).click();
+  await panel('文档清单', restored).frameLocator('iframe').getByText('没有读取权限').waitFor();
+  await panel('文档清单', restored).getByRole('button', { name: '组件操作' }).click();
+  await again.getByRole('menuitem', { name: '删除组件' }).click();
+  await panel('文档清单', restored).getByRole('group', { name: '删除组件' }).getByRole('button', { name: '删除', exact: true }).click();
+  await panel('文档清单', restored).waitFor({ state: 'detached' });
   await quitApp(second);
   await leakCheck(ctx);
 });

@@ -1,6 +1,6 @@
 // NewWorkstreamModal — starts a Workstream in two steps: pick a template for the person's role, then
 // name it and choose where it runs, its models and its autonomy. The template's playbook becomes a
-// shared document the Orchestrator and its agents start with.
+// shared document the Orchestrator and its agents start with, and its panels are pinned in the Workstream.
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
@@ -25,6 +25,7 @@ import { localToolsStore } from '../../lib/local-tools-store';
 import { repoConflicts, uniqueFolders, type NewWorkstreamRequest } from '../../lib/new-conversation-model';
 import { initialModelSetup, modelSetupChanges, type WorkstreamModelSetup } from '../../lib/new-workstream-setup';
 import { folderName } from '../../lib/session-title';
+import { widgetsApi } from '../../lib/widget-client';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
@@ -198,7 +199,7 @@ function NewWorkstreamBody({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A failed start continues where it stopped, so a retry never creates a second Workstream.
-  const progress = useRef<{ workstream: Workstream | null; playbook: boolean; running: boolean }>({ workstream: null, playbook: false, running: false });
+  const progress = useRef<{ workstream: Workstream | null; playbook: boolean; widgets: number; running: boolean }>({ workstream: null, playbook: false, widgets: 0, running: false });
   const [created, setCreated] = useState<string | null>(null);
 
   const blocker = !snapshot
@@ -261,6 +262,13 @@ function NewWorkstreamBody({
         const res = await transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook });
         if (!res.ok) return setError(`模板规则没有保存：${res.error}`);
         run.playbook = true;
+      }
+      for (const widget of (template.initialWidgets ?? []).slice(run.widgets)) {
+        const res = await widgetsApi()?.create({ workstreamId: workstream.id, name: widget.name, html: widget.html, workspaceRead: widget.workspaceRead === true });
+        // Widgets are switched off in the settings (or absent): the Workstream starts without its panels.
+        if (!res || (!res.ok && res.detail === 'off')) break;
+        if (!res.ok) return setError(`初始面板没有保存：${res.error}`);
+        run.widgets += 1;
       }
       const activeError = await workstreamClient.setActive(workstream.id);
       if (activeError) return setError(activeError);

@@ -49,7 +49,7 @@ import {
 } from './ComposerBanners';
 import { ComposerCatalogPanel } from './ComposerCatalogPanel';
 import { ComposerCommandMenu, type ComposerSuggestion } from './ComposerCommandMenu';
-import { useWidgets } from '../../lib/widget-client';
+import { useWidgets, useWorkstreamWidgets } from '../../lib/widget-client';
 import { widgetMention } from '../../lib/widget-bridge';
 import { ComposerContextMenu } from './ComposerContextMenu';
 import { ComposerModelPicker } from './ComposerModelPicker';
@@ -359,6 +359,8 @@ export interface ComposerSlashControl {
   onOpenHistory: () => void;
   /** Set where the conversation can hold widgets (`/widget`). */
   onOpenWidgets?: () => void;
+  /** The Workstream this conversation orchestrates: its panels can be mentioned too. */
+  orchestratorOf?: string | null;
   onRename: (title: string) => Promise<boolean>;
   /** Starts a Swarm 2.0 team from this conversation; omitted hides `/swarm` and `/teamwork`. */
   onSwarmCommand?: (mode: 'swarm' | 'teamwork', objective: string) => Promise<boolean>;
@@ -652,7 +654,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
     return () => clearTimeout(timer);
   }, [toolbar?.sessionId, trigger?.kind, trigger?.query, brainDraft]);
 
-  const widgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
+  const ownWidgets = useWidgets(slash?.onOpenWidgets && toolbar ? toolbar.sessionId : null);
+  const keptWidgets = useWorkstreamWidgets(slash?.onOpenWidgets ? slash.orchestratorOf ?? null : null);
+  const widgets = useMemo(() => [...new Map([...ownWidgets, ...(keptWidgets ?? [])].map((one) => [one.id, one])).values()], [ownWidgets, keptWidgets]);
   const suggestions = useMemo<ComposerSuggestion[]>(() => {
     if (!trigger || brainArguments) return [];
     if (trigger.kind === 'slash') {

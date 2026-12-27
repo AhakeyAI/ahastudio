@@ -690,7 +690,7 @@ export function AgentSessionView({
       onRefreshUsageLimits: refreshUsageLimits,
       onCloseUsageLimits: closeUsageLimits,
       onOpenHistory: openHistory,
-      ...(window.vibeMeet?.widgets ? { onOpenWidgets: openWidgets } : {}),
+      ...(window.vibeMeet?.widgets ? { onOpenWidgets: openWidgets, orchestratorOf } : {}),
       onRename: rename,
       ...(canSwarm ? { onSwarmCommand: runSwarmCommand } : {}),
       onGoalCommand: runGoalCommand,
@@ -698,7 +698,7 @@ export function AgentSessionView({
       onDismissFeedback: dismissFeedback,
     };
   }, [
-    direct, sessionId, info, caps, canHistory, title, hasThreadTurns, freshSessionArmed, goalBusy,
+    direct, sessionId, info, orchestratorOf, caps, canHistory, title, hasThreadTurns, freshSessionArmed, goalBusy,
     usageLimitsOpen, usageLimitsRefreshing, feedbackState, armFreshSession, disarmFreshSession,
     openUsageLimits, refreshUsageLimits, closeUsageLimits, openHistory, openWidgets, rename,
     canSwarm, runSwarmCommand, runGoalCommand, runFeedbackCommand, dismissFeedback,

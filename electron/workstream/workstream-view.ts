@@ -106,7 +106,7 @@ export function summarizeWorkstream(service: WorkstreamService, workstreamId: st
  * revision moved (any doc / comment write, delete, observed edit or recovery invalidates at once).
  * A read that overlapped a change is returned but not cached.
  */
-async function docsAndComments(service: WorkstreamService, workstreamId: string): Promise<{ docs: SharedSpaceDocument[]; docComments: SharedDocComment[] }> {
+export async function docsAndComments(service: WorkstreamService, workstreamId: string): Promise<{ docs: SharedSpaceDocument[]; docComments: SharedDocComment[] }> {
   const space = service.space;
   const revisionOf = typeof space.changeRevision === 'function' ? (id: string) => space.changeRevision!(id) : null;
   const cache = viewCache(service).docs;

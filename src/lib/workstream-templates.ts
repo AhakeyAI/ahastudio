@@ -1,8 +1,10 @@
 /**
  * Built-in Workstream templates, grouped by the person's role. A template's playbook is saved as an
  * ordinary shared document under `setup-notes/`, so the Orchestrator and every sub-agent start with
- * it and the person can edit it later.
+ * it and the person can edit it later. Its `initialWidgets` are pinned in the Workstream's 「面板」.
  */
+
+import { LAUNCH_CHECKLIST, PROGRESS_BOARD, type WorkstreamTemplateWidget } from './workstream-template-widgets';
 
 /** Every note under `setup-notes/` shares one 4 KiB budget; a playbook leaves room for the person's own. */
 export const PLAYBOOK_MAX_BYTES = 2_400;
@@ -22,6 +24,8 @@ export interface WorkstreamTemplate {
   rules: readonly string[];
   /** What must exist before a task counts as done. */
   done: readonly string[];
+  /** Panels the Workstream starts with. */
+  initialWidgets?: readonly WorkstreamTemplateWidget[];
 }
 
 export type WorkstreamCategoryId = 'general' | 'engineering' | 'security' | 'data' | 'product' | 'design';
@@ -106,6 +110,7 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
         ],
         rules: ['计划有变先更新计划文档，再改任务', '不提前做后面里程碑的内容'],
         done: ['验收标准逐条有证据', '计划文档和实际结果一致'],
+        initialWidgets: [PROGRESS_BOARD],
       },
       {
         id: 'general-research',
@@ -329,6 +334,7 @@ export const WORKSTREAM_CATEGORIES: readonly WorkstreamCategory[] = [
         ],
         rules: ['需求确认之前不写代码', '对外发布由我来做，不要自行发布'],
         done: ['验收标准逐条有证据', '发布说明和文档已更新'],
+        initialWidgets: [LAUNCH_CHECKLIST],
       },
       {
         id: 'product-research',

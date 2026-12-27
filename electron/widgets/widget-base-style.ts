@@ -4,7 +4,8 @@
 // Every rule sits in `:where()`, so it has no specificity: any selector of the author's wins, whatever its order. Two
 // things are left out on purpose. Radios and checkboxes keep their native look, since `appearance: none` would turn them
 // into boxes under a common `input { padding; border }`. SVG elements get no `fill`, since even a rule without
-// specificity beats a `fill="…"` attribute; they inherit the text colour from the body instead.
+// specificity beats a `fill="…"` attribute; they inherit the text colour from the body instead. The `hidden` rule stays
+// last: any `display` above it would otherwise show an element its author hid.
 
 const BUTTON = "button,input[type='button'],input[type='submit'],input[type='reset']";
 const FIELD = "input:not([type='radio'],[type='checkbox'],[type='range'],[type='color'],[type='file'],[type='button'],[type='submit'],[type='reset'],[type='image'],[type='hidden']),select,textarea";
@@ -106,6 +107,7 @@ const css = `
 :where(html[data-theme='dark'] .aha-segmented label:has(:checked)){background:var(--aha-border-strong)}
 
 :where(body>:last-child,body>:has(+script:last-child)){margin-bottom:0}
+:where([hidden]){display:none}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important;animation-duration:.01ms!important;animation-iteration-count:1!important}}
 `;

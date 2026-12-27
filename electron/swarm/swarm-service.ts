@@ -50,6 +50,7 @@ import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn
 import { changedFilesSince, describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import { autonomyProblem, effectiveMemberPolicy, hardBoundaryProblem, memberNetwork, memberPermission, memberTier, networkBoundaryProblem, type HardBoundaryScope } from '../agent-runtime/autonomy.js';
+import { isWidgetMessage, WIDGET_MESSAGE_REFUSAL } from '../agent-runtime/widget-message.js';
 import { swarmApprovedTools, SWARM_REQUIRED_TOOL } from './swarm-permissions.js';
 import { buildMemberPreamble, formatPostsForPrompt } from './swarm-prompts.js';
 import { swarmId, type SwarmRepository } from './swarm-store.js';
@@ -464,6 +465,7 @@ export class SwarmService {
         { reason: 'person_turn_required' },
       );
     }
+    if (isWidgetMessage(turn.prompt)) throw new OrchestrationError('operation_rejected', `${what}需要人的确认：${WIDGET_MESSAGE_REFUSAL}`, { reason: 'person_turn_required' });
     const text = turn.prompt.replace(/\s+/g, ' ').trim();
     return text.length > 120 ? `${text.slice(0, 119)}…` : text;
   }
