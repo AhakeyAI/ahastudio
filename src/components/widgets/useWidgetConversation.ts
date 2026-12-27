@@ -15,7 +15,7 @@ export interface WidgetConversation {
 }
 
 /** Where a widget's words go: its own conversation, or its Workstream's Orchestrator wherever the widget is shown. */
-export function useWidgetConversation(record: WidgetRecord): WidgetConversation {
+export function useWidgetConversation(record: Pick<WidgetRecord, 'scope' | 'workstreamId' | 'sessionId'>): WidgetConversation {
   const { sessionId, sendMessage, onNotify } = useAgentSession();
   const workstreamId = record.scope === 'workstream' ? record.workstreamId ?? null : null;
   const subscribe = useCallback((listener: () => void) => {

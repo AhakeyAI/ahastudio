@@ -29,7 +29,7 @@
 | `session`（默认，旧记录没有这个字段） | 对话里做的、`/widget` 粘贴的 | 对话关闭 |
 | `workstream` | 协调者用 `WidgetMake(scope="workstream")`；本人在卡片上点「固定到 Workstream」；在「面板」里粘贴；模板的 `initialWidgets` | 删除 Workstream，或本人删除组件 |
 
-- 右侧「面板」标签显示已固定的组件，可以收起、换版本、放大、看源码、重新加载、删除。有固定组件的 Workstream 会自动带上这个标签。
+- 右侧「面板」标签显示已固定的组件，可以收起、换版本（在「…」菜单里）、放大、看源码、重新加载、删除。有固定组件的 Workstream 会自动带上这个标签。
 - 「固定到 Workstream」保留全部版本和 `aha.state`。「取消固定」只是不再展开显示，组件仍归 Workstream，在「未固定」列表里。
 - 卡片、放大窗口和面板是同一个组件的不同窗口，`aha.state` 和 `aha.presence` 共享。
 - 面板里的 `aha.send` 和 `aha.fill` 都交给当前的协调者对话，仍要本人在组件外点「发送」。

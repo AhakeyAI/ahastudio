@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, AtSign, ClipboardPaste, LayoutDashboard, Trash2 } from 'lucide-react';
 import { composerTargets } from '../../lib/composer-targets';
-import { formatRelativeTime } from '../../lib/worker-timeline-model';
+import { formatRelativeTime } from '../../lib/workstream-ui-model';
 import { widgetMention } from '../../lib/widget-bridge';
 import { useWidget, useWidgets, widgetsApi, type WidgetOwner } from '../../lib/widget-client';
 import type { WidgetRecord } from '../../types';
@@ -117,7 +117,7 @@ function WidgetList({ sessionId, onOpen, onNew, onClose }: { sessionId: string; 
           ))}
         </ul>
       )}
-      <div className="aha-widget-bar-actions"><Button variant="secondary" onClick={onNew}><ClipboardPaste size={14} aria-hidden="true" />粘贴 HTML 新建</Button></div>
+      <div className="aha-widget-actions-row"><Button variant="secondary" onClick={onNew}><ClipboardPaste size={14} aria-hidden="true" />粘贴 HTML 新建</Button></div>
     </>
   );
 }
@@ -144,8 +144,8 @@ function NewWidget({ owner, backLabel, onBack, onMade }: { owner: WidgetOwner; b
     <form className="aha-widget-new" onSubmit={(event) => { event.preventDefault(); void create(); }}>
       <DialogTitle>粘贴 HTML 新建</DialogTitle>
       <DialogDescription>{inPanel ? '会固定在这个 Workstream 的「面板」里，协调者能看到和修改它。' : '会放进对话里最近的一轮，助手能看到和修改它。'}默认不能联网，外链的脚本和图片不会加载。</DialogDescription>
-      <label>名称<Input value={name} maxLength={80} autoFocus onChange={(event) => setName(event.target.value)} /></label>
-      <label>HTML<textarea className="aha-ui-input scrollbar-editor" spellCheck={false} value={html} onChange={(event) => setHtml(event.target.value)} /></label>
+      <label>名称<Input value={name} maxLength={80} autoFocus placeholder="例如：缓存方案对比" onChange={(event) => setName(event.target.value)} /></label>
+      <label>HTML<textarea className="aha-ui-input scrollbar-editor" spellCheck={false} placeholder="<!doctype html>…" value={html} onChange={(event) => setHtml(event.target.value)} /></label>
       {inPanel && (
         <label className="aha-widget-check">
           <input type="checkbox" checked={workspaceRead} onChange={(event) => setWorkspaceRead(event.target.checked)} />
@@ -153,7 +153,7 @@ function NewWidget({ owner, backLabel, onBack, onMade }: { owner: WidgetOwner; b
         </label>
       )}
       {error && <div className="aha-widget-note" role="alert">{error}</div>}
-      <div className="aha-widget-bar-actions">
+      <div className="aha-widget-actions-row">
         <Button variant="secondary" onClick={onBack}>{backLabel}</Button>
         <Button type="submit" disabled={busy || !name.trim() || !html.trim()}>创建</Button>
       </div>

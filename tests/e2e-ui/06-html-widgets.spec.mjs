@@ -354,6 +354,18 @@ spec('06-workstream-panel', 'a Workstream keeps its panels: template, pasted, pi
   await again.getByRole('menuitem', { name: '删除组件' }).click();
   await panel('文档清单', restored).getByRole('group', { name: '删除组件' }).getByRole('button', { name: '删除', exact: true }).click();
   await panel('文档清单', restored).waitFor({ state: 'detached' });
+
+  // With the last one gone, an idea goes into the Orchestrator's message box and nothing is sent.
+  for (const name of ['发布检查', '计数']) {
+    await panel(name, restored).getByRole('button', { name: '组件操作' }).click();
+    await again.getByRole('menuitem', { name: '删除组件' }).click();
+    await panel(name, restored).getByRole('group', { name: '删除组件' }).getByRole('button', { name: '删除', exact: true }).click();
+    await panel(name, restored).waitFor({ state: 'detached' });
+  }
+  const sent = prompts().length;
+  await restored.getByRole('button', { name: /^验收清单/ }).click();
+  await again.getByRole('textbox', { name: '消息', exact: true }).filter({ hasText: '可以勾选的清单' }).waitFor();
+  assert.equal(prompts().length, sent, 'the person still sends it');
   await quitApp(second);
   await leakCheck(ctx);
 });

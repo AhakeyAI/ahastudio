@@ -69,7 +69,7 @@ const css = `
 :where(.aha-stack){display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 :where(.aha-row){display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 :where(.aha-grid){display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--min,180px)),1fr));gap:10px}
-:where(.aha-stack,.aha-row,.aha-grid,.aha-card,.aha-options label)>:where(h1,h2,h3,h4,p,ul,ol,dl,pre,figure,fieldset):where(:last-child,.aha-stack>*,.aha-row>*,.aha-grid>*){margin-bottom:0}
+:where(.aha-stack,.aha-row,.aha-grid,.aha-card,.aha-options label)>:where(h1,h2,h3,h4,p,ul,ol,dl,pre,figure,fieldset,form):where(:last-child,.aha-stack>*,.aha-row>*,.aha-grid>*){margin-bottom:0}
 :where(.aha-card){min-width:0;padding:14px;border:1px solid var(--aha-border);border-radius:10px}
 :where(.aha-table){overflow:auto;border:1px solid var(--aha-border);border-radius:10px}
 :where(.aha-table thead){background:var(--aha-surface-2)}
@@ -96,6 +96,7 @@ const css = `
 :where(.aha-options input){margin-top:4px}
 :where(.aha-options input[type='radio']){appearance:none;border:1.5px solid var(--aha-border-strong);border-radius:50%;outline:0;transition:border-width .1s,border-color .1s}
 :where(.aha-options input[type='radio']:checked){border:4.5px solid var(--aha-accent)}
+:where(.aha-options b){font-weight:500}
 :where(.aha-options small){display:block}
 
 :where(.aha-segmented){display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--aha-hover)}
