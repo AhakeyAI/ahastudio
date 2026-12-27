@@ -442,6 +442,17 @@ test('Project Brain stays headless and cannot import either orchestration platfo
   assert.equal(violations.filter(v => v.includes('Project Brain module')).length, targets.length);
 });
 
+test('widgets reach a Workstream only through the port main.ts fills', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-widget-boundary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'electron', 'widgets');
+  mkdirSync(dir, { recursive: true });
+  const targets = ['electron', '../ipc/widgets', '../swarm/swarm-store', '../workstream/workstream-types', '../../src/types'];
+  writeFileSync(join(dir, 'probe.ts'), [...targets, './widget-workspace', '../agent-runtime/control-plane'].map(p => "import '" + p + "';").join('\n'));
+  const { violations } = checkArchitecture({ repoRoot: root, trackedFiles: [] });
+  assert.equal(violations.filter(v => v.includes('Widget module')).length, targets.length);
+});
+
 test('P6: retired JSON stores and importers cannot come back by file, import or name', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-retired-stores-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

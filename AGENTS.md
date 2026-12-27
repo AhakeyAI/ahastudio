@@ -270,7 +270,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `WidgetEdit` / `WidgetRead` / `WidgetState` / `WidgetRun` on all three planes; never for sub-agents or Swarm members). IPC `widgets:*` in
   `electron/ipc/widgets.ts`. A widget is untrusted: `aha.send` and network access need the person's click outside the iframe, the
   preload bridge is exposed only in the main frame, and in subframes `preload.cjs` only removes WebRTC. Switch `htmlWidgetsEnabled` (default on), independent
-  of memory. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
+  of memory. `scope: 'workstream'` records (optional record fields, no schema change) outlive their conversation, are pinned in the right panel's 「面板」
+  (`WorkstreamWidgetsTab`), are reached only by that Workstream's Orchestrator and go with `workstream:deleted`; pinning, network, `workspaceRead` and
+  deleting are person-only IPC. `aha.workspace` is read-only: port in `widget-workspace.ts`, filled by `electron/widget-workspace-host.ts` (fields picked by
+  name, paths and credentials masked); `electron/widgets/` never imports `electron/workstream/` (`check:arch`). A message sent from a widget never counts as
+  a chat confirmation (`agent-runtime/widget-message.ts`). Template panels: `src/lib/workstream-template-widgets.ts`. Renderer: `src/components/widgets/`, `src/lib/widget-{bridge,client}.ts`, `/widget`. Tests: `tests/html-widgets.test.mjs`,
   `tests/e2e-ui/06-html-widgets.spec.mjs`; after touching the frame, CSP or preload run `node scripts/widget-sandbox-smoke.cjs`; real CLI:
   `scripts/widget-acceptance.mjs` (uses quota).
 - `src/components/diff/UnifiedDiffView.tsx` is the only diff renderer (right-panel `PanelPreview`,

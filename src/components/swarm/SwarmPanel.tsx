@@ -20,6 +20,7 @@ import type {
 } from '../../types';
 import { WorkstreamHistory } from '../workstream/WorkstreamHistory';
 import { WorkstreamDocsTab } from '../workstream/WorkstreamDocsTab';
+import { WorkstreamWidgetsTab } from '../widgets/WorkstreamWidgetsTab';
 import { WorkstreamSettingsTab } from '../workstream/WorkstreamSettingsTab';
 import { WorkstreamAttentionList } from '../workstream/WorkstreamAttentionList';
 import { docRefTarget } from '../../lib/workstream-ui-model';
@@ -40,7 +41,7 @@ import {
 } from '../ui';
 import './swarm-panel.css';
 
-export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
+export type SwarmPanelTab = 'overview' | 'board' | 'members' | 'docs' | 'widgets' | 'graph' | 'settings';
 
 export interface WorkstreamPanelRequest {
   workstreamId?: string | null;
@@ -615,6 +616,14 @@ function WorkstreamFusedPanel({
             onNotify={onNotify}
           />
         )}
+        {tab === 'widgets' && (
+          <WorkstreamWidgetsTab
+            key={activeWorkstream.id}
+            workstreamId={activeWorkstream.id}
+            locked={readOnly || activeWorkstream.status === 'archived'}
+            onNotify={onNotify}
+          />
+        )}
         {tab === 'graph' && (
           <SwarmGraph
             key={activeWorkstream.id}
@@ -655,7 +664,7 @@ function ConversationSwarmPanel({
   const swarms = useSyncExternalStore(swarmClient.subscribeList, swarmClient.getSwarms);
   const loaded = useSyncExternalStore(swarmClient.subscribeList, () => swarmClient.getSnapshot().loaded);
   const [chosen, setChosen] = useState<string | null>(null);
-  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'settings'>>('overview');
+  const [tab, setTab] = useState<Exclude<SwarmPanelTab, 'docs' | 'widgets' | 'settings'>>('overview');
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   useEffect(() => setChosen(null), [requestedSwarmId, activeSessionId]);
   const current = pickSwarm(swarms, { requested: chosen ?? requestedSwarmId, ...(activeSessionId ? { sessionId: activeSessionId } : {}), ...(cwd ? { cwd } : {}) });
@@ -693,7 +702,7 @@ function ConversationSwarmPanel({
   const team = teamMembers(detail.members);
   const activeCount = team.filter((m) => m.state !== 'killed').length;
   const openMember = (memberId: string) => onOpenMember(detail.session.id, memberId);
-  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs' | 'settings'>; label: string; count?: number }> = [
+  const tabs: Array<{ id: Exclude<SwarmPanelTab, 'docs' | 'widgets' | 'settings'>; label: string; count?: number }> = [
     { id: 'overview', label: '总览' },
     { id: 'board', label: '看板', count: detail.posts.length },
     { id: 'members', label: '成员', count: activeCount },

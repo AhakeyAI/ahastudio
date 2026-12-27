@@ -7,7 +7,7 @@ import { subscribeDocumentActivity } from '../../lib/document-activity';
 import { StateFlight, WIDGET_CHANNEL, widgetMessage } from '../../lib/widget-bridge';
 import { widgetRecords, widgetsApi, widgetTheme } from '../../lib/widget-client';
 import { useStableCallback } from '../../hooks/useStableValue';
-import type { WidgetStateSnapshot, WidgetWindow } from '../../types';
+import type { WidgetPlace, WidgetStateSnapshot, WidgetWindow } from '../../types';
 
 const ERRORS_PER_LOAD = 20;
 const UPDATE_MS = 250;
@@ -21,13 +21,15 @@ export interface WidgetAsk {
 
 interface Opened { frame: string; url: string; state: WidgetStateSnapshot; windows: WidgetWindow[] }
 
-export function WidgetFrame({ id, name, version, network, place, height, onHeight, onAsk, onTouched }: {
+export function WidgetFrame({ id, name, version, network, workspaceRead, place, height, onHeight, onAsk, onTouched }: {
   id: string;
   name: string;
   version: number;
   /** Fixed when the frame loads, so a change loads it again. */
   network: boolean;
-  place: 'inline' | 'dialog';
+  /** Fixed when the frame loads, like `network`: whether the page gets `aha.workspace`. */
+  workspaceRead: boolean;
+  place: WidgetPlace;
   /** Pixels; undefined lets CSS size it. */
   height?: number;
   onHeight?: (height: number) => void;
@@ -71,7 +73,8 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       } else if (event.kind === 'windows' && event.id === id) {
         windows = event.windows;
         if (flight) sendWindows();
-      } else if (event.kind === 'run' && event.frame === frame) send({ kind: 'run', id: event.call, code: event.code });
+      } else if (event.kind === 'workspace' && event.frame === frame) send({ kind: 'workspace', value: event.value });
+      else if (event.kind === 'run' && event.frame === frame) send({ kind: 'run', id: event.call, code: event.code });
     });
 
     const onMessage = (event: MessageEvent) => {
@@ -121,6 +124,13 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
           );
           return;
         }
+        case 'workspace':
+        case 'workspace-doc':
+          void (message.kind === 'workspace' ? api.workspace({ frame: own, watch: message.watch }) : api.workspaceDoc({ frame: own, path: message.path })).then(
+            (res) => settled(message.id, res.ok ? { ok: true, value: res.value } : { ok: false, error: res.detail ?? res.error }),
+            () => settled(message.id, { ok: false, error: 'the Workstream could not be read' }),
+          );
+          return;
         case 'presence-set':
           void api.update({ frame: own, value: message.json });
           return;
@@ -164,7 +174,7 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       post.current = () => {};
       if (frame) void api.close({ frame });
     };
-  }, [id, version, network, place, heard, grown, touched]);
+  }, [id, version, network, workspaceRead, place, heard, grown, touched]);
 
   useEffect(() => post.current({ kind: 'theme', theme }), [theme]);
 

@@ -51,6 +51,7 @@ import type { GitIntegrationRecord } from '../agent-runtime/git-delivery-tools.j
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import { isCustomTaskKindId, taskModelRole, type AgentModelRole, type ResolvedAgentModel, type TaskKind } from '../agent-runtime/model-settings.js';
+import { isWidgetMessage, WIDGET_MESSAGE_REFUSAL } from '../agent-runtime/widget-message.js';
 import type { AgentControl, WorkstreamAgentModels } from './workstream-agent-models.js';
 import { WorkstreamObjectiveLoop, type ObjectiveAction, type ObjectiveInput, type ObjectiveView, type WorkstreamObjectives } from './workstream-objective.js';
 import { WorkstreamRolloverController, type RolloverSessionPort, type RolloverTarget, type WorkstreamRolloverOptions } from './workstream-rollover.js';
@@ -973,7 +974,7 @@ export class WorkstreamService {
   /**
    * Platform guard for chat confirmations (`approve_plan`, `grant`,
    * W4 connector writes): only a running turn the person's own message started strictly after the
-   * request (`sinceIso`, required) counts. System wake turns never do. Returns an excerpt for audit posts.
+   * request (`sinceIso`, required) counts. System wake turns and messages sent from a widget never do. Returns an excerpt for audit posts.
    */
   requirePersonTurnConfirmation(sessionId: string | null | undefined, sinceIso: string | null | undefined, actionLabel: string): string {
     const turn = sessionId ? this.activeTurn(sessionId) : null;
@@ -988,6 +989,7 @@ export class WorkstreamService {
         { reason: 'person_turn_required' },
       );
     }
+    if (isWidgetMessage(turn.prompt)) throw new WorkstreamError('operation_rejected', `${actionLabel}需要人的确认：${WIDGET_MESSAGE_REFUSAL}`, { reason: 'person_turn_required' });
     return excerpt(turn.prompt ?? '');
   }
 

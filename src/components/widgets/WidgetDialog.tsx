@@ -1,11 +1,12 @@
-// The conversation's widgets outside the timeline: the list with 粘贴 HTML 新建 (`/widget`), and one widget enlarged.
+// Widgets outside the timeline and the panel: a conversation's list with 粘贴 HTML 新建 (`/widget`), the same form for a
+// Workstream's panel, and one widget enlarged.
 
 import { useEffect, useState } from 'react';
 import { ArrowLeft, AtSign, ClipboardPaste, LayoutDashboard, Trash2 } from 'lucide-react';
 import { composerTargets } from '../../lib/composer-targets';
 import { formatRelativeTime } from '../../lib/worker-timeline-model';
 import { widgetMention } from '../../lib/widget-bridge';
-import { useWidget, useWidgets, widgetsApi } from '../../lib/widget-client';
+import { useWidget, useWidgets, widgetsApi, type WidgetOwner } from '../../lib/widget-client';
 import type { WidgetRecord } from '../../types';
 import { CodeBlock } from '../agent-session/SessionCode';
 import { useAgentSession } from '../agent-session/session-context';
@@ -15,16 +16,21 @@ import './widgets.css';
 
 interface Shown { id: string; version?: number; tab: 'view' | 'source' }
 
-export function WidgetDialog({ sessionId, start, onClose }: { sessionId: string; start?: Shown; onClose: () => void }) {
-  const [shown, setShown] = useState<Shown | null>(start ?? null);
+export type WidgetDialogStart = { start: Shown } | { sessionId: string } | { workstreamId: string };
+
+export function WidgetDialog({ onClose, ...from }: WidgetDialogStart & { onClose: () => void }) {
+  const start = 'start' in from ? from.start : null;
+  const [shown, setShown] = useState<Shown | null>(start);
   const [creating, setCreating] = useState(false);
   const back = start ? undefined : () => { setShown(null); setCreating(false); };
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent size="lg" className={shown ? 'aha-widget-dialog' : undefined} aria-describedby={undefined}>
         {shown ? <OneWidget key={shown.id} shown={shown} {...(back ? { onBack: back } : {})} onClose={onClose} />
-          : creating ? <NewWidget sessionId={sessionId} onBack={() => setCreating(false)} onMade={(record) => setShown({ id: record.id, tab: 'view' })} />
-            : <WidgetList sessionId={sessionId} onOpen={(id) => setShown({ id, tab: 'view' })} onNew={() => setCreating(true)} onClose={onClose} />}
+          : 'workstreamId' in from ? <NewWidget owner={{ workstreamId: from.workstreamId }} backLabel="取消" onBack={onClose} onMade={onClose} />
+            : 'sessionId' in from && (creating
+              ? <NewWidget owner={{ sessionId: from.sessionId }} backLabel="返回" onBack={() => setCreating(false)} onMade={(record) => setShown({ id: record.id, tab: 'view' })} />
+              : <WidgetList sessionId={from.sessionId} onOpen={(id) => setShown({ id, tab: 'view' })} onNew={() => setCreating(true)} onClose={onClose} />)}
       </DialogContent>
     </Dialog>
   );
@@ -116,16 +122,18 @@ function WidgetList({ sessionId, onOpen, onNew, onClose }: { sessionId: string; 
   );
 }
 
-function NewWidget({ sessionId, onBack, onMade }: { sessionId: string; onBack: () => void; onMade: (record: WidgetRecord) => void }) {
+function NewWidget({ owner, backLabel, onBack, onMade }: { owner: WidgetOwner; backLabel: string; onBack: () => void; onMade: (record: WidgetRecord) => void }) {
   const [name, setName] = useState('');
   const [html, setHtml] = useState('');
+  const [workspaceRead, setWorkspaceRead] = useState(false);
+  const inPanel = 'workstreamId' in owner;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const create = async () => {
     setBusy(true);
     setError(null);
     try {
-      const res = await widgetsApi()?.create({ sessionId, name: name.trim(), html });
+      const res = await widgetsApi()?.create({ ...owner, name: name.trim(), html, ...(inPanel ? { workspaceRead } : {}) });
       if (res?.ok) onMade(res.value);
       else setError(res?.error ?? '当前环境不支持组件');
     } finally {
@@ -135,12 +143,18 @@ function NewWidget({ sessionId, onBack, onMade }: { sessionId: string; onBack: (
   return (
     <form className="aha-widget-new" onSubmit={(event) => { event.preventDefault(); void create(); }}>
       <DialogTitle>粘贴 HTML 新建</DialogTitle>
-      <DialogDescription>会放进对话里最近的一轮，助手能看到和修改它。默认不能联网，外链的脚本和图片不会加载。</DialogDescription>
+      <DialogDescription>{inPanel ? '会固定在这个 Workstream 的「面板」里，协调者能看到和修改它。' : '会放进对话里最近的一轮，助手能看到和修改它。'}默认不能联网，外链的脚本和图片不会加载。</DialogDescription>
       <label>名称<Input value={name} maxLength={80} autoFocus onChange={(event) => setName(event.target.value)} /></label>
       <label>HTML<textarea className="aha-ui-input scrollbar-editor" spellCheck={false} value={html} onChange={(event) => setHtml(event.target.value)} /></label>
+      {inPanel && (
+        <label className="aha-widget-check">
+          <input type="checkbox" checked={workspaceRead} onChange={(event) => setWorkspaceRead(event.target.checked)} />
+          允许它读取这个 Workstream 的任务、代理和共享文档（只读）
+        </label>
+      )}
       {error && <div className="aha-widget-note" role="alert">{error}</div>}
       <div className="aha-widget-bar-actions">
-        <Button variant="secondary" onClick={onBack}>返回</Button>
+        <Button variant="secondary" onClick={onBack}>{backLabel}</Button>
         <Button type="submit" disabled={busy || !name.trim() || !html.trim()}>创建</Button>
       </div>
     </form>

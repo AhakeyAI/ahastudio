@@ -17,6 +17,18 @@
 .aha-widget-flag.is-error { background: var(--status-danger-soft); color: var(--status-danger-ink); cursor: pointer; transition: background-color var(--dur-fast) var(--ease-standard); }
 .aha-widget-flag.is-error:hover { background: color-mix(in srgb, var(--status-danger) 20%, var(--bg-surface)); }
 
+/* The Workstream's panel: narrower than the timeline, several below each other. */
+.aha-widgets-tab { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.aha-widgets-tab-head { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget.is-panel { flex-shrink: 0; }
+.aha-widget.is-panel .aha-widget-head { flex-wrap: wrap; gap: 4px; padding: 4px 6px 4px 8px; }
+.aha-widget.is-panel .aha-widget-flag { padding: 4px; }
+.aha-widget.is-panel .aha-widget-flag.is-error { padding: 2px 8px; }
+.aha-widget-fold { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; padding: 4px 4px 4px 2px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink-muted); font: inherit; text-align: left; cursor: pointer; }
+.aha-widget-fold > svg { flex-shrink: 0; }
+.aha-widget-fold:hover .aha-widget-name { color: var(--ink-primary); }
+.aha-widgets-loose { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+
 .aha-widget-stage { display: flex; flex-direction: column; min-width: 0; }
 .aha-widget-frame { display: block; width: 100%; border: 0; background: transparent; }
 iframe.aha-widget-frame { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard) backwards; }
@@ -80,9 +92,11 @@ iframe.aha-widget-frame { animation: aha-ui-fade-in var(--dur-panel) var(--ease-
 .aha-widget-row .aha-widget-name { flex: 1; }
 .aha-widget-new { display: flex; flex-direction: column; gap: 12px; }
 .aha-widget-new label { display: flex; flex-direction: column; gap: 6px; color: var(--ink-muted); font-size: var(--fs-meta); }
+.aha-widget-new label.aha-widget-check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink-primary); font-size: var(--fs-dense); }
+.aha-widget-check input { margin: 0; accent-color: var(--accent); }
 .aha-widget-new textarea { height: 220px; padding: 8px 10px; resize: vertical; font: var(--fs-meta)/1.6 var(--font-mono); }
 
-.aha-widget-link:focus-visible, .aha-widget-flag:focus-visible, .aha-widget-line.is-button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.aha-widget-link:focus-visible, .aha-widget-flag:focus-visible, .aha-widget-line.is-button:focus-visible, .aha-widget-fold:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .aha-widget-row:focus-visible, .aha-widget-ask > :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 @media (prefers-reduced-motion: reduce) {
   .aha-widget-bar, .aha-widget-ask, iframe.aha-widget-frame { animation: none; }

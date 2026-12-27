@@ -325,6 +325,18 @@ test('Workstream templates: every role offers five, playbooks are complete and f
   }
 });
 
+test('templates with panels: whole widget documents in the app\'s own look, without network or fixed colours', () => {
+  const widgets = templates.WORKSTREAM_CATEGORIES.flatMap((one) => one.templates).flatMap((one) => one.initialWidgets ?? []);
+  assert.deepEqual(widgets.map((one) => one.name), ['项目进度', '发布检查']);
+  for (const { name, html, workspaceRead } of widgets) {
+    assert.equal(workspaceRead, true, name);
+    assert.match(html, /^<!doctype html>/);
+    assert.match(html, /aha\.workspace\?\./, `${name} copes without the access`);
+    assert.doesNotMatch(html, /#[0-9a-f]{3,8}\b(?=[;"'\s}])|rgba?\(|hsla?\(|https?:|innerHTML|100vh/i, name);
+    for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) assert.doesNotThrow(() => new Function('aha', script), name);
+  }
+});
+
 test('Workstream templates: answers and the skill go into the playbook; only the pilots ask', () => {
   const all = templates.WORKSTREAM_CATEGORIES.flatMap((category) => category.templates);
   const pilots = all.filter((item) => item.questions);

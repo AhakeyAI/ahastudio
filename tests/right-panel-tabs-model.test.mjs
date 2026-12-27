@@ -47,6 +47,7 @@ test('views <-> tools round-trip and keep the existing tab / sub-tab contracts',
   assert.equal(m.toolForView('swarm', 'settings'), 'settings');
   assert.equal(m.toolForView('swarm', 'board'), 'board');
   assert.equal(m.toolForView('swarm', 'docs'), 'docs');
+  assert.equal(m.toolForView('swarm', 'widgets'), 'widgets');
   assert.equal(m.toolForView('changes', 'overview'), 'changes');
   assert.equal(m.toolForView('files', 'members'), 'files');
   assert.equal(m.toolForView('worktrees', 'graph'), 'worktrees');
@@ -75,7 +76,7 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
   const open = ['agents', 'tasks', 'graph', 'settings', 'docs'];
   const items = m.launcherItems(open, { gitAvailable: false });
-  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
+  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'widgets', 'memory', 'changes', 'files', 'worktrees']);
   assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);

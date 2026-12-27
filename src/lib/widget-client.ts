@@ -1,13 +1,19 @@
 // Renderer copies of widget records, the theme widgets draw with, and which widget frames stay loaded.
 
 import { useEffect, useSyncExternalStore } from 'react';
-import type { WidgetEvent, WidgetRecord, WidgetTheme } from '../types';
+import type { WidgetEvent, WidgetPlace, WidgetRecord, WidgetTheme } from '../types';
 
 export const widgetsApi = () => (typeof window === 'undefined' ? undefined : window.vibeMeet?.widgets);
 
 type Listener = () => void;
 
-/** Records by id (`null`: deleted), fed by the host's events; a conversation's list is asked for once. */
+/** Whose widgets a list holds: those made in a conversation, or those a Workstream keeps. */
+export type WidgetOwner = { sessionId: string } | { workstreamId: string };
+const ownerKey = (owner: WidgetOwner) => ('workstreamId' in owner ? `workstream:${owner.workstreamId}` : `session:${owner.sessionId}`);
+const ownedBy = (key: string, record: WidgetRecord) =>
+  key === `session:${record.sessionId}` || (record.scope === 'workstream' && key === `workstream:${record.workstreamId}`);
+
+/** Records by id (`null`: deleted), fed by the host's events; an owner's list is asked for once. */
 class WidgetRecords {
   private readonly records = new Map<string, WidgetRecord | null>();
   private readonly lists = new Map<string, WidgetRecord[]>();
@@ -29,7 +35,7 @@ class WidgetRecords {
   }
 
   record(id: string): WidgetRecord | null | undefined { return this.records.get(id); }
-  list(sessionId: string): WidgetRecord[] | undefined { return this.lists.get(sessionId); }
+  list(owner: WidgetOwner): WidgetRecord[] | undefined { return this.lists.get(ownerKey(owner)); }
 
   loadRecord(id: string): void {
     if (this.records.has(id) || this.asked.has(id)) return;
@@ -41,31 +47,31 @@ class WidgetRecords {
     }, () => { this.asked.delete(id); });
   }
 
-  loadList(sessionId: string): void {
-    const key = `list:${sessionId}`;
+  loadList(owner: WidgetOwner): void {
+    const key = ownerKey(owner);
     if (this.asked.has(key)) return;
     this.asked.add(key);
-    void widgetsApi()?.list({ sessionId }).then((res) => {
+    void widgetsApi()?.list(owner).then((res) => {
       if (!res.ok) {
         this.asked.delete(key);
         return;
       }
       for (const record of res.value) if (!this.records.has(record.id)) this.records.set(record.id, record);
-      this.relist(sessionId);
+      this.relist(key);
       this.emit();
     }, () => { this.asked.delete(key); });
   }
 
   put(id: string, record: WidgetRecord | null): void {
-    const sessionId = record?.sessionId ?? this.records.get(id)?.sessionId;
+    const before = this.records.get(id);
     this.records.set(id, record);
-    if (sessionId) this.relist(sessionId);
+    for (const key of this.lists.keys()) if ([before, record].some((one) => one && ownedBy(key, one))) this.relist(key);
     this.emit();
   }
 
-  private relist(sessionId: string): void {
-    this.lists.set(sessionId, [...this.records.values()]
-      .filter((one): one is WidgetRecord => one?.sessionId === sessionId)
+  private relist(key: string): void {
+    this.lists.set(key, [...this.records.values()]
+      .filter((one): one is WidgetRecord => Boolean(one && ownedBy(key, one)))
       .sort((a, b) => b.updatedAt - a.updatedAt));
   }
 
@@ -93,11 +99,21 @@ export function useWidget(id: string): WidgetRecord | null | undefined {
 
 const NO_WIDGETS: WidgetRecord[] = [];
 
+function useOwned(owner: WidgetOwner | null): WidgetRecord[] | undefined {
+  const list = useSyncExternalStore(widgetRecords.subscribe, () => (owner ? widgetRecords.list(owner) : undefined), () => undefined);
+  const key = owner && ownerKey(owner);
+  useEffect(() => { if (owner) widgetRecords.loadList(owner); }, [key]);
+  return list;
+}
+
 /** A conversation's widgets, last changed first. */
 export function useWidgets(sessionId: string | null): WidgetRecord[] {
-  const list = useSyncExternalStore(widgetRecords.subscribe, () => (sessionId ? widgetRecords.list(sessionId) : undefined), () => undefined);
-  useEffect(() => { if (sessionId) widgetRecords.loadList(sessionId); }, [sessionId]);
-  return list ?? NO_WIDGETS;
+  return useOwned(sessionId ? { sessionId } : null) ?? NO_WIDGETS;
+}
+
+/** The widgets a Workstream keeps, last changed first; undefined until they were read. */
+export function useWorkstreamWidgets(workstreamId: string | null): WidgetRecord[] | undefined {
+  return useOwned(workstreamId ? { workstreamId } : null);
 }
 
 const THEME_COLORS: Record<string, string> = {
@@ -174,11 +190,11 @@ export const widgetTheme = {
   },
 };
 
-/** Last height each version took, so a card that loads again keeps its place in the timeline. */
+/** Last height each version took in each place, so a card that loads again keeps its place in the timeline. */
 const heights = new Map<string, number>();
 export const widgetHeights = {
-  get: (id: string, version: number): number | undefined => heights.get(`${id}:${version}`),
-  set: (id: string, version: number, height: number): void => { heights.set(`${id}:${version}`, height); },
+  get: (id: string, version: number, place: WidgetPlace = 'inline'): number | undefined => heights.get(`${place}:${id}:${version}`),
+  set: (id: string, version: number, height: number, place: WidgetPlace = 'inline'): void => { heights.set(`${place}:${id}:${version}`, height); },
 };
 
 /** Loaded frames the person worked in that may stay loaded far off screen: what was typed there is lost by unloading. */

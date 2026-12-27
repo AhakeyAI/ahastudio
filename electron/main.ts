@@ -70,6 +70,7 @@ import { WIDGET_SCHEME } from './widgets/widget-frame.js';
 import { WidgetFrames } from './widgets/widget-frames.js';
 import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_READ, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
 import { WidgetStore } from './widgets/widget-store.js';
+import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -1159,13 +1160,17 @@ async function startApp() {
   brainPrompt.prepare = brain.prompt.prepare;
   // P4: tool calls carrying a mutation id execute at most once per caller (receipts in runtime.db).
   controlPlane.useReceipts(deliveryLedger.receipts());
-  // HTML widgets of the person's own conversations; independent of memory and auto-teaming.
+  // HTML widgets of the person's own conversations and Workstreams; independent of memory and auto-teaming.
   const widgetsEnabled = () => swarmSettings().htmlWidgetsEnabled !== false;
   const openConversation = (sessionId: string) => agentSessions.list().find((info) => info.id === sessionId && info.status !== 'closed');
   const widgetEvent = (event: unknown) => { const win = ipcCtx.liveWindow(); if (win && !win.webContents.isDestroyed()) win.webContents.send('widgets:event', event); };
-  const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)));
-  const widgetFrames = new WidgetFrames(widgetStore, widgetEvent);
+  const widgetStore = await WidgetStore.open(db, (sessionId) => Boolean(openConversation(sessionId)), (id) => Boolean(workstreamStore.getWorkstream(id)));
+  const widgetFrames = new WidgetFrames(widgetStore, widgetEvent, createWidgetWorkspace(workstreamService));
   widgetStore.onChange(widgetEvent);
+  const offWidgetWorkspaces = workstreamStore.onChanged((id, reason) => {
+    if (reason === 'workstream:deleted') void widgetStore.removeWorkstream(id).catch((error) => console.warn('[widgets] a deleted Workstream kept its widgets:', error));
+    else widgetFrames.workspaceChanged(id);
+  });
   const widgets = createWidgetMcp({
     store: widgetStore, frames: widgetFrames, enabled: widgetsEnabled,
     conversation: (sessionId, workstreamId) => {
@@ -1173,6 +1178,7 @@ async function startApp() {
       if (!info || info.sessionRole === 'member') return false;
       return workstreamId ? info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId : info.sessionRole !== 'orchestrator';
     },
+    orchestrates: (sessionId) => workstreamOfSession(sessionId),
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
   });
   controlPlane.mount(brain.extend(widgets.extend(swarmControlMount(swarmService))));
@@ -1888,6 +1894,7 @@ async function startApp() {
     isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     enabled: widgetsEnabled, store: widgetStore, frames: widgetFrames,
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
+    workstreamOf: (sessionId) => openConversation(sessionId)?.workstreamId ?? null,
   });
   const stopReceiptRetention = deliveryLedger.startRetention();
   const swarmIdleSweep = setInterval(() => {
@@ -1915,6 +1922,7 @@ async function startApp() {
     disposeSearch();
     disposeProfileBackup();
     disposeWidgets();
+    offWidgetWorkspaces();
     widgetFrames.closeAll();
     // Always disposed so the final state is saved; sessions resume on the next launch.
     const sessions = agentSessions.dispose();

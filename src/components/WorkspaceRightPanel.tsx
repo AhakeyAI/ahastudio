@@ -11,7 +11,7 @@ import {
   type ReactElement,
 } from 'react';
 import {
-  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
+  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, LayoutDashboard, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
   PanelRightClose, Plus, RefreshCw, Settings2, X,
 } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
@@ -21,6 +21,7 @@ import { swarmClient } from '../lib/swarm-client';
 import { gitDeliveryClient, type GitScopeId } from '../lib/git-delivery-client';
 import { subscribeDocumentReturn, useDocumentActivity } from '../lib/document-activity';
 import { deliveryScopeFor } from '../lib/git-worktrees-outcome-model';
+import { useWorkstreamWidgets } from '../lib/widget-client';
 import { workstreamClient } from '../lib/workstream-client';
 import { isAgentWaitingOnYou, overviewAttentionBadgeCount } from '../lib/workstream-panel-model';
 import {
@@ -63,6 +64,7 @@ const TOOL_ICONS: Record<RightPanelToolId, ReactElement> = {
   graph: <Network size={14} />,
   board: <MessagesSquare size={14} />,
   docs: <FileText size={14} />,
+  widgets: <LayoutDashboard size={14} />,
   memory: <Brain size={14} />,
   changes: <GitBranch size={14} />,
   files: <FolderTree size={14} />,
@@ -76,6 +78,7 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
   graph: <Network size={17} />,
   board: <MessagesSquare size={17} />,
   docs: <FileText size={17} />,
+  widgets: <LayoutDashboard size={17} />,
   memory: <Brain size={17} />,
   changes: <GitBranch size={17} />,
   files: <FolderTree size={17} />,
@@ -631,6 +634,11 @@ export function WorkspaceRightPanel({
       setProjectOpenTools((prev) => (prev.includes(shown) ? prev : openTool(prev, shown, 'project', { hasSwarm: hasStandaloneSwarm })));
     }
   }, [tab, swarmSubTab, mode, hasStandaloneSwarm]);
+  // A Workstream with pinned widgets always shows the way to them, also in a strip saved before they existed.
+  const pinnedWidgets = useWorkstreamWidgets(targetWorkstreamId)?.filter((one) => one.pinned).length ?? 0;
+  useEffect(() => {
+    if (targetWorkstreamId && pinnedWidgets) setWsOpenTools((prev) => (prev.includes('widgets') ? prev : openTool(prev, 'widgets', 'workstream')));
+  }, [targetWorkstreamId, pinnedWidgets]);
   useEffect(() => {
     saveOpenTools(typeof localStorage === 'undefined' ? null : localStorage, wsOpenTools, 'workstream');
   }, [wsOpenTools]);

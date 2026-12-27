@@ -1,4 +1,5 @@
-// HTML widgets of the person's conversations: every version kept, one JSON state, the newest version's errors.
+// HTML widgets of the person's conversations and Workstreams: every version kept, one JSON state, the newest version's
+// errors. A conversation's widget goes with it; a Workstream's stays until the Workstream or the person removes it.
 // Limits, edit rules and error keeping follow Pi Roam's html-widgets plugin (https://github.com/earendil-works/pi,
 // apps/roam/plugins/html-widgets/store.ts). Copyright (c) 2026 Earendil Inc. — MIT License. See THIRD_PARTY_NOTICES.md.
 
@@ -17,7 +18,8 @@ export interface WidgetError { source: string; text: string; at: number }
 
 export interface WidgetRecord {
   id: string;
-  sessionId: string;
+  /** The conversation it was made in, kept as a reference; null for one made in a Workstream's panel. */
+  sessionId: string | null;
   name: string;
   /** The person allowed https requests for this widget. */
   network: boolean;
@@ -26,12 +28,24 @@ export interface WidgetRecord {
   updatedAt: number;
   /** What the newest version hit where it was shown; a new version clears it. */
   errors: WidgetError[];
+  /** Absent on records of conversations, also those saved before Workstream widgets existed. */
+  scope?: 'session' | 'workstream';
+  workstreamId?: string | null;
+  /** Shown open in the Workstream's panel; otherwise only listed there. */
+  pinned?: boolean;
+  /** The widget may read its Workstream's snapshot and shared documents. */
+  workspaceRead?: boolean;
 }
+
+export type WorkstreamWidget = WidgetRecord & { scope: 'workstream'; workstreamId: string };
+
+export const isWorkstreamWidget = (record: WidgetRecord): record is WorkstreamWidget =>
+  record.scope === 'workstream' && typeof record.workstreamId === 'string';
 
 export interface WidgetEditOp { old: string; new: string }
 export type WidgetChange =
   | { kind: 'record'; record: WidgetRecord }
-  | { kind: 'removed'; id: string; sessionId: string }
+  | { kind: 'removed'; id: string; sessionId: string | null }
   | { kind: 'state'; id: string; revision: number; value: WidgetStateValue };
 
 export type WidgetDatabase = Pick<AppState,
@@ -61,21 +75,25 @@ function checkedHtml(html: string): string {
 
 export class WidgetStore {
   private readonly records = new Map<string, WidgetRecord>();
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private queue: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<(change: WidgetChange) => void>();
 
   private constructor(
     private readonly db: WidgetDatabase,
     /** Whether the conversation is still open; a closed one takes no new widget. */
     private readonly alive: (sessionId: string) => boolean,
+    /** Whether the Workstream still exists; archived ones do. */
+    private readonly workstreamAlive: (workstreamId: string) => boolean,
     private readonly now: () => number,
   ) {}
 
-  static async open(db: WidgetDatabase, alive: (sessionId: string) => boolean, now: () => number = Date.now): Promise<WidgetStore> {
-    const store = new WidgetStore(db, alive, now);
+  static async open(
+    db: WidgetDatabase, alive: (sessionId: string) => boolean, workstreamAlive: (workstreamId: string) => boolean = () => true, now: () => number = Date.now,
+  ): Promise<WidgetStore> {
+    const store = new WidgetStore(db, alive, workstreamAlive, now);
     for (const row of await db.readWidgets()) {
       const record = row as unknown as WidgetRecord;
-      if (typeof record.id === 'string' && typeof record.sessionId === 'string') store.records.set(record.id, record);
+      if (typeof record.id === 'string' && (typeof record.sessionId === 'string' || isWorkstreamWidget(record))) store.records.set(record.id, record);
     }
     return store;
   }
@@ -85,8 +103,13 @@ export class WidgetStore {
     return () => { this.listeners.delete(listener); };
   }
 
+  /** The widgets made in a conversation, also those since kept by its Workstream. */
   list(sessionId: string): WidgetRecord[] {
-    return [...this.records.values()].filter((one) => one.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt).map((one) => structuredClone(one));
+    return this.select((one) => one.sessionId === sessionId);
+  }
+
+  listWorkstream(workstreamId: string): WorkstreamWidget[] {
+    return this.select((one): one is WorkstreamWidget => isWorkstreamWidget(one) && one.workstreamId === workstreamId);
   }
 
   get(id: string): WidgetRecord | null {
@@ -95,14 +118,31 @@ export class WidgetStore {
   }
 
   create(sessionId: string, name: string, html: string): Promise<WidgetRecord> {
-    return this.queued(sessionId, async () => {
+    return this.queued(async () => {
       if (!this.alive(sessionId)) refuse('this conversation is closed');
-      const title = name.replace(/\s+/gu, ' ').trim().slice(0, WIDGET_NAME_MAX);
-      if (!title) refuse('a widget needs a name');
-      checkedHtml(html);
-      const at = this.now();
-      const record: WidgetRecord = { id: `w${randomBytes(6).toString('hex')}`, sessionId, name: title, network: false, latest: 1, createdAt: at, updatedAt: at, errors: [] };
-      await this.save(record, { number: 1, html });
+      return this.add(name, html, { sessionId });
+    });
+  }
+
+  /** A widget the Workstream keeps from the start, pinned in its panel. */
+  createForWorkstream(
+    workstreamId: string, name: string, html: string, options: { sessionId?: string | null; workspaceRead?: boolean } = {},
+  ): Promise<WidgetRecord> {
+    return this.queued(async () => {
+      const sessionId = options.sessionId ?? null;
+      if (sessionId !== null && !this.alive(sessionId)) refuse('this conversation is closed');
+      if (!this.workstreamAlive(workstreamId)) refuse('no such Workstream');
+      return this.add(name, html, { sessionId, scope: 'workstream', workstreamId, pinned: true, workspaceRead: options.workspaceRead ?? false });
+    });
+  }
+
+  /** Hands a conversation's widget to its Workstream, with every version and its state; it gains no access by that. */
+  promoteToWorkstream(id: string, workstreamId: string): Promise<WidgetRecord> {
+    return this.change(id, async (current) => {
+      if (isWorkstreamWidget(current) && current.workstreamId !== workstreamId) refuse('this widget belongs to another Workstream');
+      if (!this.workstreamAlive(workstreamId)) refuse('no such Workstream');
+      const record: WidgetRecord = { ...current, scope: 'workstream', workstreamId, pinned: true, workspaceRead: current.workspaceRead ?? false };
+      await this.save(record);
       return structuredClone(record);
     });
   }
@@ -156,22 +196,55 @@ export class WidgetStore {
     return this.change(id, (current) => this.save({ ...current, network, errors: [] }));
   }
 
+  setPinned(id: string, pinned: boolean): Promise<void> {
+    return this.change(id, (current) => this.save({ ...this.ofWorkstream(current), pinned }));
+  }
+
+  setWorkspaceRead(id: string, workspaceRead: boolean): Promise<void> {
+    // The frame loads again with or without `aha.workspace`: older errors say nothing about that.
+    return this.change(id, (current) => this.save({ ...this.ofWorkstream(current), workspaceRead, errors: [] }));
+  }
+
   remove(id: string): Promise<void> {
     return this.change(id, (current) => this.drop([current]));
   }
 
   removeSession(sessionId: string): Promise<void> {
-    return this.queued(sessionId, () => this.drop([...this.records.values()].filter((one) => one.sessionId === sessionId)));
+    return this.queued(() => this.drop([...this.records.values()].filter((one) => !isWorkstreamWidget(one) && one.sessionId === sessionId)));
   }
 
-  /** Widgets whose conversation went away while their removal could not be saved. */
+  removeWorkstream(workstreamId: string): Promise<void> {
+    return this.queued(() => this.drop([...this.records.values()].filter((one) => isWorkstreamWidget(one) && one.workstreamId === workstreamId)));
+  }
+
+  /** Widgets whose conversation or Workstream went away while their removal could not be saved. */
   async sweep(): Promise<void> {
-    const gone = new Set([...this.records.values()].map((one) => one.sessionId).filter((sessionId) => !this.alive(sessionId)));
-    for (const sessionId of gone) await this.removeSession(sessionId);
+    await this.queued(() => this.drop([...this.records.values()].filter((one) =>
+      isWorkstreamWidget(one) ? !this.workstreamAlive(one.workstreamId) : one.sessionId === null || !this.alive(one.sessionId))));
   }
 
   async settled(): Promise<void> {
-    await Promise.allSettled([...this.queues.values()]);
+    await this.queue;
+  }
+
+  private select<T extends WidgetRecord>(matches: ((one: WidgetRecord) => boolean) | ((one: WidgetRecord) => one is T)): T[] {
+    return ([...this.records.values()].filter(matches) as T[]).sort((a, b) => a.createdAt - b.createdAt).map((one) => structuredClone(one));
+  }
+
+  private async add(name: string, html: string, owner: Pick<WidgetRecord, 'sessionId' | 'scope' | 'workstreamId' | 'pinned' | 'workspaceRead'>): Promise<WidgetRecord> {
+    const title = name.replace(/\s+/gu, ' ').trim().slice(0, WIDGET_NAME_MAX);
+    if (!title) refuse('a widget needs a name');
+    checkedHtml(html);
+    const at = this.now();
+    // Lists are in the order widgets were made; two made in the same millisecond would change places after a restart.
+    const createdAt = [...this.records.values()].reduce((last, one) => Math.max(last, one.createdAt + 1), at);
+    const record: WidgetRecord = { id: `w${randomBytes(6).toString('hex')}`, name: title, network: false, latest: 1, createdAt, updatedAt: at, errors: [], ...owner };
+    await this.save(record, { number: 1, html });
+    return structuredClone(record);
+  }
+
+  private ofWorkstream(record: WidgetRecord): WidgetRecord {
+    return isWorkstreamWidget(record) ? record : refuse('this widget is not kept by a Workstream');
   }
 
   private async drop(records: WidgetRecord[]): Promise<void> {
@@ -200,14 +273,15 @@ export class WidgetStore {
   }
 
   private async change<T>(id: string, work: (current: WidgetRecord) => Promise<T>): Promise<T> {
-    return this.queued(this.require(id).sessionId, () => work(this.require(id)));
+    this.require(id);
+    return this.queued(() => work(this.require(id)));
   }
 
-  // One queue per conversation, so closing it cannot race a widget still being made.
-  private queued<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
-    const run = (this.queues.get(sessionId) ?? Promise.resolve()).then(work, work);
-    const settled = run.catch(() => undefined).finally(() => { if (this.queues.get(sessionId) === settled) this.queues.delete(sessionId); });
-    this.queues.set(sessionId, settled);
+  // One queue for all: a widget changes owner, so closing a conversation or deleting a Workstream must not race one
+  // still being made or handed over.
+  private queued<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.catch(() => undefined);
     return run;
   }
 }

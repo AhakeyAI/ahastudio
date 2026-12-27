@@ -50,7 +50,7 @@ export function widgetFrameHeaders(network: boolean): Record<string, string> {
   };
 }
 
-interface BridgeConfig { channel: string; errorMax: number; sendMax: number; presenceMax: number; theme: WidgetTheme }
+interface BridgeConfig { channel: string; errorMax: number; sendMax: number; presenceMax: number; theme: WidgetTheme; workspace: boolean }
 
 /** Runs in the frame, before the widget's own scripts. Self-contained: only its source text reaches the frame. */
 function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, diffState: typeof diffWidgetState): void {
@@ -179,6 +179,28 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
     },
   });
 
+  let workspace: any;
+  let workspaceShown: { seq: number; snapshot: any } | undefined;
+  const workspaceWatchers = new Set<(snapshot: any) => void>();
+  const showWorkspace = (next: { seq: number; snapshot: any }) => {
+    if (workspaceShown && next.seq <= workspaceShown.seq) return;
+    workspaceShown = next;
+    for (const watcher of [...workspaceWatchers]) call(watcher, next.snapshot);
+  };
+  if (config.workspace) {
+    workspace = Object.freeze({
+      get: async () => ((await ask('workspace', { watch: false })) as { snapshot: unknown }).snapshot,
+      watch(watcher: (snapshot: any) => void) {
+        const first = !workspaceWatchers.size;
+        workspaceWatchers.add(watcher);
+        if (workspaceShown) call(watcher, workspaceShown.snapshot);
+        if (first) ask('workspace', { watch: true }).then((value: any) => showWorkspace(value), (error) => console.error(error));
+        return () => { workspaceWatchers.delete(watcher); };
+      },
+      readDoc: async (path: unknown) => ask('workspace-doc', { path: String(path) }),
+    });
+  }
+
   const run = async (id: string, code: string) => {
     try {
       const AsyncFunction = Object.getPrototypeOf(async function () { /* only its constructor is used */ }).constructor;
@@ -206,14 +228,15 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
       theme = message.theme;
       showTheme(theme);
       for (const watcher of [...themeWatchers]) call(watcher, { dark: theme.dark });
-    } else if (message.kind === 'run') void run(message.id, message.code);
+    } else if (message.kind === 'workspace') showWorkspace(message.value);
+    else if (message.kind === 'run') void run(message.id, message.code);
     else if (message.kind === 'settled' && waiting.has(message.id)) {
       const { resolve, reject } = waiting.get(message.id)!;
       waiting.delete(message.id);
       const batch = batches.find((entry) => entry.id === message.id);
       if (message.ok) {
         if (batch) batch.revision = message.revision;
-        resolve();
+        resolve(message.value);
       } else {
         if (batch) batches = batches.filter((entry) => entry !== batch);
         reject(new Error(String(message.error)));
@@ -225,6 +248,7 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
   Object.defineProperty(win, 'aha', { enumerable: false, value: Object.freeze({
     state,
     presence,
+    ...(workspace ? { workspace } : {}),
     send: async (value: unknown) => { await ask('send', { json: json(value, config.sendMax, 'aha.send') }); },
     fill: async (value: unknown) => { await ask('fill', { json: json(value, config.sendMax, 'aha.fill') }); },
     theme: Object.freeze({
@@ -251,9 +275,9 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
  * `html` with the bridge in front of everything but a leading doctype: the parser puts a script there into the head,
  * before the widget's own scripts, whatever its markup holds; before the doctype it would switch to quirks mode.
  */
-export function framedPage(html: string, theme: WidgetTheme): string {
+export function framedPage(html: string, theme: WidgetTheme, access: { workspace?: boolean } = {}): string {
   const config: BridgeConfig = {
-    channel: WIDGET_CHANNEL, errorMax: WIDGET_ERROR_MAX, sendMax: WIDGET_SEND_MAX, presenceMax: WIDGET_PRESENCE_MAX, theme,
+    channel: WIDGET_CHANNEL, errorMax: WIDGET_ERROR_MAX, sendMax: WIDGET_SEND_MAX, presenceMax: WIDGET_PRESENCE_MAX, theme, workspace: access.workspace === true,
   };
   const inline = (source: string) => source.replace(/<(?=\/script|!--)/gi, '\\x3c');
   const script = `<script>(${inline(widgetBridge.toString())})(${JSON.stringify(config).replace(/</g, '\\u003c')},${inline(applyWidgetOps.toString())},${inline(diffWidgetState.toString())});document.currentScript.remove()</script>`;

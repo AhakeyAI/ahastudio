@@ -865,28 +865,40 @@ export interface DiagnosticsApi {
 
 export interface WidgetTheme { dark: boolean; vars: Record<string, string> }
 export interface WidgetRecord {
-  id: string; sessionId: string; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
+  id: string; sessionId: string | null; name: string; network: boolean; latest: number; createdAt: number; updatedAt: number;
   errors: { source: string; text: string; at: number }[];
+  /** Absent: it belongs to its conversation. */
+  scope?: 'session' | 'workstream'; workstreamId?: string | null; pinned?: boolean; workspaceRead?: boolean;
 }
+export type WidgetPlace = 'inline' | 'dialog' | 'panel';
+/** What `aha.workspace` shows a widget; the renderer only passes it on. */
+export interface WidgetWorkspaceValue { seq: number; snapshot: Record<string, unknown> }
 export interface WidgetWindow {
-  frame: string; version: number; place: 'inline' | 'dialog'; visible: boolean; width: number; height: number; since: number; value: unknown;
+  frame: string; version: number; place: WidgetPlace; visible: boolean; width: number; height: number; since: number; value: unknown;
 }
 export type WidgetStateSnapshot = { revision: number; value: Record<string, unknown> };
 export type WidgetEvent =
   | { kind: 'record'; record: WidgetRecord }
-  | { kind: 'removed'; id: string; sessionId: string }
+  | { kind: 'removed'; id: string; sessionId: string | null }
+  | { kind: 'workspace'; frame: string; value: WidgetWorkspaceValue }
   | ({ kind: 'state'; id: string } & WidgetStateSnapshot)
   | { kind: 'windows'; id: string; windows: WidgetWindow[] }
   | { kind: 'run'; frame: string; call: string; code: string };
 export type WidgetResult<T = void> = Promise<{ ok: true; value: T } | { ok: false; error: string; detail?: string }>;
 export interface WidgetsApi {
-  list: (opts: { sessionId: string }) => WidgetResult<WidgetRecord[]>;
+  list: (opts: { sessionId: string } | { workstreamId: string }) => WidgetResult<WidgetRecord[]>;
   get: (opts: { id: string }) => WidgetResult<WidgetRecord | null>;
   source: (opts: { id: string; version?: number }) => WidgetResult<string>;
-  create: (opts: { sessionId: string; name: string; html: string }) => WidgetResult<WidgetRecord>;
+  create: (opts: { name: string; html: string } & ({ sessionId: string } | { workstreamId: string; workspaceRead?: boolean })) => WidgetResult<WidgetRecord>;
   remove: (opts: { id: string }) => WidgetResult;
   setNetwork: (opts: { id: string; on: boolean }) => WidgetResult;
-  open: (opts: { id: string; version?: number; place: 'inline' | 'dialog'; theme: WidgetTheme }) =>
+  /** Hands a conversation's widget to the Workstream that conversation belongs to. */
+  promote: (opts: { id: string }) => WidgetResult<WidgetRecord>;
+  setPinned: (opts: { id: string; on: boolean }) => WidgetResult;
+  setWorkspaceRead: (opts: { id: string; on: boolean }) => WidgetResult;
+  workspace: (opts: { frame: string; watch: boolean }) => WidgetResult<WidgetWorkspaceValue>;
+  workspaceDoc: (opts: { frame: string; path: string }) => WidgetResult<{ path: string; revision: number; content: string }>;
+  open: (opts: { id: string; version?: number; place: WidgetPlace; theme: WidgetTheme }) =>
     WidgetResult<{ frame: string; url: string; version: number; network: boolean; state: WidgetStateSnapshot; windows: WidgetWindow[] }>;
   update: (opts: { frame: string; visible?: boolean; width?: number; height?: number; ready?: true; value?: string }) => WidgetResult<boolean>;
   close: (opts: { frame: string }) => WidgetResult;
