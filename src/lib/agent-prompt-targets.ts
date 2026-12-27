@@ -213,7 +213,7 @@ export function preparePrompt(input: {
   const relative = context.relativePath.replace(/\//g, rootPath.includes('\\') ? '\\' : '/');
   const absolute = joinHostPath(rootPath, relative);
   const fromCwd = target.cwd ? relativeFromDir(target.cwd, absolute) : null;
-  const filePath = fromCwd && fromCwd !== '.' ? fromCwd : absolute;
+  const filePath = !relative ? '' : fromCwd && fromCwd !== '.' ? fromCwd : absolute;
   const maxBytes = target.kind === 'session' ? SESSION_PROMPT_MAX_BYTES : PTY_PROMPT_MAX_BYTES;
   const fitted = fitPromptParts({ prompt, filePath, diffSnippet: context.diffSnippet }, maxBytes);
   if (fitted.overLimit) return { ok: false, error: '说明文字过长，请缩短后再发送' };

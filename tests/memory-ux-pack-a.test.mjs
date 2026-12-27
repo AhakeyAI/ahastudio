@@ -14,6 +14,7 @@ import { parseAhaMcpToolName } from '../dist-electron/orchestration/headless-wor
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js'
 import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js'
 import { memoryProfile } from './helpers/memory-profile.mjs'
+import { makeRepo } from './helpers/workstream-harness.mjs'
 import { runtimeMesh } from './helpers/sqlite-runtime.mjs'
 
 const PROJECT = '22222222-2222-4222-8222-222222222222'
@@ -386,7 +387,8 @@ function recallingBrain() {
 test('a sub-agent follow-up SendMessage recalls for its new instructions without the save nudge', async t => {
   const root = mkdtempSync(join(tmpdir(), 'aha-mem-pack-a-ws-'))
   const { store } = await runtimeMesh(t, root)
-  const ws = store.createWorkstream({ title: 'Recall', orchestratorCwd: root, repos: [{ label: 'repo', rootPath: root, defaultBranch: 'main' }] })
+  const repo = makeRepo(root)
+  const ws = store.createWorkstream({ title: 'Recall', orchestratorCwd: repo, repos: [{ label: 'repo', rootPath: repo, defaultBranch: 'main' }] })
   const { brainPrompt, recalls, accepted } = recallingBrain()
   const prompts = []
   const service = new WorkstreamService({
@@ -428,7 +430,7 @@ test('a Swarm member woken again by @mention recalls for the waking post, read-o
   })
   t.after(() => service.dispose())
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
-  const session = await service.createSwarm({ title: 'SwRecall', objective: 'Check', repoPath: process.cwd(), targetBranch: 'main', mode: 'swarm' })
+  const session = await service.createSwarm({ title: 'SwRecall', objective: 'Check', repoPath: makeRepo(root), targetBranch: 'main', mode: 'swarm' })
   const coordinator = { swarmId: session.id, role: 'coordinator', name: 'coordinator' }
   await service.addMember(coordinator, { name: 'auditor', cli: 'codex', brief: 'inspect code', readOnly: true, workspace: 'inherit' })
   await until(() => prompts.length === 1, 'first member turn')

@@ -26,6 +26,7 @@ type Access = { domain: Domain; write: boolean };
 // cache update, a successful read or a write to the other file proves nothing.
 const appWrites = new Set<keyof AppState>([
   'saveSettings', 'saveWorkspace', 'saveSetup', 'trustSetup', 'saveProject', 'appendHistory',
+  'snapshotWorkspace', 'snapshotActivate', 'snapshotStore', 'snapshotPin', 'snapshotDelete',
   'beginFile', 'finishFile', 'initializeMemory', 'saveJournal', 'saveTidy', 'recoverTidy',
 ]);
 const historyWrites = new Set<keyof HistoryState>(['writeHistory', 'recoverHistory', 'forgetAttachments']);
@@ -228,6 +229,10 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       readWorkspace: operation('readWorkspace'), saveWorkspace: operation('saveWorkspace'),
       readSetup: operation('readSetup'), saveSetup: operation('saveSetup'), trustSetup: operation('trustSetup'),
       projects: operation('projects'), saveProject: operation('saveProject'),
+      snapshotWorkspace: operation('snapshotWorkspace'), snapshotRoot: operation('snapshotRoot'), snapshotCache: operation('snapshotCache'),
+      snapshotActive: operation('snapshotActive'), snapshotActivate: operation('snapshotActivate'),
+      snapshotList: operation('snapshotList'), snapshotAllRecords: operation('snapshotAllRecords'), snapshotStore: operation('snapshotStore'),
+      snapshotPin: operation('snapshotPin'), snapshotDelete: operation('snapshotDelete'),
       history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),
       beginFile: operation('beginFile'), finishFile: operation('finishFile'),
       readSalvage: operation('readSalvage'), readJournal: operation('readJournal'),

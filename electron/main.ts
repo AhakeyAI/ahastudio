@@ -1,10 +1,11 @@
+import { requestMicrophoneAccess } from './microphone-access.js';
 import { app, BrowserWindow, crashReporter, dialog, Menu, nativeTheme, powerMonitor, protocol, screen, session, shell, type MessageBoxOptions } from 'electron';
 import { WorktreeSetup, installWorktreeSetup } from './git/worktree-setup.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { release } from 'node:os';
-import { extname, join, resolve } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AgentHookInstaller } from './agent/agent-hook-installer.js';
 import { AgentHookServer } from './agent/agent-hook-server.js';
@@ -35,6 +36,24 @@ import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId 
 import { registerAppUpdateIpc } from './ipc/app-update.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
 import { registerWorkspaceFsIpc } from './ipc/workspace-fs.js';
+import { registerArtifactsIpc } from './ipc/artifacts.js';
+import { TerminalProgramAdapter } from './artifacts/adapters/terminal-program-adapter.js';
+import { CodeMediaAdapter } from './artifacts/adapters/code-media-adapter.js';
+import { OfficeDocumentAdapter } from './artifacts/adapters/office-document-adapter.js';
+import {NativeWindowSurfaceAdapter,MobileSimulatorAdapter} from './artifacts/adapters/native-surface.js';
+import {bindArtifactPolicy} from './artifact-host/room-authority.js';
+import {directSnapshotTurn,temporaryCrop} from './artifact-host/room-turn.js';
+import {RoomRelocate} from './artifact-host/room-relocate.js';
+import {RoomHost} from './artifact-host/room-host.js';
+import {readXfyunCredentials} from './ipc/asr.js';
+import { ArtifactViewHost } from './artifact-host/artifact-view-host.js';
+import { ArtifactWorkspaceBinding } from './artifacts/workspace-binding.js';
+import { ArtifactSurfaceRegistry } from './artifacts/registry.js';
+import { WebSurfaceAdapter } from './artifacts/adapters/web-surface-adapter.js';
+import { registerSnapshotsIpc } from './ipc/snapshots.js';
+import { WorkspaceSnapshotManager } from './snapshots/snapshot-manager.js';
+import { WorkspaceWriteMutex } from './agent-runtime/workspace-write-mutex.js';
+import { inspectWorkspaceDirectory } from './git/workspace-inspect.js';
 import { registerWindowControlsIpc } from './ipc/window-controls.js';
 import { mainWindowChromeOptions } from './window-chrome.js';
 import { getPtyHost, resolveDefaultShell } from './pty-host.js';
@@ -280,13 +299,19 @@ const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function isTrustedRendererUrl(rawUrl: string): boolean {
+function trustedRendererOrigin(rawUrl: string): string | undefined {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.origin === 'app://bundle') return true;
-    if (DEV_ORIGIN && parsed.origin === DEV_ORIGIN) return true;
+    if (parsed.username || parsed.password) return;
+    // Node serializes the origin of a custom scheme as "null".
+    if (parsed.protocol === 'app:' && parsed.host === 'bundle') return 'app://bundle';
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === DEV_ORIGIN)
+      return DEV_ORIGIN;
   } catch { /* invalid URL -> untrusted */ }
-  return false;
+}
+
+function isTrustedRendererUrl(rawUrl: string): boolean {
+  return !!trustedRendererOrigin(rawUrl);
 }
 
 function registerAppProtocol(): void {
@@ -295,18 +320,16 @@ function registerAppProtocol(): void {
     devServerUrl: DEV_SERVER_URL,
   });
 
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    if (!isTrustedRendererUrl(details.url)) {
-      callback({ responseHeaders: details.responseHeaders });
-      return;
-    }
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        ...securityHeaders,
-      },
+  // The app protocol below already sets these headers. Duplicate COOP/COEP
+  // values (even with different header casing) break cross-origin isolation.
+  if (DEV_ORIGIN) {
+    const names = new Set(Object.keys(securityHeaders).map(name => name.toLowerCase()));
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (trustedRendererOrigin(details.url) !== DEV_ORIGIN) return callback({});
+      const headers = Object.entries(details.responseHeaders ?? {}).filter(([name]) => !names.has(name.toLowerCase()));
+      callback({ responseHeaders: { ...Object.fromEntries(headers), ...securityHeaders } });
     });
-  });
+  }
 
   protocol.handle('app', async (request) => {
     const resolved = resolveAppAssetPath(DIST_DIR, request.url);
@@ -691,23 +714,37 @@ async function startApp() {
   if (changed.length) dialog.showErrorBox('记忆文件再次变化', `以下文件仍暂停写入，下次启动时会再次询问。\n${changed.join('\n')}`);
   registerAppProtocol();
 
-  session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+  let roomAudio:RoomHost|undefined;
+  const microphoneAllowed = (
+    wc: Electron.WebContents | null,
+    details: Electron.PermissionCheckHandlerHandlerDetails | Electron.MediaAccessPermissionRequest,
+    requestingOrigin: string | undefined,
+  ) => {
     if (
-      permission === 'media' ||
-      permission === 'clipboard-read' ||
-      permission === 'clipboard-sanitized-write'
-    ) {
-      return isTrustedRendererUrl(requestingOrigin);
+      !wc || wc !== mainWindow?.webContents || !details.isMainFrame || !details.requestingUrl ||
+      !requestingOrigin || (roomAudio?.projectOpen && !roomAudio.recording)
+    ) return false;
+    const origin = trustedRendererOrigin(wc.getURL());
+    return !!origin && trustedRendererOrigin(details.requestingUrl) === origin &&
+      trustedRendererOrigin(requestingOrigin) === origin &&
+      (details.securityOrigin === undefined || trustedRendererOrigin(details.securityOrigin) === origin) &&
+      (!('embeddingOrigin' in details) || details.embeddingOrigin === undefined ||
+        trustedRendererOrigin(details.embeddingOrigin) === origin);
+  };
+  session.defaultSession.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+    if (permission === 'media') {
+      return details.mediaType === 'audio' && microphoneAllowed(wc, details, requestingOrigin);
+    }
+    if (permission === 'clipboard-read' || permission === 'clipboard-sanitized-write') {
+      return details.isMainFrame && isTrustedRendererUrl(requestingOrigin);
     }
     return false;
   });
 
-  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
-    if (permission === 'media') {
-      callback(isTrustedRendererUrl(wc.getURL()));
-      return;
-    }
-    callback(false);
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    callback(permission === 'media' && 'mediaTypes' in details &&
+      details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio' &&
+      microphoneAllowed(wc, details, details.securityOrigin));
   });
 
   const agentStatusStore = new AgentStatusStore();
@@ -733,6 +770,7 @@ async function startApp() {
       runtimePath: process.execPath,
     },
     userDataDir: () => paths.runtime,
+    profileUserDataDir: () => paths.userData,
     agentStatusStore,
     agentHookEnv: (ptyId) => agentHookServer?.envForPane(ptyId) ?? { AHA_TERMINAL_ID: ptyId },
   };
@@ -747,7 +785,11 @@ async function startApp() {
   });
   installWorktreeSetup(setup);
   const shellPtyCtrl = registerShellPtyIpc(ipcCtx);
+  let artifactHost: ArtifactViewHost | undefined;
+  const validateArtifact = async ({instanceId,token}:{instanceId:string;token:string}) =>
+    !!artifactHost && artifactHost.validatePacket(instanceId, token);
   disposeAgentIpc = registerAgentIpc(ipcCtx, {
+    validateArtifact,
     store: agentStatusStore,
     hookServer: agentHookServer,
     sendInput: shellPtyCtrl.sendInput,
@@ -859,7 +901,7 @@ async function startApp() {
   const {
     buildWorkstreamOrchestratorInstructions, canServeAsOrchestrator, createWorkstreamDriverLauncher,
   } = await import('./workstream/workstream-agent-runner.js');
-  const { registerWorkstreamIpc } = await import('./ipc/workstream.js');
+  const { registerWorkstreamIpc, resolveWorkstreamWorkspace } = await import('./ipc/workstream.js');
   const {
     shutdownAgentPlatform,
     WorkstreamSessionSync,
@@ -896,7 +938,11 @@ async function startApp() {
   ]);
   let memoryTurnSince: (key: string) => number | null = () => null;
   const autoMemory = new AutoMemory(memoryRoot, { database: db, secrets: () => agentTokens.redactionSecrets(), turnSince: (key) => memoryTurnSince(key) });
-  const memoryProjects = await MemoryProjects.open(db);
+  const memoryProjects = await MemoryProjects.open(db, Date.now, { userData: userDataRoot,
+    resolveFolderRoot: cwd => workstreamStore.listWorkstreams().flatMap(ws => ws.repos)
+      .filter(repo => (cwd === repo.rootPath || (() => { const rel = relative(repo.rootPath, cwd); return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel); })()))
+      .sort((a, b) => b.rootPath.length - a.rootPath.length)[0]?.rootPath ?? null,
+  });
   let memoryCwdOf: (target: import('./agent-runtime/brain-prompt.js').BrainTarget) => string = () => { throw new Error('memory_session_unavailable'); };
   const memorySync = new MemorySessionSync(autoMemory, memoryProjects, { enabled: memoryEnabled, cwdOf: (target) => memoryCwdOf(target) });
   let notifyMemoryChanged: (key?: string) => void = () => {};
@@ -928,7 +974,11 @@ async function startApp() {
   const subAgentTimelines = new DurableTimelines(timelineJournal, sessionHistory, [...workstreamAgentRows, ...swarmMemberRows]);
   const attachmentsRoot = paths.attachments;
   // One admission table and one changed-file table for every sub-agent, Workstream or Swarm.
+  const workspaceWriteMutex = new WorkspaceWriteMutex();
+  const snapshotManager = new WorkspaceSnapshotManager(db, paths.snapshots, userDataRoot, Date.now,
+    (root, run) => workspaceWriteMutex.snapshotExclusive(root, run));
   const agentAdmission = new AgentAdmission({
+    writeMutex: workspaceWriteMutex,
     limits: () => {
       const scheduling = agentScheduling(swarmSettings());
       return { maxRunning: scheduling.maxRunningAgents, maxRunningPerCli: scheduling.maxRunningAgentsPerCli };
@@ -946,6 +996,7 @@ async function startApp() {
   const workstreamService = new WorkstreamService({
     agentModels,
     admission: agentAdmission,
+    snapshotManager,
     overlaps: agentOverlaps,
     stallWarningMs: agentStallWarningMs,
     assertDeletable: id => {
@@ -1085,6 +1136,8 @@ async function startApp() {
     },
     autoCleanup: () => swarmSettings().swarmAutoCleanup !== false,
     admission: agentAdmission,
+    snapshotManager,
+    userData: userDataRoot,
     overlaps: agentOverlaps,
     onDriverModels: (cliId, models) => rememberDriverModels?.(cliId, models),
     history: subAgentTimelines,
@@ -1218,8 +1271,23 @@ async function startApp() {
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
     return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
   };
+  const roomWriters = new Set<string>();
   const agentSessions = new AgentSessionManager({
+    prepareCrop:async ({instanceId,token},cwd)=>{
+      const packet=artifactHost?.evidenceService.getActivePacket(instanceId);
+      if(!packet||packet.token!==token)throw Error('选区已变化');
+      if(!['native-window','mobile-simulator'].includes(packet.artifact.kind))return;
+      if(packet.workspace.rootPath!==cwd || !artifactHost?.ownsRoom(instanceId))throw Error('来源已失效');
+      return temporaryCrop(packet);
+    },
+    validateArtifact,
     brainPrompt,
+    beginDirectFolderTurn: async ({ sessionId, cwd, turnKey, readOnly, expectedSnapshotId }) => {
+      if (readOnly) return null;
+      const inspected = await inspectWorkspaceDirectory(cwd, { checkSelectable:true,userData: userDataRoot });
+      if (!inspected.ok) throw new Error(inspected.error);
+      return directSnapshotTurn(snapshotManager,workspaceWriteMutex,inspected.cwd,sessionId,turnKey,expectedSnapshotId);
+    },
     launch: (sessionId, cwd, events, options) => {
       const cliEnv = options.executionScope === 'direct' ? safeCliEnvOverlay(getCliEnv(normalizeDriverId(options.provider))) : undefined;
       const merged = cliEnv && Object.keys(cliEnv).length ? { ...options, env: cliEnv } : options;
@@ -1488,10 +1556,7 @@ async function startApp() {
       workstreamTimelineListeners.add(listener);
       return () => workstreamTimelineListeners.delete(listener);
     },
-    resolveRepo: async (path) => {
-      const repo = await inspectGitRepo(path);
-      return repo.ok && repo.isGitRepo && repo.rootPath ? { rootPath: repo.rootPath, defaultBranch: repo.branch ?? 'main' } : null;
-    },
+    resolveWorkspace: path => resolveWorkstreamWorkspace(path, userDataRoot),
     defaultOrchestratorCli: () => {
       const chosen = agentModels.global().coordinator?.cliId;
       return chosen && canServeAsOrchestrator(chosen) && swarmAvailableClis().includes(chosen) ? chosen : defaultOrchestratorCli();
@@ -1836,7 +1901,7 @@ async function startApp() {
     disposeSearch();
     disposeProfileBackup();
     // Always disposed so the final state is saved; sessions resume on the next launch.
-    const sessions = agentSessions.dispose();
+    const sessions = (roomAudio?.closeAll()??Promise.resolve()).finally(()=>agentSessions.dispose());
     clearInterval(memoryTidyTimer);
     memoryWatcher.close();
     offJournalTasks();
@@ -1892,6 +1957,58 @@ async function startApp() {
     new AgentHookInstaller({ nodeCommand: () => localTools.nodePath() ?? 'node' }),
   ).dispose;
   registerGitIpc(ipcCtx);
+  registerSnapshotsIpc(ipcCtx, snapshotManager);
+  const binding = new ArtifactWorkspaceBinding(snapshotManager, userDataRoot);
+  const registry = new ArtifactSurfaceRegistry();
+  const terminalArtifacts = new TerminalProgramAdapter(shellPtyCtrl.tracker);
+  registry.register(new NativeWindowSurfaceAdapter());
+  registry.register(new MobileSimulatorAdapter());
+  registry.register(terminalArtifacts);
+  registry.register(new CodeMediaAdapter(binding));
+  registry.register(new OfficeDocumentAdapter(binding));
+  registry.register(new WebSurfaceAdapter(binding));
+  const relocation=new RoomRelocate(workstreamStore,binding,workspaceWriteMutex,join(paths.profile,'artifact-rooms'),
+    async()=> (await dialog.showOpenDialog({title:'重定位文件夹',properties:['openDirectory']})).filePaths[0],
+    async(message,detail)=>(await dialog.showMessageBox({type:'warning',message,detail,buttons:['取消','确认重定位'],cancelId:0,defaultId:0})).response===1,
+    id=>profile.readOnly||workstreamService.isDeleting(id)||agentSessions.list().some(s=>s.workstreamId===id&&agentSessions.sessionBusy(s.id)),key=>db.snapshotList(key,100));
+  let activation=0;
+  const rooms=new RoomHost(agentSessions,join(paths.profile,'artifact-rooms'),readXfyunCredentials,roomWriters,undefined,()=>requestMicrophoneAccess(true),root=>relocation.history(root),()=>activation,
+    async(message,detail,button)=>(await dialog.showMessageBox({message,detail,buttons:['取消',button],cancelId:0,defaultId:0})).response===1,
+    ()=>({coordinator:agentModels.global().coordinator,installed:AGENT_DRIVER_IDS.filter(id=>driverRegistry.has(id)&&localTools.get(id).launch!==null),
+      models:id=>agentSessions.providerModelList(id)}),
+    () => toolRegistration.checks.confirmAuth('codex'));
+  roomAudio=rooms;
+  const offArtifactActivation=workstreamStore.onChanged((_,reason)=>{if(reason==='workstream:activated')activation++});
+  app.once('will-quit',offArtifactActivation);
+  const bindPolicy = (cwd: string) => bindArtifactPolicy(cwd, () => ({
+    active: relocation.valid(cwd)?(workstreamStore.getActiveWorkstreamId() ?? workstreamStore.getDefaultWorkstreamId()):null,
+    generation: activation,
+    scopes: workstreamStore.listWorkstreams().map(w => ({
+      id: w.id,
+      // Agent working directories are execution state, not additional workspace grants.
+      roots: w.repos.length ? w.repos.map(r => r.rootPath) : w.isDefault ? [] : [w.orchestratorCwd],
+    })),
+  }), id => {
+    const ws = workstreamStore.getWorkstream(id);
+    return profile.readOnly || resolveDriverPermission('codex',getAgentPermissions()).state.readOnly ||
+      !ws || workstreamStore.isWorkstreamReadOnly(id) || !!workstreamService?.isDeleting(id) ||
+      ws.autonomy.memberCeiling.policy === 'read-only' || !!ws.autonomy.memberCeiling.permission?.readOnly ||
+      agentSessions.list().some(session => session.workstreamId === id && session.sessionRole === 'orchestrator' &&
+        (session.permission.readOnly || session.policy === 'read-only'));
+  });
+  registerArtifactsIpc(ipcCtx, () => {
+    const win = ipcCtx.liveWindow();
+    if (!win) throw new Error('主窗口已关闭');
+    if (!artifactHost) {
+      artifactHost = new ArtifactViewHost(win, binding, registry, paths.artifactCache, terminalArtifacts,bindPolicy);
+      if (!app.isPackaged && process.env.AHA_E2E_HIDE_WINDOW === '1') {
+        Object.defineProperty(win, 'artifactTestHost', {value:artifactHost,configurable:true});
+      }
+      win.once('closed', () => { void rooms.closeAll().catch(error=>console.error('讨论室关闭失败',error));artifactHost = undefined; });
+    }
+    return artifactHost;
+  },rooms,paths.runtime,relocation);
+  app.once('will-quit', () => artifactHost?.disposeAll());
   app.on('browser-window-focus', (_event, win) => {
     if (win === ipcCtx.liveWindow()) notifyGitRefresh(ipcCtx);
   });
@@ -2039,7 +2156,7 @@ async function startApp() {
     host: onboarding,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
   });
-  disposeLocalTools = registerLocalToolsIpc({
+  const toolRegistration = registerLocalToolsIpc({
     isPersonSender: isAppWindowSender,
     drivers: () => driverRegistry.list(),
     controlPlaneReady: () => swarmEndpointReady,
@@ -2057,7 +2174,8 @@ async function startApp() {
         },
       };
     },
-  }).dispose;
+  });
+  disposeLocalTools = toolRegistration.dispose;
   registerDesktopIpc({ authorize: appWindowPolicy });
   windowControls = registerWindowControlsIpc({
     mainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),

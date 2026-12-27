@@ -15,7 +15,7 @@ import { TipButton } from './TipButton';
 
 /** Tab icon of a stage window, matching the tab bar. */
 export function StageWindowIcon({ win, size = 14 }: { win: StageWindow; size?: number }) {
-  if (win.type === 'file') return <StageFileIcon win={win} size={size} />;
+  if (win.type === 'file' || win.type === 'artifact') return <StageFileIcon win={win} size={size} />;
   if (win.localCliId) return <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={size} />;
   return win.type === 'agent-session' ? <MessagesSquare size={size} aria-hidden="true" /> : <Terminal size={size} aria-hidden="true" />;
 }

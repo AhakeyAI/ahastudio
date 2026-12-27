@@ -16,7 +16,7 @@ export type SwarmMode = 'swarm' | 'teamwork';
 export type SwarmPhase = 'scoping' | 'executing' | 'completed';
 export type SwarmMemberState = 'working' | 'waiting' | 'stopped' | 'killed';
 export type SwarmMemberRoleKind = 'member';
-export type SwarmWorkspaceMode = 'worktree' | 'inherit';
+export type SwarmWorkspaceMode = 'worktree' | 'shared-folder' | 'inherit';
 /** Who is calling a Swarm tool: the coordinator, the person, or a member by name. */
 /** `lobby`: a main conversation that may start a Swarm (`start_swarm`) but coordinates none yet. */
 export type SwarmCallerRole = 'coordinator' | 'user' | 'member' | 'lobby';
@@ -60,7 +60,8 @@ export interface SwarmSession {
   title: string;
   objective: string;
   repoRootPath: string;
-  targetBranch: string;
+  workspaceKind: 'git' | 'folder';
+  targetBranch: string | null;
   channels: SwarmChannel[];
   /** Consecutive member-to-member wakes per unordered pair since the coordinator or person spoke. */
   peerWakeCounts: Record<string, number>;
@@ -105,6 +106,7 @@ export interface SwarmMember {
   /** One-shot grants the person approved in the main conversation, by request key. */
   grants?: string[];
   workspaceMode: SwarmWorkspaceMode;
+  lastSnapshotId?: string | null;
   /** Where the agent runs: its own worktree or an inherited read-only path. */
   cwd: string;
   worktreePath: string | null;

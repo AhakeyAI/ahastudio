@@ -1,8 +1,24 @@
 # AhaStudio 架构概览
 
+[12 月 26 日构建预览与项目室架构、实现及验收矩阵](p-room-build-review.md) 更新了默认两栏入口、只读构建服务、工单、写锁和重定位。下文为前期记录。
+
+[Windows 单窗口预览与 C01–C03 修订](p-windows-review.md) 记录当前生产路径、快照保护及未实测范围。下文早期记录与其冲突时以本次修订为准。
+
+[第三轮复核修订](p-third-review.md) 记录当时的修订和崩溃证据。
+
+[第二轮复审修订](p-second-review.md) 记录 N01–N09 的阶段实现。
+
+[复审修订与当前边界](p-review-fixes.md) 更新了回滚、预览、权限、语音及证据规则。与早期实现记录冲突处以复审修订为准。
+
 本文档描述 AhaStudio（`ahastation-local-cli`）的现行架构、模块边界与核心运行不变量。相关专题文档：
 
+- [P2 窗口流和本机模拟器](./p2-implementation-report.md)
+- [讨论室接入与验收](./room-integration-report.md)
 - 持久化、全文检索与升级恢复：[SQLite 存储与恢复契约](./sqlite-storage.md)
+- [P0c 普通目录、快照与项目记忆接口](./p0c-folder-ui-snapshots.md) · [验收记录](./p0c-implementation-report.md)
+- [P1a 网页产物舞台与原生浮层接口](./p1a-artifact-stage.md) · [验收记录](./p1a-implementation-report.md)
+- [P1b 文件产物、版本和证据验收记录](./p1b-implementation-report.md)
+- [P1c 终端、版本与讨论室挂点验收记录](./p1c-implementation-report.md)
 - 自动记忆与后台整理：[Auto Memory 自动记忆](./auto-memory.md)
 - 多 Agent 受控 Git 交付：[ADR D7.1: Person-scoped managed Git delivery](./adr-d7-1-managed-git-delivery.md)
 - 视觉与交互规范：[AhaStudio UI 规范](./UI-STYLEGUIDE.md)
@@ -12,6 +28,8 @@
 ## 1. 系统分层总览
 
 AhaStudio 基于 **Electron 45 + React 18 + Vite 6 + TypeScript + 纯 CSS** 构建，不引入 Tailwind、Effect-TS、React 19、Base UI 或 TipTap。桌面端作为本机可信宿主，驱动用户已安装并登录的 Coding Agent CLI，统一承载直接会话、Workstreams、Swarm 2.0、自动记忆、Git 工作区、持久化终端与语音输入。
+
+P0b 普通文件夹运行时：Workstream 与 Swarm 创建时使用 `WorkspaceInspectResult` 区分 Git ready、unborn 与普通文件夹；可写 folder/unborn 子 Agent 进入 `shared-folder`。共用的 `WorkspaceWriteMutex` 按 realpath 目录键与 `AgentAdmission` 协作，同目录可写回合串行，只读回合并行；`WriterFence` 确认 OS 退出后才释放异常写者。`WorkspaceSnapshotManager` 在可写回合前后保存快照，restore/reclaim 通过外锁避开活跃写者。接口与验收细节见 [P0b 运行时文档](p0b-shared-folder-runtime.md)。
 
 ```mermaid
 flowchart LR
@@ -195,6 +213,8 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 | **崩溃防护与脱敏诊断** | `electron/diagnostics/`、`electron/ipc/diagnostics.ts`、`src/lib/renderer-diagnostics.ts` | 主进程与终端守护进程共用 `process-guards.ts`（忽略良性 `EIO`/`EPIPE`、致命异常写记录后有序退出）、窗口崩溃恢复与 GPU 健康降级（`window-recovery.ts`）、滚动脱敏日志（`runtime/logs/{main,terminal-daemon,renderer-errors}.log`）、Crashpad 本地转储（不上传）与一键导出脱敏诊断包 |
 | **受控应用更新** | `electron/updater/`、`electron/ipc/app-update.ts`、`src/components/AppUpdate{Banner,SettingsPanel}.tsx` | 基于 `electron-updater` 检查与下载安装包，校验来源与完整性；支持在有活任务时安排“空闲后安装”（`busy-work.ts`），并通过 `runtime/app-update-state.json` 在下次启动核对更新失败恢复 |
 | **Git 工作台与工作树初始化** | `electron/git/`、`src/components/Git{Changes,Worktrees}Panel.tsx`、`src/components/diff/UnifiedDiffView.tsx` | 封装非交互 Git 执行器、操作锁、远程 fetch/ff-pull/push、AI 生成脱敏提交说明（复用无工具 CLI 执行器）、每仓库工作树初始化脚本（`worktree_setups`，带 revision 信任校验、`AHA_WORKTREE_PATH` / `AHA_WORKTREE_PORT` 与 10 分钟超时）以及全应用唯一的 `UnifiedDiffView` 渲染器 |
+| **产物讨论室** | `electron/artifact-host/room-host.ts`、`room-turn.ts`、`room-voice.ts` | `StageLayerHost` 按产物实例管理独立浮层。通过 P1 选区事件、证据校验与定位、工作区换版挂点联动。历史按真实目录隔离。主助手走 base 会话授权、写锁和前后快照，协作者只读。语音默认关闭，云端需明确选择 |
+| **窗口与模拟器预览** | `NativePicker`、`electron/artifacts/adapters/native-surface.ts`、`electron/artifact-host/native-host.ts` | 来源选择签发工作区限定的一次性票据。独立视图只接收所选窗口的视频或本机已启动模拟器的 PNG。经用户确认的裁片关联 P0 快照并进入证据总线。隐藏和关闭时释放资源 |
 | **流式语音与声纹锁定** | `electron/asr/`、`electron/asr-polish.ts`、`src/hooks/use{Asr,VoiceLock,VoiceCapture}.ts` | 讯飞 IAT 流式 WebSocket 转写 + 浏览器端 Silero VAD + 本地 ONNX 声纹嵌入比对过滤旁人语音 + 可选提示词润色；凭据强制存 `app_secrets`（系统 `safeStorage` 密文） |
 
 ---

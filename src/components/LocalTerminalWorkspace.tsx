@@ -38,6 +38,7 @@ import { terminalSessionStore } from '../lib/terminal-session-store';
 import { usePickCwd } from './DirPickerModal';
 import { AgentStatusBadge, useAgentStatuses } from './AgentStatusBadge';
 import type { WorktreeHostActions } from './GitWorktreesPanel';
+import { artifactStore } from '../lib/artifacts/artifact-store';
 import type { AgentPromptDelivery, AgentPromptTarget } from './PanelPreview';
 import { collectSessionTargets, type PtyPromptTarget } from '../lib/agent-prompt-targets';
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
@@ -61,6 +62,7 @@ import {
   forgetPreviewWindow,
   forgetStageContext,
   openAgentTab,
+  openArtifactTab,
   openPreviewTab,
   parseStageContext,
   pruneStageTabs,
@@ -219,6 +221,10 @@ export function LocalTerminalWorkspace({
   const stage = useStageWindows();
   const { pickCwd, pickerModal } = usePickCwd();
   const [directories, setDirectories] = useState(readDirectories);
+  useEffect(() => {
+    void window.vibeMeet.workspace?.registerRoots?.({ roots: directories.slice(0, 500) })
+      .catch(() => console.warn('Unable to register sidebar project roots'));
+  }, [directories]);
   const [cwd, setCwd] = useState<string | undefined>(
     () => localStorage.getItem('aha.terminal.cwd') ?? undefined,
   );
@@ -262,8 +268,8 @@ export function LocalTerminalWorkspace({
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const activeWorkstream = workstreamSnapshot?.workstreams.find((ws) => ws.id === workstreamSnapshot.activeWorkstreamId) ?? null;
   // CLI tabs (terminals, conversations) and main-stage file / diff previews; legacy file tabs stay hidden.
-  const windows = stage.windows.filter((win) => !win.archived && (win.localCliId || isStagePreviewWindow(win)));
-  const archivedWindows = stage.windows.filter((win) => win.archived && (win.localCliId || isStagePreviewWindow(win)));
+  const windows = stage.windows.filter((win) => !win.archived && (win.localCliId || win.type === 'artifact' || isStagePreviewWindow(win)));
+  const archivedWindows = stage.windows.filter((win) => win.archived && (win.localCliId || win.type === 'artifact' || isStagePreviewWindow(win)));
   const windowLineage = buildSidebarWindowLineage(windows, defaultCwd);
   const effectiveFolderByWinId = new Map(
     windowLineage.map((item) => [item.win.id, item.effectiveFolder]),
@@ -284,7 +290,7 @@ export function LocalTerminalWorkspace({
     folderWindows.find((win) => win.id === rememberedId) ??
     folderWindows.at(-1);
   const activeIsSession = active?.type === 'agent-session';
-  const activeIsPreview = active?.type === 'file';
+  const activeIsPreview = active?.type === 'file' || active?.type === 'artifact';
   // Only terminal tabs have PTY leaves; leaving these unset keeps PTY-only controls (search, split,
   // close confirmation) away from conversations and file / diff previews.
   const activeLeafId = active && isPtyStageWindow(active) ? stage.getActiveLeafId(active) : undefined;
@@ -472,7 +478,9 @@ export function LocalTerminalWorkspace({
 
   // Rebuilt every render; kept stable while nothing changed so the memoized right panel can skip.
   const agentTargets = useShallowStableRecords(agentTargetsLatest) as AgentPromptTarget[];
-  const panelCwd = activePaneCwd ?? selectedCwd;
+  const panelWorkstream = workstreamSnapshot?.workstreams.find(ws => ws.id === stageWorkstreamId);
+  const panelCwd = panelWorkstream?.repos.find(repo => selectedCwd && isSamePath(repo.rootPath, selectedCwd))?.rootPath
+    ?? panelWorkstream?.repos[0]?.rootPath ?? activePaneCwd ?? selectedCwd;
   const commandSignal = [
     activeLeafId ?? '',
     activeLeafState?.commandRunning ? 'run' : 'idle',
@@ -663,7 +671,7 @@ export function LocalTerminalWorkspace({
     const liveWs = new Set(liveWorkstreamKey ? liveWorkstreamKey.split('|') : []);
     const snapshotLoaded = Boolean(workstreamClient.getSnapshot().snapshot);
     setStageTabs((prev) => {
-      let next = pruneStageTabs(prev, (tab) => tab.kind !== 'preview' || ids.has(tab.windowId));
+      let next = pruneStageTabs(prev, (tab) => tab.kind === 'agent' || ids.has(tab.windowId));
       for (const key of Object.keys(next)) {
         const ctx = parseStageContext(key);
         if (ctx?.kind === 'window' && !ids.has(ctx.windowId)) next = forgetStageContext(next, key);
@@ -853,6 +861,19 @@ export function LocalTerminalWorkspace({
       const ids = candidates.includes(id) ? candidates : [...candidates, id];
       applySplitResult(openInStageSplit(splitStateRef.current, primaryAtOpen, id, ids, preferred));
     });
+  });
+
+  const openArtifact = useStableCallback((input: import('../types').ArtifactOpen) => {
+    dismissOverlay();
+    const primary = stagePrimaryId;
+    const ctx = stageContext?.key;
+    const candidates = splitCandidateIds;
+    void artifactStore.open(input, !primary).then((id) => {
+      if (ctx) setStageTabs((prev) => openArtifactTab(prev, ctx, id, !primary));
+      if (primary && stageWindowStore.getSnapshot().activeWindowId === primary) {
+        applySplitResult(openInStageSplit(splitStateRef.current, primary, id, [...candidates, id]));
+      }
+    }).catch((error) => toast.error(error.message));
   });
 
   const closeStageTab = useStableCallback((id: string) => closeTab(id));
@@ -1196,7 +1217,7 @@ export function LocalTerminalWorkspace({
   const showStageTab = (ctxKey: string, key: string | null) => {
     const tab = key ? contextTabs(stageTabsRef.current, ctxKey).tabs.find((item) => item.key === key) : undefined;
     setStageTabs((prev) => activateStageTab(prev, ctxKey, key));
-    if (tab?.kind === 'preview') selectTab(tab.windowId);
+    if (tab && tab.kind !== 'agent') selectTab(tab.windowId);
     else showContextPrimary(ctxKey);
   };
 
@@ -1209,10 +1230,10 @@ export function LocalTerminalWorkspace({
     const wasFocused = focused.kind !== 'primary' && focused.tab.key === key;
     const result = closeStageTabInModel(stageTabsRef.current, ctxKey, key);
     setStageTabs(result.state);
-    if (tab.kind === 'preview') closeTab(tab.windowId);
+    if (tab.kind !== 'agent') closeTab(tab.windowId);
     if (!wasFocused) return;
     const next = result.activeKey ? contextTabs(result.state, ctxKey).tabs.find((item) => item.key === result.activeKey) : undefined;
-    if (next?.kind === 'preview') selectTab(next.windowId);
+    if (next && next.kind !== 'agent') selectTab(next.windowId);
     else showContextPrimary(ctxKey);
   };
 
@@ -1252,7 +1273,7 @@ export function LocalTerminalWorkspace({
     if (!workstreamId || !hadWindow) return;
     const entry = contextTabs(stageTabsRef.current, workstreamContextKey(workstreamId));
     const remembered = entry.tabs.find((tab) => tab.key === entry.activeKey);
-    if (remembered?.kind === 'preview' && windows.some((win) => win.id === remembered.windowId)) selectTab(remembered.windowId);
+    if (remembered && remembered.kind !== 'agent' && windows.some((win) => win.id === remembered.windowId)) selectTab(remembered.windowId);
   };
 
   const handleWorkstreamLeft = useStableCallback(({ workstreamId, activeWorkstreamId }: WorkstreamLeftEvent) => {
@@ -1323,7 +1344,7 @@ export function LocalTerminalWorkspace({
       toggleRightPanel(true);
       return;
     }
-    if (rightPanel && rightTab === 'changes') {
+    if (rightPanel && (rightTab === 'changes' || rightTab === 'snapshots')) {
       toggleRightPanel(false);
     } else {
       changeRightTab('changes');
@@ -1485,7 +1506,7 @@ export function LocalTerminalWorkspace({
   }), []);
   const getLeafCount = useCallback((windowId: string) => stageWindowStore.getWindowLeafIds(windowId).length, []);
   // Every conversation / terminal tab across folders; switching folders keeps the others retained.
-  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file');
+  const stageWindows = windows.filter((win) => win.type === 'agent-session' || win.type === 'terminal' || win.type === 'file' || win.type === 'artifact');
   const sidebarToggleLabel = `${sidebar ? '收起侧栏' : '展开侧栏'} (${formatShortcut(['Mod', 'B'])})`;
   const activeSessionId = activeIsSession ? active?.workerId : undefined;
 
@@ -1567,7 +1588,7 @@ export function LocalTerminalWorkspace({
             onClose={() => closeStageSecondary(ctxKey, focusedKey)}
           />
         );
-      } else if (stagePrimaryWindow?.type === 'file') {
+      } else if (stagePrimaryWindow?.type === 'file' || stagePrimaryWindow?.type === 'artifact') {
         const previewId = stagePrimaryWindow.id;
         node = <StageBackBar backLabel={null} title={stagePrimaryWindow.title} onBack={null} onClose={() => closeTab(previewId)} />;
       }
@@ -1582,7 +1603,7 @@ export function LocalTerminalWorkspace({
     ...new Set([
       ...folderWindows.map((win) => win.id),
       ...(stagePrimaryWindow ? [stagePrimaryWindow.id] : []),
-      ...stageEntry.tabs.flatMap((tab) => (tab.kind === 'preview' ? [tab.windowId] : [])),
+      ...stageEntry.tabs.flatMap((tab) => (tab.kind !== 'agent' ? [tab.windowId] : [])),
     ]),
   ].filter((id) => stageWindowIds.has(id));
   const resolvedSplit = resolveStageSplit(splitState, stagePrimaryId, splitCandidateIds);
@@ -1832,6 +1853,7 @@ export function LocalTerminalWorkspace({
         worktreeActions={worktreeActions}
         agentTargets={agentTargets}
         onAgentPromptSent={focusAgentTarget}
+        onOpenArtifact={openArtifact}
         onOpenPreviewInStage={openPreviewInStage}
         onOpenPreviewInSplit={openPreviewInSplit}
         onOpenAgentInStage={openAgentInStage}
@@ -1880,7 +1902,7 @@ export function LocalTerminalWorkspace({
       <WorkspaceStage
         windows={stageWindows}
         activeId={stagePrimaryId}
-        overlayOpen={stageCovered}
+        overlayOpen={stageCovered || historyOpen || !!pendingClosePane || quickJumpOpen}
         searchOpen={searchOpen}
         getActiveLeafId={stage.getActiveLeafId}
         getLeafCount={getLeafCount}

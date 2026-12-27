@@ -312,7 +312,7 @@ async function locate(input: { cwd: string; integrationId: string; worktreePath?
   if (!main) return fail('unknown', '无法确定主工作区');
   const root = resolve(`${main.path}.aha-worktrees`);
   const path = resolve(input.worktreePath ?? join(root, `integration-${input.integrationId}`));
-  if (!strictlyInside(root, path)) return fail('invalid_input', '整合工作树必须位于 .aha-worktrees 目录内', { worktreePath: path });
+  if (!strictlyInside(root, path) && !strictlyInside(root, await realpath(path).catch(() => path))) return fail('invalid_input', '整合工作树必须位于 .aha-worktrees 目录内', { worktreePath: path });
   return { repo, mainRoot: main.path, branch, path };
 }
 

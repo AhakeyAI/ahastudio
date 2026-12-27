@@ -37,6 +37,7 @@ export function normalizeCandidateFact(text: string): string {
 }
 
 export function memoryTargetKey(target: MemoryRepoTarget): string {
+  if (target.kind === 'workspace') return 'workspace:' + target.id;
   return target.kind === 'session' ? `session:${target.id}`
     : target.kind === 'swarm' ? `swarm:${target.id}`
       : target.kind === 'agent' ? `agent:${target.workstreamId}:${target.id}`

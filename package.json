@@ -41,14 +41,19 @@
     "cmdk": "^1.1.1",
     "electron-updater": "^6.8.11",
     "fft.js": "^4.0.4",
+    "image-size": "^2.4.0",
     "lucide-react": "^1.16.0",
     "onnxruntime-web": "1.26.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.7.284",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "saxes": "^6.0.0",
     "shiki": "^4.6.0",
     "ws": "^8.19.0",
+    "yauzl": "^3.4.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
@@ -56,12 +61,14 @@
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.7",
     "@types/ws": "^8.18.1",
+    "@types/yauzl": "^3.4.0",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^45.1.0",
     "electron-builder": "^26.8.1",
     "esbuild": "^0.25.12",
     "playwright-core": "^1.66.0",
     "typescript": "^5.7.2",
-    "vite": "^6.0.3"
+    "vite": "^6.0.3",
+    "yazl": "^3.3.1"
   }
 }

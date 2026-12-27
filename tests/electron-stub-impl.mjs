@@ -72,3 +72,6 @@ export class Notification {
 }
 
 export default { app, clipboard, ipcMain, dialog, desktopCapturer, systemPreferences, shell, BrowserWindow, safeStorage, screen, nativeTheme, webContents, nativeImage, Notification };
+export class WebContentsView {
+  constructor() { throw Error('unexpected native surface in Node test'); }
+}

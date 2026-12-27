@@ -395,6 +395,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Workstream module "${imp.specifier}" (one-way DAG).`);
     } else if (forbidSwarm && (target === 'electron/swarm' || target.startsWith('electron/swarm/'))) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import Swarm module "${imp.specifier}".`);
+    } else if (rel(fullPath).startsWith('electron/artifacts/') && target.startsWith('electron/artifact-host/')) {
+      violations.push(`${rel(fullPath)}:${imp.line}: Artifact kernel must not import the Electron view host.`);
     } else if (target === 'electron/main' || target === 'electron/ipc' || target.startsWith('electron/ipc/')) {
       violations.push(`${rel(fullPath)}:${imp.line}: ${label} must not import main/IPC module "${imp.specifier}".`);
     } else if (target === 'src' || target.startsWith('src/')) {
@@ -469,6 +471,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     ['agent-drivers', 'Agent driver module'],
     ['persistence', 'Persistence kernel module'],
     ['git', 'Git kernel module'],
+    ['artifacts', 'Artifact kernel module'],
     ['project-brain', 'Project Brain module'],
     ['diagnostics', 'Diagnostics module'],
   ]) {

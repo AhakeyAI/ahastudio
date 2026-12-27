@@ -25,7 +25,7 @@ import { driverCapabilities } from '../driver-capabilities.js';
 import {
   JSON_RPC_2_ENVELOPE, JsonlRpc, JsonlRpcClosedError, JsonlRpcError, JsonlRpcWriteError, type JsonlRecord,
 } from '../jsonl-rpc.js';
-import { AcpRequestError } from './acp-form-elicitation.js';
+import { ACP_FORM_ELICITATION_METHOD, AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
 
 const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
@@ -68,6 +68,7 @@ interface AcpTurn {
 }
 
 export interface AcpDriverOptions {
+  roomPolicy?: 'read-only' | 'workspace-write';
   /** How long a written prompt waits for the agent's first sign of work before it counts as accepted. */
   acceptanceWindowMs?: number;
   requestTimeoutMs?: number;
@@ -187,6 +188,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private readonly secrets: readonly string[];
   private pendingInstructions: string | null = null;
   private initialized: Obj | null = null;
+  private roomPolicy?: 'read-only' | 'workspace-write';
   private acpSessionId: string | null = null;
   private scope: PermissionExecutionScope;
   private readonly launchedFullAccess: boolean;
@@ -228,6 +230,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     options: AcpDriverOptions = {},
   ) {
     if (options.ahaMcp) validateApprovedTools(options.ahaMcp.approvedTools);
+    this.roomPolicy = options.roomPolicy;
     this.provider = spec.driver;
     this.capabilities = { resume: true, steer: driverCapabilities(spec.driver).supportsSteer, policies: driverCapabilities(spec.driver).policies };
     this.acceptanceWindowMs = options.acceptanceWindowMs ?? 1_500;
@@ -346,10 +349,15 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }));
   }
 
-  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
+  async open({ roomPolicy, cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
-    network?: boolean; developerInstructions?: string;
+    network?: boolean; developerInstructions?: string; roomPolicy?: 'read-only' | 'workspace-write';
   } & DriverPermissionInput): Promise<string> {
+    this.roomPolicy ??= roomPolicy;
+    if (this.roomPolicy && (this.provider !== 'opencode' || this.roomPolicy !== 'read-only' ||
+        policy !== 'read-only' || (roomPolicy && roomPolicy !== this.roomPolicy))) {
+      throw Error('讨论室 OpenCode 仅支持受限只读');
+    }
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.opening = true;
     try {
@@ -571,9 +579,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
 
   private initialize(): Promise<Obj> {
     if (this.initialized) return Promise.resolve(this.initialized);
+    const capabilities = { ...this.spec.dialect.clientCapabilities };
+    if (this.roomPolicy) delete capabilities.elicitation;
     return this.rpc.request('initialize', {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...this.spec.dialect.clientCapabilities },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...capabilities },
       clientInfo: appClientInfo(),
     }).then((value) => {
       const response = object(value);
@@ -931,6 +941,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
       if (turn && settled.notice) this.timeline(turn, { type: 'notice', level: 'info', text: settled.notice });
       return settled.reply;
     }
+    // A room never renders forms, even if a provider ignores initialize or
+    // sends an unsupported schema. Do not parse, retain or echo those fields.
+    if (this.roomPolicy && method === ACP_FORM_ELICITATION_METHOD) {
+      return this.ask(method, { kind: 'question', questions: [], reply: () => ({ action: 'cancel' }) });
+    }
     const claimed = dialect.request?.(method, params);
     if (method === 'session/request_permission') return this.permission(object(params), claimed);
     if (claimed?.kind === 'question') return this.ask(method, claimed);
@@ -961,6 +976,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     // A sandboxed worker's answers never persist: no "always" option in either direction.
     const reject = pick(this.scope === 'direct' ? ['reject_once', 'reject_always'] : ['reject_once']);
     const select = (option: Obj | undefined) => (option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : cancelled);
+    // A hidden room cannot approve tools or persist a permission choice.
+    if (this.roomPolicy) return select(pick(['reject_once']));
     // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     const aha = claimed ? null : this.ahaDecision(object(request.toolCall));
@@ -1011,11 +1028,15 @@ export class AcpSessionDriver implements AgentSessionDriver {
     return 'decision' in response && response.decision === 'accept' ? select(allow) : select(reject);
   }
 
-  /** Questions always wait for the person, whatever the policy. */
+  /** Interactive sessions ask the person. Hidden rooms decline without waiting. */
   private async ask(method: string, claimed: Extract<AcpClaimedRequest, { kind: 'question' }>): Promise<unknown> {
     const turn = this.active;
     if (!turn || this.stopping) return claimed.reply(null);
     this.sawEvidence(turn);
+    if (this.roomPolicy) {
+      this.events.onRoomQuestion?.(turn.turnKey);
+      return claimed.reply(null);
+    }
     const signal = AbortSignal.any([this.disconnect.signal, turn.abort.signal]);
     let answers: Record<string, string[]> | null = null;
     try {

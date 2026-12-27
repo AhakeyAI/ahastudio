@@ -22,7 +22,8 @@ const drafts = new Map<string, ComposerDraft>();
 
 const storage = () => {
   try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
+    const candidate = typeof localStorage === 'undefined' ? null : localStorage;
+    return candidate && typeof candidate.getItem === 'function' && typeof candidate.setItem === 'function' && typeof candidate.removeItem === 'function' ? candidate : null;
   } catch {
     return null;
   }

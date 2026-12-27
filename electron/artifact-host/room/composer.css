@@ -1,0 +1,92 @@
+/* The chat column uses its own width, independently of the stage and sidebar. */
+#chat{container-type:inline-size;color:#222626;min-width:0}
+#chat .toolbar{padding:10px 12px 10px 18px;flex:none}
+#chat .toolbar .row{gap:5px}
+#chat .toolbar strong{font-size:15px;letter-spacing:.02em}
+#chat .scroll{padding:16px 16px 2px 18px;scrollbar-gutter:auto;overscroll-behavior:contain}
+#chat .meta{color:#909493;font-size:11px}
+#chat article{margin:0 0 23px}
+#chat .answer{color:#262d2c;font-size:14px;line-height:1.72}
+#chat .question{border-radius:15px 15px 4px 15px;padding:9px 13px;line-height:1.64;background:#f2f4f4}
+#chat .question .previewText{color:#657471}
+#chat .actions{gap:12px;row-gap:3px}
+#chat article .actions .link{color:#62706d;padding:1px 0;font-size:12px;font-weight:450}
+#chat article .actions .link:hover{background:none;color:#194b40}
+#chat .job{border:0;padding:0;margin:14px 0 5px;background:none}
+#chat .job .agent{margin:0 0 6px;gap:7px;align-items:center;color:#313a38}
+#chat .job .portrait,#chat .job .portrait svg{width:22px;height:22px}
+#chat .job .agent small{font-size:11px;font-weight:400;color:#888f8f}
+#chat .composer{flex:none;max-height:55%;overflow:auto;padding:8px 13px 14px;background:#fff;box-shadow:0 -7px 14px #fffd}
+#chat .rosterLine{padding:0 3px;margin:0 0 6px;gap:5px}
+#chat #avatars{min-width:0;overflow-x:auto;scrollbar-width:none;padding:4px;gap:9px}
+#chat #avatars button{flex:none;transition:box-shadow .15s}
+#avatars button:hover{box-shadow:0 0 0 3px #e9edec}
+#chat #avatars .chosen{outline-color:#3e907b;outline-offset:2px}
+#chat #invite{display:flex;align-items:center;gap:2px;color:#555e5a;font-size:13px;font-weight:500;border-radius:7px;padding:4px 6px}
+#invite svg{width:15px;height:15px}
+#chat #inputBox{border:1px solid #e2e5e5;border-radius:20px;padding:11px 9px 8px;box-shadow:0 2px 9px #14252609,0 1px 2px #14252603}
+#chat #inputBox:focus-within{border-color:#bac9c5;box-shadow:0 3px 14px #1225220b}
+#chat #question{box-sizing:border-box;margin:0 0 7px;width:100%;max-height:min(150px,18vh);min-height:53px;padding:1px 5px 5px;field-sizing:content;border:0;outline:none;line-height:1.55;font-size:14px;background:none;overflow-y:auto}
+#chat #question::placeholder{color:#929796}
+#composeBar,.barGroup,#chat #composeBar button,#chat #inputBox label.compactMenu{display:flex;align-items:center;justify-content:center;min-width:0}
+#composeBar{justify-content:space-between;gap:3px}
+.barGroup{flex:none;gap:2px}
+.barGroup.end{gap:5px}
+#chat #composeBar button,#chat #inputBox label.compactMenu{position:relative;flex:none;cursor:pointer;height:30px;color:#343a39;font-size:12px;padding:0 4px;border:0;border-radius:7px;background:transparent;gap:4px}
+#chat #composeBar button:hover:enabled,#chat #inputBox label.compactMenu:hover{background:#f3f5f5}
+#chat #composeBar button:disabled,#chat #inputBox label:has(select:disabled){opacity:.46;cursor:default}
+#chat #inputBox #policyLabel{color:#767e7c;font-weight:400}
+#chat #inputBox label.compactMenu:focus-within{outline:2px solid #bdd5cf}
+.compactMenu span{max-width:64px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#versionMenu:after{content:"";display:block;width:5px;height:5px;border:solid currentColor;border-width:0 1.3px 1.3px 0;transform:translateY(-1px) rotate(45deg)}
+.compactMenu select{position:absolute;inset:0;opacity:0;cursor:pointer;padding:0;width:100%;height:100%}
+#chat #composeBar #attach,#chat #composeBar #chatMic{width:27px;padding:0}
+#composeBar .symbol{width:18px;height:18px}
+#composeBar #attach .symbol{width:21px;height:21px}
+#chat #composeBar #ask,#chat #chatFinish{display:grid;place-items:center;border:0;padding:0;color:white;background:#0874d5;width:30px;height:30px;flex:none;border-radius:50%}
+#chat #ask svg,#chat #chatFinish svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#chat #composeBar #ask:hover:enabled,#chat #chatFinish:hover:enabled{background:#0666bb}
+#chat #composeBar #ask:disabled{background:#e7ebea;color:#939998;opacity:1}
+#chat #ask.stop svg{display:none}
+#chat #ask.stop:before{content:"";width:10px;height:10px;background:currentColor;border-radius:2px}
+#chatRecording{padding:4px 3px 0}
+#chatTranscript{height:46px;font-size:13px;color:#38574e;line-height:1.6;overflow:auto;padding:1px 4px}
+#chatWave{display:block;min-width:0;flex:1;height:36px}
+#chatSelection,#chat .quote{padding:3px 5px 3px 8px;margin:0 0 8px;gap:3px;border-radius:11px}
+#chatSelection{background:#eaf6f2;color:#16614e}
+#chatLocate{flex:1;min-width:0;gap:7px;display:flex;align-items:center;text-align:left;border:0;padding:2px;background:none;font-size:12px}
+#chatLocate img{height:23px;width:34px;object-fit:cover;border:1px solid #0001;border-radius:4px}
+#chatLocate span,.fileChip span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#chatClear{width:24px;height:24px;color:inherit}
+#chatClear svg{width:15px;height:15px}
+#materials{display:flex;gap:6px;overflow:auto;margin-bottom:9px}
+.fileChip{display:flex;gap:6px;align-items:center;flex:none;max-width:84%;background:#f4f5f5;padding:4px 5px 4px 8px;border-radius:9px;font-size:12px}
+.fileChip img{width:26px;height:26px;border-radius:4px;object-fit:cover}
+.fileChip button{border:0;padding:0;font-size:15px;background:transparent;width:19px;flex:none}
+#chat .fileRef{display:block;color:#566d67;font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+#chat #picker{flex-wrap:wrap;padding:0 4px 8px}
+#partial{overflow-wrap:anywhere}
+@container (max-width:355px){
+  #chat .composer{padding:6px 9px 10px}
+  #chat #inputBox{padding-inline:7px}
+  .barGroup,.barGroup.end{gap:1px}
+  #chat #composeBar button,#chat #inputBox label.compactMenu{padding-inline:3px}
+  #versionMenu span{max-width:49px}
+}
+@container (min-width:400px){
+  #chat .composer{padding:8px 16px 16px}
+  #chat #composeBar button,#chat #inputBox label.compactMenu{font-size:13px}
+  .barGroup.end{gap:7px}
+}
+#details .proposal{font-size:13px;line-height:1.65;color:#36504a}
+.proposal .planTag{display:inline-block;background:#e3f6ed;color:#136149;padding:4px 10px;border-radius:8px;font-weight:600}
+#details .proposal h4{font-size:15px;color:#19342e}
+#details .proposal pre{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;max-height:none}
+#details .proposal .planBefore{background:#fff0ec;color:#833625}
+#details .proposal .planAfter{background:#e8f6ef;color:#155640}
+#details .proposal label{display:flex;align-items:flex-start;gap:7px;margin:12px 0}
+#details .proposal input{flex:none;accent-color:#216c59}
+#details .proposal textarea{resize:vertical;box-sizing:border-box;min-height:65px}
+.proposal summary,.proposal button{overflow-wrap:anywhere;white-space:normal}
+.proposal button{margin:8px 0;display:block}
+.proposal .planRecord{width:100%;text-align:left;padding:12px}

@@ -258,7 +258,7 @@ export async function deliverPromptToPty(
           break;
         }
         const retryRes = await writeFn(opts.ptyId, '\r');
-        if (!retryRes.ok) break;
+        if (!retryRes.ok) return {ok:false,error:retryRes.error ?? 'Failed to resubmit prompt'};
       }
     }
   }

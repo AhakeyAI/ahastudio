@@ -112,11 +112,13 @@ export function GitWorktreesPanel({
   refreshSignal: number;
   onNotify: (message: string) => void;
   onChanged: () => void;
-  actions: WorktreeHostActions;
+  actions: WorktreeHostActions | Pick<WorktreeHostActions, 'openTerminal' | 'selectProject' | 'pickDirectory'>;
   delivery?: WorktreeDeliveryScope | null;
   selectedKey?: string;
   onPreview?: (target: PanelPreviewTarget) => void;
 }) {
+  // Only the workbench owns terminal lifetimes and delivery administration.
+  const workbench = 'releaseTerminalsIn' in actions;
   const [worktrees, setWorktrees] = useState<GitWorktreeEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -321,14 +323,14 @@ export function GitWorktreesPanel({
       {delivery && (
         <div className="gds-scope-bar">
           <span className="gds-scope-label" title={delivery.label}>{delivery.scope.kind === 'workstream' ? 'Workstream' : 'Swarm'} · {delivery.label}</span>
-          <GitDeliveryChip scope={delivery.scope} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
+          {workbench && <GitDeliveryChip scope={delivery.scope} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />}
         </div>
       )}
-      {delivery && deliveryOpen && (
+      {workbench && delivery && deliveryOpen && (
         <GitDeliverySettings key={scopeKey} scope={delivery.scope} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
       )}
       {delivery && deliveryEntry?.error && !snapshot && <p className="wrp-inline-error">{deliveryEntry.error}</p>}
-      {delivery && view.progress && (
+      {workbench && delivery && view.progress && (
         <GitIntegrationBar
           scope={delivery.scope}
           progress={view.progress}
@@ -336,8 +338,8 @@ export function GitWorktreesPanel({
           onTakeoverInFlight={(value) => setTakeoverInFlightFor(scopeKey, value)}
         />
       )}
-      {delivery && snapshot && <GitApprovalBar key={scopeKey} scope={delivery.scope} snapshot={snapshot} />}
-      {delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
+      {workbench && delivery && snapshot && <GitApprovalBar key={scopeKey} scope={delivery.scope} snapshot={snapshot} />}
+      {workbench && delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
 
       {configuring && (
         <SetupForm key={cwd} cwd={cwd} onClose={() => setConfiguring(false)} onNotify={onNotify} />
@@ -372,7 +374,7 @@ export function GitWorktreesPanel({
         />
       )}
 
-      {removing && (
+      {workbench && removing && (
         <RemoveWorktreeConfirm
           key={removing.path}
           worktree={removing}
@@ -478,7 +480,7 @@ export function GitWorktreesPanel({
                   >
                     <FolderInput size={12} /> 切换到此
                   </button>
-                  {!w.isMainWorktree && !row.isIntegration && (
+                  {workbench && !w.isMainWorktree && !row.isIntegration && (
                     <IconButton label="删除工作树" className="is-danger" onClick={() => setRemoving(w)}>
                       <Trash2 size={13} />
                     </IconButton>

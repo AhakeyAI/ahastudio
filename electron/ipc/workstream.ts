@@ -3,6 +3,7 @@ import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
 import { buildWorkstreamSnapshot, summarizeWorkstream } from '../workstream/workstream-view.js';
 import { AGENT_MODEL_ROLES, isAgentModelRole, taskModelRole, type AgentModelRole } from '../agent-runtime/model-settings.js';
@@ -47,7 +48,9 @@ export interface WorkstreamIpcHost {
   orchestratorTimeline?: (sessionId: string) => WorkerTimelineSnapshot | null | Promise<WorkerTimelineSnapshot | null>;
   /** Live timeline patches of standalone sub-agents. */
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
-  /** Resolves a folder to its Git root and default branch (null: not a repository). */
+  /** Resolves the selected directory to its current workspace capabilities. */
+  resolveWorkspace?: (path: string) => Promise<{ rootPath: string; kind: 'git' | 'folder'; gitState: 'ready' | 'unborn' | 'none'; defaultBranch: string | null }>;
+  /** Legacy test/embedding hook; Git-only callers keep their original behavior. */
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
@@ -68,6 +71,13 @@ export interface WorkstreamIpcHost {
  * action is taken as the person (`role: 'user'`): identity comes from the sender check, never from
  * renderer arguments, and every high-risk action names the real (workstreamId, agentId, requestId).
  */
+export async function resolveWorkstreamWorkspace(path: string, userData?: string, inspect = inspectWorkspaceDirectory) {
+  const workspace = await inspect(path, { checkSelectable: true, userData });
+  if (!workspace.ok) throw new WorkstreamError('invalid_argument', workspace.error, { reason: workspace.code, detail: workspace.detail });
+  return { rootPath: workspace.rootPath, kind: workspace.kind, gitState: workspace.gitState,
+    defaultBranch: workspace.kind === 'git' ? workspace.branch ?? 'main' : null };
+}
+
 export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost): { dispose: () => void } {
   const authorize = host.authorize ?? mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const settleForRead = () => (typeof host.service.store.settleForRead === 'function'
@@ -87,6 +97,9 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
           return { ok: true, ...result };
         } catch (error) {
           await settleForRead();
+          if ((name === 'create' || name === 'bind-repo') && error instanceof WorkstreamError && error.data?.reason) {
+            return { ok: false, code: error.code, data: error.data, error: error.message };
+          }
           throw error;
         }
       },
@@ -177,10 +190,12 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   });
 
   // Workstreams and repositories ------------------------------------------------------------------
-  const resolveRepo = async (path: string) => {
-    const resolved = host.resolveRepo ? await host.resolveRepo(path) : { rootPath: path, defaultBranch: 'main' };
-    if (!resolved) throw new WorkstreamError('invalid_argument', `不是 Git 仓库：${path}`);
-    return resolved;
+  const resolveWorkspace = async (path: string) => {
+    if (host.resolveWorkspace) return host.resolveWorkspace(path);
+    if (!host.resolveRepo) return resolveWorkstreamWorkspace(path);
+    const repo = await host.resolveRepo(path);
+    if (!repo) throw new WorkstreamError('invalid_argument', `不是 Git 仓库：${path}`);
+    return { ...repo, kind: 'git' as const, gitState: 'ready' as const };
   };
   secure('set-active', z.object({ workstreamId }).strict(), (input) => {
     service.store.setActiveWorkstream(input.workstreamId);
@@ -192,8 +207,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
-      const repo = await resolveRepo(path);
-      repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
+      repos.push(await resolveWorkspace(path));
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
     const workstream = service.store.createWorkstream({
@@ -236,8 +250,8 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     },
   });
   secure('bind-repo', z.object({ workstreamId, repoPath: absolutePath, label: z.string().trim().min(1).max(120).optional() }).strict(), async (input) => {
-    const repo = await resolveRepo(input.repoPath);
-    return { repo: service.store.bindRepo(input.workstreamId, { rootPath: repo.rootPath, defaultBranch: repo.defaultBranch, ...(input.label ? { label: input.label } : {}) }) };
+    const repo = await resolveWorkspace(input.repoPath);
+    return { repo: service.store.bindRepo(input.workstreamId, { ...repo, ...(input.label ? { label: input.label } : {}) }) };
   });
   secure('unbind-repo', z.object({ workstreamId, repoId: z.string().min(1).max(120) }).strict(), (input) => ({
     removed: service.store.unbindRepo(input.workstreamId, input.repoId),

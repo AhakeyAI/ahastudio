@@ -3,13 +3,14 @@
 // AgentSessionManager generalization the desktop wiring relies on (Workstream MCP without the lobby,
 // onSessionIdle / wakeSession, person-turn signal).
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import electron from 'electron';
 
-import { registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
+import { inspectWorkspaceDirectory } from '../dist-electron/git/workspace-inspect.js';
+import { resolveWorkstreamWorkspace, registerWorkstreamIpc, WORKSTREAM_CHANGE_THROTTLE_MS } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { WorkstreamAgentModels } from '../dist-electron/workstream/workstream-agent-models.js';
@@ -425,4 +426,32 @@ test('IPC: Workstream lifecycle channels are strict and act as the person', asyn
   assert.equal(deleted.ok, true);
   assert.equal(store.getWorkstream(other.id), undefined);
   assert.equal(deleted.activeWorkstreamId, ws.id);
+});
+
+test('folder IPC create and bind persist capabilities, reject ownership and permission errors before registration', async t => {
+  const root = tmpDir(t, 'aha-ipc-folders-');
+  const empty = join(root, 'empty'), unborn = join(root, 'unborn');
+  mkdirSync(empty); execFileSync('git', ['init', '-q', unborn]);
+  let stderr;
+  const { invoke, store } = await setup(t, { host: { resolveWorkspace: path =>
+    resolveWorkstreamWorkspace(path, join(root, 'profile'), (cwd, opts) => inspectWorkspaceDirectory(cwd, {
+      ...opts, ...(stderr ? { runGit: async () => ({ exitCode: 128, stderr, stdout: '', truncated: false }) } : {}),
+    })) } });
+  const create = () => invoke('create', { title: 'example', goal: 'test', repoPaths: [empty] });
+  const created = await create();
+  assert.equal(created.ok, true, created.error);
+  assert.equal(created.workstream.repos[0].kind, 'folder');
+  const workstreamId = created.workstream.id;
+  const bound = await invoke('bind-repo', { workstreamId, repoPath: unborn });
+  assert.equal(bound.repo.gitState, 'unborn');
+  const count = store.listWorkstreams().length;
+  for (const [detail, code] of [['fatal: detected dubious ownership', 'dubious-ownership'], ['fatal: permission denied', 'permission-denied']]) {
+    stderr = detail;
+    for (const result of [await create(), await invoke('bind-repo', { workstreamId, repoPath: empty })]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.data.reason, code);
+    }
+  }
+  assert.equal(store.listWorkstreams().length, count);
+  assert.deepEqual(readdirSync(empty), []);
 });

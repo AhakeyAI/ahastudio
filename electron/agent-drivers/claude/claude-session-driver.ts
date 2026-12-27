@@ -5,11 +5,12 @@
 //   claude-streamed-block-identity.ts, claude-streamed-thinking.ts
 // - src/main/claude/structured/permissions/claude-structured-inbound-control.ts, claude-permission-mode-ladder.ts
 // - src/main/claude/structured/turns/claude-result-outcome.ts
+import { roomToolAllowed, roomToolDenial } from '../room-tools.js';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentOutputSlice,
   AgentRuntimeResponse,
-  AgentSessionDriver,
+  AgentSessionDriver, RoomRootBinding,
   AgentSessionEvents,
   AgentSessionPolicy,
   AgentTurnAttachment,
@@ -210,6 +211,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private readonly modeRefusals = new Map<ClaudePermissionMode, { permanent: boolean; until: number; code: string }>();
   /** The host chose Claude's mode (at launch or live), so `own` can only be restored by a relaunch. */
   private modeSetByHost: boolean;
+  private roomPolicy?:'workspace-write'|'read-only';
+  private roomRoot?: RoomRootBinding;
   private openCwd: string | null = null;
   private opening = false;
   private pickedWhileStarting: AgentPermissionState | null = null;
@@ -280,10 +283,16 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
-  async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
+  async open({ roomPolicy, roomDemo, roomRoot, cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
+    roomPolicy?:'workspace-write'|'read-only'; roomDemo?:boolean; roomRoot?: RoomRootBinding;
   } & DriverPermissionInput): Promise<string> {
+    if(roomDemo || (roomPolicy && roomPolicy !== policy)) throw Error('讨论室驱动或权限不匹配');
+    if (roomPolicy === 'workspace-write' && (roomRoot?.path !== cwd || !roomRoot.valid()))
+      throw Error('项目目录已失效，请重新绑定项目目录');
+    this.roomRoot = roomRoot;
+    this.roomPolicy=roomPolicy;
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.openCwd = cwd;
     this.opening = true;
@@ -295,7 +304,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
           hooks: {
             PostToolUse: [{ hookCallbackIds: [STEER_HOOK] }],
             Stop: [{ hookCallbackIds: [STEER_HOOK] }],
-            PreToolUse: [
+            PreToolUse: roomPolicy ? [{hookCallbackIds:['aha-room-boundary']}] : [
               ...(this.scope === 'sandboxed-worker' && this.events.hardBoundaryChecker
                 ? [{ hookCallbackIds: ['aha-worker-boundary'] }] : []),
               { matcher: CLAUDE_READ_ONLY_HOOK_MATCHER, hookCallbackIds: [CLAUDE_READ_ONLY_HOOK_ID] },
@@ -1473,6 +1482,13 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   private handleHookCallback(req: Obj): Obj {
+    if(this.roomPolicy && req.callback_id==='aha-room-boundary'){
+      const hook=asObject(req.input);
+      const allowed=!!this.active&&!this.stopping&&roomToolAllowed('claude',this.roomPolicy,this.openCwd,
+        asNonEmptyText(hook.cwd)??undefined,asText(hook.tool_name)??'',asObject(hook.tool_input),this.roomRoot);
+      return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',
+        permissionDecisionReason:allowed?'Room workspace tool':roomToolDenial(this.roomRoot)}};
+    }
     if (req.callback_id === 'aha-worker-boundary' && this.scope === 'sandboxed-worker') {
       const hook = asObject(req.input);
       const toolName = asText(hook.tool_name) ?? '';
@@ -1583,6 +1599,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     }
     this.sawEvidence(turn);
 
+    if(this.roomPolicy){
+      return roomToolAllowed('claude',this.roomPolicy,this.openCwd,asNonEmptyText(req.cwd)??undefined,toolName,input,this.roomRoot)
+        ? {behavior:'allow',updatedInput:input} : {behavior:'deny',message:roomToolDenial(this.roomRoot)};
+    }
     // Plane-approved tools need no driver prompt, including in read-only mode.
     // Other Aha tools go to the person in every tier but full-auto, which refuses them.
     // A request only the person may answer skips every allowlist below and goes to the person.

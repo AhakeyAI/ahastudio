@@ -41,6 +41,7 @@ function createAgentIpcHarness(t, opts = {}) {
   });
 
   const ctx = {
+    terminalTracker:opts.tracker,
     liveWindow: () => ({
       webContents: contents,
       isFocused: () => opts.focused ?? true,
@@ -56,7 +57,8 @@ function createAgentIpcHarness(t, opts = {}) {
   const agentCtrl = registerAgentIpc(ctx, {
     store: opts.store,
     hookServer: opts.hookServer,
-    sendInput: ptyCtrl.sendInput,
+    sendInput: opts.sendInput ?? ptyCtrl.sendInput,
+    validateArtifact: opts.validateArtifact,
   });
   t.after(() => agentCtrl.dispose());
 
@@ -722,4 +724,42 @@ setTimeout(() => process.exit(0), 250);
   assert.equal(capturedEnv.ptyId, created.ptyId);
   assert.equal(capturedEnv.port, String(hookServer.port));
   assert.equal(capturedEnv.piStatus, '1');
+});
+
+for(const mode of ['stale','cancelled','valid'])test('artifact PTY delivery '+mode,async t=>{
+ const {randomUUID}=await import('node:crypto');
+ const guard={instanceId:randomUUID(),token:randomUUID()};
+ const writes=[];let checks=0;
+ const {call}=createAgentIpcHarness(t,{
+   validateArtifact:async input=>{checks++;assert.deepEqual(input,guard);return mode==='valid'||(mode==='cancelled'&&writes.length===0)},
+   sendInput:async(_,data)=>{writes.push(data);return {ok:true}}
+ });
+ const result=await call('agent:send-prompt',{ptyId:'local-agent',prompt:'guarded',submit:true,artifactGuard:guard});
+ assert.equal(result.ok,mode==='valid');
+ assert.equal(writes.length,mode==='valid'?2:mode==='cancelled'?1:0);
+ assert.equal(writes.includes('\r'),mode==='valid');
+ assert.equal(checks,mode==='stale'?1:2);
+});
+
+test('artifact PTY refuses a held draft retry after its frame expires', async (t) => {
+  const { randomUUID } = await import('node:crypto');
+  let checks = 0;
+  const writes = [];
+  const { call } = createAgentIpcHarness(t, {
+    tracker: { captureTail: () => '[Pasted text #1]', getLastOutputAtMs: () => 0 },
+    validateArtifact: async () => ++checks < 3,
+    sendInput: async (_, data) => {
+      writes.push(data);
+      return { ok: true };
+    },
+  });
+  const result = await call('agent:send-prompt', {
+    ptyId: 'local-agent',
+    prompt: 'synthetic',
+    submit: true,
+    artifactGuard: { instanceId: randomUUID(), token: randomUUID() },
+  });
+  assert.equal(checks, 3);
+  assert.equal(writes.length, 2);
+  assert.equal(result.ok, false);
 });

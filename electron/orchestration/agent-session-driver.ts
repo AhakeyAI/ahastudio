@@ -20,6 +20,13 @@ export type AgentProvider = AgentDriverId;
  */
 export type AgentSessionPolicy = 'read-only' | 'workspace-write' | 'full-auto';
 
+/** Host-only capability pinned when the room opens. Never rebind it on driver restart. */
+export interface RoomRootBinding {
+  readonly path: string;
+  readonly invalidated: AbortSignal;
+  valid(): boolean;
+}
+
 /**
  * Outcome of handing a prompt to the provider. `not_accepted` means the provider never took it, so
  * the caller may deliver it another way; `unknown_acceptance` means it may be running and must not
@@ -149,11 +156,15 @@ export type AgentGoalAction =
   | { type: 'resume' }
   | { type: 'set'; objective: string };
 
+export const ROOM_INPUT_REQUIRED = '讨论室无法回答交互问题，本轮已停止。请在消息中补充信息后重试。';
+
 /**
  * Callbacks are keyed by the `turnKey` the caller passed to `startTurn`. A completed turn only says
  * the provider stopped; whether the work is accepted is the caller's decision.
  */
 export interface AgentSessionEvents {
+  /** A hidden room cannot present a provider's question. Never supply an answer. */
+  onRoomQuestion?: (turnKey: string) => void;
   hardBoundaryChecker?: (facts: import('./permission-policy.js').PermissionRequestFacts) => string | null;
   onTurnStarted: (turnKey: string) => void;
   onTurnCompleted: (turnKey: string, result: AgentTurnResult) => void;
@@ -248,6 +259,9 @@ export interface AgentSessionDriver {
   /** `developerInstructions` are set on the conversation, e.g. the Coordinator rules in orchestration mode. */
   open(input: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
+    roomDemo?: boolean;
+    roomRoot?: RoomRootBinding;
+    roomPolicy?:'workspace-write'|'read-only';
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string>;
   /** `model`, `effort`, `policy`, and `network` apply to this turn and stay in effect for later ones. */

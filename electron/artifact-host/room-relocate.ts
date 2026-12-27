@@ -1,0 +1,196 @@
+import { workspaceKey } from '../snapshots/snapshot-manager.js';
+import { RoomHistory } from './room-turn.js';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { mkdir, readFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { join, resolve, sep } from 'node:path';
+import { writeFileDurable } from '../persistence/durable-file-write.js';
+import type { WorkstreamStore } from '../workstream/workstream-store.js';
+import type { ArtifactWorkspaceBinding } from '../artifacts/workspace-binding.js';
+import type { WorkspaceWriteMutex } from '../agent-runtime/workspace-write-mutex.js';
+
+function key(p: string) {
+  const path = resolve(p).split(sep).join('/');
+  return ['darwin', 'win32'].includes(process.platform) ? path.toLowerCase() : path;
+}
+function identity(root: string) {
+  try {
+    const s = statSync(root, { bigint: true });
+    accessSync(root, constants.R_OK);
+    if (s.isDirectory() && s.ino && realpathSync.native(root) === root)
+      return [s.dev, s.ino, s.birthtimeNs].join('.');
+  } catch {
+    /* Offline rooms retain their last known identity. */
+  }
+  return '';
+}
+export function overlaps(path: string, others: string[]) {
+  const a = key(path);
+  if (others.some((p) => key(p) === a)) throw Error('此目录已绑定其他项目');
+  return others.some((p) => a.startsWith(key(p) + '/') || key(p).startsWith(a + '/'));
+}
+type Pin = { root: string; identity: string; hash: string; history: string };
+export class RoomRelocate {
+  private busy = false;
+  private pins = new Map<string, Pin>();
+  constructor(
+    private store: WorkstreamStore,
+    private binding: ArtifactWorkspaceBinding,
+    private mutex: WorkspaceWriteMutex,
+    private dir: string,
+    private pick: () => Promise<string | undefined>,
+    private confirm: (message: string, path: string) => Promise<boolean>,
+    private blocked: (id: string) => boolean,
+    private list?: (key: string) => Promise<Record<string, unknown>[]>,
+  ) {}
+  private project(id: string) {
+    const ws = this.store.getWorkstream(id);
+    if (!ws || ws.isDefault || ws.repos.length !== 1 || id !== this.store.getActiveWorkstreamId())
+      throw Error('项目已切换');
+    return ws;
+  }
+  private file(id: string, root: string) {
+    return join(
+      this.dir,
+      createHash('sha256')
+        .update(JSON.stringify([id, root]))
+        .digest('hex') + '.binding',
+    );
+  }
+  private async save(id: string, p: Pin) {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    const f = this.file(id, p.root);
+    await writeFileDurable(f + '.' + randomUUID(), f, JSON.stringify(p), 0o600);
+  }
+  history(root: string) {
+    return this.pins.get(root)?.history ?? root;
+  }
+  valid(root: string) {
+    const p = this.pins.get(root);
+    return !p || identity(root) === p.identity;
+  }
+  async check(id: string, initialize: boolean) {
+    const root = this.project(id).repos[0].rootPath;
+    let pin = this.pins.get(root);
+    if (!pin) {
+      try {
+        pin = JSON.parse(await readFile(this.file(id, root), 'utf8')) as Pin;
+        if (!pin.identity || pin.root !== root) throw Error('目录绑定异常');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      }
+    }
+    const current = identity(root);
+    if (pin) this.pins.set(root, pin);
+    if (!current || (pin && pin.identity !== current)) return { valid: false };
+    if (initialize) {
+      if ((await this.binding.inspect(root)).rootPath !== root) throw Error('目录授权失效');
+      const { dirtyHash } = await this.binding.snapshots.measureWorkingDigest(root);
+      if (identity(root) !== current || this.project(id).repos[0].rootPath !== root) return { valid: false };
+      pin = { root, identity: current, hash: dirtyHash, history: pin?.history ?? root };
+      await this.save(id, pin);
+      this.pins.set(root, pin);
+    }
+    return { valid: !!pin };
+  }
+  unavailableRoot(id: string) {
+    const root = this.project(id).repos[0].rootPath;
+    if (identity(root) && this.valid(root)) throw Error('目录已恢复，请重新打开项目');
+    return root;
+  }
+  async archive(id: string, snapshotId?: string, path?: string) {
+    const root = this.project(id).repos[0].rootPath;
+    const original = this.history(root);
+    const key = workspaceKey(original);
+    const versions = ((await this.list?.(key)) ?? []).map((v) => ({
+      id: String(v.snapshotId),
+      label: String(v.label),
+    }));
+    const rows = (await new RoomHistory(this.dir, original).load()).map(({ name, text }) => ({ name, text }));
+    if (snapshotId && !versions.some((v) => v.id === snapshotId)) throw Error('快照已过期或不属于该项目');
+    const files = snapshotId
+      ? Object.keys((await this.binding.snapshots.openSnapshotFiles(key, snapshotId)).entries)
+      : [];
+    const file =
+      snapshotId && path && files.includes(path)
+        ? await this.binding.snapshots.readSnapshotFile(key, snapshotId, path)
+        : null;
+    if (this.project(id).repos[0].rootPath !== root) throw Error('项目已切换');
+    return {
+      versions,
+      rows,
+      files: files.slice(0, 5000),
+      content: file?.binary ? '二进制文件' : file?.content,
+      truncated: file?.truncated,
+    };
+  }
+  async move(id: string) {
+    if (this.busy) throw Error('正在重定位');
+    this.busy = true;
+    try {
+      const ws = this.project(id),
+        repo = ws.repos[0],
+        prior = repo.rootPath;
+      if ((await this.check(id, false)).valid || (!this.pins.has(prior) && identity(prior)))
+        throw Error('原目录仍然有效');
+      const check = () => {
+        const current = this.project(id).repos[0];
+        if (
+          current.rootPath !== prior ||
+          current.repoId !== repo.repoId ||
+          this.blocked(id) ||
+          this.store.isWorkstreamReadOnly(id) ||
+          this.mutex.holderOf(key(prior))
+        )
+          throw Error('项目处于只读、运行或切换中');
+      };
+      check();
+      const picked = await this.pick();
+      if (!picked) return {};
+      const { rootPath: root, kind } = await this.binding.inspect(picked);
+      const proof = identity(root);
+      if (!proof || resolve(picked) !== root || kind !== repo.kind)
+        throw Error('请选择相同类型的真实项目目录');
+      const conflict = () =>
+        overlaps(
+          root,
+          this.store
+            .listWorkstreams()
+            .filter((w) => w.id !== id)
+            .flatMap((w) => w.repos.map((r) => r.rootPath)),
+        );
+      const priorPin = this.pins.get(prior);
+      const overlap = conflict();
+      const digest = async () => (await this.binding.snapshots.measureWorkingDigest(root)).dirtyHash;
+      const hash = await digest();
+      if (
+        (hash !== priorPin?.hash || overlap) &&
+        !(await this.confirm(
+          (hash !== priorPin?.hash ? '目录内容已变化或指纹未知。' : '') +
+            (overlap ? '与其他项目目录重叠，写入会互斥。' : '') +
+            '确认重定位并授权此目录？',
+          root,
+        ))
+      )
+        return {};
+      const pin = { root, identity: proof, hash, history: priorPin?.history ?? prior };
+      await this.save(id, pin);
+      if (
+        (await this.binding.inspect(root)).rootPath !== root ||
+        (await digest()) !== hash ||
+        proof !== identity(root) ||
+        conflict() !== overlap ||
+        this.mutex.holderOf(key(root))
+      )
+        throw Error('目录内容或占用已变化，请重试');
+      check();
+      this.store.relocateRepo(id, repo.repoId, prior, root);
+      this.pins.set(root, pin);
+      this.store.setActiveWorkstream(id);
+      await this.store.flushDurable();
+      return { workstream: this.store.getWorkstream(id) };
+    } finally {
+      this.busy = false;
+    }
+  }
+}

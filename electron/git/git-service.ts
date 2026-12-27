@@ -277,6 +277,7 @@ export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | Gi
   }
 
   if (revRes.exitCode !== 0) {
+    if (!/not a git repository/i.test(revRes.stderr)) return { ok: false, code: /dubious ownership/i.test(revRes.stderr) ? 'dubious-ownership' : /permission denied|unable to read|cannot open/i.test(revRes.stderr) ? 'permission-denied' : 'git-corrupt', error: revRes.stderr.trim() || 'Git 仓库状态异常，无法安全识别' };
     return {
       ok: true,
       isGitRepo: false,

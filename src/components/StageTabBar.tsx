@@ -33,6 +33,7 @@ const PHASE_LABELS = { starting: '启动中', running: '运行中', exited: '已
 const ICON_MAP: Record<StageWindowType, typeof Globe> = {
   activity: Activity,
   browser: Globe,
+  artifact: Globe,
   terminal: Terminal,
   file: FileText,
   'agent-session': MessagesSquare,

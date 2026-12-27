@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { StorageError } from './errors.js';
 import type { Kind } from './files.js';
+import { migrateAppV2 } from './app-state.js';
+import { migrateRuntimeV2 } from './runtime-orchestration.js';
 import { SCHEMA_VERSION } from './schema-version.js';
 
 /**
@@ -22,7 +24,7 @@ export interface SchemaPlan {
 }
 
 /** v1 is created directly; later versions are reached only through these steps. */
-export const SCHEMA_PLAN: SchemaPlan = { target: SCHEMA_VERSION, steps: [] };
+export const SCHEMA_PLAN: SchemaPlan = { target: SCHEMA_VERSION, steps: [{ to: 2, migrate: { 'app-state': migrateAppV2, runtime: migrateRuntimeV2 } }] };
 
 export function checkPlan(plan: SchemaPlan) {
   const ok = Number.isSafeInteger(plan.target) && plan.target >= 1 && plan.steps.length === plan.target - 1

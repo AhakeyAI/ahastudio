@@ -311,7 +311,12 @@ export class WorkstreamGitDelivery {
 
   /** Runs one managed Git tool for an authenticated Workstream caller. */
   async run(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    this.requireWorkstream(caller.workstreamId);
+    const ws = this.requireWorkstream(caller.workstreamId);
+    const agent = caller.agentId ? this.store.getAgent(ws.id, caller.agentId) : null;
+    const repo = ws.repos.find(item => item.repoId === (agent?.repoId ?? ws.primaryRepoId));
+    if (repo && (repo.kind === 'folder' || repo.gitState !== 'ready')) {
+      throw new WorkstreamError('git_capability_unavailable', '当前工作区未使用带提交的 Git，变更由 AhaStudio 版本快照自动保护。', { reason: 'git_capability_unavailable' });
+    }
     try {
       return await new GitDeliveryEngine(this.ports(caller.workstreamId, caller)).run(tool, args);
     } catch (error) {

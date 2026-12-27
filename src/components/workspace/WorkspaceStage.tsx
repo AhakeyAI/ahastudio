@@ -1,4 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { StageArtifactTab } from '../artifacts/StageArtifactTab';
+import { observeRect, stageOverlayCoordinator } from '../../lib/artifacts/stage-overlay-coordinator';
+import { memo, useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import type { StageWindow } from '../../lib/stage-window-store';
 import {
   effectiveStageSplitDirection,
@@ -226,6 +228,7 @@ export function WorkspaceStage({
   landing,
   agentView,
   split,
+  sideOverlaySlot,
   children,
 }: {
   /** Every CLI tab across folders; switching folders keeps the other folders' tabs retained. */
@@ -245,18 +248,26 @@ export function WorkspaceStage({
   /** A second tab shown beside the primary one. */
   split?: StageSplitView;
   /** Floating panels over the stage (history, close confirmation). */
+  sideOverlaySlot?: ReactNode;
   children?: ReactNode;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => observeRect(containerRef.current!,rect=>stageOverlayCoordinator.publish(rect)),[sideOverlaySlot]);
+  useLayoutEffect(() => overlayOpen ? stageOverlayCoordinator.acquireHide('stage') : undefined,[overlayOpen]);
   const width = useElementWidth(containerRef);
-  const primaryId = agentView ? null : activeId;
-  const secondaryId = split?.secondaryId && split.secondaryId !== activeId && (activeId || agentView) ? split.secondaryId : null;
+  const [room,setRoom]=useState<string>();
+  useEffect(()=>window.vibeMeet.artifactView.onState(s=>{
+    if(s.roomOpen!==undefined)setRoom(old=>s.roomOpen?s.instanceId:old===s.instanceId?undefined:old);
+  }),[]);
+  const exclusive=room && windows.find(w=>w.instanceId===room)?.id;
+  const primaryId = exclusive || (agentView ? null : activeId);
+  const secondaryId = !exclusive && split?.secondaryId && split.secondaryId !== activeId && (activeId || agentView) ? split.secondaryId : null;
   const splitOn = Boolean(split && secondaryId);
   const direction = split ? effectiveStageSplitDirection(split.direction, width) : 'horizontal';
   const ratio = split?.ratio ?? 0.5;
   const style = splitOn ? ({ '--stage-split-a': String(ratio), '--stage-split-b': String(1 - ratio) } as CSSProperties) : undefined;
   return (
-    <main className="local-terminal-body">
+    <main className="local-terminal-body" style={sideOverlaySlot ? {flexDirection:"row"} : undefined}>
       <div
         ref={containerRef}
         className="workspace-stage-split"
@@ -288,7 +299,9 @@ export function WorkspaceStage({
           ) : null)}
           renderItem={(win, { hidden, interactive, slot }) => (win.type === 'agent-session'
             ? <RetainedSessionTab win={win} hidden={hidden} interactive={interactive} onNotify={onNotify} />
-            : win.type === 'file' ? (
+            : win.type === 'artifact' ? (
+              <StageArtifactTab win={win} hidden={hidden} interactive={interactive} slot={slot} actions={previewActions} />
+            ) : win.type === 'file' ? (
               <StagePreviewTab
                 win={win}
                 hidden={hidden}
@@ -311,7 +324,7 @@ export function WorkspaceStage({
         {splitOn && split && (
           <StageSplitDivider containerRef={containerRef} direction={direction} ratio={ratio} onCommit={split.actions.setRatio} />
         )}
-        {agentView ? (
+        {!exclusive && agentView ? (
           <div
             className="workspace-stage-agent"
             data-split-slot={splitOn ? 'primary' : undefined}
@@ -321,8 +334,9 @@ export function WorkspaceStage({
           >
             {agentView}
           </div>
-        ) : (activeId === null && landing)}
+        ) : (!exclusive && activeId === null && landing)}
       </div>
+      {sideOverlaySlot && <aside className="art-side">{sideOverlaySlot}</aside>}
       {children}
     </main>
   );

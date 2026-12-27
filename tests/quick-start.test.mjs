@@ -15,6 +15,7 @@ import { ipcMain, webContents } from 'electron';
 import { ToolChecksService } from '../dist-electron/local-tools/cli-checks.js';
 import { LocalToolsService, localTools } from '../dist-electron/local-tools/service.js';
 import { registerLocalToolsIpc } from '../dist-electron/ipc/local-tools.js';
+import { inspectWorkspaceDirectory } from '../dist-electron/git/workspace-inspect.js';
 import { inspectGitRepo } from '../dist-electron/git/git-service.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'aha-quick-start-'));
@@ -279,7 +280,7 @@ test('missing Git, shell or collaboration service each block only what needs the
   const noGit = await machine(t, { programs: ['codex', 'node'], outputs: { codex: AUTH.codexChatGpt } });
   let { agents, environment } = await noGit.read();
   assert.deepEqual(qs.environmentHeadline({ loaded: true, agents, environment }).notes.map((note) => note.id), ['git']);
-  assert.match(qs.workstreamGate({ available: true, readOnly: false, project, environment, orchestrators: agents }).reason, /需要 Git/);
+  assert.equal(qs.workstreamGate({ available: true, readOnly: false, project: { ...project, kind: 'folder' }, environment, orchestrators: agents }).ok, true);
   assert.equal(qs.chatGate(byId(agents, 'codex'), project).ok, true);
 
   const noShell = await machine(t, { programs: ['codex', 'node', 'git'], outputs: { codex: AUTH.codexChatGpt }, shell: false });
@@ -360,13 +361,13 @@ test('project: a real Git repository, a plain folder and a missing folder', asyn
   mkdirSync(plain);
   const missing = join(root, 'gone');
 
-  const inRepo = qs.projectFromInspect(sub, await inspectGitRepo(sub));
+  const inRepo = qs.projectFromInspect(sub, await inspectWorkspaceDirectory(sub));
   assert.equal(inRepo.kind, 'git');
   assert.equal(inRepo.name, 'src');
   assert.equal((await realpath(inRepo.root)).toLowerCase(), repo.toLowerCase());
-  const folder = qs.projectFromInspect(plain, await inspectGitRepo(plain));
-  assert.deepEqual([folder.kind, folder.root], ['folder', null]);
-  const gone = qs.projectFromInspect(missing, await inspectGitRepo(missing));
+  const folder = qs.projectFromInspect(plain, await inspectWorkspaceDirectory(plain));
+  assert.deepEqual([folder.kind, folder.root], ['folder', plain]);
+  const gone = qs.projectFromInspect(missing, await inspectWorkspaceDirectory(missing));
   assert.equal(gone.kind, 'inaccessible');
   assert.ok(gone.error);
   // The plain folder stays a plain folder: inspecting never creates a repository.
@@ -376,8 +377,8 @@ test('project: a real Git repository, a plain folder and a missing folder', asyn
   const env = [{ id: 'git', state: 'ok' }, { id: 'node', state: 'ok' }, { id: 'shell', state: 'ok' }, { id: 'mcp', state: 'ok' }];
   const ws = (project) => qs.workstreamGate({ available: true, readOnly: false, project, environment: env, orchestrators: [agent] });
   assert.equal(ws(inRepo).ok, true);
-  assert.equal(ws(folder).reason, '「plain」不是 Git 仓库，Workstream 需要 Git 仓库。');
-  assert.equal(ws(null).reason, '先选择一个 Git 仓库。');
+  assert.equal(ws(folder).ok, true);
+  assert.equal(ws(null).reason, '先选择一个项目目录。');
   assert.equal(qs.chatGate(agent, folder).ok, true, 'a plain folder is fine for a conversation');
   assert.match(qs.chatGate(agent, null).reason, /选择项目文件夹/);
   assert.equal(qs.terminalGate(env, null).ok, true);
@@ -394,7 +395,7 @@ test('Git missing: verify the directory before permitting desktop and terminal l
   t.mock.method(localTools, 'get', (id, opts) => id === 'git' ? { path: null, problemText: 'Git unavailable' } : get(id, opts));
   const result = await inspectGitRepo(dir);
   assert.equal(result.code, 'git-unavailable');
-  const folder = qs.projectFromInspect(dir, result);
+  const folder = qs.projectFromInspect(dir, await inspectWorkspaceDirectory(dir));
   assert.equal(folder.kind, 'folder');
   assert.equal(qs.chatGate({ readiness: 'ready', surface: 'desktop' }, folder).ok, true);
   assert.equal(qs.terminalGate(null, folder).ok, true);

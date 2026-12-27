@@ -5,6 +5,7 @@
 import type { GitChangeGroupId } from './git-panel-model';
 
 export type PanelPreviewTarget =
+  | { kind: 'snapshot-diff'; cwd: string; fromSnapshotId: string | null; toSnapshotId: string | 'working'; path: string }
   | {
     kind: 'diff'; cwd: string; path: string; staged: boolean; group: GitChangeGroupId;
     /** A committed branch outcome (`base..head`, full OIDs) instead of the working tree. */
@@ -27,7 +28,9 @@ const GROUPS: readonly GitChangeGroupId[] = ['conflicts', 'staged', 'changes', '
 /** The encoded `filePath`, or null when it would not fit the persisted schema. */
 export function encodeStagePreview(preview: StagePreview): string | null {
   const t = preview.target;
-  const body = t.kind === 'diff'
+  const body = t.kind === 'snapshot-diff'
+    ? { k: t.kind, r: preview.rootPath, c: t.cwd, p: t.path, f: t.fromSnapshotId, t: t.toSnapshotId }
+    : t.kind === 'diff'
     ? { k: 'diff', r: preview.rootPath, c: t.cwd, p: t.path, s: t.staged ? 1 : 0, g: t.group, ...(t.range ? { b: t.range.base, h: t.range.head } : {}) }
     : { k: 'file', r: preview.rootPath, c: t.rootPath, p: t.relativePath };
   const encoded = STAGE_PREVIEW_PREFIX + JSON.stringify(body);
@@ -49,6 +52,12 @@ export function decodeStagePreview(filePath: string | undefined | null): StagePr
   const v = raw as Record<string, unknown>;
   if (!str(v.r) || !str(v.c) || !str(v.p)) return null;
   if (v.k === 'file') return { rootPath: v.r, target: { kind: 'file', rootPath: v.c, relativePath: v.p } };
+  if (v.k === 'snapshot-diff') {
+    const hash = (id: unknown): id is string => str(id) && /^[a-f0-9]{64}$/.test(id);
+    if ((v.f !== null && !hash(v.f)) || (v.t !== 'working' && !hash(v.t)) || v.r !== v.c ||
+        v.p.split('/').some(part => !part || part === '..' || part === '.') || v.p.includes('\\')) return null;
+    return { rootPath: v.r, target: { kind: v.k, cwd: v.c, path: v.p, fromSnapshotId: v.f, toSnapshotId: v.t } };
+  }
   if (v.k !== 'diff') return null;
   const group = GROUPS.find((g) => g === v.g) ?? 'changes';
   const oid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(value);
@@ -68,6 +77,7 @@ const norm = (path: string) => {
  */
 export function stagePreviewIdentity(preview: StagePreview): string {
   const t = preview.target;
+  if (t.kind === 'snapshot-diff') return JSON.stringify([t.kind, norm(t.cwd), t.fromSnapshotId, t.toSnapshotId, norm(t.path)]);
   return t.kind === 'diff'
     ? `diff:${t.range ? `r:${t.range.base}..${t.range.head}` : t.staged ? 's' : 'w'}:${norm(preview.rootPath)}:${norm(t.path)}`
     : `file:${norm(t.rootPath)}:${norm(t.relativePath)}`;
@@ -75,8 +85,9 @@ export function stagePreviewIdentity(preview: StagePreview): string {
 
 export function stagePreviewTitle(preview: StagePreview): string {
   const t = preview.target;
-  const path = t.kind === 'diff' ? t.path : t.relativePath;
+  const path = t.kind !== 'file' ? t.path : t.relativePath;
   const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+  if (t.kind === 'snapshot-diff') return `${name} · 快照差异`;
   return t.kind === 'diff' ? `${name} · ${t.range ? '分支成果' : '差异'}` : name;
 }
 
@@ -93,5 +104,6 @@ export function isPtyStageWindow(win: { type: string } | null | undefined): bool
 /** `diff` / `file` for a preview tab, null for any other window. */
 export function stagePreviewKind(win: { type: string; filePath?: string }): 'diff' | 'file' | null {
   if (win.type !== 'file') return null;
-  return decodeStagePreview(win.filePath)?.target.kind ?? null;
+  const kind = decodeStagePreview(win.filePath)?.target.kind;
+  return kind === 'snapshot-diff' ? 'diff' : kind ?? null;
 }

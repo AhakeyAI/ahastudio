@@ -253,6 +253,7 @@ export function SwarmMemberSessionView({
   const cliId = isStandalone ? wsAgent!.cliId : member!.cliId;
   const model = isStandalone ? wsAgent!.model : member!.model;
   const cwd = isStandalone ? (wsAgent!.worktreePath ?? wsAgent!.cwd) : (member!.worktreePath ?? member!.cwd);
+  const shared = (isStandalone ? wsAgent : member)?.workspaceMode === 'shared-folder';
   const branch = isStandalone ? wsAgent!.branch : member!.branch;
   const isReadOnlyAgent = isStandalone ? wsAgent!.readOnly : member!.readOnly;
   const updatedAt = isStandalone ? wsAgent!.updatedAt : member!.updatedAt;
@@ -542,7 +543,7 @@ export function SwarmMemberSessionView({
             <div className="ws-ms-subbar">
               <div className="swarm-segmented swarm-ms-tabs" role="tablist">
                 <button type="button" role="tab" aria-selected={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => setView('timeline')}>执行过程</button>
-                <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>
+                {shared ? <span className="wrp-chip">共享目录 · 单写者保护</span> : <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>}
               </div>
               {isStandalone && wsAgent?.taskId && (
                 <button type="button" className="swarm-chip ws-board-ref-btn" onClick={() => onOpenTask?.(wsAgent.taskId!)}>
@@ -581,7 +582,7 @@ export function SwarmMemberSessionView({
               </div>
             )}
 
-            {view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
+            {!shared && view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
               <>
                 <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
                   <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: 24 }}>

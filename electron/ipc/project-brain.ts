@@ -15,6 +15,7 @@ import { handleSecure, mainWindowSenderPolicy } from './validators.js'
 
 const id = z.string().min(1).max(256)
 const target = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('workspace'), id: z.string().min(1).max(1024) }),
   z.strictObject({ kind: z.literal('session'), id }),
   z.strictObject({ kind: z.literal('agent'), id, workstreamId: id }),
   z.strictObject({ kind: z.literal('member'), id, swarmId: id }),
@@ -43,7 +44,7 @@ const ERRORS: Record<string, string> = {
   memory_undo_refused: '这次修改含有已隐藏的敏感值，不能撤回。',
   memory_kept_changing: '记忆文件一直在变化，请稍后重试。',
   memory_unreadable: '无法读取记忆文件。',
-  memory_no_repo: '当前目录不属于 Git 仓库，项目记忆不可用；跨项目偏好仍可使用。',
+  memory_no_repo: '当前目录无法访问，项目记忆不可用；跨项目偏好仍可使用。',
   memory_disabled: '自动记忆已在设置中关闭。',
   memory_salvage_unreadable: '没看懂这个回复：请回复 all、none，或要放回的编号（如 1 3 5）。',
   memory_salvage_gone: '这份提议已经过期或已回复，请刷新后再看。',
@@ -68,9 +69,14 @@ export interface MemoryIpcDeps extends BrainHostDeps {
 export function registerBrainIpc(ctx: IpcContext, deps: MemoryIpcDeps) {
   const { cwdOf } = brainContext(deps, ctx.workstreamService)
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null)
+  handleSecure('workspace:register-roots', {
+    authorize, schema: z.object({ roots: z.array(z.string().min(1).max(1024)).max(500) }).strict(),
+    handler: async ({ roots }) => { await deps.projects.registerRoots(roots); return { ok: true } },
+  })
 
   async function projectKey(t: z.infer<typeof repoTarget> | null) {
     if (!t) return null
+    if (t.kind === 'workspace') return deps.projects.bindRegisteredRoot(t.id)
     return deps.projects.bind(cwdOf(t))
   }
   async function keyOf(t: z.infer<typeof repoTarget> | null, s: 'project' | 'user') {

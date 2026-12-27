@@ -60,7 +60,7 @@ export interface QuickJumpPaletteProps {
 function TabIcon({ win }: { win: StageWindow }) {
   if (win.type === 'activity') return <Activity size={14} aria-hidden="true" />;
   if (win.type === 'browser') return <Globe size={14} aria-hidden="true" />;
-  if (win.type === 'file') return <StageFileIcon win={win} />;
+  if (win.type === 'file' || win.type === 'artifact') return <StageFileIcon win={win} />;
   return <TerminalProfileIcon id={win.localCliId === 'shell' ? win.shellId : win.localCliId} size={14} />;
 }
 

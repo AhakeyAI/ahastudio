@@ -17,7 +17,9 @@ export interface WorkstreamRepoBinding {
   label: string;
   /** Absolute local Git root path. */
   rootPath: string;
-  defaultBranch: string;
+  kind: 'git' | 'folder';
+  gitState: 'ready' | 'unborn' | 'none';
+  defaultBranch: string | null;
   hostId: HostId;
   addedAt: string;
 }
@@ -96,12 +98,13 @@ export type WorkstreamWaitingOn = 'permission' | 'ask-user' | null;
 
 export type WorkstreamArchiveState = 'computer-kept' | 'computer-deleted';
 
-export type AgentWorkspaceMode = 'worktree' | 'inherit' | 'none';
+export type AgentWorkspaceMode = 'worktree' | 'shared-folder' | 'inherit' | 'none';
 
 /** Host-measured snapshot that a crash-recovery `ackToken` is bound to (I4). */
 export interface WorkstreamOutcomeSnapshot {
   worktreeHead: string | null;
   dirtyHash: string | null;
+  snapshotId?: string | null;
   timelineSeq: number;
 }
 
@@ -132,6 +135,7 @@ export interface WorkstreamAgent {
   readOnly: boolean;
   repoId: string | null;
   workspaceMode: AgentWorkspaceMode;
+  lastSnapshotId?: string | null;
   cwd: string;
   worktreePath: string | null;
   branch: string | null;
@@ -381,6 +385,7 @@ export type WorkstreamErrorCode =
   | 'permission_denied'
   /** A valid request the host refuses in the current state (HTTP 409). */
   | 'operation_rejected'
+  | 'git_capability_unavailable'
   /** Only a person (UI ack or a new person message) may clear the Orchestrator's own unknown outcome. */
   | 'person_ack_required';
 

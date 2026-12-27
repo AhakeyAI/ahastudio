@@ -1,3 +1,5 @@
+import {NativePicker} from './artifacts/NativePicker';
+import { ArtifactPicker } from './artifacts/ArtifactPicker';
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import {
   ChevronDown,
@@ -34,6 +36,7 @@ export function WorkspaceFilesPanel({
   decorations,
   selectedKey,
   refreshSignal,
+  onOpenArtifact,
   onPreview,
 }: {
   rootPath: string;
@@ -41,8 +44,10 @@ export function WorkspaceFilesPanel({
   selectedKey: string;
   /** Changes when the tree should reload every expanded directory. */
   refreshSignal: number;
+  onOpenArtifact?: (input: import('../types').ArtifactOpen) => void;
   onPreview: (target: PanelPreviewTarget) => void;
 }) {
+  const [localUrl, setLocalUrl] = useState('');
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem('aha.files.showHidden') === '1');
   const [dirs, setDirs] = useState<Record<string, DirState>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -145,7 +150,13 @@ export function WorkspaceFilesPanel({
       const dirty = isDir && decorations?.dirs.has(entry.relativePath);
       const tone = letter ? gitStatusTone(letter) : null;
       const key = previewKey({ kind: 'file', rootPath, relativePath: entry.relativePath });
-      rows.push(
+      const ext=entry.name.split('.').at(-1)?.toLowerCase()??'';
+      const kind: import('../types').ArtifactSurfaceKind|undefined=
+        /^html?$/.test(ext)?'web-static':/^(md|markdown)$/.test(ext)?'markdown':
+        /^(png|jpe?g|gif|webp|bmp|svg)$/.test(ext)?'image':
+        ext==='pdf'?'office-pdf':ext==='docx'?'office-word':ext==='pptx'?'office-ppt':ext==='xlsx'?'office-excel':
+        /^(txt|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(ext)?'code-diff':undefined;
+      const row = (
         <button
           type="button"
           key={entry.relativePath}
@@ -156,6 +167,8 @@ export function WorkspaceFilesPanel({
           onClick={() =>
             isDir
               ? toggleDir(entry.relativePath)
+              : !entry.isSymlink && kind && kind!=='web-static' && kind!=='markdown' && kind!=='code-diff' && onOpenArtifact
+              ? onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})
               : onPreview({ kind: 'file', rootPath, relativePath: entry.relativePath })
           }
         >
@@ -176,8 +189,14 @@ export function WorkspaceFilesPanel({
               {letter}
             </span>
           )}
-        </button>,
+        </button>
       );
+      if (!isDir && !entry.isSymlink && kind && onOpenArtifact) {
+        rows.push(<div className="art-file" key={entry.relativePath}>{row}
+          <button type="button" title="在产物舞台预览" aria-label={'在产物舞台预览 ' + entry.name}
+            onClick={()=>onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})}>预览</button>
+        </div>);
+      } else rows.push(row);
       if (open) rows.push(...renderDir(entry.relativePath, depth + 1));
     }
     if (state.truncated) {
@@ -218,6 +237,15 @@ export function WorkspaceFilesPanel({
           <RefreshCw size={13} />
         </IconButton>
       </div>
+      {onOpenArtifact&&<NativePicker key={rootPath} cwd={rootPath} onOpen={onOpenArtifact}/>}
+      {onOpenArtifact&&<ArtifactPicker cwd={rootPath} onOpen={onOpenArtifact}/>}
+      {onOpenArtifact && <form className="art-url" onSubmit={e=>{
+        e.preventDefault();
+        onOpenArtifact({cwd:rootPath,kind:'web-local-server',entry:localUrl.trim()});
+      }}>
+        <input type="url" required aria-label="本地服务地址" placeholder="http://localhost:3000" value={localUrl} onChange={e=>setLocalUrl(e.target.value)} />
+        <button disabled={!localUrl.trim()}>预览本地服务</button>
+      </form>}
       <div className="wrp-tree" role="tree" aria-label="工作区文件">
         {renderDir('', 0)}
         {root && !root.loading && !root.error && !root.entries.length && (

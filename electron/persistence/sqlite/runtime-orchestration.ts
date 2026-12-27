@@ -20,7 +20,7 @@ export const AGENT_ROLES = ['orchestrator', 'task-agent', 'swarm-member', 'liste
 export const AGENT_STATUSES = ['idle', 'pending', 'running'] as const;
 export const AGENT_WAITING_ON = ['permission', 'ask-user'] as const;
 export const AGENT_ARCHIVE_STATES = ['computer-kept', 'computer-deleted'] as const;
-export const AGENT_WORKSPACE_MODES = ['worktree', 'inherit', 'none'] as const;
+export const AGENT_WORKSPACE_MODES = ['worktree', 'shared-folder', 'inherit', 'none'] as const;
 export const LEGACY_POLICIES = ['read-only', 'workspace-write', 'full-auto'] as const;
 export const POLICY_CAPS = [...LEGACY_POLICIES, 'ask', 'accept-edits', 'auto', 'full-access'] as const;
 export const TASK_STATUSES = ['todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
@@ -277,6 +277,38 @@ export const ORCHESTRATION_TABLES = ['workstreams', 'workstream_app_meta', 'work
  * Schema v1 is unreleased; a test profile created by the P2 build keeps a placeholder `workstreams`
  * table and is refused as incompatible rather than altered in place.
  */
+export function migrateRuntimeV2(db: DatabaseSync) {
+  db.exec('PRAGMA defer_foreign_keys=ON');
+  const tables = ['workstream_repos', 'swarms', 'workstream_agents'];
+  const indexes = db.prepare(`SELECT sql FROM sqlite_schema WHERE type IN ('index','trigger') AND tbl_name IN
+    ('workstream_repos','swarms','workstream_agents') AND sql IS NOT NULL`).all().map(row => String(row.sql));
+  for (const table of tables) {
+    const original = String(db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").get(table)?.sql ?? '');
+    if (!original) throw new StorageError('CORRUPT', `Missing runtime table: ${table}`);
+    let replacement = original.replace(`CREATE TABLE ${table}(`, `CREATE TABLE ${table}_v2(`);
+    if (table === 'workstream_repos') replacement = replacement
+      .replace('default_branch TEXT NOT NULL CHECK(length(default_branch) BETWEEN 1 AND 200)',
+        "default_branch TEXT, kind TEXT NOT NULL DEFAULT 'git' CHECK(kind IN ('git','folder')), git_state TEXT NOT NULL DEFAULT 'ready' CHECK(git_state IN ('ready','unborn','none'))")
+      .replace('PRIMARY KEY(workstream_id, repo_id)', "CHECK((kind='folder' AND default_branch IS NULL) OR (kind='git' AND default_branch IS NOT NULL AND length(default_branch) BETWEEN 1 AND 200)), PRIMARY KEY(workstream_id, repo_id)");
+    if (table === 'swarms') replacement = replacement
+      .replace('target_branch TEXT NOT NULL,',
+        "target_branch TEXT, workspace_kind TEXT NOT NULL DEFAULT 'git' CHECK(workspace_kind IN ('git','folder')),")
+      .replace('UNIQUE(workstream_id, id)', "CHECK(workspace_kind='folder' OR (target_branch IS NOT NULL AND length(target_branch) BETWEEN 1 AND 200)), UNIQUE(workstream_id, id)");
+    if (table === 'workstream_agents') replacement = replacement
+      .replace("'worktree','inherit','none'", "'worktree','shared-folder','inherit','none'")
+      .replace('last_boundary_audit TEXT,', "last_boundary_audit TEXT, last_snapshot_id TEXT CHECK(last_snapshot_id IS NULL OR (length(last_snapshot_id)=64 AND last_snapshot_id NOT GLOB '*[^0-9a-f]*')),");
+    if (replacement === original) throw new StorageError('CORRUPT', `Could not migrate ${table}`);
+    db.exec(replacement);
+    const oldCols = db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map(row => String(row.name));
+    const cols = oldCols.map(name => '"' + name.replaceAll('"', '""') + '"').join(',');
+    db.exec(`INSERT INTO ${table}_v2(${cols}) SELECT ${cols} FROM ${table}`);
+  }
+  for (const table of [...tables].reverse()) db.exec(`DROP TABLE ${table}`);
+  for (const table of tables) db.exec(`ALTER TABLE ${table}_v2 RENAME TO ${table}`);
+  for (const sql of indexes) db.exec(sql);
+  if (db.prepare('PRAGMA foreign_key_check').get()) throw new StorageError('CORRUPT', 'Runtime foreign key check failed');
+}
+
 export function verifyOrchestrationTables(db: DatabaseSync) {
   const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('workstreams')").all().map(row => row.name));
   for (const column of ['goal', 'provisional', 'orchestrator_agent_id', 'next_task_number', 'next_board_seq', 'revision']) {
@@ -289,6 +321,12 @@ export function verifyOrchestrationTables(db: DatabaseSync) {
   if (db.prepare("SELECT name FROM pragma_table_info('swarms') WHERE name IN ('nested','retired')").all().length !== 2) {
     throw new StorageError('INCOMPATIBLE', 'Pre-release runtime layout; create a new test profile');
   }
+  if (Number(db.prepare('PRAGMA user_version').get()?.user_version) >= 2) {
+    for (const [table, expected] of [['workstream_repos', ['kind', 'git_state']], ['swarms', ['workspace_kind']], ['workstream_agents', ['last_snapshot_id']]] as const) {
+      const columns = new Set(db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map(row => row.name));
+      for (const column of expected) if (!columns.has(column)) throw new StorageError('CORRUPT', `Missing runtime column: ${table}.${column}`);
+    }
+  }
   if (!db.prepare('SELECT 1 FROM workstream_app_meta WHERE singleton=1').get()) throw new StorageError('CORRUPT', 'Workstream metadata missing');
   verifyDeliveryTables(db);
 }
@@ -298,7 +336,7 @@ export function verifyOrchestrationTables(db: DatabaseSync) {
 
 export interface Mutation { scope: string; id: string }
 export interface RepoRecord {
-  repoId: string; label: string; rootPath: string; defaultBranch: string; hostId: string; addedAt: number; removedAt: number | null;
+  repoId: string; label: string; rootPath: string; kind: 'git' | 'folder'; gitState: 'ready' | 'unborn' | 'none'; defaultBranch: string | null; hostId: string; addedAt: number; removedAt: number | null;
 }
 export interface AutonomyRecord {
   isolateWritableTasks: boolean; memberCeiling: Json; autoTeamForComplexTasks: boolean; autoCleanupAfterPublish: boolean;
@@ -318,14 +356,15 @@ export interface AgentRecord {
   cliId: string; model: string | null; effort: string | null; policyCap: string | null; readOnly: boolean; repoId: string | null;
   workspaceMode: typeof AGENT_WORKSPACE_MODES[number]; cwd: string; worktreePath: string | null; branch: string | null;
   ownsBranch: boolean; baseCommit: string | null; taskId: string | null; swarmSessionId: string | null; swarmMemberId: string | null;
-  providerSessionId: string | null; lastOutcomeUnknown: boolean; lastOutcomeUnknownAt: number | null; lastBoundaryAudit: string | null;
+  providerSessionId: string | null; lastOutcomeUnknown: boolean; lastOutcomeUnknownAt: number | null; lastBoundaryAudit: string | null; lastSnapshotId: string | null;
   outcomeInspection: Json | null; mesh: Json | null; gitBaseline: Json | null; gitPendingAction: Json | null; integrationId: string | null;
   lastError: string | null; lastTurnText: string | null; turnCount: number; pendingMessageCount: number; hostId: string;
   revision: number; createdAt: number; updatedAt: number;
 }
 export interface SwarmRecord {
+  workspaceKind: 'git' | 'folder';
   id: string; workstreamId: string; mode: string; phase: string; title: string; objective: string; repoRootPath: string;
-  targetBranch: string; channels: Json[]; peerWakeCounts: Record<string, number>;
+  targetBranch: string | null; channels: Json[]; peerWakeCounts: Record<string, number>;
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: number; warnedAt: number | null };
   nextSeq: number; coordinatorSessionId: string | null; coordinatorSeenSeq: number | null; plan: Json | null;
   memberCeiling: Json | null; gitDeliveryConfig: Json | null; gitDeliveryGoal: string | null; gitIntegration: Json | null;
@@ -364,17 +403,17 @@ export interface SharedWriteIntent {
 // ---------------------------------------------------------------------------------------------
 // Inputs
 
-export const OUTCOME_SNAPSHOT_KEYS = ['worktreeHead', 'dirtyHash', 'timelineSeq'] as const;
+export const OUTCOME_SNAPSHOT_KEYS = ['worktreeHead', 'dirtyHash', 'snapshotId', 'timelineSeq'] as const;
 export type OutcomeSnapshot = Partial<Record<typeof OUTCOME_SNAPSHOT_KEYS[number], string | number | null>>;
 export type OutcomeRefusal = 'not_unknown' | 'person_ack_required' | 'agent_deleted' | 'not_inspected' | 'ack_token_mismatch' | 'outcome_changed';
 
-export interface RepoInput { repoId: string; label: string; rootPath: string; defaultBranch: string; hostId?: string; addedAt: number }
+export interface RepoInput { repoId: string; label: string; rootPath: string; kind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none'; defaultBranch: string | null; hostId?: string; addedAt: number }
 export interface AgentInput {
   id: string; role: string; title: string; renamedByUser?: boolean; handle: string; status?: string; waitingOn?: string | null;
   cliId: string; model?: string | null; effort?: string | null; policyCap?: string | null; readOnly: boolean; repoId?: string | null;
   workspaceMode: string; cwd: string; worktreePath?: string | null; branch?: string | null; ownsBranch?: boolean;
   baseCommit?: string | null; taskId?: string | null; swarmSessionId?: string | null; swarmMemberId?: string | null;
-  providerSessionId?: string | null; lastBoundaryAudit?: string | null; mesh?: Json | null; gitBaseline?: Json | null;
+  providerSessionId?: string | null; lastBoundaryAudit?: string | null; lastSnapshotId?: string | null; mesh?: Json | null; gitBaseline?: Json | null;
   gitPendingAction?: Json | null; integrationId?: string | null; lastError?: string | null; lastTurnText?: string | null;
   turnCount?: number; pendingMessageCount?: number; hostId?: string;
 }
@@ -393,8 +432,9 @@ export interface WorkstreamPatch {
   gitDeliveryConfig?: Json | null; gitDeliveryGoal?: string | null; gitIntegration?: Json | null;
 }
 export interface SwarmInput {
+  workspaceKind?: 'git' | 'folder';
   id: string; workstreamId: string; mode: string; phase: string; title: string; objective: string; repoRootPath: string;
-  targetBranch: string; channels?: Json[]; peerWakeCounts?: Record<string, number>;
+  targetBranch: string | null; channels?: Json[]; peerWakeCounts?: Record<string, number>;
   budget: { maxTurnsWarning: number; totalTurns?: number; startedAt: number; warnedAt?: number | null };
   coordinatorSessionId?: string | null; coordinatorSeenSeq?: number | null; plan?: Json | null; memberCeiling?: Json | null;
   gitDeliveryConfig?: Json | null; gitDeliveryGoal?: string | null; gitIntegration?: Json | null;
@@ -420,7 +460,7 @@ const AGENT_PATCH_COLUMNS = {
   effort: 'effort', policyCap: 'policy_cap', readOnly: 'read_only', repoId: 'repo_id', workspaceMode: 'workspace_mode',
   cwd: 'cwd', worktreePath: 'worktree_path', branch: 'branch', ownsBranch: 'owns_branch', baseCommit: 'base_commit',
   taskId: 'task_id', swarmMemberId: 'swarm_member_id', providerSessionId: 'provider_session_id',
-  lastBoundaryAudit: 'last_boundary_audit', mesh: 'mesh', gitBaseline: 'git_baseline', gitPendingAction: 'git_pending_action',
+  lastBoundaryAudit: 'last_boundary_audit', lastSnapshotId: 'last_snapshot_id', mesh: 'mesh', gitBaseline: 'git_baseline', gitPendingAction: 'git_pending_action',
   integrationId: 'integration_id', lastError: 'last_error', lastTurnText: 'last_turn_text', turnCount: 'turn_count',
   pendingMessageCount: 'pending_message_count',
 } as const;
@@ -526,7 +566,7 @@ export function orchestrationRepository(db: DatabaseSync) {
 
   function repoRow(row: Json): RepoRecord {
     return { repoId: String(row.repo_id), label: String(row.label), rootPath: String(row.root_path),
-      defaultBranch: String(row.default_branch), hostId: String(row.host_id), addedAt: num(row.added_at), removedAt: numOrNull(row.removed_at) };
+      kind: row.kind as RepoRecord['kind'], gitState: row.git_state as RepoRecord['gitState'], defaultBranch: str(row.default_branch), hostId: String(row.host_id), addedAt: num(row.added_at), removedAt: numOrNull(row.removed_at) };
   }
   function workstreamRow(row: Json, includeRemovedRepos = false): WorkstreamRecord {
     const id = String(row.id);
@@ -560,7 +600,7 @@ export function orchestrationRepository(db: DatabaseSync) {
       branch: str(row.branch), ownsBranch: row.owns_branch === 1, baseCommit: str(row.base_commit), taskId: str(row.task_id),
       swarmSessionId: str(row.swarm_id), swarmMemberId: str(row.swarm_member_id), providerSessionId: str(row.provider_session_id),
       lastOutcomeUnknown: row.last_outcome_unknown === 1, lastOutcomeUnknownAt: numOrNull(row.last_outcome_unknown_at),
-      lastBoundaryAudit: str(row.last_boundary_audit), outcomeInspection: parseOrNull<Json>(row.outcome_inspection),
+      lastBoundaryAudit: str(row.last_boundary_audit), lastSnapshotId: str(row.last_snapshot_id), outcomeInspection: parseOrNull<Json>(row.outcome_inspection),
       mesh: parseOrNull<Json>(row.mesh), gitBaseline: parseOrNull<Json>(row.git_baseline),
       gitPendingAction: parseOrNull<Json>(row.git_pending_action), integrationId: str(row.integration_id),
       lastError: str(row.last_error), lastTurnText: str(row.last_turn_text), turnCount: num(row.turn_count),
@@ -572,7 +612,7 @@ export function orchestrationRepository(db: DatabaseSync) {
     return {
       id: String(row.id), workstreamId: String(row.workstream_id), mode: String(row.mode), phase: String(row.phase),
       title: String(row.title), objective: String(row.objective), repoRootPath: String(row.repo_root_path),
-      targetBranch: String(row.target_branch), channels: parse<Json[]>(row.channels),
+      workspaceKind: row.workspace_kind as SwarmRecord['workspaceKind'], targetBranch: str(row.target_branch), channels: parse<Json[]>(row.channels),
       peerWakeCounts: parse<Record<string, number>>(row.peer_wake_counts),
       budget: { maxTurnsWarning: num(row.budget_max_turns_warning), totalTurns: num(row.budget_total_turns),
         startedAt: num(row.budget_started_at), warnedAt: numOrNull(row.budget_warned_at) },
@@ -665,10 +705,10 @@ export function orchestrationRepository(db: DatabaseSync) {
 
   function insertRepo(workstreamId: string, repo: RepoInput, position: number) {
     const rootPath = text(repo.rootPath, 'rootPath', 4096);
-    sql(`INSERT INTO workstream_repos(workstream_id,repo_id,label,root_path,root_key,default_branch,host_id,position,added_at)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(workstreamId, text(repo.repoId, 'repoId', 128), text(repo.label, 'label', 200), rootPath,
-      CASE_INSENSITIVE_PATHS ? rootPath.toLowerCase() : rootPath, text(repo.defaultBranch, 'defaultBranch', 200),
-      repo.hostId ?? 'local', position, time(repo.addedAt, 'addedAt'));
+    sql(`INSERT INTO workstream_repos(workstream_id,repo_id,label,root_path,root_key,default_branch,kind,git_state,host_id,position,added_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(workstreamId, text(repo.repoId, 'repoId', 128), text(repo.label, 'label', 200), rootPath,
+      CASE_INSENSITIVE_PATHS ? rootPath.toLowerCase() : rootPath, repo.kind === 'folder' ? null : text(repo.defaultBranch, 'defaultBranch', 200),
+      repo.kind ?? 'git', repo.gitState ?? 'ready', repo.hostId ?? 'local', position, time(repo.addedAt, 'addedAt'));
   }
 
   function insertAgent(workstreamId: string, a: AgentInput, at: number) {
@@ -680,7 +720,7 @@ export function orchestrationRepository(db: DatabaseSync) {
       workspace_mode: a.workspaceMode, cwd: a.cwd, worktree_path: a.worktreePath ?? null, branch: a.branch ?? null,
       owns_branch: a.ownsBranch ?? false, base_commit: a.baseCommit ?? null, task_id: a.taskId ?? null, swarm_id: a.swarmSessionId ?? null,
       swarm_member_id: a.swarmMemberId ?? null, provider_session_id: a.providerSessionId ?? null,
-      last_boundary_audit: a.lastBoundaryAudit ?? null, mesh: a.mesh ?? null, git_baseline: a.gitBaseline ?? null,
+      last_boundary_audit: a.lastBoundaryAudit ?? null, last_snapshot_id: a.lastSnapshotId ?? null, mesh: a.mesh ?? null, git_baseline: a.gitBaseline ?? null,
       git_pending_action: a.gitPendingAction ?? null, integration_id: a.integrationId ?? null, last_error: a.lastError ?? null,
       last_turn_text: a.lastTurnText ?? null, turn_count: a.turnCount ?? 0, pending_message_count: a.pendingMessageCount ?? 0,
       host_id: a.hostId ?? 'local', created_at: at, updated_at: at,
@@ -768,11 +808,19 @@ export function orchestrationRepository(db: DatabaseSync) {
 
   let composing = false;
   const api = {
-    updateRepo(input: { workstreamId: string; repoId: string; label: string; defaultBranch: string; at: number }) {
+    updateRepo(input: { relocation?: {from:string;to:string}; workstreamId: string; repoId: string; label: string; defaultBranch: string | null; kind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none'; at: number }) {
       return command('updateRepo', input, () => {
         checkBoundRepo(input.workstreamId, input.repoId);
-        sql('UPDATE workstream_repos SET label=?,default_branch=? WHERE workstream_id=? AND repo_id=?')
-          .run(text(input.label, 'label', 200), text(input.defaultBranch, 'defaultBranch', 200), input.workstreamId, input.repoId);
+        if(input.relocation){
+          const {from,to}=input.relocation;
+          const root=text(to,'rootPath',4096);
+          if(!sql('UPDATE workstream_repos SET root_path=?,root_key=? WHERE workstream_id=? AND repo_id=? AND root_path=? AND removed_at IS NULL')
+            .run(root,CASE_INSENSITIVE_PATHS?root.toLowerCase():root,input.workstreamId,input.repoId,from).changes)conflict('Workspace binding changed');
+          sql('UPDATE workstreams SET orchestrator_cwd=? WHERE id=? AND orchestrator_cwd=?').run(root,input.workstreamId,from);
+          sql("UPDATE workstream_agents SET cwd=? WHERE workstream_id=? AND role='orchestrator' AND cwd=?").run(root,input.workstreamId,from);
+        }
+        sql('UPDATE workstream_repos SET label=?,default_branch=?,kind=COALESCE(?,kind),git_state=COALESCE(?,git_state) WHERE workstream_id=? AND repo_id=?')
+          .run(text(input.label, 'label', 200), input.defaultBranch === null ? null : text(input.defaultBranch, 'defaultBranch', 200), input.kind ?? null, input.gitState ?? null, input.workstreamId, input.repoId);
         touch(input.workstreamId, input.at);
         return { revision: bump(input.workstreamId, true) };
       });
@@ -1137,11 +1185,11 @@ export function orchestrationRepository(db: DatabaseSync) {
         const at = time(input.at, 'at');
         const s = input.swarm;
         requireWorkstream(s.workstreamId);
-        sql(`INSERT INTO swarms(id,workstream_id,mode,phase,title,objective,repo_root_path,target_branch,channels,peer_wake_counts,
+        sql(`INSERT INTO swarms(id,workstream_id,mode,phase,title,objective,repo_root_path,target_branch,workspace_kind,channels,peer_wake_counts,
           budget_max_turns_warning,budget_total_turns,budget_started_at,budget_warned_at,next_seq,coordinator_session_id,coordinator_seen_seq,
           plan,member_ceiling,git_delivery_config,git_delivery_goal,git_integration,created_at,updated_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)`).run(text(s.id, 'swarm id', 128), s.workstreamId, s.mode, s.phase,
-          s.title, s.objective, s.repoRootPath, s.targetBranch, JSON.stringify(s.channels ?? []), JSON.stringify(s.peerWakeCounts ?? {}),
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)`).run(text(s.id, 'swarm id', 128), s.workstreamId, s.mode, s.phase,
+          s.title, s.objective, s.repoRootPath, s.targetBranch, s.workspaceKind ?? 'git', JSON.stringify(s.channels ?? []), JSON.stringify(s.peerWakeCounts ?? {}),
           s.budget.maxTurnsWarning, s.budget.totalTurns ?? 0, time(s.budget.startedAt, 'budget.startedAt'), s.budget.warnedAt ?? null,
           s.coordinatorSessionId ?? null, s.coordinatorSeenSeq ?? null, toDb('plan', s.plan), toDb('member_ceiling', s.memberCeiling),
           toDb('git_delivery_config', s.gitDeliveryConfig), s.gitDeliveryGoal ?? null, toDb('git_integration', s.gitIntegration), at, at);

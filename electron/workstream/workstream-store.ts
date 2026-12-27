@@ -100,7 +100,7 @@ function tokensEqual(a: string, b: string): boolean {
 }
 
 function sameSnapshot(a: WorkstreamOutcomeSnapshot, b: WorkstreamOutcomeSnapshot): boolean {
-  return a.worktreeHead === b.worktreeHead && a.dirtyHash === b.dirtyHash && a.timelineSeq === b.timelineSeq;
+  return a.worktreeHead === b.worktreeHead && a.dirtyHash === b.dirtyHash && a.snapshotId === b.snapshotId && a.timelineSeq === b.timelineSeq;
 }
 
 export interface WorkstreamMutableState {
@@ -124,7 +124,7 @@ export interface WorkstreamStoreOptions {
 export interface CreateWorkstreamInput {
   title: string;
   goal?: string;
-  repos?: Array<{ rootPath: string; label?: string; defaultBranch?: string }>;
+  repos?: Array<{ rootPath: string; label?: string; kind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none'; defaultBranch?: string | null }>;
   primaryRepoId?: string | null;
   /** Defaults to the primary repo root; required when no repo is bound. */
   orchestratorCwd?: string;
@@ -160,6 +160,7 @@ export interface NewAgentInput {
 /** Fields a runtime may patch directly. Crash-gate fields and archive state have dedicated methods. */
 export type WorkstreamAgentPatch = Partial<Pick<WorkstreamAgent,
   | 'lastBoundaryAudit'
+  | 'lastSnapshotId'
   | 'title'
   | 'renamedByUser'
   | 'status'
@@ -197,7 +198,7 @@ export interface WorkstreamGitPatch {
 
 const GATED_AGENT_FIELDS = new Set(['lastOutcomeUnknown', 'lastOutcomeUnknownAt', 'outcomeInspection', 'archived', 'archivedAt', 'id', 'workstreamId', 'role', 'handle', 'swarmSessionId', 'createdAt', 'hostId']);
 const ALLOWED_AGENT_PATCH_FIELDS = new Set([
-  'lastBoundaryAudit', 'title', 'renamedByUser', 'status', 'waitingOn', 'cliId', 'model', 'effort', 'policyCap', 'readOnly',
+  'lastBoundaryAudit', 'lastSnapshotId', 'title', 'renamedByUser', 'status', 'waitingOn', 'cliId', 'model', 'effort', 'policyCap', 'readOnly',
   'repoId', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch', 'baseCommit', 'taskId', 'swarmMemberId',
   'providerSessionId', 'lastError', 'lastTurnText', 'turnCount', 'pendingMessageCount', 'gitBaseline', 'gitPendingAction', 'integrationId',
 ]);
@@ -445,7 +446,7 @@ export class WorkstreamStore {
       if (!data.orchestratorAgentId || !data.orchestratorCwd) throw new Error(`Missing Orchestrator: ${id}`);
       // SAFETY: the worker checks enum/JSON shapes and foreign keys; optional names and timestamps are normalized here.
       const workstream = { ...data, repos: row.repos.map(repo => ({ repoId: repo.repoId, label: repo.label, rootPath: repo.rootPath,
-        hostId: repo.hostId, defaultBranch: repo.defaultBranch, addedAt: iso(repo.addedAt) })),
+        hostId: repo.hostId, kind: repo.kind, gitState: repo.gitState, defaultBranch: repo.defaultBranch, addedAt: iso(repo.addedAt) })),
         createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt), archivedAt: row.archivedAt === null ? null : iso(row.archivedAt) } as unknown as Workstream;
       const agents = new Map<string, WorkstreamAgent>();
       for (const { revision: _, ...a } of await db.listAgents({ workstreamId: id, includeArchived: true })) {
@@ -592,6 +593,7 @@ export class WorkstreamStore {
   setActiveWorkstream(workstreamId: string | null): void {
     this.assertIndexWritable();
     if (workstreamId !== null) this.requireEntry(workstreamId);
+    if (this.index.activeWorkstreamId === workstreamId) return;
     this.index.activeWorkstreamId = workstreamId;
     this.stage({ method: 'setActiveWorkstream', input: { workstreamId, at: this.now() } });
     if (workstreamId) this.notifyChanged(workstreamId, 'workstream:activated');
@@ -760,13 +762,18 @@ export class WorkstreamStore {
 
   // Repo bindings -------------------------------------------------------------------------------
 
-  private buildRepoBinding(existing: WorkstreamRepoBinding[], input: { rootPath: string; label?: string; defaultBranch?: string }, at: string, phase: 'initial' | 'later'): WorkstreamRepoBinding {
+  private buildRepoBinding(existing: WorkstreamRepoBinding[], input: { rootPath: string; label?: string; kind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none'; defaultBranch?: string | null }, at: string, phase: 'initial' | 'later'): WorkstreamRepoBinding {
     const rootPath = requireAbsolutePath(input.rootPath, 'rootPath');
     if (existing.some((r) => samePath(r.rootPath, rootPath))) {
       throw new WorkstreamError('duplicate', `仓库已绑定：${rootPath}`);
     }
     const label = input.label === undefined ? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? 'repo' : requireText(input.label, 'label', 120);
-    const defaultBranch = input.defaultBranch === undefined ? 'main' : requireText(input.defaultBranch, 'defaultBranch', 200);
+    const kind = input.kind ?? 'git';
+    const gitState = input.gitState ?? (kind === 'folder' ? 'none' : 'ready');
+    if ((kind !== 'folder' && kind !== 'git') || (kind === 'folder' ? gitState !== 'none' : !['ready', 'unborn'].includes(gitState))) {
+      throw new WorkstreamError('invalid_argument', '工作区类型与 Git 状态不匹配。');
+    }
+    const defaultBranch = kind === 'folder' ? null : input.defaultBranch == null ? 'main' : requireText(input.defaultBranch, 'defaultBranch', 200);
     const base = `repo_${slugify(label)}`;
     // Initial ids may be named in CreateWorkstreamInput.primaryRepoId. Later ids must
     // never alias a historical binding, including ones removed by older builds.
@@ -776,10 +783,10 @@ export class WorkstreamStore {
     } else {
       repoId = `${base}_${randomUUID()}`;
     }
-    return { repoId, label, rootPath, defaultBranch, hostId: 'local', addedAt: at };
+    return { repoId, label, rootPath, kind, gitState, defaultBranch, hostId: 'local', addedAt: at };
   }
 
-  bindRepo(workstreamId: string, input: { rootPath: string; label?: string; defaultBranch?: string }): WorkstreamRepoBinding {
+  bindRepo(workstreamId: string, input: { rootPath: string; label?: string; kind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none'; defaultBranch?: string | null }): WorkstreamRepoBinding {
     const entry = this.writableEntry(workstreamId);
     const binding = this.buildRepoBinding(entry.state.workstream.repos, input, this.nowIso(), 'later');
     this.stage({ method: 'bindRepo', input: { workstreamId, repo: { ...binding, addedAt: Date.parse(binding.addedAt) }, at: this.now() } });
@@ -791,9 +798,24 @@ export class WorkstreamStore {
     });
   }
 
+  /** Main-only, after native reauthorization. Keep the project and task identities. */
+  relocateRepo(workstreamId:string,repoId:string,from:string,to:string){
+    const repo=this.requireRepo(workstreamId,repoId);
+    if(repo.rootPath!==from)throw new WorkstreamError('invalid_argument','项目绑定已变化');
+    this.stage({method:'updateRepo',input:{workstreamId,repoId,label:repo.label,defaultBranch:repo.defaultBranch,relocation:{from,to},at:this.now()}});
+    this.runMutation(workstreamId,state=>{
+      repo.rootPath=to;
+      const ws=state.workstream;
+      if(ws.orchestratorCwd===from)ws.orchestratorCwd=to;
+      const agent=state.agents.get(ws.orchestratorAgentId);
+      if(agent?.cwd===from)agent.cwd=to;
+    });
+  }
+
   updateRepo(workstreamId: string, repoId: string, patch: { label?: string; defaultBranch?: string }): WorkstreamRepoBinding {
     const repo = this.requireRepo(workstreamId, repoId);
     const label = patch.label === undefined ? undefined : requireText(patch.label, 'label', 120);
+    if (repo.kind === 'folder' && patch.defaultBranch !== undefined) throw new WorkstreamError('invalid_argument', '普通文件夹没有默认分支。');
     const defaultBranch = patch.defaultBranch === undefined ? undefined : requireText(patch.defaultBranch, 'defaultBranch', 200);
     this.stage({ method: 'updateRepo', input: { workstreamId, repoId, label: label ?? repo.label, defaultBranch: defaultBranch ?? repo.defaultBranch, at: this.now() } });
     return this.runMutation(workstreamId, () => {
@@ -801,6 +823,14 @@ export class WorkstreamStore {
       if (defaultBranch !== undefined) repo.defaultBranch = defaultBranch;
       return clone(repo);
     });
+  }
+
+  /** Persist a fresh capability inspection before dispatch; directory contents are untouched. */
+  refreshRepoCapabilities(workstreamId: string, repoId: string, capability: { kind: 'git' | 'folder'; gitState: 'ready' | 'unborn' | 'none'; defaultBranch: string | null }): WorkstreamRepoBinding {
+    const repo = this.requireRepo(workstreamId, repoId);
+    if (repo.kind === capability.kind && repo.gitState === capability.gitState && repo.defaultBranch === capability.defaultBranch) return clone(repo);
+    this.stage({ method: 'updateRepo', input: { workstreamId, repoId, label: repo.label, ...capability, at: this.now() } });
+    return this.runMutation(workstreamId, () => { Object.assign(repo, capability); return clone(repo); });
   }
 
   /** Unbinds a repo; the primary falls back to the first remaining repo. Agents keep their stale `repoId`. */
@@ -1158,6 +1188,7 @@ export class WorkstreamStore {
       inspectedAt: this.nowIso(),
       worktreeHead: snapshot.worktreeHead ?? null,
       dirtyHash: snapshot.dirtyHash ?? null,
+      ...(snapshot.snapshotId !== undefined ? { snapshotId: snapshot.snapshotId } : {}),
       timelineSeq: snapshot.timelineSeq,
     };
     this.stage({ method: 'issueOutcomeInspection', input: { workstreamId, agentId, inspection: { ...inspection }, at: this.now() } });

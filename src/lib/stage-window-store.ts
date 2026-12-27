@@ -9,9 +9,10 @@ import type { PersistedWorkspaceState } from '../types';
 import { decodeStagePreview, encodeStagePreview, stagePreviewIdentity, stagePreviewTitle, type StagePreview } from './stage-preview';
 import { collectLayoutLeafIdsInOrder, equalizePaneTree, findLeafInLayout, findNeighborLeafId, removeLeafFromLayout, setSplitRatioAtPath, splitLeafInLayout, type PaneLayoutNode, type PaneNavigateDirection, type SplitDirection, type SplitNodePath } from './terminal-pane-tree';
 
-export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session';
+export type StageWindowType = 'activity' | 'browser' | 'terminal' | 'file' | 'agent-session' | 'artifact';
 
 export interface StageWindowOptions {
+  artifactResult?: import('../types').ArtifactResult;
   workerId?: string;
   /** Agent session only: the dispatch whose timeline to show (latest follow-up wins). */
   dispatchId?: string;
@@ -38,6 +39,8 @@ export interface StageWindow {
   id: string;
   type: StageWindowType;
   title: string;
+  artifact?: import('../types').ArtifactMeta;
+  instanceId?: string;
   browserTabId?: string;
   filePath?: string;
   /** Terminal: worker whose activity is displayed. Agent session: headless worker handle. */
@@ -104,6 +107,7 @@ class StageWindowStore {
   private browserUnsubs = new Map<string, () => void>();
   private closingPanes = new Set<string>();
   private modifiedBeforeHydrate = false;
+  private persistAfterHydrate = false;
   // Persisting before the saved state is read would overwrite it with the initial one-tab state.
   private hydrated = false;
 
@@ -135,6 +139,7 @@ class StageWindowStore {
           w.type === 'activity' ||
           (w.type === 'terminal' && Boolean(w.localCliId || w.shellId)) ||
           (w.type === 'agent-session' && Boolean(w.workerId || w.dispatchId)) ||
+
           (w.type === 'file' && Boolean(w.filePath))
         )
         .map((w) => ensureTerminalWindowLayout(w as StageWindow));
@@ -162,7 +167,7 @@ class StageWindowStore {
       console.warn('[workspace-state] restore failed:', error);
       toast.error('工作区布局读取失败，已暂停自动保存。请检查文件后重新打开窗口。');
     } finally {
-      if (this.modifiedBeforeHydrate) this.persistWorkspace();
+      if (this.persistAfterHydrate) this.persistWorkspace();
     }
   }
 
@@ -174,6 +179,7 @@ class StageWindowStore {
         w.type === 'activity' ||
         (w.type === 'terminal' && Boolean(w.localCliId || w.shellId)) ||
         (w.type === 'agent-session' && Boolean(w.workerId || w.dispatchId)) ||
+
         (w.type === 'file' && Boolean(w.filePath))
       )
       .map((w) => ({
@@ -185,6 +191,7 @@ class StageWindowStore {
         ...(w.localCliId !== undefined ? { localCliId: w.localCliId } : {}),
         ...(w.shellId !== undefined ? { shellId: w.shellId } : {}),
         ...(w.cwd !== undefined ? { cwd: w.cwd } : {}),
+
         ...(w.filePath !== undefined ? { filePath: w.filePath } : {}),
         ...(w.activeLeafId !== undefined ? { activeLeafId: w.activeLeafId } : {}),
         ...(w.splitTree !== undefined ? { splitTree: w.splitTree } : {}),
@@ -218,6 +225,7 @@ class StageWindowStore {
 
   private update(partial: Partial<StageWindowState>, persist = true): void {
     this.modifiedBeforeHydrate = true;
+    if (!this.hydrated && persist) this.persistAfterHydrate = true;
     this.state = { ...this.state, ...partial };
     this.notify();
     if (persist) {
@@ -239,7 +247,32 @@ class StageWindowStore {
     return collectLayoutLeafIdsInOrder(tree)[0] ?? win.id;
   }
 
+  openArtifact(result: import('../types').ArtifactResult, activate = true, restoreId?: string): string {
+    const { descriptor, instanceId } = result;
+    const { artifactId, kind, entry, snapshotId, workspaceRoot, title } = descriptor;
+    const id = restoreId ?? genId();
+    const win: StageWindow = {
+      id, type: 'artifact', title, cwd: workspaceRoot, instanceId, artifact: { artifactId, kind, entry, snapshotId, ...(descriptor.buildPreview && {buildPreview: descriptor.buildPreview}) },
+    };
+    if (restoreId) {
+      const previous = this.state.windows.find(w => w.id === id);
+      if (!previous || previous.type !== 'artifact' || (previous.instanceId && previous.instanceId !== instanceId)) {
+        void window.vibeMeet.artifacts.dispose({instanceId});
+        return id;
+      }
+    }
+    this.update({
+      windows: restoreId ? this.state.windows.map((w) => w.id === id ? win : w) : [...this.state.windows, win],
+      ...(activate ? { activeWindowId: id } : {}),
+    },false);
+    return id;
+  }
+
   async createWindow(type: StageWindowType, opts?: StageWindowOptions): Promise<void> {
+    if (type === 'artifact') {
+      if (opts?.artifactResult) this.openArtifact(opts.artifactResult, opts.activate !== false);
+      return;
+    }
     if (type === 'activity') {
       await this.setActiveWindow(ACTIVITY_TAB_ID);
       return;
@@ -555,6 +588,7 @@ class StageWindowStore {
     if (id === ACTIVITY_TAB_ID) return;
     const win = this.state.windows.find((w) => w.id === id);
     if (!win) return;
+    if (win.type === 'artifact' && win.instanceId) void window.vibeMeet.artifacts.dispose({instanceId:win.instanceId});
 
     if (win.localCliId) {
       const leafIds = this.getWindowLeafIds(id);
@@ -613,7 +647,7 @@ class StageWindowStore {
         : ACTIVITY_TAB_ID;
     }
 
-    this.update({ windows: newWindows, activeWindowId: newActiveId });
+    this.update({ windows: newWindows, activeWindowId: newActiveId },win.type!=='artifact');
 
     if (newActiveId) {
       const nextWin = newWindows.find((w) => w.id === newActiveId);
@@ -635,7 +669,7 @@ class StageWindowStore {
       await browserStore.setVisible(false);
     }
 
-    this.update({ activeWindowId: id });
+    this.update({ activeWindowId: id },win.type!=='artifact'&&prevWin?.type!=='artifact');
 
     if (win.type === 'browser' && win.browserTabId) {
       await browserStore.setActiveTab(win.browserTabId);

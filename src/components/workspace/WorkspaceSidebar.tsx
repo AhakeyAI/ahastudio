@@ -70,7 +70,7 @@ export interface SidebarWindowActions {
 
 function windowKindLabel(win: StageWindow): string {
   if (win.type === 'agent-session') return '对话';
-  if (win.type === 'file') return '预览';
+  if (win.type === 'file' || win.type === 'artifact') return '预览';
   return '终端';
 }
 
@@ -99,7 +99,7 @@ function WindowMenuItems({ kit, win, archived, onRename, onArchive, onRestore, o
           恢复
         </Item>
       ) : (
-        <Item disabled={win.type === 'file'} onSelect={onArchive}>
+        <Item disabled={win.type === 'file' || win.type === 'artifact'} onSelect={onArchive}>
           <Archive size={14} aria-hidden="true" />
           归档
         </Item>
@@ -281,8 +281,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     </span>
   );
   const renderWindowRow = (win: StageWindow, depth: number, twoLine: boolean) => {
-    const isSession = win.type === 'agent-session' || win.type === 'file';
-    const isPreview = win.type === 'file';
+    const isSession = win.type === 'agent-session' || win.type === 'file' || win.type === 'artifact';
+    const isPreview = win.type === 'file' || win.type === 'artifact';
     const winLeafId = getActiveLeafId(win);
     const winLeafCount = getWindowLeafIds(win.id).length;
     const state = terminalSessionStore.getState(winLeafId);
@@ -572,7 +572,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
               <DialogDescription>
                 {deleting.type === 'agent-session'
                   ? '会结束这个对话的会话并移除它的标签。'
-                  : deleting.type === 'file'
+                  : deleting.type === 'file' || deleting.type === 'artifact'
                     ? '会关闭这个预览标签。'
                     : '会关闭这个终端并终止其中正在运行的进程。'}
               </DialogDescription>

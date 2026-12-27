@@ -71,7 +71,7 @@ test('new version in uncheckpointed WAL takes precedence over the old DB header'
   const db = new DatabaseSync(join(dir, 'runtime.db'));
   try {
     db.exec('PRAGMA wal_autocheckpoint=0; PRAGMA user_version=77');
-    assert.equal(readFileSync(join(dir, 'runtime.db')).readInt32BE(60), 1);
+    assert.equal(readFileSync(join(dir, 'runtime.db')).readInt32BE(60), 2);
     const before = contents(dir);
     const p = await openProfile(dir);
     try { assert.equal(p.readOnly, true); } finally { await p.close(); }

@@ -653,11 +653,13 @@ export interface AgentSessionsApi {
   /** Takes a handed-off session back once its terminal has exited. */
   reclaim?: (opts: { id: string }) => AgentSessionResult;
   send: (opts: {
+    artifactGuard?:{instanceId:string;token:string};
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
   }) => AgentSessionResult;
   /** Sends now if nothing is running, otherwise queues the message; `queued` says which happened. */
   enqueue?: (opts: {
+    artifactGuard?:{instanceId:string;token:string};
     hostComposed?: true;
     id: string; text: string; policy?: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     freshContext?: boolean; attachments?: AgentTurnAttachment[];
@@ -719,7 +721,7 @@ export interface WindowControlsApi {
   onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
 }
 
-export type BrainTarget = { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
+export type BrainTarget = { kind: 'workspace'; id: string } | { kind: 'session'; id: string } | { kind: 'agent'; id: string; workstreamId: string }
   | { kind: 'member'; id: string; swarmId: string };
 /** A memory read or quick add may also name a Swarm, resolved to the repository it runs in. */
 export type MemoryRepoTarget = BrainTarget | { kind: 'swarm'; id: string };
@@ -850,7 +852,171 @@ export interface DiagnosticsApi {
   onPersistenceFatal: (cb: (state: PersistenceFatalState) => void) => () => void;
 }
 
+export type ArtifactSurfaceKind =
+  | 'room-centered'
+  | 'web-static'
+  | 'web-local-server'
+  | 'code-diff'
+  | 'markdown'
+  | 'image'
+  | 'office-pdf'
+  | 'office-word'
+  | 'office-ppt'
+  | 'office-excel'
+  | 'native-window' | 'mobile-simulator' | 'terminal-cli';
+
+export type ArtifactRenderHost = 'web-contents-view' | 'renderer-dom' | 'renderer-xterm';
+
+export interface ArtifactDescriptor {
+  sourceMode?: 'workspace-build-readonly' | 'snapshot' | 'local-server';
+  frozen?: boolean;
+  buildPreview?: '当前构建预览（未纳入快照版本冻结）';
+  artifactId: string;
+  workspaceRoot: string;
+  kind: ArtifactSurfaceKind;
+  renderHost: ArtifactRenderHost;
+  title: string;
+  /** Relative entry, local URL or terminal session id. */
+  entry: string;
+  snapshotId: string | 'working';
+  capabilities: {
+    selectable: boolean;
+    highlightable: boolean;
+    snapshotSwitchable: boolean;
+    sceneRestorable: boolean;
+  };
+}
+
+export type ArtifactSelectionGeometry =
+  | {
+      type: 'dom-area';
+      kind: 'area' | 'point';
+      anchor: string;
+      offset?: { x: number; y: number; width: number; height: number };
+      rect: { x: number; y: number; width: number; height: number };
+      items: Array<{
+        id: string;
+        key: string;
+        role: string;
+        label: string;
+        classes: string[];
+        x: number;
+        y: number;
+      }>;
+    }
+  | { type: 'code-range'; file: string; startLine: number; endLine: number }
+  | { type: 'doc-page-rect'; file: string; page: number; totalPages: number; normRect: { x: number; y: number; width: number; height: number }; textAnchor?: string }
+  | { type: 'sheet-cells'; file: string; sheet: string; rangeA1: string; rowCount: number; colCount: number }
+  | { type: 'image-rect'; file: string; normRect: { x: number; y: number; width: number; height: number }; naturalWidth: number; naturalHeight: number }
+  | { type: 'terminal-range'; ptyId: string; startRow: number; endRow: number; cols: number };
+
+export interface ArtifactEvidenceExcerpt {
+  id: string;
+  file: string;
+  startLine?: number;
+  endLine?: number;
+  sheet?: string;
+  rangeA1?: string;
+  page?: number;
+  content: string;
+  truncated: boolean;
+}
+
+export interface ArtifactEvidencePacket {
+  sourceMode?: 'workspace-build-readonly' | 'snapshot' | 'local-server';
+  frozen?: boolean;
+  buildPreview?: '当前构建预览（未纳入快照版本冻结）';
+  schemaVersion: 1;
+  packetId: string;
+  token: string;
+  createdAt: number;
+  workspace: {
+    rootPath: string;
+    kind: 'git' | 'folder';
+    gitState: 'ready' | 'unborn' | 'none';
+    workspaceId: string | null;
+  };
+  snapshotId: string | 'working';
+  artifact: {
+    artifactId: string;
+    kind: ArtifactSurfaceKind;
+    title: string;
+    entry: string;
+  };
+  label: string;
+  selection: ArtifactSelectionGeometry;
+  screenshot?: {
+    mime: 'image/png';
+    dataUrl: string;
+    sha256: string;
+    width: number;
+    height: number;
+  };
+  excerpts: ArtifactEvidenceExcerpt[];
+  sceneState?: Record<string, unknown>;
+  privacy: {
+    verified: boolean;
+    redacted: boolean;
+  };
+}
+
+export type ArtifactMeta = Pick<ArtifactDescriptor, 'artifactId'|'entry'|'snapshotId'|'kind'|'buildPreview'>;
+export type ArtifactRect = {x:number;y:number;width:number;height:number};
+export interface ProbeState {
+  scene?:ArtifactScene;
+  versionResult?:ArtifactResult;
+  reselect?:boolean;roomOpen?:boolean;
+  roomRecall?:ArtifactEvidencePacket;
+  instanceId:string;
+  ready:boolean;
+  mode:'area'|'operate';
+  packet:ArtifactEvidencePacket|null;
+  note:string;
+  error?:string;
+}
+export type ArtifactOpen = {cwd:string;kind:ArtifactSurfaceKind;entry:string;snapshotId?:string};
+export type ArtifactResult = {instanceId:string;descriptor:ArtifactDescriptor;url:string;sceneRestored:boolean;state:Omit<ProbeState,'instanceId'>};
+type ArtReply<T = {}> = Promise<({ok:true} & T) | {ok:false;error:string;engineIssue?:import('../electron/artifacts/room-model-state').RoomEngineIssue}>;
+
+export type ArtifactFrame={lines:string[];ansi:string;cols:number;rows:number;alive:boolean;revision:string;redacted:boolean};
+export type ArtifactScene={left:number;top:number;sheet?:string;page?:number;zoom?:number};
+export type DocumentRequest={instanceId:string;snapshotId:string};
+export type ArtifactSheet={name:string;cells:Record<string,string>;rows:number;cols:number};
+export type ArtifactDocument={paragraphs:string[];tableRows:Record<number,string[]>}|{slides:string[]}|{text:string}|{pdf:Uint8Array;pages:number}|{sheets:ArtifactSheet[]}|{dataUrl:string;width:number;height:number};
 export interface VibeMeetApi {
+  artifacts: {
+    diagnostics(input:{platform:'desktop'|'ios'|'android'}):ArtReply<{status:string;osSupported:boolean;hints:string[];streamEngine:string;settingsTargets:string[]}>;
+    systemSettings(input:{target:'screen-recording'}):ArtReply<{}>;
+    sources(input:{cwd:string;platform:'desktop'|'ios'|'android'}):ArtReply<{sources:{entry:string;name:string}[]}>;
+    closeRooms():ArtReply<{}>;
+    roomDemo(input:{}):ArtReply<ArtifactResult>;
+    roomBinding(input:{workstreamId:string;initialize:boolean}):ArtReply<{valid:boolean;detached?:ArtifactResult}>;
+    roomArchive(input:{workstreamId:string;snapshotId?:string;path?:string}):ArtReply<{versions:{id:string;label:string}[];rows:{name:string;text:string}[];files:string[];content?:string;truncated?:boolean}>;
+    roomRelocate(input:{workstreamId:string}):ArtReply<{workstream?:Workstream}>;
+    roomCrop(input:{instanceId:string;preferredCli:string|null;token:string;role?:'设计'|'开发'}):ArtReply<{}>;
+    roomAction(input:{instanceId:string;op:string;value?:unknown}|{op:'preferredCli';value:string|null}):ArtReply<{}>;
+    roomSide(input:{instanceId:string;side:string;selecting:boolean}):ArtReply<{}>;
+    onRoom(cb:(event:{instanceId:string;state:import('./components/artifacts/room-model').RoomEvent})=>void):()=>void;
+    centered(input:{cwd:string}):ArtReply<ArtifactResult>;
+    room(input:{instanceId:string;sidebar?:boolean;preferredCli:string|null}):ArtReply;
+    terminalFrame(input:DocumentRequest):ArtReply<{frame:ArtifactFrame}>;
+    listVersions(input:{cwd:string;instanceId?:string}):ArtReply<{snapshots:SnapshotSummary[]}>;
+    captureCheckpoint(input:{cwd:string;instanceId:string;label?:string;scene?:ArtifactScene}):ArtReply<{snapshotId:string}>;
+    readDocument(input:DocumentRequest):ArtReply<{document:ArtifactDocument}>;
+    convertHighFidelity(input:DocumentRequest):ArtReply<{engine:string;pdf?:Uint8Array;fallbackReason?:string}>;
+    buildSelectionPacket(input:DocumentRequest & {selection:unknown}):ArtReply<{packet:ArtifactEvidencePacket}>;
+    detect(input:{cwd:string;snapshotId?:string;localUrls?:string[]}):ArtReply<{artifacts:ArtifactDescriptor[]}>;
+    open(input:ArtifactOpen):ArtReply<ArtifactResult>;
+    dispose(input:{instanceId:string}):ArtReply;
+    switchSnapshot(input:{instanceId:string;snapshotId:string}):ArtReply<ArtifactResult>;
+  };
+  artifactView: {
+    setBounds(input:{instanceId:string;rect:ArtifactRect;visible:boolean}):ArtReply;
+    setStageRect(input:{rect:ArtifactRect}):ArtReply;
+    setOverlayHidden(input:{hidden:boolean}):ArtReply;
+    command(input:{instanceId:string;op:'mode'|'cancel'|'validate'|'highlight'|'recall'|'clear';token?:string;value?:unknown;scene?:Record<string,unknown>}):ArtReply<{result:boolean}>;
+    onState(cb:(state:ProbeState)=>void):()=>void;
+  };
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
   memory?: MemoryApi;
   pickCwd: () => Promise<string | null>;
@@ -1016,6 +1182,10 @@ export interface VibeMeetApi {
   };
 
   git?: GitApi;
+  workspace?: {
+    registerRoots: (opts: { roots: string[] }) => Promise<{ ok: boolean }>;
+    inspect: (opts: { cwd: string; checkSelectable?: boolean }) => Promise<WorkspaceInspectResult> };
+  snapshots?: SnapshotApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
   activity?: ActivityApi;
@@ -1185,7 +1355,27 @@ export interface GitTargets {
   stamp: string;
 }
 type GitReply<T> = ({ ok: true } & T) | { ok: false; error: string; code?: string };
+export type WorkspaceInspectResult =
+  | { ok: true; kind: 'git' | 'folder'; gitState: 'ready' | 'unborn' | 'none'; gitInstalled: boolean; cwd: string; rootPath: string; commonDir: string | null; gitDir: string | null; head: string | null; branch: string | null }
+  | { ok: false; code: string; error: string; detail?: string };
+
+export interface SnapshotSummary { agentId?: string | null; snapshotId: string; workspaceId: string; parentId: string | null; trigger: 'manual' | 'pre-turn' | 'post-turn' | 'pre-restore' | 'import'; label: string; fileCount: number; totalBytes: number; createdAt: number; pinned: boolean | number }
+export interface SnapshotChangeEntry { path: string; status: 'added' | 'modified' | 'deleted'; binary?: boolean }
+type SnapshotReply<T> = Promise<({ ok: true } & T) | { ok: false; code?: string; error: string }>;
+export interface SnapshotApi {
+  list: (opts: { cwd: string; limit?: number }) => SnapshotReply<{ workspaceId: string; snapshots: SnapshotSummary[]; dirtyCount: number }>;
+  create: (opts: { cwd: string; label?: string; pinned?: boolean }) => SnapshotReply<{ workspaceId: string; snapshot: SnapshotSummary; created: boolean }>;
+  status: (opts: { cwd: string; baseSnapshotId?: string }) => SnapshotReply<{ baseSnapshotId: string | null; entries: SnapshotChangeEntry[] }>;
+  diff: (opts: { cwd: string; fromSnapshotId: string | null; toSnapshotId: string | 'working'; path?: string; contextLines?: number }) => SnapshotReply<{ entries: SnapshotChangeEntry[]; diff: string; truncated: boolean; binary: boolean; path: string | null }>;
+  readFile: (opts: { cwd: string; snapshotId: string; path: string }) => SnapshotReply<{ content: string | null; binary: boolean; size: number; truncated: boolean }>;
+  restore: (opts: { cwd: string; snapshotId: string; paths?: string[]; backupCurrentFirst?: true;undoToken?:string }) => SnapshotReply<{ undoToken:string;backupSnapshotId: string | null; restoredFiles: number; deletedFiles: number }>;
+  pin: (opts: { cwd: string; snapshotId: string; pinned: boolean }) => SnapshotReply<object>;
+  reclaimPreview: (opts: { cwd: string }) => SnapshotReply<{ token: string; snapshotCount: number }>;
+  reclaimConfirm: (opts: { cwd: string; token: string }) => SnapshotReply<{ deletedSnapshots: number }>;
+}
+
 export interface GitApi {
+  init: (opts: { cwd: string }) => Promise<WorkspaceInspectResult>;
   onChanged: (callback: (change: { rootPath?: string; commonDir?: string }) => void) => () => void;
   capabilities: (opts: { cwd: string; identity: string }) => Promise<GitReply<{ version: string; mergeTree: boolean }>>;
   targets: (opts: GitSelection) => Promise<GitReply<GitTargets>>;
@@ -1343,6 +1533,7 @@ export interface AgentApi {
     payload: Record<string, unknown>;
   }) => Promise<{ ok: true; status: AgentPaneStatus } | { ok: false; error: string }>;
   sendPrompt: (opts: {
+    artifactGuard?: { instanceId: string; token: string };
     ptyId: string;
     prompt: string;
     filePath?: string;
@@ -1661,7 +1852,8 @@ export interface PersistedWorkspaceState {
   version: 1;
   windows: Array<{
     id: string;
-    type: 'activity' | 'terminal' | 'file' | 'browser' | 'agent-session';
+    type: 'activity' | 'terminal' | 'file' | 'browser' | 'agent-session' | 'artifact';
+    artifact?: ArtifactMeta;
     title: string;
     workerId?: string;
     dispatchId?: string;
@@ -1850,7 +2042,8 @@ export interface SwarmSessionView {
   title: string;
   objective: string;
   repoRootPath: string;
-  targetBranch: string;
+  workspaceKind?: 'git' | 'folder';
+  targetBranch: string | null;
   channels: SwarmChannel[];
   budget: { maxTurnsWarning: number; totalTurns: number; startedAt: string; warnedAt: string | null };
   nextSeq: number;
@@ -1876,7 +2069,11 @@ export interface SwarmMemberView {
   policy?: AgentSessionPolicy;
   /** Mirrors WorkerAutonomyTier: what the member may do unasked; older main processes omit it. */
   tier?: 'read-only' | 'ask' | 'accept-edits' | 'autonomous';
-  workspaceMode: 'worktree' | 'inherit';
+  lastSnapshotId?: string | null;
+  queuedFor?: string;
+  writeLockHolder?: string;
+  parked?: boolean;
+  workspaceMode: 'worktree' | 'shared-folder' | 'inherit';
   cwd: string;
   worktreePath: string | null;
   branch: string | null;
@@ -1910,6 +2107,7 @@ export interface SwarmPost {
 }
 
 export interface SwarmSummaryView {
+  workspaceKind?: 'git' | 'folder';
   id: string;
   mode: SwarmMode;
   phase: SwarmPhase;
@@ -1962,10 +2160,12 @@ export type WorkstreamAgentRole = 'orchestrator' | 'task-agent' | 'swarm-member'
 export type WorkstreamTaskFieldValue = string | number | boolean | null;
 
 export interface WorkstreamRepoBinding {
+  kind: 'git' | 'folder';
+  gitState: 'ready' | 'unborn' | 'none';
   repoId: string;
   label: string;
   rootPath: string;
-  defaultBranch: string;
+  defaultBranch: string | null;
   hostId: string;
   addedAt: string;
 }
@@ -2059,7 +2259,11 @@ export interface WorkstreamAgentView {
   integrationId?: string | null;
   readOnly: boolean;
   repoId: string | null;
-  workspaceMode: 'worktree' | 'inherit' | 'none';
+  lastSnapshotId?: string | null;
+  queuedFor?: string;
+  writeLockHolder?: string;
+  parked?: boolean;
+  workspaceMode: 'worktree' | 'shared-folder' | 'inherit' | 'none';
   cwd: string;
   worktreePath: string | null;
   branch: string | null;

@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8" />
+<style>
+  body {
+    margin: 0;
+    background: transparent;
+    color: #17202a;
+    font: 13px system-ui;
+  }
+  main {
+    padding: 10px;
+    background: #f4f6ff;
+    border-radius: 14px;
+    border: 1px solid #bbc8e6;
+  }
+  header {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  strong {
+    cursor: move;
+    user-select: none;
+  }
+  button {
+    font: inherit;
+    border: 0;
+    border-radius: 7px;
+    background: #dde5ff;
+    padding: 4px 7px;
+    color: inherit;
+  }
+  img {
+    width: 50px;
+    height: 28px;
+    object-fit: contain;
+    vertical-align: middle;
+  }
+</style>
+<main>
+  <header>
+    <strong>讨论</strong><button id="select">圈选</button><button id="mark">高亮</button
+    ><button id="back">旧版本</button>
+  </header>
+  <img alt="" /><span></span>
+</main>

@@ -47,7 +47,7 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
     const win = ctx.liveWindow();
     if (!win) return null;
     const res = await dialog.showOpenDialog(win, {
-      properties: ['openDirectory'],
+      properties: ['openDirectory', 'createDirectory'],
       defaultPath: homedir(),
     });
     if (res.canceled || res.filePaths.length === 0) return null;

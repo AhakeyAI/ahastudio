@@ -753,3 +753,18 @@ test('Shared Space review regressions: conflict copy survives a failed abort, id
   assert.deepEqual([after.version, after.mime, after.updatedByAgentId], [doc.version, doc.mime, doc.updatedByAgentId]);
   assert.equal((await f.o.getWorkstream({ id: 'ws_a' })).nextBoardSeq, nextSeq);
 });
+
+test('legacy room fields are retained as ordinary task metadata without completion constraints',async t=>{
+  const f=await fixture(t);
+  await makeWorkstream(f.o,'ws_a');
+  const fields={roomMessageId:'msg',requiresSnapshot:true,executionTurn:'turn',postSnapshotId:'version',
+    refreshTurn:'previous',refreshVersion:'version'};
+  const {task}=await f.o.createTask({workstreamId:'ws_a',title:'room',fields,at:AT});
+  const patch=(expectedVersion,patch)=>f.o.updateTask({workstreamId:'ws_a',taskId:task.id,expectedVersion,patch,at:AT+expectedVersion});
+  const done = (await patch(1, {status:'done'})).task;
+  assert.equal(done.status, 'done');
+  assert.deepEqual(done.fields, fields);
+  await assert.rejects(patch(1, {status:'todo'}), /version/i);
+  assert.deepEqual((await patch(2, {status:'todo'})).task.fields, fields);
+  assert.deepEqual((await patch(3, {fields:{note:'kept'}})).task.fields, {note:'kept'});
+});

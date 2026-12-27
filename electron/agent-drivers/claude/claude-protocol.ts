@@ -7,6 +7,7 @@
 // - src/main/claude/structured/journal/claude-structured-item-translation.ts
 // - src/main/claude/structured/permissions/claude-permission-mode-ladder.ts
 // - src/shared/agent-launch/startup/parent-agent-session-env.ts
+import { ROOM_CLAUDE_READ_TOOLS } from '../room-tools.js';
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import type {
@@ -123,6 +124,7 @@ export function claudePermissionModeForPolicy(policy: AgentSessionPolicy): Claud
  * `--permission-mode` so Claude keeps the person's own default mode.
  */
 export function claudeLaunchArgs(options: {
+  roomPolicy?: 'read-only' | 'workspace-write';
   policy: AgentSessionPolicy;
   /** The 5-choice state; wins over `policy`. */
   permission?: AgentPermissionState;
@@ -139,7 +141,9 @@ export function claudeLaunchArgs(options: {
   /** Appended to Claude's system prompt for this process, e.g. the Coordinator rules. */
   appendSystemPrompt?: string;
 }): string[] {
-  const plan = claudePermissionPlan(options.permission ?? normalizeLegacyPolicy(options.policy), options.executionScope ?? 'sandboxed-worker');
+  const roomReadOnly = options.roomPolicy === 'read-only';
+  const state = roomReadOnly ? normalizeLegacyPolicy('read-only') : options.permission ?? normalizeLegacyPolicy(options.policy);
+  const plan = claudePermissionPlan(state, options.executionScope ?? 'sandboxed-worker');
   return [
     '-p',
     '--output-format', 'stream-json',
@@ -155,7 +159,8 @@ export function claudeLaunchArgs(options: {
       : options.sessionId ? ['--session-id', options.sessionId] : []),
     ...(options.model ? ['--model', options.model] : []),
     ...(options.effort ? ['--effort', options.effort] : []),
-    ...(options.mcpConfig ? ['--mcp-config', options.mcpConfig] : []),
+    ...(roomReadOnly ? ['--strict-mcp-config', '--tools', ROOM_CLAUDE_READ_TOOLS.join(',')] : []),
+    ...(!roomReadOnly && options.mcpConfig ? ['--mcp-config', options.mcpConfig] : []),
     ...(options.disallowedTools?.length ? ['--disallowedTools', options.disallowedTools.join(',')] : []),
     ...(options.appendSystemPrompt ? ['--append-system-prompt', options.appendSystemPrompt] : []),
   ];

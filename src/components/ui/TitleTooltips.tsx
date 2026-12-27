@@ -9,6 +9,7 @@ const GAP = 6;
 interface Tip { text: string; x: number; y: number; above: boolean }
 
 function claimTitle(start: Element | null): HTMLElement | null {
+  if (start?.closest(".room-shell, #chat")) return null;
   for (let node = start; node instanceof Element; node = node.parentElement) {
     if (!(node instanceof HTMLElement) && !(node instanceof SVGElement)) continue;
     const el = node as HTMLElement;

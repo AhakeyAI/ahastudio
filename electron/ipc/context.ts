@@ -11,6 +11,7 @@ export interface IpcContext {
   getCurrentCwd: () => string | undefined;
   daemon?: DaemonSessionConfig;
   userDataDir?: () => string;
+  profileUserDataDir?: () => string;
   agentStatusStore?: AgentStatusStore;
   agentHookEnv?: (ptyId: string, cliId?: OrchestrationCliId) => Record<string, string>;
   sendPtyInput?: PtyWriteFn;

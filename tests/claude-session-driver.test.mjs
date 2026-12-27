@@ -2,7 +2,8 @@
 // Fixtures under tests/fixtures/orca-claude/ are recordings from Orca (MIT).
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, mkdirSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { directoryGuard } from '../dist-electron/artifact-host/room-turn.js';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -1583,5 +1584,64 @@ test('resume preserves saved effort, model-switch adapts inherited effort, conve
     assert.equal(code, 2);
     assert.equal(stderr.includes('#< CLIXML'), false);
     assert.equal(stderr.trim(), 'real-err');
+  }
+});
+
+test('R2 Claude room PreToolUse and permission callbacks enforce the same root and role without prompting', async t => {
+  const args = claudeLaunchArgs({ policy: 'read-only', roomPolicy: 'read-only', executionScope: 'direct' });
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'plan');
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob,LS');
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'aha-room-claude-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, 'project');
+  mkdirSync(cwd);
+  for (const policy of ['workspace-write', 'read-only']) {
+    const child = fakeChild();
+    const rec = recorder();
+    const driver = new ClaudeSessionDriver(child, rec.events, { sessionId: 'room', policy });
+    const io = standardClaudeAgent(child);
+    try {
+      await driver.open({ cwd, model: null, policy, roomPolicy: policy, roomRoot: (await directoryGuard(cwd)).roomRoot });
+      await driver.startTurn({ turnKey: 'room', prompt: 'hi' });
+      const hooks = io.seen.find(m => m.request?.subtype === 'initialize').request.hooks;
+      const callback_id = hooks.PreToolUse[0].hookCallbackIds[0];
+      let n = 0;
+      const request = async body => {
+        const id = 'room-' + ++n;
+        io.send({ type: 'control_request', request_id: id, request: body });
+        return (await io.waitFor(m => m.response?.request_id === id)).response.response;
+      };
+      for (const [tool_name, file, allowed] of [
+        ['Grep', 'a', true], ['Glob', 'a', true], ['LS', 'a', true],
+        ['WebSearch', 'a', policy === 'workspace-write'], ['WebFetch', 'a', policy === 'workspace-write'],
+        ['mcp__aha__read', 'a', false], ['Task', 'a', false], ['MultiEdit', 'a', policy === 'workspace-write'],
+        ['Read', 'a', true], ['Edit', 'a', policy === 'workspace-write'], ['Write', '../b', false], ['Bash', 'a', false],
+      ]) {
+        const input = { file_path: join(cwd, file) };
+        const decision = allowed ? 'allow' : 'deny';
+        const hook = await request({ subtype: 'hook_callback', callback_id, input: { cwd, tool_name, tool_input: input } });
+        assert.equal(hook.hookSpecificOutput.permissionDecision, decision);
+        const confirmation = await request({ subtype: 'can_use_tool', tool_name, input, cwd });
+        assert.equal(confirmation.behavior, decision);
+      }
+      if (policy === 'workspace-write') {
+        renameSync(cwd, join(base, 'moved'));
+        mkdirSync(cwd);
+        const input = { file_path: join(cwd, 'a') };
+        const hook = await request({ subtype: 'hook_callback', callback_id,
+          input: { cwd, tool_name: 'Edit', tool_input: input } });
+        assert.equal(hook.hookSpecificOutput.permissionDecision, 'deny');
+        assert.match(hook.hookSpecificOutput.permissionDecisionReason, /项目目录已失效/);
+        const confirmation = await request({ subtype: 'can_use_tool', tool_name: 'Write', input, cwd });
+        assert.equal(confirmation.behavior, 'deny');
+        assert.match(confirmation.message, /项目目录已失效/);
+      }
+      assert.deepEqual(rec.requests, []);
+      io.send({ type: 'result', subtype: 'success' });
+      await rec.finished;
+    } finally {
+      await driver.close();
+    }
   }
 });

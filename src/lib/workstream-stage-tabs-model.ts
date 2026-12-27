@@ -10,6 +10,7 @@ export type StageAgentTarget =
 
 export type StageSecondaryTab =
   | { kind: 'agent'; key: string; target: StageAgentTarget }
+  | { kind: 'artifact'; key: string; windowId: string }
   | { kind: 'preview'; key: string; windowId: string };
 
 export interface StageContextTabs {
@@ -88,6 +89,10 @@ function openTab(state: StageTabsState, contextKey: string, tab: StageSecondaryT
 /** Opens (or focuses) a sub-agent tab in `contextKey`. */
 export function openAgentTab(state: StageTabsState, contextKey: string, target: StageAgentTarget): StageTabsState {
   return openTab(state, contextKey, { kind: 'agent', key: agentTabKey(target), target }, true);
+}
+
+export function openArtifactTab(state: StageTabsState, contextKey: string, windowId: string, activate: boolean): StageTabsState {
+  return openTab(state, contextKey, { kind: 'artifact', key: previewTabKey(windowId), windowId }, activate);
 }
 
 /** Records a file / diff preview window as a tab of `contextKey` and focuses it. */
@@ -192,8 +197,8 @@ export function resolveStageContext(input: {
 export function resolveStageFocus(
   entry: StageContextTabs,
   activeWindowId: string | null,
-): { kind: 'primary' } | { kind: 'agent'; tab: Extract<StageSecondaryTab, { kind: 'agent' }> } | { kind: 'preview'; tab: Extract<StageSecondaryTab, { kind: 'preview' }> } {
-  const preview = entry.tabs.find((tab): tab is Extract<StageSecondaryTab, { kind: 'preview' }> => tab.kind === 'preview' && tab.windowId === activeWindowId);
+): { kind: 'primary' } | { kind: 'agent'; tab: Extract<StageSecondaryTab, { kind: 'agent' }> } | { kind: 'preview'; tab: Exclude<StageSecondaryTab, { kind: 'agent' }> } {
+  const preview = entry.tabs.find((tab): tab is Exclude<StageSecondaryTab, { kind: 'agent' }> => tab.kind !== 'agent' && tab.windowId === activeWindowId);
   if (preview) return { kind: 'preview', tab: preview };
   const active = entry.tabs.find((tab) => tab.key === entry.activeKey);
   if (active?.kind === 'agent') return { kind: 'agent', tab: active };

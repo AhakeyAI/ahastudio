@@ -167,6 +167,7 @@ function SwarmSwitcher({ items, currentId, onChoose, label }: {
 
 export function SwarmPanel({
   mode = 'workstream',
+  readOnlyTasks,
   workstreamId,
   cwd,
   activeSessionId,
@@ -184,6 +185,7 @@ export function SwarmPanel({
   onNotify,
 }: {
   mode?: 'workstream' | 'project';
+  readOnlyTasks?: boolean;
   workstreamId?: string | null;
   cwd?: string;
   activeSessionId?: string;
@@ -205,7 +207,7 @@ export function SwarmPanel({
   const swarmState = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const nested = new Set(wsState.snapshot?.workstreams.flatMap(ws => ws.swarmSessionIds));
   const selected = swarmState.swarms.find(sw => requestedSwarmId ? sw.id === requestedSwarmId : activeSessionId && sw.coordinatorSessionId === activeSessionId);
-  if (selected && !nested.has(selected.id)) {
+  if (!readOnlyTasks && selected && !nested.has(selected.id)) {
     return (
       <ConversationSwarmPanel
         cwd={cwd}
@@ -224,6 +226,7 @@ export function SwarmPanel({
   }
   return (
     <WorkstreamFusedPanel
+      readOnlyTasks={readOnlyTasks}
       workstreamId={workstreamId}
       snapshot={wsState.snapshot}
       spaces={wsState.spaces}
@@ -245,6 +248,7 @@ export function SwarmPanel({
 }
 
 function WorkstreamFusedPanel({
+  readOnlyTasks,
   workstreamId,
   snapshot,
   spaces,
@@ -262,6 +266,7 @@ function WorkstreamFusedPanel({
   onOpenGitTarget,
   onNotify,
 }: {
+  readOnlyTasks?: boolean;
   workstreamId?: string | null;
   snapshot: WorkstreamSnapshot | null;
   spaces: Readonly<Record<string, WorkstreamSnapshot>>;
@@ -434,7 +439,7 @@ function WorkstreamFusedPanel({
   const agents = activeSpace?.agents ?? [];
   const docs = activeSpace?.docs ?? [];
   const docComments = activeSpace?.docComments ?? [];
-  const readOnly = Boolean(activeSpace?.readOnly);
+  const readOnly = Boolean(readOnlyTasks || activeSpace?.readOnly);
 
   const swarmTaskId = useMemo(
     () => (nestedSwarmId ? tasks.find((t) => t.swarmSessionId === nestedSwarmId)?.id ?? null : null),
@@ -517,22 +522,25 @@ function WorkstreamFusedPanel({
         </div>
       )}
 
-      {tab === 'overview' && (
+      {!readOnlyTasks && tab === 'overview' && activeWorkstream.repos.some(repo => repo.kind !== 'folder' && repo.gitState !== 'unborn') && (
         <div className="ws-context-bar ws-delivery-bar">
           <span className="ws-context-label">Git</span>
           <GitDeliveryChip scope={{ kind: 'workstream', id: activeWorkstream.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
         </div>
       )}
-      {tab === 'overview' && deliveryOpen && (
+      {!readOnlyTasks && tab === 'overview' && activeWorkstream.repos.some(repo => repo.kind !== 'folder' && repo.gitState !== 'unborn') && deliveryOpen && (
         <GitDeliverySettings key={activeWorkstream.id} scope={{ kind: 'workstream', id: activeWorkstream.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
       )}
 
-      {readOnly && (
+      {readOnlyTasks && tab === 'overview' && <div className="swarm-banner is-quiet">开发工作台任务 · 只读</div>}
+      {activeSpace.readOnly && (
         <div className="swarm-banner">这个 Workstream 的快照来自更新的版本或无法读取，现在只能查看，不能修改。</div>
       )}
       {!readOnly && activeWorkstream.status === 'archived' && (
         <div className="swarm-banner is-quiet">这个 Workstream 已归档，历史记录仍可查看。</div>
       )}
+      {tab === 'board' && agents.filter(a => a.queuedFor === 'write-lock').map(a =>
+        <div key={a.id} role="status" className="swarm-banner">@{a.handle} 排队等待写锁{a.writeLockHolder && ' · 当前写入者 ' + a.writeLockHolder}</div>)}
       {tab === 'board' && <WorkstreamHistory key={activeWorkstream.id} workstreamId={activeWorkstream.id} />}
       {tab === 'overview' && (
         <WorkstreamAttentionList events={boardEvents} onOpenDoc={openDoc} onOpenTask={handleOpenTask} />
@@ -622,7 +630,7 @@ function WorkstreamFusedPanel({
             }}
           />
         )}
-        {tab === 'settings' && (
+        {!readOnlyTasks && tab === 'settings' && (
           <WorkstreamSettingsTab
             key={activeWorkstream.id}
             workstreamId={activeWorkstream.id}
@@ -668,7 +676,7 @@ function ConversationSwarmPanel({
             <li><code>/swarm 目标</code> 直接组队开工；</li>
             <li><code>/teamwork 目标</code> 先和协调者讨论并确认蓝图，再启动团队。</li>
           </ul>
-          <small>主对话会成为协调者；成员在各自的 worktree 里工作，进展都汇总在这里。互不相关的多件事更适合用 Workstream 分别派给子 Agent。</small>
+          <small>主对话会成为协调者；成员按项目能力使用工作树或共享目录，进展都汇总在这里。互不相关的多件事更适合用 Workstream 分别派给子 Agent。</small>
         </div>
       </div>
     );
@@ -701,16 +709,18 @@ function ConversationSwarmPanel({
         <span className="swarm-mode-chip">{detail.session.mode === 'teamwork' ? '/teamwork' : '/swarm'}{detail.session.phase === 'scoping' ? ' · 蓝图' : ''}</span>
         <StatusPill live={live} label={live ? '实时' : '已完成'} title={detail.session.title} detail={detail.session.objective} />
       </PanelSubbar>
-      <div className="ws-context-bar ws-delivery-bar">
+      {detail.session.workspaceKind !== 'folder' && <div className="ws-context-bar ws-delivery-bar">
         <span className="ws-context-label">Git</span>
         <GitDeliveryChip scope={{ kind: 'swarm', id: detail.session.id }} open={deliveryOpen} onToggle={() => setDeliveryOpen((v) => !v)} />
-      </div>
-      {deliveryOpen && (
+      </div>}
+      {detail.session.workspaceKind !== 'folder' && deliveryOpen && (
         <GitDeliverySettings key={detail.session.id} scope={{ kind: 'swarm', id: detail.session.id }} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
       )}
       {detail.readOnly && <div className="swarm-banner">Swarm 状态来自更新版本或无法读取，当前只读。</div>}
       <div className={`swarm-body is-${tab}`}>
         {tab === 'overview' && <SwarmOverview detail={detail} onOpenMember={openMember} />}
+        {tab === 'board' && team.filter(m => m.queuedFor === 'write-lock').map(m =>
+          <div key={m.id} role="status" className="swarm-banner">@{m.name} 排队等待写锁{m.writeLockHolder && ' · 当前写入者 ' + m.writeLockHolder}</div>)}
         {tab === 'board' && <SwarmBoard detail={detail} onNotify={onNotify} />}
         {tab === 'members' && <SwarmMembers detail={detail} onOpenMember={openMember} onNotify={onNotify} />}
         {tab === 'graph' && <SwarmGraph detail={detail} onOpenMember={openMember} />}

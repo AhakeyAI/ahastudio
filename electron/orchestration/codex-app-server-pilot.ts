@@ -75,10 +75,15 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-function codexCommandText(value: unknown): string | undefined {
+function codexCommandText(value: unknown, purpose: 'timeline' | 'approval' = 'timeline'): string | undefined {
   if (typeof value === 'string') return value.trim() ? value : undefined;
   if (Array.isArray(value) && value.length > 0 && value.every((part): part is string => typeof part === 'string')) {
-    const joined = value.join(' ');
+    // Preserve argv boundaries in display text, including empty arguments and
+    // literal quotes. Permission checks must continue to see the original input.
+    const parts = purpose === 'approval' ? value : value.map((part) =>
+      !part || /[\s'"\\;&|<>]/.test(part) ? "'" + part.replaceAll("'", "'\\''") + "'" : part,
+    );
+    const joined = parts.join(' ');
     return joined.trim() ? joined : undefined;
   }
   return undefined;
@@ -432,6 +437,14 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private autoSandbox: Promise<CodexWorkspaceSandbox | undefined> | null = null;
   private projectedAutoSandbox: CodexWorkspaceSandbox | undefined;
   private network = false;
+  private roomDemo = false;
+  private roomPolicy?:'workspace-write'|'read-only';
+  private effectivePolicy(state:AgentPermissionState):CodexPermissionPolicy|null {
+    const wanted=codexPermissionPolicy(state,this.scope);
+    if(!this.roomPolicy)return wanted;
+    if(wanted?.sandbox!==this.roomPolicy)throw Error('讨论室权限已变化，请重新开始回合');
+    return {sandbox:this.roomPolicy,approvalPolicy:'never'};
+  }
   private threadId: string | null = null;
   private active: ActiveTurn | null = null;
   private readonly outputBuffer: RedactedOutputBuffer;
@@ -524,15 +537,21 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   get latestTurnKey(): string | null { return this.outputTurnKey; }
   get optionalMcpReady(): boolean | undefined { return this._optionalMcpReady; }
 
-  async open({ cwd, model, effort, policy, resumeSessionId, network = false, developerInstructions, permission, executionScope }: {
+  async open({ cwd, model, effort, policy, resumeSessionId, roomPolicy, roomDemo, network = false, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string; network?: boolean;
+    roomDemo?: boolean;
+    roomPolicy?:'workspace-write'|'read-only';
     developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
     this.scope = executionScope ?? 'sandboxed-worker';
     this.wantedEffort = effort ?? null;
     this.requestedPermission = permissionStateFrom({ permission, policy });
     const effective = this.clamp(this.requestedPermission).state;
-    const wanted = codexPermissionPolicy(effective, this.scope);
+    if (roomDemo && (roomPolicy !== 'read-only' || network)) throw Error('演示房仅允许离线只读讨论');
+    this.roomDemo=!!roomDemo;
+    this.roomPolicy=roomPolicy;
+    if(roomPolicy && (policy!==roomPolicy||network!==(roomPolicy==='workspace-write')))throw Error('讨论室授权不匹配');
+    const wanted = this.effectivePolicy(effective);
     const label = permission ? `${effective.permissionMode}${effective.readOnly ? '+read-only' : ''}` : policy;
     this.opening = true;
     try {
@@ -541,11 +560,15 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       if (this.scope === 'direct') void this.readAutoSandbox(cwd);
       const settings = {
         cwd, ...(model ? { model } : {}),
+        ...(roomPolicy?{config:{web_search:network?'live':'disabled',...(roomDemo ? {
+          features:{shell_tool:false,unified_exec:false,exec_policy:true,js_repl:false,apply_patch_freeform:false,multi_agent:false},
+          mcp_servers:{}, shell_environment_policy:{inherit:'none'},
+        } : {})}}:{}),
         ...(wanted ? {
           sandbox: wanted.sandbox, approvalPolicy: wanted.approvalPolicy,
           ...(wanted.approvalsReviewer ? { approvalsReviewer: wanted.approvalsReviewer } : {}),
         } : {}),
-        ...(developerInstructions ? { developerInstructions } : {}),
+        ...(roomDemo ? {developerInstructions:'内置演示房。只根据消息和选区回答，禁止运行任何命令、工具、构建或联网。'} : developerInstructions ? { developerInstructions } : {}),
       };
       const result = object(resumeSessionId
         ? await this.request('thread/resume', { threadId: resumeSessionId, ...settings, excludeTurns: true })
@@ -804,7 +827,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     }
     const effectivePermission = this.clamp(requested).state;
     // `own` on a thread that already runs Codex's own config sends no policy at all.
-    const wanted = codexPermissionPolicy(effectivePermission, this.scope);
+    const wanted = this.effectivePolicy(effectivePermission);
+    if(this.roomPolicy && (network??this.network)!==(this.roomPolicy==='workspace-write'))return {status:'not_accepted',reason:'讨论室联网权限已变化'};
     const networkAccess = network ?? this.network;
     const sandboxPolicy = wanted ? await this.turnSandboxPolicy(wanted, networkAccess) : undefined;
     if (!this.alive || !this.threadId || this.active) {
@@ -1253,6 +1277,10 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   private async replyToServer(id: RpcId, method: string, params: Obj): Promise<void> {
+    if (this.roomDemo) {
+      this.write({id,error:{code:-32601,message:'演示房禁止执行命令或工具'}});
+      return;
+    }
     const turn = this.active;
     if (method === 'item/tool/requestUserInput' && turn && !this.stopping &&
       params.threadId === this.threadId && (!turn.id || params.turnId === turn.id)) {
@@ -1284,7 +1312,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
     let allowed = false;
     if (!this.stopping && matchesTurn && supportsConfirmation) {
       try {
-        const command = !mcpConfirmation && method.includes('commandExecution') ? codexCommandText(params.command) : undefined;
+        const command = !mcpConfirmation && method.includes('commandExecution') ? codexCommandText(params.command, 'approval') : undefined;
         const isFileChange = method === 'item/fileChange/requestApproval';
         const directFilePaths = isFileChange ? codexFileChangePaths(params.changes) : [];
         const trackedFilePaths = isFileChange && string(params.itemId) ? (turn.fileChangePaths.get(string(params.itemId)!) ?? []) : [];

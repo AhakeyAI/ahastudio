@@ -66,7 +66,7 @@ export function WorkspaceLanding({
         <div className="wl-brand">
           <span className="wl-brand-mark" aria-hidden="true"><Layers size={20} /></span>
           <h1 className="wl-title">{folder ? <>在 <span className="wl-folder">{folder}</span> 开始工作</> : '开始工作'}</h1>
-          <p className="wl-subtitle">用编排对话统筹多个仓库和子 Agent，或者直接开一个单 Agent 对话。</p>
+          <p className="wl-subtitle">用编排对话统筹多个项目目录和子 Agent，或者直接开一个单 Agent 对话。</p>
         </div>
 
         {workstream && (
@@ -81,7 +81,7 @@ export function WorkspaceLanding({
           <LandingAction
             icon={<Layers size={16} />}
             title="新建 Workstream 编排"
-            detail="选择仓库和编排 Agent，由 Orchestrator 拆分任务"
+            detail="选择项目目录和编排 Agent，由 Orchestrator 拆分任务"
             onClick={onNewWorkstream}
           />
           <LandingAction

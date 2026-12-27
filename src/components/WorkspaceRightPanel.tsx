@@ -11,9 +11,13 @@ import {
   type ReactElement,
 } from 'react';
 import {
-  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
+  History, Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
   PanelRightClose, Plus, RefreshCw, Settings2, X,
 } from 'lucide-react';
+import { SnapshotsPanel } from './SnapshotsPanel';
+import { useWorkspaceInspect } from '../hooks/useWorkspaceInspect';
+import { projectFromInspect } from '../lib/quick-start-model';
+import { WorkspaceDiagnostic } from './WorkspaceDiagnostic';
 import { buildTreeDecorations } from '../lib/git-panel-model';
 import { isGitStatusEqual } from '../lib/git-status-equality';
 import { gitViewTargetLabel, resolveGitView, type GitViewTarget } from '../lib/git-view-target';
@@ -60,6 +64,7 @@ const TOOL_ICONS: Record<RightPanelToolId, ReactElement> = {
   board: <MessagesSquare size={14} />,
   docs: <FileText size={14} />,
   memory: <Brain size={14} />,
+  snapshots: <History size={14} />,
   changes: <GitBranch size={14} />,
   files: <FolderTree size={14} />,
   worktrees: <GitFork size={14} />,
@@ -73,13 +78,14 @@ const LAUNCHER_ICONS: Record<RightPanelToolId, ReactElement> = {
   board: <MessagesSquare size={17} />,
   docs: <FileText size={17} />,
   memory: <Brain size={17} />,
+  snapshots: <History size={17} />,
   changes: <GitBranch size={17} />,
   files: <FolderTree size={17} />,
   worktrees: <GitFork size={17} />,
   settings: <Settings2 size={17} />,
 };
 
-export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
+export type RightPanelTab = 'snapshots' | 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
 /** Opens the memory tool, optionally on one entry or queue; `nonce` repeats a request. */
 export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; salvage?: true; nonce: number }
@@ -189,6 +195,7 @@ export function WorkspaceRightPanel({
   worktreeActions,
   agentTargets,
   onAgentPromptSent,
+  onOpenArtifact,
   onOpenPreviewInStage,
   onOpenPreviewInSplit,
   onOpenAgentInStage,
@@ -221,13 +228,19 @@ export function WorkspaceRightPanel({
   agentTargets: readonly AgentPromptTarget[];
   onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
   /** Opens the current preview as a main-stage tab owned by the current project. */
+  onOpenArtifact?: (input: import('../types').ArtifactOpen) => void;
   onOpenPreviewInStage?: (preview: StagePreview) => void;
   /** Opens the current preview in the main stage's secondary split pane, beside the active tab. */
   onOpenPreviewInSplit?: (preview: StagePreview) => void;
   /** Opens a sub-agent (Workstream agent or Swarm member) as a full-width center-stage tab. */
   onOpenAgentInStage?: (target: StageAgentTarget) => void;
 }) {
-  const { status, loading, token, refresh } = useGitStatus(cwd);
+  const { result: inspection, refresh: inspectAgain } = useWorkspaceInspect(cwd);
+  const ready = inspection?.ok && inspection.gitState === 'ready';
+  const folder = inspection?.ok && !ready;
+  const workspaceKind = folder ? 'folder' as const : ready ? 'git' as const : undefined;
+  const { status, loading, token, refresh } = useGitStatus(ready ? cwd : undefined);
+  const previousWorkspace = useRef<string>();
   // An explicit worktree picked by a Workstream shortcut; it replaces the terminal cwd in the Git tabs only.
   const [gitTarget, setGitTarget] = useState<GitViewTarget | null>(null);
   const {
@@ -261,7 +274,7 @@ export function WorkspaceRightPanel({
   const [splitNow, setSplitNow] = useState(splitRef.current);
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const gitRoot = status?.ok && status.isGitRepo ? status.rootPath : null;
+  const gitRoot = ready && status?.ok && status.isGitRepo ? status.rootPath : null;
   const isRepo = Boolean(gitRoot);
   const filesRoot = gitRoot ?? cwd ?? null;
   const targetMode = gitTarget !== null && (tab === 'changes' || tab === 'worktrees');
@@ -275,8 +288,13 @@ export function WorkspaceRightPanel({
   // Preview roots follow the Git view: a target worktree never previews files of the terminal's repository.
   const previewFilesRoot = targetMode ? targetGitRoot : filesRoot;
   const previewGitRoot = targetMode ? targetGitRoot : (gitRoot ?? filesRoot);
-  const previewToken = targetMode ? targetToken : token;
-  const brainTarget = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : null), [activeSessionId]);
+  const previewToken = preview?.kind === 'snapshot-diff' ? fsSignal : targetMode ? targetToken : token;
+  const brainTarget = useMemo(() => {
+    // Authorize the selected directory, even when Git resolves to an ancestor.
+    // The host maps this registered path to its shared Git memory after authorization.
+    if (inspection?.ok && (mode === 'workstream' || !activeSessionId)) return { kind: 'workspace' as const, id: inspection.cwd };
+    return activeSessionId ? { kind: 'session' as const, id: activeSessionId } : null;
+  }, [activeSessionId, inspection, mode]);
   const brainState = useMemoryOverview(brainTarget);
   const [brainFocus, setBrainFocus] = useState<BrainPanelRequest | null>(null);
   const onConsumeBrainRequestRef = useRef(onConsumeBrainRequest);
@@ -352,6 +370,7 @@ export function WorkspaceRightPanel({
     document.addEventListener('visibilitychange', onVisible);
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible' && document.hasFocus() && tab !== 'swarm') {
+        if (folder) inspectAgain();
         void refresh({ silent: true });
         void refreshTarget({ silent: true });
       }
@@ -361,7 +380,7 @@ export function WorkspaceRightPanel({
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
     };
-  }, [refresh, refreshTarget, scheduleRefresh, tab, refreshBrain]);
+  }, [refresh, refreshTarget, scheduleRefresh, tab, refreshBrain, folder, inspectAgain]);
 
   useEffect(() => {
     setPreview(null);
@@ -380,8 +399,13 @@ export function WorkspaceRightPanel({
   }, [tab]);
 
   useEffect(() => {
-    if (!isRepo && !gitTarget && (tab === 'changes' || tab === 'worktrees') && status?.ok) onTabChange('files');
-  }, [isRepo, status?.ok, gitTarget]);
+    if (!workspaceKind || !cwd || gitTarget) return;
+    const key = JSON.stringify([mode, cwd, workspaceKind]);
+    const switched = previousWorkspace.current !== key;
+    previousWorkspace.current = key;
+    if (folder && (tab === 'changes' || tab === 'worktrees' || (switched && mode === 'project' && !['memory', 'swarm'].includes(tab)))) onTabChange('snapshots');
+    else if (switched && ready && mode === 'project' && tab === 'snapshots') onTabChange('changes');
+  }, [cwd, workspaceKind, mode, ready, folder, tab, gitTarget, onTabChange]);
 
   const decorations = useMemo(
     () => (status?.ok && status.isGitRepo ? buildTreeDecorations(status.entries) : null),
@@ -615,19 +639,18 @@ export function WorkspaceRightPanel({
     : null;
 
   // Single-row tool strip scoped to the active context mode (Workstream vs standalone project).
-  const openTools = mode === 'workstream'
-    ? wsOpenTools
-    : normalizeOpenTools(projectOpenTools, 'project', { hasSwarm: hasStandaloneSwarm });
+  const toolOptions = { hasSwarm: hasStandaloneSwarm, workspaceKind };
+  const openTools = normalizeOpenTools(mode === 'workstream' ? wsOpenTools : projectOpenTools, mode, toolOptions);
   const activeTool: RightPanelToolId | null = !shownDetail ? toolForView(tab, swarmSubTab, mode) : null;
   useEffect(() => {
     const shown = toolForView(tab, swarmSubTab, mode);
-    if (!isToolAllowedInMode(shown, mode, { hasSwarm: hasStandaloneSwarm })) return;
+    if (!isToolAllowedInMode(shown, mode, toolOptions)) return;
     if (mode === 'workstream') {
       setWsOpenTools((prev) => (prev.includes(shown) ? prev : openTool(prev, shown, 'workstream')));
     } else {
       setProjectOpenTools((prev) => (prev.includes(shown) ? prev : openTool(prev, shown, 'project', { hasSwarm: hasStandaloneSwarm })));
     }
-  }, [tab, swarmSubTab, mode, hasStandaloneSwarm]);
+  }, [tab, swarmSubTab, mode, hasStandaloneSwarm, workspaceKind]);
   useEffect(() => {
     saveOpenTools(typeof localStorage === 'undefined' ? null : localStorage, wsOpenTools, 'workstream');
   }, [wsOpenTools]);
@@ -648,7 +671,7 @@ export function WorkspaceRightPanel({
   };
   const closeToolTab = (id: RightPanelToolId) => {
     // While a detail tab is shown, the tool underneath it still decides where closing falls back to.
-    const next = closeTool(openTools, id, toolForView(tab, swarmSubTab, mode), mode, { hasSwarm: hasStandaloneSwarm });
+    const next = closeTool(openTools, id, toolForView(tab, swarmSubTab, mode), mode, toolOptions);
     if (mode === 'workstream') setWsOpenTools(next.open);
     else setProjectOpenTools(next.open);
     if (!next.active) return;
@@ -788,9 +811,9 @@ export function WorkspaceRightPanel({
 
   const selectedKey = previewKey(preview);
   const showPreview = tab !== 'swarm' && tab !== 'memory' && Boolean(preview && previewFilesRoot);
-  const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
+  const previewRoot = preview?.kind === 'snapshot-diff' ? preview.cwd : preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
-  const showRefresh = tab !== 'swarm' || !wsState.available;
+  const showRefresh = tab !== 'snapshots' && (tab !== 'swarm' || !wsState.available);
   const refreshingGit = targetMode ? targetLoading : loading;
   let body: ReactElement;
   if (tab === 'swarm') {
@@ -918,7 +941,12 @@ export function WorkspaceRightPanel({
         <small>在左侧添加或选择一个项目目录。</small>
       </div>
     );
-  } else if (tab === 'changes') {
+  } else if (tab !== 'files' && !inspection?.ok) {
+    body = <div className="wrp-hint">{inspection ? <><WorkspaceDiagnostic project={projectFromInspect(cwd, inspection)} /><button onClick={inspectAgain}>重新检查</button></> : '正在检查项目目录…'}</div>;
+  } else if (tab === 'snapshots' && inspection?.ok) {
+    body = <SnapshotsPanel onOpenArtifact={onOpenArtifact} key={inspection.rootPath} cwd={inspection.rootPath} canInit={inspection.kind === 'folder' && inspection.gitInstalled}
+      signal={fsSignal} onPreview={setPreview} refreshWorkspace={() => { inspectAgain(); setFsSignal(n => n + 1); previewRefreshSignal.bump(); }} />;
+  } else if (tab === 'changes' && ready) {
     body = (
       <GitChangesPanel
         agentTargets={agentTargets}
@@ -938,6 +966,7 @@ export function WorkspaceRightPanel({
   } else if (tab === 'files') {
     body = (
       <WorkspaceFilesPanel
+        onOpenArtifact={onOpenArtifact}
         rootPath={filesRoot}
         decorations={decorations}
         selectedKey={selectedKey}
@@ -985,7 +1014,7 @@ export function WorkspaceRightPanel({
                 const selected = activeTool === id;
                 const disabled = (id === 'changes' || id === 'worktrees') && !isRepo && !gitTarget;
                 const badge = toolBadges[id];
-                const closable = !isPinnedTool(id, mode);
+                const closable = !isPinnedTool(id, mode, toolOptions);
                 return (
                   <span key={id} className={`wrp-tab${selected ? ' is-active' : ''}${closable ? ' is-closable' : ''}`}>
                     <button
@@ -1044,7 +1073,7 @@ export function WorkspaceRightPanel({
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start" sideOffset={6} className="wrp-launcher">
-                {launcherItems(openTools, { gitAvailable: isRepo || Boolean(gitTarget), mode, hasSwarm: hasStandaloneSwarm }).map((item) => (
+                {launcherItems(openTools, { gitAvailable: isRepo || Boolean(gitTarget), mode, ...toolOptions }).map((item) => (
                   <DropdownMenuItem
                     key={item.id}
                     className="wrp-launcher-item"
@@ -1075,6 +1104,7 @@ export function WorkspaceRightPanel({
               } else if (tab === 'memory') {
                 refreshBrain();
               } else {
+                inspectAgain();
                 scheduleRefresh(true);
               }
             }}

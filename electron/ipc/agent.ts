@@ -26,6 +26,7 @@ export const agentSendPromptSchema = z
   .object({
     ptyId: z.string().regex(PTY_ID_RE),
     prompt: z.string().max(8192),
+    artifactGuard: z.object({ instanceId: z.uuid(), token: z.uuid() }).strict().optional(),
     filePath: z.string().min(1).max(1024).optional(),
     startLine: z.number().int().min(1).max(1_000_000).optional(),
     endLine: z.number().int().min(1).max(1_000_000).optional(),
@@ -38,6 +39,7 @@ export interface RegisterAgentIpcOptions {
   store?: AgentStatusStore;
   hookServer?: AgentHookServer;
   sendInput?: PtyWriteFn;
+  validateArtifact?: (guard: { instanceId: string; token: string }) => Promise<boolean>;
   getHookPort?: () => number | null;
 }
 
@@ -161,7 +163,7 @@ export function registerAgentIpc(
     schema: agentSendPromptSchema,
     authorize,
     authorizeError,
-    handler: async ({ ptyId, prompt, filePath, startLine, endLine, diffSnippet, submit }) => {
+    handler: async ({ ptyId, prompt, filePath, startLine, endLine, diffSnippet, submit, artifactGuard }) => {
       if (!sendInput) {
         return { ok: false, error: 'Terminal input channel unavailable' };
       }
@@ -182,7 +184,15 @@ export function registerAgentIpc(
             ? () => ctx.terminalTracker!.getLastOutputAtMs(ptyId)
             : undefined,
         },
-        sendInput,
+        // The paste, submit and any held-draft retry are separate PTY writes.
+        artifactGuard ? async (id, data) => {
+          let valid = false;
+          try { valid = !!(await opts.validateArtifact?.(artifactGuard)); } catch { /* retired view */ }
+          if (!valid) return { ok: false, error: data === '\r'
+            ? '选区已失效，未继续提交。请检查目标终端中已粘贴的内容。'
+            : '终端选区已失效，未发送，请重新圈选。' };
+          return sendInput(id, data);
+        } : sendInput,
       );
     },
   });

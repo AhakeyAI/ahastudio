@@ -1,3 +1,4 @@
+import { stageOverlayCoordinator } from './artifacts/stage-overlay-coordinator';
 // Lightweight external store for embedded browser state.
 // Uses the standard subscribe/getSnapshot pattern so components can use useSyncExternalStore.
 
@@ -110,26 +111,13 @@ export const browserStore = new BrowserStore();
 // go independently, so visibility is coordinated through a request counter:
 // the first requester hides the view (remembering whether it was on), and it
 // is only restored when the LAST request is released.
-let hideRequests = 0;
 let visibleBeforeHide = false;
+stageOverlayCoordinator.subscribe(hidden => {
+  if (typeof window === 'undefined' || !window.vibeMeet?.browser) return;
+  if (hidden) visibleBeforeHide = browserStore.getSnapshot().visible;
+  if (visibleBeforeHide) void browserStore.setVisible(!hidden);
+});
 
-/** Hide the embedded browser while an overlay is up. Returns a release
- *  function — call exactly once (e.g. in an effect cleanup). */
 export function requestHideBrowser(): () => void {
-  if (typeof window === 'undefined' || !window.vibeMeet?.browser) return () => {};
-  hideRequests += 1;
-  if (hideRequests === 1) {
-    visibleBeforeHide = browserStore.getSnapshot().visible;
-    if (visibleBeforeHide) void browserStore.setVisible(false);
-  }
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    hideRequests = Math.max(0, hideRequests - 1);
-    if (hideRequests === 0 && visibleBeforeHide) {
-      visibleBeforeHide = false;
-      void browserStore.setVisible(true);
-    }
-  };
+  return stageOverlayCoordinator.acquireHide('modal');
 }

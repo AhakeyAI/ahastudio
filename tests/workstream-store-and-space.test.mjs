@@ -78,6 +78,26 @@ function assertCode(fn, code) {
   assert.throws(fn, (error) => error?.code === code, `expected error code ${code}`);
 }
 
+test('reselecting the active workstream leaves the room activation epoch intact', async (t) => {
+  const root = tmpRoot(t);
+  const { store } = await openStore(t, root);
+  const ws = makeWorkstream(store, root);
+  store.setActiveWorkstream(null);
+  const activations = [];
+  const off = store.onChanged((id, reason) => {
+    if (reason === 'workstream:activated') activations.push(id);
+  });
+  store.setActiveWorkstream(ws.id);
+  store.setActiveWorkstream(ws.id);
+  await store.flushDurable();
+  assert.deepEqual(activations, [ws.id]);
+  store.setActiveWorkstream(null);
+  store.setActiveWorkstream(ws.id);
+  await store.flushDurable();
+  assert.deepEqual(activations, [ws.id, ws.id]);
+  off();
+});
+
 // 1. Workstreams, repos, built-in default, reload, board log ------------------------------------
 
 test('workstreams: create with multiple repos, default Orchestrator, repo binding rules and reload consistency', async (t) => {

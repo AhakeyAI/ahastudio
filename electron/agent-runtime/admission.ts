@@ -18,11 +18,16 @@ export const DEFAULT_ADMISSION_AGING_MS = 5 * 60_000;
 /** A parked agent taking its slot back after the person answered: ahead of every aged or urgent waiter. */
 export const PARKED_RESUME_PRIORITY = -1;
 
-export type AdmissionBlock = 'capacity' | 'cli-capacity' | 'cooldown' | 'queue';
+import type { WorkspaceWriteMutex, WriteLease } from './workspace-write-mutex.js';
+
+export type AdmissionBlock = 'capacity' | 'cli-capacity' | 'cooldown' | 'queue' | 'write-lock';
 
 export interface AdmissionRequest {
   id: string;
   cliId: string;
+  /** Only writable shared-folder turns carry a canonical directory key. */
+  writeScopeKey?: string;
+  holderLabel?: string;
   /** Lower starts sooner (0 urgent, 1 high, 2 normal, 3 low). */
   priority?: number;
   /** Still wants a turn and could start one now; a waiter that says no is forgotten. */
@@ -68,13 +73,14 @@ export class AgentAdmission {
   private readonly active = new Map<string, { cliId: string; running: () => boolean }>();
   private readonly waiting = new Map<string, Waiter>();
   private readonly cooldowns = new Map<string, AdmissionCooldown>();
+  private readonly writeLeases = new Map<string, WriteLease>();
   /** Parked agents waiting for their slot back, and who to tell the outcome. */
   private readonly readmits = new Map<string, Array<(admitted: boolean) => void>>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private scheduled = false;
   private closed = false;
 
-  constructor(private readonly opts: { limits?: () => AdmissionLimits; now?: () => number; agingMs?: number } = {}) {}
+  constructor(private readonly opts: { limits?: () => AdmissionLimits; now?: () => number; agingMs?: number; writeMutex?: WorkspaceWriteMutex } = {}) {}
 
   private now(): number {
     return this.opts.now?.() ?? Date.now();
@@ -89,6 +95,7 @@ export class AgentAdmission {
 
   private drop(waiter: Waiter): void {
     if (this.waiting.get(waiter.id) === waiter) this.waiting.delete(waiter.id);
+    this.opts.writeMutex?.forget(waiter.id);
     try {
       waiter.onDropped?.();
     } catch (error) {
@@ -133,7 +140,8 @@ export class AgentAdmission {
 
   /** Whether the agent may start a turn now. A refusal is remembered and pumped again later. */
   admit(request: AdmissionRequest): boolean {
-    if (this.closed) return true;
+    if (this.closed) return !request.writeScopeKey;
+    if (request.writeScopeKey && !this.opts.writeMutex) throw new Error('目录写锁不可用，无法开始写入回合。');
     this.prune();
     const priority = request.priority ?? DEFAULT_TASK_PRIORITY;
     const known = this.waiting.get(request.id);
@@ -143,6 +151,9 @@ export class AgentAdmission {
     if (!block) {
       for (const other of [...this.waiting.values()]) {
         if (other.id === request.id || other.pumped) continue;
+        // A directory lock only orders writers of that directory. It must not
+        // serialize readers or writers in unrelated directories.
+        if (other.block === 'write-lock') continue;
         const theirs = this.effective(other.priority, other.since);
         const ahead = theirs < mine || (theirs === mine && other.since < since);
         if (!ahead || this.blockFor(other.cliId, other.id)) continue;
@@ -156,7 +167,13 @@ export class AgentAdmission {
         break;
       }
     }
+    if (!block && request.writeScopeKey && this.opts.writeMutex) {
+      const lease = this.opts.writeMutex.tryAcquire(request.writeScopeKey, request.id, request.holderLabel ?? request.id, () => this.poke(), mine);
+      if (lease) this.writeLeases.set(request.id, lease);
+      else block = 'write-lock';
+    }
     if (block) {
+      if (block !== 'write-lock') this.opts.writeMutex?.forget(request.id);
       this.waiting.set(request.id, { ...request, priority, since, block, pumped: false });
       if (block === 'cooldown') this.armTimer();
       return false;
@@ -169,6 +186,14 @@ export class AgentAdmission {
   /** A turn ended or a dispatch was abandoned: let the waiters try again. */
   poke(): void {
     if (this.waiting.size) this.schedule();
+  }
+
+  /** Called after the post-turn snapshot, or after the OS exit fence confirms a crashed writer. */
+  releaseWrite(id: string): void {
+    this.writeLeases.get(id)?.release();
+    this.writeLeases.delete(id);
+    this.opts.writeMutex?.forget(id);
+    this.poke();
   }
 
   private schedule(): void {
@@ -262,6 +287,13 @@ export class AgentAdmission {
     return this.readmits.has(id);
   }
 
+  writeStatus(id: string): { queuedFor?: string; writeLockHolder?: string } {
+    const waiter = this.waiting.get(id);
+    if (waiter?.block !== 'write-lock' || !waiter.writeScopeKey) return {};
+    const label = this.opts.writeMutex?.holderOf(waiter.writeScopeKey)?.holderLabel;
+    return { queuedFor: 'write-lock', ...(label ? { writeLockHolder: label } : {}) };
+  }
+
   /** Why the agent is waiting for a turn, or null when it is not held back here. */
   waitReason(id: string): AdmissionBlock | null {
     const waiter = this.waiting.get(id);
@@ -321,6 +353,7 @@ export class AgentAdmission {
     if (waiter) this.drop(waiter);
     this.cancelReadmit(id);
     if (this.active.delete(id)) this.poke();
+    this.opts.writeMutex?.forget(id);
   }
 
   close(): void {
@@ -341,6 +374,7 @@ const BLOCK_TEXT: Record<AdmissionBlock, string> = {
   'cli-capacity': '这个 CLI 同时运行的子 Agent 已达上限',
   cooldown: '这个 CLI 刚报告用量限额，正在冷却',
   queue: '有优先级更高或更早排队的子 Agent 在前',
+  'write-lock': '等待目录写锁（另一位 Agent 正在写入）',
 };
 
 export function describeAdmissionBlock(block: AdmissionBlock): string {

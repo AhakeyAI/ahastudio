@@ -148,6 +148,27 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
     }
   };
 
+  function watch() {
+    if (started) return;
+    const bridge = api();
+    started = true;
+    if (bridge) {
+      offs = [
+        bridge.onChanged((tools) => set({ tools, loaded: true })),
+        bridge.onChecksChanged?.((payload) => applyChecks(payload.checks, payload.revision, payload.environment)),
+        bridge.onTerminal?.((event) => {
+          const terminals = { ...state.terminals };
+          if (event.state === 'opened') terminals[event.id] = event.action;
+          else delete terminals[event.id];
+          const manualTerminals = { ...state.manualTerminals };
+          if (event.state === 'manual') manualTerminals[event.id] = event.action;
+          else delete manualTerminals[event.id];
+          set({ terminals, manualTerminals });
+        }),
+      ].filter((off): off is () => void => typeof off === 'function');
+    }
+  }
+
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -159,28 +180,24 @@ export function createLocalToolsStore(api: () => LocalToolsBridge | undefined) {
 
     /** Subscribe once, but re-enter the host's TTL-aware check path on each page mount. */
     start(): void {
-      if (started) {
-        void load();
-        return;
-      }
-      const bridge = api();
-      started = true;
-      if (bridge) {
-        offs = [
-          bridge.onChanged((tools) => set({ tools, loaded: true })),
-          bridge.onChecksChanged?.((payload) => applyChecks(payload.checks, payload.revision, payload.environment)),
-          bridge.onTerminal?.((event) => {
-            const terminals = { ...state.terminals };
-            if (event.state === 'opened') terminals[event.id] = event.action;
-            else delete terminals[event.id];
-            const manualTerminals = { ...state.manualTerminals };
-            if (event.state === 'manual') manualTerminals[event.id] = event.action;
-            else delete manualTerminals[event.id];
-            set({ terminals, manualTerminals });
-          }),
-        ].filter((off): off is () => void => typeof off === 'function');
-      }
+      watch();
       void load();
+    },
+
+    /** Room onboarding needs no update feeds, runtime checks or unrelated CLI probes. */
+    async checkClis(ids: readonly string[]): Promise<ActionResult> {
+      watch();
+      const bridge = api();
+      if (!bridge?.checks) return fail('当前环境无法检测本机工具。');
+      try {
+        const result = await bridge.list();
+        if (!result.ok) return fail(result.error);
+        set({ tools: result.tools, loaded: true, error: null });
+        await requestChecks({ ids: [...ids], force: true });
+        return { ok: true };
+      } catch (cause) {
+        return fail(messageOf(cause));
+      }
     },
 
     /** Looks again everywhere: discovery, versions, automatic sign-in checks and the environment. */

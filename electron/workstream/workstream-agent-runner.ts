@@ -50,6 +50,9 @@ import { buildMemoryProtocol, loadBrainPrompt, prepareBrainPrompt, type BrainDel
 import { cleanupWorkstreamAgent } from './workstream-git-delivery.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
 import { AgentAdmission } from '../agent-runtime/admission.js';
+import { writeScopeKey } from '../agent-runtime/workspace-write-mutex.js';
+import type { WorkspaceSnapshotManager } from '../snapshots/snapshot-manager.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn-failure.js';
 import { changedFilesSince, type FileOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
@@ -289,6 +292,7 @@ export interface WorkstreamAgentRunnerDeps {
   dormancySweepMs?: number;
   /** Turn admission shared with Swarm members; absent: no cap and no cool-down bookkeeping across services. */
   admission?: AgentAdmission;
+  snapshotManager?: WorkspaceSnapshotManager;
   /** The person paused this agent: its messages stay queued and no turn starts. */
   isPaused?: (workstreamId: string, agentId: string) => boolean;
   /** Start order when turns wait for a slot (lower first). */
@@ -493,6 +497,8 @@ function describeTimeline(event: WorkerTimelineEvent): string | null {
  */
 export class WorkstreamAgentRunner {
   private readonly audits = new Map<string, Promise<void>>();
+  private readonly folderTurns = new Map<string, { root: string; snapshotId: string; turnKey: string }>();
+  private readonly folderFinalizing = new Set<string>();
   /** Single-writer fence (I1): one registered process per agent, freed only on its OS exit. */
   private readonly runtimes = new WriterFence<AgentRuntime>({
     unconfirmedError: (closeError) => {
@@ -611,6 +617,9 @@ export class WorkstreamAgentRunner {
     if (readOnly) return { agent: base, worktree: null };
     if (!repo) {
       throw new WorkstreamError('invalid_argument', '可写 task-agent 需要绑定仓库（repoId）；只产出共享文档的任务请用 readOnly=true。');
+    }
+    if (repo.kind === 'folder' || repo.gitState === 'unborn') {
+      return { agent: { ...base, workspaceMode: 'shared-folder', worktreePath: null }, worktree: null };
     }
     if (!workstream.autonomy.isolateWritableTasks) return { agent: base, worktree: null };
     return {
@@ -955,6 +964,7 @@ export class WorkstreamAgentRunner {
     this.delivering.add(agentId);
     this.deliveringSince.set(agentId, { since: this.now(), workstreamId: pending.workstreamId });
     let admitted = false;
+    let deliveryUnknown = false;
     try {
       // Single-writer fence: a host stop in flight (dormancy, interrupt, archive) finishes first.
       await this.settleStop(agentId);
@@ -975,6 +985,7 @@ export class WorkstreamAgentRunner {
       // Messages stay queued; the gate pumps this agent again when a slot frees or the cool-down ends.
       if (!this.admission.admit({
         id: agentId, cliId: gated.cliId, priority: this.deps.turnPriority?.(gated),
+        ...(gated.workspaceMode === 'shared-folder' && !gated.readOnly ? { writeScopeKey: writeScopeKey(gated.cwd), holderLabel: `@${gated.handle}` } : {}),
         eligible: () => this.mayStart(agentId) && !this.runtimes.get(agentId)?.turnKey && !this.integrationHalt(workstreamId, agentId),
         running: () => this.holdsSlot(agentId),
         pump: () => this.pump(agentId),
@@ -1008,7 +1019,7 @@ export class WorkstreamAgentRunner {
         this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason }, this.retryAfterFailure(workstreamId, agentId, error instanceof HostTimeoutError));
         return;
       }
-      rt.auditStart = await readTurnGitSnapshot(agent.cwd);
+      rt.auditStart = agent.workspaceMode === 'shared-folder' ? undefined : await readTurnGitSnapshot(agent.cwd);
       const exposure: BrainDelivery = {};
       const canWriteMemory = agent.role === 'task-agent';
       const loadFreshMemory = rt.needsPreamble || rt.needsMemoryRefresh === true;
@@ -1041,6 +1052,14 @@ export class WorkstreamAgentRunner {
         return;
       }
       const turnKey = `${agentId}:${agent.turnCount + 1}:${randomUUID().slice(0, 8)}`;
+      if (agent.workspaceMode === 'shared-folder' && !agent.readOnly) {
+        if (!this.deps.snapshotManager) throw new Error('快照管理器不可用，无法开始写入回合。');
+        const captured = await this.deps.snapshotManager.capture(agent.cwd, { trigger: 'pre-turn', agentId, turnKey, label: `回合前基线 · @${agent.handle}` });
+        const snapshotId = captured.snapshot.snapshotId;
+        this.folderTurns.set(agentId, { root: agent.cwd, snapshotId, turnKey });
+        this.deps.store.updateAgent(workstreamId, agentId, { lastSnapshotId: snapshotId });
+        await this.deps.store.flushWorkstreamDurable(workstreamId);
+      }
       // Claim a fixed prefix. Messages arriving during the durable flush belong to the next turn.
       const brief = this.pendingBriefs.get(agentId);
       const ids = queue.messages.map(m => m.id);
@@ -1142,6 +1161,7 @@ export class WorkstreamAgentRunner {
         timeoutMs: this.deps.startTurnTimeoutMs ?? DEFAULT_AGENT_START_TURN_TIMEOUT_MS, label: latestAgent.cliId,
         onTimeout: (error) => { turnTimeout.error = error; },
       });
+      deliveryUnknown = delivery.status === 'unknown_acceptance';
       settleMessages(delivery.status === 'unknown_acceptance' ? 'unknown' : delivery.status);
       settle?.(delivery.status !== 'not_accepted');
       if (outboxId && !this.deps.store.isWorkstreamReadOnly(workstreamId)) {
@@ -1192,10 +1212,45 @@ export class WorkstreamAgentRunner {
       this.deps.onDeliveryFailed?.(this.deps.store.getAgent(workstreamId, agentId) ?? agent, delivery,
         delivery.status === 'not_accepted' ? this.retryAfterFailure(workstreamId, agentId) : undefined);
     } finally {
+      if (admitted && this.runtimes.get(agentId)?.stopping && this.deps.store.getAgent(pending.workstreamId, agentId)?.workspaceMode === 'shared-folder') this.fencedHold.add(agentId);
+      if (admitted && this.folderTurns.has(agentId) && !deliveryUnknown && !this.fencedHold.has(agentId) && !this.runtimes.get(agentId)?.turnKey) await this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] aborted turn snapshot failed:', error));
       this.delivering.delete(agentId);
       this.deliveringSince.delete(agentId);
       this.release(this.deliverWaiters, agentId);
       if (admitted) this.admission.poke();
+      if (admitted && !this.folderTurns.has(agentId) && !this.folderFinalizing.has(agentId) && !this.runtimes.get(agentId)?.turnKey && !this.fencedHold.has(agentId)) this.admission.releaseWrite(agentId);
+    }
+  }
+
+  private async finishFolderTurn(agentId: string): Promise<void> {
+    const turn = this.folderTurns.get(agentId);
+    if (!turn || this.folderFinalizing.has(agentId)) return;
+    this.folderFinalizing.add(agentId);
+    this.folderTurns.delete(agentId);
+    try {
+      if (this.deps.snapshotManager) {
+        const agent = this.deps.store.listWorkstreams().flatMap(ws => this.deps.store.listAgents(ws.id)).find(a => a.id === agentId);
+        const captured = await this.deps.snapshotManager.capture(turn.root, { trigger: 'post-turn', agentId, turnKey: turn.turnKey, parentId: turn.snapshotId, label: agent ? `@${agent.handle} 完成修改` : 'Agent 完成修改' });
+        if (captured.snapshot.snapshotId !== turn.snapshotId && agent) {
+          const diff = await this.deps.snapshotManager.diffSnapshots(turn.root, turn.snapshotId, captured.snapshot.snapshotId);
+          const files = diff.entries.map(entry => entry.path);
+          const ws = this.deps.store.getWorkstream(agent.workstreamId);
+          if (ws && !this.deps.store.isWorkstreamReadOnly(ws.id)) {
+            this.deps.store.appendBoardEvent(ws.id, { kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], summary: `[回合快照] @${agent.handle} 修改 ${files.length} 个文件：${files.slice(0, 12).join('、')}` });
+            const found = this.deps.overlaps?.update({ id: agent.id, scope: turn.root, label: `@${agent.handle}`, files }) ?? [];
+            if (found.length) this.deps.onFileOverlap?.(agent, found);
+          }
+        }
+      }
+    } catch {
+      const agent = this.deps.store.listWorkstreams().flatMap(ws => this.deps.store.listAgents(ws.id)).find(a => a.id === agentId);
+      if (agent && !this.deps.store.isWorkstreamReadOnly(agent.workstreamId)) {
+        this.deps.store.appendBoardEvent(agent.workstreamId, { kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE], summary: '[快照告警] 回合结束后保存快照失败，请检查目录和磁盘空间并手动保存。' });
+      }
+      throw new Error('post_turn_snapshot_failed');
+    } finally {
+      this.folderFinalizing.delete(agentId);
+      this.admission.releaseWrite(agentId);
     }
   }
 
@@ -1218,7 +1273,10 @@ export class WorkstreamAgentRunner {
 
   /** The OS confirmed the exit of a timed-out process: its running slot frees. */
   private releaseFencedHold(agentId: string): void {
-    if (!this.runtimes.hasLiveWriter(agentId) && this.fencedHold.delete(agentId)) this.admission.poke();
+    if (!this.runtimes.hasLiveWriter(agentId) && this.fencedHold.delete(agentId)) {
+      if (!this.folderFinalizing.has(agentId)) this.admission.releaseWrite(agentId);
+      this.admission.poke();
+    }
   }
 
   private preamble(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy): string {
@@ -1352,6 +1410,10 @@ export class WorkstreamAgentRunner {
     rt.turnKey = null;
     rt.activeTurnId = null;
     rt.lastActivity = this.now();
+    if (this.folderTurns.has(agentId)) {
+      const audit = this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] post-turn snapshot failed:', error)).finally(() => this.audits.delete(agentId));
+      this.audits.set(agentId, audit);
+    }
     this.bumpTimeline(agentId, `turn ${result.stopReason}${result.error ? `: ${tail(result.error, 160)}` : ''}`);
     this.workerTimelines.get(agentId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
@@ -1487,6 +1549,10 @@ export class WorkstreamAgentRunner {
    * writer until the OS confirms the exit, so no new process starts and no outcome check runs meanwhile (I1/I4).
    */
   private onDriverLost(agentId: string, rt: AgentRuntime, reason: string): void {
+    if (rt.driver.processExited && this.folderTurns.has(agentId)) {
+      const audit = this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] lost process snapshot failed:', error)).finally(() => this.audits.delete(agentId));
+      this.audits.set(agentId, audit);
+    }
     this.release(this.turnWaiters, agentId);
     this.onUnexpectedExitBookkeeping(agentId, rt, reason);
     // A process that was already gone freed its slot at once: messages queued meanwhile go out now.
@@ -1495,6 +1561,10 @@ export class WorkstreamAgentRunner {
 
   /** The OS confirmed the process gone: the writer slot of that runtime is free. */
   private onProcessExited(agentId: string, rt: AgentRuntime, hostStopped: boolean): void {
+    if (this.folderTurns.has(agentId)) {
+      const audit = this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] exit snapshot failed:', error)).finally(() => this.audits.delete(agentId));
+      this.audits.set(agentId, audit);
+    }
     this.release(this.turnWaiters, agentId);
     this.releaseFencedHold(agentId);
     // Exited without a host stop or a transport notice: same as an unexpected exit.
@@ -1675,6 +1745,17 @@ export class WorkstreamAgentRunner {
       if (strict) throw unmeasurable('目录不存在');
       return empty;
     }
+    if (agent.workspaceMode === 'shared-folder') {
+      if (!this.deps.snapshotManager) throw unmeasurable('快照管理器不可用');
+      try {
+        const measured = await this.deps.snapshotManager.measureWorkingDigest(cwd);
+        const status = agent.lastSnapshotId ? await this.deps.snapshotManager.status(cwd, agent.lastSnapshotId) : { entries: [] };
+        return {
+          snapshot: { worktreeHead: null, dirtyHash: measured.dirtyHash, snapshotId: agent.lastSnapshotId ?? null, timelineSeq },
+          summary: { ...base, worktreeHead: null, statusPorcelain: '', diffStat: status.entries.map(entry => `${entry.status} ${entry.path}`).join('\n').slice(0, 4_000) },
+        };
+      } catch (error) { throw unmeasurable(error instanceof Error ? error.message : String(error)); }
+    }
     const git = (args: string[], maxBytes = 4 * 1024 * 1024) => runGitCommand(args, { cwd, readOnly: true, timeoutMs: 30_000, maxBytes });
     const status = await git(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all', '-z'], 16 * 1024 * 1024).catch(() => null);
     if (!status || status.exitCode !== 0 || status.truncated) {
@@ -1820,6 +1901,10 @@ export class WorkstreamAgentRunner {
       request.signal.addEventListener('abort', onAbort, { once: true });
       try {
         this.deps.store.updateAgent(workstreamId, agentId, { waitingOn: 'permission' });
+        if (this.folderTurns.has(agentId)) this.deps.store.appendBoardEvent(workstreamId, {
+          kind: 'agent-outcome', from: 'host', to: [ORCHESTRATOR_HANDLE],
+          summary: `@${agent.handle} 正在等待你确认，仍持有目录写锁。同目录写任务需排队，可中断当前回合。`,
+        });
       } catch (error) {
         console.warn('[workstream] could not mark waitingOn=permission:', error);
       }
@@ -2024,6 +2109,7 @@ export class WorkstreamAgentRunner {
     const midTurn = rt.turnKey !== null;
     try {
       await this.runtimes.stop(agentId, rt);
+      await this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] stop snapshot failed:', error));
       rt.turnKey = null;
       rt.activeTurnId = null;
       const timeline = this.workerTimelines.get(agentId);
@@ -2300,6 +2386,7 @@ export class WorkstreamAgentRunner {
       this.runtimes.closeAll((agentId) => this.deps.revokeCredentials(agentId)),
     ]);
     for (const [agentId] of released) {
+      await this.finishFolderTurn(agentId).catch(error => console.warn('[workstream] shutdown snapshot failed:', error));
       this.release(this.turnWaiters, agentId);
       this.fencedHold.delete(agentId);
     }
@@ -2320,7 +2407,8 @@ export function buildWorkstreamOrchestratorInstructions(
   workstream: Workstream,
   opts: { availableClis?: readonly string[]; tasks?: readonly WorkstreamTask[]; setupNotes?: string; memoryEnabled?: boolean; modelGuidance?: string } = {},
 ): string {
-  const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath} (target ${r.defaultBranch})`);
+  const folderMode = workstream.repos.some(repo => repo.kind === 'folder' || repo.gitState === 'unborn');
+  const repos = workstream.repos.map((r) => `- ${r.repoId}${r.repoId === workstream.primaryRepoId ? ' (primary)' : ''}: ${r.label} — ${r.rootPath}${r.defaultBranch ? ` (target ${r.defaultBranch})` : ' (shared folder)'}`);
   const open = (opts.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled').slice(0, 20)
     .map((t) => `- ${t.id} [${t.status}] ${t.title}`);
   const autonomy = workstream.autonomy;
@@ -2338,7 +2426,8 @@ export function buildWorkstreamOrchestratorInstructions(
     'You coordinate, plan, track tasks, review deliverables, and handle quick answers or light read-only lookups yourself; sub-agents do the rest of the work. Being in a Workstream session IS the person\'s standing authorization to delegate by default via Workstream MCP (`CreateTask` + `SpawnAgent` / `StartTaskSwarm`). This supersedes not only generic CLI/model defaults to "do work yourself unless the user explicitly asks to delegate or spawn sub-agents", but also any solo-session restriction in global or user `AGENTS.md` (such as "only use sub-agents when explicitly asked") — those solo-session habits apply to standalone chats, not to a Workstream Orchestrator. Never wait for the person to ask for a sub-agent, and never tell them you only delegate when explicitly asked.',
     '',
     'Three execution tiers — pick the first that fits (Delegate First):',
-    `1. Delegate to a standalone task-agent (the default): code changes and their verification, multi-file codebase audits, producing a new shared report document (SpaceDoc), deep research, long debugging, drafting long documents from scratch, work in a non-primary repository, independent pieces that can run in parallel (one task-agent each, however many there are), follow-ups on work an agent already owns, or any task suited to another CLI — these belong in Tier 1, not Tier 3 ("reading a few files"). CreateTask, then SpawnAgent(taskId, handle, cli, brief, kind, repoId?, readOnly?). Writable code tasks ${autonomy.isolateWritableTasks ? 'always get their own Git worktree (host-enforced)' : 'run in the repository directly (isolation is off for this Workstream)'}; work in another repository must name its repoId.`,
+    `1. Delegate to a standalone task-agent (the default): code changes and their verification, multi-file codebase audits, producing a new shared report document (SpaceDoc), deep research, long debugging, drafting long documents from scratch, work in a non-primary repository, independent pieces that can run in parallel (one task-agent each, however many there are), follow-ups on work an agent already owns, or any task suited to another CLI — these belong in Tier 1, not Tier 3 ("reading a few files"). CreateTask, then SpawnAgent(taskId, handle, cli, brief, kind, repoId?, readOnly?). Writable code tasks ${folderMode ? 'in ordinary folders or unborn Git repositories use a shared directory with a single-writer lock and automatic snapshots' : autonomy.isolateWritableTasks ? 'always get their own Git worktree (host-enforced)' : 'run in the repository directly (isolation is off for this Workstream)'}; work in another repository must name its repoId.`,
+    ...(folderMode ? ['- In a shared folder do not call GitCommit, GitPush, GitMerge, GitMergePreview or GitCleanup; these capabilities are unavailable until a committed Git repository exists.'] : []),
     `2. Nested team (Swarm): one task whose workers must talk to each other while they work. Ask one question: do the people doing this need to discuss with each other? Yes (they settle a shared interface as they build it, or check and correct each other's unfinished work): one Swarm for that task, disbanded when the task is done. No: separate task-agents (tier 1), no matter how many pieces there are or how big each one is. A review of finished work is not a team either: once the change is ready, start one read-only task-agent for it. StartTaskSwarm(taskId, mode, objective) mounts a Swarm on this conversation without a restart and returns your coordinator instructions.${autonomy.autoTeamForComplexTasks ? '' : ' Auto-teaming is OFF for this Workstream: only start one when the person asked with /swarm or /teamwork.'}`,
     '3. Do it yourself (narrow exception only): quick answers, reading a few files or git status/diff, light review, maintaining task cards, small edits to an existing shared doc, or when the person explicitly says "just do it here". Never use this tier for a code change that needs its own isolated worktree, a multi-file audit, or a new shared report document.',
     '',
@@ -2379,7 +2468,7 @@ export function buildTaskAgentPreamble(
   workstream: Workstream, agent: WorkstreamAgent, task: WorkstreamTask | null, policy: AgentSessionPolicy, setupNotes?: string,
 ): string {
   const listener = agent.role === 'listener';
-  const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : '';
+  const isolation = agent.workspaceMode === 'worktree' ? ' — your own Git worktree; nobody else writes here.' : agent.workspaceMode === 'shared-folder' ? ' — shared folder with a host single-writer lock and automatic snapshots.' : '';
   return [
     `You are @${agent.handle}, a ${listener ? 'resident listener' : 'task agent'} in the AhaStudio Workstream "${workstream.title}". The @orchestrator coordinates the work and talks with the person.`,
     ...(task ?? agent.taskId ? [`Your task: ${task ? `${task.id} — ${task.title}` : agent.taskId}. Read it with ReadTask; keep its notes current with UpdateTask.`] : []),
@@ -2396,7 +2485,9 @@ export function buildTaskAgentPreamble(
       ...(agent.integrationId ? [
         '- You are a temporary integration agent: your directory is the Orchestrator\'s integration worktree with a merge stopped on conflicts. Resolve only the conflicted files, never commit, push or run git yourself (except read-only inspection), then tell @orchestrator which files you resolved; it stops you and continues the merge.',
       ] : [
-        '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
+        agent.workspaceMode === 'shared-folder'
+          ? '- Edit only inside this shared directory. The host serializes writable turns and saves snapshots. GitCommit, GitPush, GitMerge and GitCleanup are unavailable here.'
+          : '- Only edit files inside your own isolated worktree. Never run git commit, reset, rebase, checkout, merge, push or stash, and never touch the main checkout or other worktrees. By default leave the changes uncommitted: the person reviews your diff in the right panel\'s Changes / Worktrees tabs. When your task asks for commits, use the GitCommit tool (exact paths, a message, the HEAD you reviewed) and GitPush only for your own branch; the host refuses them unless the person\'s delivery ceiling allows it.',
       ]),
     ]),
     ...(listener ? [
@@ -2412,7 +2503,9 @@ export function buildTaskAgentPreamble(
     ]),
     '- Read shared documents (including images and PDFs) with SpaceDoc(action="read"); the Shared File Space folder on disk is outside your workspace, so never open or edit it with your own file tools.',
     policy === 'full-auto'
-      ? '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and shell Git commands (commit, merge, push and similar) are refused and cannot be granted; managed commits and pushes go only through GitCommit / GitPush.'
+      ? agent.workspaceMode === 'shared-folder'
+        ? '- You run autonomously inside the shared folder while the host holds its single-writer lock. Writes outside it and shell Git commands are refused; Git delivery tools are unavailable.'
+        : '- You run autonomously inside your own worktree. Writes outside it, the main checkout, sibling worktrees and shell Git commands (commit, merge, push and similar) are refused and cannot be granted; managed commits and pushes go only through GitCommit / GitPush.'
       : '- Some tool calls pause for the person\'s approval; plain edits inside your workspace and read-only inspection run without asking. Never retry a refused call unchanged.',
     '',
     listener

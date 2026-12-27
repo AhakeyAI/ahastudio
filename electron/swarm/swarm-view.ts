@@ -19,6 +19,10 @@ export interface SwarmMemberView {
   policy: 'read-only' | 'workspace-write' | 'full-auto';
   /** What the member may do without the person: read-only, ask, accept-edits, or autonomous. */
   tier: WorkerAutonomyTier;
+  lastSnapshotId?: string | null;
+  queuedFor?: string;
+  writeLockHolder?: string;
+  parked?: boolean;
   workspaceMode: SwarmMember['workspaceMode'];
   cwd: string;
   worktreePath: string | null;
@@ -45,6 +49,7 @@ export interface SwarmSummaryView {
   title: string;
   objective: string;
   repoRootPath: string;
+  workspaceKind: SwarmSession['workspaceKind'];
   coordinatorSessionId: string | null;
   memberCount: number;
   activeCount: number;
@@ -74,6 +79,9 @@ export function memberView(service: SwarmService, member: SwarmMember, timelineH
     id: member.id, name: member.name, roleKind: member.roleKind, state: service.liveState(member), cliId: member.cliId,
     model: member.model, effort: member.effort, readOnly: member.readOnly, workspaceMode: member.workspaceMode, cwd: member.cwd,
     worktreePath: member.worktreePath, branch: member.branch, channels: [...member.channels], brief: member.brief,
+    ...(member.lastSnapshotId ? { lastSnapshotId: member.lastSnapshotId } : {}),
+    ...service.admission.writeStatus(member.id),
+    ...(service.isMemberParked(member.id) ? { parked: true } : {}),
     pendingWakes: member.pendingWakeSeqs.length,
     grantRequests: (member.grantRequests ?? []).map((r) => ({ id: r.id, summary: r.summary, reason: r.reason, at: r.at })),
     lastOutcomeUnknown: member.lastOutcomeUnknown, lastError: member.lastError, lastTurnText: tail(member.lastTurnText, 600),
@@ -87,7 +95,7 @@ export function listSwarmSummaries(service: SwarmService): SwarmSummaryView[] {
       const members = service.store.listMembers(session.id).filter((m) => m.roleKind === 'member');
       return {
         id: session.id, mode: session.mode, phase: session.phase, title: session.title, objective: session.objective,
-        repoRootPath: session.repoRootPath, coordinatorSessionId: session.coordinatorSessionId ?? null,
+        repoRootPath: session.repoRootPath, workspaceKind: session.workspaceKind, coordinatorSessionId: session.coordinatorSessionId ?? null,
         memberCount: members.length,
         activeCount: members.filter((m) => m.state !== 'killed').length, lastSeq: session.nextSeq - 1,
         createdAt: session.createdAt, updatedAt: session.updatedAt,

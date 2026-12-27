@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, mkdirSync, renameSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
+import ts from 'typescript';
+import { resolveRoomModel, roomModelConfig } from '../dist-electron/artifact-host/room-models.js';
+import { directoryGuard, roomTurn } from '../dist-electron/artifact-host/room-turn.js';
+import { roomToolAllowed } from '../dist-electron/agent-drivers/room-tools.js';
+import { piRpcArgs } from '../dist-electron/agent-drivers/pi/pi-session-driver.js';
+import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
+
+const source = (name) => readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
+const transpile = (text) =>
+  ts.transpileModule(text, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+const require = createRequire(import.meta.url);
+function renderModule(path, fixtures = {}) {
+  const exports = {};
+  new Function('require', 'exports', transpile(source(path)))((id) => fixtures[id] ?? require(id), exports);
+  return exports;
+}
+test('R2 sidebar sends blur only during audio and never reports stale background actions', async (t) => {
+  const previous = globalThis.window;
+  const win = new EventTarget();
+  globalThis.window = win;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const ops = [],
+    updates = [],
+    cleanups = [];
+  let state, send;
+  win.vibeMeet = {
+    artifacts: {
+      roomAction: async ({ op }) => {
+        ops.push(op);
+        return { ok: false, error: 'Error: 讨论室已切换或尚未就绪' };
+      },
+      onRoom: (listener) => {
+        state = (dock, reply) => listener({ instanceId: 'r', state: { dock, reply } });
+        return () => {};
+      },
+    },
+  };
+  const { RoomSidebar } = renderModule('components/artifacts/RoomSidebar.tsx', {
+    react: {
+      useState: (initial) => [initial, (value) => updates.push(value)],
+      useEffect: (install) => cleanups.push(install()),
+      useLayoutEffect() {},
+      useRef: (current) => ({ current }),
+    },
+    './room-model': renderModule('components/artifacts/room-model.ts'),
+    './room-sidebar.css': {},
+    './room-media': {
+      recorder: (invoke) => {
+        send = invoke;
+        return { stop() {} };
+      },
+    },
+    './RoomModelSettings': {},
+    './RoomIcon': {},
+    '../../lib/artifacts/stage-overlay-coordinator': {},
+  });
+  RoomSidebar({ id: 'r', visible: true });
+  const blur = () => win.dispatchEvent(new Event('blur'));
+  blur();
+  state({ recording: false }, { speaking: false });
+  blur();
+  assert.deepEqual(ops, []);
+  state({ recording: true }, { speaking: false });
+  blur();
+  state({ recording: false }, { speaking: true });
+  blur();
+  await send('pcm', new Uint8Array(4));
+  assert.deepEqual(ops, ['blur', 'blur', 'pcm']);
+  assert.deepEqual(
+    updates.filter((v) => typeof v === 'string'),
+    [],
+  );
+  await send('ask');
+  assert.match(updates.at(-1), /请重试或重新打开讨论室/);
+  for (const cleanup of cleanups) cleanup?.();
+});
+
+test('R2 native tool order, repository gates, P2, left neighbor and lost binding', () => {
+  const { roomTabs } = renderModule('lib/room-info-tabs-model.ts');
+  for (const git of ['none', 'unborn', undefined]) {
+    const nav = roomTabs({ extra: ['worktrees'], selected: 'worktrees' }, git, false, false);
+    assert.deepEqual(nav.opened, ['files', 'snapshots', 'memory']);
+    assert.equal(nav.active, 'files');
+    assert.equal(nav.available.length, 10);
+    for (const id of ['changes', 'worktrees']) assert.ok(!nav.available.includes(id));
+  }
+  const nav = roomTabs({ extra: [] }, 'ready', true, false);
+  assert.deepEqual(nav.fixed, ['changes', 'files', 'memory', 'screen']);
+  assert.equal(nav.active, 'changes');
+  assert.equal(nav.available.length, 12);
+  const next = roomTabs(nav.open('snapshots'), 'ready', true, false);
+  assert.equal(next.active, 'snapshots');
+  assert.equal(next.close('snapshots').selected, 'screen');
+  assert.deepEqual(roomTabs(next.open('board'), 'ready', true, true).available, ['archive']);
+});
+test('R2 model validation, fallback order, capability matrix and demo lock', async () => {
+  const env = {
+    installed: ['codex', 'pi', 'claude', 'opencode'],
+    preferred: 'pi',
+    coordinator: { cliId: 'claude', model: 'sonnet', effort: 'high' },
+  };
+  for (const cliId of ['antigravity', 'grok', 'gemini', 'other'])
+    assert.throws(() => roomModelConfig.parse({ mode: 'custom', cliId }));
+  for (const fields of [
+    { model: '-bad' },
+    { model: 'bad id' },
+    { model: 'no-provider' },
+    { model: 'p/' },
+    { extra: true },
+  ])
+    assert.throws(() => roomModelConfig.parse({ mode: 'custom', cliId: 'pi', ...fields }));
+  assert.throws(() => roomModelConfig.parse({ mode: 'custom', cliId: 'opencode', effort: 'high' }));
+  assert.throws(() => roomModelConfig.parse({ mode: 'global', cliId: 'codex' }));
+  const { globalSetting } = renderModule('lib/agent-model-settings.ts', {
+    './composer-tokens': {},
+    './session-capabilities': {},
+  });
+  for (const preferred of ['codex', 'pi', 'claude', null]) {
+    const shown = globalSetting({ coordinator: env.coordinator }, 'coordinator', preferred);
+    const resolved = resolveRoomModel({ mode: 'global' }, false, { ...env, preferred });
+    assert.deepEqual(
+      [resolved.provider, resolved.model, resolved.effort],
+      [shown.cliId, shown.model, shown.effort],
+    );
+  }
+  const explicit = resolveRoomModel(
+    { mode: 'custom', cliId: 'claude', model: 'opus', effort: 'low' },
+    false,
+    env,
+  );
+  assert.deepEqual([explicit.provider, explicit.model, explicit.effort], ['claude', 'opus', 'low']);
+  const fallback = resolveRoomModel(undefined, false, { ...env, installed: ['claude'] });
+  assert.deepEqual([fallback.provider, fallback.model, fallback.effort], ['claude', null, null]);
+  assert.equal(resolveRoomModel(undefined, false, { ...env, coordinator: null }).provider, 'pi');
+  assert.equal(resolveRoomModel(undefined, false, { installed: ['pi', 'claude'] }).provider, 'claude');
+  const custom = { mode: 'custom', cliId: 'opencode', model: 'a/b' };
+  const limited = resolveRoomModel(custom, false, env);
+  for (const k of ['images', 'efforts', 'supportsSteer', 'network']) assert.equal(limited[k], false);
+  assert.equal(limited.readOnly, true);
+  const demo = resolveRoomModel(custom, true, env);
+  assert.equal(demo.provider, 'codex');
+  assert.equal(demo.readOnly, true);
+  assert.equal(demo.model, null);
+  assert.match(resolveRoomModel(undefined, true, { installed: ['pi'] }).error, /Codex/);
+  const manager = new AgentSessionManager({ launch: () => assert.fail('unsafe engine started') });
+  for (const input of [
+    { provider: 'codex', roomDemo: true },
+    { provider: 'claude', roomDemo: true, roomPolicy: 'read-only' },
+    { provider: 'codex', roomPolicy: 'read-only', network: true },
+  ])
+    await assert.rejects(manager.create({ cwd: tmpdir(), policy: 'read-only', ...input }), /不匹配/);
+  for (const provider of ['grok', 'antigravity', 'gemini', 'opencode'])
+    await assert.rejects(
+      manager.create({ cwd: tmpdir(), provider, policy: 'workspace-write', roomPolicy: 'workspace-write' }),
+      /不匹配/,
+    );
+});
+for (const driver of ['pi', 'claude'])
+  test(
+    'R2 ' +
+      driver +
+      ' native edit approval is scoped to one root and rejects shell, links and read-only writes',
+    async (t) => {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), 'room-r2-')));
+      t.after(() => rmSync(base, { recursive: true, force: true }));
+      const root = join(base, 'workspace');
+      mkdirSync(root);
+      const guard = await directoryGuard(root);
+      const write = driver === 'pi' ? 'write' : 'Write';
+      const ask = (path, tool = write, policy = 'workspace-write') =>
+        roomToolAllowed(
+          driver,
+          policy,
+          root,
+          root,
+          tool,
+          driver === 'pi' ? { path } : { file_path: path },
+          guard.roomRoot,
+        );
+      assert.equal(ask(join(root, 'sub', 'valid.txt')), true);
+      assert.equal(ask('valid.txt'), true);
+      assert.equal(ask('valid.txt', write, 'read-only'), false);
+      assert.equal(ask('valid.txt', driver === 'pi' ? 'read' : 'Read', 'read-only'), true);
+      assert.equal(ask('valid.txt', driver === 'pi' ? 'bash' : 'Bash'), false);
+      for (const path of [undefined, '', '../outside', '.git/config', join(base, 'elsewhere')])
+        assert.equal(ask(path), false);
+      if (process.platform !== 'win32') {
+        symlinkSync(base, join(root, 'link'));
+        symlinkSync(join(base, 'missing'), join(root, 'dangling'));
+        assert.equal(ask('link/escaped'), false);
+        assert.equal(ask('link/../escaped'), false);
+        assert.equal(ask('dangling'), false);
+      }
+      const original = join(base, 'original');
+      renameSync(root, original);
+      mkdirSync(root);
+      assert.equal(ask('valid.txt'), false);
+      await assert.rejects(guard(), /项目目录已失效/);
+      rmSync(root, { recursive: true });
+      renameSync(original, root);
+      assert.equal(ask('valid.txt'), false, 'an expired binding cannot be revived');
+      const lost = await directoryGuard(root);
+      renameSync(root, original);
+      assert.equal(
+        roomToolAllowed(
+          driver,
+          'workspace-write',
+          root,
+          root,
+          write,
+          driver === 'pi' ? { path: 'file' } : { file_path: 'file' },
+          lost.roomRoot,
+        ),
+        false,
+      );
+      renameSync(original, root);
+      await assert.rejects(lost(), /项目目录已失效/);
+      const fresh = await directoryGuard(root);
+      const input = driver === 'pi' ? { path: 'file' } : { file_path: 'file' };
+      assert.equal(roomToolAllowed(driver, 'workspace-write', root, root, write, input), false);
+      assert.equal(
+        roomToolAllowed(driver, 'workspace-write', root, root, write, input, fresh.roomRoot),
+        true,
+      );
+      if (process.platform !== 'win32') {
+        renameSync(root, original);
+        symlinkSync(original, root);
+        assert.equal(
+          roomToolAllowed(driver, 'workspace-write', root, root, write, input, fresh.roomRoot),
+          false,
+        );
+        await assert.rejects(directoryGuard(root), /项目目录已失效/);
+      }
+      if (driver === 'pi') {
+        const args = piRpcArgs({
+          executionScope: 'direct',
+          roomPolicy: 'workspace-write',
+          policy: 'workspace-write',
+        });
+        assert.ok(args.includes('--no-extensions') && args.includes('--no-mcp'));
+        assert.equal(args[args.indexOf('--tools') + 1], 'read,grep,find,ls,edit,write');
+      }
+    },
+  );
+test('R2 room replacement interrupts the writer immediately and still requires process exit', async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'r2-stop-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const root = join(base, 'project');
+  mkdirSync(root);
+  const guard = await directoryGuard(root);
+  const model = resolveRoomModel(undefined, false, { installed: ['claude'] });
+  const events = [];
+  let binding;
+  const agents = {
+    async createReady(input) {
+      binding = input.roomRoot;
+      assert.equal(binding, guard.roomRoot);
+      return { id: 'writer', provider: 'claude', policy: input.policy, permission: { readOnly: false } };
+    },
+    async send() {
+      renameSync(root, join(base, 'old'));
+      mkdirSync(root);
+      assert.equal(
+        roomToolAllowed('claude', 'workspace-write', root, root, 'Write', { file_path: 'a' }, binding),
+        false,
+      );
+      assert.deepEqual(events, ['unknown', 'interrupt']);
+      return { status: 'accepted' };
+    },
+    async interrupt() {
+      events.push('interrupt');
+    },
+    async close(id, options) {
+      assert.equal(id, 'writer');
+      assert.equal(options.requireExit, true);
+      events.push('closed');
+    },
+    sessionBusy() {
+      return true;
+    },
+  };
+  const result = roomTurn(
+    agents,
+    root,
+    'main',
+    [{ name: '我', text: 'edit' }],
+    guard,
+    new AbortController().signal,
+    new Set(),
+    () => false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { model, unknown: () => events.push('unknown') },
+  );
+  await assert.rejects(result, /项目目录已失效/);
+  assert.equal(events.at(-1), 'closed');
+});
+
+test('R2 task detail omits status, delete and delivery controls while workbench keeps its controls', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const space = {
+    workstreams: [{ id: 'w', repos: [] }],
+    tasks: [{ id: 't', title: 'Fixture task', status: 'todo', links: [], notes: '' }],
+  };
+  const fixtures = {
+    react: { ...React, useSyncExternalStore: () => space },
+    '../ui': { SelectBox: 'select' },
+    '../../lib/workstream-client': {
+      workstreamClient: { spaceSnapshot: () => space },
+      WorkstreamScopeContext: React.createContext(null),
+    },
+    '../../lib/workstream-transport': {},
+    '../../lib/workstream-panel-model': {
+      isAgentWaitingOnYou: () => false,
+      taskAssociatedAgents: () => [],
+      taskWorktreeRefs: () => [],
+    },
+    '../../lib/workstream-ui-model': { TASK_STATUS_LABELS: { todo: '待办' }, TASK_STATUS_TONES: {} },
+    '../agent-session/SessionMarkdown': {},
+    '../swarm/SwarmAvatar': {},
+    './WorkstreamWorktreeLinks': {},
+    '../swarm/swarm-panel.css': {},
+    './workstream.css': {},
+  };
+  const { WorkstreamTaskDetailTab } = renderModule(
+    'components/workstream/WorkstreamTaskDetailTab.tsx',
+    fixtures,
+  );
+  const render = (readOnlyTasks) =>
+    renderToStaticMarkup(
+      React.createElement(WorkstreamTaskDetailTab, { taskId: 't', workstreamId: 'w', readOnlyTasks }),
+    );
+  assert.match(render(false), /切换任务状态/);
+  assert.match(render(true), /Fixture task/);
+  assert.doesNotMatch(render(true), /切换任务状态|删除|新建任务|转为工单/);
+  const host = source('components/artifacts/RoomInfo.tsx');
+  for (const tag of ['SwarmPanel', 'WorkstreamTaskDetailTab'])
+    assert.match(host, new RegExp('<' + tag + '\\s+readOnlyTasks'));
+  assert.match(
+    source('components/swarm/SwarmPanel.tsx'),
+    /!readOnlyTasks && tab === 'overview'.*deliveryOpen/,
+  );
+});

@@ -53,6 +53,7 @@ function useCodeLanguage(filePath: string): BundledLanguage | null {
 
 export function previewKey(target: PanelPreviewTarget | null): string {
   if (!target) return '';
+  if (target.kind === 'snapshot-diff') return JSON.stringify(target);
   return target.kind === 'diff'
     ? `diff:${target.range ? `r:${target.range.base}..${target.range.head}` : target.staged ? 's' : 'w'}:${target.path}`
     : `file:${target.relativePath}`;
@@ -66,6 +67,7 @@ export function PanelPreview({
   rootPath,
   refreshToken,
   headerExtra,
+  allowAgentPrompt = true,
   agentTargets,
   onAgentPromptSent,
   onOpenInStage,
@@ -79,6 +81,7 @@ export function PanelPreview({
   /** Changes whenever the surrounding status refreshes, so content is refetched. */
   refreshToken: number;
   headerExtra?: ReactNode;
+  allowAgentPrompt?: boolean;
   agentTargets: readonly AgentPromptTarget[];
   onAgentPromptSent: (target: AgentPromptTarget, delivery: AgentPromptDelivery) => void;
   /** Opens this preview as a main-stage tab (omitted when already on the stage). */
@@ -93,32 +96,33 @@ export function PanelPreview({
   const [selection, setSelection] = useState<LineSelection | null>(null);
   const [context, setContext] = useState<PromptContext | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
-  const title = target.kind === 'diff' ? target.path : target.relativePath;
+  const title = target.kind !== 'file' ? target.path : target.relativePath;
   const { name, dir } = splitRepoPath(title);
   const token = `${refreshToken}:${manualToken}`;
   const selectLine = (index: number, extend: boolean) => {
     setSelection((prev) => nextLineSelection(prev, index, extend));
-    setComposerOpen(true);
+    if (allowAgentPrompt) setComposerOpen(true);
   };
   return (
     <section className={`wrp-preview is-${variant}`} aria-label={`预览 ${title}`}>
       <header className="wrp-preview-header">
-        {target.kind === 'diff' ? <FileDiff size={14} /> : <FileText size={14} />}
+        {target.kind !== 'file' ? <FileDiff size={14} /> : <FileText size={14} />}
         <span className="wrp-preview-title" title={title}>
           <strong>{name}</strong>
           {dir && <small>{dir}</small>}
         </span>
+        {target.kind === 'snapshot-diff' && <span className="wrp-chip">快照差异</span>}
         {target.kind === 'diff' && (
           <span className="wrp-chip">{target.range ? '分支成果' : target.staged ? '已暂存' : target.group === 'untracked' ? '新文件' : '工作区'}</span>
         )}
-        <TipButton
+        {allowAgentPrompt && <TipButton
           className={composerOpen ? 'is-active' : ''}
           label="发送到 Agent / 桌面会话（点击行号选择行，Shift+点击扩展）"
           aria-expanded={composerOpen}
           onClick={() => setComposerOpen((v) => !v)}
         >
           <Bot size={13} />
-        </TipButton>
+        </TipButton>}
         {onOpenInStage && (
           <TipButton label="在主舞台标签页中打开" onClick={onOpenInStage}>
             <ArrowUpRight size={13} />
@@ -137,12 +141,12 @@ export function PanelPreview({
           <X size={14} />
         </TipButton>
       </header>
-      {target.kind === 'diff' ? (
+      {target.kind !== 'file' ? (
         <DiffBody target={target} token={token} selection={selection} onSelectLine={selectLine} onContext={setContext} />
       ) : (
         <FileBody target={target} token={token} selection={selection} onSelectLine={selectLine} onContext={setContext} />
       )}
-      {composerOpen && (
+      {allowAgentPrompt && composerOpen && (
         <AgentComposer
           rootPath={rootPath}
           context={context}
@@ -160,14 +164,16 @@ export function PanelPreview({
   );
 }
 
-function DiffBody({
+export function DiffBody({
+  frozenDiff,
   target,
   token,
   selection,
   onSelectLine,
   onContext,
 }: {
-  target: Extract<PanelPreviewTarget, { kind: 'diff' }>;
+  frozenDiff?: string;
+  target: Exclude<PanelPreviewTarget, { kind: 'file' }>;
   token: string;
   selection: LineSelection | null;
   onSelectLine: (index: number, extend: boolean) => void;
@@ -175,23 +181,34 @@ function DiffBody({
 }) {
   const [result, setResult] = useState<GitDiffResult | null>(null);
   const [loading, setLoading] = useState(false);
-  const { cwd, path, staged } = target;
-  const base = target.range?.base ?? null;
-  const head = target.range?.head ?? null;
+  const { cwd, path } = target;
+  const staged = target.kind === 'diff' && target.staged;
+  const base = target.kind === 'diff' ? target.range?.base : undefined;
+  const head = target.kind === 'diff' ? target.range?.head : undefined;
+  const from = target.kind === 'snapshot-diff' ? target.fromSnapshotId : null;
+  const to = target.kind === 'snapshot-diff' ? target.toSnapshotId : undefined;
 
   useEffect(() => {
     setResult(null);
-  }, [cwd, path, staged, base, head]);
+  }, [cwd, path, staged, base, head, from, to]);
 
   useEffect(() => {
     let cancelled = false;
+    if (frozenDiff !== undefined) {
+      setResult({ok:true,diff:frozenDiff,staged:false,truncated:false,path});
+      return;
+    }
     const api = window.vibeMeet.git;
-    if (!api) {
-      setResult({ ok: false, error: 'Git 接口不可用' });
+    const request = to
+      ? window.vibeMeet.snapshots?.diff({ cwd, path, fromSnapshotId: from, toSnapshotId: to }).then(res =>
+        res.ok && res.binary ? { ok: false as const, error: '二进制文件无法显示文本差异' } : { ...res, staged: false })
+      : base && head ? api?.rangeDiff({ cwd, base, head, path }) : api?.diff({ cwd, path, staged });
+    if (!request) {
+      setResult({ ok: false, error: '差异接口不可用' });
       return;
     }
     setLoading(true);
-    (base && head ? api.rangeDiff({ cwd, base, head, path }) : api.diff({ cwd, path, staged }))
+    request
       .then((res) => {
         if (!cancelled) setResult(res);
       })
@@ -204,7 +221,7 @@ function DiffBody({
     return () => {
       cancelled = true;
     };
-  }, [cwd, path, staged, base, head, token]);
+  }, [cwd, path, staged, base, head, from, to, token, frozenDiff]);
 
   const rows = useMemo(() => (result?.ok ? parseUnifiedDiff(result.diff) : []), [result]);
   const shown = useMemo(() => rows.slice(0, MAX_DIFF_ROWS), [rows]);
@@ -230,6 +247,7 @@ function DiffBody({
 
   if (!result) return <PreviewLoading />;
   if (!result.ok) return <p className="wrp-preview-error">{result.error}</p>;
+  if (result.truncated && !result.diff.trim()) return <p className="wrp-preview-error">差异超出预览大小限制。</p>;
   if (!result.diff.trim()) {
     return <p className="wrp-preview-empty">{loading ? '加载中…' : '没有可显示的差异（可能仅为模式变更或已被还原）'}</p>;
   }
@@ -255,13 +273,15 @@ function DiffBody({
   );
 }
 
-function FileBody({
+export function FileBody({
+  frozenText,
   target,
   token,
   selection,
   onSelectLine,
   onContext,
 }: {
+  frozenText?: string;
   target: Extract<PanelPreviewTarget, { kind: 'file' }>;
   token: string;
   selection: LineSelection | null;
@@ -277,6 +297,10 @@ function FileBody({
 
   useEffect(() => {
     let cancelled = false;
+    if(frozenText!==undefined){
+      setResult({ok:true,path:relativePath,relativePath,content:frozenText,binary:false,size:new TextEncoder().encode(frozenText).length,mtimeMs:0,truncated:false});
+      return;
+    }
     const api = window.vibeMeet.workspaceFs;
     if (!api) {
       setResult({ ok: false, error: '文件接口不可用' });
@@ -293,7 +317,7 @@ function FileBody({
     return () => {
       cancelled = true;
     };
-  }, [rootPath, relativePath, token]);
+  }, [rootPath, relativePath, token, frozenText]);
 
   const lines = useMemo(() => {
     if (!result?.ok || result.content === null) return [];
@@ -386,12 +410,13 @@ function FileBody({
 
 type Feedback = { kind: 'ok' | 'error'; text: string };
 
-async function deliverPrompt(
+export async function deliverPrompt(
   target: AgentPromptTarget,
   rootPath: string,
-  context: PromptContext,
+  context: PromptContextParts,
   prompt: string,
   submit: boolean,
+  artifactGuard?:{instanceId:string;token:string},
 ): Promise<{ ok: true; note: string } | { ok: false; error: string }> {
   const prepared = preparePrompt({ target, rootPath, context, prompt });
   if (!prepared.ok) return prepared;
@@ -401,8 +426,9 @@ async function deliverPrompt(
     if (!api) return { ok: false, error: 'Agent 终端接口不可用' };
     const res = await api.sendPrompt({
       ptyId: target.ptyId,
+      ...(artifactGuard ? { artifactGuard } : {}),
       prompt,
-      filePath: prepared.filePath,
+      ...(prepared.filePath ? {filePath: prepared.filePath} : {}),
       ...(context.startLine !== undefined ? { startLine: context.startLine } : {}),
       ...(context.endLine !== undefined ? { endLine: context.endLine } : {}),
       ...(prepared.diffSnippet ? { diffSnippet: prepared.diffSnippet } : {}),
@@ -417,13 +443,13 @@ async function deliverPrompt(
   // The person pressed 发送 here, so this is their own message, exactly as if typed in the composer.
   const sessions = window.vibeMeet.agentSessions;
   if (sessions?.enqueue) {
-    const res = await sessions.enqueue({ id: target.sessionId, text: prepared.text });
+    const res = await sessions.enqueue({ id: target.sessionId, text: prepared.text,...(artifactGuard?{artifactGuard}:{}) });
     if (!res.ok) return { ok: false, error: res.error };
     composerTargets.pulse(target.sessionId);
     return { ok: true, note: `${res.queued ? '（当前回合结束后发出）' : ''}${truncated}` };
   }
   if (!sessions?.send) return { ok: false, error: '桌面会话接口不可用' };
-  const res = await sessions.send({ id: target.sessionId, text: prepared.text });
+  const res = await sessions.send({ id: target.sessionId, text: prepared.text,...(artifactGuard?{artifactGuard}:{}) });
   if (!res.ok) return { ok: false, error: res.error };
   composerTargets.pulse(target.sessionId);
   return { ok: true, note: truncated };

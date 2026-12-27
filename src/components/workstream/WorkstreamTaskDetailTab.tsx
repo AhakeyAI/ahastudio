@@ -53,6 +53,7 @@ function formatTime(iso: string | null | undefined): string {
 }
 
 export function WorkstreamTaskDetailTab({
+  readOnlyTasks,
   workstreamId,
   taskId,
   onOpenAgent,
@@ -63,6 +64,7 @@ export function WorkstreamTaskDetailTab({
   onClose,
   onNotify,
 }: {
+  readOnlyTasks?: boolean;
   workstreamId: string;
   taskId: string;
   onOpenAgent: (workstreamId: string, agent: WorkstreamAgentView) => void;
@@ -81,7 +83,7 @@ export function WorkstreamTaskDetailTab({
   const workstream = space?.workstreams.find((w) => w.id === workstreamId) ?? null;
   const task = space?.tasks.find((t) => t.id === taskId) ?? null;
   const agents = space?.agents ?? [];
-  const readOnly = Boolean(space?.readOnly);
+  const readOnly = Boolean(readOnlyTasks || space?.readOnly);
 
   const [busyStatus, setBusyStatus] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -188,7 +190,7 @@ export function WorkstreamTaskDetailTab({
         </header>
 
         {readOnly && (
-          <div className="swarm-banner">当前 Workstream 快照来自更新版本，任务处于只读模式，写操作已禁用。</div>
+          <div className="swarm-banner">{readOnlyTasks ? '开发工作台任务 · 只读' : '当前 Workstream 快照来自更新版本，任务处于只读模式，写操作已禁用。'}</div>
         )}
 
         <div className="ws-td-body">
@@ -215,7 +217,7 @@ export function WorkstreamTaskDetailTab({
           )}
 
           {/* Status transition bar */}
-          <section className="ws-td-section">
+          {!readOnlyTasks && <section className="ws-td-section">
             <div className="ws-td-bar">
               <label className="ws-td-status-picker">
                 <span>状态</span>
@@ -242,7 +244,7 @@ export function WorkstreamTaskDetailTab({
                 <Trash2 size={11} /> {confirmDelete ? '确认删除' : '删除'}
               </button>
             </div>
-          </section>
+          </section>}
 
           {/* Metadata attributes grid */}
           <section className="ws-td-section">

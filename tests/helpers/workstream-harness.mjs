@@ -190,12 +190,12 @@ export class FakeTaskDriver {
  * busy flag, `wakes` the system-turn prompts delivered, `wakeResult.value` the delivery outcome.
  */
 export async function makeRuntime(t, {
-  root, repo, behaviors = {}, autonomy, workstreamId, extra = {}, availableClis = ['codex', 'claude', 'grok'],
+  root, repo, repoBinding, behaviors = {}, autonomy, workstreamId, extra = {}, availableClis = ['codex', 'claude', 'grok'],
 } = {}) {
   const store = await runtimeStore(t, root);
   const ws = workstreamId
     ? store.getWorkstream(workstreamId)
-    : store.createWorkstream({ title: 'Core Dev', goal: 'Ship W1b', repos: [{ rootPath: repo, label: 'app' }], ...(autonomy ? { autonomy } : {}) });
+    : store.createWorkstream({ title: 'Core Dev', goal: 'Ship W1b', repos: [{ rootPath: repo, label: 'app', ...repoBinding }], ...(autonomy ? { autonomy } : {}) });
   store.setActiveWorkstream(ws.id);
   await store.flushDurable();
   const turn = { value: null };

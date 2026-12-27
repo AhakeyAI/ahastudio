@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectGitRepo } from '../git/git-service.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
+import { writeScopeKey } from '../agent-runtime/workspace-write-mutex.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import type {
   AgentRuntimeRequest,
@@ -45,7 +47,8 @@ import type { GitApprovalDecision, GitApprovalOutcome } from '../agent-runtime/g
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { startAgentProcess, wireAgentEvents } from '../agent-runtime/agent-process.js';
 import { WriterFence } from '../agent-runtime/writer-fence.js';
-import { AgentAdmission } from '../agent-runtime/admission.js';
+import { AgentAdmission, describeAdmissionBlock } from '../agent-runtime/admission.js';
+import type { WorkspaceSnapshotManager } from '../snapshots/snapshot-manager.js';
 import { classifyTurnFailure, usageLimitCooldownMs } from '../agent-runtime/turn-failure.js';
 import { changedFilesSince, describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import type { DurableTimelines } from '../agent-runtime/timeline-journal.js';
@@ -128,6 +131,8 @@ export interface SwarmServiceDeps {
   autoCleanup?: () => boolean;
   /** Turn admission (running caps, usage-limit cool-downs) shared with Workstream sub-agents; absent: no cap. */
   admission?: AgentAdmission;
+  snapshotManager?: WorkspaceSnapshotManager;
+  userData?: string;
   /** Changed-file bookkeeping shared with Workstream sub-agents; absent: no overlap warnings. */
   overlaps?: FileOverlapTracker;
   peerWakeLimit?: number;
@@ -257,6 +262,8 @@ function tail(text: string, max: number): string {
  * member to `waiting`. Managed Git delivery follows ADR D7.1 (docs/adr-d7-1-managed-git-delivery.md).
  */
 export class SwarmService {
+  private readonly folderTurns = new Map<string, { root: string; snapshotId: string; turnKey: string }>();
+  private readonly folderFinalizing = new Set<string>();
   readonly store: SwarmRepository;
   private readonly audits = new Map<string, Promise<void>>();
   /** Single-writer fence (I1): one registered process per member, freed only on its OS exit. */
@@ -574,12 +581,11 @@ export class SwarmService {
     coordinatorSessionId?: string | null;
     memberCeiling?: PermissionCeiling;
   }): Promise<SwarmSession> {
-    const inspected = await inspectGitRepo(input.repoPath);
-    if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
-      throw new OrchestrationError('invalid_argument', `${input.repoPath} 不是带提交的 Git 仓库。`);
-    }
-    const targetBranch = input.targetBranch?.trim() || inspected.branch;
-    if (!targetBranch) throw new OrchestrationError('invalid_argument', '主仓处于分离 HEAD，请指定 targetBranch。');
+    const inspected = await inspectWorkspaceDirectory(input.repoPath, { checkSelectable: true, userData: this.deps.userData });
+    if (!inspected.ok) throw new OrchestrationError('invalid_argument', inspected.error, { reason: inspected.code });
+    const gitReady = inspected.kind === 'git' && inspected.gitState === 'ready';
+    const targetBranch = gitReady ? input.targetBranch?.trim() || inspected.branch : null;
+    if (gitReady && !targetBranch) throw new OrchestrationError('invalid_argument', '主仓处于分离 HEAD，请指定 targetBranch。');
     const at = this.iso();
     const session: SwarmSession = {
       id: swarmId('sw'),
@@ -589,6 +595,7 @@ export class SwarmService {
       title: input.title.trim().slice(0, 120) || 'Swarm',
       objective: input.objective.trim().slice(0, 4_000),
       repoRootPath: inspected.rootPath,
+      workspaceKind: gitReady ? 'git' : 'folder',
       targetBranch,
       channels: [{ name: SWARM_MAIN_CHANNEL, topic: 'Team board', createdBy: 'host', archived: false, createdAt: at }],
       peerWakeCounts: {},
@@ -612,6 +619,7 @@ export class SwarmService {
   async createSwarm(input: Parameters<SwarmService['prepareSwarm']>[0]): Promise<SwarmSession> {
     const session = await this.prepareSwarm(input);
     this.store.insertSession(session);
+    if (session.workspaceKind === 'folder') this.hostPost(session, '[workspace] 普通文件夹模式：可写成员按目录单写者串行运行，回合前后自动保存版本快照。');
     await this.store.flushDurable();
     this.changed(session.id, 'swarm:created');
     return session;
@@ -626,6 +634,7 @@ export class SwarmService {
       mode: session.mode,
       objective: session.objective,
       plan: session.plan ?? null,
+      workspaceKind: session.workspaceKind,
       targetBranch: session.targetBranch,
       memberCeiling: session.memberCeiling ?? { policy: 'workspace-write', network: false },
       budget: session.budget,
@@ -640,6 +649,7 @@ export class SwarmService {
         policy: effectiveMemberPolicy(session, m),
         tier: memberTier(session, m),
         workspace: m.workspaceMode,
+        ...(this.admission.waitReason(m.id) ? { queuedFor: describeAdmissionBlock(this.admission.waitReason(m.id)!) } : {}),
         worktreePath: m.worktreePath,
         channels: m.channels,
         pendingWakes: m.pendingWakeSeqs.length,
@@ -872,9 +882,12 @@ export class SwarmService {
     if (input.policy === 'read-only' && !readOnly) {
       throw new OrchestrationError('invalid_argument', '只读档位请用 readOnly=true 添加成员。');
     }
+    if (session.workspaceKind === 'folder' && (input.workspace === 'worktree' || input.workspace === 'integration')) {
+      throw new OrchestrationError('operation_rejected', '当前工作区不是带提交的 Git 仓库，无法创建 Git worktree。', { reason: 'folder_no_git_worktree' });
+    }
     if (input.workspace === 'integration') return this.addIntegrationMember(caller, session, { name, brief, readOnly, input });
-    const workspaceMode = input.workspace ?? (readOnly ? 'inherit' : 'worktree');
-    if (!readOnly && workspaceMode !== 'worktree') {
+    const workspaceMode = session.workspaceKind === 'folder' && !readOnly ? 'shared-folder' : input.workspace ?? (readOnly ? 'inherit' : 'worktree');
+    if (!readOnly && workspaceMode !== 'worktree' && session.workspaceKind !== 'folder') {
       throw new OrchestrationError('invalid_argument', '可写成员必须使用独立 worktree（单写者，I1）。');
     }
     const chosen = this.chooseModel(session.id, input, readOnly ? 'read-only' : 'workspace-write');
@@ -892,7 +905,7 @@ export class SwarmService {
         taskId: memberId,
         name: `swarm-${name}`,
         worktree: true,
-        baseBranch: session.targetBranch,
+        baseBranch: session.targetBranch ?? undefined,
       });
       if (!placed.worktreePath) throw new OrchestrationError('worktree_failed', '无法为成员创建 worktree。');
       cwd = placed.worktreePath;
@@ -1174,6 +1187,8 @@ export class SwarmService {
     this.tokens.revoke(rt.token);
     // Joins a stop in flight; throws `stop_unconfirmed` while the OS exit stays unconfirmed.
     await this.runtime.stop(memberId);
+    if (this.awaitingExit.delete(memberId) && !this.folderTurns.has(memberId) && !this.folderFinalizing.has(memberId)) this.admission.releaseWrite(memberId);
+    await this.finishFolderTurn(memberId).catch(error => console.warn('[swarm] stop snapshot failed:', error));
   }
 
   /**
@@ -1192,6 +1207,11 @@ export class SwarmService {
    * transport, or a process that died on its own): its writer slot is free, held wakes may go out.
    */
   private onProcessExited(memberId: string, rt: MemberRuntime, hostStopped: boolean): void {
+    if (this.folderTurns.has(memberId)) {
+      const audit = this.finishFolderTurn(memberId).catch(error => console.warn('[swarm] exit snapshot failed:', error)).finally(() => this.audits.delete(memberId));
+      this.audits.set(memberId, audit);
+    }
+    if (this.awaitingExit.has(memberId) && !this.folderFinalizing.has(memberId)) this.admission.releaseWrite(memberId);
     if (!hostStopped) this.onDriverExitBookkeeping(memberId, rt, 'process exited');
     const member = this.store.getMember(memberId);
     if (!member) return;
@@ -1632,6 +1652,7 @@ export class SwarmService {
     let outboxId: string | null = null;
     /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
     let sent = false;
+    let deliveryUnknown = false;
     const settleOutbox = (outcome: OutboxOutcome) => {
       if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
       outboxId = null;
@@ -1646,6 +1667,7 @@ export class SwarmService {
       }
       if (!this.admission.admit({
         id: memberId, cliId: member.cliId,
+        ...(member.workspaceMode === 'shared-folder' && !member.readOnly ? { writeScopeKey: writeScopeKey(member.cwd), holderLabel: `@${member.name}` } : {}),
         eligible: () => this.mayDeliver(memberId),
         running: () => this.memberHoldsSlot(memberId),
         pump: () => this.pump(memberId),
@@ -1687,6 +1709,16 @@ export class SwarmService {
       }
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
+      if (member.workspaceMode === 'shared-folder' && !member.readOnly) {
+        if (!this.deps.snapshotManager) throw new Error('快照管理器不可用，无法开始写入回合。');
+        const captured = await this.deps.snapshotManager.capture(member.cwd, { trigger: 'pre-turn', agentId: memberId, turnKey, label: `回合前基线 · @${member.name}` });
+        const snapshotId = captured.snapshot.snapshotId;
+        this.folderTurns.set(memberId, { root: member.cwd, snapshotId, turnKey });
+        if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id)) return;
+        this.store.runMutation(() => { member.lastSnapshotId = snapshotId; });
+        await this.store.flushDurable();
+      }
+      if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id)) return;
       const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
       const freshThread = rt.needsPreamble;
       this.store.runMutation(() => {
@@ -1707,7 +1739,7 @@ export class SwarmService {
       outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId: member.id, target: `@${member.name} (${member.cliId})`, dedupeKey: turnKey,
         payload: { cliId: member.cliId, swarmId: session.id, seqs } }) ?? null;
       await this.store.flushDurable();
-      rt.auditStart = await readTurnGitSnapshot(member.cwd);
+      rt.auditStart = member.workspaceMode === 'shared-folder' ? undefined : await readTurnGitSnapshot(member.cwd);
       const exposure: BrainDelivery = {};
       const loadFreshMemory = freshThread || rt.needsMemoryRefresh === true;
       if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
@@ -1748,6 +1780,7 @@ export class SwarmService {
       const settle = exposure.begin?.();
       sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
+      deliveryUnknown = delivery.status === 'unknown_acceptance';
       settle?.(delivery.status !== 'not_accepted');
       const deliveredTurnId = (delivery as { turnId?: unknown }).turnId;
       settleOutbox(delivery.status === 'accepted'
@@ -1776,6 +1809,7 @@ export class SwarmService {
       this.hostPost(session, `@coordinator [delivery ${lost ? 'unknown' : 'failed'}] @${member.name}：${delivery.reason}${lost ? '（可能已开始执行，宿主不会重发；请先查看 status/diff）' : ''}`);
     } catch (error) {
       failed = true;
+      deliveryUnknown = sent;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
       // Thrown before the provider was called: the dispatch intent is canceled, never left "sending"
@@ -1791,11 +1825,46 @@ export class SwarmService {
       });
       this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);
     } finally {
+      if (deliveryUnknown && this.folderTurns.has(memberId)) {
+        await this.stopRuntime(memberId).catch(error => console.warn('[swarm] unknown delivery remains fenced:', error));
+      }
+      if (admitted && member.workspaceMode === 'shared-folder' && this.runtime.get(memberId)?.stopping) this.awaitingExit.add(memberId);
+      if (admitted && this.folderTurns.has(memberId) && !this.awaitingExit.has(memberId) && !deliveryUnknown && !this.runtime.get(memberId)?.turnKey) await this.finishFolderTurn(memberId).catch(error => console.warn('[swarm] aborted turn snapshot failed:', error));
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
       if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
       if (!gated && fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
       if (admitted) this.admission.poke();
+      if (admitted && !this.folderTurns.has(memberId) && !this.folderFinalizing.has(memberId) && !this.runtime.get(memberId)?.turnKey && !this.awaitingExit.has(memberId)) this.admission.releaseWrite(memberId);
+    }
+  }
+
+  private async finishFolderTurn(memberId: string): Promise<void> {
+    const turn = this.folderTurns.get(memberId);
+    if (!turn || this.folderFinalizing.has(memberId)) return;
+    this.folderFinalizing.add(memberId);
+    this.folderTurns.delete(memberId);
+    try {
+      if (this.deps.snapshotManager) {
+        const captured = await this.deps.snapshotManager.capture(turn.root, { trigger: 'post-turn', agentId: memberId, turnKey: turn.turnKey, parentId: turn.snapshotId });
+        const member = this.store.getMember(memberId);
+        const session = member ? this.store.getSession(member.swarmId) : null;
+        if (captured.snapshot.snapshotId !== turn.snapshotId && member && session) {
+          const diff = await this.deps.snapshotManager.diffSnapshots(turn.root, turn.snapshotId, captured.snapshot.snapshotId);
+          const files = diff.entries.map(entry => entry.path);
+          this.hostPost(session, `[回合快照] @${member.name} 修改 ${files.length} 个文件：${files.slice(0, 12).join('、')}`);
+          const found = this.deps.overlaps?.update({ id: member.id, scope: turn.root, label: `@${member.name}`, files }) ?? [];
+          if (found.length) this.hostPost(session, `@coordinator ${describeOverlap(`@${member.name}`, found)}`);
+        }
+      }
+    } catch {
+      const member = this.store.getMember(memberId);
+      const session = member && this.store.getSession(member.swarmId);
+      if (session) this.hostPost(session, '[快照告警] 回合结束后保存快照失败，请检查目录和磁盘空间并手动保存。');
+      throw new Error('post_turn_snapshot_failed');
+    } finally {
+      this.folderFinalizing.delete(memberId);
+      this.admission.releaseWrite(memberId);
     }
   }
 
@@ -1976,6 +2045,10 @@ export class SwarmService {
     if (!rt || rt.stopping || !member || rt.turnKey !== turnKey) return;
     rt.turnKey = null;
     rt.activeTurnId = null;
+    if (this.folderTurns.has(memberId)) {
+      const audit = this.finishFolderTurn(memberId).catch(error => console.warn('[swarm] post-turn snapshot failed:', error)).finally(() => this.audits.delete(memberId));
+      this.audits.set(memberId, audit);
+    }
     this.timelines.get(memberId)?.completeTurn({
       turnId: result.turnId, stopReason: result.stopReason, usage: result.usage, error: result.error,
       status: result.stopReason === 'completed' || result.stopReason === 'interrupted' ? result.stopReason : 'failed',
@@ -2035,6 +2108,10 @@ export class SwarmService {
   }
 
   private onDriverExitBookkeeping(memberId: string, rt: MemberRuntime, reason: string): void {
+    if (rt.driver.processExited && this.folderTurns.has(memberId)) {
+      const audit = this.finishFolderTurn(memberId).catch(error => console.warn('[swarm] lost process snapshot failed:', error)).finally(() => this.audits.delete(memberId));
+      this.audits.set(memberId, audit);
+    }
     this.admission.poke();
     const exitedTimeline = this.timelines.get(memberId);
     exitedTimeline?.endActiveTurn('failed', reason);
@@ -2075,6 +2152,10 @@ export class SwarmService {
       const rt = this.runtime.get(memberId);
       if (rt) {
         rt.pendingRequests += 1;
+        if (this.folderTurns.has(memberId) && rt.pendingRequests === 1) {
+          const owner = this.store.getSession(member.swarmId);
+          if (owner) this.hostPost(owner, `@${member.name} 正在等待你确认，仍持有目录写锁。同目录写任务需排队，可中断当前回合。`);
+        }
         // Parked: the running slot goes to someone else while the person decides.
         this.admission.poke();
       }

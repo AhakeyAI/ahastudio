@@ -75,7 +75,7 @@ test('open / close: opening is idempotent, pinned tabs never close, closing the 
 test('[+] launcher lists every tool with OPEN state and disables Git tools outside a repo', () => {
   const open = ['agents', 'tasks', 'graph', 'settings', 'docs'];
   const items = m.launcherItems(open, { gitAvailable: false });
-  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees']);
+  assert.deepEqual(items.map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees', 'snapshots']);
   assert.deepEqual(items.filter((i) => i.open).map((i) => i.id), ['agents', 'tasks', 'graph', 'settings', 'docs']);
   assert.deepEqual(items.filter((i) => i.disabled).map((i) => i.id), ['changes', 'worktrees']);
   assert.equal(m.launcherItems(open, { gitAvailable: true }).some((i) => i.disabled), false);
@@ -112,10 +112,10 @@ test('project mode pins Changes / Files / Memory, hides Workstream-only tools, a
   assert.equal(m.toolMetaForMode('agents', 'workstream').label, '代理');
 
   const noSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: false });
-  assert.deepEqual(noSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees']);
+  assert.deepEqual(noSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees', 'snapshots']);
 
   const withSwarmItems = m.launcherItems(['changes', 'files', 'memory'], { gitAvailable: true, mode: 'project', hasSwarm: true });
-  assert.deepEqual(withSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees', 'agents']);
+  assert.deepEqual(withSwarmItems.map((i) => i.id), ['changes', 'files', 'memory', 'worktrees', 'snapshots', 'agents']);
   assert.equal(withSwarmItems.find((i) => i.id === 'agents').label, 'Swarm');
 
   // Closing a non-pinned project tool activates its left neighbour; pinned tools stay open.
@@ -158,11 +158,11 @@ test('WorkspaceRightPanel renders one tab row with the [+] launcher and keeps th
   const src = readFileSync(new URL('../src/components/WorkspaceRightPanel.tsx', import.meta.url), 'utf8');
   assert.match(src, /className="wrp-add-tab"/);
   assert.match(src, /wrp-launcher/);
-  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\), mode, hasSwarm: hasStandaloneSwarm \}\)/);
+  assert.match(src, /launcherItems\(openTools, \{ gitAvailable: isRepo \|\| Boolean\(gitTarget\), mode, \.\.\.toolOptions \}\)/);
   assert.match(src, /PanelRightClose/);
   assert.match(src, /Maximize2/);
   for (const contract of ['openGitTarget', 'openDocInPanel', 'onTabChange(view)']) assert.ok(src.includes(contract), contract);
-  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab, mode\), mode, \{ hasSwarm: hasStandaloneSwarm \}\)/);
+  assert.match(src, /closeTool\(openTools, id, toolForView\(tab, swarmSubTab, mode\), mode, toolOptions\)/);
   const panel = readFileSync(new URL('../src/components/swarm/SwarmPanel.tsx', import.meta.url), 'utf8');
   const fused = panel.slice(panel.indexOf('ws-fused-panel'), panel.indexOf('function ConversationSwarmPanel'));
   assert.ok(fused.length > 0);

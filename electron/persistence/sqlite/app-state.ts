@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { lstatSync, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ type Json = Record<string, unknown>;
 type SettingsWrite = { revision: number; document: Json; secrets: Record<string, string> };
 type WorkspaceWrite = { revision: number; document: Json; windows: Json[] };
 type Setup = { revision: string; command: string; trustedHead: string | null };
-type Project = { projectId: string; commonDir: string; identity: string; lastActive: number };
+type Project = { projectId: string; commonDir: string; identity: string; lastActive: number; kind?: 'git' | 'folder'; folderRoot?: string | null };
 type History = { id: string; at: number; undoable: boolean; by: { kind: string; of?: string } };
 type SalvageWrite = { revision: number; document: Json };
 const salvageDomain = (scope: string) => 'memory:salvage:' + scope;
@@ -46,11 +47,37 @@ export function createAppTables(db: DatabaseSync) {
   `);
 }
 
+export function migrateAppV2(db: DatabaseSync) {
+  db.exec(`
+    ALTER TABLE memory_projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'git' CHECK(kind IN ('git','folder'));
+    ALTER TABLE memory_projects ADD COLUMN folder_root TEXT;
+    CREATE UNIQUE INDEX memory_projects_folder_root ON memory_projects(folder_root) WHERE folder_root IS NOT NULL;
+    CREATE TABLE snapshot_workspaces(workspace_id TEXT PRIMARY KEY, root_path TEXT UNIQUE NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE snapshot_records(workspace_id TEXT NOT NULL REFERENCES snapshot_workspaces(workspace_id) ON DELETE CASCADE,
+      snapshot_id TEXT NOT NULL, parent_id TEXT,
+      trigger TEXT NOT NULL CHECK(trigger IN ('manual','pre-turn','post-turn','pre-restore','import')),
+      label TEXT NOT NULL DEFAULT '', agent_id TEXT, turn_key TEXT,
+      file_count INTEGER NOT NULL CHECK(file_count >= 0), total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+      created_at INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+      PRIMARY KEY(workspace_id,snapshot_id)) STRICT;
+    CREATE TABLE snapshot_stat_cache(workspace_id TEXT NOT NULL REFERENCES snapshot_workspaces(workspace_id) ON DELETE CASCADE,
+      rel_path TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+      PRIMARY KEY(workspace_id,rel_path)) STRICT;
+  `);
+}
+
 export function verifyAppTables(db: DatabaseSync) {
   const found = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
-  for (const table of ['state_documents', 'state_document_parts', 'app_secrets', 'worktree_setups', 'memory_projects',
-    'memory_history', 'file_operations', 'memory_tidy_up_state', 'memory_tidy_up_runs']) {
+  const required = ['state_documents', 'state_document_parts', 'app_secrets', 'worktree_setups', 'memory_projects',
+    'memory_history', 'file_operations', 'memory_tidy_up_state', 'memory_tidy_up_runs'];
+  if (Number(db.prepare('PRAGMA user_version').get()?.user_version) >= 2) required.push('snapshot_workspaces', 'snapshot_records', 'snapshot_stat_cache');
+  for (const table of required) {
     if (!found.has(table)) throw new StorageError('CORRUPT', `Missing application table: ${table}`);
+  }
+  if (Number(db.prepare('PRAGMA user_version').get()?.user_version) >= 2) {
+    const columns = new Set(db.prepare('PRAGMA table_info(memory_projects)').all().map(row => String(row.name)));
+    if (!columns.has('kind') || !columns.has('folder_root')) throw new StorageError('CORRUPT', 'Missing memory project v2 columns');
   }
 }
 
@@ -166,12 +193,83 @@ export function appRepository(db: DatabaseSync, root: string) {
     trustSetup({ commonDir, revision, head }: { commonDir: string; revision: string; head: string }) {
       if (!db.prepare('UPDATE worktree_setups SET trusted_head=? WHERE common_dir=? AND revision=?').run(head, commonDir, revision).changes) conflict();
     },
+    snapshotWorkspace(rootPath: string) {
+      const id = createHash('sha256').update(rootPath).digest('hex');
+      const now = Date.now();
+      db.prepare(`INSERT INTO snapshot_workspaces(workspace_id,root_path,created_at,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(workspace_id) DO UPDATE SET updated_at=excluded.updated_at`).run(id, rootPath, now, now);
+      return id;
+    },
+    snapshotRoot(workspaceId: string): string | null {
+      return String(db.prepare('SELECT root_path FROM snapshot_workspaces WHERE workspace_id=?').get(workspaceId)?.root_path ?? '') || null;
+    },
+    snapshotCache(workspaceId: string) {
+      return db.prepare('SELECT rel_path AS path,CAST(mtime_ns AS TEXT) AS mtimeNs,size,sha256 FROM snapshot_stat_cache WHERE workspace_id=?')
+        .all(workspaceId) as Array<{ path: string; mtimeNs: string; size: number; sha256: string }>;
+    },
+    snapshotActive(workspaceId: string) {
+      const active = read('snapshot:active:' + workspaceId).document?.snapshotId;
+      if (typeof active === 'string' || active === null) return active;
+      const latest = db.prepare('SELECT snapshot_id FROM snapshot_records WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(workspaceId);
+      return latest ? String(latest.snapshot_id) : null;
+    },
+    snapshotActivate(workspaceId: string, snapshotId: string) {
+      const key = 'snapshot:active:' + workspaceId;
+      if (!db.prepare('SELECT 1 FROM snapshot_records WHERE workspace_id=? AND snapshot_id=?').get(workspaceId, snapshotId)) throw new Error('snapshot_missing');
+      save(key, read(key).revision, { snapshotId });
+    },
+    snapshotList(workspaceId: string, limit = 100) {
+      return db.prepare(`SELECT workspace_id AS workspaceId,snapshot_id AS snapshotId,parent_id AS parentId,trigger,label,
+        agent_id AS agentId,turn_key AS turnKey,file_count AS fileCount,total_bytes AS totalBytes,
+        created_at AS createdAt,pinned FROM snapshot_records WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+        .all(workspaceId, Math.max(limit, 1));
+    },
+    snapshotAllRecords() {
+      return db.prepare('SELECT workspace_id AS workspaceId,snapshot_id AS snapshotId,pinned FROM snapshot_records').all() as Array<{ workspaceId: string; snapshotId: string; pinned: number }>;
+    },
+    snapshotStore(input: { workspaceId: string; snapshotId: string; parentId: string | null; trigger: string;
+      label: string; agentId?: string | null; turnKey?: string | null; preserveBaseline?: boolean; fileCount: number; totalBytes: number;
+      createdAt: number; pinned?: boolean; cache: Array<{ path: string; mtimeNs: string; size: number; sha256: string }> }) {
+      immediate(db, () => {
+        // Older workspaces fall back to their newest row. Freeze that choice (including
+        // an empty history) before inserting a protection record, in this transaction.
+        if (input.preserveBaseline) {
+          const key = 'snapshot:active:' + input.workspaceId;
+          const state = read(key);
+          if (state.document?.snapshotId === undefined) {
+            const latest = db.prepare('SELECT snapshot_id FROM snapshot_records WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.workspaceId);
+            save(key, state.revision, { snapshotId: latest ? String(latest.snapshot_id) : null });
+          }
+        }
+        db.prepare(`INSERT OR IGNORE INTO snapshot_records(workspace_id,snapshot_id,parent_id,trigger,label,agent_id,turn_key,
+          file_count,total_bytes,created_at,pinned) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(input.workspaceId, input.snapshotId, input.parentId, input.trigger, input.label,
+            input.agentId ?? null, input.turnKey ?? null, input.fileCount, input.totalBytes, input.createdAt, input.pinned ? 1 : 0);
+        const stmt = db.prepare(`INSERT INTO snapshot_stat_cache(workspace_id,rel_path,mtime_ns,size,sha256) VALUES(?,?,?,?,?)
+          ON CONFLICT(workspace_id,rel_path) DO UPDATE SET mtime_ns=excluded.mtime_ns,size=excluded.size,sha256=excluded.sha256`);
+        for (const row of input.cache) stmt.run(input.workspaceId, row.path, BigInt(row.mtimeNs), row.size, row.sha256);
+        db.prepare(`DELETE FROM snapshot_stat_cache WHERE workspace_id=? AND rel_path NOT IN
+          (SELECT value FROM json_each(?))`).run(input.workspaceId, JSON.stringify(input.cache.map(r => r.path)));
+      });
+    },
+    snapshotPin(input: { workspaceId: string; snapshotId: string; pinned: boolean }) {
+      return db.prepare('UPDATE snapshot_records SET pinned=? WHERE workspace_id=? AND snapshot_id=?')
+        .run(input.pinned ? 1 : 0, input.workspaceId, input.snapshotId).changes > 0;
+    },
+    snapshotDelete(input: { workspaceId: string; snapshotIds: string[]; before: number }) {
+      return immediate(db, () => {
+        const deleted: string[] = [];
+        const stmt = db.prepare('DELETE FROM snapshot_records WHERE workspace_id=? AND snapshot_id=? AND pinned=0 AND created_at<?');
+        for (const id of input.snapshotIds) if (stmt.run(input.workspaceId, id, input.before).changes) deleted.push(id);
+        return deleted;
+      });
+    },
     projects(): Project[] {
-      return db.prepare('SELECT project_id AS projectId, common_dir AS commonDir, identity, last_active AS lastActive FROM memory_projects').all() as Project[];
+      return db.prepare('SELECT project_id AS projectId, common_dir AS commonDir, identity, last_active AS lastActive, kind, folder_root AS folderRoot FROM memory_projects').all() as Project[];
     },
     saveProject(p: Project) {
-      db.prepare(`INSERT INTO memory_projects VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET last_active=excluded.last_active`)
-        .run(p.projectId, p.commonDir, p.identity, p.lastActive);
+      db.prepare(`INSERT INTO memory_projects(project_id,common_dir,identity,last_active,kind,folder_root) VALUES (?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET common_dir=excluded.common_dir,identity=excluded.identity,last_active=excluded.last_active,kind=excluded.kind,folder_root=excluded.folder_root`)
+        .run(p.projectId, p.commonDir, p.identity, p.lastActive, p.kind ?? 'git', p.folderRoot ?? null);
     },
     readAgentModels(): { workstreamId: string; settings: Json }[] {
       return db.prepare('SELECT domain,payload FROM state_documents WHERE substr(domain,1,?)=?').all(agentModelsPrefix.length, agentModelsPrefix)

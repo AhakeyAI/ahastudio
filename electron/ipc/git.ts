@@ -1,6 +1,7 @@
 import { branchOutcomeDiff, compareBranches } from '../git/git-compare.js';
 import { generateGitMessage } from '../git/git-commit-message.js';
-import { gitCapabilities } from '../git/git-exec.js';
+import { gitCapabilities, runGitCommand } from '../git/git-exec.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 import { gitError, observeGitWrites } from '../git/git-lock.js';
 import { deleteMergedBranch } from '../git/git-merge-proof.js';
 import { remoteTargets, syncRemote } from '../git/git-remotes.js';
@@ -162,6 +163,24 @@ export function registerGitIpc(ctx: IpcContext): void {
     authorize, authorizeError,
     schema: gitCwdSchema.extend({ base: fullOid, head: fullOid, path: repoPathField, contextLines: z.number().int().min(0).max(50).optional() }).strict(),
     handler: (input) => branchOutcomeDiff(input),
+  });
+
+  handleSecure('workspace:inspect', {
+    schema: gitCwdSchema.extend({ checkSelectable: z.boolean().optional() }), authorize, authorizeError,
+    handler: ({ cwd, checkSelectable }) => inspectWorkspaceDirectory(cwd, {
+      checkSelectable, userData: ctx.profileUserDataDir?.(),
+    }),
+  });
+  handleSecure('git:init', {
+    schema: gitCwdSchema, authorize, authorizeError, stateWrite: true,
+    handler: async ({ cwd }) => {
+      const inspected = await inspectWorkspaceDirectory(cwd, { checkSelectable: true, userData: ctx.profileUserDataDir?.() });
+      if (!inspected.ok) return inspected;
+      if (inspected.kind !== 'folder' || !inspected.gitInstalled) return { ok: false, code: 'git-init-unavailable', error: '当前目录无法初始化为 Git 仓库' };
+      const result = await runGitCommand(['init'], { cwd: inspected.rootPath });
+      if (result.exitCode !== 0) return { ok: false, code: 'git-error', error: result.stderr.trim() || 'Git 初始化失败' };
+      return inspectWorkspaceDirectory(inspected.rootPath, { checkSelectable: true, userData: ctx.profileUserDataDir?.() });
+    },
   });
 
   handleSecure('git:inspect', {

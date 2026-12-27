@@ -119,7 +119,8 @@ test('the runner: nothing new skips the slot, failures in a row turn the schedul
     chats: async () => chats, run: async () => { calls += 1; throw new Error('cli missing') }, awake: () => true, now,
   })
   await runner.tick()
-  await new Promise(r => setTimeout(r, 50))
+  // tick schedules persistence asynchronously. Wait for the observable state under concurrent test load.
+  for (let i = 0; i < 100 && !(await runner.state(PROJECT)).checkedAt; i++) await new Promise(r => setTimeout(r, 20))
   assert.equal(calls, 0)
   assert.ok((await runner.state(PROJECT)).checkedAt)
   chats = [{ title: 't', lines: [{ by: 'person', text: 'hi' }] }]

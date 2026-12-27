@@ -1,3 +1,4 @@
+import { WorkspaceDiagnostic } from '../WorkspaceDiagnostic';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronDown, ChevronRight, FolderOpen, FolderPlus, Layers, MessageSquare, RotateCw, Settings, SquareTerminal, X } from 'lucide-react';
 import { requestHideBrowser } from '../../lib/browser-store';
@@ -7,7 +8,7 @@ import { launchDesktopSession, launchReadyTerminal } from '../../lib/launch-acti
 import { launcherAgents, launcherCatalog, launcherPrefs } from '../../lib/launcher-catalog';
 import { localToolsStore } from '../../lib/local-tools-store';
 import {
-  PROJECT_KIND_LABELS,
+  workspaceLabel,
   chatGate,
   costNote,
   createStartGuard,
@@ -69,7 +70,7 @@ let inspection = 0;
 function inspectProject(path: string): void {
   const generation = ++inspection;
   quickStartDraft.update({ project: { path, name: projectName(path), kind: 'checking', root: null, error: null } });
-  const inspect = window.vibeMeet?.git?.inspect;
+  const inspect = window.vibeMeet?.workspace?.inspect;
   const apply = (project: QuickStartProject) => {
     // A newer pick replaced this one while the answer was on its way.
     if (generation !== inspection || quickStartDraft.getSnapshot().project?.path !== path) return;
@@ -79,9 +80,9 @@ function inspectProject(path: string): void {
     apply(projectFromInspect(path, null));
     return;
   }
-  inspect({ cwd: path }).then(
+  inspect({ cwd: path, checkSelectable: true }).then(
     (result) => apply(projectFromInspect(path, result)),
-    (error: unknown) => apply(projectFromInspect(path, { ok: false, error: error instanceof Error ? error.message : String(error) })),
+    (error: unknown) => apply(projectFromInspect(path, { ok: false, code: 'inspect-failed', error: error instanceof Error ? error.message : String(error) })),
   );
 }
 
@@ -529,7 +530,7 @@ export function QuickStartView({
               </span>
             )}
             {project && (
-              <span className="qs-project-kind" data-kind={project.kind}>{PROJECT_KIND_LABELS[project.kind]}</span>
+              <span className="qs-project-kind" data-kind={project.kind}>{workspaceLabel(project)}</span>
             )}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -554,8 +555,8 @@ export function QuickStartView({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-          {project?.kind === 'inaccessible' && <p className="qs-warn" role="status">无法访问这个文件夹：{project.error}</p>}
-          {project?.kind === 'folder' && <p className="qs-muted">{project.error ? '文件夹可用，Git 暂不可用，仍可对话或打开终端。' : '普通文件夹可以直接对话；Workstream 编排需要 Git 仓库。'}</p>}
+          {project?.kind === 'inaccessible' && <p className="qs-warn" role="status"><WorkspaceDiagnostic project={project} /></p>}
+          {project?.kind === 'folder' && <p className="qs-muted">{project.error ? '文件夹可用，Git 暂不可用，仍可对话或打开终端。' : '普通文件夹可直接对话和编排，自动保存快照并串行保护写入。'}</p>}
         </section>
 
         {selected && (permission || cost) && (

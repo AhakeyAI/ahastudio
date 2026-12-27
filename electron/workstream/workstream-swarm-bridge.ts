@@ -302,7 +302,8 @@ export class WorkstreamSwarmBridge {
     const title = str(args.title) ?? task?.title ?? objective.slice(0, 80);
 
     const session = await service.prepareSwarm({
-      title, objective, repoPath: repo.rootPath, targetBranch: str(args.targetBranch) ?? repo.defaultBranch, mode,
+      title, objective, repoPath: repo.rootPath,
+      ...((repo.kind === 'git' && repo.gitState === 'ready') ? { targetBranch: str(args.targetBranch) ?? repo.defaultBranch ?? undefined } : {}), mode,
       coordinatorSessionId: sessionId, memberCeiling: structuredClone(workstream.autonomy.memberCeiling),
     });
     // Git inspection yielded. Revalidate the owner, task and policy before staging a single transaction.
@@ -323,13 +324,14 @@ export class WorkstreamSwarmBridge {
       ? this.host.tasks.updateTask(workstreamId, task.id, {
         executionMode: 'swarm', swarmSessionId: session.id, addLinks: [link],
         ...(task.status === 'todo' ? { status: 'in_progress' as const } : {}),
-        ...(task.deliveryTarget === 'none' ? { deliveryTarget: 'local-main' as const } : {}),
+        ...(session.workspaceKind === 'git' && task.deliveryTarget === 'none' ? { deliveryTarget: 'local-main' as const } : {}),
       })
       : this.host.tasks.createTask(workstreamId, {
         title, notes: objective, status: 'in_progress', executionMode: 'swarm', repoId: repo.repoId, swarmSessionId: session.id,
-        deliveryTarget: 'local-main', links: [link], createdBySessionId: sessionId,
+        deliveryTarget: session.workspaceKind === 'folder' ? 'none' : 'local-main', links: [link], createdBySessionId: sessionId,
       });
     const reason = str(args.reason);
+    if (session.workspaceKind === 'folder') service.hostPost(session, '[workspace] 普通文件夹模式：可写成员按目录单写者串行运行，回合前后自动保存版本快照。');
     service.hostPost(session, `[start] Workstream Orchestrator 为 ${task.id} 拉起${mode === 'teamwork' ? '先出蓝图的团队' : '嵌套团队'}${reason ? `：${clip(reason, 400)}` : '。'}`);
     this.host.store.appendBoardEvent(workstreamId, {
       kind: 'task-transition', from: caller.role === 'user' ? 'user' : caller.handle, taskId: task.id, swarmSessionId: session.id,

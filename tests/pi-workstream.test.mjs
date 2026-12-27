@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { directoryGuard } from '../dist-electron/artifact-host/room-turn.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -540,5 +541,67 @@ test('real local Pi offline model probe returns valid provider/model entries whe
     assert.ok(entry.id.includes('/'), `expected provider/model format, got ${entry.id}`);
     assert.equal(entry.model, entry.id);
     assert.ok(entry.description.length > 0);
+  }
+});
+
+test('R2 Pi room gate requires a working bridge and limits native edits to the project writer without prompts', async t => {
+  assert.deepEqual(piRpcArgs({ policy: 'read-only', roomPolicy: 'read-only', executionScope: 'direct', hasAhaTools: true }),
+    ['--mode', 'rpc', '--no-extensions', '--no-approve', '--no-mcp', '--tools', 'read,grep,find,ls']);
+  const main = piRpcArgs({ policy: 'workspace-write', roomPolicy: 'workspace-write', executionScope: 'direct' });
+  assert.equal(main[main.indexOf('--tools') + 1], 'read,grep,find,ls,edit,write');
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'aha-room-pi-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const cwd = join(base, 'project');
+  mkdirSync(cwd);
+  for (const [policy, gate] of [['workspace-write', true], ['read-only', true], ['workspace-write', false]]) {
+    const child = fakeChild();
+    const rec = recorder();
+    const sentinel = 'room-fixture';
+    const replies = new Map();
+    const io = wire(child, msg => {
+      if (msg.type === 'extension_ui_response') {
+        replies.set(msg.id, JSON.parse(msg.value));
+        return;
+      }
+      if (msg.type === 'get_state') {
+        io.send({ type: 'extension_ui_request', id: 'ready', method: 'setStatus', statusKey: sentinel,
+          statusText: JSON.stringify({ ready: true, gate, tools: [] }) });
+      }
+      io.send({ id: msg.id, type: 'response', command: msg.type, success: true,
+        data: { sessionFile: 'room.jsonl', isStreaming: false, models: [], disposition: 'started' } });
+    });
+    const driver = new PiSessionDriver(child, rec.events, { policy, executionScope: 'direct', bridgeSentinel: sentinel });
+    try {
+      const opened = driver.open({ cwd, model: null, policy, roomPolicy: policy, roomRoot: (await directoryGuard(cwd)).roomRoot });
+      if (!gate) {
+        await assert.rejects(opened, /桥接/);
+        continue;
+      }
+      await opened;
+      await driver.startTurn({ turnKey: 'room', prompt: 'hi' });
+      for (const [toolName, path, allow] of [
+        ['grep', 'a', true], ['find', 'a', true], ['ls', 'a', true],
+        ['web_search', 'a', false], ['fetch', 'a', false], ['mcp__aha__read', 'a', false],
+        ['read', 'a', true], ['write', 'a', policy === 'workspace-write'], ['edit', '../b', false], ['bash', 'a', false],
+      ]) {
+        io.send({ type: 'extension_ui_request', id: toolName, method: 'input', title: sentinel,
+          placeholder: JSON.stringify({ toolName, input: { path }, cwd }) });
+        await until(() => replies.has(toolName));
+        assert.equal(replies.get(toolName).allow, allow);
+      }
+      if (policy === 'workspace-write') {
+        renameSync(cwd, join(base, 'moved'));
+        mkdirSync(cwd);
+        io.send({ type: 'extension_ui_request', id: 'replaced', method: 'input', title: sentinel,
+          placeholder: JSON.stringify({ toolName: 'write', input: { path: 'a' }, cwd }) });
+        await until(() => replies.has('replaced'));
+        assert.equal(replies.get('replaced').allow, false);
+        assert.match(replies.get('replaced').reason, /项目目录已失效/);
+      }
+      assert.deepEqual(rec.requests, []);
+      io.send({ type: 'agent_end', messages: [] });
+    } finally {
+      await driver.close();
+    }
   }
 });

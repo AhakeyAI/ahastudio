@@ -20,7 +20,7 @@ import { PiSessionDriver, piModelEfforts, piRpcArgs } from '../dist-electron/age
 import {
   AGENT_DRIVER_CAPABILITIES, normalizeDriverId, supportedPolicy, terminalResumeArgs,
 } from '../dist-electron/agent-drivers/driver-capabilities.js';
-import { DriverRegistry } from '../dist-electron/agent-drivers/driver-registry.js';
+import { DriverRegistry, nativeDriverEntries } from '../dist-electron/agent-drivers/driver-registry.js';
 import { npmShimEntry, npmShimExecutable } from '../dist-electron/agent-drivers/agent-process.js';
 import { scoreWorkspacePath } from '../dist-electron/agent-drivers/workspace-file-search.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
@@ -345,6 +345,94 @@ test('ACP sign-in: auth_required on session/new authenticates with the dialect m
   assert.equal(await driver.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' }), 'after-auth');
   assert.equal(io.seen.find((message) => message.method === 'authenticate').params.methodId, 'cached_token');
   await driver.close();
+});
+
+test('R2 OpenCode registry binds the room policy before open, even without an open-time hint', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'aha-room-acp-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { localTools } = await import('../dist-electron/local-tools/service.js');
+  const cli = join(cwd, 'fixture.cjs');
+  writeFileSync(cli, `
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const msg = JSON.parse(line);
+      const result = msg.method === 'initialize' ? ${JSON.stringify(ACP_INIT)} : msg.method === 'session/new'
+        ? { sessionId: 'room', modes: { currentModeId: 'plan', availableModes: [{ id: 'plan', name: 'plan' }] } } : {};
+      require('node:fs').appendFileSync('requests', line + '\\n');
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\\n');
+    });`);
+  t.mock.method(localTools, 'launchCommand', () => ({ file: process.execPath, args: [cli] }));
+  const driver = nativeDriverEntries().find(d => d.id === 'opencode').launch('session', cwd, recorder().events,
+    { policy: 'read-only', roomPolicy: 'read-only', brainMcp: true });
+  try {
+    await driver.open({ cwd, model: null, policy: 'read-only' });
+    const requests = readFileSync(join(cwd, 'requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal('elicitation' in requests.find(m => m.method === 'initialize').params.clientCapabilities, false);
+    assert.deepEqual(requests.find(m => m.method === 'session/new').params.mcpServers, []);
+  } finally {
+    await driver.close();
+  }
+});
+
+for (const room of [true, false]) test('R2 OpenCode unexpected form ' + (room ? 'cancels a hidden room turn' : 'remains interactive in the workbench'), async t => {
+  const child = fakeChild();
+  child.pid = undefined;
+  let prompt, requests = 0, id;
+  const io = wire(child, msg => {
+    if (msg.method === 'session/prompt') {
+      prompt = msg.id;
+      if (room) io.send({ jsonrpc: '2.0', id: 899, method: 'session/request_permission', params: {
+        sessionId: 'fixture', toolCall: { title: 'Run', kind: 'execute' },
+        options: [{ optionId: 'yes', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }],
+      } });
+      io.send({ jsonrpc: '2.0', id: 900, method: 'elicitation/create', params: {
+        mode: 'form', message: 'Pick', requestedSchema: { type: 'object',
+          properties: { confirm: { type: 'boolean', title: 'Confirm?' } }, required: ['confirm'] },
+      } });
+    } else if (msg.id === 900 && !msg.method) {
+      // A provider may continue or claim success after a cancelled form.
+      io.send({ jsonrpc: '2.0', id: prompt, result: { stopReason: 'end_turn' } });
+    } else if (msg.method && msg.id !== undefined) {
+      const result = msg.method === 'initialize' ? ACP_INIT : msg.method === 'session/new' ? {
+        sessionId: 'fixture', modes: { currentModeId: 'build', availableModes: [{ id: 'build', name: 'build' }, { id: 'plan', name: 'plan' }] },
+      } : {};
+      io.send({ jsonrpc: '2.0', id: msg.id, result });
+    }
+  });
+  const manager = new AgentSessionManager({
+    launch(sessionId, cwd, events) {
+      id = sessionId;
+      return new AcpSessionDriver(child, ACP_LAUNCH_SPECS.opencode, {
+        ...events, onRequest: (key, req) => { requests++; return events.onRequest(key, req); },
+      }, { executionScope: 'direct' });
+    },
+  });
+  t.after(async () => { child.exit(); await manager.dispose(); });
+  const cwd = (await import('node:fs')).realpathSync(tmpdir());
+  if (room) {
+    const { roomTurn, directoryGuard } = await import('../dist-electron/artifact-host/room-turn.js');
+    const { resolveRoomModel } = await import('../dist-electron/artifact-host/room-models.js');
+    const model = resolveRoomModel({ mode: 'custom', cliId: 'opencode' }, false, { installed: ['opencode'] });
+    await assert.rejects(roomTurn(manager, cwd, 'main', [{ name: '我', text: 'test' }], await directoryGuard(cwd),
+      new AbortController().signal, new Set(), () => false, undefined, undefined, undefined, undefined, { model }), /补充信息后重试/);
+    assert.equal(requests, 0);
+    assert.equal(manager.list().length, 0);
+    assert.equal(manager.sessionBusy(id), false);
+    assert.equal(io.seen.find(m => m.method === 'session/set_mode').params.modeId, 'plan');
+    assert.equal('elicitation' in io.seen.find(m => m.method === 'initialize').params.clientCapabilities, false);
+    assert.equal(io.seen.find(m => m.id === 899).result.outcome.optionId, 'no');
+    assert.deepEqual(io.seen.filter(m => m.id === 900).map(m => m.result), [{ action: 'cancel' }]);
+  } else {
+    await manager.createReady({ provider: 'opencode', policy: 'read-only', network: false, cwd });
+    const sent = manager.send(id, { text: 'test', policy: 'read-only', network: false });
+    await until(() => manager.list()[0]?.pendingQuestions.length === 1);
+    assert.deepEqual(io.seen.find(m => m.method === 'initialize').params.clientCapabilities.elicitation, { form: {} });
+    assert.equal(io.seen.some(m => m.id === 900), false);
+    assert.ok(manager.answer(id, manager.list()[0].pendingQuestions[0].requestId, { q1: ['是'] }));
+    await sent;
+    await until(() => !manager.sessionBusy(id));
+    assert.equal(requests, 1);
+    assert.deepEqual(io.seen.find(m => m.id === 900).result, { action: 'accept', content: { confirm: true } });
+  }
 });
 
 test('dialect requests: questions are claimed (never approved by policy) and forms map answers back to their schema', () => {

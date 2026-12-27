@@ -188,7 +188,7 @@ export function MemoryPanel({ target, state, focus, onConsumeFocus }: {
       {!overview.enabled && <p className="mp-notice">自动记忆已在设置中关闭：会话不会加载记忆，模型也不能写入。你仍可在这里查看和编辑。</p>}
       <div className="mp-scope" role="radiogroup" aria-label="记忆范围">
         <button type="button" role="radio" aria-checked={shownScope === 'project'} disabled={!overview.project}
-          title={overview.project ? '这个仓库的 MEMORY.md，所有工作树共享' : '当前目录不属于 Git 仓库'}
+          title={overview.project ? '当前项目的 MEMORY.md（普通文件夹与 Git 仓库均支持）' : '当前目录不可访问'}
           className={shownScope === 'project' ? 'is-active' : undefined} onClick={() => setScope('project')}>本项目</button>
         <button type="button" role="radio" aria-checked={shownScope === 'user'} title="USER_MEMORY.md：在所有项目里都适用的偏好"
           className={shownScope === 'user' ? 'is-active' : undefined} onClick={() => setScope('user')}>跨项目</button>

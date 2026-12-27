@@ -1,0 +1,314 @@
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronDown, FolderOpen, Play, RefreshCw } from 'lucide-react';
+import type { AgentModelSetting, ArtifactDescriptor } from '../../types';
+import { launcherPrefs } from '../../lib/launcher-catalog';
+import { localToolsStore, type ActionResult } from '../../lib/local-tools-store';
+import {
+  ROOM_ENGINES, roomEngineChoices, roomModelProblem, saveRoomDefaults, type RoomEngine, type RoomFolder,
+} from '../../lib/room-onboarding-model';
+import { roomError } from '../artifacts/room-model';
+import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Input, LoadingSpinner } from '../ui';
+import './room-onboarding.css';
+
+export type RoomGuide = {
+  firstRun: boolean;
+  visible: boolean;
+  onEnd: (outcome: 'skipped' | 'workstream') => void;
+};
+
+type Props = RoomGuide & {
+  busy: boolean;
+  onConfigure: (id: RoomEngine) => void;
+  inspectFolder: (path: string) => Promise<RoomFolder>;
+  openFolder: (folder: RoomFolder, entry?: ArtifactDescriptor) => Promise<RoomFolder | undefined>;
+  openDemo: () => Promise<void>;
+};
+
+function ModelField({ id, value, change, disabled }: {
+  id: RoomEngine;
+  value: string;
+  change: (value: string) => void;
+  disabled: boolean;
+}) {
+  const [options, setOptions] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    void window.vibeMeet.agentSessions?.providerModels?.({ provider: id }).then((result) => {
+      if (current && result.ok) setOptions(result.models.length ? result.models.map((m) => m.model) : result.suggestions);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [id]);
+  const problem = roomModelProblem(id, value);
+  return (
+    <div>
+      <label className="ro-model">
+        默认模型
+        <Input list="ro-model-list" value={value} disabled={disabled} maxLength={128} aria-invalid={!!problem}
+          onChange={(e) => change(e.target.value)}
+          placeholder={id === 'pi' ? 'provider/model（留空使用引擎默认值）' : '输入或选择模型 ID，留空使用引擎默认值'} />
+      </label>
+      <datalist id="ro-model-list">{options.map((option) => <option key={option} value={option} />)}</datalist>
+      {problem && <p role="alert">{problem}</p>}
+    </div>
+  );
+}
+
+export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure, inspectFolder, openFolder, openDemo }: Props) {
+  const tools = useSyncExternalStore(localToolsStore.subscribe, localToolsStore.getSnapshot);
+  const prefs = useSyncExternalStore(launcherPrefs.subscribe, launcherPrefs.getSnapshot);
+  const [step, setStep] = useState<1 | 2>(1);
+  const [loaded, setLoaded] = useState(false);
+  const [adjust, setAdjust] = useState<boolean>();
+  const [manual, select] = useState<RoomEngine>();
+  const [models, edit] = useState<Partial<Record<RoomEngine, string>>>({});
+  const [saved, setSaved] = useState<AgentModelSetting>();
+  const [folder, setFolder] = useState<RoomFolder>();
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+  const [operation, setOperation] = useState('');
+  const running = useRef(false);
+  const title = useRef<HTMLHeadingElement>(null);
+  const api = window.vibeMeet;
+
+  useEffect(() => {
+    if (!visible) return;
+    let current = true;
+    setLoaded(false);
+    void Promise.all([
+      localToolsStore.checkClis(ROOM_ENGINES),
+      api.orchestrationSettings?.get().catch(() => undefined),
+    ]).then(([checked, settings]) => {
+      if (!current) return;
+      setSaved(settings?.agentModels?.coordinator);
+      if (!checked.ok) setError('本机检测未完成，请复检或前往设置。');
+      setLoaded(true);
+    });
+    return () => { current = false; };
+  }, [visible, api]);
+  useEffect(() => {
+    if (visible) title.current?.focus({ preventScroll: true });
+  }, [step, visible]);
+
+  const { engines, recommended, summary, pending, demoEnabled, demoHint } = roomEngineChoices(
+    tools.tools, tools.checks, prefs.disabledClis,
+  );
+  const checking = !loaded || (!manual && pending);
+  const selected = manual ? engines.find((engine) => engine.id === manual) : recommended;
+  const expanded = !recommended || !!adjust;
+  const model = selected ? models[selected.id] ?? (saved?.cliId === selected.id ? saved.model ?? '' : '') : '';
+  const blocked = !!operation || busy;
+  const disabled = blocked || !loaded;
+
+  async function run(label: string, action: () => Promise<void>) {
+    if (running.current || busy) return;
+    running.current = true;
+    setOperation(label);
+    setError('');
+    setNote('');
+    try {
+      await action();
+    } catch (e) {
+      setError(roomError(e));
+    } finally {
+      running.current = false;
+      setOperation('');
+    }
+  }
+
+  function toolAction(id: RoomEngine, kind: 'choose' | 'login' | 'check') {
+    setAdjust(true);
+    void run('正在更新引擎状态…', async () => {
+      let result: ActionResult;
+      if (kind === 'choose') result = await localToolsStore.choose(id);
+      else if (kind === 'login') result = await localToolsStore.openTerminal(id, id === 'pi' ? 'open' : 'login');
+      else result = await localToolsStore.recheck(id);
+      if (!result.ok) {
+        setError(kind === 'choose' ? '无法使用此程序，请选择可执行文件。'
+          : kind === 'login' ? '无法打开登录终端，请检查程序路径或前往设置。' : '复检未完成，请检查程序路径后重试。');
+      } else if (kind === 'login') {
+        setNote(id === 'pi' ? '请在 Pi 终端输入 /login，选择供应商并确认登录。' : '请在终端完成登录，然后点击对应引擎的「复检」。');
+      }
+    });
+  }
+
+  function next() {
+    if (!selected?.manual || (!manual && !selected.ready) || roomModelProblem(selected.id, model)) return;
+    void run('正在保存…', async () => {
+      await saveRoomDefaults(api, launcherPrefs, selected.id, model, saved);
+      select(selected.id);
+      setStep(2);
+    });
+  }
+  async function enter(target: RoomFolder, entry?: ArtifactDescriptor) {
+    const updated = await openFolder(target, entry);
+    if (updated) setFolder(updated);
+    else onEnd('workstream');
+  }
+  function pick() {
+    void run('正在检查文件夹…', async () => {
+      const path = await api.pickCwd();
+      if (!path) return;
+      const target = await inspectFolder(path);
+      if (target.existing || target.overlap || target.products.length > 1) setFolder(target);
+      else await enter(target);
+    });
+  }
+  function demo() {
+    void run('正在确认 Codex 登录状态…', async () => {
+      await openDemo();
+      onEnd('workstream');
+    });
+  }
+  const skip = () => {
+    if (!running.current) onEnd('skipped');
+  };
+  return (
+    <Dialog open={visible} onOpenChange={(open) => { if (!open) skip(); }}>
+      <DialogContent className="room-onboarding" overlayClassName="ro-backdrop" size="lg"
+        showCloseButton={false} busy={!!operation} onPointerDownOutside={(e) => e.preventDefault()}
+        onOpenAutoFocus={(e) => { e.preventDefault(); title.current?.focus(); }}>
+        <div className="ro-header">
+          <div className="ro-top">
+            <span className="ro-progress" aria-label={'第 ' + step + ' 步，共 2 步'}>
+              <span className="ro-current">{step === 1 ? 1 : <Check size={13} />}</span>
+              模型引擎 <i /> <span className={step === 2 ? 'ro-current' : ''}>2</span> 项目文件夹
+            </span>
+            <Button variant="ghost" size="sm" onClick={skip} disabled={!!operation}>稍后再说</Button>
+          </div>
+          <DialogTitle ref={title} tabIndex={-1}>{step === 1 ? '选择讨论室的默认引擎' : '从项目文件夹开始'}</DialogTitle>
+          <DialogDescription>
+            {step === 1 ? '使用本机已安装的引擎。你可以随时在设置中更改。'
+              : '选择已有项目，或从空文件夹开始。打开项目不会自动写入文件。'}
+          </DialogDescription>
+        </div>
+        <div className="ro-body">
+          {step === 1 && (
+            <>
+              {checking && !adjust ? (
+                <p className="ro-status" role="status"><LoadingSpinner /> 正在检测本机引擎与登录状态…</p>
+              ) : (
+                <>
+                  {recommended && (
+                    <div className="ro-summary" data-ready={!!selected?.ready}>
+                      {selected?.ready ? (
+                        <span><CheckCircle2 size={17} />{selected.id === recommended.id ? summary
+                          : '已就绪：' + selected.name + '（' + selected.status + '）'}</span>
+                      ) : (
+                        <span>已选择：{selected?.name}（{selected?.status}）</span>
+                      )}
+                      <Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setAdjust(!expanded)}>
+                        {expanded ? '收起调整' : '调整引擎、路径与模型'} <ChevronDown size={14} />
+                      </Button>
+                    </div>
+                  )}
+                  {expanded && (
+                    <>
+                      {!recommended && <p className="ro-help">请先选择程序或登录，再点击「复检」。登录状态未知时，可在终端确认后手动选择。</p>}
+                      <div className="ro-engines" role="radiogroup" aria-label="默认引擎">
+                        {engines.map(({ id, name, tool, installed, enabled, manual: selectable, ready, status, checking }) => {
+                          const path = tool?.chosenPath || tool?.path;
+                          const action = disabled || !!tools.busy[id];
+                          return (
+                            <div key={id} className="ro-engine" data-engine={id} data-active={selected?.id === id}>
+                              <label>
+                                <input type="radio" name="ro-engine" aria-label={name} checked={selected?.id === id}
+                                  disabled={action || !selectable}
+                                  onChange={() => { select(id); setError(''); setNote(''); }} />
+                                <span>
+                                  <b>{name}</b> <span className={ready ? 'ro-ok' : 'ro-state'}>{status}</span>
+                                  {path && <small title={path}><bdi dir="ltr">{path}</bdi></small>}
+                                </span>
+                              </label>
+                              <div className="ro-actions">
+                                <Button size="sm" variant="ghost" disabled={action} aria-label={name + ' 选择程序路径'}
+                                  onClick={() => toolAction(id, 'choose')}>选择路径</Button>
+                                {installed && enabled ? (
+                                  <Button size="sm" variant="outline" disabled={action || !!tools.terminals[id]}
+                                    aria-label={name + ' 终端登录'} onClick={() => toolAction(id, 'login')}>终端登录</Button>
+                                ) : (
+                                  <Button size="sm" variant="outline" disabled={action} aria-label={name + ' 安装与设置'}
+                                    onClick={() => onConfigure(id)}>{installed ? '前往设置' : '安装与设置'}</Button>
+                                )}
+                                <Button size="sm" variant="ghost" disabled={action || checking} aria-label={name + ' 复检'}
+                                  onClick={() => toolAction(id, 'check')}><RefreshCw size={12} />复检</Button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {selected?.manual && (
+                        <ModelField key={selected.id} id={selected.id} value={model} disabled={disabled}
+                          change={(value) => edit((prior) => ({ ...prior, [selected.id]: value }))} />
+                      )}
+                      <div className="ro-limits">
+                        <p>Codex 只读回合由操作系统逐轮断网，内置演示房仅支持 Codex。</p>
+                        <p>Claude Code 和 Pi 在只读回合禁用写入与联网工具。Pi 主助手无联网调研工具，登录请在终端输入 /login。</p>
+                        <p>OpenCode 受限只读，不保证严格离线，不支持原生传图、思考档位或运行中改向。</p>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+          {step === 2 && (
+            <>
+              {folder ? (
+                <div className="ro-folder">
+                  <b>{folder.existing ? '已绑定项目 · ' + folder.existing.title : folder.name}</b>
+                  <small>{folder.kind} · {folder.root}</small>
+                  {folder.overlap && <p>此文件夹与项目「{folder.overlap}」存在父子嵌套，目录重叠可能限制写入。请确认后继续。</p>}
+                  {folder.products.length > 1 ? (
+                    <>
+                      <p>选择进入项目时要打开的产物</p>
+                      <div className="ro-products">
+                        {folder.products.map((entry) => (
+                          <Button key={entry.artifactId} variant="outline" disabled={blocked}
+                            onClick={() => void run('正在打开产物…', () => enter(folder, entry))}>
+                            <span>{entry.entry}</span><ArrowRight size={14} />
+                          </Button>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <Button disabled={blocked} onClick={() => void run('正在打开项目…', () => enter(folder))}>
+                      {folder.existing ? '打开已有项目' : '确认创建项目'}
+                    </Button>
+                  )}
+                  <Button variant="ghost" disabled={blocked} onClick={() => { setFolder(undefined); setError(''); }}>重新选择</Button>
+                </div>
+              ) : (
+                <div className="ro-project-actions">
+                  <Button disabled={blocked} onClick={pick}><FolderOpen size={17} />选择或新建本地文件夹</Button>
+                  <Button variant="outline" disabled={disabled || !demoEnabled} onClick={demo}>
+                    <Play size={15} />先体验内置只读演示房
+                  </Button>
+                  {demoHint && <p className="ro-help">{demoHint}</p>}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        {error && <p role="alert">{error}</p>}
+        {(operation || note) && <p className="ro-status" role="status">{operation || note}</p>}
+        <div className="ro-footer">
+          {step === 1 ? (
+            <>
+              <span>{firstRun ? '可在「设置 › CLI 与 Agent」重新打开引导' : '关闭后返回讨论室'}</span>
+              <Button disabled={disabled || !selected?.manual || !!roomModelProblem(selected.id, model)} onClick={next}>
+                下一步 <ArrowRight size={15} />
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="ghost" disabled={blocked} onClick={() => {
+                setStep(1); setFolder(undefined); setError(''); setNote('');
+              }}><ArrowLeft size={14} />上一步</Button>
+              <span>默认引擎 · {selected?.name}</span>
+            </>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

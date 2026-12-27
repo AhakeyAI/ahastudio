@@ -1,3 +1,4 @@
+import {watchLaunch,connected} from './launch-diagnostics.mjs';
 // Shared harness for the real-Electron UI E2E specs: isolated temp roots, hidden-window launches
 // through playwright-core's _electron, scripted native-dialog stubs installed in the main process,
 // graceful-quit assertions, process leak checks and per-failure artifacts.
@@ -148,13 +149,17 @@ function installStubsScript() {
  * Launches the real built app hidden, installs the dialog stubs, asserts the isolation guards and
  * returns the launch handle. `ctx` tracks it for artifacts and teardown.
  */
-export async function launchApp(ctx, { label } = {}) {
+export async function launchApp(ctx, { label, roomShell = false, createProfile = false } = {}) {
   const index = ctx.launches.length;
+  const fixtureOnly = createProfile || ctx.env.AHA_E2E_FIXTURE_ONLY === '1';
+  const entry = fixtureOnly ? join(REPO_ROOT, 'tests/e2e-ui/support/room-bootstrap.mjs') : REPO_ROOT;
+  const env = { ...ctx.env, AHA_E2E_CREATE_PROFILE: createProfile ? '1' : '0' };
+  if (fixtureOnly && process.platform !== 'win32') env.PATH = [ctx.root, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':');
   const electronApp = await electron.launch({
     executablePath: electronBinary,
-    args: [REPO_ROOT, `--user-data-dir=${ctx.userData}`],
+    args: [entry, `--user-data-dir=${ctx.userData}`],
     cwd: REPO_ROOT,
-    env: ctx.env,
+    env,
     timeout: 60_000,
   });
   const output = [];
@@ -178,6 +183,7 @@ export async function launchApp(ctx, { label } = {}) {
     tracingStarted: false,
     backgroundThrottlingDisabled: false,
   };
+  watchLaunch(launch);
   ctx.launches.push(launch);
 
   const context = electronApp.context();
@@ -193,6 +199,8 @@ export async function launchApp(ctx, { label } = {}) {
     if (app.isPackaged) throw new Error('app must not be packaged in the E2E harness');
   }, ctx.userData);
 
+  if (createProfile) await waitFor('first-start workspace creation', () =>
+    electronApp.evaluate(() => globalThis.__ahaE2eCreatedProfile));
   await electronApp.evaluate(installStubsScript());
 
   const page = await electronApp.firstWindow();
@@ -237,14 +245,17 @@ export async function launchApp(ctx, { label } = {}) {
   }
   launch.page = page;
 
-  // The quick start auto-opens only when this run created the Profile (onboarding autoShow, which
-  // follows onboarding.profileCreated() in main); the pre-initialized Profile must never open it.
-  await page.locator('.wl, .local-terminal-workspace').first().waitFor({ state: 'visible', timeout: 30_000 });
+  // Let the room consume the one-shot invitation before querying it from this test.
+  await page.locator('.room-shell').waitFor({timeout:30000});
+  if (createProfile) await page.locator('.room-onboarding').waitFor();
+  if(!roomShell) await page.getByRole('button',{name:'开发工作台'}).click();
+  if(!roomShell) await page.locator('.wl, .local-terminal-workspace').first().waitFor({ state: 'visible', timeout: 30_000 });
   const onboarding = await page.evaluate(() => window.vibeMeet.onboarding.get().catch(() => null));
   assert.ok(
     !onboarding || onboarding.autoShow !== true,
-    `onboarding autoShow must be false for a pre-initialized Profile: ${JSON.stringify(onboarding)}`,
+    `onboarding invitation must already be consumed: ${JSON.stringify(onboarding)}`,
   );
+  if (!createProfile) assert.equal(await page.locator('.room-onboarding').count(), 0);
   assert.equal(
     await page.locator('.workspace-overlay.is-quick-start').count(),
     0,
@@ -381,16 +392,17 @@ export async function saveArtifacts(ctx) {
   mkdirSync(ctx.artifacts, { recursive: true });
   const several = ctx.launches.length > 1;
   for (const [index, launch] of ctx.launches.entries()) {
+    writeFileSync(join(ctx.artifacts,`lifecycle-${index}.json`), JSON.stringify(launch.lifecycle,null,2));
     const traceName = several ? `trace-${index}.zip` : 'trace.zip';
     if (launch.tracePath && existsSync(launch.tracePath)) {
       // Tracing was stopped into the root before the app quit (quitApp).
       cpSync(launch.tracePath, join(ctx.artifacts, traceName));
-    } else if (launch.tracingStarted) {
+    } else if (launch.tracingStarted && connected(launch)) {
       // The launch is still alive (failure mid-test): stop its tracing directly.
       await launch.electronApp.context().tracing.stop({ path: join(ctx.artifacts, traceName) }).catch(() => {});
       launch.tracingStarted = false;
     }
-    if (launch.page) {
+    if (launch.page && connected(launch)) {
       const shotName = several ? `screenshot-${index}.png` : 'screenshot.png';
       await launch.page.screenshot({ path: join(ctx.artifacts, shotName) }).catch(() => {});
     }
@@ -450,8 +462,9 @@ export function spec(specName, testName, fn) {
       }
     }
     if (failure) {
+      for(const launch of ctx.launches) launch.lifecycle.firstError??=failure.stack??String(failure);
       await saveArtifacts(ctx).catch(() => {});
-      await hygiene(ctx);
+      await hygiene(ctx).catch(error => t.diagnostic(String(error)));
       console.log(`[e2e-ui] ${specName} FAILED in ${Date.now() - started} ms: ${failure.message}`);
       throw failure;
     }

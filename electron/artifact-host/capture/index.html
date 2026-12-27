@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; media-src blob:"
+  />
+  <link rel="stylesheet" href="view.css" />
+  <body>
+    <header>
+      <strong>纯像素只读</strong>
+      <select id="fps" aria-label="帧率"><option value="2">省电 2 fps</option><option value="5" selected>标准 5 fps</option><option id="fluid" value="15">流畅 15 fps</option></select>
+      <select id="size" aria-label="分辨率上限"><option value="720">标准 1280×720</option><option value="1200" selected>高清 1600×1200</option></select>
+      <button id="freeze" disabled>定格当前帧</button><button id="reselect" hidden>重新选择来源</button>
+      <button id="start">授权并开始预览</button><button id="stop" disabled>停止</button
+      ><span id="status">仅画面 · 不录音 · 不控制</span>
+      <div id="windows" hidden>
+        <select aria-label="待授权单窗口" id="window-list"></select>
+        <button id="approve" disabled>仅授权选中窗口</button>
+      </div>
+    </header>
+    <main><img alt="" /><canvas hidden></canvas><img id="history" alt="已确认的历史选区" hidden /></main>
+    <footer hidden>
+      <div class="warning">定格为暂停瞬间画面，若期间曾旋转或改动设备界面，请先恢复实时再重新定格</div>
+      <label><input type="checkbox" id="safe" />已核对画面内容，确认选区不含密码、凭据或个人隐私（无自动 OCR 脱敏）</label
+      ><button id="confirm" disabled>保存选区</button><button id="cancel">取消</button>
+    </footer>
+    <script src="view.js"></script>
+  </body>
+</html>

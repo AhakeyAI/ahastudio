@@ -24,6 +24,7 @@ import { buildTaskAgentPreamble, buildWorkstreamOrchestratorInstructions } from 
 import { buildWorkstreamSwarmInstructions } from '../dist-electron/workstream/workstream-swarm-instructions.js'
 import { WorkstreamService } from '../dist-electron/workstream/workstream-service.js'
 import { memoryProfile } from './helpers/memory-profile.mjs'
+import { makeRepo } from './helpers/workstream-harness.mjs'
 import { runtimeMesh, runtimeStore } from './helpers/sqlite-runtime.mjs'
 
 const PROJECT = '11111111-1111-4111-8111-111111111111'
@@ -492,7 +493,9 @@ test('WorkstreamAgentRunner and SwarmService enforce role canWrite, support task
   const root = mkdtempSync(join(tmpdir(), 'aha-sub-mem-int-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const { store, mesh } = await runtimeMesh(t, root)
-  const ws = store.createWorkstream({ title: 'SubMem', orchestratorCwd: root, repos: [{ label: 'repo', rootPath: root, defaultBranch: 'main' }] })
+  // Spawn rechecks real capabilities. Keep the Git worktree fixture independent of the host checkout.
+  const repo = makeRepo(root)
+  const ws = store.createWorkstream({ title: 'SubMem', orchestratorCwd: repo, repos: [{ label: 'repo', rootPath: repo, defaultBranch: 'main' }] })
 
   // Track brainPrompt calls from both Workstream task-agent and Swarm member.
   const seen = []
@@ -598,7 +601,7 @@ test('WorkstreamAgentRunner and SwarmService enforce role canWrite, support task
     createWorktree: async () => ({ cwd: root, worktreePath: root, branch: 'sw/x', baseCommit: null, ownsBranch: false }),
   })
   t.after(() => swarmService.dispose())
-  const swSession = await swarmService.createSwarm({ title: 'SwMem', objective: 'Check', repoPath: process.cwd(), targetBranch: 'main', mode: 'swarm' })
+  const swSession = await swarmService.createSwarm({ title: 'SwMem', objective: 'Check', repoPath: repo, targetBranch: 'main', mode: 'swarm' })
   const swCoord = { swarmId: swSession.id, role: 'coordinator', name: 'coordinator' }
   const member = await swarmService.addMember(swCoord, { name: 'auditor', cli: 'codex', brief: 'inspect code', readOnly: true, workspace: 'inherit' })
   for (let i = 0; i < 60 && swPrompts.length < 1; i++) await new Promise(r => setTimeout(r, 20))

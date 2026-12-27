@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
-import { waitForProcessExit } from './agent-session-driver.js';
+import { ROOM_INPUT_REQUIRED, waitForProcessExit } from './agent-session-driver.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
 import {
   readTimelinePage, type TimelineHistoryPort, type TimelineJournal, type TimelineJournalFailure, type TimelineSessionRecord, type TimelineSessionRow,
@@ -16,7 +16,7 @@ import {
 import type { CodexModelOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
-  AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
+  AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver, RoomRootBinding,
   AgentSessionEvents, AgentSessionGoal, AgentSessionPolicy, AgentTurnAttachment, SessionContextUsage, TurnDelivery,
 } from './agent-session-driver.js';
 import { contextUsageFromSample } from './context-watermark.js';
@@ -128,7 +128,9 @@ export interface SessionHandoff {
   at: number;
 }
 
+type ArtifactGuard={instanceId:string;token:string};
 export interface QueuedMessage {
+  artifactGuard?:ArtifactGuard;
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -144,7 +146,13 @@ export interface QueuedMessage {
   hostComposed?: boolean;
 }
 
+export type DirectSnapshotDisposition = 'discard' | 'protect' | 'activate';
+
 type MessageInput = {
+  artifactGuard?:ArtifactGuard;
+  dispatchAllowed?: () => boolean;
+  expectedSnapshotId?: string;
+  validateBeforeDispatch?: () => Promise<boolean>;
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
   /** The 5-choice permission; wins over `policy`. */
   permission?: AgentPermissionState;
@@ -170,6 +178,13 @@ interface PendingRequest {
 }
 
 interface Session {
+  writerSettlement?: Promise<void>;
+  writerFailure?: Error;
+  roomSnapshot?: (key:string,version:string)=>void;
+  roomDemo?: boolean;
+  roomRoot?: RoomRootBinding;
+  roomQuestionTurn?: string;
+  roomPolicy?:'workspace-write'|'read-only';
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
   /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
@@ -177,6 +192,9 @@ interface Session {
   toolReloading?: boolean;
   info: AgentSessionInfo;
   driver: AgentSessionDriver | null;
+  retiringDriver?: AgentSessionDriver;
+  roomClose?: Promise<void>;
+  stopRequested?: boolean;
   timeline: WorkerTimeline;
   turns: number;
   requests: Map<string, PendingRequest>;
@@ -224,10 +242,15 @@ interface Session {
 }
 
 export interface AgentSessionManagerDependencies {
+  prepareCrop?:(guard:ArtifactGuard,cwd:string)=>Promise<{path:string;cleanup:()=>Promise<void>}|undefined>;
+  validateArtifact?:(guard:ArtifactGuard)=>Promise<boolean>;
+  /** A direct writable folder turn acquires the shared directory lease and a pre-turn snapshot. */
+  beginDirectFolderTurn?: (input: { sessionId: string; cwd: string; turnKey: string; expectedSnapshotId?:string; readOnly: boolean }) => Promise<{ finish: (mode: DirectSnapshotDisposition) => Promise<void|string> } | null>;
   brainPrompt?: BrainPromptLoader;
   launch: (
     sessionId: string, cwd: string, events: AgentSessionEvents,
     options: {
+      roomPolicy?: Session['roomPolicy'];
       policy: AgentSessionPolicy; provider: AgentProvider; resumeSessionId?: string;
       /** The session's 5-choice permission; a person's own conversation always runs in `direct` scope. */
       permission?: AgentPermissionState;
@@ -357,6 +380,39 @@ function mergedLines(field: 'restored' | 'keptOut', previous: WorkerTimelineMemo
 }
 
 export class AgentSessionManager {
+  private readonly cropCleanups = new Map<string, () => Promise<void>>();
+  private async releaseCrop(key: string) {
+    const remove = this.cropCleanups.get(key);
+    this.cropCleanups.delete(key);
+    await remove?.();
+  }
+  private readonly waitingForWriterExit=new WeakSet<Set<string>>();
+  fenceWriterUntilExit(id:string) {
+    const driver=this.sessions.get(id)?.driver;
+    const pending=driver && this.directExitTurns.get(driver);
+    if(pending) this.waitingForWriterExit.add(pending);
+  }
+  private readonly directExitTurns = new WeakMap<AgentSessionDriver, Set<string>>();
+  private readonly directFolderTurns = new Map<string, {
+    finish: (mode: DirectSnapshotDisposition) => Promise<void>;
+    pending: Set<string>;
+    mode: DirectSnapshotDisposition;
+  }>();
+
+  private async finishDirectFolderTurn(turnKey: string, exited=false): Promise<void> {
+    const turn = this.directFolderTurns.get(turnKey);
+    if (!turn) return;
+    // A cancellation receipt may precede the OS exit. Only the driver's
+    // exitConfirmed callback may settle an already dispatched fenced writer.
+    const fenced = this.waitingForWriterExit.has(turn.pending);
+    if (!exited && (fenced || turn.mode !== 'discard')) return;
+    this.directFolderTurns.delete(turnKey);
+    turn.pending.delete(turnKey);
+    // An exit can race the driver's response. Retain recovery data without
+    // advancing the baseline until the turn is known to have run.
+    // Exit proves exclusion, not success. A late acceptance cannot commit a timed-out writer.
+    await turn.finish(fenced ? 'protect' : turn.mode);
+  }
   private readonly sessions = new Map<string, Session>();
   private readonly openingTerminal = new Set<string>();
   private readonly providerModels = new Map<AgentProvider, CodexModelOption[]>();
@@ -388,8 +444,16 @@ export class AgentSessionManager {
     return () => this.sessionListeners.delete(listener);
   }
 
+  isRoomSession(id:string){return !!this.sessions.get(id)?.roomPolicy}
+  roomNeedsInput(id: string) {
+    return Boolean(this.sessions.get(id)?.roomQuestionTurn);
+  }
+  roomReady(id:string){
+    const session=this.sessions.get(id);
+    return !!session?.roomPolicy&&!session.retiringDriver&&!session.roomClose&&session.info.status==='idle'&&!!session.driver?.alive&&!this.sessionBusy(id);
+  }
   list(): AgentSessionInfo[] {
-    return [...this.sessions.values()].map((session) => structuredClone(session.info));
+    return [...this.sessions.values()].filter(session=>!session.roomPolicy).map((session) => structuredClone(session.info));
   }
 
   /** What is loaded now; `timeline()` also reads the newest page of durable history first. */
@@ -448,11 +512,24 @@ export class AgentSessionManager {
   }
 
   async create(input: {
+    roomThread?:string;
+    roomSnapshot?: (key:string,version:string)=>void;
+    roomDemo?: boolean;
+    roomRoot?: RoomRootBinding;
+    roomPolicy?:'workspace-write'|'read-only';
     cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
     const provider = normalizeDriverId(input.provider);
     const capabilities = driverCapabilities(provider);
+    const invalidDemo = input.roomDemo && (provider !== 'codex' || input.roomPolicy !== 'read-only');
+    if (invalidDemo || (input.roomPolicy && (
+      (input.provider !== undefined && input.provider !== provider) || !capabilities.supportsReadOnly ||
+      input.roomPolicy !== input.policy || input.permission || (provider === 'opencode' && input.policy !== 'read-only') ||
+      (input.roomPolicy === 'read-only' && input.network)
+    ))) {
+      throw Error('讨论室驱动或权限不匹配');
+    }
     if (input.sessionRole === 'orchestrator' && (!input.workstreamId || !capabilities.orchestration || !this.workstreamsOn())) {
       throw new Error('当前会话驱动不能作为 Workstream Orchestrator');
     }
@@ -467,7 +544,14 @@ export class AgentSessionManager {
     };
     if (this.disposing) throw new Error('应用正在退出');
     this.refuseWithoutStorage();
-    const session = this.track(info);
+    const session = this.track(info, undefined, undefined, input.roomPolicy);
+    if(input.roomPolicy&&input.roomThread){
+      info.providerSessionId=input.roomThread;
+      session.hasTurns=true;
+    }
+    session.roomDemo=input.roomDemo;
+    session.roomRoot = input.roomRoot;
+    session.roomSnapshot=input.roomSnapshot;
     session.brainPending = 'first';
     this.sessionsChanged();
     if (this.journal) {
@@ -482,7 +566,7 @@ export class AgentSessionManager {
       }
       if (this.disposing) return structuredClone(info);
     }
-    await this.connect(session);
+    await this.connect(session,!!(input.roomPolicy&&input.roomThread));
     return structuredClone(info);
   }
 
@@ -526,11 +610,17 @@ export class AgentSessionManager {
     const text = input.text.trim();
     const submittedAt = input.submittedAt ?? this.now();
     if (!session) return { status: 'not_accepted', reason: 'Session not found' };
+    if (session.writerFailure) return {status:'not_accepted', reason:session.writerFailure.message};
+    if (session.writerSettlement) return { status: 'not_accepted', reason: '旧写进程仍在退出，请稍后重试' };
     const unsaved = this.storageRefusal();
     if (unsaved) return { status: 'not_accepted', reason: unsaved };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
+    if(session.roomPolicy && (input.permission || (input.policy && input.policy !== session.roomPolicy) ||
+       (input.network !== undefined && input.network !== info.network))) {
+      return {status:'not_accepted',reason:'讨论室权限不允许修改'};
+    }
     const compact = !input.attachments?.length && /^\/compact\s*$/iu.test(text);
     if (compact && (input.freshContext || !session.hasTurns)) {
       return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
@@ -660,6 +750,7 @@ export class AgentSessionManager {
    */
   async enqueue(id: string, input: MessageInput): Promise<{ ok: true; queued: boolean } | { ok: false; error: string }> {
     if (this.disposing) return { ok: false, error: '应用正在退出' };
+    if(input.artifactGuard&&!(await this.deps.validateArtifact?.(input.artifactGuard).catch(()=>false)))return {ok:false,error:'终端选区已过期，请重新选择'};
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
     if (session.toolReloading) return { ok: false, error: '正在重读工具配置，请稍后发送；消息尚未加入队列' };
@@ -677,6 +768,7 @@ export class AgentSessionManager {
     if (info.status === 'closed') return { ok: false, error: '会话已结束' };
     if (info.queued.length >= MAX_QUEUED_MESSAGES) return { ok: false, error: `最多排队 ${MAX_QUEUED_MESSAGES} 条消息` };
     info.queued.push({
+      ...(input.artifactGuard?{artifactGuard:input.artifactGuard}:{}),
       id: `q_${randomUUID().replace(/-/g, '').slice(0, 12)}`, text, attachments: [...(input.attachments ?? [])],
       ...(input.model === undefined ? {} : { model: input.model }),
       ...(input.effort === undefined ? {} : { effort: input.effort }),
@@ -845,7 +937,7 @@ export class AgentSessionManager {
   /** Sends the next queued message if the session can take a turn; true when one went out. */
   private drainQueue(session: Session): boolean {
     const { info } = session;
-    if (info.queuePaused || !info.queued.length || this.disposing) return false;
+    if (session.writerSettlement || info.queuePaused || !info.queued.length || this.disposing) return false;
     const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!ready && !this.resumable(session)) return false;
     const unsaved = this.storageRefusal();
@@ -874,6 +966,10 @@ export class AgentSessionManager {
   private async startTurn(
     session: Session, text: string,
     input: {
+      artifactGuard?: ArtifactGuard;
+      dispatchAllowed?: () => boolean;
+      expectedSnapshotId?: string;
+      validateBeforeDispatch?: () => Promise<boolean>;
       model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; permission?: AgentPermissionState; network?: boolean;
       freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
     },
@@ -911,10 +1007,10 @@ export class AgentSessionManager {
     const exposure: BrainDelivery = {};
     let memory = '';
     let loadedBrain = false;
-    const brainPrompt = budget ? this.deps.brainPrompt : undefined;
+    const brainPrompt = budget && !session.roomDemo ? this.deps.brainPrompt : undefined;
     // The last turn's memory turn end may still be writing the file this turn hears from and starts at (Orca's
     // createBotTurnEndWait): wait for it, but never past the bound.
-    const ending = this.deps.brainPrompt ? session.turnEnding : undefined;
+    const ending = session.turnEnding;
     if ((budget && brainPrompt) || ending) {
       // Reserve the turn before the first await so permission changes abort cleanly before dispatch.
       const controller = new AbortController();
@@ -969,7 +1065,7 @@ export class AgentSessionManager {
     if (distill) memory += BRAIN_DISTILL_NOTE;
     const preamble = prefix ? `${prefix}${memory}\n\n` : memory;
     const providerPrompt = rollover ? text + memory : preamble + text;
-    const attachments = input.attachments ?? [];
+    const attachments = [...(input.attachments ?? [])];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
     const nextPermission = input.permission ?? (input.policy ? sessionPermission(info.provider, { policy: input.policy }).permission : null);
@@ -998,12 +1094,70 @@ export class AgentSessionManager {
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
     this.sessionsChanged();
-    const refusal = info.workstreamId && this.deps.flushOrchestration
+    let refusal = info.workstreamId && this.deps.flushOrchestration
       ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
+    if (!refusal && info.sessionRole !== 'orchestrator' && !info.swarmId && this.deps.beginDirectFolderTurn) {
+      try {
+        const turn = await this.deps.beginDirectFolderTurn({ sessionId: info.id, cwd: info.cwd, turnKey, expectedSnapshotId:input.expectedSnapshotId, readOnly: info.permission.readOnly });
+        if (turn) {
+          let pending = this.directExitTurns.get(driver);
+          if (!pending) {
+            const keys = new Set<string>();
+            this.directExitTurns.set(driver, keys);
+            pending = keys;
+            void driver.exitConfirmed?.then(() => Promise.all([...keys].map(key => this.finishDirectFolderTurn(key,true))))
+              .catch(() => console.warn('[agent-session] folder exit snapshot failed'));
+          }
+          pending.add(turnKey);
+          let settle!: () => void;
+          const settlement = new Promise<void>(resolve => { settle = resolve; });
+          session.writerSettlement = settlement;
+          this.directFolderTurns.set(turnKey, { pending, mode: 'discard', finish: async mode => {
+            try {
+              const version=await turn.finish(mode);
+              if (mode==='activate' && version) session.roomSnapshot?.(turnKey,version);
+            } catch (cause) {
+              session.writerFailure = new Error('写后快照保存失败，回合结果未知，请核查项目文件后再继续', { cause });
+              info.error = session.writerFailure.message;
+              info.queuePaused = true;
+              this.sessionsChanged();
+              throw session.writerFailure;
+            } finally {
+              if (session.writerSettlement === settlement) session.writerSettlement = undefined;
+              settle();
+              if (!session.writerFailure && !session.roomPolicy && !this.disposing) this.drainQueue(session);
+            }
+          } });
+        }
+      } catch (error) { refusal = { status: 'not_accepted', reason: error instanceof Error ? error.message : String(error) }; }
+    }
+    if(!refusal && input.validateBeforeDispatch && !(await Promise.resolve().then(input.validateBeforeDispatch).catch(()=>false)))
+      refusal={status:'not_accepted',reason:'工作区或权限已变化，未派发'};
+    if(!refusal&&input.artifactGuard&&!(await this.deps.validateArtifact?.(input.artifactGuard).catch(()=>false)))refusal={status:'not_accepted',reason:'终端选区已过期，未派发，请重新圈选'};
+    if(!refusal&&input.dispatchAllowed&&!input.dispatchAllowed())refusal={status:'not_accepted',reason:'讨论权限已变化，未派发'};
     if (this.sessions.get(info.id) !== session || session.driver !== driver || timeline.activeTurn?.dispatchId !== turnKey) {
+      await this.finishDirectFolderTurn(turnKey);
       return { status: 'not_accepted', reason: '会话已停止' };
     }
+    let crop: {path:string;cleanup:()=>Promise<void>}|undefined;
+    if(!refusal && input.artifactGuard && this.deps.prepareCrop){
+      try {
+        crop=await this.deps.prepareCrop(input.artifactGuard,info.cwd);
+        if(crop){
+          if (!driver.exitConfirmed || !await this.deps.validateArtifact?.(input.artifactGuard) || session.driver!==driver || !driver.alive)
+            throw Error();
+          attachments.push({type:'localImage',path:crop.path});
+          this.cropCleanups.set(turnKey, crop.cleanup);
+          void driver.exitConfirmed.then(() => this.releaseCrop(turnKey)).catch(() => {});
+        }
+      } catch {
+        await crop?.cleanup();
+        refusal={status:'not_accepted',reason:'裁片无效或来源已变化'};
+      }
+    }
     const settle = refusal ? undefined : exposure.begin?.();
+    const lease = this.directFolderTurns.get(turnKey);
+    if (lease && !refusal) lease.mode = 'protect';
     const delivery: TurnDelivery = refusal ?? await startTurnClassified(driver, {
       turnKey, prompt: providerPrompt, ...(attachments.length ? { attachments } : {}),
       effort: input.effort === undefined ? info.effort : input.effort,
@@ -1011,6 +1165,12 @@ export class AgentSessionManager {
       ...(needsPermissionSync ? { policy: info.policy, permission: info.permission, executionScope: 'direct' as const } : {}),
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
+    // Only a successful terminal result can request activation. Acceptance is not a result.
+    if (delivery.status === 'not_accepted') {
+      await this.releaseCrop(turnKey);
+      if (lease) lease.mode = 'discard';
+      await this.finishDirectFolderTurn(turnKey);
+    }
     settle?.(delivery.status !== 'not_accepted');
     if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
@@ -1285,6 +1445,10 @@ export class AgentSessionManager {
    * Whether the session is busy with the person right now (a turn, a pending request, messages the
    * person queued), so system wakes must wait for `onSessionIdle`. A suspended session is not busy.
    */
+  pendingWriter(id: string) {
+    return this.sessions.get(id)?.writerSettlement;
+  }
+
   sessionBusy(id: string): boolean {
     const session = this.sessions.get(id);
     if (!session) return false;
@@ -1753,20 +1917,38 @@ export class AgentSessionManager {
   async close(id: string, options: { requireExit?: boolean } = {}): Promise<void> {
     const session = this.sessions.get(id);
     if (!session) return;
+    if (session.roomPolicy) {
+      if(session.roomClose)return session.roomClose;
+      const attempt=this.closeSession(id,session,{ requireExit: true });
+      session.roomClose=attempt;
+      try{await attempt}finally{if(session.roomClose===attempt)session.roomClose=undefined}
+      return;
+    }
+    return this.closeSession(id,session,options);
+  }
+
+  private async closeSession(id:string,session:Session,options:{requireExit?:boolean}) {
     if (this.openingTerminal.has(id) || (options.requireExit && session.info.handoff)) throw new Error('终端仍持有会话');
     session.generation++;
     session.preparingBrain?.abort();
-    const driver = session.driver;
-    await driver?.close(true);
+    const driver = session.retiringDriver ?? session.driver;
+    if(session.roomPolicy && options.requireExit && driver)session.retiringDriver=driver;
+    if(!session.stopRequested){
+      await driver?.close(true);
+      if(session.retiringDriver)session.stopRequested=true;
+    }
     if (options.requireExit && driver && (!await waitForProcessExit(driver) || (session.driver && session.driver !== driver))) {
       throw new Error('Orchestrator 进程尚未确认退出');
     }
+    if (options.requireExit) await session.writerSettlement;
+    const failure = session.writerFailure;
     this.sessions.delete(id);
     if (this.journal) {
       session.timeline.flushHistory();
       this.recordSession(session, this.now());
     }
     this.sessionsChanged();
+    if (options.requireExit && failure) throw failure;
   }
 
   /** Stops every session's process but keeps them, so they can be resumed after a restart. */
@@ -1785,8 +1967,10 @@ export class AgentSessionManager {
     }
   }
 
-  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot, stored?: TimelineSessionRow): Session {
+  private track(info: AgentSessionInfo, initial?: WorkerTimelineSnapshot, stored?: TimelineSessionRow, roomPolicy?: Session['roomPolicy']): Session {
+    // Room history has its own redacted store. Never restore a room worker as a standalone session.
     const session: Session = {
+      roomPolicy,
       info, driver: null, requests: new Map(), generation: 0, launchedPolicy: null, unsyncedName: null, regularTurns: 0,
       turns: stored?.turnCount ?? initial?.turns.length ?? 0,
       // A turn that never reached the provider ends failed with no turn id and no output.
@@ -1801,7 +1985,7 @@ export class AgentSessionManager {
       redact: (text) => session.driver?.redactText(text) ?? text,
       now: this.now,
       initial,
-      ...(this.journal ? { history: this.journal.sink(info.id) } : {}),
+      ...(this.journal && !roomPolicy ? { history: this.journal.sink(info.id) } : {}),
       ...(stored ? { generationBase: stored.lastGeneration, olderHistory: stored.turnCount > 0 } : {}),
       onPatch: (change) => {
         for (const listener of this.timelineListeners) listener(change);
@@ -1959,8 +2143,8 @@ export class AgentSessionManager {
       }
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
-      const lobby = !workstreamId && !swarmId && this.lobbyFor(info);
-      const brainMcp = !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
+      const lobby = !session.roomPolicy && !workstreamId && !swarmId && this.lobbyFor(info);
+      const brainMcp = !session.roomPolicy && !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
       const guidance = workstreamId ? this.deps.subAgentModelGuidance?.(workstreamId) ?? null : null;
       let developerInstructions: string | undefined;
       if (workstreamId) developerInstructions = this.deps.workstreamInstructions!(info.id, workstreamId);
@@ -1969,7 +2153,12 @@ export class AgentSessionManager {
       else if (brainMcp) developerInstructions = this.deps.brainInstructions?.(info.id);
       const events = this.eventsFor(session, generation);
       session.events = events;
+      if (session.roomPolicy === 'workspace-write' && (info.provider === 'claude' || info.provider === 'pi') &&
+          (session.roomRoot?.path !== info.cwd || !session.roomRoot.valid())) {
+        throw Error('项目目录已失效，请重新绑定项目目录');
+      }
       const driver = this.deps.launch(info.id, info.cwd, events, {
+        ...(session.roomPolicy ? {roomPolicy:session.roomPolicy} : {}),
         policy: info.policy, permission: { ...info.permission }, executionScope: 'direct', provider: info.provider,
         ...(developerInstructions ? { developerInstructions } : {}),
         ...(workstreamId ? { workstreamId } : {}),
@@ -1988,6 +2177,7 @@ export class AgentSessionManager {
       const openedId = await driver.open({
         cwd: info.cwd, model, policy: info.policy, permission: { ...info.permission }, executionScope: 'direct',
         network: info.network,
+        ...(session.roomPolicy?{roomPolicy:session.roomPolicy,roomDemo:session.roomDemo,roomRoot:session.roomRoot}:{}),
         ...(rejoin || effort ? { effort } : {}),
         ...(rejoin ? { restoreSavedEffort: !explicitEffort && !chosen?.effort } : {}),
         ...(developerInstructions ? { developerInstructions } : {}),
@@ -2093,7 +2283,20 @@ export class AgentSessionManager {
   private eventsFor(session: Session, generation: number): AgentSessionEvents {
     const { info, timeline } = session;
     const current = () => session.generation === generation;
+    const onRoomQuestion = (key: string) => {
+      if (!current() || !session.roomPolicy || session.roomQuestionTurn || timeline.activeTurn?.dispatchId !== key) return;
+      session.roomQuestionTurn = key;
+      info.error = ROOM_INPUT_REQUIRED;
+      this.fenceWriterUntilExit(info.id);
+      // Let the protocol send its cancellation first. The normal close path
+      // owns exit confirmation and the protected snapshot, even on timeout.
+      const driver = session.driver;
+      setImmediate(() => {
+        if (current() && driver && session.driver === driver) void driver.close(true).catch(() => {});
+      });
+    };
     return {
+      onRoomQuestion,
       onTurnStarted: () => {},
       onTimeline: (turnKey, event) => {
         if (current() && timeline.activeTurn?.dispatchId === turnKey) timeline.apply(event);
@@ -2128,8 +2331,12 @@ export class AgentSessionManager {
         session.autoReviewEvent = event;
         this.notifySessions();
       },
-      onTurnCompleted: (_turnKey, result) => {
+      onTurnCompleted: (turnKey, result) => {
+        void this.releaseCrop(turnKey).catch(() => {});
         if (!current()) return;
+        if (session.roomQuestionTurn === turnKey) {
+          result = { ...result, stopReason: 'failed', error: ROOM_INPUT_REQUIRED };
+        }
         this.deps.onGitRefresh?.(info.cwd);
         this.cancelRequests(session, 'Turn ended');
         if (session.driver?.sessionId && session.driver.sessionId !== info.providerSessionId) {
@@ -2165,8 +2372,17 @@ export class AgentSessionManager {
         }
         if (turnStatus !== 'completed' && info.queued.length) info.queuePaused = true;
         if (ended) {
+          const hadFolderTurn = this.directFolderTurns.has(turnKey);
+          const lease = this.directFolderTurns.get(turnKey);
+          const folderEnding = lease ? session.writerSettlement : null;
+          if (lease) {
+            lease.mode = turnStatus === 'completed' ? 'activate' : 'protect';
+            // The OS exit listener owns settlement. Closing starts here, independently of room polling.
+            void session.driver?.close().catch(() => { this.waitingForWriterExit.add(lease.pending); });
+          }
           try {
-            const ending = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            const memoryEnding = this.deps.onTurnEnded?.(info.id, { key: ended.key, origin: ended.origin === 'system' ? 'system' : 'person', prompt: ended.prompt, items: ended.items });
+            const ending = hadFolderTurn ? Promise.all([memoryEnding, folderEnding]) : memoryEnding;
             if (ending && typeof ending.then === 'function') {
               session.turnEnding = ending;
               const clear = () => { if (session.turnEnding === ending) session.turnEnding = undefined; };
@@ -2174,6 +2390,7 @@ export class AgentSessionManager {
             }
           } catch (error) {
             console.warn('[agent-session] turn end hook failed:', error);
+            void folderEnding?.catch(failure => console.warn('[agent-session] folder snapshot failed:', failure));
           }
         }
         this.sessionsChanged();
@@ -2181,6 +2398,10 @@ export class AgentSessionManager {
       },
       onRequest: (turnKey, request) => {
         if (!current() || request.signal.aborted) return Promise.resolve(DECLINE);
+        if (session.roomPolicy && request.kind === 'question') {
+          onRoomQuestion(turnKey);
+          return Promise.resolve(DECLINE);
+        }
         const requestId = `req_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
         return new Promise<AgentRuntimeResponse>((resolve) => {
           const onAbort = () => {
@@ -2205,12 +2426,13 @@ export class AgentSessionManager {
       },
       onExit: (reason) => {
         if (!current()) return;
+        if (session.roomQuestionTurn) reason = ROOM_INPUT_REQUIRED;
         this.cancelRequests(session, reason);
         const expected = Boolean(session.driver?.closing) && !info.error;
         timeline.endActiveTurn(expected ? 'interrupted' : 'failed', reason);
         timeline.setMeta({ alive: false });
         if (info.status !== 'failed') {
-          const stopped = expected ? 'closed' : 'failed';
+          const stopped = expected ? (session.writerSettlement && info.providerSessionId ? 'suspended' : 'closed') : 'failed';
           info.status = this.disposing && info.providerSessionId ? 'suspended' : stopped;
           if (info.status === 'failed') info.error ??= reason;
         }
@@ -2323,7 +2545,7 @@ export class AgentSessionManager {
   }
 
   private recordSession(session: Session, closedAt?: number): void {
-    if (!this.journal || (session.switching && !closedAt)) return;
+    if (!this.journal || session.roomPolicy || (session.switching && !closedAt)) return;
     const { record, key } = this.sessionRow(session, closedAt);
     if (key === session.recorded) return;
     session.recorded = key;
@@ -2332,7 +2554,7 @@ export class AgentSessionManager {
 
   private claimAttachments(sessionId: string, turnKey: string, attachments: readonly AgentTurnAttachment[]): void {
     const keyOf = this.deps.history?.attachmentKey;
-    if (!this.journal || !keyOf) return;
+    if (!this.journal || !keyOf || this.isRoomSession(sessionId)) return;
     for (const attachment of attachments) {
       if (attachment.type === 'skill') continue;
       const path = keyOf(attachment.path);

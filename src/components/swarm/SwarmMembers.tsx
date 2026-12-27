@@ -65,12 +65,18 @@ const ROLE_LABELS: Record<WorkstreamAgentView['role'], string> = {
 
 function workspaceSummary(member: SwarmMemberView): string {
   if (member.readOnly) return `只读 · ${folder(member.cwd)}`;
+  if (member.workspaceMode === 'shared-folder') return sharedLabel(member);
   return member.branch ? `worktree · ${member.branch}` : `worktree · ${folder(member.worktreePath)}`;
+}
+
+function sharedLabel(agent: { queuedFor?: string; writeLockHolder?: string }) {
+  return agent.queuedFor === 'write-lock' ? '排队等待写锁' + (agent.writeLockHolder ? ' · ' + agent.writeLockHolder : '') : '共享目录 · 单写者保护';
 }
 
 function agentWorkspaceSummary(agent: WorkstreamAgentView): string {
   if (agent.role === 'orchestrator') return `主对话 · ${folder(agent.cwd)}`;
   if (agent.readOnly) return `只读 · ${folder(agent.cwd)}`;
+  if (agent.workspaceMode === 'shared-folder') return sharedLabel(agent);
   return agent.branch ? `worktree · ${agent.branch}` : agent.worktreePath ? `worktree · ${folder(agent.worktreePath)}` : folder(agent.cwd);
 }
 
@@ -287,6 +293,7 @@ function WorkstreamUnifiedMembers({
               {agent.taskId}
             </button>
           )}
+          {agent.workspaceMode === 'shared-folder' && <span className="ws-agent-flag" title={agentWorkspaceSummary(agent)}>{agentWorkspaceSummary(agent)}</span>}
           {agent.pausedByPerson && !archived && <span className="ws-agent-flag" title="你暂停了它，打开会话点「继续」">已暂停</span>}
           {agent.readOnly && <span className="ws-agent-flag">read-only</span>}
           {agent.pendingMessageCount > 0 && <span className="ws-agent-flag" title="等待送达的消息">{agent.pendingMessageCount} queued</span>}

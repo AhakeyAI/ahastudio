@@ -218,6 +218,28 @@ export class ToolChecksService {
     });
   }
 
+  /** Re-check an automatic local login before granting access to the read-only demo.
+   * Never reuse a previous finding during a probe or after a program change. */
+  async confirmAuth(id: LocalToolId): Promise<boolean> {
+    if (this.disposed || !this.tools.get(id).launch) return false;
+    const [first] = this.request([id], ['auth'], { force: true });
+    if (first.auth?.phase !== 'checking') return false;
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        off();
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), 20_000);
+      const off = this.onChange(() => {
+        const entry = this.sync(id);
+        if (entry.slots.auth.phase === 'checking') return;
+        const state = entry.auth?.finding?.state;
+        finish(entry.auth?.phase === 'done' && (state === 'signed-in' || state === 'other-auth'));
+      });
+    });
+  }
+
   /**
    * Schedules checks. Without `force`, a fresh answer or a run already under way is kept; with it,
    * a running check is stopped and its answer discarded. `manual` allows sign-in checks that only

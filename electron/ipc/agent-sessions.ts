@@ -51,6 +51,7 @@ const createSchema = z.object({
   network: z.boolean().optional(),
 }).strict().refine((input) => input.policy || input.permission, 'policy or permission is required');
 const sendSchema = z.object({
+  artifactGuard:z.object({instanceId:z.uuid(),token:z.uuid()}).strict().optional(),
   hostComposed: z.literal(true).optional(),
   id, text: z.string().max(512_000), policy: policy.optional(), permission: permission.optional(), model: optionalName, effort: optionalName,
   network: z.boolean().optional(), freshContext: z.boolean().optional(),
@@ -240,6 +241,8 @@ export function registerAgentSessionsIpc(
     authorizeError: 'Sender is not an authorized application window',
     handler: async (input) => {
       try {
+        const id=(input as {id?:string}|null)?.id;
+        if(id&&manager.isRoomSession?.(id))throw Error('请从讨论室操作此会话');
         if (channel === 'send' || channel === 'enqueue' || channel === 'steer') {
           const text = (input as { text?: string }).text;
           if (text) assertForwardableMessage(text);
@@ -470,6 +473,9 @@ export function registerAgentSessionsIpc(
   // Session timeline patches share the Worker timeline shape so one renderer model serves both.
   const patches = new WorkerTimelinePatchCoalescer((patch) => send('agent-sessions:timeline-patch', patch), 40);
   const offTimeline = manager.onTimelineChange((change) => {
+    // Room sessions have a separate public projection. Never enqueue the
+    // raw provider timeline (command lines, outputs, tool inputs) for IPC.
+    if (manager.isRoomSession?.(change.timeline.getHeader().workerHandle)) return;
     if (ctx.liveWindow()) patches.push(change);
   });
   const offSessions = manager.onSessionsChanged((sessions) => {

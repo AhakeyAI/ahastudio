@@ -100,12 +100,14 @@ export function CliAgentSettingsPanel({
   initialTab = 'tools',
   focusTool,
   onOpenQuickStart,
+  quickStartLabel = '快速开始',
 }: {
   initialTab?: CliAgentTab;
   /** Expands and scrolls to this CLI on the tools tab. */
   focusTool?: string;
   /** Only inside the main window, where the quick start lives. */
   onOpenQuickStart?: () => void;
+  quickStartLabel?: string;
 }) {
   const [tab, setTab] = useState<CliAgentTab>(initialTab);
   return (
@@ -116,7 +118,7 @@ export function CliAgentSettingsPanel({
           <p>管理本机编程 CLI、启动配置与更新检测、协作调度，以及状态上报集成。</p>
         </div>
         {onOpenQuickStart && (
-          <button type="button" className="settings-button" onClick={onOpenQuickStart}>快速开始</button>
+          <button type="button" className="settings-button" onClick={onOpenQuickStart}>{quickStartLabel}</button>
         )}
       </div>
       <Tabs value={tab} onValueChange={(value) => setTab(value as CliAgentTab)}>

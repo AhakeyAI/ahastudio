@@ -1,0 +1,17 @@
+.snap-panel { height: 100%; overflow: auto; padding: 12px; color: var(--ink-muted); font-size: 12px; overflow-wrap: anywhere; }
+.snap-panel h3 { margin: 18px 0 8px; color: var(--ink-primary); font-size: 12px; }
+.snap-panel article { border-left: 2px solid var(--border-subtle); padding: 6px 10px; margin-bottom: 6px; }
+.snap-panel article[data-active=true] { border-color: var(--accent); background: var(--bg-hover-subtle); }
+.snap-panel header, .snap-tools, .snap-file { display: flex; align-items: center; gap: 4px; }
+.snap-panel strong, .snap-file button:first-child, .snap-tools input { min-width: 0; flex: 1; color: var(--ink-primary); }
+.snap-panel small { display: block; margin: 4px 0; font-size: 11px; }
+.snap-panel button, .snap-tools input { padding: 5px 6px; background: transparent; border: 0; color: inherit; font: inherit; border-radius: 5px; }
+.snap-panel button { cursor: pointer; }
+.snap-panel button:disabled { opacity: .55; cursor: wait; }
+.snap-panel button:hover, .snap-tools input, .snap-panel .snap-save { color: var(--ink-primary); background: var(--bg-hover); }
+.snap-file button:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
+.snap-file [data-change=added] { color: var(--status-success-ink); }
+.snap-file [data-change=deleted], .snap-panel [role=alert] { color: var(--status-danger-ink); }
+.snap-confirm { position: sticky; top: 0; padding: 10px; background: var(--bg-surface); border: 1px solid var(--wrp-confirm-border); border-radius: 6px; color: var(--ink-primary); }
+.snap-confirm p { margin: 0 0 6px; }
+.snap-confirm button:last-child { background: var(--status-warning-soft); color: var(--status-warning-ink); }

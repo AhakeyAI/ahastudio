@@ -320,7 +320,10 @@ export class SwarmGitDelivery {
 
   /** Runs one managed Git tool for an authenticated Swarm caller. */
   async run(caller: SwarmCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-    this.requireSession(caller.swarmId);
+    const session = this.requireSession(caller.swarmId);
+    if (session.workspaceKind === 'folder') {
+      throw new OrchestrationError('git_capability_unavailable', '当前工作区未使用带提交的 Git，变更由 AhaStudio 版本快照自动保护。', { reason: 'git_capability_unavailable' });
+    }
     if (caller.role === 'coordinator' && this.owner(caller.swarmId)) {
       throw new OrchestrationError('operation_rejected', '这个 Swarm 属于 Workstream：整合、合并预览和清理由 Orchestrator 在 Workstream 上调用 GitMergePreview / GitMerge / GitCleanup。', { reason: 'permission_denied' });
     }

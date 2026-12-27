@@ -28,7 +28,7 @@ import { getAgentPermissions } from '../store.js';
 
 export { isUncOrDevicePath };
 
-const PTY_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+import { terminalIdPattern as PTY_ID_RE } from '../artifacts/adapters/terminal-program-adapter.js';
 export const shellPtyCreateSchema = z.object({
   cwd: z.string().min(1).max(1024).optional(),
   cols: z.number().int().min(1).max(500).optional(),
@@ -85,7 +85,14 @@ const persistedPaneMetaSchema = z.object({
 
 const persistedStageWindowSchema = z.object({
   id: z.string().regex(PTY_ID_RE),
-  type: z.enum(['activity', 'terminal', 'file', 'browser', 'agent-session']),
+  type: z.enum(['activity', 'terminal', 'file', 'browser', 'agent-session', 'artifact']),
+  artifact: z.strictObject({
+    artifactId: z.string().regex(/^[a-f0-9]{64}$/),
+    buildPreview: z.literal('当前构建预览（未纳入快照版本冻结）').optional(),
+    kind: z.enum(['room-centered','web-static', 'web-local-server','code-diff','markdown','image','office-word','office-ppt','office-pdf','office-excel','native-window','mobile-simulator','terminal-cli']),
+    entry: z.string().min(1).max(2048),
+    snapshotId: z.union([z.literal('working'), z.string().regex(/^[a-f0-9]{64}$/)]),
+  }).optional(),
   title: z.string().max(256),
   workerId: z.string().max(128).optional(),
   dispatchId: z.string().max(200).optional(),
@@ -99,7 +106,7 @@ const persistedStageWindowSchema = z.object({
   panes: z.record(z.string().regex(PTY_ID_RE), persistedPaneMetaSchema).optional(),
   archived: z.boolean().optional(),
   archivedAt: z.string().max(64).optional(),
-}).strict();
+}).strict().refine(w => w.type === 'artifact' ? !!w.artifact && !!w.cwd : !w.artifact);
 export const workspaceStateSetSchema = z.object({
   version: z.literal(1),
   windows: z.array(persistedStageWindowSchema).max(64),

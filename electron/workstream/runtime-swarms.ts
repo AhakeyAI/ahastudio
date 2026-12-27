@@ -16,7 +16,7 @@ interface RuntimeSwarmDeps {
 /** Fields of a `SwarmMember` that are the agent's own fields. */
 const AGENT_FIELDS = [
   'id', 'cliId', 'model', 'effort', 'readOnly', 'policyCap', 'workspaceMode', 'cwd', 'worktreePath', 'branch', 'ownsBranch',
-  'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastError', 'lastTurnText', 'turnCount',
+  'baseCommit', 'providerSessionId', 'lastOutcomeUnknown', 'lastBoundaryAudit', 'lastSnapshotId', 'lastError', 'lastTurnText', 'turnCount',
   'createdAt', 'updatedAt', 'gitBaseline', 'gitPendingAction', 'integrationId',
 ] as const;
 function clip(text: string, max = MAX_BOARD_SUMMARY): string {
@@ -44,10 +44,10 @@ function postFromEvent(event: WorkstreamBoardEvent): SwarmPost | null {
 }
 
 function encode(session: SwarmSession, workstreamId: string): SwarmInput {
-  const { id, mode, phase, title, objective, repoRootPath, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
+  const { id, mode, phase, title, objective, repoRootPath, workspaceKind, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
     coordinatorSeenSeq, plan, memberCeiling, gitDeliveryConfig, gitDeliveryGoal, gitIntegration, budget } = session;
   // SAFETY: the protocol's nested channel, ceiling and Git records are the worker's JSON columns.
-  return { id, workstreamId, mode, phase, title, objective, repoRootPath, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
+  return { id, workstreamId, mode, phase, title, objective, repoRootPath, workspaceKind, targetBranch, channels, peerWakeCounts, coordinatorSessionId,
     coordinatorSeenSeq, plan, memberCeiling, gitDeliveryConfig, gitDeliveryGoal, gitIntegration,
     budget: { ...budget, startedAt: Date.parse(budget.startedAt), warnedAt: budget.warnedAt ? Date.parse(budget.warnedAt) : null } } as unknown as SwarmInput;
 }
@@ -329,6 +329,7 @@ export class RuntimeSwarms extends SwarmStore {
       readOnly: member.readOnly,
       repoId,
       workspaceMode: member.workspaceMode,
+      lastSnapshotId: member.lastSnapshotId ?? null,
       cwd: member.cwd,
       worktreePath: member.worktreePath,
       branch: member.branch,

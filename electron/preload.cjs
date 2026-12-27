@@ -272,7 +272,63 @@ const api = {
     set: (state) => ipcRenderer.invoke('workspace-state:set', state),
   },
 
+  workspace: {
+    registerRoots: (opts) => ipcRenderer.invoke('workspace:register-roots', opts),
+    inspect: (opts) => ipcRenderer.invoke('workspace:inspect', opts) },
+  artifacts: {
+    diagnostics: opts=>ipcRenderer.invoke('artifacts:native-diagnostics',opts),
+    systemSettings: opts=>ipcRenderer.invoke('artifacts:open-system-settings',opts),
+    sources: opts => ipcRenderer.invoke('artifacts:sources', opts),
+    closeRooms: ()=>ipcRenderer.invoke('artifacts:close-rooms',{}),
+    roomDemo: opts=>ipcRenderer.invoke('artifacts:room-demo',opts),
+    roomBinding: opts=>ipcRenderer.invoke('artifacts:room-binding',opts),
+    roomArchive: opts=>ipcRenderer.invoke('artifacts:room-archive',opts),
+    roomRelocate: opts=>ipcRenderer.invoke('artifacts:room-relocate',opts),
+    roomCrop: opts=>ipcRenderer.invoke('artifacts:room-crop',opts),
+    roomAction: opts=>ipcRenderer.invoke('artifacts:room-action',opts),
+    roomSide: opts=>ipcRenderer.invoke('artifacts:room-side',opts),
+    onRoom: cb=>{
+      const listener=(_,event)=>cb(event);
+      ipcRenderer.on('artifact-room:state',listener);
+      return ()=>ipcRenderer.removeListener('artifact-room:state',listener);
+    },
+    centered: opts => ipcRenderer.invoke('artifacts:room-open-centered', opts),
+    room: opts => ipcRenderer.invoke('artifacts:room', opts),
+    terminalFrame: opts => ipcRenderer.invoke('artifacts:terminal-frame', opts),
+    listVersions: opts => ipcRenderer.invoke('artifacts:list-versions', opts),
+    captureCheckpoint: opts => ipcRenderer.invoke('artifacts:capture-checkpoint', opts),
+    readDocument: opts => ipcRenderer.invoke('artifacts:read-document', opts),
+    convertHighFidelity: opts => ipcRenderer.invoke('artifacts:convert-high-fidelity', opts),
+    buildSelectionPacket: opts => ipcRenderer.invoke('artifacts:build-selection-packet', opts),
+    detect: opts => ipcRenderer.invoke('artifacts:detect', opts),
+    open: opts => ipcRenderer.invoke('artifacts:open', opts),
+    dispose: opts => ipcRenderer.invoke('artifacts:dispose', opts),
+    switchSnapshot: opts => ipcRenderer.invoke('artifacts:switch-snapshot', opts),
+  },
+  artifactView: {
+    setBounds: opts => ipcRenderer.invoke('artifact-view:set-bounds', opts),
+    setStageRect: opts => ipcRenderer.invoke('artifact-view:set-stage-rect', opts),
+    setOverlayHidden: opts => ipcRenderer.invoke('artifact-view:set-overlay-hidden', opts),
+    command: opts => ipcRenderer.invoke('artifact-probe:command', opts),
+    onState: cb => {
+      const listener = (_, state) => cb(state);
+      ipcRenderer.on('artifact-probe:state', listener);
+      return () => ipcRenderer.removeListener('artifact-probe:state', listener);
+    },
+  },
+  snapshots: {
+    list: (opts) => ipcRenderer.invoke('snapshots:list', opts),
+    create: (opts) => ipcRenderer.invoke('snapshots:create', opts),
+    status: (opts) => ipcRenderer.invoke('snapshots:status', opts),
+    diff: (opts) => ipcRenderer.invoke('snapshots:diff', opts),
+    readFile: (opts) => ipcRenderer.invoke('snapshots:read-file', opts),
+    restore: (opts) => ipcRenderer.invoke('snapshots:restore', opts),
+    pin: (opts) => ipcRenderer.invoke('snapshots:pin', opts),
+    reclaimPreview: (opts) => ipcRenderer.invoke('snapshots:reclaim-preview', opts),
+    reclaimConfirm: (opts) => ipcRenderer.invoke('snapshots:reclaim-confirm', opts),
+  },
   git: {
+    init: (opts) => ipcRenderer.invoke('git:init', opts),
     onChanged: (cb) => {
       const listener = (_, change) => cb(change);
       ipcRenderer.on('git:changed', listener);

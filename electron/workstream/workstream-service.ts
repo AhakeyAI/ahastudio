@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { AgentTokenTable, type TokenScope } from '../agent-runtime/token-table.js';
 import { describeAdmissionBlock, type AgentAdmission } from '../agent-runtime/admission.js';
+import type { WorkspaceSnapshotManager } from '../snapshots/snapshot-manager.js';
 import { describeOverlap, type FileOverlapTracker } from '../agent-runtime/file-overlap.js';
 import { assertTaskUnblocked, BLOCKED_BY_FIELD, dependencyFieldPatch, openBlockers, PRIORITY_FIELD, taskBlockerIds, taskPriorityRank } from './workstream-task-deps.js';
 import { toolDefsFor } from '../agent-runtime/tool-defs.js';
@@ -143,6 +144,7 @@ export interface WorkstreamServiceDeps {
   dormancySweepMs?: number;
   /** Turn admission (running caps, usage-limit cool-downs) shared with the Swarm service. */
   admission?: AgentAdmission;
+  snapshotManager?: WorkspaceSnapshotManager;
   /** Changed-file bookkeeping shared with the Swarm service (overlap warnings). */
   overlaps?: FileOverlapTracker;
   /** How long a running sub-agent turn may stay silent before the Orchestrator is told (0: never). */
@@ -426,6 +428,7 @@ export class WorkstreamService {
       availableClis: deps.availableClis,
       dormancySweepMs: deps.dormancySweepMs,
       ...(deps.admission ? { admission: deps.admission } : {}),
+      ...(deps.snapshotManager ? { snapshotManager: deps.snapshotManager } : {}),
       ...(deps.overlaps ? { overlaps: deps.overlaps } : {}),
       ...(deps.stallWarningMs ? { stallWarningMs: deps.stallWarningMs } : {}),
       ...(deps.agentOpenTimeoutMs !== undefined ? { openTimeoutMs: deps.agentOpenTimeoutMs } : {}),
@@ -532,7 +535,10 @@ export class WorkstreamService {
 
   /** An agent as the Orchestrator and the person see it, with what the person decided about it. */
   agentView(agent: WorkstreamAgent, pending: PendingPermissionRequest[] = []): Record<string, unknown> {
-    const view = workstreamAgentView(agent, pending);
+    const id = agent.swarmMemberId ?? agent.id;
+    const parked = agent.swarmMemberId ? this.bridge.swarm?.isMemberParked(id) : this.runner.isParked(id);
+    const view = { ...workstreamAgentView(agent, pending), ...this.runner.admission.writeStatus(id),
+      ...(parked && agent.workspaceMode === 'shared-folder' ? { parked: true } : {}) };
     if (agent.role !== 'task-agent' && agent.role !== 'listener') return view;
     const control = this.deps.agentModels?.control(agent.workstreamId, agent.id) ?? {};
     const effective = this.runner.effectiveModel(agent.id);
@@ -981,6 +987,18 @@ export class WorkstreamService {
       throw new WorkstreamError('invalid_argument', `未知的权限档位：${String(args.policyCap)}`);
     }
     if (args.integration === true) return this.spawnIntegrationAgent(caller, ws, { handle, brief, chosen, taskId, args });
+    const selectedRepoId = args.repoId === undefined ? task?.repoId ?? ws.primaryRepoId : str(args.repoId);
+    const selectedRepo = ws.repos.find(repo => repo.repoId === selectedRepoId);
+    if (selectedRepo) {
+      const { inspectWorkspaceDirectory } = await import('../git/workspace-inspect.js');
+      const current = await inspectWorkspaceDirectory(selectedRepo.rootPath);
+      if (!current.ok) throw new WorkstreamError('invalid_argument', current.error, { reason: current.code });
+      const refreshed = this.store.refreshRepoCapabilities(ws.id, selectedRepo.repoId, {
+        kind: current.kind, gitState: current.gitState, defaultBranch: current.kind === 'folder' ? null
+          : selectedRepo.gitState === 'ready' && current.gitState === 'ready' ? selectedRepo.defaultBranch : current.branch ?? 'main',
+      });
+      Object.assign(selectedRepo, refreshed);
+    }
     const plan = this.runner.planAgent(ws, {
       role, title: str(args.title) ?? handle, handle, cliId, model: chosen.model, effort: chosen.effort,
       repoId: args.repoId === undefined ? task?.repoId ?? undefined : (str(args.repoId) ?? null),

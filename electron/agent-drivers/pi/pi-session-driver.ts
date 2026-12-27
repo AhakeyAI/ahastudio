@@ -2,11 +2,12 @@
 // Adapted from Orca (MIT, Copyright (c) 2026 Lovecast Inc.):
 // - src/main/pi/rpc/rpc-protocol.ts, rpc-messages.ts, rpc-turns.ts, rpc-extension-dialogs.ts
 // - src/main/pi/rpc/launch/rpc-launch.ts, src/main/pi/rpc/rpc-compaction.ts
+import { ROOM_PI_READ_TOOLS, roomToolAllowed, roomToolDenial } from '../room-tools.js';
 import { readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type {
-  AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
+  AgentOutputSlice, AgentQuestion, AgentRuntimeResponse, AgentSessionDriver, RoomRootBinding, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
 } from '../../orchestration/agent-session-driver.js';
 import { DriverSteerError, validateAhaMcpTools } from '../../orchestration/agent-session-driver.js';
@@ -29,7 +30,7 @@ import {
 } from '../jsonl-rpc.js';
 import type { PiBridgeGateRequest, PiBridgeGateResponse, PiBridgeReadyPayload } from './pi-aha-bridge.js';
 
-export const PI_READ_TOOLS = ['read', 'grep', 'find', 'ls'] as const;
+export const PI_READ_TOOLS = ROOM_PI_READ_TOOLS;
 const PI_READ_TOOL_SET = new Set<string>(PI_READ_TOOLS);
 export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
@@ -69,6 +70,7 @@ export function piPermission(
 }
 
 export interface PiRpcArgsOptions {
+  roomPolicy?:'workspace-write'|'read-only';
   policy: AgentSessionPolicy;
   permission?: AgentPermissionState;
   executionScope?: PermissionExecutionScope;
@@ -86,12 +88,13 @@ export interface PiRpcArgsOptions {
  */
 export function piRpcArgs(options: PiRpcArgsOptions): string[] {
   const scope = options.executionScope ?? 'direct';
-  const readOnly = piPermission(options, scope).state.readOnly;
-  const worker = scope === 'sandboxed-worker';
-  const readTools = options.hasAhaTools ? [...PI_READ_TOOLS, 'mcp__aha__*'].join(',') : PI_READ_TOOLS.join(',');
+  const readOnly = options.roomPolicy === 'read-only' || piPermission(options, scope).state.readOnly;
+  const worker = scope === 'sandboxed-worker'||!!options.roomPolicy;
+  const readTools = !options.roomPolicy && options.hasAhaTools ? [...PI_READ_TOOLS, 'mcp__aha__*'].join(',') : PI_READ_TOOLS.join(',');
   return [
     '--mode', 'rpc',
     ...(worker ? ['--no-extensions', '--no-approve', '--no-mcp'] : []),
+    ...(options.roomPolicy==='workspace-write'?['--tools','read,grep,find,ls,edit,write']:[]),
     ...(readOnly ? ['--tools', readTools, ...(worker ? [] : ['--no-mcp'])] : []),
     ...(options.bridgeExtensionPath ? ['--extension', options.bridgeExtensionPath] : []),
     ...(options.appendSystemPromptFile ? ['--append-system-prompt', options.appendSystemPromptFile] : []),
@@ -187,6 +190,8 @@ export class PiSessionDriver implements AgentSessionDriver {
   private bridgeReady: PiBridgeReadyPayload | null = null;
   private readonly bridgeWaiters: Array<() => void> = [];
   private _optionalMcpReady: boolean | undefined = undefined;
+  private roomPolicy?:'workspace-write'|'read-only';
+  private roomRoot?: RoomRootBinding;
   private openCwd: string | null = null;
   private sessionFile: string | null = null;
   private model: { provider: string; id: string } | null = null;
@@ -328,10 +333,17 @@ export class PiSessionDriver implements AgentSessionDriver {
     });
   }
 
-  async open({ cwd, model, effort, policy, permission }: {
+  async open({ roomPolicy, roomDemo, roomRoot, cwd, model, effort, policy, permission }: {
     cwd: string; model: string | null; effort?: string | null; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
+    roomPolicy?:'workspace-write'|'read-only'; roomDemo?:boolean; roomRoot?: RoomRootBinding;
   } & DriverPermissionInput): Promise<string> {
+    if(roomDemo || (roomPolicy && roomPolicy !== policy)) throw Error('讨论室驱动或权限不匹配');
+    if(roomPolicy&&!this.bridgeSentinel)throw Error('讨论室需要 Pi 权限桥接');
+    if (roomPolicy === 'workspace-write' && (roomRoot?.path !== cwd || !roomRoot.valid()))
+      throw Error('项目目录已失效，请重新绑定项目目录');
+    this.roomRoot = roomRoot;
+    this.roomPolicy=roomPolicy;
     const clamped = piPermission({ policy, permission }, this.scope);
     if (clamped.state.readOnly !== this.launchedReadOnly) throw new Error('Pi 的只读档位在启动时确定');
     this.openCwd = cwd;
@@ -343,7 +355,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       if (!this.sessionFile) throw new Error('Pi 没有返回会话文件');
       if (this.bridgeSentinel) {
         const ready = await this.waitForBridgeReady();
-        if (!ready) {
+        if (!ready || (this.roomPolicy && (!ready.gate || ready.error))) {
           throw new Error('Pi 桥接扩展未加载，无法启用工具或权限保护；请确认 Pi CLI 版本 >= 1.0.4。');
         }
         if (this.ahaMcp) {
@@ -862,7 +874,7 @@ export class PiSessionDriver implements AgentSessionDriver {
       return;
     }
     const respond = (reply: Obj) => this.rpc.write({ type: 'extension_ui_response', id, ...reply }).catch(() => {});
-    if (!turn || this.stopping) return void respond({ cancelled: true });
+    if (this.roomPolicy || !turn || this.stopping) return void respond({ cancelled: true });
     const options = method === 'select' ? array(record.options).filter((option): option is string => typeof option === 'string') : [];
     const signal = AbortSignal.any([this.disconnect.signal, turn.abort.signal]);
     let response: AgentRuntimeResponse;
@@ -931,6 +943,10 @@ export class PiSessionDriver implements AgentSessionDriver {
       return { allow: false, reason: '无法解析工具调用参数，已阻止执行。' };
     }
 
+    if(this.roomPolicy){
+      return roomToolAllowed('pi',this.roomPolicy,this.openCwd,req.cwd,req.toolName,req.input,this.roomRoot)
+        ? {allow:true} : {allow:false,reason:roomToolDenial(this.roomRoot)};
+    }
     const ahaTool = this.ahaMcp ? parseAhaMcpToolName(req.toolName) : null;
     if (this.ahaMcp && ahaTool !== null) {
       const decision = ahaToolDecision(this.ahaMcp.role, ahaTool, this.effectiveLegacyPolicy(), { approvedTools: this.ahaMcp.approvedTools });

@@ -26,6 +26,26 @@ class ScreenReadableHeadlessEmulator extends HeadlessEmulator {
     super(opts);
   }
 
+  // Emit only cell text and foreground SGR. Do not forward OSC, clipboard or device requests.
+  artifactLines() {
+    const buf=this.terminal.buffer.active;
+    const lines:{text:string;ansi:string}[]=[];
+    for(let y=buf.baseY;y<Math.min(buf.length,buf.baseY+this.terminal.rows);y++){
+      const line=buf.getLine(y);
+      let ansi='',last='';
+      for(let x=0;x<this.terminal.cols;x++){
+        const cell=line?.getCell(x);
+        if(!cell||cell.getWidth()===0)continue;
+        const fg=cell.getFgColor();
+        const color=cell.isFgPalette()?'38;5;'+fg:cell.isFgRGB()?'38;2;'+[(fg>>16)&255,(fg>>8)&255,fg&255].join(';'):'39';
+        if(color!==last){ansi+='\x1b['+color+'m';last=color}
+        ansi+=cell.getChars()||' ';
+      }
+      lines.push({text:line?.translateToString(true)??'',ansi:ansi.trimEnd()+'\x1b[0m'});
+    }
+    return lines;
+  }
+
   renderScreenText(): string {
     const buf = this.terminal.buffer.active;
     const startRow = Math.max(0, buf.baseY);
@@ -330,6 +350,13 @@ export class TerminalRuntimeTracker {
   getTerminal(ptyId: string): TerminalSummary | null {
     const entry = this.entries.get(ptyId);
     return entry ? this.toSummary(entry) : null;
+  }
+
+  artifactScreen(id:string){
+    const e=this.entries.get(id);
+    if(!e)return null;
+    const lines=e.emulator?.artifactLines()??e.frozenScreen.split('\n').map(text=>({text,ansi:text}));
+    return {lines,cols:e.cols,rows:e.rows,alive:e.alive};
   }
 
   readOutput(

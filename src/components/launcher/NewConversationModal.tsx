@@ -3,6 +3,9 @@
 // adapted from Orca src/renderer/src/components/new-workspace/composer/NewWorkspaceComposerModal.tsx
 // (MIT, Copyright (c) 2026 Lovecast Inc.; see THIRD_PARTY_NOTICES.md).
 
+import { WorkspaceDiagnostic } from '../WorkspaceDiagnostic';
+import { inspectProjectDirectory } from '../../hooks/useWorkspaceInspect';
+import { workspaceLabel, type QuickStartProject } from '../../lib/quick-start-model';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import { ChevronDown, ChevronRight, FolderOpen, FolderPlus, Search } from 'lucide-react';
 import {
@@ -161,7 +164,17 @@ function NewConversationBody({
   const orchestratorCli = orchestratorPick ?? resolveDefaultAgent(prefs.defaultOrchestratorCli, orchestratorAgents, 'orchestrator');
   const conflicts = repoConflicts(repos, workstreams);
   const finalTitle = workstreamTitle(title, repos);
-  const canCreate = Boolean(snapshot) && !readOnly && repos.length > 0 && Boolean(finalTitle)
+  const [checkedProjects, setCheckedProjects] = useState<QuickStartProject[]>([]);
+  useEffect(() => {
+    let current = true;
+    setCheckedProjects([]);
+    for (const path of repos) void inspectProjectDirectory(path).then(project => {
+      if (current) setCheckedProjects(previous => [...previous, project]);
+    });
+    return () => { current = false; };
+  }, [repos]);
+  const inspected = repos.every(path => checkedProjects.some(p => p.path === path && (p.kind === 'folder' || p.kind === 'git')));
+  const canCreate = inspected && Boolean(snapshot) && !readOnly && repos.length > 0 && Boolean(finalTitle)
     && orchestratorAgents.some((agent) => agent.id === orchestratorCli && canLaunchAgent(agent, 'orchestrator'));
 
   // Single-agent tab
@@ -312,25 +325,26 @@ function NewConversationBody({
               {readOnly && <p className="ncm-note is-warning" role="status">Workstream 数据来自更新版本，当前只读，不能新建。</p>}
               <section className="ncm-field" aria-labelledby="ncm-repos-label">
                 <div className="ncm-field-head">
-                  <span id="ncm-repos-label" className="ncm-label">仓库</span>
-                  <span className="ncm-meta">{repos.length ? `已选 ${repos.length} 个，第一个是主仓库` : '至少选 1 个 Git 仓库'}</span>
+                  <span id="ncm-repos-label" className="ncm-label">项目目录</span>
+                  <span className="ncm-meta">{repos.length ? `已选 ${repos.length} 个，第一个是主目录` : '至少选 1 个目录（普通文件夹与 Git 仓库均支持）'}</span>
                 </div>
                 <div className="ncm-repos">
                   <label className="ncm-search">
                     <Search size={14} aria-hidden="true" />
                     <input
-                      aria-label="搜索仓库目录"
+                      aria-label="搜索项目目录"
                       placeholder="搜索目录…"
                       value={repoQuery}
                       onChange={(event) => setRepoQuery(event.target.value)}
                     />
                   </label>
-                  <div className="ncm-repo-list" role="group" aria-label="选择仓库">
+                  <div className="ncm-repo-list" role="group" aria-label="选择项目目录">
                     {!shownRepos.length && (
-                      <p className="ncm-empty">{repoQuery ? '没有匹配的目录' : '还没有已知目录，点「添加目录」选择仓库。'}</p>
+                      <p className="ncm-empty">{repoQuery ? '没有匹配的目录' : '还没有已知目录，点「添加目录」选择项目目录。'}</p>
                     )}
                     {shownRepos.map((path) => {
                       const checked = repos.some((item) => isSamePath(item, path));
+                      const project = checkedProjects.find(p => p.path === path);
                       const primary = checked && isSamePath(repos[0], path);
                       return (
                         <label key={path} className="ncm-repo" data-checked={checked || undefined}>
@@ -338,7 +352,8 @@ function NewConversationBody({
                           <FolderOpen size={14} aria-hidden="true" />
                           <span className="ncm-repo-name">{folderName(path)}</span>
                           <span className="ncm-repo-path">{path}</span>
-                          {primary && <Badge tone="accent">主仓库</Badge>}
+                          {checked && <Badge>{project ? workspaceLabel(project) : '正在检查…'}</Badge>}
+                          {primary && <Badge tone="accent">主目录</Badge>}
                         </label>
                       );
                     })}
@@ -347,6 +362,9 @@ function NewConversationBody({
                     <FolderPlus size={14} aria-hidden="true" /> 添加目录
                   </Button>
                 </div>
+                {checkedProjects.map(p => p.kind === 'inaccessible' && <div key={p.path} role="alert"><WorkspaceDiagnostic project={p} /></div>)}
+                {checkedProjects.some(p => p.kind === 'folder' || p.gitState === 'unborn') &&
+                  <div className="ncm-conflict" role="status">普通文件夹模式：启用 AhaStudio 自动版本快照与目录单写者串行保护，不会自动写入 .git。</div>}
                 {conflicts.map(({ path, workstream }) => (
                   <div key={path} className="ncm-conflict" role="status">
                     <span>「{folderName(path)}」已经在 Workstream「{workstream.title}」里。</span>

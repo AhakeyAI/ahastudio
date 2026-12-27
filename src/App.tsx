@@ -34,7 +34,13 @@ function VoiceIconButton({
   );
 }
 
+import { RoomShell } from './components/artifacts/RoomShell';
 export function App() {
+  const [tools,setTools]=useState(false);
+  const onRooms=async()=>{
+    const closed=await window.vibeMeet.artifacts.closeRooms();
+    if(closed.ok)setTools(false);
+  };
   const { windows, activeWindowId } = useStageWindows();
   const active = windows.find((w) => w.id === activeWindowId) ?? null;
   const activeRef = useRef(active);
@@ -46,6 +52,8 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
   const [cliFocus, setCliFocus] = useState<CliAgentFocus | null>(null);
   const onboarding = useSyncExternalStore(onboardingClient.subscribe, onboardingClient.getSnapshot);
+  const [roomGuide, setRoomGuide] = useState<'first' | 'manual' | null>(null);
+  const invitationHandled = useRef(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
   const setupPending = onboarding.snapshot.status === 'pending';
 
@@ -53,7 +61,9 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     void onboardingClient.load().then((state) => {
-      if (!cancelled && state.snapshot.autoShow) setQuickStartOpen(true);
+      if (cancelled || invitationHandled.current) return;
+      invitationHandled.current = true;
+      if (state.snapshot.autoShow) setRoomGuide('first');
     });
     return () => {
       cancelled = true;
@@ -179,6 +189,19 @@ export function App() {
     setSettingsSection(null);
     setCliFocus(null);
   }, []);
+  function openRoomSettings(section?: SettingsSection, toolId?: string) {
+    setCliFocus(toolId ? { tab: 'tools', toolId, nonce: Date.now() } : null);
+    openSettings(section);
+  }
+  function reopenRoomGuide() {
+    invitationHandled.current = true;
+    closeSettings();
+    setRoomGuide('manual');
+  }
+  function endRoomGuide(outcome: 'skipped' | 'workstream') {
+    setRoomGuide(null);
+    void onboardingClient.report(roomGuide === 'first' ? outcome : 'dismissed');
+  }
 
   const openQuickStart = useCallback(() => {
     setSettingsSection(null);
@@ -351,13 +374,62 @@ export function App() {
       </VoiceIconButton>
     </div>
   );
+  const canSearch=!!window.vibeMeet?.profileSearch;
+  useEffect(()=>{
+    if(!canSearch||tools||settingsSection||searchOpen||roomGuide)return;
+    const handle=(e:KeyboardEvent)=>{
+      if(e.defaultPrevented||e.isComposing||e.repeat||!(e.metaKey||e.ctrlKey)||e.altKey||e.shiftKey||e.key.toLowerCase()!=='k')return;
+      if(e.target instanceof HTMLElement&&(e.target.isContentEditable||e.target.closest('input,textarea,select,[role="textbox"]')))return;
+      if(document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"],#chat:not([hidden]) #drawer,#cancelSelection'))return;
+      e.preventDefault();
+      setSearchOpen(true);
+    };
+    window.addEventListener('keydown',handle);
+    return ()=>window.removeEventListener('keydown',handle);
+  },[tools,settingsSection,searchOpen,canSearch,roomGuide]);
+  const banners=<><OrchestrationPersistenceBanner/><AppUpdateBanner onOpenUpdates={()=>setSettingsSection('updates')}/></>;
+  if(!tools)return <>
+    <div className="room-layout">
+    <div className="room-notices">{banners}</div>
+    <RoomShell
+      onSearch={canSearch ? () => setSearchOpen(true) : undefined}
+      onTools={() => {
+        invitationHandled.current = true;
+        setTools(true);
+      }}
+      onSettings={openRoomSettings}
+      covered={!!settingsSection || searchOpen || !!roomGuide}
+      onboarding={roomGuide && {
+        firstRun: roomGuide === 'first',
+        visible: !settingsSection && !searchOpen,
+        onEnd: endRoomGuide,
+      }}
+    />
+    </div>
+    {searchOpen && <ProfileSearchDialog onClose={()=>setSearchOpen(false)}/>}
+    {settingsSection && (
+      <div className="room-settings-overlay">
+        <RecoverableErrorBoundary boundaryId="room-settings" resetKey={settingsSection} title="设置页面出现了问题" className="is-fill">
+          <EmbeddedSettingsView
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            onClose={closeSettings}
+            voiceLock={embeddedVoiceLock}
+            backLabel={roomGuide ? '返回初始化引导' : '返回讨论室'}
+            cliFocus={cliFocus}
+            onOpenQuickStart={roomGuide ? undefined : reopenRoomGuide}
+            quickStartLabel="重新打开初始化引导"
+          />
+        </RecoverableErrorBoundary>
+      </div>
+    )}
+  </>;
   return (
     <>
-      <OrchestrationPersistenceBanner />
-      <AppUpdateBanner onOpenUpdates={() => setSettingsSection('updates')} />
+      {banners}
       {searchOpen && <ProfileSearchDialog onClose={() => setSearchOpen(false)} />}
       <LocalTerminalWorkspace
-        sidebarFooter={sidebarFooter}
+        sidebarFooter={<><button onClick={onRooms}>项目室</button>{sidebarFooter}</>}
         toolbarExtra={toolbarExtra}
         onOpenSettings={openSettings}
         onCloseOverlay={closeSettings}

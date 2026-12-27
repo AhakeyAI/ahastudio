@@ -24,6 +24,7 @@ export function EmbeddedSettingsView({
   backLabel = '返回工作区',
   cliFocus = null,
   onOpenQuickStart,
+  quickStartLabel,
 }: {
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
@@ -34,6 +35,7 @@ export function EmbeddedSettingsView({
   /** Opens CLI 与 Agent on a tab, optionally with one tool expanded. */
   cliFocus?: CliAgentFocus | null;
   onOpenQuickStart?: () => void;
+  quickStartLabel?: string;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -91,6 +93,7 @@ export function EmbeddedSettingsView({
             key={cliFocus?.nonce ?? 'default'}
             {...(cliFocus ? { initialTab: cliFocus.tab, ...(cliFocus.toolId ? { focusTool: cliFocus.toolId } : {}) } : {})}
             {...(onOpenQuickStart ? { onOpenQuickStart } : {})}
+            quickStartLabel={quickStartLabel}
           />
         )}
         {section === 'updates' && <AppUpdateSettingsPanel />}

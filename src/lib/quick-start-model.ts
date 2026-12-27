@@ -1,5 +1,5 @@
 import type {
-  AgentDriverCapabilities, AgentPermissionsSettings, EnvironmentItem, GitInspectResult, LocalToolChecks, LocalToolSummary,
+  AgentDriverCapabilities, AgentPermissionsSettings, EnvironmentItem, WorkspaceInspectResult, LocalToolChecks, LocalToolSummary,
 } from '../types';
 import {
   PERMISSION_CHOICE_LABELS, READ_ONLY_LABEL, clampPermissionChoice, isPermissionAgentId, resolveAgentPermission,
@@ -224,7 +224,7 @@ export function environmentHeadline(input: {
   const shell = envItem(input.environment, 'shell');
   const mcp = envItem(input.environment, 'mcp');
   if (node && node.state !== 'ok') notes.push({ id: 'node', tone: 'warn', text: '暂未找到 Node.js，你仍可使用普通对话，安装后即可使用多 Agent 协作。' });
-  if (git && git.state !== 'ok') notes.push({ id: 'git', tone: 'warn', text: '暂未找到 Git。普通文件夹里的对话不受影响，Workstream 和 Git 面板需要 Git。' });
+  if (git && git.state !== 'ok') notes.push({ id: 'git', tone: 'warn', text: '暂未找到 Git。普通文件夹里的对话不受影响，普通文件夹可使用 Workstream 和版本快照。' });
   if (shell && shell.state !== 'ok') notes.push({ id: 'shell', tone: 'warn', text: shell.problem ?? '没有找到可用的终端 Shell，终端功能暂时无法使用。' });
   if (mcp && mcp.state !== 'ok' && node?.state === 'ok') notes.push({ id: 'mcp', tone: 'warn', text: mcp.problem ?? '协作服务暂不可用，多 Agent 协作需要它。' });
   if (!input.loaded) return { title: '正在查找本机编程工具…', tone: 'info', notes };
@@ -245,6 +245,8 @@ export interface QuickStartProject {
   path: string;
   name: string;
   kind: ProjectKind;
+  gitState?: 'ready' | 'unborn' | 'none';
+  errorCode?: string;
   /** Repository root when the folder is inside a Git repository. */
   root: string | null;
   error: string | null;
@@ -252,21 +254,22 @@ export interface QuickStartProject {
 
 export const projectName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
-export function projectFromInspect(path: string, result: GitInspectResult | null | undefined): QuickStartProject {
+export function projectFromInspect(path: string, result: WorkspaceInspectResult | null | undefined): QuickStartProject {
   const base = { path, name: projectName(path) };
-  if (!result) return { ...base, kind: 'folder', root: null, error: null };
-  if (!result.ok && result.code === 'git-unavailable') return { ...base, kind: 'folder', root: null, error: result.error };
-  if (!result.ok) return { ...base, kind: 'inaccessible', root: null, error: result.error || '无法访问这个文件夹。' };
-  return result.isGitRepo
-    ? { ...base, kind: 'git', root: result.rootPath, error: null }
-    : { ...base, kind: 'folder', root: null, error: null };
+  if (!result?.ok) return { ...base, kind: 'inaccessible', root: null, errorCode: result?.code,
+    error: result?.error || '工作区检查不可用，请重试。' };
+  return { ...base, kind: result.kind, gitState: result.gitState, root: result.rootPath, error: null };
+}
+
+export function workspaceLabel(project: QuickStartProject) {
+  return project.gitState === 'unborn' ? '空 Git 仓' : PROJECT_KIND_LABELS[project.kind];
 }
 
 export const PROJECT_KIND_LABELS: Record<ProjectKind, string> = {
   checking: '正在检查…',
   git: 'Git 仓库',
   folder: '普通文件夹',
-  inaccessible: '无法访问',
+  inaccessible: '受限或异常',
 };
 
 // ----------------------------------------------------------------------- Gates
@@ -303,10 +306,8 @@ export function workstreamGate(input: {
 }): Gate {
   if (!input.available) return blocked('Workstream 当前未启用。');
   if (input.readOnly) return blocked('Workstream 数据来自更新版本，当前只读。');
-  const git = envItem(input.environment, 'git');
   const node = envItem(input.environment, 'node');
   const mcp = envItem(input.environment, 'mcp');
-  if (git && git.state !== 'ok') return blocked('Workstream 需要 Git，安装后点「重新检测」。');
   if (node && node.state !== 'ok') return blocked('多 Agent 协作需要 Node.js，安装后点「重新检测」。');
   if (mcp && mcp.state !== 'ok') return blocked(mcp.problem ?? '协作服务暂不可用。');
   if (!input.orchestrators.some(agent => workstreamOrchestrator(agent))) {
@@ -315,9 +316,9 @@ export function workstreamGate(input: {
     }
     return blocked('需要 Codex、Claude Code、Antigravity 或 Grok 中的一个才能编排。');
   }
-  if (!input.project) return blocked('先选择一个 Git 仓库。');
+  if (!input.project) return blocked('先选择一个项目目录。');
   if (input.project.kind === 'checking') return blocked('正在检查项目文件夹…');
-  if (input.project.kind !== 'git') return blocked(`「${input.project.name}」不是 Git 仓库，Workstream 需要 Git 仓库。`);
+  if (input.project.kind === 'inaccessible') return blocked(input.project.error || '无法访问这个目录。');
   return OPEN;
 }
 

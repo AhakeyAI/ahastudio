@@ -9,6 +9,7 @@ import {
   removeGitWorktree,
 } from '../git/git-service.js';
 import type { TerminalRuntimeTracker } from '../terminal-runtime-tracker.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 import { resolveWorkerLaunchConfig } from './worker-launch-catalog.js';
 import { inferSiblingMainRepoPath } from './worker-worktree-placement.js';
 
@@ -335,6 +336,12 @@ export async function dispatchCompanionHttpAction(
             };
           }
           const cwd = parsed.cwd ?? deps.getDefaultCwd?.() ?? process.cwd();
+          const capability = await inspectWorkspaceDirectory(cwd);
+          if (!capability.ok || capability.kind === 'folder' || capability.gitState !== 'ready') {
+            return { status: 400, body: { ok: false,
+              code: !capability.ok ? capability.code : capability.kind === 'folder' ? 'folder_no_git_worktree' : 'git_unborn_head',
+              error: !capability.ok ? capability.error : capability.kind === 'folder' ? 'Target directory is not a Git repository.' : 'Git repository has no commits yet.' } };
+          }
           const inspected = await inspectGitRepo(cwd);
           if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath) {
             return {

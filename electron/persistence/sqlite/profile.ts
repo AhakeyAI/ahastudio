@@ -14,7 +14,7 @@ import { createOrchestrationTables, orchestrationRepository, verifyOrchestration
 import { RESTORE_MARKER } from './runtime-delivery.js';
 import { checkSnapshotFiles, descriptorTemp, file, kinds, lockName, privateDir, protect, publish, readManifest,
   regular, restoreFiles, snapshotHashes, stage, stagingNames, upgradeDirName, verifySnapshot, type Kind, type Manifest } from './files.js';
-import { checkPlan, runStep, SCHEMA_PLAN, verifySteps, type SchemaPlan } from './upgrade.js';
+import { checkPlan, runStep, SCHEMA_PLAN, verifySteps, type SchemaPlan, type SchemaStep } from './upgrade.js';
 import { isProfileContent } from './layout.js';
 
 import { createSearchChanges, verifySearchChanges } from './search-changes.js';
@@ -38,6 +38,15 @@ function verifyCurrent(db: DatabaseSync, meta: Identity, kind: Kind, plan: Schem
   verifySteps(db, kind, plan, v);
 }
 
+function transactionalStep(db: DatabaseSync, kind: Kind, step: SchemaStep, check: (db: DatabaseSync) => void) {
+  // SQLite rebuilds of referenced tables need foreign_keys disabled before BEGIN. The step checks
+  // foreign_key_check before commit; this connection is closed if the transaction fails.
+  const rebuild = kind === 'runtime' && step.to === 2;
+  if (rebuild) db.exec('PRAGMA foreign_keys=OFF');
+  try { immediate(db, () => runStep(db, kind, step, check)); }
+  finally { if (rebuild) db.exec('PRAGMA foreign_keys=ON'); }
+}
+
 function initialize(tmp: string, meta: Identity, kind: Kind, plan: SchemaPlan) {
   const db = connect(tmp, 'create');
   try {
@@ -56,7 +65,7 @@ function initialize(tmp: string, meta: Identity, kind: Kind, plan: SchemaPlan) {
       db.exec('PRAGMA user_version=1');
     });
     // A new database takes the same steps as an upgraded one, before it is ever published.
-    for (const step of plan.steps) immediate(db, () => runStep(db, kind, step, d => verifyCurrent(d, meta, kind, plan, step.to)));
+    for (const step of plan.steps) transactionalStep(db, kind, step, d => verifyCurrent(d, meta, kind, plan, step.to));
     checkIntegrity(db);
   } finally { db.close(); }
 }
@@ -191,7 +200,7 @@ async function upgrade(dir: string, meta: Manifest, plan: SchemaPlan, versions: 
       const db = connect(file(dir, kind), 'write');
       try {
         configureWriter(db);
-        immediate(db, () => runStep(db, kind, step, d => verifyCurrent(d, current, kind, plan, step.to)));
+        transactionalStep(db, kind, step, d => verifyCurrent(d, current, kind, plan, step.to));
       } catch (error) {
         throw upgradeFailure(kind, step.to - 1, step.to, error);
       } finally { db.close(); }

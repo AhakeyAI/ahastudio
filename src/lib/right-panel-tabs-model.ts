@@ -1,7 +1,7 @@
 // Pure state for the right panel's single-row tab strip, mode switching (Workstream vs standalone
 // project conversation / terminal) and [+] tool launcher.
 
-export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'changes' | 'files' | 'worktrees' | 'settings';
+export type RightPanelToolId = 'agents' | 'tasks' | 'graph' | 'board' | 'docs' | 'memory' | 'snapshots' | 'changes' | 'files' | 'worktrees' | 'settings';
 
 export type RightPanelMode = 'workstream' | 'project';
 
@@ -9,19 +9,19 @@ export type RightPanelMode = 'workstream' | 'project';
 export type WorkstreamSubView = 'overview' | 'board' | 'members' | 'docs' | 'graph' | 'settings';
 
 /** The right panel's persisted top-level tab (`RightPanelTab`). */
-export type RightPanelView = 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
+export type RightPanelView = 'snapshots' | 'changes' | 'files' | 'worktrees' | 'memory' | 'swarm';
 
 export const DEFAULT_WORKSTREAM_TOOLS: readonly RightPanelToolId[] = ['agents', 'tasks', 'graph', 'settings'];
 export const DEFAULT_PROJECT_TOOLS: readonly RightPanelToolId[] = ['changes', 'files', 'memory'];
 
 /** Launcher order in Workstream mode: the pinned tools first, then the closable ones. */
 export const RIGHT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
-  'agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees',
+  'agents', 'tasks', 'graph', 'settings', 'board', 'docs', 'memory', 'changes', 'files', 'worktrees', 'snapshots',
 ];
 
 /** Launcher order in standalone project / conversation mode (plus `agents` when coordinating a Swarm). */
 export const PROJECT_PANEL_TOOL_ORDER: readonly RightPanelToolId[] = [
-  'changes', 'files', 'memory', 'worktrees',
+  'changes', 'files', 'memory', 'worktrees', 'snapshots',
 ];
 
 export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; description: string }> = {
@@ -31,6 +31,7 @@ export const RIGHT_PANEL_TOOL_META: Record<RightPanelToolId, { label: string; de
   board: { label: '公告板', description: '所有代理的动态与消息' },
   docs: { label: '文档', description: 'Workstream 的共享文件与产出' },
   memory: { label: '记忆', description: '项目记忆：搜索与编辑' },
+  snapshots: { label: '快照', description: 'AhaStudio 版本快照、变更对比与回滚' },
   changes: { label: '变更', description: 'Git 差异与工作树审阅' },
   files: { label: '文件', description: '仓库文件与预览' },
   worktrees: { label: '工作树', description: '各代理独立的工作树与分支' },
@@ -49,26 +50,31 @@ export function isRightPanelToolId(value: unknown): value is RightPanelToolId {
   return typeof value === 'string' && TOOL_IDS.has(value);
 }
 
-export function pinnedToolsForMode(mode: RightPanelMode = 'workstream'): readonly RightPanelToolId[] {
+type ToolOptions = { hasSwarm?: boolean; workspaceKind?: 'git' | 'folder'; gitState?: 'ready' | 'unborn' | 'none' };
+const snapshotMode = (opts?: ToolOptions) => opts?.workspaceKind === 'folder' || opts?.gitState === 'unborn' || opts?.gitState === 'none';
+
+export function pinnedToolsForMode(mode: RightPanelMode = 'workstream', opts?: ToolOptions): readonly RightPanelToolId[] {
+  if (mode === 'project' && snapshotMode(opts)) return ['snapshots', 'files', 'memory'];
   return mode === 'project' ? DEFAULT_PROJECT_TOOLS : DEFAULT_WORKSTREAM_TOOLS;
 }
 
-export function isPinnedTool(id: RightPanelToolId, mode: RightPanelMode = 'workstream'): boolean {
-  return pinnedToolsForMode(mode).includes(id);
+export function isPinnedTool(id: RightPanelToolId, mode: RightPanelMode = 'workstream', opts?: ToolOptions): boolean {
+  return pinnedToolsForMode(mode, opts).includes(id);
 }
 
 export function allowedToolsForMode(
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): readonly RightPanelToolId[] {
-  if (mode === 'workstream') return RIGHT_PANEL_TOOL_ORDER;
-  return opts?.hasSwarm ? [...PROJECT_PANEL_TOOL_ORDER, 'agents'] : PROJECT_PANEL_TOOL_ORDER;
+  const tools: readonly RightPanelToolId[] = mode === 'workstream' ? RIGHT_PANEL_TOOL_ORDER
+    : opts?.hasSwarm ? [...PROJECT_PANEL_TOOL_ORDER, 'agents'] : PROJECT_PANEL_TOOL_ORDER;
+  return snapshotMode(opts) ? tools.filter(id => !GIT_TOOLS.has(id)) : tools;
 }
 
 export function isToolAllowedInMode(
   id: RightPanelToolId,
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): boolean {
   return allowedToolsForMode(mode, opts).includes(id);
 }
@@ -90,11 +96,12 @@ export function defaultViewForMode(mode: RightPanelMode): RightPanelView {
 export function sanitizeViewForMode(
   view: unknown,
   mode: RightPanelMode,
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): RightPanelView {
   // The v1 `board` tab was replaced in place by Swarm (Phase S2).
   const normalized = view === 'board' ? 'swarm' : view;
-  if (normalized === 'changes' || normalized === 'files' || normalized === 'worktrees' || normalized === 'memory') {
+  if (snapshotMode(opts) && (normalized === 'changes' || normalized === 'worktrees')) return 'snapshots';
+  if (normalized === 'snapshots' || normalized === 'changes' || normalized === 'files' || normalized === 'worktrees' || normalized === 'memory') {
     return normalized;
   }
   if (normalized === 'swarm' && (mode === 'workstream' || opts?.hasSwarm)) return 'swarm';
@@ -131,9 +138,9 @@ export function viewForTool(id: RightPanelToolId): { view: RightPanelView; sub: 
 export function normalizeOpenTools(
   raw: unknown,
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): RightPanelToolId[] {
-  const pinned = pinnedToolsForMode(mode);
+  const pinned = pinnedToolsForMode(mode, opts);
   const allowed = new Set(allowedToolsForMode(mode, opts));
   const extra = Array.isArray(raw)
     ? raw.filter(isRightPanelToolId).filter((id) => allowed.has(id) && !pinned.includes(id))
@@ -145,7 +152,7 @@ export function openTool(
   open: readonly RightPanelToolId[],
   id: RightPanelToolId,
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): RightPanelToolId[] {
   const base = normalizeOpenTools(open, mode, opts);
   if (!isToolAllowedInMode(id, mode, opts)) return base;
@@ -161,10 +168,10 @@ export function closeTool(
   id: RightPanelToolId,
   activeId: RightPanelToolId | null,
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): { open: RightPanelToolId[]; active: RightPanelToolId | null } {
   const base = normalizeOpenTools(open, mode, opts);
-  if (isPinnedTool(id, mode) || !base.includes(id)) return { open: base, active: null };
+  if (isPinnedTool(id, mode, opts) || !base.includes(id)) return { open: base, active: null };
   const index = base.indexOf(id);
   const next = base.filter((tool) => tool !== id);
   if (activeId !== id) return { open: next, active: null };
@@ -182,11 +189,11 @@ export interface LauncherItem {
 /** `[+]` menu rows: every tool allowed in this mode, `OPEN` when already in the strip, Git tools disabled outside a repo. */
 export function launcherItems(
   open: readonly RightPanelToolId[],
-  opts: { gitAvailable: boolean; mode?: RightPanelMode; hasSwarm?: boolean },
+  opts: ToolOptions & { gitAvailable: boolean; mode?: RightPanelMode; hasSwarm?: boolean },
 ): LauncherItem[] {
   const mode = opts.mode ?? 'workstream';
-  const base = normalizeOpenTools(open, mode, { hasSwarm: opts.hasSwarm });
-  return allowedToolsForMode(mode, { hasSwarm: opts.hasSwarm }).map((id) => ({
+  const base = normalizeOpenTools(open, mode, opts);
+  return allowedToolsForMode(mode, opts).map((id) => ({
     id,
     ...toolMetaForMode(id, mode),
     open: base.includes(id),
@@ -206,7 +213,7 @@ function openToolsStorageKey(mode: RightPanelMode): string {
 export function loadOpenTools(
   storage: StorageLike | null | undefined,
   mode: RightPanelMode = 'workstream',
-  opts?: { hasSwarm?: boolean },
+  opts?: ToolOptions,
 ): RightPanelToolId[] {
   if (!storage) return normalizeOpenTools([], mode, opts);
   try {

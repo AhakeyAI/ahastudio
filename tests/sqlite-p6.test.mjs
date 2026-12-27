@@ -1,5 +1,5 @@
 // P6: Schema upgrade framework (v1 -> vN) with a v2 fixture, whole-group rollback, newer-version
-// read-only. Production stays at Schema v1; the v2 plan lives only in tests/fixtures.
+// read-only. Production is Schema v2; fixture steps extend it for upgrade recovery tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -81,38 +81,38 @@ async function seedV1(dir) {
 
 const taskTitles = path => read(path, db => db.prepare('SELECT title FROM tasks ORDER BY title').all().map(r => r.title));
 
-test('production stays at Schema v1 and plans must step 2..target in order', () => {
-  assert.equal(SCHEMA_VERSION, 1);
+test('production uses Schema v2 and plans must step 2..target in order', () => {
+  assert.equal(SCHEMA_VERSION, 2);
   assert.doesNotThrow(() => new Profile());
   assert.doesNotThrow(() => new Profile(schemaV2()));
-  const [step] = schemaV2().steps;
-  for (const plan of [{ target: 3, steps: [step] }, { target: 2, steps: [] }, { target: 2, steps: [{ ...step, to: 3 }] },
-    { target: 2, steps: [{ ...step, migrate: { 'app-state': step.migrate['app-state'] } }] }]) {
+  const step = schemaV2().steps.at(-1);
+  for (const plan of [{ target: 4, steps: schemaV2().steps }, { target: 3, steps: [] }, { target: 3, steps: [schemaV2().steps[0], { ...step, to: 4 }] },
+    { target: 3, steps: [schemaV2().steps[0], { ...step, migrate: { 'app-state': step.migrate['app-state'] } }] }]) {
     assert.throws(() => new Profile(plan), { code: 'INTERNAL' });
   }
 });
 
-test('v1 -> v2: backs up first, upgrades each database in its own transaction, keeps data', async t => {
+test('v2 -> v3: backs up first, upgrades each database in its own transaction, keeps data', async t => {
   const { dir } = fixture(t);
   await seedV1(dir);
-  assert.equal(version(join(dir, 'app-state.db')), 1);
+  assert.equal(version(join(dir, 'app-state.db')), 2);
 
   const opened = await openWith(dir);
   assert.equal(opened.error, undefined, JSON.stringify(opened.error));
   assert.deepEqual([opened.info.readOnly, opened.services], [false, true]);
   assert.equal(manifest(dir).state, 'ready');
-  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 2, kind);
+  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 3, kind);
   assert.equal(read(join(dir, 'app-state.db'), db => db.prepare('SELECT note FROM upgrade_notes').get().note), 'v2');
   assert.deepEqual(read(join(dir, 'runtime.db'), db => db.prepare("SELECT v2_label FROM workstreams WHERE id='ws_default'").get().v2_label), 'v2');
   assert.deepEqual(taskTitles(join(dir, 'runtime.db')), ['升级前的任务']);
 
-  // The pre-upgrade backup is a verified standalone v1 snapshot of the same Profile.
+  // The pre-upgrade backup is a verified standalone v2 snapshot of the same Profile.
   const [backup, ...rest] = upgrades(dir);
-  assert.match(backup, /^v1-[0-9a-f-]{36}$/);
+  assert.match(backup, /^v2-[0-9a-f-]{36}$/);
   assert.deepEqual(rest, []);
   const snapshot = join(dir, 'upgrade', backup);
   assert.deepEqual(readdirSync(snapshot).sort(), ['app-state.db', 'profile.json', 'runtime.db', 'snapshot.json']);
-  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(snapshot, `${kind}.db`)), 1);
+  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(snapshot, `${kind}.db`)), 2);
   assert.deepEqual(taskTitles(join(snapshot, 'runtime.db')), ['升级前的任务']);
   assert.equal(manifest(snapshot).profileId, manifest(dir).profileId);
 
@@ -127,18 +127,18 @@ test('a failing step stops with UPGRADE_FAILED, starts no services and resumes f
   await seedV1(dir);
   const failed = await openWith(dir, { plan: { failRuntime: true } });
   assert.equal(failed.error?.code, 'UPGRADE_FAILED');
-  assert.match(failed.error.message, /runtime\.db v1→v2: injected runtime step failure/);
+  assert.match(failed.error.message, /runtime\.db v2→v3: injected runtime step failure/);
   assert.equal(failed.services, false);
   // app-state.db committed its step; runtime.db rolled its step back entirely (no half-applied DDL).
-  assert.equal(version(join(dir, 'app-state.db')), 2);
-  assert.equal(version(join(dir, 'runtime.db')), 1);
+  assert.equal(version(join(dir, 'app-state.db')), 3);
+  assert.equal(version(join(dir, 'runtime.db')), 2);
   assert.equal(read(join(dir, 'runtime.db'), db => db.prepare("SELECT 1 FROM pragma_table_info('workstreams') WHERE name='v2_label'").get()), undefined);
   const meta = manifest(dir);
   assert.equal(meta.state, 'upgrading');
-  assert.deepEqual([meta.upgrade.from, meta.upgrade.to], [1, 2]);
+  assert.deepEqual([meta.upgrade.from, meta.upgrade.to], [2, 3]);
   assert.deepEqual(upgrades(dir), [meta.upgrade.backup]);
 
-  // This (v1) build must not touch an unfinished upgrade to a newer version.
+  // This (v2) build must not touch an unfinished upgrade to a newer version.
   const before = tree(dir);
   const old = await openWith(dir, { plan: null });
   assert.deepEqual([old.info?.readOnly, old.services], [true, false]);
@@ -148,7 +148,7 @@ test('a failing step stops with UPGRADE_FAILED, starts no services and resumes f
   const resumed = await openWith(dir);
   assert.equal(resumed.error, undefined, JSON.stringify(resumed.error));
   assert.equal(resumed.info.readOnly, false);
-  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 2, kind);
+  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 3, kind);
   assert.equal(read(join(dir, 'app-state.db'), db => db.prepare('SELECT COUNT(*) AS n FROM upgrade_notes').get().n), 1);
   assert.equal(manifest(dir).state, 'ready');
   assert.deepEqual(upgrades(dir), [meta.upgrade.backup]);
@@ -163,13 +163,13 @@ test('whole-group rollback restores both databases from the pre-upgrade backup a
   const { backup } = manifest(dir).upgrade;
 
   const result = await rollbackUpgrade(dir);
-  assert.deepEqual(result.versions, { 'app-state': 1, runtime: 1 });
+  assert.deepEqual(result.versions, { 'app-state': 2, runtime: 2 });
   assert.match(result.setAside, /^failed-[0-9a-f-]{36}$/);
   assert.equal(manifest(dir).state, 'ready');
   // The databases the failed upgrade left are kept for diagnosis, never deleted.
   const aside = join(dir, 'upgrade', result.setAside);
   assert.ok(readdirSync(aside).includes('app-state.db'));
-  assert.equal(version(join(aside, 'app-state.db')), 2);
+  assert.equal(version(join(aside, 'app-state.db')), 3);
   assert.deepEqual(upgrades(dir), [backup, result.setAside].sort());
 
   // This build opens the restored group normally with the data from before the upgrade.
@@ -179,7 +179,7 @@ test('whole-group rollback restores both databases from the pre-upgrade backup a
     const { tasks } = await p.orchestration.listTasks({ workstreamId: 'ws_default' });
     assert.deepEqual(tasks.map(task => task.title), ['升级前的任务']);
   } finally { await p.close(); }
-  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 1, kind);
+  for (const kind of ['app-state', 'runtime']) assert.equal(version(join(dir, `${kind}.db`)), 2, kind);
 });
 
 test('a newer Profile stays whole-group read-only with zero side effects', async t => {
@@ -209,9 +209,9 @@ test('restoring an older snapshot upgrades it behind its own pre-upgrade backup;
 
   const restored = await openWith(join(root, 'restored'), { source: join(root, 'snapshot-v1') });
   assert.equal(restored.error, undefined, JSON.stringify(restored.error));
-  assert.equal(version(join(root, 'restored', 'runtime.db')), 2);
+  assert.equal(version(join(root, 'restored', 'runtime.db')), 3);
   assert.deepEqual(taskTitles(join(root, 'restored', 'runtime.db')), ['升级前的任务']);
-  assert.match(upgrades(join(root, 'restored'))[0], /^v1-/);
+  assert.match(upgrades(join(root, 'restored'))[0], /^v2-/);
 
   // A v2 snapshot cannot be restored by this v1 build.
   const q = await openProfile(join(root, 'restored'));
@@ -384,7 +384,7 @@ test('a corrupt database is reported as corrupt and kept byte for byte', async t
   const result = await startWith(root);
   assert.deepEqual([result.kind, result.problem], ['failed', 'corrupt']);
   assert.equal(result.diagnostics.databases.runtime.header, 'not-sqlite');
-  assert.equal(result.diagnostics.databases['app-state'].userVersion, 1);
+  assert.equal(result.diagnostics.databases['app-state'].userVersion, 2);
   assert.deepEqual(tree(dir), before);
   assert.equal(classifyStartupError({ code: 'UPGRADE_FAILED' }), 'upgrade-failed');
   assert.equal(classifyStartupError({ code: 'BUSY' }), 'busy');
@@ -432,7 +432,7 @@ test('startup recovery: export diagnostics, then restore an existing backup chos
 const pendingMarker = root => join(root, 'profiles', 'restore-pending.json');
 const sidecars = ['', '-wal', '-shm', '-journal'];
 
-/** A v1 Profile under `<root>/profiles/default` whose v1 -> v2 upgrade failed (state `upgrading`). */
+/** A v2 Profile under `<root>/profiles/default` whose v2 -> v3 upgrade failed (state `upgrading`). */
 async function failedUpgrade(t) {
   const { root, dir } = await initialized(t);
   const failed = await openWith(dir, { plan: { failRuntime: true } });
@@ -451,7 +451,7 @@ test('C1: an older build refuses to roll back an upgrade that started from a new
   const failed = await openWith(dir, { plan: { v3: true, failV3: true } });
   assert.equal(failed.error?.code, 'UPGRADE_FAILED');
   const meta = manifest(dir);
-  assert.deepEqual([meta.state, meta.upgrade.from, meta.upgrade.to], ['upgrading', 2, 3]);
+  assert.deepEqual([meta.state, meta.upgrade.from, meta.upgrade.to], ['upgrading', 3, 4]);
 
   const before = tree(dir);
   await assert.rejects(rollbackUpgrade(dir), { code: 'INCOMPATIBLE' });
@@ -461,7 +461,7 @@ test('C1: an older build refuses to roll back an upgrade that started from a new
   // The v2 build understands the v2 snapshot and rolls the group back.
   const rolled = await openWith(dir, { op: 'rollback' });
   assert.equal(rolled.error, undefined, JSON.stringify(rolled.error));
-  assert.deepEqual(rolled.info.versions, { 'app-state': 2, runtime: 2 });
+  assert.deepEqual(rolled.info.versions, { 'app-state': 3, runtime: 3 });
   assert.equal(manifest(dir).state, 'ready');
 });
 
@@ -524,7 +524,7 @@ test('H2: a startup rollback ends with a notice and quits instead of rerunning t
   assert.equal(typeof startup.rollbackUpgradeAtStartup, 'function');
   const rolled = await startup.rollbackUpgradeAtStartup(dir, rollbackUpgrade);
   assert.equal(rolled.next, 'quit');
-  assert.deepEqual(rolled.result.versions, { 'app-state': 1, runtime: 1 });
+  assert.deepEqual(rolled.result.versions, { 'app-state': 2, runtime: 2 });
   assert.match(rolled.notice.detail, /upgrade\/failed-\*/);
   assert.match(rolled.notice.detail, /旧版本/);
   assert.equal(manifest(dir).state, 'ready');
@@ -563,7 +563,7 @@ test('H4: a database missing mid-rollback is still classified upgrade-failed and
   assert.deepEqual([failed.kind, failed.error?.code, failed.problem], ['failed', 'MISSING', 'upgrade-failed']);
 
   const rolled = await rollbackUpgrade(dir);
-  assert.deepEqual(rolled.versions, { 'app-state': 1, runtime: 1 });
+  assert.deepEqual(rolled.versions, { 'app-state': 2, runtime: 2 });
   const back = await startWith(root);
   assert.equal(back.kind, 'opened');
   try {
@@ -573,10 +573,10 @@ test('H4: a database missing mid-rollback is still classified upgrade-failed and
 
   // A newer build's upgrade (or one without its backup) missing a database stays `missing`.
   const upgrading = (from, to, upgrade) => ({ manifest: { state: 'upgrading', upgrade: { from, to, backup: 'v9-x' } }, upgrade });
-  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(2, 3, ['v9-x'])), 'missing');
-  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 2, [])), 'missing');
-  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 2, ['v9-x'])), 'upgrade-failed');
-  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(1, 1, [])), 'upgrade-failed');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(3, 4, ['v9-x'])), 'missing');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(2, 3, [])), 'missing');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(2, 3, ['v9-x'])), 'upgrade-failed');
+  assert.equal(classifyStartupError({ code: 'MISSING' }, upgrading(2, 2, [])), 'upgrade-failed');
 });
 
 test('M1: the rollback client fails fast when its worker dies and terminates a worker that never exits', { timeout: 20000 }, async t => {

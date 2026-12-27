@@ -84,14 +84,14 @@ async function until(read, timeout = 4_000) {
   assert.fail('Expected session state did not appear');
 }
 
-function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-session-test-')), start } = {}) {
+function setup(t, scenario = 'normal', { dir = mkdtempSync(join(cwd, '.agent-session-test-')), start, requestTimeoutMs=850 } = {}) {
   const trace = join(dir, 'rpc.jsonl');
   const manager = new AgentSessionManager({
     launch: (_id, workdir, events) => new CodexAppServerPilot(
       spawn(process.execPath, [join(cwd, 'tests/fixtures/mock-codex-app-server.mjs'), scenario, trace], {
         cwd: workdir, stdio: 'pipe', windowsHide: true,
       }),
-      events, 850, [], null,
+      events, requestTimeoutMs, [], null,
     ),
     ...(start ?? {}),
   });
@@ -547,9 +547,12 @@ test('queued messages are process-local and are empty after a restart', async (t
 });
 
 test('/clear freshContext starts a brand new thread while preserving prior timeline turns', async (t) => {
-  const { manager, sent, turns, status } = setup(t);
+  // The process launch can exceed 850ms while build and UI suites are running.
+  const { manager, sent, turns, status } = setup(t,'normal',{requestTimeoutMs:5000});
   const session = await manager.create({ cwd, policy: 'workspace-write', title: '保留标题' });
-  assert.equal((await manager.send(session.id, { text: 'first turn' })).status, 'accepted');
+  assert.equal(session.status,'idle',session.error??session.status);
+  const first = await manager.send(session.id, { text: 'first turn' });
+  assert.equal(first.status, 'accepted', JSON.stringify(first));
   await until(() => status(session.id) === 'idle');
   assert.equal(sent('thread/start').length, 1);
   assert.equal(sent('thread/resume').length, 0);
@@ -835,4 +838,431 @@ test('a mid-start permission pick cannot lift the running read-only ceiling befo
     permission: manager.list()[0].permission, effectivePermission: manager.list()[0].effectivePermission, network: true,
   });
   assert.deepEqual(landed, { policy: 'full-auto', network: true, permission: { permissionMode: 'full-access', readOnly: false } });
+});
+
+test('direct folder completion requests shutdown but waits for OS exit before settlement', async t => {
+  let listeners = 0, finished = 0, exit;
+  const ended = new Promise(resolve => { exit = resolve; });
+  const manager = new AgentSessionManager({
+    beginDirectFolderTurn: async () => ({ finish: async () => { finished++; } }),
+    launch: (_id, _cwd, events) => ({
+      ...scriptedPermissionDriver('codex', events),
+      exitConfirmed: { then(callback) { listeners++; return ended.then(callback); } },
+    }),
+  });
+  t.after(() => manager.dispose());
+  const session = await manager.create({ cwd, policy: 'workspace-write' });
+  assert.equal((await manager.send(session.id,{text:'first'})).status,'accepted');
+  await delay(20);
+  assert.equal(finished,0);
+  assert.equal((await manager.send(session.id,{text:'again'})).status,'not_accepted');
+  exit();
+  await delay(10);
+  assert.equal(listeners, 1);
+  assert.equal(finished, 1);
+});
+
+test('working terminal evidence is checked on enqueue and again after the queue drains',async t=>{
+ const {manager,sent,status}=setup(t);
+ let valid=true,checks=0;
+ manager.deps.validateArtifact=async()=>{checks++;return valid};
+ const {id}=await manager.create({cwd,policy:'read-only'});
+ await manager.send(id,{text:'WAIT_FOR_INTERRUPT'});
+ const input={text:'stale frame',artifactGuard:{instanceId:'fixture',token:'once'}};
+ assert.equal((await manager.enqueue(id,input)).queued,true);
+ valid=false;
+ await manager.interrupt(id);
+ await until(()=>status(id)==='idle');
+ manager.resumeQueue(id);
+ await until(()=>checks>=2||sent('turn/start').length>1);
+ assert.equal(sent('turn/start').length,1);
+ assert.equal((await manager.enqueue(id,input)).ok,false);
+});
+
+test('revoke after the pre-turn snapshot stops the driver before delivery and releases the lease',async t=>{
+ let allowed=true,finished=0;
+ const {manager,sent}=setup(t,'normal',{start:{beginDirectFolderTurn:async()=>{
+   allowed=false;
+   return {finish:async()=>{finished++}};
+ }}});
+ const {id}=await manager.create({cwd,policy:'workspace-write'});
+ const result=await manager.send(id,{text:'no delivery',dispatchAllowed:()=>allowed});
+ assert.equal(result.status,'not_accepted');
+ assert.equal(sent('turn/start').length,0);
+ assert.equal(finished,1);
+});
+
+test('gap between history check and writer lease', async t=>{
+ const {roomTurn,directSnapshotTurn}=await import('../dist-electron/artifact-host/room-turn.js')
+ const {WorkspaceWriteMutex}=await import('../dist-electron/agent-runtime/workspace-write-mutex.js')
+ const {WorkspaceSnapshotManager}=await import('../dist-electron/snapshots/snapshot-manager.js')
+ const {openProfile}=await import('../dist-electron/persistence/sqlite/client.js')
+ const {mkdirSync,writeFileSync,utimesSync}=await import('node:fs')
+ const dir=mkdtempSync(join((await import('node:os')).tmpdir(),'gap-')),root=dir+'/project';mkdirSync(root)
+ const p=await openProfile(dir+'/profile');t.after(async()=>{await p.close();rmSync(dir,{recursive:true,force:true})})
+ const m=new WorkspaceSnapshotManager(p.appState,dir+'/store'),mutex=new WorkspaceWriteMutex()
+ function put(data){writeFileSync(root+'/a',data);utimesSync(root+'/a',1700000000,1700000000)}
+ put('AAA');const old=(await m.capture(root)).snapshot.snapshotId
+ const {manager,sent}=setup(t,'normal',{start:{beginDirectFolderTurn:async({sessionId,turnKey,expectedSnapshotId})=>{
+   put('BBB')
+   const lease=await directSnapshotTurn(m,mutex,root,sessionId,turnKey,expectedSnapshotId)
+   return lease
+ }}})
+ const {id}=await manager.create({cwd:root,policy:'workspace-write'})
+ const agents={createReady:async()=>({id,policy:'workspace-write',permission:{readOnly:false}}),send:async(...args)=>{
+ const result=await manager.send(...args);
+ assert.equal(result.status,'not_accepted');
+ return result
+ },close:async()=>{}}
+ await assert.rejects(roomTurn(agents,root,'main',[{name:'me',text:'test'}],async()=>{},new AbortController().signal,new Set(),()=>false,()=>m.matchesWorking(root,old),undefined,()=>true,old),/未被接受|变化|失效/)
+ assert.equal(sent('turn/start').length,0)
+ await assert.rejects(directSnapshotTurn(m,mutex,root,id,'stale',old),/变化/)
+ await (await directSnapshotTurn(m,mutex,root,id,'ordinary')).finish()
+})
+
+for (const mode of ['before-lock', 'during-save', 'revoked', 'cancelled'])
+  test('direct refusal preserves the active baseline and untracked additions ' + mode, async (t) => {
+    const { directSnapshotTurn } = await import('../dist-electron/artifact-host/room-turn.js');
+    const { WorkspaceWriteMutex } = await import('../dist-electron/agent-runtime/workspace-write-mutex.js');
+    const { WorkspaceSnapshotManager } = await import('../dist-electron/snapshots/snapshot-manager.js');
+    const { openProfile } = await import('../dist-electron/persistence/sqlite/client.js');
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'refused-')),
+      root = join(dir, 'project');
+    mkdirSync(root);
+    const p = await openProfile(join(dir, 'profile'));
+    t.after(async () => {
+      await p.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const m = new WorkspaceSnapshotManager(p.appState, join(dir, 'store')),
+      mutex = new WorkspaceWriteMutex();
+    const old = (await m.capture(root)).snapshot.snapshotId;
+    const add = () => writeFileSync(join(root, 'new.txt'), 'synthetic');
+    const capture = m.capture.bind(m);
+    if (mode === 'during-save')
+      m.capture = (cwd, opts) => {
+        if (opts.trigger === 'pre-turn') add();
+        return capture(cwd, opts);
+      };
+    let allowed = true;
+    const { manager, sent } = setup(t, 'normal', {
+      start: {
+        beginDirectFolderTurn: async ({ sessionId, turnKey, expectedSnapshotId }) => {
+          if (mode === 'before-lock' || mode === 'revoked') add();
+          const lease = await directSnapshotTurn(m, mutex, root, sessionId, turnKey, expectedSnapshotId);
+          if (mode === 'cancelled') add();
+          allowed = false;
+          return lease;
+        },
+      },
+    });
+    const { id } = await manager.create({ cwd: root, policy: 'workspace-write' });
+    assert.equal(await m.matchesWorking(root, old), true);
+    const result = await manager.send(id, {
+      text: 'do not deliver',
+      expectedSnapshotId: mode === 'revoked' ? undefined : old,
+      dispatchAllowed: () => allowed,
+    });
+    assert.equal(result.status, 'not_accepted');
+    assert.equal(sent('turn/start').length, 0);
+    assert.deepEqual(await m.status(root), {
+      baseSnapshotId: old,
+      entries: [{ path: 'new.txt', status: 'added' }],
+    });
+    await mutex.snapshotExclusive(root, async () => {});
+    assert.equal((await m.restoreSnapshot(root, old)).deletedFiles, 0);
+    assert.equal(readFileSync(join(root, 'new.txt'), 'utf8'), 'synthetic');
+  });
+
+test('early driver exit before a refusal cannot activate the protection snapshot', async (t) => {
+  let exit;
+  const exited = new Promise((resolve) => {
+    exit = resolve;
+  });
+  const decisions = [];
+  const manager = new AgentSessionManager({
+    beginDirectFolderTurn: async () => ({
+      finish: async (mode) => {
+        decisions.push(mode);
+      },
+    }),
+    launch: (_id, _cwd, events) => ({
+      ...scriptedPermissionDriver('codex', events),
+      exitConfirmed: exited,
+      startTurn: async () => {
+        exit();
+        await delay(10);
+        return { status: 'not_accepted', reason: 'closed' };
+      },
+    }),
+  });
+  t.after(() => manager.dispose());
+  const { id } = await manager.create({ cwd, policy: 'workspace-write' });
+  assert.equal((await manager.send(id, { text: 'synthetic' })).status, 'not_accepted');
+  assert.deepEqual(decisions, ['protect']);
+});
+
+for (const mode of ['postError','timeout','success']) test(mode==='postError' ? 'post-turn failure reaches close, prevents retries and releases after exit' : mode==='timeout'
+ ? 'room timeout, early acknowledgement and late completion protect the baseline until OS exit'
+ : 'normal room completion activates the edited baseline', async t=>{
+ const {directSnapshotTurn}=await import('../dist-electron/artifact-host/room-turn.js');
+ const {WorkspaceSnapshotManager}=await import('../dist-electron/snapshots/snapshot-manager.js');
+ const {openProfile}=await import('../dist-electron/persistence/sqlite/client.js');
+ const {realpathSync,mkdirSync,writeFileSync}=await import('node:fs');
+ const dir=realpathSync(mkdtempSync(join((await import('node:os')).tmpdir(),'room-exit-')));
+ const cwd=join(dir,'project');
+ mkdirSync(cwd);
+ const profile=await openProfile(join(dir,'profile'));
+ const snapshots=new WorkspaceSnapshotManager(profile.appState,join(dir,'store'));
+ t.after(async()=>{await profile.close();rmSync(dir,{recursive:true,force:true})});
+ const old=(await snapshots.capture(cwd)).snapshot.snapshotId;
+ const modes=[];
+ const timeout=mode==='timeout';
+ const capture=snapshots.capture.bind(snapshots);
+ snapshots.capture=async (path,options)=>{
+   if(mode==='postError' && options.trigger==='post-turn')throw Error('synthetic post failure');
+   return capture(path,options);
+ };
+ const {RoomWatch}=await import('../dist-electron/artifact-host/room-watch.js');
+ const {WorkspaceWriteMutex,writeScopeKey}=await import('../dist-electron/agent-runtime/workspace-write-mutex.js');
+ const mutex=new WorkspaceWriteMutex(),key=writeScopeKey(cwd);
+ let exit,complete,finished=0,unknown=false;
+ const exited=new Promise(r=>exit=r);
+ const manager=new AgentSessionManager({
+  beginDirectFolderTurn:async({turnKey,sessionId})=>{
+   const lease=await directSnapshotTurn(snapshots,mutex,cwd,sessionId,turnKey);
+   return {finish:async mode=>{modes.push(mode);try{return await lease.finish(mode)}finally{finished++}}};
+  },
+  launch:(_id,_cwd,events)=>({
+   ...scriptedPermissionDriver('codex',events),exitConfirmed:exited,
+   startTurn:async({turnKey})=>{
+    complete=()=>events.onTurnCompleted(turnKey,{turnId:turnKey,stopReason:'completed',finalText:'',diff:null,usage:null,error:null});
+    return {status:'accepted'};
+   },interrupt:async()=>true,
+  })
+ });
+ t.after(()=>manager.dispose());
+ const {id}=await manager.create({cwd,policy:'workspace-write'});
+ assert.equal((await manager.send(id,{text:'synthetic'})).status,'accepted');
+ writeFileSync(join(cwd,'edited.txt'),'edited');
+ if(!timeout){
+   complete();await delay(15);
+   assert.equal(finished,0);
+   assert.equal(mutex.tryAcquire(key,'other','rollback',()=>{}),null);
+   mutex.forget('other');
+   exit();await until(()=>finished===1);
+   assert.deepEqual(modes,['activate']);
+   const status=await snapshots.status(cwd);
+   if(mode==='postError'){
+     assert.deepEqual(status,{baseSnapshotId:old,entries:[{path:'edited.txt',status:'added'}]});
+     assert.equal((await manager.send(id,{text:'no retry'})).status,'not_accepted');
+     await assert.rejects(manager.close(id,{requireExit:true}),/写后快照保存失败/);
+     const again=mutex.tryAcquire(key,'retry','rollback',()=>{});assert.ok(again);again.release();
+     return;
+   }
+   assert.notEqual(status.baseSnapshotId,old);
+   assert.deepEqual(status.entries,[]);
+   exit();return;
+ }
+ const watch=new RoomWatch(()=>{manager.fenceWriterUntilExit(id);unknown=true;void manager.interrupt(id)},25,200);
+ watch.renew();assert.equal(unknown,false);
+ await until(()=>unknown);
+ unknown=false;
+ complete();await delay(10);
+ assert.equal(finished,0);
+ assert.equal(!!mutex.tryAcquire(key,'retry','retry',()=>{}),false);
+ mutex.forget('retry');
+ assert.deepEqual(modes,[]);
+ exit();await until(()=>finished===1);
+ assert.deepEqual(modes,['protect']);
+ assert.deepEqual(await snapshots.status(cwd),{baseSnapshotId:old,entries:[{path:'edited.txt',status:'added'}]});
+ const {snapshots:history}=await snapshots.list(cwd);
+ assert.ok(history.some(s=>s.trigger==='post-turn' && s.snapshotId!==old));
+ const next=mutex.tryAcquire(key,'retry','retry',()=>{});assert.ok(next);next.release();
+});
+
+for (const control of [false,true]) test('rebuild '+control+' gap between history check and writer lease', async t=>{
+ const {roomTurn,directSnapshotTurn}=await import('../dist-electron/artifact-host/room-turn.js')
+ const {WorkspaceWriteMutex}=await import('../dist-electron/agent-runtime/workspace-write-mutex.js')
+ const {WorkspaceSnapshotManager}=await import('../dist-electron/snapshots/snapshot-manager.js')
+ const {openProfile}=await import('../dist-electron/persistence/sqlite/client.js')
+ const {mkdirSync,writeFileSync,utimesSync}=await import('node:fs')
+ const dir=mkdtempSync(join((await import('node:os')).tmpdir(),'gap-')),root=dir+'/project';mkdirSync(root)
+ const p=await openProfile(dir+'/profile');t.after(async()=>{await p.close();rmSync(dir,{recursive:true,force:true})})
+ const m=new WorkspaceSnapshotManager(p.appState,dir+'/store'),mutex=new WorkspaceWriteMutex()
+ function put(data){writeFileSync(root+'/a',data);utimesSync(root+'/a',1700000000,1700000000)}
+ put('AAA');const old=(await m.capture(root)).snapshot.snapshotId
+ const {manager,sent}=setup(t,'normal',{start:{beginDirectFolderTurn:async({sessionId,turnKey,expectedSnapshotId})=>{
+   assert.equal(expectedSnapshotId,old);writeFileSync(root+'/new.txt','synthetic')
+   const lease=await directSnapshotTurn(m,mutex,root,sessionId,turnKey,expectedSnapshotId)
+   return lease
+ }}})
+ const {id}=await manager.create({cwd:root,policy:'workspace-write'})
+ const agents={createReady:async()=>({id,policy:'workspace-write',permission:{readOnly:false}}),send:async(...args)=>{
+ const result=await manager.send(...args);
+ console.log({status:result.status});assert.equal(result.status,'not_accepted');
+ return result
+ },close:async()=>{}}
+ assert.ok(await m.matchesWorking(root,old));if(control)writeFileSync(root+'/new.txt','synthetic');else await assert.rejects(roomTurn(agents,root,'main',[{name:'me',text:'test'}],async()=>{},new AbortController().signal,new Set(),()=>false,()=>m.matchesWorking(root,old),undefined,()=>true,old),/未被接受|变化|失效/)
+ assert.equal(sent('turn/start').length,0)
+
+ const actual=await m.status(root)
+ assert.deepEqual(actual,{baseSnapshotId:old,entries:[{path:'new.txt',status:'added'}]})
+ await mutex.snapshotExclusive(root,async()=>{})
+ const count=(await m.restoreSnapshot(root,old)).deletedFiles
+ const value=(await import('node:fs')).readFileSync(root+'/new.txt','utf8')
+ console.log(JSON.stringify({control,actual,old,count,value,dispatch:sent('turn/start').length}))
+ assert.equal(count,0);assert.equal(value,'synthetic')
+})
+
+for(const reason of ['completed','failed','interrupted','transport'])test('OS exit settles once after '+reason+' and releases the cross-entry writer lock',async t=>{
+
+ const {WorkspaceWriteMutex,writeScopeKey}=await import('../dist-electron/agent-runtime/workspace-write-mutex.js');
+ const mutex=new WorkspaceWriteMutex(),key=writeScopeKey(cwd);
+ let exit,complete,finished=0,mode;
+ const exited=new Promise(r=>exit=r);
+ const manager=new AgentSessionManager({
+  beginDirectFolderTurn:async({turnKey})=>{
+   const lease=mutex.tryAcquire(key,turnKey,'old',()=>{});
+   assert.ok(lease);
+   return {finish:async disposition=>{mode=disposition;finished++;lease.release()}};
+  },
+  launch:(_id,_cwd,events)=>({
+   ...scriptedPermissionDriver('codex',events),exitConfirmed:exited,
+   startTurn:async({turnKey})=>{
+    complete=()=>reason==='transport'?events.onExit('disconnect'):events.onTurnCompleted(turnKey,{turnId:turnKey,stopReason:reason,finalText:'',diff:null,usage:null,error:null});
+    return {status:'accepted'};
+   },interrupt:async()=>true,
+  })
+ });
+ t.after(()=>manager.dispose());
+ const {id}=await manager.create({cwd,policy:'workspace-write',roomPolicy:'workspace-write',network:true});
+ assert.equal((await manager.send(id,{text:'synthetic'})).status,'accepted');
+
+ complete();await delay(25);
+ const before=mutex.tryAcquire(key,'next','next',()=>{})
+ assert.equal(finished,0);assert.equal(before,null);
+ mutex.forget('next');
+ exit();await until(()=>finished===1);exit();await delay(10);
+ assert.equal(finished,1);assert.equal(mode,reason==='completed'?'activate':'protect');
+ const lease=mutex.tryAcquire(key,'next','rollback',()=>{});assert.ok(lease);lease.release();
+});
+
+test('R2 hidden writer declines a question, rejects late success and protects the lease until OS exit', async t => {
+  let exit, response, stops = 0;
+  const exitConfirmed = new Promise(resolve => { exit = resolve; });
+  const modes = [];
+  const manager = new AgentSessionManager({
+    beginDirectFolderTurn: async () => ({ finish: async mode => modes.push(mode) }),
+    launch: (_id, _cwd, events) => ({
+      ...scriptedPermissionDriver('codex', events), exitConfirmed,
+      async startTurn({ turnKey }) {
+        response = await events.onRequest(turnKey, {
+          kind: 'question', method: 'request_user_input', toolInput: '', signal: new AbortController().signal,
+          questions: [{ id: 'q', prompt: 'Confirm?', options: [], allowOther: true, header: '' }],
+        });
+        events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'late', diff: null, usage: null, error: null });
+        return { status: 'accepted' };
+      },
+      async close() { stops++; },
+    }),
+  });
+  t.after(async () => { exit(); await manager.dispose(); });
+  const { id } = await manager.createReady({ cwd, policy: 'workspace-write', roomPolicy: 'workspace-write' });
+  assert.equal((await manager.send(id, { text: 'synthetic' })).status, 'accepted');
+  assert.deepEqual(response, { decision: 'decline' });
+  assert.equal(manager.roomNeedsInput(id), true);
+  assert.equal(manager.sessionBusy(id), false);
+  assert.equal(manager.getTimeline(id).turns.at(-1).status, 'failed');
+  assert.match(manager.getTimeline(id).turns.at(-1).error, /补充信息后重试/);
+  assert.ok(stops > 0);
+  const closing = manager.close(id);
+  await delay(20);
+  assert.deepEqual(modes, []);
+  assert.ok(manager.pendingWriter(id));
+  exit();
+  await closing;
+  assert.deepEqual(modes, ['protect']);
+});
+
+test('room confirmation stays blocked after close deadline and until late writer settlement', async t => {
+  const { RoomWriterGate } = await import('../dist-electron/artifact-host/room-writer-gate.js');
+  const gate = new RoomWriterGate();
+  const finish = gate.begin(cwd);
+  let stops=0;
+  const modes = [];
+  let exit;
+  const exitConfirmed = new Promise(resolve => { exit = resolve; });
+  const manager = new AgentSessionManager({
+    beginDirectFolderTurn: async () => ({finish: async mode => { modes.push(mode); }}),
+    launch: (_id, _cwd, events) => ({
+      ...scriptedPermissionDriver('codex', events), exitConfirmed,
+      startTurn: async () => ({status: 'accepted'}),
+      close: async () => {stops++;},
+    }),
+  });
+  t.after(() => manager.dispose());
+  const {id} = await manager.create({cwd, policy:'workspace-write', roomPolicy:'workspace-write'});
+  assert.equal((await manager.send(id,{text:'fixture'})).status,'accepted');
+  manager.fenceWriterUntilExit(id);
+  gate.markUnknown(cwd);
+  assert.throws(()=>gate.confirm(cwd),/仍在等待/);
+  await assert.rejects(manager.close(id,{requireExit:true}),/尚未确认退出/);
+  const pending = manager.pendingWriter(id);
+  assert.ok(pending);
+  finish(pending);
+  assert.deepEqual(modes,[]);
+  assert.throws(()=>gate.confirm(cwd),/仍在等待/);
+  exit();
+  await pending;
+  await Promise.all([manager.close(id,{requireExit:true}),manager.close(id,{requireExit:true})]);
+  assert.equal(stops,1);
+  assert.equal(manager.isRoomSession(id),false);
+  assert.deepEqual(modes,['protect']);
+  assert.ok(gate.blocked(cwd));
+  gate.confirm(cwd);
+  assert.equal(gate.blocked(cwd),false);
+});
+
+test('room workers never enter standalone session history, even while an idle reader is warm', async t => {
+  const store = await sessionHistory();
+  const start = await store.start();
+  const { manager } = setup(t, 'normal', { start });
+  const { id } = await manager.createReady({ cwd, policy: 'read-only', roomPolicy: 'read-only' });
+  assert.equal(manager.list().length, 0);
+  assert.equal((await manager.send(id, { text: 'room-only attachment contents' })).status, 'accepted');
+  await until(() => manager.roomReady(id));
+  await start.history.journal.flush();
+  assert.deepEqual(await store.profile.history.historySessions({ kind: 'direct' }), []);
+  await manager.close(id, { requireExit: true });
+  await start.history.journal.flush();
+  assert.deepEqual(await store.profile.history.historySessions({ kind: 'direct' }), []);
+});
+
+test('a retiring room reader keeps the exact OS process until a late exit and reaps once', async t => {
+  const child = spawn(process.execPath, ['-e', 'process.stdout.write("ready");process.stdin.resume()'], {stdio:'pipe'});
+  t.after(()=>{ if(child.exitCode===null)child.kill(); });
+  await new Promise(resolve=>child.stdout.once('data',resolve));
+  const exitConfirmed = new Promise(resolve=>child.once('exit',resolve));
+  let closes=0;
+  const manager = new AgentSessionManager({
+    launch: (_id,_cwd,events)=>({
+      ...scriptedPermissionDriver('codex',events), exitConfirmed,
+      get processExited(){return child.exitCode!==null},
+      close: async()=>{closes++},
+    }),
+  });
+  t.after(()=>manager.dispose());
+  const {id}=await manager.createReady({cwd,policy:'read-only',roomPolicy:'read-only'});
+  await assert.rejects(manager.close(id,{requireExit:true}),/尚未确认退出/);
+  assert.equal(child.exitCode,null);
+  assert.ok(manager.isRoomSession(id));
+  assert.equal(manager.roomReady(id),false);
+  child.stdin.end();
+  await exitConfirmed;
+  await Promise.all([manager.close(id,{requireExit:true}),manager.close(id,{requireExit:true})]);
+  assert.equal(child.exitCode,0);
+  assert.equal(closes,1);
+  assert.equal(manager.isRoomSession(id),false);
 });

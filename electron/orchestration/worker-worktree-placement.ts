@@ -9,6 +9,7 @@ import {
 import { withGitLocks, gitChanged } from '../git/git-lock.js';
 import { FULL_GIT_OID, runGitCommand, validateGitRefName } from '../git/git-exec.js';
 import { OrchestrationError } from './orchestration-types.js';
+import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 
 export const WORKER_BRANCH_PREFIX = 'aha/worker/';
 export const RUN_INTEGRATION_BRANCH_PREFIX = 'aha/run/';
@@ -130,17 +131,15 @@ export async function prepareWorkerWorktreePlacement(
     Boolean(input.branch?.trim()) ||
     Boolean(input.baseBranch?.trim());
 
-  const inspected = await inspectGitRepo(input.baseCwd);
-  if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) {
+  const capability = await inspectWorkspaceDirectory(input.baseCwd);
+  if (!capability.ok || capability.kind === 'folder' || capability.gitState !== 'ready') {
+    if (!capability.ok) throw new OrchestrationError(capability.code, capability.error, { reason: capability.code, detail: capability.detail });
     if (explicitWorktreeRequested) {
-      const detail = !inspected.ok
-        ? inspected.error
-        : !inspected.isGitRepo
-          ? 'Current directory is not a Git repository.'
-          : 'Git repository has no commits yet (HEAD does not resolve).';
+      const reason = capability.kind === 'folder' ? 'folder_no_git_worktree' : 'git_unborn_head';
+      const detail = capability.kind === 'folder' ? 'Current directory is not a Git repository.' : 'Git repository has no commits yet (HEAD does not resolve).';
       throw new OrchestrationError(
-        'worktree_failed',
-        `${detail} Pass --no-worktree to run the worker directly in ${input.baseCwd}.`
+        reason,
+        `${detail} Pass --no-worktree to run the worker directly in ${input.baseCwd}.`, { reason }
       );
     }
     return {
@@ -153,6 +152,9 @@ export async function prepareWorkerWorktreePlacement(
       repoRootPath: null,
     };
   }
+
+  const inspected = await inspectGitRepo(input.baseCwd);
+  if (!inspected.ok || !inspected.isGitRepo || !inspected.rootPath || !inspected.head) throw new OrchestrationError('worktree_failed', 'Git 仓库状态已变化，请重试。');
 
   const listed = await listGitWorktrees(inspected.rootPath);
   const mainWorktreeRoot =
