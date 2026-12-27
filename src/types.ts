@@ -677,6 +677,7 @@ export interface AgentSessionsApi {
   skills: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ skills: CodexSkillOption[] }>;
   setSkillEnabled: (opts: { id: string; path: string; enabled: boolean }) => AgentSessionResult;
   plugins: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ plugins: CodexPluginOption[] }>;
+  setPluginEnabled?: (opts: { id: string; pluginId: string; enabled: boolean }) => AgentSessionResult;
   searchFiles: (opts: { id: string; query: string }) => AgentSessionResult<{ files: CodexFileMatch[] }>;
   attachImage: (opts: { id: string; name: string; mime: string; data: string }) =>
     AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'localImage' }> }>;

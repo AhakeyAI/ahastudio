@@ -70,6 +70,33 @@ export const SKILL_SOURCE_LABELS: Record<SkillSourceKind, { label: string; skill
   other: { label: '技能', skillLabel: '技能' },
 };
 
+const PLUGIN_ACRONYMS: Readonly<Record<string, string>> = {
+  api: 'API',
+  cad: 'CAD',
+  cli: 'CLI',
+  mcp: 'MCP',
+  sdk: 'SDK',
+  ui: 'UI',
+  ux: 'UX',
+  gdocs: 'Google Docs',
+  gdrive: 'Google Drive',
+  gsheets: 'Google Sheets',
+};
+
+/** Formats a plugin identifier like `structural-biology` or `android-cli-plugin` for badges and search. */
+export function formatPluginBadgeLabel(pluginId: string | null | undefined): string | null {
+  const raw = pluginId?.trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(/-plugin$/iu, '');
+  const whole = PLUGIN_ACRONYMS[cleaned.toLowerCase()];
+  if (whole) return whole;
+  return cleaned
+    .split(/[-_]+/u)
+    .filter(Boolean)
+    .map((part) => PLUGIN_ACRONYMS[part.toLowerCase()] ?? (part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(' ') || raw;
+}
+
 export function resolveSkillSourceKind(skill: Pick<CodexSkillOption, 'path' | 'scope' | 'pluginId'>): SkillSourceKind {
   const normalizedPath = skill.path.replaceAll('\\', '/');
   if (skill.pluginId || normalizedPath.includes('/.codex/plugins/') || normalizedPath.includes('/.agents/plugins/')) {
@@ -109,6 +136,8 @@ export function scoreSkill(skill: CodexSkillOption, query: string): number | nul
   const description = skill.description.toLowerCase();
   const scope = skill.scope.toLowerCase();
   const sourceLabel = SKILL_SOURCE_LABELS[resolveSkillSourceKind(skill)].label.toLowerCase();
+  const pluginLabel = formatPluginBadgeLabel(skill.pluginId)?.toLowerCase() ?? '';
+  const pluginRaw = skill.pluginId?.toLowerCase() ?? '';
 
   const scores = [
     scoreQueryMatch({
@@ -129,6 +158,27 @@ export function scoreSkill(skill: CodexSkillOption, query: string): number | nul
       boundaryBase: 24,
       includesBase: 26,
     }),
+    ...(pluginLabel ? [
+      scoreQueryMatch({
+        value: pluginLabel,
+        query,
+        exactBase: 30,
+        prefixBase: 32,
+        boundaryBase: 34,
+        includesBase: 36,
+      }),
+    ] : []),
+    ...(pluginRaw && pluginRaw !== pluginLabel ? [
+      scoreQueryMatch({
+        value: pluginRaw,
+        query,
+        exactBase: 30,
+        prefixBase: 32,
+        boundaryBase: 34,
+        includesBase: 36,
+        boundaryMarkers: ['-', '_'],
+      }),
+    ] : []),
     scoreQueryMatch({
       value: scope,
       query,

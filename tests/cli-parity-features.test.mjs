@@ -10,6 +10,13 @@ import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialect
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
 import { findAcpSkill, parseAcpAvailableCommands, scanAcpDiskSkills } from '../dist-electron/agent-drivers/acp/acp-skills.js';
 import {
+  extractAntigravityPluginSkills,
+  formatAntigravityPluginName,
+  parseAntigravityPlugins,
+  setAntigravityPluginEnabled,
+  toAntigravityPluginOptions,
+} from '../dist-electron/agent-drivers/acp/antigravity-plugins.js';
+import {
   acpReplayTimeline,
   listAcpThreads,
   loadAcpThread,
@@ -665,4 +672,72 @@ test('ACP edge cases: empty loaded title falls back cleanly, auth_required gives
   await firstSteer;
   assert.ok(steerPromptId !== null);
   send({ id: steerPromptId, result: { stopReason: 'end_turn' } });
+});
+
+test('Antigravity plugins: parses JSON, extracts enabled plugin skills with SKILL.md descriptions, and rejects bad ids', async (t) => {
+  assert.equal(driverCapabilities('antigravity').plugins, true);
+  assert.equal(formatAntigravityPluginName('structural-biology'), 'Structural Biology');
+  assert.equal(formatAntigravityPluginName('android-cli-plugin'), 'Android CLI');
+  assert.equal(formatAntigravityPluginName('gemini-api'), 'Gemini API');
+  assert.equal(formatAntigravityPluginName('gdocs'), 'Google Docs');
+
+  const root = mkdtempSync(join(tmpdir(), 'aha-agy-plugins-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bioDir = join(root, 'structural-biology');
+  mkdirSync(join(bioDir, 'skills', 'alphafold_database_fetch_and_analyze'), { recursive: true });
+  const afSkillFile = join(bioDir, 'skills', 'alphafold_database_fetch_and_analyze', 'SKILL.md');
+  writeFileSync(afSkillFile, '---\nname: alphafold-database-fetch-and-analyze\ndescription: Retrieve and analyze AlphaFold structures.\n---\n', 'utf8');
+
+  const rawJson = JSON.stringify([
+    {
+      name: 'structural-biology',
+      enabled: true,
+      version: '1.3.0',
+      source: 'antigravity-plugins-official',
+      path: bioDir,
+      skills: ['alphafold-database-fetch-and-analyze', 'alphafold3', 'uv'],
+      rules: ['AGENTS.md'],
+      mcpServers: ['structure_viewer'],
+    },
+    {
+      name: 'chemistry',
+      enabled: true,
+      version: '1.1.0',
+      source: 'antigravity-plugins-official',
+      skills: ['uv', 'rdkit-general'],
+    },
+    {
+      name: 'data-agent-kit-plugin',
+      enabled: false,
+      version: '1.4.0',
+      source: 'antigravity-plugins-official',
+      skills: ['bigquery-ai-ml'],
+    },
+    {
+      name: 'moonlit-gauze-theme',
+      enabled: true,
+    },
+  ]);
+
+  const parsed = parseAntigravityPlugins(rawJson);
+  assert.equal(parsed.length, 4);
+
+  const options = toAntigravityPluginOptions(parsed);
+  assert.equal(options[0].displayName, 'Structural Biology');
+  assert.equal(options[0].developer, '官方插件');
+  assert.equal(options[0].category, 'v1.3.0');
+  assert.match(options[0].description, /3 项技能/);
+  assert.match(options[3].description, /主题/);
+
+  const skills = extractAntigravityPluginSkills(parsed);
+  assert.deepEqual(skills.map((s) => s.name), ['alphafold-database-fetch-and-analyze', 'alphafold3', 'uv', 'rdkit-general']);
+  assert.equal(skills[0].path, afSkillFile);
+  assert.equal(skills[0].description, 'Retrieve and analyze AlphaFold structures.');
+  assert.equal(skills[0].pluginId, 'structural-biology');
+  assert.equal(skills[0].scope, 'app');
+  assert.equal(skills[1].path, 'agy-plugin-skill:structural-biology:alphafold3');
+  assert.equal(skills.some((s) => s.name === 'bigquery-ai-ml'), false, 'disabled plugin skills must be excluded');
+
+  await assert.rejects(setAntigravityPluginEnabled('--evil', true), /无效的插件标识/);
+  await assert.rejects(setAntigravityPluginEnabled('bad id', false), /无效的插件标识/);
 });

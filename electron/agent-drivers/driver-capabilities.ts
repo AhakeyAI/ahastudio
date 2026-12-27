@@ -102,7 +102,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).
   antigravity: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.antigravity, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true,
-    compact: true, skills: true, history: true, orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true, supportsSteer: true,
+    compact: true, skills: true, plugins: true, history: true, orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true, supportsSteer: true,
     hookApprovalDialect: 'top-level',
   },
   // Effort is each agent's `thought_level` session option. Orchestration: Grok starts the ACP

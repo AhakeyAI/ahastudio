@@ -552,6 +552,7 @@ const api = {
     skills: (opts) => ipcRenderer.invoke('agent-sessions:skills', opts),
     setSkillEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-skill-enabled', opts),
     plugins: (opts) => ipcRenderer.invoke('agent-sessions:plugins', opts),
+    setPluginEnabled: (opts) => ipcRenderer.invoke('agent-sessions:set-plugin-enabled', opts),
     searchFiles: (opts) => ipcRenderer.invoke('agent-sessions:search-files', opts),
     attachImage: (opts) => ipcRenderer.invoke('agent-sessions:attach-image', opts),
     attachFile: (opts) => ipcRenderer.invoke('agent-sessions:attach-file', opts),

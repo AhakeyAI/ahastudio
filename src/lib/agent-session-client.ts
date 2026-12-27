@@ -227,6 +227,10 @@ export const codexCatalogClient = {
     if (!api?.models) return Promise.resolve([]);
     return api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
   },
+  invalidateSkills(sessionId?: string): void {
+    if (sessionId) skillRequests.delete(sessionId);
+    else skillRequests.clear();
+  },
   skills(sessionId: string, force = false): Promise<CodexSkillOption[]> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.skills) return Promise.resolve([]);

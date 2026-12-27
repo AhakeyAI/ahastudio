@@ -12,6 +12,11 @@ import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
 import { findAcpSkill, scanAcpDiskSkills } from '../agent-drivers/acp/acp-skills.js';
+import {
+  listAntigravityPlugins,
+  listAntigravityPluginSkills,
+  setAntigravityPluginEnabled,
+} from '../agent-drivers/acp/antigravity-plugins.js';
 import { acpReplayTimeline, listAcpThreads, loadAcpThread } from '../agent-drivers/acp/acp-thread-history.js';
 import { findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
 import { claudeThreadTimeline, listClaudeThreads, readClaudeThread } from '../agent-drivers/claude/claude-thread-history.js';
@@ -75,6 +80,11 @@ const catalogSchema = z.object({ id, reload: z.boolean().optional() }).strict();
 const modelsSchema = z.object({ id: id.optional() }).strict();
 const searchSchema = z.object({ id, query: z.string().max(200) }).strict();
 const skillSwitchSchema = z.object({ id, path: absolutePath, enabled: z.boolean() }).strict();
+const pluginSwitchSchema = z.object({
+  id,
+  pluginId: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u),
+  enabled: z.boolean(),
+}).strict();
 const imageSchema = z.object({
   id,
   name: z.string().trim().min(1).max(200),
@@ -132,7 +142,7 @@ const isInside = (root: string, path: string) => {
 const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'create', 'send', 'enqueue', 'unqueue', 'resume-queue', 'steer', 'interrupt', 'respond', 'answer', 'close',
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
-  'set-permission', 'approve-auto-review-denial',
+  'set-permission', 'approve-auto-review-denial', 'set-plugin-enabled',
 ]);
 /** Bounded local state mutations drained by `stopStateIpc()` on quit (never long-running CLI handshakes). */
 const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
@@ -215,10 +225,19 @@ export function registerAgentSessionsIpc(
     if (info.provider === 'antigravity' || info.provider === 'opencode') {
       const live = manager.skills(sessionId);
       const disk = scanAcpDiskSkills(info.provider, info.cwd);
-      if (live.length === 0) return disk;
-      if (!reload) return live;
-      const seen = new Set(live.map((item) => item.name.toLowerCase()));
-      return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+      const base = live.length === 0
+        ? disk
+        : !reload
+          ? live
+          : (() => {
+              const seen = new Set(live.map((item) => item.name.toLowerCase()));
+              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+            })();
+      if (info.provider !== 'antigravity') return base;
+      const pluginSkills = await listAntigravityPluginSkills(reload, info.cwd);
+      if (pluginSkills.length === 0) return base;
+      const seen = new Set(base.map((item) => item.name.toLowerCase()));
+      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
     }
     return [];
   };
@@ -380,8 +399,18 @@ export function registerAgentSessionsIpc(
     return {};
   });
   secure('plugins', catalogSchema, async (input) => {
-    if (!sessionInfo(input.id).capabilities.plugins) return { plugins: [] };
-    return { plugins: await requireCatalog().listPlugins(sessionCwd(input.id)) };
+    const info = sessionInfo(input.id);
+    if (!info.capabilities.plugins) return { plugins: [] };
+    if (info.provider === 'antigravity') {
+      return { plugins: await listAntigravityPlugins(input.reload, info.cwd) };
+    }
+    return { plugins: await requireCatalog().listPlugins(info.cwd) };
+  });
+  secure('set-plugin-enabled', pluginSwitchSchema, async (input) => {
+    const info = requireCapability(input.id, 'plugins', '插件');
+    if (info.provider !== 'antigravity') throw new Error('当前会话驱动不支持在此启停插件');
+    await setAntigravityPluginEnabled(input.pluginId, input.enabled, info.cwd);
+    return {};
   });
   // `@` searches the session's folder itself, so it works the same for every driver.
   secure('search-files', searchSchema, async (input) => ({

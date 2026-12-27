@@ -614,7 +614,8 @@ test('capability table: legacy providers fall back to Codex, policies never wide
     'Codex keeps every capability it had');
   for (const id of ['claude', 'antigravity', 'grok', 'opencode', 'pi']) {
     const caps = AGENT_DRIVER_CAPABILITIES[id];
-    assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.plugins || caps.network, false, id);
+    assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.network, false, id);
+    assert.equal(caps.plugins, id === 'antigravity', `${id} plugins`);
     assert.equal(caps.skills, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} skills`);
     assert.equal(caps.history, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} history`);
     assert.equal(caps.orchestration, true, `${id} orchestration`);
