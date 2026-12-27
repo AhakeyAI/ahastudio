@@ -58,7 +58,7 @@ test('template origin: stored with the Workstream, removed with it, and never in
   electron.ipcMain.handle = (channel, fn) => handlers.set(channel, fn);
   electron.ipcMain.removeHandler = (channel) => handlers.delete(channel);
   t.after(() => Object.assign(electron.ipcMain, { handle, removeHandler }));
-  const registration = registerWorkstreamIpc({ liveWindow: () => ({ webContents: { id: 7 } }), send: () => {} }, {
+  const registration = registerWorkstreamIpc({ liveWindow: () => ({ isDestroyed: () => false, webContents: { id: 7, isDestroyed: () => false, send: () => {} } }), send: () => {} }, {
     service: rt.service, orchestratorSessionId: () => null, ensureOrchestratorSession: async () => 's', sendToOrchestrator: async () => ({ accepted: true }),
     resolveRepo: async (path) => ({ rootPath: path, defaultBranch: 'main' }),
     skillStatus: async (cliId) => (cliId === 'codex' ? 'installed' : 'missing'),
