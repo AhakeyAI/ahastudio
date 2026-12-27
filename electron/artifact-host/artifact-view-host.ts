@@ -1,5 +1,5 @@
 import { centeredRoom, firstSurface } from './room-state-service.js';
-import { buildReader, outputs, buildNotice, historyNotice } from '../artifacts/build-preview.js';
+import { buildReader, inspectBuildIndex, outputs, buildNotice, historyNotice } from '../artifacts/build-preview.js';
 import { workspaceKey } from '../snapshots/snapshot-manager.js';
 import { NativeHost } from './native-host.js';
 import { nativeDescriptor } from '../artifacts/adapters/native-surface.js';
@@ -292,7 +292,7 @@ export class ArtifactViewHost {
     if (currentScene) this.workspaceBinding.saveScene(d.artifactId, version, currentScene);
     return { snapshotId: version };
   }
-  async detect(cwd: string, localUrls?: string[], snapshotId?: string) {
+  async detect(cwd: string, localUrls?: string[], snapshotId?: string, folderChoice = false) {
     const { rootPath } = await this.workspaceBinding.inspect(cwd);
     const manager = this.workspaceBinding.snapshots;
     if (snapshotId && snapshotId !== 'working') {
@@ -312,13 +312,16 @@ export class ArtifactViewHost {
     const policy = this.bindPolicy(rootPath);
     const authorized = () => policy.canPreviewBuild?.() ?? false;
     const builds: PreparedArtifact['descriptor'][] = [];
-    if (authorized())
+    if (folderChoice || authorized())
       for (const name of outputs) {
         const entry = name + '/index.html';
         if (files.has(entry)) continue;
         try {
-          const reader = await buildReader(rootPath, entry, authorized);
-          await reader.read(reader.page);
+          if (folderChoice) await inspectBuildIndex(rootPath, name);
+          else {
+            const reader = await buildReader(rootPath, entry, authorized);
+            await reader.read(reader.page);
+          }
           builds.push({
             ...webDescriptor(rootPath, 'web-static', entry),
             buildPreview: buildNotice,

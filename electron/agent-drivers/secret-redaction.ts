@@ -3,6 +3,20 @@ import type { WorkerTimelineEvent } from '../orchestration/worker-timeline.js';
 
 const REDACTED = '<redacted>';
 
+export const credentialName =
+  /[\w-]*(?:API[-_]?KEY|ACCESS[-_]?KEY|SECRET(?:[-_]?KEY)?|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PWD|CREDENTIAL|COOKIE|PRIVATE[-_]?KEY)/;
+
+const queryCredential = new RegExp(String.raw`((?:^|&)(?:[\w-]+\.)*${credentialName.source}[ \t]*=)[^&]+`, 'gi');
+
+// An argv element is already decoded by the shell. Inside a URL value even
+// quotes, whitespace and operators are data. Leave scripts to their own parser.
+export function redactArgumentQuery(argument: string): string {
+  return argument.replace(
+    /^((?:[\w.-]+=)?(?:[a-z][\w+.-]*:\/\/[^?#]*|[\w./%~-]*)\?)([^#]*)/i,
+    (_, head, query: string) => head + query.replace(queryCredential, '$1***'),
+  );
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

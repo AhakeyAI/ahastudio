@@ -229,3 +229,14 @@ test('R3 launch, rejected dispatch, uncertain delivery and async failed turns pr
   await assert.rejects(turn({ send: async () => ({ status: 'not_accepted', reason: '讨论权限已变化，未派发' }) }), /讨论权限已变化/);
   assert.equal(blocked, 2);
 });
+
+test('R4 daily room entries share the onboarding product and confirmation rules', () => {
+  const products = renderer.roomProducts(['code-diff', 'room-centered', 'terminal-cli', 'web-static',
+    'native-window', 'mobile-simulator', 'markdown'].map((kind) => ({ kind })));
+  assert.deepEqual(products.map((d) => d.kind), ['web-static', 'markdown']);
+  assert.ok(renderer.needsFolderChoice({ products }));
+  assert.ok(renderer.needsFolderChoice({ products: [], existing: { id: 'project' } }));
+  assert.ok(renderer.needsFolderChoice({ products: [], overlap: 'parent' }));
+  assert.equal(renderer.needsFolderChoice({ products: [] }), false);
+  assert.equal(renderer.needsFolderChoice({ products: products.slice(0, 1) }), false);
+});

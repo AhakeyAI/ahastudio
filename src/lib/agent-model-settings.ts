@@ -304,7 +304,9 @@ export function globalModelRows(settings: AgentModelSettings, defaultCoordinator
       cliId: setting?.cliId ?? null,
       value: follows ? '跟随 Task agent' : setting?.cliId ? modelSummary(setting) : unset,
       mode: role === 'coordinator' ? null : modeLabel(setting),
-      note: hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : fallbackNote(setting),
+      note: role === 'coordinator' && setting?.cliId === 'opencode'
+        ? '仅作用于项目讨论室默认引擎（受限只读），工作台协调者自动选用其他已安装 CLI'
+        : hidden ? `默认 CLI 已在别处改为 ${cliLabel(setting!.cliId!)}。之前保存的 ${modelSummary(hidden)} 仍用于正在运行 ${cliLabel(hidden.cliId!)} 的协调者，重新保存这一项即可替换。` : fallbackNote(setting),
     };
   });
 }

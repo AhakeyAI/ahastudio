@@ -1,6 +1,7 @@
 import { stageOverlayCoordinator } from '../../lib/artifacts/stage-overlay-coordinator';
 import { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { RoomModelSettings } from './RoomModelSettings';
+import { RoomMarkdown } from './RoomMarkdown';
 import { RoomIcon } from './RoomIcon';
 import { portrait, audioEnvelope, recorder } from './room-media';
 import { roomError, type RoomState, type Member, type Job } from './room-model';
@@ -472,7 +473,7 @@ export function RoomSidebar({
                         </ol>
                       </details>
                     )}
-                    <div className="answer">{r.text}</div>
+                    <RoomMarkdown text={r.text} />
                     {r === failed && job?.engineIssue && configure(job.engineIssue)}
                     {r === lastWriter && unlock}
                     {job?.status === 'canceled' && (
@@ -511,7 +512,7 @@ export function RoomSidebar({
                     {job?.review && (
                       <details>
                         <summary>独立核对 · {job.id.slice(0, 7)}</summary>
-                        {job.review}
+                        <RoomMarkdown text={job.review} />
                       </details>
                     )}
                   </div>
@@ -893,14 +894,16 @@ export function RoomSidebar({
                 <p>
                   根据选区和问题自动提供相关源码。关闭后不再附加新源码摘录，已发送的内容仍可能保留在线程中。
                 </p>
-                {!state.demo && move && (
+                {!state.demo && (
                   <>
                     <p>
                       {state.detached ? '目录失效' : '已绑定'} · {state.project}
                     </p>
-                    <button className="link" onClick={move}>
-                      重定位文件夹
-                    </button>
+                    {move && state.detached && (
+                      <button className="link" onClick={move}>
+                        重定位文件夹
+                      </button>
+                    )}
                   </>
                 )}
                 <RoomModelSettings

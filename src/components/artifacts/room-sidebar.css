@@ -143,9 +143,33 @@
     white-space: pre-wrap;
   }
   article .answer {
-    white-space: pre-wrap;
+    white-space: normal;
     color: #2f344a;
     user-select: text;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    & :is(p, ul, ol, pre, blockquote, h1, h2, h3, h4, h5, h6) {
+      margin: 0.55em 0;
+    }
+    & :is(h1, h2, h3, h4, h5, h6) { font-size: 1.07em; }
+    & p { white-space: pre-wrap; color: inherit; font: inherit; }
+    & :is(ul, ol) { padding-left: 1.55em; }
+    & ul { list-style: disc; }
+    & ol { list-style: decimal; }
+    & > :first-child { margin-top: 0; }
+    & > :last-child { margin-bottom: 0; }
+    & pre, & table {
+      max-width: 100%;
+      overflow-x: auto;
+    }
+    & table { display: block; }
+    & pre {
+      white-space: pre;
+      padding: 10px 12px;
+      background: #eff1f6;
+      border-radius: 7px;
+    }
+    & pre code { padding: 0; line-height: 1.55; }
   }
   article .agent {
     font-weight: 600;

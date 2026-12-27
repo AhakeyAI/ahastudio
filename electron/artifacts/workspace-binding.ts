@@ -10,7 +10,10 @@ export class ArtifactWorkspaceBinding {
   async inspect(cwd: string) {
     const result = await inspectWorkspaceDirectory(cwd, { checkSelectable: true, userData: this.userData });
     if (!result.ok) throw new Error(result.error);
-    return { rootPath: await realpath(result.cwd), kind: result.kind, gitState: result.gitState };
+    return {
+      rootPath: await realpath(result.cwd), kind: result.kind, gitState: result.gitState,
+      repoRoot: result.rootPath, branch: result.branch,
+    };
   }
   private scenes = new Map<string, Record<string, unknown>>();
   private switcher?: (instanceId: string, snapshotId: string) => Promise<unknown>;

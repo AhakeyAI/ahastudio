@@ -52,8 +52,12 @@ test('workspace IPC inspect and init use the real userData root while shell keep
   const previous = ipcMain.handle;
   ipcMain.handle = (channel, handler) => handlers.set(channel, handler);
   t.after(() => { ipcMain.handle = previous; });
+  const refreshed = [];
   registerGitIpc({ liveWindow: () => ({ webContents: { id: 7, send() {} } }), getCurrentCwd: () => outside,
-    userDataDir: () => runtime, profileUserDataDir: () => userData });
+    userDataDir: () => runtime, profileUserDataDir: () => userData }, async (repo) => {
+    refreshed.push(repo);
+    if (refreshed.length === 2) throw Error('synthetic durable failure');
+  });
   const invoke = (channel, cwd) => handlers.get(channel)({ sender: { id: 7 } }, channel === 'git:init' ? { cwd } : { cwd, checkSelectable: true });
   for (const path of [userData, nested, runtime]) {
     assert.equal((await invoke('workspace:inspect', path)).code, 'restricted-path');
@@ -61,6 +65,20 @@ test('workspace IPC inspect and init use the real userData root while shell keep
     assert.equal(readdirSync(path).includes('.git'), false);
   }
   assert.equal((await invoke('workspace:inspect', outside)).ok, true);
+  assert.equal(refreshed.length, 0);
+  const initialized = await invoke('git:init', outside);
+  assert.equal(initialized.gitState, 'unborn');
+  assert.deepEqual(refreshed, [initialized]);
+  assert.equal((await invoke('git:init', outside)).ok, false);
+  assert.equal(refreshed.length, 1);
+  const failed = join(base, 'nosync');
+  mkdirSync(failed);
+  const sync = await invoke('git:init', failed);
+  assert.equal(sync.ok, false);
+  assert.match(sync.error, /已初始化.*重新探测/);
+  assert.equal((await invoke('workspace:inspect', failed)).kind, 'git');
+  assert.equal((await invoke('git:init', failed)).ok, false);
+  assert.equal(refreshed.length, 2);
 });
 
 test('macOS /tmp alias is safe before realpath while an ordinary symlink remains blocked', async t => {

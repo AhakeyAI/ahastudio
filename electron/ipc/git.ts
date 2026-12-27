@@ -1,7 +1,8 @@
 import { branchOutcomeDiff, compareBranches } from '../git/git-compare.js';
 import { generateGitMessage } from '../git/git-commit-message.js';
 import { gitCapabilities, runGitCommand } from '../git/git-exec.js';
-import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
+import { stat } from 'node:fs/promises';
+import { inspectWorkspaceDirectory, type WorkspaceInspectResult } from '../git/workspace-inspect.js';
 import { gitError, observeGitWrites } from '../git/git-lock.js';
 import { deleteMergedBranch } from '../git/git-merge-proof.js';
 import { remoteTargets, syncRemote } from '../git/git-remotes.js';
@@ -103,7 +104,10 @@ export function notifyGitRefresh(ctx: IpcContext, rootPath?: string, commonDir?:
   if (contents && !contents.isDestroyed?.()) contents.send('git:changed', { rootPath, commonDir });
 }
 
-export function registerGitIpc(ctx: IpcContext): void {
+export function registerGitIpc(
+  ctx: IpcContext,
+  initialized: (repo: Extract<WorkspaceInspectResult, { ok: true }>) => Promise<void>,
+): void {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
   const authorizeError = 'Sender is not the main window';
 
@@ -177,9 +181,19 @@ export function registerGitIpc(ctx: IpcContext): void {
       const inspected = await inspectWorkspaceDirectory(cwd, { checkSelectable: true, userData: ctx.profileUserDataDir?.() });
       if (!inspected.ok) return inspected;
       if (inspected.kind !== 'folder' || !inspected.gitInstalled) return { ok: false, code: 'git-init-unavailable', error: '当前目录无法初始化为 Git 仓库' };
+      const before = await stat(inspected.rootPath, { bigint: true });
       const result = await runGitCommand(['init'], { cwd: inspected.rootPath });
       if (result.exitCode !== 0) return { ok: false, code: 'git-error', error: result.stderr.trim() || 'Git 初始化失败' };
-      return inspectWorkspaceDirectory(inspected.rootPath, { checkSelectable: true, userData: ctx.profileUserDataDir?.() });
+      try {
+        const repo = await inspectWorkspaceDirectory(inspected.rootPath, { checkSelectable: true, userData: ctx.profileUserDataDir?.() });
+        const after = await stat(inspected.rootPath, { bigint: true });
+        if (!repo.ok || repo.kind !== 'git' || repo.rootPath !== inspected.rootPath ||
+            before.ino !== after.ino || before.dev !== after.dev) throw Error('目录已变化');
+        await initialized(repo);
+        return repo;
+      } catch {
+        return { ok: false, code: 'git-error', error: 'Git 已初始化，但项目仓库状态同步失败，请重新探测目录，无需再次初始化。' };
+      }
     },
   });
 

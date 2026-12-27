@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import {
   mkdtempSync,
   mkdirSync,
@@ -20,6 +21,8 @@ import { WorkstreamTaskStore } from '../dist-electron/workstream/workstream-task
 import { ArtifactWorkspaceBinding } from '../dist-electron/artifacts/workspace-binding.js';
 import { WorkspaceWriteMutex, writeScopeKey } from '../dist-electron/agent-runtime/workspace-write-mutex.js';
 import { roomDemo } from '../dist-electron/artifact-host/room-demo.js';
+import { WorkspaceSnapshotManager } from '../dist-electron/snapshots/snapshot-manager.js';
+import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 
 function temp(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'room-r3-')));
@@ -337,3 +340,94 @@ for (const promotion of [
     assert.equal(!!rows[0].execution.refreshed, ['existing', 'clean', 'late', 'masked'].includes(promotion));
     assert.equal(rows[1].text, 'ok');
   });
+
+for (const kind of ['folder', 'git'])
+  test('R4 changing content during the final Git probe invalidates a ' + kind + ' relocation', async (t) => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'room-r4-')));
+    const old = join(base, 'old'), dest = join(base, 'moved'), dir = join(base, 'private');
+    mkdirSync(old);
+    writeFileSync(join(old, 'index.html'), 'same');
+    execFileSync('git', ['init', '-q', '-b', 'r4', old]);
+    const profile = await openProfile(dir);
+    t.after(async () => {
+      await profile.close();
+      rmSync(base, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const store = await runtimeStore(t, base);
+    const ws = store.createWorkstream({ title: 'race', orchestratorCwd: old, repos: [{
+      rootPath: old, label: 'local', kind, gitState: kind === 'git' ? 'unborn' : 'none',
+    }] });
+    store.setActiveWorkstream(ws.id);
+    const binding = new ArtifactWorkspaceBinding(new WorkspaceSnapshotManager(profile.appState, join(base, 'store')), dir);
+    const inspect = binding.inspect.bind(binding);
+    let probes = 0, confirmations = 0;
+    binding.inspect = (root) => {
+      const result = inspect(root);
+      if (root === dest && ++probes === 2) writeFileSync(join(dest, 'index.html'), 'altered');
+      return result;
+    };
+    const service = new RoomRelocate(store, binding, new WorkspaceWriteMutex(), dir, async () => dest,
+      async () => { confirmations++; return false; }, () => false);
+    await service.check(ws.id, true);
+    renameSync(old, dest);
+    await assert.rejects(service.move(ws.id), /目录内容已变化/);
+    assert.equal(confirmations, 0);
+    assert.deepEqual(await service.move(ws.id), {});
+    assert.equal(confirmations, 1);
+    await store.flushDurable();
+    store.close();
+    const loaded = await runtimeStore(t, base);
+    assert.deepEqual(loaded.getWorkstream(ws.id).repos, ws.repos);
+    loaded.close();
+  });
+
+test('R4 invalid folder binding upgrades only at a verified Git root and persists with the original identity', async (t) => {
+  const base = temp(t), old = join(base, 'old'), dest = join(base, 'git'), profile = join(base, 'private');
+  mkdirSync(old);
+  const store = await runtimeStore(t, base);
+  const ws = store.createWorkstream({ title: 'upgrade', orchestratorCwd: old,
+    repos: [{ rootPath: old, label: 'local', kind: 'folder', gitState: 'none' }] });
+  store.setActiveWorkstream(ws.id);
+  const mutex = new WorkspaceWriteMutex();
+  let picked = dest, confirm = () => true;
+  const binding = new ArtifactWorkspaceBinding({ measureWorkingDigest: async (root) => ({ dirtyHash: root }) }, profile);
+  const service = new RoomRelocate(store, binding, mutex, profile, async () => picked, async () => confirm(), () => false);
+  await service.check(ws.id, true);
+  await assert.rejects(service.move(ws.id), /原目录仍然有效/);
+  renameSync(old, dest);
+  execFileSync('git', ['init', '-q', '-b', 'r4-branch', dest]);
+  picked = join(dest, 'nested');
+  mkdirSync(picked);
+  await assert.rejects(service.move(ws.id), /真实项目目录/);
+  picked = dest;
+  confirm = () => false;
+  assert.deepEqual(await service.move(ws.id), {});
+  confirm = () => {
+    renameSync(dest, join(base, 'moved-again'));
+    mkdirSync(dest);
+    return true;
+  };
+  await assert.rejects(service.move(ws.id), /已变化/);
+  assert.equal(store.getWorkstream(ws.id).repos[0].rootPath, old);
+  assert.equal(store.getWorkstream(ws.id).repos[0].kind, 'folder');
+  picked = join(base, 'moved-again');
+  confirm = () => true;
+  const lease = mutex.tryAcquire(writeScopeKey(picked), 'held', 'agent', () => {});
+  await assert.rejects(service.move(ws.id), /占用/);
+  lease.release();
+  await service.move(ws.id);
+  assert.equal(service.history(picked), old);
+  store.close();
+  const loaded = await runtimeStore(t, base);
+  const [repo] = loaded.getWorkstream(ws.id).repos;
+  assert.equal(repo.repoId, ws.repos[0].repoId);
+  assert.equal(repo.rootPath, picked);
+  assert.equal(repo.kind, 'git');
+  assert.equal(repo.gitState, 'unborn');
+  assert.equal(repo.defaultBranch, 'r4-branch');
+  const moveBack = new RoomRelocate(loaded, binding, mutex, profile, async () => dest, async () => true, () => false);
+  renameSync(picked, join(base, 'git-away'));
+  await assert.rejects(moveBack.move(ws.id), /真实项目目录/);
+  assert.equal(loaded.getWorkstream(ws.id).repos[0].rootPath, picked);
+  loaded.close();
+});

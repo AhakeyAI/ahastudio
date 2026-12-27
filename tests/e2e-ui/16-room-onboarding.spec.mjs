@@ -66,11 +66,11 @@ async function launch(ctx, createProfile = true) {
   if (createProfile) await status(app.page, 'pending');
   return app;
 }
-async function pick(app, cwd, confirm = '确认') {
+async function pick(app, cwd, confirm = '确认', label = '选择或新建本地文件夹') {
   const native = dialogs(app);
   await native.nextOpenDialog({ filePaths: cwd ? [cwd] : [] });
   if (cwd) await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: confirm });
-  await button(app.page, '选择或新建本地文件夹').click();
+  await button(app.page, label).click();
 }
 async function workbench(page) {
   await button(page, '开发工作台').click();
@@ -253,6 +253,11 @@ spec('16-room-ready', 'R3 ready shortcut, expired demo, skip and manual reentry,
   assert.ok(coordinator);
   assert.notEqual(coordinator.cliId, 'opencode');
   assert.notEqual(coordinator.model, 'local/reviewer');
+  await button(page, '设置').click();
+  await button(page, 'CLI 与 Agent').click();
+  await page.getByRole('tab', { name: '协作与调度' }).click();
+  await page.locator('.ams-row-note', { hasText: '仅作用于项目讨论室默认引擎（受限只读），工作台协调者自动选用其他已安装 CLI' }).waitFor();
+  await page.locator('.settings-back').click();
   renameSync(join(ctx.root, 'opencode'), join(ctx.root, 'opencode.removed'));
   await page.evaluate(() => window.vibeMeet.localTools.refresh(['opencode']));
   await send(page, 'R3_OPENCODE_MISSING');
@@ -301,16 +306,28 @@ async function repository(ctx, name, ready) {
   return dir;
 }
 
-spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection and reuse of existing projects', async (t, ctx) => {
-  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
-  fixture(ctx, { extra: ['claude'] });
-  const repo = await repository(ctx, 'multi', true);
-  const unborn = await repository(ctx, 'unborn', false);
+async function multiEntryFolders(ctx) {
+  const parent = join(ctx.root, 'projects');
+  mkdirSync(parent);
+  const repo = await repository(ctx, join('projects', 'multi'), true);
   const bad = join(ctx.root, 'invalid');
   mkdirSync(bad);
   writeFileSync(join(bad, '.git'), 'invalid gitfile');
   mkdirSync(join(repo, 'nested'));
   for (const name of ['index.html', 'other.html']) writeFileSync(join(repo, name), '<!doctype html>' + name);
+  const mixed = join(ctx.root, 'mixed');
+  mkdirSync(join(mixed, 'dist'), { recursive: true });
+  writeFileSync(join(mixed, 'index.html'), '<h1>source</h1>');
+  writeFileSync(join(mixed, 'dist/index.html'), '<h1>output</h1>');
+  symlinkSync(join(mixed, 'dist'), join(mixed, 'build'), 'junction');
+  return { parent, repo, bad, mixed };
+}
+
+spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection and reuse of existing projects', async (t, ctx) => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  fixture(ctx, { extra: ['claude'] });
+  const { parent, repo, bad, mixed } = await multiEntryFolders(ctx);
+  const unborn = await repository(ctx, 'unborn', false);
   const app = await launch(ctx);
   const { page } = app;
   await page.locator('.ro-summary').getByText(/已就绪：Claude Code/).waitFor();
@@ -326,6 +343,11 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   await setup(page).getByText(/Git 仓库状态异常/).waitFor();
   await pick(app, join(repo, 'nested'));
   await setup(page).getByText(/请直接选择仓库根目录/).waitFor();
+  await pick(app, mixed);
+  await button(page, 'dist/index.html').waitFor();
+  assert.equal(await setup(page).locator('.ro-products button').count(), 2);
+  await button(page, '重新选择').click();
+  assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
   await pick(app, repo);
   await setup(page).getByText(/Git 仓库 ·/).waitFor();
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
@@ -338,6 +360,9 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   assert.equal(project.repos[0].gitState, 'ready');
   await reopen(page);
   await next(page);
+  await pick(app, parent);
+  await setup(page).getByText(/父子嵌套/).waitFor();
+  await button(page, '重新选择').click();
   await pick(app, repo);
   await setup(page).getByText(/已绑定项目/).waitFor();
   await button(page, 'index.html').click();
@@ -362,6 +387,91 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   await reopen(page);
   await skip(page);
   await status(page, 'completed');
+  await quitApp(app);
+  await leakCheck(ctx);
+});
+
+spec('16-room-daily', 'R4 empty state and project sidebar use the R3 directory checks without reopening setup', async (t, ctx) => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  fixture(ctx, { extra: ['claude'] });
+  const { parent, repo, bad, mixed } = await multiEntryFolders(ctx);
+  const app = await launch(ctx);
+  const { page } = app;
+  await skip(page);
+  const daily = async (label, path) => {
+    await pick(app, path, '确认', label);
+    assert.equal(await setup(page).count(), 0);
+  };
+  const empty = '选择或新建文件夹';
+  const sidebar = '新建项目';
+  const folder = page.locator('.room-folder-dialog');
+  const projects = async () => {
+    const state = await snapshot(page);
+    return [state.activeWorkstreamId, state.workstreams.map((w) => w.id)];
+  };
+  const cancelMixed = async (label) => {
+    const before = await projects();
+    await daily(label, mixed);
+    await button(page, 'dist/index.html').waitFor();
+    assert.deepEqual(await folder.locator('.ro-products button').allInnerTexts(), ['index.html', 'dist/index.html']);
+    assert.deepEqual(await projects(), before);
+    const { normal, open } = await page.evaluate(async (cwd) => {
+      const api = window.vibeMeet.artifacts;
+      return { normal: await api.detect({ cwd }), open: await api.open({ cwd, kind: 'web-static', entry: 'dist/index.html' }) };
+    }, mixed);
+    assert.equal(normal.ok, true);
+    assert.ok(!normal.artifacts.some((d) => d.entry === 'dist/index.html'));
+    assert.equal(open.ok, false);
+    await button(page, '取消').click();
+    await folder.waitFor({ state: 'detached' });
+    assert.deepEqual(await projects(), before);
+  };
+  assert.equal((await page.evaluate((cwd) => window.vibeMeet.artifacts.detect({ cwd, folderChoice: true }), mixed)).ok, false);
+  await cancelMixed(empty);
+  assert.equal(await page.locator('.art-stage').count(), 0);
+  const unchanged = await projects();
+  await daily(empty, mixed);
+  await button(page, 'dist/index.html').waitFor();
+  renameSync(mixed, mixed + '-old');
+  mkdirSync(mixed);
+  writeFileSync(join(mixed, 'index.html'), '<h1>replacement</h1>');
+  await button(page, 'index.html').click();
+  await page.locator('.room-shell [role=alert]').filter({ hasText: '所选目录已变化' }).waitFor();
+  assert.deepEqual(await projects(), unchanged);
+  renameSync(mixed, mixed + '-replacement');
+  renameSync(mixed + '-old', mixed);
+  await daily(empty, bad);
+  await page.locator('.room-shell [role=alert]').filter({ hasText: 'Git 仓库状态异常' }).waitFor();
+  await daily(empty, repo);
+  await folder.getByText('other.html').waitFor();
+  await button(page, '取消').click();
+  assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
+  await daily(empty, repo);
+  await button(page, 'other.html').click();
+  await waitFor('chosen product', async () => (await page.getByLabel('当前产物').inputValue()) === 'other.html');
+  await status(page, 'skipped');
+  const initial = await snapshot(page);
+  const project = initial.workstreams.find((w) => w.id === initial.activeWorkstreamId);
+  assert.equal(project.repos[0].gitState, 'ready');
+  await cancelMixed(sidebar);
+  assert.equal(await page.getByLabel('当前产物').inputValue(), 'other.html');
+  await daily(sidebar, bad);
+  await page.locator('.room-shell [role=alert]').filter({ hasText: 'Git 仓库状态异常' }).waitFor();
+  await daily(sidebar, parent);
+  await folder.getByText(/父子嵌套/).waitFor();
+  await button(page, '取消').click();
+  await daily(sidebar, repo + '/');
+  await folder.getByText(/已绑定项目/).waitFor();
+  await button(page, 'index.html').click();
+  await waitFor('sidebar reuses binding', async () => (await page.getByLabel('当前产物').inputValue()) === 'index.html');
+  assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 1);
+  assert.equal((await snapshot(page)).activeWorkstreamId, project.id);
+  await status(page, 'skipped');
+  await daily(sidebar, mixed);
+  await button(page, 'dist/index.html').click();
+  await waitFor('authorized build selection', async () => (await page.getByLabel('当前产物').inputValue()) === 'dist/index.html');
+  await page.locator('.art-stage [role=status]').filter({ hasText: '当前构建预览（未纳入快照版本冻结）' }).waitFor();
+  assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 2);
   await quitApp(app);
   await leakCheck(ctx);
 });

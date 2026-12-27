@@ -23,4 +23,22 @@ if (process.env.AHA_E2E_CREATE_PROFILE === '1') {
     return { response: 0 };
   };
 }
+// R4 exercises a policy source that the current settings schema cannot
+// represent. Install the double exclusively in this isolated test process.
+if (process.env.AHA_E2E_ROOM_PERMISSIONS === '1') {
+  const { RoomHost } = await import('../../../dist-electron/artifact-host/room-host.js');
+  const toggle = RoomHost.prototype.toggle;
+  RoomHost.prototype.toggle = function (...args) {
+    const original = this.driverReadOnly;
+    const blocked = new Set();
+    this.driverReadOnly = (id) => blocked.has(id) || original(id);
+    globalThis.__ahaE2eRoomPermissions = (drivers) => {
+      blocked.clear();
+      for (const id of drivers) blocked.add(id);
+      this.refreshPermissions();
+    };
+    RoomHost.prototype.toggle = toggle;
+    return toggle.apply(this, args);
+  };
+}
 await import('../../../dist-electron/main.js');

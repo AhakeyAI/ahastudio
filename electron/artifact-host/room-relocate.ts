@@ -137,6 +137,8 @@ export class RoomRelocate {
         const current = this.project(id).repos[0];
         if (
           current.rootPath !== prior ||
+          current.kind !== repo.kind ||
+          (identity(prior) && this.valid(prior)) ||
           current.repoId !== repo.repoId ||
           this.blocked(id) ||
           this.store.isWorkstreamReadOnly(id) ||
@@ -147,9 +149,10 @@ export class RoomRelocate {
       check();
       const picked = await this.pick();
       if (!picked) return {};
-      const { rootPath: root, kind } = await this.binding.inspect(picked);
+      const selected = await this.binding.inspect(picked);
+      const { rootPath: root, kind, repoRoot } = selected;
       const proof = identity(root);
-      if (!proof || resolve(picked) !== root || kind !== repo.kind)
+      if (!proof || resolve(picked) !== root || repoRoot !== root || (kind !== repo.kind && kind !== 'git'))
         throw Error('请选择相同类型的真实项目目录');
       const conflict = () =>
         overlaps(
@@ -174,17 +177,35 @@ export class RoomRelocate {
       )
         return {};
       const pin = { root, identity: proof, hash, history: priorPin?.history ?? prior };
+      const available = () => {
+        if (proof !== identity(root) || conflict() !== overlap || this.mutex.holderOf(key(root)))
+          throw Error('目录身份或占用已变化，请重试');
+        check();
+      };
+      available();
       await this.save(id, pin);
-      if (
-        (await this.binding.inspect(root)).rootPath !== root ||
-        (await digest()) !== hash ||
-        proof !== identity(root) ||
-        conflict() !== overlap ||
-        this.mutex.holderOf(key(root))
-      )
-        throw Error('目录内容或占用已变化，请重试');
-      check();
-      this.store.relocateRepo(id, repo.repoId, prior, root);
+      try {
+        const latest = await this.binding.inspect(root);
+        if (
+          latest.rootPath !== root || latest.repoRoot !== root || latest.kind !== kind ||
+          latest.gitState !== selected.gitState || latest.branch !== selected.branch
+        )
+          throw Error('目录类型或仓库状态已变化，请重试');
+        // Git inspection yields to other writers. Recheck the approved content
+        // afterwards, then leave no await between the identity check and commit.
+        if ((await digest()) !== hash) throw Error('目录内容已变化，请重试并重新确认');
+        available();
+        this.store.relocateRepo(id, repo.repoId, prior, root, {
+          kind,
+          gitState: latest.gitState,
+          defaultBranch: kind === 'folder' ? null
+            : repo.gitState === 'ready' && latest.gitState === 'ready' ? repo.defaultBranch : latest.branch ?? 'main',
+        });
+      } catch (error) {
+        // A replacement at the original path shares its persisted identity file.
+        if (root === prior && priorPin) await this.save(id, priorPin);
+        throw error;
+      }
       this.pins.set(root, pin);
       this.store.setActiveWorkstream(id);
       await this.store.flushDurable();

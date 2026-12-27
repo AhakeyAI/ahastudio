@@ -20,11 +20,30 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
     for (let i = 0; i < 600 && !existsSync(join(root, name)); i++) await delay(50);
   };
   let answer;
-  if (text.split('当前用户请求：').at(-1).includes('安排分工')) {
+  const typed = '\n\n```ts\nconst API_KEY: string = "FAKE_TYP';
+  const parts = [
+    ['grouped', 'ED";\nfunction parse(token: string) { return token; }\nconst token = await getAccessToken();\nconst API_KEY = ("FAKE_GRO'],
+    ['named', 'UPED");\nlet token; token = await getAccessToken();\nconst session = { token: getAccessToken() };\n```\n\n```ruby\nlogin(user: "Alice", password: "FAKE_PAR'],
+    ['multiple', 'AM")\n```\n\n```ts\nconst username = "Alice", API_KEY: string = "FAKE_TYP'],
+    ['exports', 'ED2";\n```\n\n```sh\nexport X=x DB_PASSWORD=abc,user=FAKE_PA'],
+    ['inline', 'IR\nDB_PASSWORD=abc,user=FAKE_INLINE printenv DB_PASSWORD'],
+    ['env-prefix', '\n```\n\n```dotenv\nDB_PASSWORD = FAKE_ENV'],
+    ['env-tail', '(7!\n# end of value'],
+    ['default', '\n```\n\n```ts\nconst auth = (token: "auto" | string = "FAKE_DEF'],
+    ['flow', 'AULT") => token;\nconst parse = (token: "kind" | "tag") => token;\n```\n\n```yaml\ncredentials: {password: FAKE_YAML!9, user: dev}'],
+  ];
+  const tail = '\n```';
+  const rest = parts.map(([, chunk]) => chunk).join('') + tail;
+  const examples = "\n\n`export DB_PASSWORD=abc]FAKE_BRACKET`\n\nhttps://o'brien:FAKE_URL@example.invalid/path";
+  const rich = '\n\n中文**“按钮文案”**中文\n\n- 检查验证码按钮\n- design token\n\n```js\nconst value = 1;\n```\n\n[本地](file:///etc) [脚本](javascript:alert) ![图](https://example.invalid/p) <img src="bad" onerror="alert()"> TASK-42';
+  if (text.split('当前用户请求：').at(-1).includes('只读核对选区事实')) {
+    answer = '独立结果 Authorization: Basic FAKE_REVIEW SECRET_KEY=FAKE_REVIEW https://alice:1234!FAKE_REVIEW@example.invalid/' +
+      typed + rest + examples + rich;
+  } else if (text.split('当前用户请求：').at(-1).includes('安排分工')) {
     writeFileSync(join(root, 'text-only.json'), JSON.stringify(params.input));
     answer = JSON.stringify({
       answer: '已准备好',
-      assignments: [{ member: 'design', question: '复查颜色' }],
+      assignments: [{ member: 'design', question: '复查颜色 TOKEN=FAKE_TASK' }],
     });
     item('agentMessage', 'msg');
     delta('{');
@@ -71,14 +90,22 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
     emit('item/mcpToolCall/progress', { itemId: 'tool', message: '更新预览' });
     await pause('show-message');
     item('agentMessage', 'msg');
-    for (const part of '首段内容') delta(part);
+    const first = '首段内容 DB_PASSWORD==FAKE_LITERAL 密码输入框 TOKEN=FAKE_STREAM .sk-title SECRET_KEY=FAKE_SYNTH redis://:FAKE_';
+    delta(first);
     await pause('grow');
     const paragraph = '检查布局与对齐。\n'.repeat(70);
-    delta(paragraph);
+    const more = 'PARTIAL@example.invalid:6379/0' + typed;
+    delta(more);
+    await pause('typed');
+    for (const [name, chunk] of parts) {
+      delta(chunk);
+      await pause(name);
+    }
+    delta(tail + examples + '\n\n' + paragraph);
     await pause('scroll');
     delta('保留位置' + paragraph);
     await pause('finish');
-    answer = '首段内容' + paragraph + '保留位置' + paragraph + '全部完成';
+    answer = first + more + rest + examples + '\n\n' + paragraph + '保留位置' + paragraph + '全部完成' + rich;
   }
   item('agentMessage', 'msg', { text: answer }, true);
 }
@@ -375,10 +402,10 @@ spec(
       window.vibeMeet.artifacts.onRoom(({ state }) => {
         if (state.stream) window.patches.push(state);
         for (const row of state.rows ?? [])
-          window.exposed.push([row.text, row.job?.progress, row.job?.activities]);
+          window.exposed.push([row.text, row.job?.question, row.job?.review, row.job?.progress, row.job?.activities]);
       });
     });
-    await page.fill('#question', '@阿澈 检查支付区域');
+    await page.fill('#question', '@阿澈 检查支付区域 API_KEY=FAKE_INPUT');
     await page.press('#question', 'Enter');
     const cases = [
       ['continuation', 'curl -u *** https://example.invalid'],
@@ -422,14 +449,40 @@ spec(
     assert.equal(wire.hash, hash);
     assert.ok(wire.text.includes(join(cwd, 'index.html')));
     assert.match(wire.text, /确认支付.*purchase/);
-    assert.match(wire.text, /当前用户请求：检查支付区域/);
+    assert.match(wire.text, /当前用户请求：检查支付区域 API_KEY=FAKE_INPUT/);
     await waitFor('floating card tracks tool progress', async () =>
       (await probe('document.querySelector("#text").textContent', true)).includes('更新预览'),
     );
     release('show-message');
     await page.locator('.answer').filter({ hasText: '首段内容' }).waitFor();
     assert.ok(await page.locator('.receipt').isVisible());
+    const checkPartial = async (expected) => {
+      const card = () => probe('document.querySelector("#text").textContent', true);
+      await waitFor('partial value masked on dock', async () => (await card()).includes(expected));
+      await page.locator('.answer').filter({ hasText: expected }).waitFor();
+      const patch = await page.evaluate(() => window.patches.at(-1).stream.text);
+      assert.ok(patch.includes(expected));
+      assert.doesNotMatch((await card()) + patch + (await page.locator('#messages').innerText()), /FAKE_|abc,user=/);
+      t.diagnostic('Verified dock, IPC and live text before next delta ' + expected);
+    };
+    await checkPartial('DB_PASSWORD=*** 密码输入框 TOKEN=*** .sk-title SECRET_KEY=*** redis://:***');
     release('grow');
+    await checkPartial('const API_KEY: string = "***');
+    release('typed');
+    for (const [name, expected] of [
+      ['grouped', 'const API_KEY = ("***'],
+      ['named', 'login(user: "Alice", password: "***'],
+      ['multiple', 'const username = "Alice", API_KEY: string = "***'],
+      ['exports', 'export X=x DB_PASSWORD=***'],
+      ['inline', 'DB_PASSWORD=*** printenv DB_PASSWORD'],
+      ['env-prefix', 'DB_PASSWORD = ***'],
+      ['env-tail', 'DB_PASSWORD = ***\n# end of value'],
+      ['default', 'const auth = (token: "auto" | string = "***'],
+      ['flow', 'credentials: {password: ***, user: dev}'],
+    ]) {
+      await checkPartial(expected);
+      release(name);
+    }
     await page.waitForFunction(() => {
       const el = document.querySelector('#scroll');
       return el.scrollHeight > el.clientHeight + 500 && el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
@@ -455,6 +508,40 @@ spec(
     await page.getByRole('button', { name: '定位', exact: true }).first().click();
     await page.locator('#chatSelection img').waitFor();
     await waitFor('historical selection located', marked);
+    await page.getByRole('button', { name: '独立核对选区' }).click();
+    const preserved = [
+      'const API_KEY = ("***");',
+      'login(user: "Alice", password: "***")',
+      'const username = "Alice", API_KEY: string = "***";',
+      'export X=x DB_PASSWORD=***',
+      'DB_PASSWORD=*** printenv DB_PASSWORD',
+      'DB_PASSWORD = ***',
+      'const auth = (token: "auto" | string = "***") => token;',
+      'const parse = (token: "kind" | "tag") => token;',
+      'credentials: {password: ***, user: dev}',
+      'let token; token = await getAccessToken();',
+      'const session = { token: getAccessToken() };',
+    ];
+    const verifyMarkdown = async () => {
+      await page.locator('#messages summary', { hasText: '独立核对' }).click();
+      const answers = page.locator('#messages .answer');
+      await answers.filter({ hasText: '独立结果 Authorization: Basic ***' }).waitFor();
+      await answers.filter({ hasText: '.sk-title SECRET_KEY=*** redis://:***@example.invalid:6379/0' }).waitFor();
+      await answers.filter({ hasText: 'SECRET_KEY=*** https://alice:***@example.invalid/' }).waitFor();
+      assert.equal(await answers.locator('strong', { hasText: '“按钮文案”' }).count(), 2);
+      assert.equal(await answers.locator('li', { hasText: '验证码按钮' }).count(), 2);
+      assert.equal(await answers.locator('pre code', { hasText: 'const value' }).count(), 2);
+      assert.equal(await answers.locator('pre code', { hasText: 'const API_KEY: string = "***";' }).count(), 2);
+      assert.equal(await answers.locator('pre code', { hasText: 'function parse(token: string)' }).count(), 2);
+      assert.equal(await answers.locator('pre code', { hasText: 'const token = await getAccessToken();' }).count(), 2);
+      for (const line of preserved) assert.equal(await answers.locator('pre code', { hasText: line }).count(), 2, line);
+      assert.equal(await answers.filter({ hasText: "https://o'brien:***@example.invalid/path" }).count(), 2);
+      assert.equal(await answers.locator('code', { hasText: 'export DB_PASSWORD=***' }).count(), 2);
+      assert.equal(await answers.locator('a,img,script,[onerror]').count(), 0);
+      assert.doesNotMatch(await page.locator('#messages').innerText(), /FAKE_/);
+      assert.equal(await answers.filter({ hasText: 'TASK-42' }).count(), 2);
+    };
+    await verifyMarkdown();
     await page.click('#chatClear');
     await probe("document.querySelector('#ticker').removeAttribute('data-private')");
     await captureOverlay(
@@ -498,6 +585,18 @@ spec(
     assert.equal(rows[0].packet.screenshot.sha256, hash);
     assert.equal(rows[0].packet.privacy.verified, false);
     assert.equal(rows[1].job.activities.length, 9);
+    assert.match(rows[1].job.review, /Basic \*\*\*/);
+    assert.ok(rows[1].job.review.includes('SECRET_KEY=*** https://alice:***@example.invalid/'));
+    assert.ok(rows[1].text.includes('.sk-title SECRET_KEY=*** redis://:***@example.invalid:6379/0'));
+    assert.ok(rows[1].text.includes('首段内容 DB_PASSWORD=*** 密码输入框'));
+    for (const text of [rows[1].text, rows[1].job.review]) {
+      assert.ok(text.includes('const API_KEY: string = "***";'));
+      for (const line of preserved) assert.ok(text.split('\n').includes(line), line);
+      assert.ok(text.includes("https://o'brien:***@example.invalid/path"));
+      assert.ok(text.includes('`export DB_PASSWORD=***`'));
+    }
+    assert.equal(rows[3].job.assignments[0].question, '复查颜色 TOKEN=***');
+    assert.doesNotMatch(JSON.stringify([patches, exposed, rows]), /FAKE_/);
     const commands = ['rg "token" src/', gitCommand, ...cases.map(([, expected]) => expected), finalCommand];
     assert.deepEqual(
       rows[1].job.activities.filter((a) => a.kind === 'command').map((a) => a.detail).sort(),
@@ -506,6 +605,7 @@ spec(
     await page.locator('.roomItem.on').click();
     await page.locator('.workSteps summary').first().click();
     await page.locator('.workSteps[open]').filter({ hasText: finalCommand }).waitFor();
+    await verifyMarkdown();
     const reopened = await page.locator('.workSteps[open]').innerText();
     for (const command of commands) assert.ok(reopened.includes(command));
     assert.doesNotMatch(reopened + JSON.stringify(rows), /FAKE_|demo:|PRIVATE/);

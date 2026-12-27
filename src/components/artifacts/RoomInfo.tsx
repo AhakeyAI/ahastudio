@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { Maximize2, Minimize2, Plus, X, ChevronDown, ChevronUp } from 'lucide-react';
-import { roomTools, type roomTabs, type RoomTool } from '../../lib/room-info-tabs-model';
+import { roomTools, roomToolDescriptions, type roomTabs, type RoomTool } from '../../lib/room-info-tabs-model';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui';
 import { useGitStatus } from '../WorkspaceRightPanel';
 import { WorkspaceFilesPanel } from '../WorkspaceFilesPanel';
@@ -65,7 +65,8 @@ export function RoomInfoBar({
         <DropdownMenuContent align="end" className="room-launcher">
           {tabs.available.map((id) => (
             <DropdownMenuItem key={id} onSelect={() => select(id)}>
-              {roomTools[id]}
+              <span><span>{roomTools[id]}</span>{tabs.opened.includes(id) && <em>已打开</em>}</span>
+              <small>{roomToolDescriptions[id]}</small>
             </DropdownMenuItem>
           ))}
         </DropdownMenuContent>
@@ -252,6 +253,7 @@ export function RoomInfoBody({
   else if (tool === 'files')
     body = (
       <WorkspaceFilesPanel
+        projectRoom
         {...common}
         rootPath={cwd}
         refreshSignal={fsSignal}

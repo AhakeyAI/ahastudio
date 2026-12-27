@@ -37,9 +37,11 @@ export function WorkspaceFilesPanel({
   selectedKey,
   refreshSignal,
   onOpenArtifact,
+  projectRoom = false,
   onPreview,
 }: {
   rootPath: string;
+  projectRoom?: boolean;
   decorations: TreeDecorations | null;
   selectedKey: string;
   /** Changes when the tree should reload every expanded directory. */
@@ -48,7 +50,10 @@ export function WorkspaceFilesPanel({
   onPreview: (target: PanelPreviewTarget) => void;
 }) {
   const [localUrl, setLocalUrl] = useState('');
-  const [showHidden, setShowHidden] = useState(() => localStorage.getItem('aha.files.showHidden') === '1');
+  const [showHidden, setShowHidden] = useState(() => {
+    try { return localStorage.getItem('aha.files.showHidden') === '1'; }
+    catch { return false; }
+  });
   const [dirs, setDirs] = useState<Record<string, DirState>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const generation = useRef(0);
@@ -156,6 +161,7 @@ export function WorkspaceFilesPanel({
         /^(png|jpe?g|gif|webp|bmp|svg)$/.test(ext)?'image':
         ext==='pdf'?'office-pdf':ext==='docx'?'office-word':ext==='pptx'?'office-ppt':ext==='xlsx'?'office-excel':
         /^(txt|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(ext)?'code-diff':undefined;
+      const directHtml = projectRoom && !entry.isSymlink && entry.kind === 'file' && /\.html?$/i.test(entry.name);
       const row = (
         <button
           type="button"
@@ -167,7 +173,7 @@ export function WorkspaceFilesPanel({
           onClick={() =>
             isDir
               ? toggleDir(entry.relativePath)
-              : !entry.isSymlink && kind && kind!=='web-static' && kind!=='markdown' && kind!=='code-diff' && onOpenArtifact
+              : !entry.isSymlink && kind && (directHtml || kind!=='web-static') && kind!=='markdown' && kind!=='code-diff' && onOpenArtifact
               ? onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})
               : onPreview({ kind: 'file', rootPath, relativePath: entry.relativePath })
           }
@@ -191,7 +197,7 @@ export function WorkspaceFilesPanel({
           )}
         </button>
       );
-      if (!isDir && !entry.isSymlink && kind && onOpenArtifact) {
+      if (!isDir && !directHtml && !entry.isSymlink && kind && onOpenArtifact) {
         rows.push(<div className="art-file" key={entry.relativePath}>{row}
           <button type="button" title="在产物舞台预览" aria-label={'在产物舞台预览 ' + entry.name}
             onClick={()=>onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})}>预览</button>
@@ -211,6 +217,18 @@ export function WorkspaceFilesPanel({
 
   const rootName = rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? rootPath;
   const root = dirs[''];
+  const picker = onOpenArtifact && (
+    <>
+      <ArtifactPicker cwd={rootPath} onOpen={onOpenArtifact}/>
+      <form className="art-url" onSubmit={e=>{
+        e.preventDefault();
+        onOpenArtifact({cwd:rootPath,kind:'web-local-server',entry:localUrl.trim()});
+      }}>
+        <input type="url" required aria-label="本地服务地址" placeholder="http://localhost:3000" value={localUrl} onChange={e=>setLocalUrl(e.target.value)} />
+        <button disabled={!localUrl.trim()}>预览本地服务</button>
+      </form>
+    </>
+  );
 
   return (
     <div className="wrp-files">
@@ -224,7 +242,8 @@ export function WorkspaceFilesPanel({
           className={showHidden ? 'is-active' : ''}
           onClick={() => {
             const next = !showHidden;
-            localStorage.setItem('aha.files.showHidden', next ? '1' : '0');
+            try { localStorage.setItem('aha.files.showHidden', next ? '1' : '0'); }
+            catch { /* Keep the current tree usable without persistence. */ }
             setShowHidden(next);
           }}
         >
@@ -237,15 +256,13 @@ export function WorkspaceFilesPanel({
           <RefreshCw size={13} />
         </IconButton>
       </div>
-      {onOpenArtifact&&<NativePicker key={rootPath} cwd={rootPath} onOpen={onOpenArtifact}/>}
-      {onOpenArtifact&&<ArtifactPicker cwd={rootPath} onOpen={onOpenArtifact}/>}
-      {onOpenArtifact && <form className="art-url" onSubmit={e=>{
-        e.preventDefault();
-        onOpenArtifact({cwd:rootPath,kind:'web-local-server',entry:localUrl.trim()});
-      }}>
-        <input type="url" required aria-label="本地服务地址" placeholder="http://localhost:3000" value={localUrl} onChange={e=>setLocalUrl(e.target.value)} />
-        <button disabled={!localUrl.trim()}>预览本地服务</button>
-      </form>}
+      {!projectRoom && onOpenArtifact && <NativePicker key={rootPath} cwd={rootPath} onOpen={onOpenArtifact}/>}
+      {projectRoom && picker ? (
+        <details key={rootPath}>
+          <summary>产物、运行中终端与本地服务</summary>
+          {picker}
+        </details>
+      ) : picker}
       <div className="wrp-tree" role="tree" aria-label="工作区文件">
         {renderDir('', 0)}
         {root && !root.loading && !root.error && !root.entries.length && (

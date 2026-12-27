@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import Markdown from 'react-markdown';
 import gfm from 'remark-gfm';
+import { remarkCjk } from '../../lib/remark-cjk';
 import { FileBody, DiffBody } from '../PanelPreview';
 import type { ArtifactMeta } from '../../types';
 import type { ViewProps } from './DocumentView';
@@ -70,7 +71,7 @@ export function MarkdownArtifactView({
         >
           <Markdown
             skipHtml
-            remarkPlugins={[gfm]}
+            remarkPlugins={[gfm, remarkCjk]}
             components={{
               img: ({ alt }) => <span>{alt}</span>,
               a: ({ children }) => <span>{children}</span>,

@@ -101,6 +101,10 @@ export function roomProducts(artifacts: readonly ArtifactDescriptor[]) {
   );
 }
 
+export function needsFolderChoice(folder: RoomFolder) {
+  return !!(folder.existing || folder.overlap || folder.products.length > 1);
+}
+
 export function roomPathRelation(a: string, b: string, platform?: string) {
   const key = (path: string) => {
     const normalized = (platform === 'win32' ? path.replaceAll('\\', '/') : path).replace(/\/+$/, '');

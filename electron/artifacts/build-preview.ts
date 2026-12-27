@@ -43,6 +43,16 @@ async function inspect(path: string, dir: boolean) {
   return dir ? identity(info) : stamp(info);
 }
 
+// Metadata only. Never open the page before the room has an active binding.
+export async function inspectBuildIndex(workspace: string, output: string) {
+  if (!outputs.includes(output)) deny();
+  const dir = join(workspace, output);
+  const rootId = await inspect(workspace, true);
+  const dirId = await inspect(dir, true);
+  await inspect(join(dir, 'index.html'), false);
+  if (dirId !== (await inspect(dir, true)) || rootId !== (await inspect(workspace, true))) deny();
+}
+
 // The HTTP origin starts at the selected output, including root-relative asset URLs.
 export async function buildReader(workspace: string, entry: string, authorized: () => boolean) {
   const parts = segments(entry);

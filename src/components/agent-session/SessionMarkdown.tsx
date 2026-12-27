@@ -20,6 +20,7 @@ import {
 } from 'react';
 import Markdown, { type Components, type ExtraProps, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { remarkCjk } from '../../lib/remark-cjk';
 import { parseFileLinkLocation } from '../../lib/shared/file-links/file-link-location';
 import { mayContainWorkspaceFileLink, splitMarkdownBlocks } from '../../lib/markdown-blocks';
 import {
@@ -93,6 +94,7 @@ function createRemarkWorkspaceFileLinks(exists: FileLinkExists): () => (tree: Ma
 // Keep double-tilde strikethrough only so numeric ranges like `1~2` stay plain text.
 const BASE_REMARK_PLUGINS: NonNullable<Options['remarkPlugins']> = [
   [remarkGfm, { singleTilde: false }],
+  remarkCjk,
   remarkFileDestinations,
   remarkWorkstreamTaskRefs,
 ];

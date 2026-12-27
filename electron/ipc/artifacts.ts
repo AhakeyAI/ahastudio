@@ -8,6 +8,7 @@ import { captureFailure } from '../artifact-host/room-microphone.js';
 import { z } from 'zod';
 import type { IpcContext } from './context.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
+import { verifyPickedFolder } from './dialog.js';
 import type { ArtifactViewHost } from '../artifact-host/artifact-view-host.js';
 import { sceneTarget, sensitiveText } from '../artifacts/probe-guard.js';
 
@@ -82,8 +83,14 @@ export function registerArtifactsIpc(
       cwd,
       snapshotId: snapshotId.optional(),
       localUrls: z.array(z.string().max(2048)).max(32).optional(),
+      folderChoice: z.literal(true).optional(),
     }),
-    (i) => host().detect(i.cwd, i.localUrls, i.snapshotId),
+    async (i) => {
+      if (i.folderChoice) await verifyPickedFolder(ctx, i.cwd);
+      const result = await host().detect(i.cwd, i.localUrls, i.snapshotId, i.folderChoice);
+      if (i.folderChoice) await verifyPickedFolder(ctx, i.cwd);
+      return result;
+    },
   );
   handle(
     'artifacts:open',

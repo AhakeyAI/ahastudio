@@ -399,8 +399,33 @@
   min-height: 0;
   overflow: auto;
 }
+.room-folder-dialog .ro-folder {
+  max-height: 60vh;
+  overflow: auto;
+}
+.room-launcher [role='menuitem'] {
+  display: grid;
+  gap: 2px;
+  padding: 7px 12px;
+}
+.room-launcher em {
+  margin-left: 8px;
+  color: #237361;
+  font-style: normal;
+  font-size: 11px;
+}
+.room-launcher small {
+  font-size: 12px;
+  opacity: 0.76;
+}
+.room-shell .wrp-files > details {
+  padding: 6px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.room-shell .wrp-files > details summary { cursor: pointer; }
 .room-launcher {
-  min-width: 144px;
+  min-width: 216px;
   max-height: min(460px, 68vh);
   overflow: auto;
 }

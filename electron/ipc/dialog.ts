@@ -1,5 +1,5 @@
-import { dialog } from 'electron';
-import { stat } from 'node:fs/promises';
+import { dialog, type BrowserWindow } from 'electron';
+import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { listSubdirs } from '../dir-list.js';
@@ -7,6 +7,23 @@ import type { IpcContext } from './context.js';
 import { createIpcGuard, mainWindowSenderPolicy, type SenderPolicy } from './validators.js';
 
 const MAX_PATH_LENGTH = 4096;
+
+// A room picker may list the three conventional build entry names for the
+// last confirmed directory. This is not a grant to read or serve their bytes.
+const pickedFolders = new WeakMap<BrowserWindow, { root: string; identity: string }>();
+async function folderIdentity(root: string) {
+  const s = await stat(root, { bigint: true });
+  return s.isDirectory() && s.ino && (await realpath(root)) === root
+    ? [s.dev, s.ino, s.birthtimeNs].join('.') : '';
+}
+export async function verifyPickedFolder(ctx: IpcContext, path: string) {
+  const win = ctx.liveWindow();
+  if (!win) throw Error('主窗口已关闭');
+  const picked = pickedFolders.get(win);
+  if (!picked?.identity || picked.root !== path || picked.identity !== (await folderIdentity(path).catch(() => '')) ||
+      win !== ctx.liveWindow() || pickedFolders.get(win) !== picked)
+    throw Error('所选目录已变化，请重新选择文件夹。');
+}
 
 // S6: surface the implicit grant. Picking a folder hands every Worker in
 // the meeting Read/Write/Bash access to that path and all subdirectories.
@@ -46,12 +63,20 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
   ipc.handle('dialog:pick-cwd', async () => {
     const win = ctx.liveWindow();
     if (!win) return null;
+    pickedFolders.delete(win);
     const res = await dialog.showOpenDialog(win, {
       properties: ['openDirectory', 'createDirectory'],
       defaultPath: homedir(),
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    return confirmCwdGrant(ctx, res.filePaths[0]);
+    const picked = await confirmCwdGrant(ctx, res.filePaths[0]);
+    if (picked) {
+      try {
+        const root = await realpath(picked);
+        pickedFolders.set(win, { root, identity: await folderIdentity(root) });
+      } catch { /* Keep the normal picker result. Room preflight will reject a stale path. */ }
+    }
+    return picked;
   });
 
   // Picks a folder path to reference in chat context without changing workspace cwd or grants.

@@ -26,6 +26,16 @@ async function bundleEntry(name, contents) {
     format: 'cjs',
     jsx: 'automatic',
     logLevel: 'silent',
+    plugins: [{
+      name: 'unused-artifact-source-pane',
+      setup(b) {
+        b.onResolve({ filter: /^\.\.\/PanelPreview$/ }, ({ importer }) =>
+          importer.endsWith('/MarkdownArtifactView.tsx') ? { path: 'source', namespace: 'fixture' } : undefined);
+        b.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
+          contents: 'export const DiffBody = null, FileBody = null;',
+        }));
+      },
+    }],
   });
   const mod = await import(pathToFileURL(outfile).href);
   return mod.default ?? mod;
@@ -54,6 +64,12 @@ const ui = await bundleEntry(
   `
     import { createElement } from 'react';
     import { renderToStaticMarkup } from 'react-dom/server';
+    import { MarkdownArtifactView } from './src/components/artifacts/MarkdownArtifactView.tsx';
+    import { RoomMarkdown } from './src/components/artifacts/RoomMarkdown.tsx';
+    export const renderRoom = (text) => renderToStaticMarkup(createElement(RoomMarkdown, { text }));
+    export const renderArtifact = (text) => renderToStaticMarkup(createElement(MarkdownArtifactView, {
+      text, meta: { kind: 'markdown', entry: 'test.md' }, state: {},
+    }));
     import { SessionMarkdown } from './src/components/agent-session/SessionMarkdown.tsx';
     import { SessionEmptyState } from './src/components/agent-session/SessionEmptyState.tsx';
     import { WorkGroup, WorkItemRow, WorkLogRow, SessionNoticeRow } from './src/components/agent-session/SessionWorkLog.tsx';
@@ -1184,4 +1200,27 @@ test('code highlight LRU cache, large CodeBlock windowing, and volume-based turn
 
   const sixteenLightTurns = Array.from({ length: 16 }, () => ({ prompt: 'hi', items: [] }));
   assert.equal(helpers.shouldVirtualizeTurns(sixteenLightTurns), true, '16 turns triggers virtualization');
+});
+
+test('R4 Chinese punctuation emphasis preserves escapes, code, line mapping and inert room content', () => {
+  const masks = 'SECRET_KEY=*** redis://:***@example.invalid:6379/0 TOKEN=*** 结束';
+  assert.ok(ui.renderRoom(masks).includes(masks));
+  assert.match(ui.renderRoom('标题：***重点***'), /<em><strong>重点<\/strong><\/em>/);
+  assert.ok(ui.renderRoom('\x60' + masks + '\x60').includes('<code>' + masks + '</code>'));
+  const text = ['中文**“按钮文案”**中文，中文**（重点）**中文', '',
+    '\\**“转义”**中文', '', '`中文**“代码”**中文`', '', '```', '中文**（源码）**中文', '```'].join('\n');
+  const artifact = ui.renderArtifact(text);
+  for (const html of [ui.renderMarkdown({ text }), ui.renderRoom(text), artifact]) {
+    assert.match(html, /<strong>“按钮文案”<\/strong>/);
+    assert.match(html, /<strong>（重点）<\/strong>/);
+    assert.equal(html.match(/<strong>/g).length, 2);
+    assert.match(html, /转义/);
+    assert.match(html, /代码/);
+    assert.match(html, /源码/);
+  }
+  assert.match(artifact, /data-start="7" data-end="9"/);
+  const html = ui.renderRoom('1. TASK-42\n2. [本地](file:///tmp/x) [链接](javascript:alert) ![图片](https://example.invalid/p)\n\n<img src=x onerror=alert(1)><script>alert(2)</script>');
+  assert.match(html, /<ol>/);
+  assert.match(html, /TASK-42/);
+  assert.doesNotMatch(html, /<(?:script|img|a)\b|href=|src=|onerror|javascript:|file:|https:/i);
 });

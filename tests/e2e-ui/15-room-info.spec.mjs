@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
@@ -35,6 +36,8 @@ spec(
         mode: 0o755,
       });
     ctx.env.PATH = ctx.root + ':' + ctx.env.PATH;
+    ctx.env.AHA_E2E_FIXTURE_ONLY = '1';
+    ctx.env.AHA_E2E_ROOM_PERMISSIONS = '1';
     await initProfile(ctx.userData);
     const app = await launchApp(ctx, { roomShell: true }),
       { page, electronApp } = app,
@@ -73,6 +76,20 @@ spec(
       page.evaluate(async () => (await window.vibeMeet.workstream.snapshot()).snapshot.activeWorkstreamId);
     try {
       await page.evaluate(() => {
+        window.vibeMeet.artifacts.onRoom(({ state }) => {
+          if (state.model) window.r4Policy = [state.model.provider, state.readOnly];
+        });
+        window.storageCalls = [];
+        for (const name of ['getItem', 'setItem']) {
+          const original = Storage.prototype[name];
+          Storage.prototype[name] = function (key, ...rest) {
+            if (key.startsWith('aha.room.entry.') || key === 'aha.files.showHidden') {
+              window.storageCalls.push([name, key.split('.').slice(0, 3).join('.')]);
+              throw new DOMException('synthetic storage denial', name === 'getItem' ? 'SecurityError' : 'QuotaExceededError');
+            }
+            return original.call(this, key, ...rest);
+          };
+        }
         const key = 'aha.launcher.prefs';
         localStorage.setItem(key, JSON.stringify({ defaultOrchestratorCli: 'codex' }));
         window.dispatchEvent(new StorageEvent('storage', { key }));
@@ -110,12 +127,27 @@ spec(
         await page.keyboard.press('Escape');
         await waitFor('closing search restores surface', webVisible);
       }
+      const setReadOnlyDrivers = (drivers) => electronApp.evaluate((_, ids) => globalThis.__ahaE2eRoomPermissions(ids), drivers);
+      const expectPolicy = (provider, readOnly) => page.waitForFunction(([id, locked]) =>
+        window.r4Policy?.[0] === id && window.r4Policy[1] === locked, [provider, readOnly]);
+      await setReadOnlyDrivers(['codex']);
+      await expectPolicy('codex', true);
+      await send('@林夏 R4_READONLY');
+      await chat.locator('.answer').filter({ hasText: 'R2 fixture reply' }).nth(2).waitFor();
+      await chat.locator('#avatars .working').waitFor({ state: 'detached' });
+      assert.match(events().split('TURN ').at(-1), /"readOnly",false/);
+      await setReadOnlyDrivers([]);
+      await expectPolicy('codex', false);
       await page.click('#infoToggle');
       await info.locator('.wrp-tree').waitFor();
       assert.deepEqual(await tabs(), ['文件', '快照', '记忆']);
       assert.equal(await chat.isVisible(), false);
       await info.getByLabel('打开面板', { exact: true }).click();
-      assert.deepEqual(await page.locator('.room-launcher [role=menuitem]').allTextContents(), [
+      const launchers = page.locator('.room-launcher [role=menuitem]');
+      assert.deepEqual(await launchers.locator('em').allTextContents(), Array(3).fill('已打开'));
+      assert.ok((await launchers.locator('small').allTextContents()).every((s) => /[一-龥]/.test(s)));
+      assert.equal(await launchers.locator('small').count(), 10);
+      assert.deepEqual(await launchers.locator(':scope > span > span').allTextContents(), [
         '文件',
         '快照',
         '记忆',
@@ -128,6 +160,71 @@ spec(
         '历史',
       ]);
       await page.keyboard.press('Escape');
+      const toolbar = async () => assert.equal((await page.locator('.room-bar').boundingBox()).height, 50);
+      const current = page.getByLabel('当前产物', { exact: true });
+      const stage = (entry) => waitFor('stage entry ' + entry, async () =>
+        page.evaluate((entry) => document.querySelector('#tabs select')?.value === entry, entry));
+      const filePanel = async () => {
+        await page.click('#infoToggle');
+        await info.locator('.wrp-tree').waitFor();
+        assert.equal(await info.getByLabel('外部画面类型').count(), 0);
+        assert.equal(await info.locator('.wrp-files details[open]').count(), 0);
+        assert.equal(await info.locator('.art-url').isVisible(), false);
+      };
+      assert.equal(await current.count(), 0);
+      await info.getByLabel('显示隐藏文件').click();
+      await info.getByLabel('隐藏隐藏文件').waitFor();
+      const calls = await page.evaluate(() => window.storageCalls);
+      for (const name of ['getItem', 'setItem']) for (const key of ['aha.files.showHidden', 'aha.room.entry'])
+        assert.ok(calls.some(([method, path]) => method === name && path === key));
+      const server = createServer((_req, res) => res.end('<title>Local R4</title>'));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      t.after(() => server.close());
+      const url = 'http://127.0.0.1:' + server.address().port + '/';
+      await info.locator('.wrp-files summary').click();
+      await info.getByLabel('本地服务地址').fill(url);
+      await button('预览本地服务').click();
+      await stage(url);
+      assert.deepEqual(await current.locator('option').allTextContents(), ['index.html', url]);
+      await toolbar();
+      await current.selectOption('index.html');
+      await page.locator('aside #chat').waitFor();
+      await waitFor('switched back to the only initial option', async () =>
+        (await current.count()) === 0 && (await page.locator('#tabs').innerText()).includes('index.html'));
+      writeFileSync(join(cwd, 'next.htm'), '<p>second</p>');
+      writeFileSync(join(cwd, 'sample.md'), '## R4');
+      mkdirSync(join(cwd, 'dist'));
+      writeFileSync(join(cwd, 'dist/index.html'), '<h1>R4 output</h1>');
+      await page.locator('#chatVersion').selectOption('latest');
+      await stage('index.html');
+      assert.equal(await current.locator('option[value="next.htm"]').count(), 1);
+      await filePanel();
+      await info.locator('.wrp-tree-row[title="sample.md"]').click();
+      await info.locator('.wrp-preview-host').waitFor();
+      await info.getByLabel('关闭预览').click();
+      await info.getByLabel('在产物舞台预览 sample.md').waitFor();
+      await info.locator('.wrp-tree-row[title="next.htm"]').click();
+      await stage('next.htm');
+      assert.equal(await current.locator('option[value="next.htm"]').count(), 1);
+      await toolbar();
+      await current.selectOption('dist/index.html');
+      await stage('dist/index.html');
+      const notice = page.getByText('当前构建预览（未纳入快照版本冻结）', { exact: true }).first();
+      await notice.waitFor();
+      await page.click('#chatToggle');
+      await notice.waitFor();
+      const rect = await notice.boundingBox();
+      await waitFor('native preview starts below build notice', async () => electronApp.evaluate(
+        ({ BrowserWindow }, y) => BrowserWindow.getAllWindows()[0].contentView.children.some((view) =>
+          view.getVisible() && view.webContents.getURL().startsWith('http://127.0.0.1:') && view.getBounds().y >= y - 1),
+        rect.y + rect.height));
+      await toolbar();
+      await current.selectOption('index.html');
+      await stage('index.html');
+      await filePanel();
+      await open('画面');
+      assert.equal(await info.getByLabel('外部画面类型').count(), 1);
+      await button('关闭画面').click();
       await button('记忆').click();
       await info.getByRole('radio', { name: '本项目' }).click();
       await info.getByLabel('添加记忆').fill('R2 memory');
@@ -266,6 +363,7 @@ spec(
         'pi',
       ]);
       await page.getByText(/当前生效 · Codex.*操作系统.*每轮断网/).waitFor();
+      await setReadOnlyDrivers(['codex']);
       for (const [cli, policy] of [
         ['claude', /Claude Code.*只读回合.*plan.*写入、终端、MCP 与联网工具/],
         ['pi', /Pi.*只读回合.*写入、终端、MCP 与联网工具.*主助手默认没有显式联网调研工具/],
@@ -279,6 +377,11 @@ spec(
           .filter({ hasText: '当前生效' })
           .filter({ hasText: policy })
           .waitFor();
+        await expectPolicy(cli, cli === 'opencode');
+        await setReadOnlyDrivers([cli]);
+        await expectPolicy(cli, true);
+        await setReadOnlyDrivers(['codex']);
+        await expectPolicy(cli, cli === 'opencode');
         await page.keyboard.press('Escape');
         await page.fill('#question', '@阿澈 检查');
         assert.equal(await chat.locator('.room-readonly').count(), 0);
@@ -310,6 +413,9 @@ spec(
       await button('应用模型设置').click();
       await page.getByText(/本讨论室指定 · codex · fixture-r2 · high/).waitFor();
       await page.keyboard.press('Escape');
+      await expectPolicy('codex', true);
+      await setReadOnlyDrivers([]);
+      await expectPolicy('codex', false);
       await send('@林夏 R2_HOLD');
       await waitFor(
         'custom model dispatch',

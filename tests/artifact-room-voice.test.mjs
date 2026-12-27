@@ -22,7 +22,7 @@ async function loadRoom() {
         setup(b) {
           b.onResolve({ filter: /^node:child_process$/ }, () => ({ path: 'speaker', namespace: 'speaker' }));
           b.onLoad({ filter: /.*/, namespace: 'speaker' }, () => ({
-            contents: "export function spawn(){globalThis.spoken++;throw Error('unexpected speech')} export function execFile(){throw Error('unexpected process')}",
+            contents: "export function spawn(){globalThis.spoken++;return globalThis.fakeSpeaker()} export function execFile(){throw Error('unexpected process')}",
           }));
           b.onResolve({ filter: /room-voice\.js$/ }, () => ({ path: 'room-voice', namespace: 'fake' }));
           b.onLoad({ filter: /.*/, namespace: 'fake' }, () => ({
@@ -45,7 +45,13 @@ test('synthetic voice turns route to two roles, hide cancels recording, stale ev
   });
   globalThis.spoken = 0;
   t.after(() => delete globalThis.spoken);
-  const { RoomHost } = await loadRoom();
+  const { RoomHost, speechText } = await loadRoom();
+  assert.equal(speechText('# 标题\n- **第一项**\n2. `代码` [链接](https://example.invalid)'), '标题 第一项 代码 链接');
+  assert.equal(speechText('**' + '文'.repeat(400) + '**').length, 300);
+  assert.equal(speechText('文件 user_id 和 account_id 请保留，2 * 3 * 4 = 24'), '文件 user_id 和 account_id 请保留，2 * 3 * 4 = 24');
+  assert.equal(speechText('请检查 \x60foo_bar_baz\x60，**粗体** 和 \x60my_file_name.ts\x60。'), '请检查 foo_bar_baz，粗体 和 my_file_name.ts。');
+  assert.equal(speechText('中文**“按钮文案”**中文 _强调_ __粗体__ ~~删除~~'), '中文“按钮文案”中文 强调 粗体 删除');
+  assert.equal(speechText('\x60**代码**\x60\n~~~ts\n# title\nuser_id * 3 * 4\n~~~'), '**代码** # title user_id * 3 * 4');
   const writers = new Set(),
     events = [],
     states = [];
@@ -211,7 +217,39 @@ test('synthetic voice turns route to two roles, hide cancels recording, stale ev
   d.snapshotId = 'working';
   emit('ask', '@设计 检查');
   await wait(() => events.filter(Array.isArray).length === 3);
+  await wait(() => states.at(-1)?.dock?.busy === false);
+  assert.equal(globalThis.spoken, 0);
+  if (process.platform === 'darwin') {
+    t.after(() => delete globalThis.fakeSpeaker);
+    const spoken = [];
+    let proc;
+    globalThis.fakeSpeaker = () => {
+      if (globalThis.spoken === 1) throw Error('synthetic launch failure');
+      proc = Object.assign(new EventEmitter(), {
+        stdin: Object.assign(new EventEmitter(), { end: (v) => spoken.push(v) }), kill() {},
+      });
+      return proc;
+    };
+    agents.send = async () => ({ status: 'accepted' });
+    agents.getTimeline = () => ({ turns: [{ status: 'completed', items: [
+      { kind: 'message', role: 'assistant', text: '# 标题\n- **重要**' },
+    ] }] });
+    await room.action('tab', 'speak', true);
+    for (let i = 1; i <= 4; i++) {
+      await room.action('tab', 'ask', '@设计 开始播报');
+      if (i === 2) proc.emit('error', Error('speaker unavailable'));
+      if (i >= 3) proc.emit('close', i === 3 ? 1 : 0);
+      const last = states.filter((s) => s.dock).at(-1);
+      assert.equal(last.speak, true);
+      assert.equal(last.reply.speaking, false);
+      assert.equal(last.rows.at(-1).text, '# 标题\n- **重要**');
+      if (i < 4) assert.match(last.reply.error, /本次系统播报失败/);
+      else assert.equal(last.reply.error, '');
+    }
+    assert.deepEqual(spoken, ['标题 重要', '标题 重要', '标题 重要']);
+    const { RoomHistory } = await import('../dist-electron/artifact-host/room-turn.js');
+    assert.equal((await new RoomHistory(join(root, 'history'), root).metadata()).speak, true);
+  }
   emit('closeRoom');
   await delay(200);
-  assert.equal(globalThis.spoken, 0);
 });

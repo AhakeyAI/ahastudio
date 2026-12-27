@@ -4,7 +4,7 @@ import type { AgentModelSetting, ArtifactDescriptor } from '../../types';
 import { launcherPrefs } from '../../lib/launcher-catalog';
 import { localToolsStore, type ActionResult } from '../../lib/local-tools-store';
 import {
-  ROOM_ENGINES, roomEngineChoices, roomModelProblem, saveRoomDefaults, type RoomEngine, type RoomFolder,
+  ROOM_ENGINES, needsFolderChoice, roomEngineChoices, roomModelProblem, saveRoomDefaults, type RoomEngine, type RoomFolder,
 } from '../../lib/room-onboarding-model';
 import { roomError } from '../artifacts/room-model';
 import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Input, LoadingSpinner } from '../ui';
@@ -149,7 +149,7 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
       const path = await api.pickCwd();
       if (!path) return;
       const target = await inspectFolder(path);
-      if (target.existing || target.overlap || target.products.length > 1) setFolder(target);
+      if (needsFolderChoice(target)) setFolder(target);
       else await enter(target);
     });
   }
@@ -254,29 +254,9 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
           {step === 2 && (
             <>
               {folder ? (
-                <div className="ro-folder">
-                  <b>{folder.existing ? '已绑定项目 · ' + folder.existing.title : folder.name}</b>
-                  <small>{folder.kind} · {folder.root}</small>
-                  {folder.overlap && <p>此文件夹与项目「{folder.overlap}」存在父子嵌套，目录重叠可能限制写入。请确认后继续。</p>}
-                  {folder.products.length > 1 ? (
-                    <>
-                      <p>选择进入项目时要打开的产物</p>
-                      <div className="ro-products">
-                        {folder.products.map((entry) => (
-                          <Button key={entry.artifactId} variant="outline" disabled={blocked}
-                            onClick={() => void run('正在打开产物…', () => enter(folder, entry))}>
-                            <span>{entry.entry}</span><ArrowRight size={14} />
-                          </Button>
-                        ))}
-                      </div>
-                    </>
-                  ) : (
-                    <Button disabled={blocked} onClick={() => void run('正在打开项目…', () => enter(folder))}>
-                      {folder.existing ? '打开已有项目' : '确认创建项目'}
-                    </Button>
-                  )}
-                  <Button variant="ghost" disabled={blocked} onClick={() => { setFolder(undefined); setError(''); }}>重新选择</Button>
-                </div>
+                <RoomFolderChoice folder={folder} blocked={blocked}
+                  enter={(entry) => void run('正在打开项目…', () => enter(folder, entry))}
+                  cancel={() => { setFolder(undefined); setError(''); }} />
               ) : (
                 <div className="ro-project-actions">
                   <Button disabled={blocked} onClick={pick}><FolderOpen size={17} />选择或新建本地文件夹</Button>
@@ -310,5 +290,39 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+export function RoomFolderChoice({ folder, blocked, enter, cancel, cancelLabel = '重新选择' }: {
+  folder: RoomFolder;
+  blocked: boolean;
+  enter: (entry?: ArtifactDescriptor) => void;
+  cancel: () => void;
+  cancelLabel?: string;
+}) {
+  return (
+    <div className="ro-folder">
+      <b>{folder.existing ? '已绑定项目 · ' + folder.existing.title : folder.name}</b>
+      <small>{folder.kind} · {folder.root}</small>
+      {folder.overlap && <p>此文件夹与项目「{folder.overlap}」存在父子嵌套，目录重叠可能限制写入。请确认后继续。</p>}
+      {folder.products.length > 1 ? (
+        <>
+          <p>选择进入项目时要打开的产物</p>
+          <div className="ro-products">
+            {folder.products.map((entry) => (
+              <Button key={entry.artifactId} variant="outline" disabled={blocked}
+                onClick={() => enter(entry)}>
+                <span>{entry.entry}</span><ArrowRight size={14} />
+              </Button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <Button disabled={blocked} onClick={() => enter()}>
+          {folder.existing ? '打开已有项目' : '确认创建项目'}
+        </Button>
+      )}
+      <Button variant="ghost" disabled={blocked} onClick={cancel}>{cancelLabel}</Button>
+    </div>
   );
 }

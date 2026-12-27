@@ -1005,7 +1005,7 @@ export interface VibeMeetApi {
     readDocument(input:DocumentRequest):ArtReply<{document:ArtifactDocument}>;
     convertHighFidelity(input:DocumentRequest):ArtReply<{engine:string;pdf?:Uint8Array;fallbackReason?:string}>;
     buildSelectionPacket(input:DocumentRequest & {selection:unknown}):ArtReply<{packet:ArtifactEvidencePacket}>;
-    detect(input:{cwd:string;snapshotId?:string;localUrls?:string[]}):ArtReply<{artifacts:ArtifactDescriptor[]}>;
+    detect(input:{cwd:string;snapshotId?:string;localUrls?:string[];folderChoice?:true}):ArtReply<{artifacts:ArtifactDescriptor[]}>;
     open(input:ArtifactOpen):ArtReply<ArtifactResult>;
     dispose(input:{instanceId:string}):ArtReply;
     switchSnapshot(input:{instanceId:string;snapshotId:string}):ArtReply<ArtifactResult>;

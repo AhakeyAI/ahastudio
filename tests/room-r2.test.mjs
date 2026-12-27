@@ -66,6 +66,7 @@ test('R2 sidebar sends blur only during audio and never reports stale background
       },
     },
     './RoomModelSettings': {},
+    './RoomMarkdown': {},
     './RoomIcon': {},
     '../../lib/artifacts/stage-overlay-coordinator': {},
   });
@@ -358,4 +359,90 @@ test('R2 task detail omits status, delete and delivery controls while workbench 
     source('components/swarm/SwarmPanel.tsx'),
     /!readOnlyTasks && tab === 'overview'.*deliveryOpen/,
   );
+});
+
+test('R4 selected provider uses live read-only restrictions at open, fallback, switch, queue and dispatch', async (t) => {
+  const { RoomHost } = await import('../dist-electron/artifact-host/room-host.js');
+  const { EventEmitter } = await import('node:events');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'r4-policy-')));
+  const descriptor = { kind: 'markdown', entry: 'a.md', workspaceRoot: root, artifactId: 'a',
+    snapshotId: 'working', capabilities: { snapshotSwitchable: true } };
+  let state, holding = false, projectLocked = false;
+  const restricted = new Set(['codex']);
+  const env = { installed: ['codex', 'claude', 'pi', 'opencode'], preferred: 'codex' };
+  const writes = new Set(), sent = [];
+  const wc = Object.assign(new EventEmitter(), {
+    ipc: new EventEmitter(), session: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} },
+    isDestroyed: () => false, send(_, value) { if (value.dock) state = structuredClone(value); },
+  });
+  const host = {
+    ownsRoom: () => true, descriptor: () => descriptor, versions: async () => ({ snapshots: [] }),
+    evidenceService: { getActivePacket() {}, onSelectionChange: () => () => {} },
+    workspaceBinding: { switchVersion: async () => {} },
+    layers: { registerFloatingOverlay: () => ({
+      view: { webContents: wc, getVisible: () => true }, ready: Promise.resolve(), resize() {}, dispose() { wc.emit('destroyed'); },
+    }) },
+  };
+  const agents = {
+    createReady: async ({ provider, policy }) => ({ id: provider, provider, policy, permission: { readOnly: policy === 'read-only' } }),
+    send: async (provider, input) => {
+      sent.push([provider, input.policy, writes.has(provider), input.dispatchAllowed]);
+      return { status: 'accepted' };
+    },
+    getTimeline: () => ({ turns: [{ turnId: 't', status: 'completed', items: [{ kind: 'message', role: 'assistant', text: 'ok' }] }] }),
+    sessionBusy: () => holding, close: async () => {}, interrupt: async () => {},
+    steer: async () => assert.fail('must not steer a revoked writer'),
+  };
+  const room = new RoomHost(agents, join(root, 'history'), () => null, writes, () => projectLocked,
+    undefined, undefined, undefined, undefined, () => env, undefined, (provider) => restricted.has(provider));
+  t.after(async () => { await room.closeAll(); rmSync(root, { recursive: true, force: true }); });
+  await room.toggle(host, 'r', true);
+  const act = (op, v) => room.action('r', op, v);
+  const until = async (ok) => {
+    for (let i = 0; i < 160 && !ok(); i++) await delay(15);
+    assert.ok(ok());
+  };
+  const check = async (provider, readOnly) => {
+    assert.equal(state.model.provider, provider);
+    assert.equal(state.readOnly, readOnly);
+    await act('ask', '@林夏 核对项目');
+    assert.deepEqual(sent.at(-1).slice(0, 3), [provider, readOnly ? 'read-only' : 'workspace-write', !readOnly]);
+  };
+  await check('codex', true);
+  env.installed = ['claude', 'pi', 'opencode'];
+  room.refreshPermissions();
+  await check('claude', false);
+  env.installed.push('codex');
+  for (const provider of ['claude', 'pi', 'opencode']) {
+    await act('model', { mode: 'custom', cliId: provider });
+    await check(provider, provider === 'opencode');
+    restricted.add(provider);
+    room.refreshPermissions();
+    await check(provider, true);
+  }
+  restricted.delete('codex');
+  await act('model', { mode: 'global' });
+  await check('codex', false);
+  projectLocked = true;
+  room.refreshPermissions();
+  await check('codex', true);
+  projectLocked = false;
+  room.refreshPermissions();
+  holding = true;
+  const first = act('ask', '第一次');
+  const count = sent.length;
+  await until(() => sent.length > count);
+  const target = { job: state.rows.at(-1).job.id, member: 'main', text: '下一次' };
+  await act('queue', target);
+  restricted.add('codex');
+  room.refreshPermissions();
+  assert.equal(state.readOnly, true);
+  assert.equal(sent.at(-1)[3](), false);
+  await assert.rejects(act('steer', target), /权限已变化/);
+  holding = false;
+  await first;
+  await until(() => sent.length === count + 2 && !state.dock.busy);
+  assert.deepEqual(sent.at(-1).slice(0, 3), ['codex', 'read-only', false]);
+  assert.equal(writes.size, 0);
 });

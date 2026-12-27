@@ -52,13 +52,15 @@ export function StageArtifactTab({
         visible: false,
       });
     };
-  }, [instanceId, hidden, interactive, slot,win.artifact?.kind]);
+  }, [instanceId, hidden, interactive, slot, win.artifact?.kind, win.artifact?.buildPreview]);
 
   const tools=state && <ArtifactToolbar win={win} state={state} actions={actions}  />;
   if(win.artifact?.kind==='room-centered')return <section ref={section} className="art-stage art-room-scope" data-instance={instanceId} aria-label="居中讨论室">{error}</section>;
   const content=(
     <section ref={section} className="art-stage" data-instance={instanceId}>
-      {!projectRoom && win.artifact?.buildPreview && <div role="status">{win.artifact.buildPreview} · 构建目录不随历史快照回滚</div>}
+      {win.artifact?.buildPreview && (
+        <div role="status">{win.artifact.buildPreview}{!projectRoom && ' · 构建目录不随历史快照回滚'}</div>
+      )}
       {!projectRoom && tools}
       {!state && (
         <div role="status">

@@ -31,7 +31,7 @@ import type { IpcContext } from './ipc/context.js';
 import { registerDesktopIpc } from './ipc/desktop.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { notifyGitRefresh, registerGitIpc } from './ipc/git.js';
-import { onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
+import { onAgentPermissionsChanged, onOrchestrationSettingsChanged, registerSettingsIpc } from './ipc/settings.js';
 import { closeSettingsWindow, registerSettingsWindowIpc, settingsWindowSenderId } from './ipc/settings-window.js';
 import { registerAppUpdateIpc } from './ipc/app-update.js';
 import { registerShellPtyIpc } from './ipc/shell-pty.js';
@@ -1956,7 +1956,17 @@ async function startApp() {
   disposeAgentHooks = registerAgentHooksIpc(
     new AgentHookInstaller({ nodeCommand: () => localTools.nodePath() ?? 'node' }),
   ).dispose;
-  registerGitIpc(ipcCtx);
+  registerGitIpc(ipcCtx, async repo => {
+    for (const ws of workstreamStore.listWorkstreams()) {
+      for (const binding of ws.repos) {
+        if (binding.rootPath !== repo.rootPath) continue;
+        workstreamStore.refreshRepoCapabilities(ws.id, binding.repoId, {
+          kind: 'git', gitState: repo.gitState, defaultBranch: repo.branch ?? 'main',
+        });
+      }
+    }
+    await workstreamStore.flushDurable();
+  });
   registerSnapshotsIpc(ipcCtx, snapshotManager);
   const binding = new ArtifactWorkspaceBinding(snapshotManager, userDataRoot);
   const registry = new ArtifactSurfaceRegistry();
@@ -1976,7 +1986,9 @@ async function startApp() {
     async(message,detail,button)=>(await dialog.showMessageBox({message,detail,buttons:['取消',button],cancelId:0,defaultId:0})).response===1,
     ()=>({coordinator:agentModels.global().coordinator,installed:AGENT_DRIVER_IDS.filter(id=>driverRegistry.has(id)&&localTools.get(id).launch!==null),
       models:id=>agentSessions.providerModelList(id)}),
-    () => toolRegistration.checks.confirmAuth('codex'));
+    () => toolRegistration.checks.confirmAuth('codex'),
+    provider => resolveDriverPermission(provider, getAgentPermissions()).state.readOnly);
+  app.once('will-quit', onAgentPermissionsChanged(() => rooms.refreshPermissions()));
   roomAudio=rooms;
   const offArtifactActivation=workstreamStore.onChanged((_,reason)=>{if(reason==='workstream:activated')activation++});
   app.once('will-quit',offArtifactActivation);
@@ -1990,7 +2002,7 @@ async function startApp() {
     })),
   }), id => {
     const ws = workstreamStore.getWorkstream(id);
-    return profile.readOnly || resolveDriverPermission('codex',getAgentPermissions()).state.readOnly ||
+    return profile.readOnly ||
       !ws || workstreamStore.isWorkstreamReadOnly(id) || !!workstreamService?.isDeleting(id) ||
       ws.autonomy.memberCeiling.policy === 'read-only' || !!ws.autonomy.memberCeiling.permission?.readOnly ||
       agentSessions.list().some(session => session.workstreamId === id && session.sessionRole === 'orchestrator' &&

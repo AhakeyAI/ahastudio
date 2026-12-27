@@ -16,12 +16,16 @@ import { RoomInfoBar, RoomInfoBody, RoomFooter, type RoomSummary } from './RoomI
 import { roomTabs, type RoomTabs } from '../../lib/room-info-tabs-model';
 import { inspectProjectDirectory, useWorkspaceInspect } from '../../hooks/useWorkspaceInspect';
 import { workspaceLabel } from '../../lib/quick-start-model';
-import { roomPathRelation, roomProducts, type RoomFolder } from '../../lib/room-onboarding-model';
-import { RoomOnboardingView, type RoomGuide } from '../onboarding/RoomOnboardingView';
+import { needsFolderChoice, roomPathRelation, roomProducts, type RoomFolder } from '../../lib/room-onboarding-model';
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../ui';
+import { RoomFolderChoice, RoomOnboardingView, type RoomGuide } from '../onboarding/RoomOnboardingView';
 import './room-shell.css';
 
 const api = window.vibeMeet;
 const lastEntry = (id: string) => 'aha.room.entry.' + id;
+function fileChoices(entries: ArtifactDescriptor[]) {
+  return entries.filter((d) => !['terminal-cli', 'native-window', 'mobile-simulator'].includes(d.kind));
+}
 function RoomArchive({ workstreamId }: { workstreamId: string }) {
   const [snapshotId, select] = useState('');
   const [path, choose] = useState('');
@@ -105,6 +109,7 @@ export function RoomShell({
   const [projects, setProjects] = useState<Workstream[]>([]);
   const [active, setActive] = useState<Workstream>();
   const [tab, setTab] = useState('');
+  const [pendingFolder, setPendingFolder] = useState<RoomFolder>();
   const [choices, setChoices] = useState<ArtifactDescriptor[]>([]);
   const [side, setSide] = useState<'chat' | 'info' | ''>('chat');
   const [wide, setWide] = useState(false);
@@ -120,6 +125,7 @@ export function RoomShell({
   const [offline, setOffline] = useState(false);
   const [busy, setBusy] = useState(false);
   const current = useRef('');
+  const unsavedEntries = useRef(new Map<string, string>());
   const generation = useRef(0);
   const stage = useSyncExternalStore(stageWindowStore.subscribe, stageWindowStore.getSnapshot);
   const win = stage.windows.find((w) => w.id === tab);
@@ -166,6 +172,24 @@ export function RoomShell({
   const cwd = active?.repos[0]?.rootPath;
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getSnapshot);
   const native = win?.artifact && ['native-window', 'mobile-simulator'].includes(win.artifact.kind);
+  const options = new Map(choices.map((d) => [d.entry, d.entry]));
+  const artifact = win?.artifact;
+  if (artifact && !centered && !options.has(artifact.entry))
+    options.set(artifact.entry, native || artifact.kind === 'terminal-cli' ? win.title : artifact.entry);
+  // A version receipt replaces the descriptor in the same window, even when
+  // the snapshot key remains "working". Initial load already populated choices.
+  const lastWindow = useRef<string>();
+  useEffect(() => {
+    const previous = lastWindow.current;
+    lastWindow.current = tab;
+    if (previous !== tab || !tab || !cwd || !artifact || offline || centered) return;
+    const epoch = generation.current;
+    let live = true;
+    void api.artifacts.detect({ cwd }).then((result) => {
+      if (live && generation.current === epoch && result.ok) setChoices(fileChoices(result.artifacts));
+    }).catch(() => { /* Keep the last known options and the active entry. */ });
+    return () => { live = false; };
+  }, [tab, cwd, artifact, offline, centered]);
   const { result: inspection, refresh: inspectAgain } = useWorkspaceInspect(
     !offline && !busy ? cwd : undefined,
   );
@@ -238,19 +262,19 @@ export function RoomShell({
       const found = await api.artifacts.detect({ cwd: root });
       if (!found.ok) throw Error(found.error);
       if (epoch !== generation.current) return;
-      const files = found.artifacts.filter(
-        (d) => !['terminal-cli', 'native-window', 'mobile-simulator'].includes(d.kind),
-      );
+      const files = fileChoices(found.artifacts);
       setChoices(files);
-      // Build outputs are visible only after the active project has a valid binding.
-      // Recheck the list here in case it changed since the picker.
+      // Preflight only listed build entry names. Require the real authorized
+      // descriptor on open and never offer a cancelable picker after creation.
       const products = guided ? roomProducts(files) : [];
       if (guided) {
         if (input && !products.some((d) => d.entry === input.entry && d.kind === input.kind))
           throw Error('所选产物已变化，请重新选择文件夹。');
-        if (!input && products.length > 1) return products;
+        if (!input && products.length > 1) throw Error('产物列表已变化，请重新选择文件夹。');
       }
-      const saved = localStorage.getItem(lastEntry(project.id));
+      let saved = unsavedEntries.current.get(project.id) ?? null;
+      try { saved ??= localStorage.getItem(lastEntry(project.id)); }
+      catch { /* Continue with the detected default. */ }
       const first =
         products[0] ??
         files.find((d) => d.entry === saved) ??
@@ -320,8 +344,14 @@ export function RoomShell({
       !['room-centered', 'web-local-server', 'native-window', 'mobile-simulator', 'terminal-cli'].includes(
         win.artifact.kind,
       )
-    )
-      localStorage.setItem(lastEntry(active.id), win.artifact.entry);
+    ) {
+      try {
+        localStorage.setItem(lastEntry(active.id), win.artifact.entry);
+        unsavedEntries.current.delete(active.id);
+      } catch {
+        unsavedEntries.current.set(active.id, win.artifact.entry);
+      }
+    }
   }, [active, win]);
   useEffect(() => {
     if (!active || busy || offline) return;
@@ -412,7 +442,7 @@ export function RoomShell({
     if (existing && (existing.status !== 'active' || existing.repos.length !== 1))
       throw Error('此文件夹已绑定工作台项目，请在开发工作台中打开原项目。');
     const overlap = all.find((w) => w.repos.some((r) => relation(r.rootPath) === 'nested'));
-    const detected = await api.artifacts.detect({ cwd: root });
+    const detected = await api.artifacts.detect({ cwd: root, folderChoice: true });
     if (!detected.ok) throw Error(detected.error);
     return {
       name, root, kind: workspaceLabel(checked), products: roomProducts(detected.artifacts),
@@ -420,6 +450,16 @@ export function RoomShell({
     };
   }
   async function openFolder(folder: RoomFolder, entry?: ArtifactDescriptor) {
+    if (needsFolderChoice(folder)) {
+      // A dialog can outlive the original directory or project snapshot.
+      const latest = await inspectFolder(folder.root);
+      if (latest.root !== folder.root || latest.kind !== folder.kind)
+        throw Error('所选目录已变化，请重新选择文件夹。');
+      if (latest.existing?.id !== folder.existing?.id || latest.overlap !== folder.overlap ||
+          (entry && !latest.products.some((d) => d.entry === entry.entry && d.kind === entry.kind)) ||
+          (!entry && latest.products.length > 1)) return latest;
+      folder = latest;
+    }
     // Use the binding from the inspected snapshot, including projects created
     // after this shell mounted. A retry may also have created one locally.
     const project = folder.existing ?? projects.find((w) => roomPathRelation(
@@ -429,29 +469,35 @@ export function RoomShell({
     if (active?.id === project.id && win && !offline &&
       (product ? product.entry === win.artifact?.entry && product.kind === win.artifact.kind
         : win.artifact?.kind === 'room-centered')) return;
-    const opened = await load(project, entry && { cwd: folder.root, kind: entry.kind, entry: entry.entry }, true);
+    const opened = await load(project, product && { cwd: folder.root, kind: product.kind, entry: product.entry }, true);
     if (!opened) throw Error('未能打开讨论室，请重新选择文件夹。');
-    if (Array.isArray(opened)) return { ...folder, existing: project, products: opened };
   }
-  async function add() {
+  async function add(entry?: ArtifactDescriptor) {
+    if (busy) return;
     const release = stageOverlayCoordinator.acquireHide('create-room');
     setBusy(true);
     setError('');
     try {
-      const path = await api.pickCwd();
-      if (!path) return;
-      const existing = projects.find((w) => w.repos[0].rootPath === path);
-      if (existing) return await load(existing);
-      const project = await createProject(path);
-      setInfo('');
-      await load(project);
+      let folder = pendingFolder;
+      if (!folder) {
+        const path = await api.pickCwd();
+        if (!path) return;
+        folder = await inspectFolder(path);
+        if (needsFolderChoice(folder)) {
+          setPendingFolder(folder);
+          return;
+        }
+      }
+      setPendingFolder(await openFolder(folder, entry));
     } catch (e) {
+      setPendingFolder(undefined);
       setError(roomError(e));
     } finally {
       release();
       setBusy(false);
     }
   }
+  useLayoutEffect(() => pendingFolder ? stageOverlayCoordinator.acquireHide('room-folder') : undefined, [pendingFolder]);
   const open = (input: ArtifactOpen) => {
     if (active) void load(active, input);
   };
@@ -532,6 +578,16 @@ export function RoomShell({
   );
   return (
     <main className={'room-shell art-room-scope' + (fold ? ' folded' : '')} data-layout="project-surface">
+      {pendingFolder && (
+        <Dialog open onOpenChange={(open) => { if (!open && !busy) setPendingFolder(undefined); }}>
+          <DialogContent busy={busy} className="room-folder-dialog" showCloseButton={false}>
+            <DialogTitle>打开项目</DialogTitle>
+            <DialogDescription>请确认项目目录和要预览的产物。</DialogDescription>
+            <RoomFolderChoice folder={pendingFolder} blocked={busy} enter={(entry) => void add(entry)}
+              cancel={() => setPendingFolder(undefined)} cancelLabel="取消" />
+          </DialogContent>
+        </Dialog>
+      )}
       {onboarding && (
         <RoomOnboardingView
           {...onboarding}
@@ -554,7 +610,7 @@ export function RoomShell({
           </div>
           <div className="tree-title">
             项目
-            <button disabled={busy} aria-label="新建项目" onClick={add}>
+            <button disabled={busy} aria-label="新建项目" onClick={() => void add()}>
               <Plus />
               新建项目
             </button>
@@ -620,7 +676,7 @@ export function RoomShell({
           <div id="tabs">
             {win && !active ? (
               '只读演示房 · 潮汐音乐节 · 选票'
-            ) : win?.artifact && (choices.length > 1 || native) ? (
+            ) : win?.artifact && options.size > 1 ? (
               <select
                 aria-label="当前产物"
                 value={win.artifact.entry}
@@ -629,11 +685,8 @@ export function RoomShell({
                   if (d) open({ cwd: d.workspaceRoot, kind: d.kind, entry: d.entry });
                 }}
               >
-                {native && <option value={win.artifact.entry}>{win.title}</option>}
-                {choices.map((d) => (
-                  <option key={d.artifactId} value={d.entry}>
-                    {d.entry}
-                  </option>
+                {Array.from(options, ([entry, label]) => (
+                  <option key={entry} value={entry}>{label}</option>
                 ))}
               </select>
             ) : (
@@ -701,7 +754,7 @@ export function RoomShell({
                 ) : (
                   <>
                     <b>从一个项目开始讨论</b>
-                    <button onClick={add}>选择或新建文件夹</button>
+                    <button onClick={() => void add()}>选择或新建文件夹</button>
                   </>
                 )}
               </div>

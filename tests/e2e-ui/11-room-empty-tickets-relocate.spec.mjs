@@ -173,6 +173,7 @@ spec(
         .then((n) => n === 4),
     );
     await page.click('#options');
+    assert.equal(await page.getByText('重定位文件夹', { exact: true }).count(), 0);
     await page.getByText('自动关联源码', { exact: true }).click();
     await page.keyboard.press('Escape');
     await send('@未知角色 请检查');
@@ -254,6 +255,26 @@ spec(
       await leakCheck(ctx);
       return;
     }
+    const projectState = (p) => p.evaluate(async () => {
+      const { snapshot } = await window.vibeMeet.workstream.snapshot();
+      const project = snapshot.workstreams.find((w) => w.id === snapshot.activeWorkstreamId);
+      return { id: project.id, repo: project.repos[0], tasks: snapshot.tasks.length };
+    });
+    const original = await projectState(page);
+    assert.equal(original.repo.kind, 'folder');
+    await page.click('#infoToggle');
+    await page.getByRole('button', { name: '快照', exact: true }).click();
+    await page.getByLabel('快照更多操作').click();
+    await page.getByText('高级：初始化为 Git 仓库').click();
+    assert.deepEqual(readdirSync(cwd), []);
+    await page.getByRole('button', { name: '确认初始化' }).click();
+    await page.getByText('已初始化空 Git 仓。').waitFor();
+    const initialized = await projectState(page);
+    assert.equal(initialized.repo.kind, 'git');
+    assert.equal(initialized.repo.gitState, 'unborn');
+    assert.equal(initialized.repo.repoId, original.repo.repoId);
+    assert.ok(initialized.repo.defaultBranch);
+    await page.click('#infoToggle');
     await page.evaluate(async () => {
       window.roomErrors = [];
       window.vibeMeet.artifacts.onRoom(({ state }) => {
@@ -275,7 +296,7 @@ spec(
     await send('@主助手 P0C_WRITE_direct');
     await page.locator('.art-view').waitFor({ timeout: 22000 });
     await page.locator('aside #chat').waitFor();
-    assert.deepEqual(readdirSync(cwd), ['index.html']);
+    assert.deepEqual(readdirSync(cwd).sort(), ['.git', 'index.html']);
     await exclusive(page);
     assert.deepEqual(
       await floating(
@@ -447,6 +468,9 @@ spec(
     await waitFor('retained history', () =>
       dock('(document.querySelector("#messages")?.textContent??"").includes("ROOM_REPLY")'),
     );
+    const restored = await projectState(page);
+    assert.deepEqual(restored, { ...initialized, repo: { ...initialized.repo, rootPath: moved } });
+    assert.equal(restored.tasks, 0);
     await shot('relocated');
     await page.getByRole('button', { name: '体验只读演示房' }).click();
     await page.getByText('只读演示房 · 潮汐音乐节 · 选票', { exact: true }).waitFor();
@@ -690,6 +714,8 @@ spec(
     const second = await launchApp(ctx, { roomShell: true, label: 'reopen' });
     await second.page.locator('.art-view').waitFor();
     await exclusive(second.page);
+    assert.deepEqual(await projectState(second.page), restored);
+    await second.page.locator('#messages .answer', { hasText: 'ROOM_REPLY' }).first().waitFor();
     assert.equal(await second.page.locator('.projectName').first().getAttribute('title'), moved);
     await quitApp(second);
     await leakCheck(ctx);

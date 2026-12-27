@@ -799,12 +799,19 @@ export class WorkstreamStore {
   }
 
   /** Main-only, after native reauthorization. Keep the project and task identities. */
-  relocateRepo(workstreamId:string,repoId:string,from:string,to:string){
+  relocateRepo(
+    workstreamId: string, repoId: string, from: string, to: string,
+    capabilities?: Pick<WorkstreamRepoBinding, 'kind' | 'gitState' | 'defaultBranch'>,
+  ) {
     const repo=this.requireRepo(workstreamId,repoId);
     if(repo.rootPath!==from)throw new WorkstreamError('invalid_argument','项目绑定已变化');
-    this.stage({method:'updateRepo',input:{workstreamId,repoId,label:repo.label,defaultBranch:repo.defaultBranch,relocation:{from,to},at:this.now()}});
+    // Both fields travel in one durable updateRepo transaction.
+    this.stage({ method: 'updateRepo', input: {
+      workstreamId, repoId, label: repo.label, defaultBranch: repo.defaultBranch, ...capabilities,
+      relocation: { from, to }, at: this.now(),
+    } });
     this.runMutation(workstreamId,state=>{
-      repo.rootPath=to;
+      Object.assign(repo, capabilities, { rootPath: to });
       const ws=state.workstream;
       if(ws.orchestratorCwd===from)ws.orchestratorCwd=to;
       const agent=state.agents.get(ws.orchestratorAgentId);

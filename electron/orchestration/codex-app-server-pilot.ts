@@ -19,7 +19,7 @@ import {
 import { spawnWindowsCodexJob } from './windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from '../agent-drivers/process-tree.js';
 import {
-  RedactedOutputBuffer, StreamingSecretRedactor, ahaMcpSecrets, redactSecrets, redactTimelineEvent,
+  RedactedOutputBuffer, StreamingSecretRedactor, ahaMcpSecrets, redactArgumentQuery, redactSecrets, redactTimelineEvent,
 } from '../agent-drivers/secret-redaction.js';
 import type {
   WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus, WorkerTimelineItemUpdate,
@@ -80,9 +80,10 @@ function codexCommandText(value: unknown, purpose: 'timeline' | 'approval' = 'ti
   if (Array.isArray(value) && value.length > 0 && value.every((part): part is string => typeof part === 'string')) {
     // Preserve argv boundaries in display text, including empty arguments and
     // literal quotes. Permission checks must continue to see the original input.
-    const parts = purpose === 'approval' ? value : value.map((part) =>
-      !part || /[\s'"\\;&|<>]/.test(part) ? "'" + part.replaceAll("'", "'\\''") + "'" : part,
-    );
+    const parts = purpose === 'approval' ? value : value.map((argument) => {
+      const part = redactArgumentQuery(argument);
+      return !part || /[\s'"\\;&|<>]/.test(part) ? "'" + part.replaceAll("'", "'\\''") + "'" : part;
+    });
     const joined = parts.join(' ');
     return joined.trim() ? joined : undefined;
   }
@@ -197,6 +198,7 @@ export function codexItemUpdate(raw: unknown, completedAt?: number): WorkerTimel
     case 'commandExecution':
       return {
         id, kind: 'command', command: codexCommandText(item.command) ?? string(item.command) ?? '', cwd: string(item.cwd) ?? null,
+        commandSource: Array.isArray(item.command) ? 'argv' : 'shell',
         status: codexStatus(item.status),
         ...(typeof item.aggregatedOutput === 'string' && item.aggregatedOutput ? { output: item.aggregatedOutput } : {}),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),

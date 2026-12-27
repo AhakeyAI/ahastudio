@@ -869,5 +869,7 @@ test('renderer: drafts, summaries and rows', async (t) => {
   // The launcher's default orchestrator CLI stays the one shown and edited as the global choice.
   assert.equal(m.globalSetting({ coordinator: set('codex', 'gpt-5.5') }, 'coordinator', 'claude').cliId, 'claude');
   assert.equal(m.globalSetting({ coordinator: set('codex', 'gpt-5.5') }, 'coordinator', 'codex').model, 'gpt-5.5');
+  assert.equal(m.globalModelRows({ coordinator: set('opencode') }, 'opencode')[0].note,
+    '仅作用于项目讨论室默认引擎（受限只读），工作台协调者自动选用其他已安装 CLI');
   assert.match(m.globalModelRows({ coordinator: set('codex', 'gpt-5.5') }, 'claude')[0].note, /仍用于正在运行 Codex/);
 });

@@ -46,10 +46,14 @@ export interface WorkerTimelinePlanItem extends ItemBase {
   text: string;
 }
 
+export type WorkerCommandSource = 'shell' | 'argv';
+
 export interface WorkerTimelineCommandItem extends ItemBase {
   kind: 'command';
   status: WorkerTimelineItemStatus;
   command: string;
+  /** String-only drivers supply shell text. Decoded argv must be tagged before joining. */
+  commandSource?: WorkerCommandSource;
   cwd: string | null;
   output: string;
   outputTruncated: boolean;

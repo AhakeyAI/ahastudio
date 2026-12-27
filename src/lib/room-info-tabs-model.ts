@@ -13,6 +13,20 @@ export const roomTools = {
   worktrees: '工作树',
 };
 export type RoomTool = keyof typeof roomTools;
+export const roomToolDescriptions: Record<RoomTool, string> = {
+  files: '浏览文件或打开项目产物',
+  snapshots: '保存版本并比较文件内容',
+  memory: '查看项目记忆与偏好',
+  agents: '查看项目代理与工作状态',
+  graph: '了解成员之间的协作关系',
+  board: '查看团队共享的公告',
+  docs: '阅读项目协作文档',
+  tasks: '只读回看已有任务',
+  screen: '选择窗口或模拟器画面',
+  archive: '回看原目录的讨论与快照',
+  changes: '检查 Git 文件变更',
+  worktrees: '查看和管理 Git 工作树',
+};
 export type RoomTabs = { extra: RoomTool[]; selected?: RoomTool };
 export function roomTabs(state: RoomTabs, gitState: string | undefined, native: boolean, offline: boolean) {
   const ready = gitState === 'ready';

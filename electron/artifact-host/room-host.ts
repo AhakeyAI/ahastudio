@@ -1,5 +1,5 @@
 import { resolveRoomModel, roomModelConfig, type RoomEnvironment } from './room-models.js';
-import { finalReply, roomStream } from './room-stream.js';
+import { finalReply, parseReply, publicMessage, publicText, roomStream } from './room-stream.js';
 import { actionError, engineFailure, requireRoomModel, RoomEngineError } from './room-engine-error.js';
 import { RoomThreadPool } from './room-thread-pool.js';
 import type { Job, Assignment } from './room-turn.js';
@@ -30,6 +30,42 @@ import type { XfyunCredentials } from '../asr/xfyun-iat.js';
 const dir = fileURLToPath(new URL('./room/', import.meta.url));
 const dockUrl = new URL('./room/dock.html', import.meta.url).href;
 
+// Only the copy sent to say loses Markdown formatting.
+export function speechText(text: string) {
+  let fence = '';
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const marker = line.match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);
+      if (fence) {
+        if (!marker || !marker[1].startsWith(fence) || marker[2].trim()) return line;
+        fence = '';
+        return '';
+      }
+      if (marker) {
+        fence = marker[1];
+        return '';
+      }
+      // Never interpret emphasis or links inside code. Intraword underscores
+      // and stars next to whitespace (as in "2 * 3 * 4") are literal.
+      return line
+        .replace(/^[ \t]*(?:#{1,6}|>|[-+*]|\d+[.)])[ \t]+/, '')
+        .split(/(?<![\\\x60])(\x60+[^\x60]+\x60+)(?!\x60)/)
+        .map((part, i) => {
+          if (i % 2) return part.replace(/^\x60+|\x60+$/g, '');
+          return part
+            .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+            .replace(/(?<![\\*\d])(\*{1,2}|~~)(?![\s*])(.+?)(?<![\s\\*])\1(?!\*)/g, '$2')
+            .replace(/(?<![\\\p{L}\p{N}_])(_{1,2})(?![\s_])(.+?)(?<![\s\\_])\1(?![\p{L}\p{N}_])/gu, '$2');
+        })
+        .join('');
+    })
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
 export class RoomHost {
   private actions = new Map<string, (op: string, value: unknown) => Promise<void>>();
   // All rooms share the window's preference. Null explicitly clears it, while
@@ -38,6 +74,9 @@ export class RoomHost {
   private modelListeners = new Set<() => void>();
   setPreferredCli(value: string | null) {
     this.preferredCli = value;
+    this.refreshPermissions();
+  }
+  refreshPermissions() {
     for (const refresh of this.modelListeners) refresh();
   }
   private roomEnvironment() {
@@ -110,6 +149,7 @@ export class RoomHost {
       false,
     private environment: () => RoomEnvironment = () => ({ installed: ['codex'] }),
     private confirmDemoLogin: () => Promise<boolean> = async () => false,
+    private driverReadOnly: (id: ReturnType<typeof resolveRoomModel>['provider']) => boolean = () => false,
   ) {}
   async authorizeDemo() {
     this.requireDemo();
@@ -164,6 +204,8 @@ export class RoomHost {
     let switching = false;
     const resolveModel = () => resolveRoomModel(meta.modelConfig, demo, this.roomEnvironment());
     let model = resolveModel();
+    const restricted = (selected = model) =>
+      selected.readOnly || this.driverReadOnly(selected.provider) || projectReadOnly();
     // An accepted turn keeps its driver. Recheck every pending delivery against
     // the same provider/model/effort tuple used for room thread reuse.
     const modelCurrent = (selected = model) => {
@@ -290,7 +332,8 @@ export class RoomHost {
     const render = (resize = true) => {
       if (wc.isDestroyed()) return;
       const p = active(),
-        last = rows.at(-1);
+        visibleRows = rows.map(publicMessage),
+        last = visibleRows.at(-1);
       let d;
       try {
         d = descriptor();
@@ -308,7 +351,7 @@ export class RoomHost {
         model,
         detached: !!detached,
         readOnly:
-          model.readOnly || projectReadOnly() || !!reviews.size || [...runs.values()].some((r) => r.readOnly),
+          restricted() || !!reviews.size || [...runs.values()].some((r) => r.readOnly),
         approval: meta.approval,
         demo,
         associate,
@@ -329,7 +372,7 @@ export class RoomHost {
         chat,
         engine,
         speak,
-        rows: rows.map((r) => ({
+        rows: visibleRows.map((r) => ({
           id: r.id,
           name: r.name,
           text: r.text,
@@ -492,8 +535,8 @@ export class RoomHost {
       if (instance === id) render();
     });
     const refreshModel = () => {
-      if (!disposed && !switching && !busy() && valid()) {
-        model = resolveModel();
+      if (!disposed && !switching && valid()) {
+        if (!busy()) model = resolveModel();
         render(false);
       }
     };
@@ -549,25 +592,27 @@ export class RoomHost {
     const replay = (safe: string) => {
       if (process.platform !== 'darwin') throw Error('Windows 系统播报暂不可用，已保留文字');
       silence();
-      const proc = (speaker = spawn('/usr/bin/say', ['-v', 'Tingting'], {
-        stdio: ['pipe', 'ignore', 'ignore'],
-      }));
-      proc.stdin.on('error', () => {});
-      proc.stdin.end(safe.slice(0, 300));
-      proc.on('error', () => {
-        error = '播报不可用，已保留文字';
-      });
-      proc.on('close', (code) => {
-        if (speaker === proc && code !== 0) {
-          speak = false;
-          void persist().catch(() => {});
-          error = '系统播报不可用，已保留文字';
-        }
-        if (speaker === proc) {
+      const failed = () => {
+        silence();
+        error = '本次系统播报失败，已保留文字';
+        render();
+      };
+      try {
+        const proc = (speaker = spawn('/usr/bin/say', ['-v', 'Tingting'], {
+          stdio: ['pipe', 'ignore', 'ignore'],
+        }));
+        proc.once('error', () => { if (speaker === proc) failed(); });
+        proc.once('close', (code) => {
+          if (speaker !== proc) return;
           speaker = undefined;
-          render();
-        }
-      });
+          if (code !== 0) failed();
+          else render();
+        });
+        proc.stdin.on('error', () => { if (speaker === proc) failed(); });
+        proc.stdin.end(speechText(safe));
+      } catch {
+        failed();
+      }
     };
     let confirming = false;
     const confirm = async (message: string, detail: string, button: string) => {
@@ -733,14 +778,14 @@ export class RoomHost {
       const epoch = generation,
         spokenEpoch = audioEpoch;
       const selected = model;
-      const ceiling = role.id !== 'main' || selected.readOnly || projectReadOnly();
-      const readOnly = () => ceiling || projectReadOnly();
+      const ceiling = role.id !== 'main' || restricted(selected);
+      const readOnly = () => ceiling || restricted(selected);
       const controller = new AbortController();
       let finishWriter: ReturnType<RoomWriterGate['begin']> | undefined;
       const recoverQueue = () => {
         if (!run.queued) return;
         if (!disposed && !deleting)
-          post({ recovery: { text: run.queued.text, intent: { op: 'queue', job } } });
+          post({ recovery: { text: run.queued.text, intent: { op: 'queue', job: publicMessage(response).job } } });
         run.queued = undefined;
       };
       const deadline = new RoomWatch(() => {
@@ -794,7 +839,7 @@ export class RoomHost {
           throw Error('历史版本只读，请切回工作区最新或点名协作者');
 
         if (!ceiling) {
-          if (projectReadOnly()) throw Error('权限已变化，请重新发送');
+          if (readOnly()) throw Error('权限已变化，请重新发送');
           finishWriter = gate.begin(root);
         }
         await history.save(rows);
@@ -853,18 +898,15 @@ export class RoomHost {
         finishWriter = undefined;
         controller.signal.throwIfAborted();
         await guard();
-        const reply = finalReply(answer);
-        const safe = reply.text;
+        const reply = parseReply(answer);
+        const safe = publicText(reply.text);
         if (request.execution && current.kind === 'room-centered') request.origin = undefined;
         response.text = safe;
         response.execution = request.execution;
         response.origin = request.origin;
         job.status = 'completed';
         if (role.id === 'main' && reply.assignments) {
-          const tasks: Assignment[] = reply.assignments.map((a: Record<string, string> | null) => ({
-            member: a?.member ?? a?.handle ?? '',
-            question: a?.question ?? a?.task ?? '',
-          }));
+          const tasks = reply.assignments;
           if (
             tasks.length &&
             tasks.length <= 5 &&
@@ -983,7 +1025,7 @@ export class RoomHost {
             !(sidebar ? live() : dock.view.getVisible())
           ) {
             error = '排队条件已变化，请核对后重新发送';
-            post({ recovery: { text: next.text, intent: { op: 'queue', job } } });
+            post({ recovery: { text: next.text, intent: { op: 'queue', job: publicMessage(response).job } } });
           } else
             void ask(
               next.text,
@@ -996,7 +1038,7 @@ export class RoomHost {
               .catch((e) => {
                 engineError = e instanceof RoomEngineError ? e : undefined;
                 error = actionError(e);
-                post({ recovery: { text: next.text, intent: { op: 'queue', job } } });
+                post({ recovery: { text: next.text, intent: { op: 'queue', job: publicMessage(response).job } } });
               })
               .finally(() => render());
         }
@@ -1246,15 +1288,16 @@ export class RoomHost {
           runs.get(input.member) !== r ||
           r.controller.signal.aborted ||
           !valid() ||
-          (!r.readOnly && projectReadOnly())
+          (!r.readOnly && restricted())
         )
           throw Error('任务或权限已变化');
+        const selected = currentModel();
         if (op === 'queue') {
           if (r.queued) throw Error('已有排队请求');
           r.queued = { text, packet: active()?.token, epoch: generation };
           r.job.queued = true;
         } else {
-          if (!currentModel().supportsSteer) throw Error('当前驱动不支持补充或改向，请使用排队');
+          if (!selected.supportsSteer) throw Error('当前驱动不支持补充或改向，请使用排队');
           const turn = this.agents.getTimeline(r.sessionId)?.turns.at(-1);
           if (!turn?.turnId) throw Error('尚未开始回合');
           await this.agents.steer(r.sessionId, turn.turnId, text).catch((e) => {
