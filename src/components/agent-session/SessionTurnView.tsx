@@ -533,9 +533,9 @@ export const TurnView = memo(function TurnView({
         )}
         {turn.itemsBefore ? <EarlierItemsNote turnKey={turn.key} before={turn.itemsBefore} />
           : turn.itemsTrimmed && <div className="asv-turn-note">部分较早的过程记录已截断</div>}
-        {blocks.map((block) =>
+        {blocks.map((block, index) =>
           block.type === 'group' ? (
-            <WorkGroup key={block.id} block={block} turnKey={turn.key} turnRunning={running} />
+            <WorkGroup key={block.id} block={block} turnKey={turn.key} turnRunning={running} tail={index === blocks.length - 1} />
           ) : (
             <TimelineItem
               key={block.item.id}
