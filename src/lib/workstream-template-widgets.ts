@@ -10,7 +10,13 @@ export interface WorkstreamTemplateWidget {
   workspaceRead?: boolean;
 }
 
-const OFF_NOTE = '<p id="off" hidden><small>已关闭读取工作区。在右上角的「组件操作」里允许后，这里会显示实时进展。</small></p>';
+const OFF_NOTE = '<p id="off" class="quiet" hidden>已关闭读取工作区。在右上角的「组件操作」里允许后，这里会显示实时进展。</p>';
+
+/** The head both share: how far it is as one large number, and what is left of it beside. */
+const STYLE = `.top{display:flex;align-items:baseline;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.num{color:var(--aha-muted);font-size:13px}
+.num b{color:var(--aha-strong);font-size:24px;font-weight:600;line-height:1.2;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.quiet{color:var(--aha-muted);font-size:12px;line-height:1.6}`;
 
 const HELPERS = `const $ = (id) => document.getElementById(id);
 const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text) node.textContent = text; return node; };`;
@@ -20,43 +26,81 @@ export const PROGRESS_BOARD: WorkstreamTemplateWidget = {
   workspaceRead: true,
   html: `<!doctype html><meta charset="utf-8">
 <style>
-.task{display:grid;gap:4px;padding:10px 0;border-top:1px solid var(--aha-border)}
-.task .aha-row{gap:4px 8px}
-#counts{--min:64px}
+${STYLE}
+.track{display:flex;gap:3px;height:6px}
+.track i{min-width:6px;border-radius:999px;background:var(--tone);transition:flex-grow .24s cubic-bezier(.16,1,.3,1)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px}
+.is-done{--tone:var(--aha-accent);--part:100%}
+.is-in_review{--tone:color-mix(in srgb,var(--aha-accent) 62%,var(--aha-surface));--part:75%}
+.is-in_progress{--tone:color-mix(in srgb,var(--aha-accent) 34%,var(--aha-surface));--part:50%}
+.is-todo{--tone:var(--aha-border-strong);--part:0%}
+section,details{padding-top:12px;border-top:1px solid var(--aha-border)}
+.group,summary{display:flex;align-items:center;gap:6px;color:var(--aha-muted);font-size:12px;font-weight:500}
+.group span,summary span{color:var(--aha-faint);font-variant-numeric:tabular-nums}
+summary{list-style:none}
+summary::after{content:'';width:5px;height:5px;margin-left:2px;border:solid var(--aha-faint);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);transition:transform .18s}
+details[open] summary::after{transform:rotate(45deg)}
+.task{display:grid;grid-template-columns:14px minmax(0,1fr) auto;gap:1px 10px;margin-top:10px}
+.task>i{width:14px;height:14px;margin-top:3px;padding:2px;border:1.5px solid var(--ring,var(--aha-accent));border-radius:50%;background:conic-gradient(var(--aha-accent) var(--part),transparent 0) content-box}
+.is-todo>i{--ring:var(--aha-border-strong)}
+.task>span{color:var(--aha-strong);font-size:13px;line-height:20px;text-wrap:pretty}
+.task>small{grid-column:2}
+.task>em{color:var(--aha-warning);font-size:12px;font-style:normal;font-weight:500;line-height:20px}
+.is-done>span{color:var(--aha-muted)}
+.is-done>i{display:grid;place-items:center;padding:0;background:var(--aha-accent)}
+.is-done>i::before{content:'';width:3px;height:6px;margin-top:-1px;border:solid var(--aha-accent-text);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
 </style>
 ${OFF_NOTE}
 <div class="aha-stack" id="board" hidden>
-<div class="aha-stack" style="gap:6px"><div class="aha-stat"><small>已完成</small><b id="done"></b></div><span class="aha-bar" id="bar"></span></div>
-<div class="aha-grid" id="counts"></div>
-<div id="tasks"></div>
+<div class="top"><div class="num"><b id="done"></b> / <span id="all"></span> 已完成</div><span class="aha-tag is-warn" id="wait"></span></div>
+<div class="aha-stack" style="gap:8px"><div class="track" id="track"></div><div class="legend" id="legend"></div></div>
+<div class="aha-stack" id="open"></div>
+<details id="closed"><summary>已完成 <span id="count"></span></summary><div id="finished"></div></details>
 </div>
+<div id="none" hidden><b style="font-weight:500">还没有任务</b><p class="quiet" style="margin:2px 0 0">协调者拆出任务后，进展会自动显示在这里。</p></div>
 <script>
 ${HELPERS}
-const STATUS = { in_review: ['待验收', 'is-accent'], in_progress: ['进行中', 'is-good'], todo: ['待开始', ''] };
+const STATUS = { in_review: '待审阅', in_progress: '进行中', todo: '待开始' };
 const URGENT = { urgent: '紧急', high: '优先' };
 function draw({ tasks, needsPerson }) {
   const counted = tasks.filter((task) => task.status !== 'canceled');
-  const done = new Set(counted.filter((task) => task.status === 'done').map((task) => task.id));
+  const of = (status) => counted.filter((task) => task.status === status);
+  const done = new Set(of('done').map((task) => task.id));
   const known = new Set(counted.map((task) => task.id));
-  $('done').textContent = counted.length ? done.size + ' / ' + counted.length : '还没有任务';
-  $('bar').style.setProperty('--value', counted.length ? Math.round(done.size / counted.length * 100) : 0);
-  $('counts').replaceChildren(...[
-    ['进行中', counted.filter((task) => task.status === 'in_progress').length],
-    ['待验收', counted.filter((task) => task.status === 'in_review').length],
-    ['等你处理', needsPerson],
-  ].map(([label, count]) => { const box = el('div', 'aha-stat'); box.append(el('small', '', label), el('b', '', String(count))); return box; }));
-  $('tasks').replaceChildren(...Object.keys(STATUS).flatMap((status) => counted.filter((task) => task.status === status)).map((task) => {
-    const row = el('div', 'task');
-    const facts = el('div', 'aha-row');
-    const blockers = task.blockedBy.filter((id) => known.has(id) && !done.has(id));
-    facts.append(el('span', 'aha-tag ' + STATUS[task.status][1], STATUS[task.status][0]));
-    if (URGENT[task.priority]) facts.append(el('span', 'aha-tag is-warn', URGENT[task.priority]));
-    facts.append(el('small', '', [task.id, task.assigneeHandle && '@' + task.assigneeHandle, blockers.length && '等 ' + blockers.join('、')].filter(Boolean).join(' · ')));
-    row.append(el('b', '', task.title), facts);
-    return row;
+  $('board').hidden = !counted.length;
+  $('none').hidden = counted.length > 0;
+  $('done').textContent = String(done.size);
+  $('all').textContent = String(counted.length);
+  $('wait').hidden = !needsPerson;
+  $('wait').textContent = needsPerson + ' 件事等你处理';
+  $('track').replaceChildren(...['done', ...Object.keys(STATUS)].filter((status) => of(status).length).map((status) => {
+    const part = el('i', 'is-' + status);
+    part.style.flexGrow = of(status).length;
+    return part;
   }));
+  $('legend').replaceChildren(...Object.entries(STATUS).filter(([status]) => of(status).length).map(([status, label]) => {
+    const key = el('span', 'aha-key is-' + status, label + ' ' + of(status).length);
+    key.style.setProperty('--color', 'var(--tone)');
+    return key;
+  }));
+  const row = (task) => {
+    const one = el('div', 'task is-' + task.status);
+    const blockers = task.blockedBy.filter((id) => known.has(id) && !done.has(id));
+    one.append(el('i'), el('span', '', task.title), task.status !== 'done' && URGENT[task.priority] ? el('em', '', URGENT[task.priority]) : el('span'));
+    one.append(el('small', '', [task.id, task.assigneeHandle && '@' + task.assigneeHandle, blockers.length && '等 ' + blockers.join('、')].filter(Boolean).join(' · ')));
+    return one;
+  };
+  $('open').replaceChildren(...Object.entries(STATUS).filter(([status]) => of(status).length).map(([status, label]) => {
+    const group = el('section');
+    const head = el('div', 'group', label);
+    head.append(el('span', '', String(of(status).length)));
+    group.append(head, ...of(status).map(row));
+    return group;
+  }));
+  $('closed').hidden = !done.size;
+  $('count').textContent = String(done.size);
+  $('finished').replaceChildren(...of('done').map(row));
 }
-$('board').hidden = !aha.workspace;
 $('off').hidden = Boolean(aha.workspace);
 aha.workspace?.watch(draw);
 </script>`,
@@ -67,17 +111,24 @@ export const LAUNCH_CHECKLIST: WorkstreamTemplateWidget = {
   workspaceRead: true,
   html: `<!doctype html><meta charset="utf-8">
 <style>
-#items{display:grid;gap:2px}
-#items label{display:flex;align-items:flex-start;gap:8px;padding:6px 0;cursor:pointer}
-#items input{margin-top:4px}
-#items label:has(:checked) span{color:var(--aha-muted)}
+${STYLE}
+.items{display:grid;gap:1px;margin:0 -8px}
+.items label{display:flex;align-items:flex-start;gap:10px;padding:7px 8px;border-radius:8px;cursor:pointer;transition:background-color .1s}
+.items label:hover{background:var(--aha-hover)}
+.items input{appearance:none;position:relative;width:16px;height:16px;margin:3px 0 0;border:1.5px solid var(--aha-border-strong);border-radius:5px;outline:0;cursor:pointer;transition:background-color .1s,border-color .1s}
+.items input:checked{border-color:var(--aha-accent);background:var(--aha-accent)}
+.items input::after{content:'';position:absolute;top:0;left:4px;width:5px;height:9px;border:solid var(--aha-accent-text);border-width:0 2px 2px 0;transform:rotate(45deg) scale(0);transition:transform .18s cubic-bezier(.34,1.4,.64,1)}
+.items input:checked::after{transform:rotate(45deg) scale(1)}
+.items label:has(:focus-visible){outline:2px solid color-mix(in srgb,var(--aha-accent) 70%,transparent);outline-offset:-2px}
+.items label:has(:checked) span{color:var(--aha-muted)}
+.send{width:100%}
 </style>
 <div class="aha-stack">
-<div class="aha-stack" style="gap:6px"><div class="aha-stat"><small>已检查</small><b id="count"></b></div><span class="aha-bar" id="bar"></span></div>
-<div id="items"></div>
-<p id="open"></p>
+<div class="aha-stack" style="gap:10px"><div class="top"><div class="num"><b id="count"></b> / <span id="total"></span> 已检查</div><span class="aha-tag is-good" id="ready" hidden>全部完成</span></div><span class="aha-bar" id="bar"></span></div>
+<div class="items" id="items"></div>
+<p id="open" class="quiet"></p>
 ${OFF_NOTE}
-<button id="send" class="aha-primary">把未完成项发给协调者</button>
+<button id="send" class="send">把未完成项发给协调者</button>
 </div>
 <script>
 ${HELPERS}
@@ -100,9 +151,11 @@ let openTasks = [];
 aha.state.watch((state) => {
   for (const [id, box] of boxes) box.checked = state['done:' + id] === true;
   const done = ITEMS.length - missing().length;
-  $('count').textContent = done + ' / ' + ITEMS.length;
+  $('count').textContent = String(done);
+  $('total').textContent = String(ITEMS.length);
   $('bar').style.setProperty('--value', done / ITEMS.length * 100);
-  $('send').disabled = !missing().length;
+  $('send').hidden = !missing().length;
+  $('ready').hidden = missing().length > 0;
 });
 $('off').hidden = Boolean(aha.workspace);
 $('open').hidden = !aha.workspace;

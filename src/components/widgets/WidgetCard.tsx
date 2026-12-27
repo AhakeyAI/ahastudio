@@ -14,6 +14,7 @@ import {
   Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../ui';
 import { useWidgetConversation } from './useWidgetConversation';
+import { WidgetNotice } from './WidgetNotice';
 import { NetworkBar, WidgetStage, WorkspaceReadBar } from './WidgetStage';
 import './widgets.css';
 
@@ -21,6 +22,7 @@ const LazyWidgetDialog = lazy(() =>
   import('./WidgetDialog').then((m) => ({ default: m.WidgetDialog })),
 );
 
+const ERROR_SOURCES: Record<string, string> = { uncaught: '运行出错', console: '控制台', blocked: '已拦截' };
 const UNLOAD_MARGIN = '1200px';
 const UNLOAD_MS = 20_000;
 
@@ -111,6 +113,8 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
   const kept = record.scope === 'workstream';
   const pinned = kept && record.pinned === true;
   const open = fold?.open ?? true;
+  /** The right panel has no room for a version stepper: it is in the menu there. */
+  const narrow = place === 'panel';
   const pin = () => {
     const title = workstreamClient.getSnapshot().snapshot?.workstreams.find((one) => one.id === (record.workstreamId ?? scope))?.title;
     const done = `已固定到${title ? `「${title}」` : ' Workstream '}的「面板」`;
@@ -124,8 +128,8 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
       <div className="aha-widget-head">
         {fold ? (
           <button type="button" className="aha-widget-fold" aria-expanded={open} aria-label={`${open ? '收起' : '展开'}「${record.name}」`} onClick={fold.onToggle}>
-            <ChevronRight size={13} className={`aha-widget-chevron${open ? ' is-open' : ''}`} aria-hidden="true" />
             <span className="aha-widget-name">{record.name}</span>
+            <ChevronRight size={13} className={`aha-widget-chevron${open ? ' is-open' : ''}`} aria-hidden="true" />
           </button>
         ) : (
           <>
@@ -133,56 +137,67 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
             <span className="aha-widget-name">{record.name}</span>
           </>
         )}
-        {open && record.latest > 1 && (
+        {!narrow && record.latest > 1 && (
           <span className="aha-widget-versions">
             <Button variant="ghost" size="icon" aria-label="上一版" title="上一版" disabled={shown <= 1} onClick={() => setPicked(shown - 1)}><ChevronLeft size={13} /></Button>
             <span className="tnum">第 {shown} / {record.latest} 版</span>
             <Button variant="ghost" size="icon" aria-label="下一版" title="下一版" disabled={shown >= record.latest} onClick={() => setPicked(shown + 1)}><ChevronRight size={13} /></Button>
           </span>
         )}
-        {open && shown < record.latest && <button type="button" className="aha-widget-link" onClick={() => setPicked(record.latest)}>回到最新</button>}
+        {!narrow && shown < record.latest && <button type="button" className="aha-widget-link" onClick={() => setPicked(record.latest)}>回到最新</button>}
+        {record.network && <span className="aha-widget-flag" title="你允许了这个组件联网"><Globe size={12} aria-hidden="true" />{narrow ? null : '可联网'}</span>}
+        {record.workspaceRead && <span className="aha-widget-flag" title="它能读取这个 Workstream 的任务、代理和共享文档，不能修改"><BookOpen size={12} aria-hidden="true" />{narrow ? null : '读取工作区'}</span>}
         <span className="aha-widget-space" />
-        {record.network && <span className="aha-widget-flag" title="你允许了这个组件联网"><Globe size={12} aria-hidden="true" />{place === 'panel' ? null : '可联网'}</span>}
-        {record.workspaceRead && <span className="aha-widget-flag" title="它能读取这个 Workstream 的任务、代理和共享文档，不能修改"><BookOpen size={12} aria-hidden="true" />{place === 'panel' ? null : '读取工作区'}</span>}
         {errors.length > 0 && (
-          <button type="button" className="aha-widget-flag is-error" aria-expanded={showErrors && open} onClick={() => { if (!open) fold?.onToggle(); setShowErrors((value) => !open || !value); }}>
-            <CircleAlert size={12} aria-hidden="true" />{errors.length} 个错误
+          <button type="button" className="aha-widget-flag is-error" aria-label={`${errors.length} 个错误`} aria-expanded={showErrors && open} onClick={() => { if (!open) fold?.onToggle(); setShowErrors((value) => !open || !value); }}>
+            <CircleAlert size={12} aria-hidden="true" />{errors.length}{narrow ? null : ' 个错误'}
           </button>
         )}
-        {(kept || scope) && (
-          <Button variant="ghost" size="icon" aria-label={pinned ? '取消固定' : '固定到 Workstream'} title={pinned ? '取消固定' : '固定到 Workstream'} onClick={pin}>
-            {pinned ? <PinOff size={13} /> : <Pin size={13} />}
-          </Button>
-        )}
-        <Button variant="ghost" size="icon" aria-label="放大" title="放大" onClick={() => setDialog('view')}><Maximize2 size={13} /></Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label="组件操作" title="组件操作"><MoreHorizontal size={14} /></Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem onSelect={() => fill(mention)}><AtSign size={14} />在输入框里引用</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setDialog('source')}><Code size={14} />查看源码</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setReload((value) => value + 1)}><RotateCw size={14} />重新加载</DropdownMenuItem>
-            {record.network
-              ? <DropdownMenuItem onSelect={() => void call(widgetsApi()?.setNetwork({ id: record.id, on: false }))}><Globe size={14} />不再允许联网</DropdownMenuItem>
-              : <DropdownMenuItem onSelect={() => setAskNetwork(true)}><Globe size={14} />允许联网…</DropdownMenuItem>}
-            {kept && (record.workspaceRead
-              ? <DropdownMenuItem onSelect={() => void call(widgetsApi()?.setWorkspaceRead({ id: record.id, on: false }))}><BookOpen size={14} />不再允许读取工作区</DropdownMenuItem>
-              : <DropdownMenuItem onSelect={() => (record.network ? setAskWorkspace(true) : void call(widgetsApi()?.setWorkspaceRead({ id: record.id, on: true })))}><BookOpen size={14} />{record.network ? '允许读取工作区…' : '允许读取工作区'}</DropdownMenuItem>)}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(true)}><Trash2 size={14} />删除组件…</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <span className="aha-widget-actions">
+          {(kept || scope) && (
+            <Button variant="ghost" size="icon" aria-label={pinned ? '取消固定' : '固定到 Workstream'} title={pinned ? '取消固定' : '固定到 Workstream'} onClick={pin}>
+              {pinned ? <PinOff size={13} /> : <Pin size={13} />}
+            </Button>
+          )}
+          <Button variant="ghost" size="icon" aria-label="放大" title="放大" onClick={() => setDialog('view')}><Maximize2 size={13} /></Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label="组件操作" title="组件操作"><MoreHorizontal size={14} /></Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {narrow && record.latest > 1 && (<>
+                <DropdownMenuItem disabled={shown <= 1} onSelect={() => setPicked(shown - 1)}><ChevronLeft size={14} />上一版</DropdownMenuItem>
+                <DropdownMenuItem disabled={shown >= record.latest} onSelect={() => setPicked(shown + 1)}><ChevronRight size={14} />下一版</DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>)}
+              <DropdownMenuItem onSelect={() => fill(mention)}><AtSign size={14} />在输入框里引用</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setDialog('source')}><Code size={14} />查看源码</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setReload((value) => value + 1)}><RotateCw size={14} />重新加载</DropdownMenuItem>
+              {record.network
+                ? <DropdownMenuItem onSelect={() => void call(widgetsApi()?.setNetwork({ id: record.id, on: false }))}><Globe size={14} />不再允许联网</DropdownMenuItem>
+                : <DropdownMenuItem onSelect={() => setAskNetwork(true)}><Globe size={14} />允许联网…</DropdownMenuItem>}
+              {kept && (record.workspaceRead
+                ? <DropdownMenuItem onSelect={() => void call(widgetsApi()?.setWorkspaceRead({ id: record.id, on: false }))}><BookOpen size={14} />不再允许读取工作区</DropdownMenuItem>
+                : <DropdownMenuItem onSelect={() => (record.network ? setAskWorkspace(true) : void call(widgetsApi()?.setWorkspaceRead({ id: record.id, on: true })))}><BookOpen size={14} />{record.network ? '允许读取工作区…' : '允许读取工作区'}</DropdownMenuItem>)}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(true)}><Trash2 size={14} />删除组件…</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </span>
       </div>
+      {narrow && open && shown < record.latest && (
+        <div className="aha-widget-viewing"><span className="tnum">正在看第 {shown} 版，最新是第 {record.latest} 版</span><button type="button" className="aha-widget-link" onClick={() => setPicked(null)}>回到最新</button></div>
+      )}
       {removing && (
-        <div className="aha-widget-bar" role="group" aria-label="删除组件">
-          <span className="aha-widget-bar-title">删除「{record.name}」？</span>
-          <span className="aha-widget-bar-text">它的全部版本和保存的内容都会删掉，不能恢复。</span>
-          <div className="aha-widget-bar-actions">
+        <WidgetNotice
+          label="删除组件" tone="danger" icon={<Trash2 size={14} />} title={`删除「${record.name}」？`}
+          actions={<>
             <Button size="sm" variant="secondary" onClick={() => setRemoving(false)}>取消</Button>
             <Button size="sm" variant="destructive" onClick={() => void call(widgetsApi()?.remove({ id: record.id }))}>删除</Button>
-          </div>
-        </div>
+          </>}
+        >
+          它的全部版本和保存的内容都会删掉，不能恢复。
+        </WidgetNotice>
       )}
       {askWorkspace && <WorkspaceReadBar record={record} onClose={() => setAskWorkspace(false)} />}
       {(askNetwork || (blocked && showErrors) || (open && record.networkPaused)) && (
@@ -190,8 +205,10 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
       )}
       {open && showErrors && errors.length > 0 && (
         <div className="aha-widget-errors">
-          {errors.map((error, index) => <pre key={index}>{error.text}</pre>)}
-          <button type="button" className="aha-widget-link" onClick={() => fill(`${mention} 有错误，请修好。`)}><Wrench size={12} aria-hidden="true" />让助手修（写进输入框）</button>
+          <ul>
+            {errors.map((error, index) => <li key={index}><span>{ERROR_SOURCES[error.source] ?? '出错'}</span><pre>{error.text}</pre></li>)}
+          </ul>
+          <Button size="sm" variant="secondary" onClick={() => fill(`${mention} 有错误，请修好。`)}><Wrench size={13} aria-hidden="true" />写进输入框，让助手修</Button>
         </div>
       )}
       {open && (live

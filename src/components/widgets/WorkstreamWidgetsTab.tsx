@@ -1,12 +1,13 @@
 // The widgets a Workstream keeps: pinned ones run here one below the other, the rest are listed until pinned or deleted.
 
 import { Suspense, lazy, useMemo, useState, useSyncExternalStore } from 'react';
-import { ChevronRight, LayoutDashboard, Plus } from 'lucide-react';
+import { ArrowUpLeft, ChartNoAxesGantt, ChevronRight, LayoutDashboard, ListChecks, Plus, Scale } from 'lucide-react';
 import { terminalSessionStore } from '../../lib/terminal-session-store';
 import { useWorkstreamWidgets } from '../../lib/widget-client';
 import { WorkstreamScopeContext } from '../../lib/workstream-client';
 import { AgentSessionContext } from '../agent-session/session-context';
 import { Button } from '../ui';
+import { useWidgetConversation } from './useWidgetConversation';
 import { WidgetPanel } from './WidgetCard';
 import './widgets.css';
 
@@ -23,6 +24,38 @@ function readFolded(): string[] {
   } catch {
     return [];
   }
+}
+
+const IDEAS = [
+  { icon: ChartNoAxesGantt, title: '进度看板', text: '任务到哪一步、卡在哪里', ask: '做一个进度看板，固定在这个 Workstream 的面板里：显示各任务的进展、被阻塞的任务，以及等我处理的事。' },
+  { icon: ListChecks, title: '验收清单', text: '逐条勾选，剩下的发给协调者', ask: '把这次的验收标准做成可以勾选的清单，固定在这个 Workstream 的面板里，并能把没完成的发给你。' },
+  { icon: Scale, title: '方案对比', text: '并排比较，选一个继续', ask: '把现在的几个方案做成对比面板，固定在这个 Workstream 里：列出关键差别，让我选一个发给你。' },
+];
+
+/** Nothing here yet: what a panel is good for, each one request away in the Orchestrator's message box. */
+function EmptyPanels({ workstreamId, onNew }: { workstreamId: string; onNew?: () => void }) {
+  const { fill } = useWidgetConversation({ scope: 'workstream', workstreamId, sessionId: null });
+  return (
+    <div className="aha-widgets-start">
+      <span className="aha-widget-empty-icon"><LayoutDashboard size={20} aria-hidden="true" /></span>
+      <strong>把常看的东西固定在这里</strong>
+      <p>面板一直留在这个 Workstream 里，换对话也不会消失。</p>
+      {onNew && fill && (
+        <ul aria-label="可以让协调者做的面板">
+          {IDEAS.map(({ icon: Icon, title, text, ask }) => (
+            <li key={title}>
+              <button type="button" onClick={() => fill(ask)}>
+                <Icon size={16} aria-hidden="true" />
+                <span><b>{title}</b><small>{text}</small></span>
+                <ArrowUpLeft size={14} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {onNew && <Button variant="ghost" size="sm" onClick={onNew}><Plus size={13} aria-hidden="true" />粘贴 HTML 新建</Button>}
+    </div>
+  );
 }
 
 export function WorkstreamWidgetsTab({ workstreamId, locked, onNotify }: {
@@ -61,14 +94,7 @@ export function WorkstreamWidgetsTab({ workstreamId, locked, onNotify }: {
               {!locked && <Button variant="ghost" size="sm" onClick={() => setCreating(true)}><Plus size={13} aria-hidden="true" />新建</Button>}
             </div>
           )}
-          {widgets.length === 0 && (
-            <div className="aha-widget-empty">
-              <span className="aha-widget-empty-icon"><LayoutDashboard size={18} aria-hidden="true" /></span>
-              <strong>还没有面板</strong>
-              <span>可以对协调者说：“做一个进度看板，固定在这个 Workstream”，或者把对话里的组件固定过来。</span>
-              {!locked && <Button variant="secondary" onClick={() => setCreating(true)}><Plus size={14} aria-hidden="true" />粘贴 HTML 新建</Button>}
-            </div>
-          )}
+          {widgets.length === 0 && <EmptyPanels workstreamId={workstreamId} {...(locked ? {} : { onNew: () => setCreating(true) })} />}
           {pinned.map((record) => (
             <WidgetPanel
               key={record.id} record={record} version={record.latest} place="panel"
