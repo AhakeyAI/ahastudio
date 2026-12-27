@@ -34,6 +34,7 @@ import {
   lowerGitDelivery,
   readGitDeliveryConfig,
   shortBranchName,
+  expectsAgentCommits,
   type DriverIsolationCapability,
   type GitDeliveryCeiling,
   type GitDeliveryRole,
@@ -76,6 +77,8 @@ export interface SwarmGitHost {
   changed?(swarmId: string, reason: string): void;
   /** Delivers a host notice to a member (the outcome of its Git approval request). */
   notifyMember?(memberId: string, text: string): void;
+  /** Same for a plain Swarm's coordinator. */
+  notifyCoordinator?(swarmId: string, text: string): void;
   now(): string;
 }
 
@@ -155,6 +158,11 @@ export class SwarmGitDelivery {
   config(session: SwarmSession): GitDeliveryTargetConfig | null {
     const owner = this.owner(session.id);
     return owner ? owner.config : persistedGitDeliveryConfig(session.gitDeliveryConfig);
+  }
+
+  expectsCommits(session: SwarmSession): boolean {
+    const owner = this.owner(session.id);
+    return expectsAgentCommits(this.config(session), owner ? owner.goal : session.gitDeliveryGoal);
   }
 
   integration(session: SwarmSession): GitIntegrationRecord | null {
@@ -297,8 +305,10 @@ export class SwarmGitDelivery {
               this.host.changed?.(swarmId, 'swarm:git-approval');
             }
           },
+          ...(input.remember ? { remember: input.remember } : {}),
           notify: (text) => {
             if (caller.memberId) this.host.notifyMember?.(caller.memberId, text);
+            else if (caller.role === 'coordinator') this.host.notifyCoordinator?.(swarmId, text);
           },
         }),
       },

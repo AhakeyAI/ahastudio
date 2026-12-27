@@ -677,6 +677,7 @@ export interface AgentSessionsApi {
   skills: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ skills: CodexSkillOption[] }>;
   setSkillEnabled: (opts: { id: string; path: string; enabled: boolean }) => AgentSessionResult;
   plugins: (opts: { id: string; reload?: boolean }) => AgentSessionResult<{ plugins: CodexPluginOption[] }>;
+  setPluginEnabled?: (opts: { id: string; pluginId: string; enabled: boolean }) => AgentSessionResult;
   searchFiles: (opts: { id: string; query: string }) => AgentSessionResult<{ files: CodexFileMatch[] }>;
   attachImage: (opts: { id: string; name: string; mime: string; data: string }) =>
     AgentSessionResult<{ attachment: Extract<AgentTurnAttachment, { type: 'localImage' }> }>;
@@ -705,11 +706,12 @@ export interface AgentSessionsApi {
   goal?: (opts: { id: string; action: AgentGoalAction }) => AgentSessionResult<{ goal: AgentSessionGoal | null; message: string }>;
   /** Uploads the current thread and Codex logs to OpenAI (`/feedback`). */
   uploadFeedback?: (opts: { id: string; reason?: string }) => AgentSessionResult<{ feedbackId: string }>;
-  /** Past Codex conversations in a folder, newest first, without Worker threads. */
-  history?: (opts: { cwd: string; search?: string; archived?: boolean; cursor?: string | null }) =>
+  /** Past provider conversations in a folder, newest first, without Worker threads. */
+  history?: (opts: { cwd: string; provider?: AgentDriverId; search?: string; archived?: boolean; cursor?: string | null }) =>
     AgentSessionResult<{ threads: CodexThreadSummary[]; nextCursor: string | null }>;
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
-  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy; provider?: AgentDriverId; cwd?: string; title?: string }) =>
+    AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
   onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;
   /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */
@@ -1277,7 +1279,8 @@ export interface GitApi {
   compare: (opts: { cwd: string; sourceRef: string; targetRef: string; sourceWorktreePath?: string }) => Promise<GitBranchComparisonResult>;
   /** One file's diff between two pinned commits (branch outcome: `merge-base..branch`). */
   rangeDiff: (opts: { cwd: string; base: string; head: string; path: string; contextLines?: number }) => Promise<GitDiffResult>;
-  worktreeSetup: (opts: { cwd: string; command?: string }) => Promise<{ ok: true; command: string } | { ok: false; error: string }>;
+  worktreeSetup: (opts: { cwd: string; command?: string; revoke?: 'setup' | 'hooks' }) =>
+    Promise<{ ok: true; command: string; setupTrusted?: boolean; hooksTrusted?: boolean } | { ok: false; error: string }>;
   addWorktree: (opts: {
     cwd: string;
     worktreePath: string;
@@ -1468,7 +1471,20 @@ export type WorkstreamObjectiveAction = 'pause' | 'resume' | 'confirm' | 'reject
 export interface WorkstreamObjectiveLimits { maxFollowUps: number; maxHours: number | null; maxAgentTurns: number | null }
 
 /** The goal of one Workstream with its acceptance criteria, limits and where it stands (null objective: none set). */
+/** A command the person allowed for every agent of one Workstream. */
+export interface TrustedCommand { id: string; summary: string }
+export interface NewWorkstreamInput {
+  title: string;
+  goal: string;
+  repoPaths: string[];
+  cliId?: string;
+  permission?: AgentPermissionState;
+  network?: boolean;
+  gitDelivery?: { config: Partial<GitDeliveryTargetConfig>; goal: GitDeliveryCeiling };
+  template?: { id: string; version: number };
+}
 export interface WorkstreamObjectiveView {
+  resumeByDefault?: boolean;
   /** The proposed goal while the objective is a draft. */
   goal: string;
   objective: {
@@ -1782,6 +1798,8 @@ export interface GitDeliveryTargetConfig {
   allowedRemotes: string[];
   allowedTargetBranches: string[];
   protectedBranches: string[];
+  /** Which pushes ask the person first; `sub-agents` is what older records do. */
+  pushApproval: 'sub-agents' | 'always' | 'never';
 }
 export interface GitPendingAction {
   operationId: string;
@@ -1852,9 +1870,9 @@ export interface GitDeliverySnapshot {
   issues?: GitDeliveryIssue[];
   /** Last finished managed commits / pushes, newest first (runtime only; quiet records, never alerts). */
   recentActivity?: GitDeliveryActivity[];
-  /** Sub-agent GitCommit / GitPush requests waiting for the person (blocked only by unverified isolation). */
+  /** Sub-agent GitCommit / GitPush requests waiting for the person (untrusted hooks, or a push from an unverified CLI). */
   approvals?: GitDeliveryApprovalView[];
-  /** The person trusted managed commits / pushes for this session (in memory; ends on restart). */
+  /** The person trusted managed pushes for this session (in memory; ends on restart). */
   sessionTrusted?: boolean;
   sessionTrustedAt?: number | null;
 }
@@ -1880,6 +1898,9 @@ export interface GitDeliveryApprovalView {
   payloadHash: string;
   requiredLevel: GitDeliveryCeiling;
   driver: { cliId: string; platform: string; mode?: string | null } | null;
+  /** What stopped it; `hooks`: the repository's hooks are not trusted yet. */
+  cause: 'push' | 'hooks';
+  hooks: string[];
   reason: string;
   requestedAt: string;
 }
@@ -1976,7 +1997,7 @@ export interface SwarmMemberView {
   brief: string;
   pendingWakes: number;
   /** Permission requests waiting for the person; older main processes omit it. */
-  grantRequests?: Array<{ id: string; summary: string; reason: string; at: string }>;
+  grantRequests?: Array<{ id: string; summary: string; reason: string; at: string; rememberable?: boolean }>;
   lastOutcomeUnknown: boolean;
   lastError: string | null;
   lastTurnText: string | null;
@@ -2168,7 +2189,8 @@ export interface WorkstreamAgentView {
   lastTurnText: string | null;
   turnCount: number;
   pendingMessageCount: number;
-  pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string }>;
+  /** `rememberable`: the person may allow this exact command for the whole Workstream. */
+  pendingPermissions: Array<{ id: string; summary: string; reason: string; at: string; rememberable?: boolean }>;
   createdAt: string;
   updatedAt: string;
 }
@@ -2260,7 +2282,45 @@ export interface WorkstreamSummaryCounts {
   inReview: number;
   pendingAsks: number;
   waitingOnYou: number;
+  /** Absent on older hosts. */
+  attention?: WorkstreamAttention[];
   readOnly: boolean;
+}
+
+/** One decision of a whole Workstream that waits for the person. */
+export interface WorkstreamAttention {
+  kind: 'objective-draft' | 'objective-review' | 'objective-paused' | 'plan' | 'deliver';
+  id: string;
+  text: string;
+  note: string | null;
+  at: string;
+  swarmId?: string;
+}
+
+/** What would go from the integration into the target branch right now. */
+export interface WorkstreamDeliveryReview {
+  integrationId: string;
+  branch: string;
+  targetBranch: string;
+  headOid: string;
+  targetOid: string;
+  sources: string[];
+  commits: string[];
+  commitCount: number;
+  files: { status: string; path: string }[];
+  fileCount: number;
+  blocked: string | null;
+  needsUpdate: boolean;
+}
+
+export interface WorkstreamDelivery {
+  id: string;
+  targetBranch: string;
+  beforeOid: string;
+  afterOid: string;
+  commits: number;
+  at: string;
+  undoneAt: string | null;
 }
 
 export interface WorkstreamSnapshot {
@@ -2327,13 +2387,18 @@ export type WorkstreamDeleteResult =
 
 export type WorkstreamResult<T = Record<string, never>> = Promise<({ ok: true } & T) | { ok: false; error: string }>;
 
+/** `unknown`: the skill folders of this CLI are not known, or could not be read. */
+export type CliSkillStatus = 'installed' | 'missing' | 'unknown';
+
 export interface WorkstreamApi {
   snapshot: (opts?: { workstreamId?: string }) => WorkstreamResult<{ snapshot: WorkstreamSnapshot }>;
   setActive: (opts: { workstreamId: string }) => WorkstreamResult;
   boardSince: (opts: { workstreamId: string; since?: number; before?: number; limit: number; channel?: string }) => WorkstreamResult<{ headSeq: number; events: WorkstreamBoardEvent[]; more: boolean; cursor: number | null }>;
   askPage: (opts: { workstreamId: string; limit: number; status?: AskUserQueueItem['status']; after?: { createdAt: number; id: string } | null }) => WorkstreamResult<{ items: AskUserQueueItem[]; more: boolean; cursor: { createdAt: number; id: string } | null }>;
   agentTimeline: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ timeline: WorkerTimelineSnapshot | null }>;
-  createWorkstream: (opts: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }) => WorkstreamResult<{ workstream: Workstream }>;
+  createWorkstream: (opts: NewWorkstreamInput) => WorkstreamResult<{ workstream: Workstream }>;
+  /** Whether a skill is in the person's own skill folders of each CLI. */
+  skillStatus?: (opts: { skill: string; cliIds: string[] }) => WorkstreamResult<{ status: Record<string, CliSkillStatus> }>;
   renameWorkstream?: (opts: { workstreamId: string; title: string }) => WorkstreamResult<{ workstream: Workstream }>;
   archiveWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
   restoreWorkstream?: (opts: { workstreamId: string }) => WorkstreamResult<{ workstream: Workstream; activeWorkstreamId: string | null }>;
@@ -2350,7 +2415,14 @@ export interface WorkstreamApi {
   renameAgent: (opts: { workstreamId: string; agentId: string; title: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
-  respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }) => WorkstreamResult<{ resolved: boolean }>;
+  respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }) => WorkstreamResult<{ resolved: boolean }>;
+  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }>;
+  deliver?: (opts: { workstreamId: string; headOid: string; targetOid: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
+  undoDelivery?: (opts: { workstreamId: string; deliveryId: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
+  requestTargetUpdate?: (opts: { workstreamId: string }) => WorkstreamResult<object>;
+  setNetwork?: (opts: { workstreamId: string; network: boolean }) => WorkstreamResult<object>;
+  trustedCommands?: (opts: { workstreamId: string }) => WorkstreamResult<{ commands: TrustedCommand[] }>;
+  forgetTrustedCommand?: (opts: { workstreamId: string; id: string }) => WorkstreamResult<{ commands: TrustedCommand[] }>;
   acknowledgeUnknownOutcome: (opts: { workstreamId: string; agentId: string }) => WorkstreamResult<{ agent: WorkstreamAgentView }>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator?: (opts: { workstreamId: string; mode: OrchestratorRolloverMode }) => WorkstreamResult<{ mode: OrchestratorRolloverMode; accepted: true }>;

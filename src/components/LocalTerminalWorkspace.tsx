@@ -96,7 +96,8 @@ import type { QuickStartSettingsFocus } from './onboarding/QuickStartView';
 import { formatShortcut } from './ui';
 import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerDrafts } from '../lib/composer-drafts';
-import { composerFocusRequests, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
+import { ConversationFolders, TerminalStart } from './launcher/EmptySessionAgentSwitcher';
+import { composerFocusRequests, launchReadyTerminal, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
   readCollapsedProjects,
@@ -953,6 +954,7 @@ export function LocalTerminalWorkspace({
   const defaultSessionAgentId = resolveDefaultAgent(prefs.defaultSessionCli, sessionAgents, 'session');
   const defaultSessionAgent = sessionAgents.find((agent) => agent.id === defaultSessionAgentId) ?? null;
 
+  const [terminalStart, setTerminalStart] = useState<{ agent: LauncherAgent; path: string } | null>(null);
   const startingConversation = useRef(false);
   /** 「新建对话」: opens the default agent in this folder right away, or returns to a conversation still empty there. */
   const startConversation = async (cwd: string | undefined) => {
@@ -974,7 +976,7 @@ export function LocalTerminalWorkspace({
       if (!path) return;
       selectFolder(path, true);
       if (resolveSessionSurface(agent, prefs, agentSessionClient.available()) === 'terminal' || !agent.driverId) {
-        await launchTerminalAgent(agent, path);
+        setTerminalStart({ agent, path });
         return;
       }
       const empty = reusableEmptyTab(windows, agentSessions, {
@@ -1967,6 +1969,7 @@ export function LocalTerminalWorkspace({
 
 
       <RecoverableErrorBoundary boundaryId="workspace-main-stage" resetKey={active?.id ?? null} title="主工作区出现了问题" className="is-workspace-stage">
+      <ConversationFolders.Provider value={{ folders: projectFolders, pick: pickCwd, select: (path) => selectFolder(path, true) }}>
       <WorkspaceStage
         windows={stageWindows}
         activeId={stagePrimaryId}
@@ -2031,6 +2034,20 @@ export function LocalTerminalWorkspace({
           </div>
         )}
       </WorkspaceStage>
+      {terminalStart && (
+        <TerminalStart agent={terminalStart.agent} initialPath={terminalStart.path} onClose={() => setTerminalStart(null)}
+          onLaunch={async (path) => {
+            try {
+              await launchReadyTerminal(terminalStart.agent, path);
+              selectFolder(path, true);
+              setTerminalStart(null);
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : String(error));
+            }
+          }}
+        />
+      )}
+      </ConversationFolders.Provider>
       </RecoverableErrorBoundary>
       {newWorkstream && (
         <Suspense fallback={null}>

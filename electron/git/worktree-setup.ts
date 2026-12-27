@@ -8,11 +8,14 @@ import { findAvailableSafeLoopbackPort } from '../shared/loopback-port.js';
 import { PendingTasks } from '../shared/pending-tasks.js';
 import { z } from 'zod';
 import { killProcessTree, markProcessGroupLeader, SPAWN_AGENT_PROCESS_GROUP } from '../agent-drivers/process-tree.js';
+import { personTrust } from '../shared/person-trust.js';
 import { FULL_GIT_OID, runGitCommand } from './git-exec.js';
 
 export const setupCommand = z.string().trim().max(2048).regex(/^[^\x00-\x1f\x7f]*$/);
 const config = z.object({ command: setupCommand.min(1), trustedHead: z.string().nullable(), revision: z.string().optional() }).strict();
-type Prompt = (title: string, detail: string, action: string) => Promise<boolean>;
+/** `always`: the label of a second, standing answer. The dialog closes unanswered (false) when `signal` aborts. */
+type Prompt = (title: string, detail: string, action: string, opts: { always?: string; signal: AbortSignal }) => Promise<boolean | 'always'>;
+const standingScope = (file: string) => `setup:${file}`;
 
 async function availablePort(): Promise<number> {
   return findAvailableSafeLoopbackPort();
@@ -100,9 +103,25 @@ export class WorktreeSetup {
     return this.dbOp(() => this.saveCommand(commonDir, value));
   }
 
+  /** Whether the person trusts the saved command for every version already in the main checkout's history. */
+  async standing(commonDir: string): Promise<boolean> {
+    const file = await this.file(commonDir);
+    const saved = await this.load(file);
+    return Boolean(saved?.revision && personTrust.has(standingScope(file), saved.revision));
+  }
+
+  async revoke(commonDir: string): Promise<void> {
+    const file = await this.file(commonDir);
+    await personTrust.clear(standingScope(file));
+    const saved = await this.load(file);
+    // A new revision also forgets the last approved commit.
+    if (saved) await this.save(commonDir, saved.command);
+  }
+
   private async saveCommand(commonDir: string, value: string) {
     const file = await this.file(commonDir);
     const command = setupCommand.parse(value);
+    await personTrust.clear(standingScope(file));
     return this.db.saveSetup({ commonDir: file, command, revision: randomUUID() });
   }
 
@@ -128,21 +147,28 @@ export class WorktreeSetup {
       if (value?.command !== command || value.revision !== saved.revision) throw new Error('初始化设置已改变');
       return value;
     };
-    if ((await current()).trustedHead !== head) {
+    // Scripts an agent wrote are not covered: a standing answer reaches only commits the person's own checkout already contains.
+    const known = (await runGitCommand(['merge-base', '--is-ancestor', head, 'HEAD'], { cwd: file, readOnly: true })).exitCode === 0;
+    const trusted = (value: { trustedHead: string | null }) => value.trustedHead === head ||
+      (known && saved.revision !== undefined && personTrust.has(standingScope(file), saved.revision));
+    if (!trusted(await current())) {
       if (this.controller.signal.aborted) throw new Error('应用正在退出');
       const key = JSON.stringify([file, head, command, saved.revision]);
       let approval = this.pending.get(key);
       if (!approval) {
         approval = this.prompt('允许自动初始化这个版本的新工作树？',
-          detail + '\n\n命令可运行项目脚本，以你的系统权限访问文件和网络。仅信任熟悉的代码。相同提交和命令会自动运行。', '信任并运行')
+          detail + '\n\n命令可运行项目脚本，以你的系统权限访问文件和网络。仅信任熟悉的代码。相同提交和命令会自动运行。' +
+          (known ? '\n选择“此仓库始终信任”后，主检出已包含的版本不再询问；Agent 新写的提交、修改命令后仍会询问。可在「工作树」面板撤销。' : '\n这个版本不在主检出的历史里，可能包含 Agent 写的脚本。'),
+          '信任并运行', { signal: this.controller.signal, ...(known ? { always: '此仓库始终信任' } : {}) })
           .then(async (allowed) => {
             if (allowed) {
               await current();
               const rev = saved.revision;
               if (!rev) throw new Error('初始化设置已改变');
               await this.dbOp(() => this.db.trustSetup({ commonDir: file, revision: rev, head }));
+              if (allowed === 'always' && known) await personTrust.add(standingScope(file), rev);
             }
-            return allowed;
+            return allowed !== false;
           })
           .finally(() => this.pending.delete(key));
         this.pending.set(key, approval);
@@ -160,7 +186,7 @@ export class WorktreeSetup {
       if (status.exitCode !== 0 || status.truncated || status.stdout) {
         throw new Error('工作树内容已改变或无法确认，已停止初始化');
       }
-      if (await readHead() !== head || (await current()).trustedHead !== head) {
+      if (await readHead() !== head || !trusted(await current())) {
         throw new Error('工作树版本或初始化命令已改变');
       }
       retry = true;
@@ -170,7 +196,7 @@ export class WorktreeSetup {
         return;
       }
       if (this.controller.signal.aborted) throw new Error('应用正在退出');
-      if (!await this.prompt('工作树初始化失败', detail + '\n\n' + failure + '\n取消将保留工作树并停止本次启动。', '原地重试')) {
+      if (!await this.prompt('工作树初始化失败', detail + '\n\n' + failure + '\n取消将保留工作树并停止本次启动。', '原地重试', { signal: this.controller.signal })) {
         throw new Error('初始化失败，已停止启动');
       }
     }

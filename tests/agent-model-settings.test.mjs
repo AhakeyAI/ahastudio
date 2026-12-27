@@ -456,7 +456,7 @@ test('HandoffAgent: the coordinator cannot leave a fixed CLI, the person still c
 test('setAgentModel: refuses missing CLIs, unsupported efforts, archived Workstreams; deletion drops the override', async (t) => {
   const rt = await runtime(t);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', set('opencode')), /未安装或未启用/);
-  await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'coordinator', set('opencode')), /不能作为协调者/);
+  await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'coordinator', set('gemini')), /未知的 CLI/);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', set('codex', 'gpt-5.5-mini', 'high')), /不支持思考等级/);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', withBackup(set('claude'), 'codex', 'gpt-5.5-mini', 'high')), /不支持思考等级/);
   await assert.rejects(rt.service.setAgentModel(rt.ws.id, 'task', withBackup(set('codex'), 'opencode')), /未安装或未启用 opencode/);
@@ -767,7 +767,7 @@ test('switchProvider: a CLI that cannot start leaves the old conversation resuma
   assert.equal(h.launches.at(-1).opened.resumeSessionId, thread);
   await h.idle(orch.id);
 
-  assert.equal((await h.manager.switchProvider(orch.id, { provider: 'opencode', model: null, effort: null }, 'brief')).switched, false);
+  assert.equal((await h.manager.switchProvider(orch.id, { provider: 'gemini', model: null, effort: null }, 'brief')).switched, false);
   const count = h.launches.length;
   await h.manager.send(orch.id, { text: 'HANG' });
   assert.equal((await h.manager.switchProvider(orch.id, { provider: 'grok', model: null, effort: null }, 'brief')).switched, false);

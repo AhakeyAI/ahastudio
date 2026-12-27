@@ -11,7 +11,21 @@ import { onGitRefresh } from './git.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
-import type { CodexCatalog, CodexModelOption } from '../orchestration/codex-catalog.js';
+import { findAcpSkill, scanAcpDiskSkills } from '../agent-drivers/acp/acp-skills.js';
+import {
+  listAntigravityPlugins,
+  listAntigravityPluginSkills,
+  setAntigravityPluginEnabled,
+} from '../agent-drivers/acp/antigravity-plugins.js';
+import { acpReplayTimeline, listAcpThreads, loadAcpThread } from '../agent-drivers/acp/acp-thread-history.js';
+import {
+  listClaudePlugins,
+  listClaudePluginSkills,
+  setClaudePluginEnabled,
+} from '../agent-drivers/claude/claude-plugins.js';
+import { findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
+import { claudeThreadTimeline, listClaudeThreads, readClaudeThread } from '../agent-drivers/claude/claude-thread-history.js';
+import type { CodexCatalog, CodexModelOption, CodexSkillOption } from '../orchestration/codex-catalog.js';
 import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnostics.js';
 import { codexThreadTimeline } from '../orchestration/codex-thread-history.js';
 import { WorkerTimelinePatchCoalescer } from '../orchestration/worker-timeline.js';
@@ -33,7 +47,7 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_ATTACHMENTS = 20;
 
 const attachmentSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('skill'), name: z.string().trim().min(1).max(200), path: absolutePath }).strict(),
+  z.object({ type: z.literal('skill'), name: z.string().trim().min(1).max(200), path: z.string().trim().min(1).max(2048) }).strict(),
   z.object({ type: z.literal('localImage'), path: absolutePath, name: z.string().trim().min(1).max(200).optional() }).strict(),
   z.object({ type: z.literal('file'), path: absolutePath, name: z.string().trim().min(1).max(200).optional() }).strict(),
 ]);
@@ -71,6 +85,11 @@ const catalogSchema = z.object({ id, reload: z.boolean().optional() }).strict();
 const modelsSchema = z.object({ id: id.optional() }).strict();
 const searchSchema = z.object({ id, query: z.string().max(200) }).strict();
 const skillSwitchSchema = z.object({ id, path: absolutePath, enabled: z.boolean() }).strict();
+const pluginSwitchSchema = z.object({
+  id,
+  pluginId: z.string().trim().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/u),
+  enabled: z.boolean(),
+}).strict();
 const imageSchema = z.object({
   id,
   name: z.string().trim().min(1).max(200),
@@ -92,10 +111,12 @@ const targetSchema = z.object({ id }).strict();
 const renameSchema = z.object({ id, title: z.string().max(400).refine((value) => [...value.trim()].length <= 80, '标题最多 80 个字') }).strict();
 const threadId = z.string().min(1).max(200).regex(/^[\w-]+$/u);
 const historySchema = z.object({
-  cwd: absolutePath, search: z.string().max(200).optional(), archived: z.boolean().optional(),
+  cwd: absolutePath, provider: z.enum(AGENT_DRIVER_IDS).optional(), search: z.string().max(200).optional(), archived: z.boolean().optional(),
   cursor: z.string().min(1).max(2048).nullish(),
 }).strict();
-const openHistorySchema = z.object({ threadId, policy }).strict();
+const openHistorySchema = z.object({
+  threadId, policy, provider: z.enum(AGENT_DRIVER_IDS).optional(), cwd: absolutePath.optional(), title: z.string().max(400).optional(),
+}).strict();
 const archiveSchema = z.object({ threadId, archived: z.boolean() }).strict();
 const setPermissionSchema = z.object({ id, permission }).strict();
 const approveDenialSchema = z.object({ id, denialId: z.string().min(1).max(64) }).strict();
@@ -126,7 +147,7 @@ const isInside = (root: string, path: string) => {
 const WRITE_CHANNELS: ReadonlySet<string> = new Set([
   'create', 'send', 'enqueue', 'unqueue', 'resume-queue', 'steer', 'interrupt', 'respond', 'answer', 'close',
   'rename', 'handoff', 'reclaim', 'goal', 'reload-tools', 'upload-feedback', 'open-history',
-  'set-permission', 'approve-auto-review-denial',
+  'set-permission', 'approve-auto-review-denial', 'set-plugin-enabled',
 ]);
 /** Bounded local state mutations drained by `stopStateIpc()` on quit (never long-running CLI handshakes). */
 const STATE_WRITE_CHANNELS: ReadonlySet<string> = new Set([
@@ -194,13 +215,67 @@ export function registerAgentSessionsIpc(
     if (!options.attachmentsDir) throw new Error('当前环境不支持图片附件');
     return join(options.attachmentsDir(), sessionId);
   };
-  // A message may only carry skills Codex listed for the session's folder and images saved for it here.
+  const listSessionSkills = async (sessionId: string, reload = false): Promise<CodexSkillOption[]> => {
+    const info = sessionInfo(sessionId);
+    if (!info.capabilities.skills) return [];
+    if (info.provider === 'codex') return requireCatalog().listSkills(info.cwd, reload);
+    if (info.provider === 'claude') {
+      const live = manager.skills(sessionId);
+      const disk = scanClaudeDiskSkills(info.cwd);
+      const base = live.length === 0
+        ? disk
+        : !reload
+          ? live
+          : (() => {
+              const seen = new Set(live.map((item) => item.name.toLowerCase()));
+              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+            })();
+      const pluginSkills = await listClaudePluginSkills(reload, info.cwd);
+      if (pluginSkills.length === 0) return base;
+      const seen = new Set(base.map((item) => item.name.toLowerCase()));
+      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
+    }
+    if (info.provider === 'antigravity' || info.provider === 'opencode') {
+      const live = manager.skills(sessionId);
+      const disk = scanAcpDiskSkills(info.provider, info.cwd);
+      const base = live.length === 0
+        ? disk
+        : !reload
+          ? live
+          : (() => {
+              const seen = new Set(live.map((item) => item.name.toLowerCase()));
+              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+            })();
+      if (info.provider !== 'antigravity') return base;
+      const pluginSkills = await listAntigravityPluginSkills(reload, info.cwd);
+      if (pluginSkills.length === 0) return base;
+      const seen = new Set(base.map((item) => item.name.toLowerCase()));
+      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
+    }
+    return [];
+  };
+  // A message may only carry skills the provider listed for the session's folder and images saved for it here.
   const checkAttachments = async (sessionId: string, attachments: readonly AgentTurnAttachment[]) => {
-    const cwd = sessionCwd(sessionId);
+    const info = sessionInfo(sessionId);
+    const cwd = info.cwd;
     for (const attachment of attachments) {
       if (attachment.type === 'skill') {
         requireCapability(sessionId, 'skills', '技能');
-        if (!await requireCatalog().findSkill(cwd, attachment.path)) throw new Error(`技能 ${attachment.name} 不可用`);
+        if (info.provider === 'codex') {
+          if (!isAbsolute(attachment.path) || !await requireCatalog().findSkill(cwd, attachment.path)) {
+            throw new Error(`技能 ${attachment.name} 不可用`);
+          }
+        } else if (info.provider === 'claude') {
+          const found = findClaudeSkill(await listSessionSkills(sessionId), attachment)
+            ?? findClaudeSkill(await listSessionSkills(sessionId, true), attachment);
+          if (!found) throw new Error(`技能 ${attachment.name} 不可用`);
+        } else if (info.provider === 'antigravity' || info.provider === 'opencode') {
+          const found = findAcpSkill(await listSessionSkills(sessionId), attachment)
+            ?? findAcpSkill(await listSessionSkills(sessionId, true), attachment);
+          if (!found) throw new Error(`技能 ${attachment.name} 不可用`);
+        } else {
+          throw new Error(`技能 ${attachment.name} 不可用`);
+        }
       } else {
         const path = resolve(attachment.path);
         if (!isInside(imagesDir(sessionId), path) || !existsSync(path)) throw new Error('附件已失效，请重新添加');
@@ -327,18 +402,37 @@ export function registerAgentSessionsIpc(
     return { models: await requireCatalog().listModels() };
   });
   secure('rate-limits', z.object({}).strict(), async () => ({ limits: await requireCatalog().readRateLimits() }));
-  secure('skills', catalogSchema, async (input) => {
-    if (!sessionInfo(input.id).capabilities.skills) return { skills: [] };
-    return { skills: await requireCatalog().listSkills(sessionCwd(input.id), input.reload) };
-  });
+  secure('skills', catalogSchema, async (input) => ({
+    skills: await listSessionSkills(input.id, input.reload),
+  }));
   secure('set-skill-enabled', skillSwitchSchema, async (input) => {
-    requireCapability(input.id, 'skills', '技能');
-    await requireCatalog().setSkillEnabled(sessionCwd(input.id), input.path, input.enabled);
+    const info = requireCapability(input.id, 'skills', '技能');
+    if (info.provider !== 'codex') throw new Error('当前会话驱动不支持在此启停技能');
+    await requireCatalog().setSkillEnabled(info.cwd, input.path, input.enabled);
     return {};
   });
   secure('plugins', catalogSchema, async (input) => {
-    if (!sessionInfo(input.id).capabilities.plugins) return { plugins: [] };
-    return { plugins: await requireCatalog().listPlugins(sessionCwd(input.id)) };
+    const info = sessionInfo(input.id);
+    if (!info.capabilities.plugins) return { plugins: [] };
+    if (info.provider === 'antigravity') {
+      return { plugins: await listAntigravityPlugins(input.reload, info.cwd) };
+    }
+    if (info.provider === 'claude') {
+      return { plugins: await listClaudePlugins(input.reload, info.cwd) };
+    }
+    return { plugins: await requireCatalog().listPlugins(info.cwd) };
+  });
+  secure('set-plugin-enabled', pluginSwitchSchema, async (input) => {
+    const info = requireCapability(input.id, 'plugins', '插件');
+    if (info.provider === 'antigravity') {
+      await setAntigravityPluginEnabled(input.pluginId, input.enabled, info.cwd);
+      return {};
+    }
+    if (info.provider === 'claude') {
+      await setClaudePluginEnabled(input.pluginId, input.enabled, info.cwd);
+      return {};
+    }
+    throw new Error('当前会话驱动不支持在此启停插件');
   });
   // `@` searches the session's folder itself, so it works the same for every driver.
   secure('search-files', searchSchema, async (input) => ({
@@ -436,8 +530,64 @@ export function registerAgentSessionsIpc(
     if (!result.ok) throw new Error(result.error);
     return { feedbackId: result.feedbackId };
   });
-  secure('history', historySchema, async (input) => requireCatalog().listThreads(input));
+  secure('history', historySchema, async (input) => {
+    const provider = input.provider ?? 'codex';
+    if (provider === 'claude') {
+      if (input.archived) return { threads: [], nextCursor: null };
+      return listClaudeThreads({ cwd: input.cwd, search: input.search, cursor: input.cursor });
+    }
+    if (provider === 'antigravity' || provider === 'opencode') {
+      if (input.archived) return { threads: [], nextCursor: null };
+      return listAcpThreads(provider, { cwd: input.cwd, search: input.search, cursor: input.cursor });
+    }
+    if (provider !== 'codex') throw new Error('当前会话驱动不支持读取会话历史');
+    return requireCatalog().listThreads(input);
+  });
   secure('open-history', openHistorySchema, async (input) => {
+    const provider = input.provider ?? 'codex';
+    if (provider === 'claude') {
+      const thread = readClaudeThread(input.threadId, input.cwd);
+      const cwd = thread.summary.cwd;
+      if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('这个会话的项目文件夹已不存在');
+      return {
+        session: manager.adopt({
+          provider: 'claude',
+          providerSessionId: thread.summary.id,
+          cwd,
+          title: thread.summary.title,
+          policy: input.policy,
+          model: thread.summary.model,
+          effort: thread.summary.effort,
+          timeline: (sessionId) => claudeThreadTimeline(sessionId, thread, {
+            model: thread.summary.model,
+            readOnly: input.policy === 'read-only',
+          }),
+        }),
+      };
+    }
+    if (provider === 'antigravity' || provider === 'opencode') {
+      const cwd = input.cwd ?? ctx.getCurrentCwd() ?? '';
+      if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('这个会话的项目文件夹已不存在');
+      const thread = await loadAcpThread(provider, { sessionId: input.threadId, cwd, title: input.title });
+      return {
+        session: manager.adopt({
+          provider,
+          providerSessionId: thread.sessionId,
+          cwd: thread.cwd,
+          title: thread.title,
+          policy: input.policy,
+          model: thread.model,
+          effort: null,
+          timeline: (sessionId) => acpReplayTimeline(sessionId, provider, {
+            providerSessionId: thread.sessionId,
+            model: thread.model,
+            readOnly: input.policy === 'read-only',
+            updates: thread.updates,
+          }),
+        }),
+      };
+    }
+    if (provider !== 'codex') throw new Error('当前会话驱动不支持打开会话历史');
     const thread = await requireCatalog().readThread(input.threadId);
     const cwd = typeof thread.cwd === 'string' ? thread.cwd : '';
     if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('这个会话的项目文件夹已不存在');
@@ -448,6 +598,7 @@ export function registerAgentSessionsIpc(
     const effort = typeof thread.reasoningEffort === 'string' && thread.reasoningEffort ? thread.reasoningEffort : null;
     return {
       session: manager.adopt({
+        provider: 'codex',
         providerSessionId: input.threadId, cwd, title, policy: input.policy, model, effort,
         timeline: (sessionId) => codexThreadTimeline(sessionId, thread, { model, readOnly: input.policy === 'read-only' }),
       }),

@@ -1,4 +1,5 @@
 import type { PersistenceHealth } from '../persistence/persistence-health.js';
+import type { WorkstreamAttention } from './workstream-service.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import { listSwarmSummaries, type SwarmSummaryView } from '../swarm/swarm-view.js';
 import { resolveAgentTier, type PendingPermissionRequest } from './workstream-agent-runner.js';
@@ -19,6 +20,8 @@ export interface WorkstreamSummaryCounts {
   pendingAsks: number;
   /** Paused permission requests plus unknown outcomes: things only the person can unblock. */
   waitingOnYou: number;
+  /** Decisions of the whole Workstream (objective, blueprint, delivery), counted apart from `waitingOnYou`. */
+  attention: WorkstreamAttention[];
   readOnly: boolean;
 }
 
@@ -97,6 +100,7 @@ export function summarizeWorkstream(service: WorkstreamService, workstreamId: st
     inReview: counts.inReview,
     pendingAsks: counts.pendingAsks,
     waitingOnYou: service.listPermissionRequests(workstreamId).length + counts.outcomeUnknown + swarmGrants,
+    attention: service.attention(workstreamId),
     readOnly: service.store.isWorkstreamReadOnly(workstreamId),
   };
 }

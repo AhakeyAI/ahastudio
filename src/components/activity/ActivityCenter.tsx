@@ -18,6 +18,7 @@ import {
   Search,
   ShieldQuestion,
   ShieldX,
+  Target,
   X,
 } from 'lucide-react';
 import { useSharedNow } from '../../hooks/useSharedNow';
@@ -53,7 +54,7 @@ import {
 } from '../../lib/activity-center-model';
 import { agentStatusDetail } from '../../lib/agent-status-view';
 import { gitDeliveryClient } from '../../lib/git-delivery-client';
-import { GIT_APPROVAL_DECISION_LABELS, gitApprovalOutcomeText } from '../../lib/git-delivery-ui-model';
+import { GIT_APPROVAL_DECISION_LABELS, gitApprovalOutcomeText, gitApprovalTrust } from '../../lib/git-delivery-ui-model';
 import type { GitApprovalDecision } from '../../types';
 import { GitApprovalFacts } from '../GitDeliveryBars';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
@@ -70,6 +71,7 @@ import {
   LoadingSpinner,
 } from '../ui';
 import { TipButton } from '../workspace/TipButton';
+import { AttentionDetail } from './AttentionDetail';
 // ApprovalFacts is styled by the conversation view's sheet; the detail column maps its --asv-* tokens.
 import '../agent-session-view.css';
 import './activity-center.css';
@@ -80,7 +82,7 @@ const COLLAPSED_KEY = 'aha.activity.collapsed';
 const SEEN_KEY = 'aha.activity.seenAt';
 /** A submitted answer waits this long for the agent's update before the buttons come back. */
 const SETTLE_TIMEOUT_MS = 8_000;
-/** A risky allow or a bulk deny needs a second press within this window. */
+/** A bulk deny needs a second press within this window. */
 const ARM_MS = 4_000;
 /** A remembered project filter survives this long while Workstream details are still loading. */
 const PROJECT_GRACE_MS = 2_000;
@@ -136,6 +138,8 @@ function RowIcon({ item }: { item: ActivityItem }) {
       return <MessageCircleQuestion size={size} />;
     case 'ask-user':
       return <MessagesSquare size={size} />;
+    case 'attention':
+      return item.detail.attention.kind === 'deliver' ? <GitMerge size={size} /> : <Target size={size} />;
     case 'queue-paused':
       return <PauseCircle size={size} />;
     case 'outcome-unknown':
@@ -391,7 +395,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
     }, () => `${GIT_APPROVAL_DECISION_LABELS[decision]}：${outcome}`);
   }, [act]);
 
-  const decide = useCallback((item: ActivityItem, allow: boolean, reason = '') => {
+  const decide = useCallback((item: ActivityItem, allow: boolean, reason = '', remember = false) => {
     const detail = item.detail;
     const why = !allow && reason.trim() ? { reason: reason.trim() } : {};
     const message = allow ? `已允许「${item.title}」的请求` : `已拒绝「${item.title}」的请求`;
@@ -405,7 +409,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
     if (detail.kind === 'agent-permission' && !detail.readOnly) {
       return act(item, async () => {
         const res = await getWorkstreamTransport().respondAgentPermission({
-          workstreamId: detail.workstreamId, agentId: detail.agentId, requestId: detail.request.id, allow, ...why,
+          workstreamId: detail.workstreamId, agentId: detail.agentId, requestId: detail.request.id, allow, ...why, ...(remember ? { remember } : {}),
         });
         void workstreamClient.refreshSpace(detail.workstreamId);
         return res.ok ? { ok: true } : { ok: false, error: res.error };
@@ -414,16 +418,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
     return Promise.resolve();
   }, [act, respondGit]);
 
-  /** Allow, asking for a second press first when the request bypasses the sandbox or is person-only. */
-  const allow = useCallback((item: ActivityItem) => {
-    const key = `${dismissKey(item)}:allow`;
-    if (isHighRiskApproval(item) && armed !== key) {
-      setArmed(key);
-      setAnnouncement('这是高风险操作，再按一次确认允许');
-      return;
-    }
-    void decide(item, true);
-  }, [armed, decide]);
+  const allow = useCallback((item: ActivityItem) => void decide(item, true), [decide]);
 
   const denyAll = useCallback((item: ActivityItem, reason = '') => {
     const detail = item.detail;
@@ -719,6 +714,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
             allow={allow}
             denyAll={denyAll}
             respondGit={respondGit}
+            onNotify={onNotify}
           />
         ) : (
           <div className="activity-detail-empty">
@@ -915,7 +911,7 @@ function TerminalTail({ ptyId, live }: { ptyId: string; live: boolean }) {
   );
 }
 
-function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed, onOpen, act, decide, allow, denyAll, respondGit }: {
+function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed, onOpen, onNotify, act, decide, allow, denyAll, respondGit }: {
   item: ActivityItem;
   feed: ActivityFeed;
   now: number;
@@ -924,8 +920,9 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
   stalled: boolean;
   armed: string | null;
   onOpen: () => void;
+  onNotify: (message: string) => void;
   act: Act;
-  decide: (item: ActivityItem, allow: boolean, reason?: string) => Promise<void>;
+  decide: (item: ActivityItem, allow: boolean, reason?: string, remember?: boolean) => Promise<void>;
   allow: (item: ActivityItem) => void;
   denyAll: (item: ActivityItem, reason?: string) => void;
   respondGit: (item: ActivityItem, decision: GitApprovalDecision) => Promise<void>;
@@ -937,7 +934,7 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
   const events = eventsFor(item, feed, now);
   const sessions = window.vibeMeet?.agentSessions;
   const key = dismissKey(item);
-  const allowArmed = armed === `${key}:allow`;
+  const risky = isHighRiskApproval(item);
   const denyAllArmed = armed === `${key}:deny-all`;
 
   let description: ReactNode = null;
@@ -946,10 +943,10 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
 
   const decisionActions = (more: number) => (
     <>
-      {allowArmed && (
-        <p className="activity-warn" role="alert">
+      {risky && (
+        <p className="activity-warn">
           <AlertTriangle size={14} aria-hidden="true" />
-          这个请求会绕过沙箱或只能由你本人批准。确认无误后再按一次「允许」(Y)。
+          这个请求会绕过沙箱或只能由你本人批准，请先核对内容。
         </p>
       )}
       <input
@@ -966,15 +963,18 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
           }
         }}
       />
-      <div className="activity-actions">
+      <div className={`activity-actions${detail.kind === 'agent-permission' && detail.request.rememberable ? ' has-standing' : ''}`}>
         <button type="button" className="activity-btn" disabled={locked} onClick={() => void decide(item, false, reason)}>拒绝</button>
+        {detail.kind === 'agent-permission' && detail.request.rememberable && (
+          <button type="button" className="activity-btn" disabled={locked} title="以后这个 Workstream 里的 Agent 运行完全相同的命令时不再询问，可以在 Workstream 设置里撤销" onClick={() => void decide(item, true, '', true)}>不再询问</button>
+        )}
         <button
           type="button"
-          className={`activity-btn is-primary${allowArmed ? ' is-danger' : ''}`}
+          className={`activity-btn is-primary${risky ? ' is-danger' : ''}`}
           disabled={locked}
           onClick={() => allow(item)}
         >
-          {allowArmed ? '确认允许' : '允许一次'}
+          允许一次
         </button>
       </div>
       {more > 0 && (
@@ -1090,6 +1090,21 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
       );
       break;
     }
+    case 'attention': {
+      const { attention } = detail;
+      description = ({
+        'objective-draft': '协调者提议了这个目标。同意后马上开始，会消耗额度。',
+        'objective-review': '协调者报告目标已达成。验收和合入可以一次完成。',
+        'objective-paused': '目标停了下来，继续后协调者接着工作。',
+        plan: '协调者提议了一个团队的分工，批准后成员才开始工作。',
+        deliver: '各 Agent 的成果已经整合好，可以合入你的分支。',
+      } as const)[attention.kind];
+      body = <p className="activity-summary">{attention.text}{attention.note && <><br />{attention.note}</>}</p>;
+      actions = detail.readOnly
+        ? <p className="activity-note-text">这个 Workstream 当前只读，无法在这里处理。</p>
+        : <AttentionDetail key={attention.id} workstreamId={detail.workstreamId} attention={attention} locked={locked} onNotify={onNotify} run={(work, success) => void act(item, work, success)} />;
+      break;
+    }
     case 'terminal':
       description = item.group === 'running'
         ? '这个终端里的 Agent 正在工作。'
@@ -1123,7 +1138,7 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
       break;
     case 'git-approval': {
       const view = detail.approval;
-      description = `${item.agentLabel.split(' · ')[0]} 请求${view.tool === 'GitCommit' ? '受控提交' : '受控推送'}。宿主只因 CLI 隔离未验证而停下，其余限制均已通过。`;
+      description = `${item.agentLabel.split(' · ')[0]} 请求${view.tool === 'GitCommit' ? '受控提交' : '受控推送'}，其余限制均已通过。`;
       body = <GitApprovalFacts view={view} variant="activity" />;
       actions = detail.readOnly ? (
         <p className="activity-note-text">这个 Workstream / Swarm 当前只读，无法在这里处理。</p>
@@ -1132,8 +1147,8 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
           <button type="button" className="activity-btn" disabled={locked} onClick={() => void respondGit(item, 'deny')}>
             {GIT_APPROVAL_DECISION_LABELS.deny} <kbd>N</kbd>
           </button>
-          <button type="button" className="activity-btn" disabled={locked} onClick={() => void respondGit(item, 'allow-session')}>
-            {GIT_APPROVAL_DECISION_LABELS['allow-session']}
+          <button type="button" className="activity-btn" disabled={locked} title={gitApprovalTrust(view).hint} onClick={() => void respondGit(item, 'allow-session')}>
+            {gitApprovalTrust(view).label}
           </button>
           <button type="button" className="activity-btn is-primary" disabled={locked} onClick={() => void respondGit(item, 'allow-once')}>
             {GIT_APPROVAL_DECISION_LABELS['allow-once']} <kbd>Y</kbd>

@@ -22,8 +22,8 @@ import {
 } from './workstream-types.js';
 
 export const DEFAULT_ORCHESTRATOR_CLI = 'codex';
-/** CLIs that may never act as the resident Orchestrator (D6). */
-export const ORCHESTRATOR_FORBIDDEN_CLIS: ReadonlySet<string> = new Set(['opencode']);
+/** CLIs explicitly excluded from acting as a resident Orchestrator (D6). */
+export const ORCHESTRATOR_FORBIDDEN_CLIS: ReadonlySet<string> = new Set();
 export const UNCATEGORIZED_WORKSTREAM_TITLE = '未分类 Workstream';
 export const ORCHESTRATOR_HANDLE = 'orchestrator';
 

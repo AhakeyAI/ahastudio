@@ -62,6 +62,8 @@ export interface ObjectiveView {
   usage: { followUps: number; hours: number; agentTurns: number } | null;
   /** What an active objective is waiting for right now; null: nothing, the next idle check pushes it on. */
   waiting: 'person' | 'agents' | null;
+  /** What a new objective of this Workstream starts with. */
+  resumeByDefault: boolean;
 }
 
 export const DEFAULT_OBJECTIVE_LIMITS: ObjectiveLimits = { maxFollowUps: 10, maxHours: 8, maxAgentTurns: null };
@@ -209,6 +211,8 @@ export interface ObjectiveHost {
   /** The Orchestrator conversation could take a system turn now and nothing is queued for it. */
   orchestratorReady(id: string): boolean;
   orchestratorInterrupted(id: string): Promise<boolean>;
+  /** Sub-agents work here without asking, so an app restart need not stop the objective either. */
+  resumeByDefault?(id: string): boolean;
   /** Changes when the work itself moved (task states, sub-agent turns, documents), not on notes or chatter. */
   progressSignature(id: string): Promise<string>;
   wake(id: string, event: WorkstreamWakeEvent): void;
@@ -235,10 +239,11 @@ export class WorkstreamObjectiveLoop {
   view(id: string): ObjectiveView {
     const record = this.objectives.get(id);
     const goal = record?.draftGoal ?? this.host.workstream(id)?.goal ?? '';
-    if (!record) return { goal, objective: null, usage: null, waiting: null };
+    const resumeByDefault = this.host.resumeByDefault?.(id) ?? false;
+    if (!record) return { goal, objective: null, usage: null, waiting: null, resumeByDefault };
     const { signature: _signature, baselineTurns: _baseline, revision: _revision, draftGoal: _draftGoal, ...objective } = record;
     return {
-      goal, objective, usage: this.usage(id, record), waiting: record.status === 'active' ? this.host.waitingOn(id) : null,
+      goal, objective, usage: this.usage(id, record), waiting: record.status === 'active' ? this.host.waitingOn(id) : null, resumeByDefault,
     };
   }
 
@@ -294,7 +299,7 @@ export class WorkstreamObjectiveLoop {
     let approved = false;
     await this.objectives.update(id, (current) => {
       approved = current?.status === 'draft';
-      const next = { criteria, limits, resumeOnRestart: input.resumeOnRestart ?? current?.resumeOnRestart ?? false, evidence: null, revision: this.nextRevision(current), updatedAt: this.host.now() };
+      const next = { criteria, limits, resumeOnRestart: input.resumeOnRestart ?? current?.resumeOnRestart ?? this.host.resumeByDefault?.(id) ?? false, evidence: null, revision: this.nextRevision(current), updatedAt: this.host.now() };
       if (current?.status === 'paused') return { ...current, ...next };
       if (current?.status === 'active') return { ...current, ...next, note: null, noProgress: 0, signature };
       const createdAt = current?.status === 'proposed' ? current.createdAt : this.host.now();
@@ -402,7 +407,7 @@ export class WorkstreamObjectiveLoop {
       });
       const fresh = this.fresh(id, '');
       return {
-        revision: this.nextRevision(current), criteria, limits, resumeOnRestart: false, status: 'draft', draftGoal: goal, pauseReason: null, note: null, evidence: null,
+        revision: this.nextRevision(current), criteria, limits, resumeOnRestart: this.host.resumeByDefault?.(id) ?? false, status: 'draft', draftGoal: goal, pauseReason: null, note: null, evidence: null,
         createdAt: fresh.updatedAt, ...fresh, stoppedAt: fresh.updatedAt, signature: null,
       };
     });

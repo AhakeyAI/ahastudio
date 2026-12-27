@@ -112,7 +112,7 @@ test('storage: a failed write changes nothing', async () => {
 test('no objective: never pushed, dispatch free, nothing to report', async (t) => {
   const rt = await runtime(t);
   assert.equal(await rt.idle(), false);
-  assert.deepEqual(rt.view(), { goal: 'Ship W1b', objective: null, usage: null, waiting: null });
+  assert.deepEqual(rt.view(), { goal: 'Ship W1b', objective: null, usage: null, waiting: null, resumeByDefault: false });
   rt.systemTurn();
   await rt.service.spawnAgent(rt.orch, { handle: 'a', brief: 'go', readOnly: true });
   assert.equal(rt.store.listAgents(rt.id).some((agent) => agent.handle === 'a'), true);

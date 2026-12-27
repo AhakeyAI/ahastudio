@@ -85,7 +85,7 @@ flowchart LR
 
 以下不变量贯穿整个运行时，不得被任何新功能削弱：
 
-1. **ADR D7.1（人工定界的受控 Git 交付）**：宿主不运行自动化验证流水线、不执行出口盲审，也不恢复已退役的 v1 `sync` / `land` / `publish_to_main` 流程。受管 Git 仅通过 5 个 MCP 工具（`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`）按每次调用重新计算有效权限上限执行，副作用前先写持久化 WAL；驱动隔离未实测通过时由人工 ASK 逐次审批或会话信任放行。详见 [ADR D7.1](./adr-d7-1-managed-git-delivery.md)。
+1. **ADR D7.1（人工定界的受控 Git 交付）**：宿主不运行自动化验证流水线、不执行出口盲审，也不恢复已退役的 v1 `sync` / `land` / `publish_to_main` 流程。受管 Git 仅通过 5 个 MCP 工具（`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`）按每次调用重新计算有效权限上限执行，副作用前先写持久化 WAL；子 Agent 在自己分支上的提交直接执行；推送按 `pushApproval` 询问，仓库 Git Hook 每个仓库由人信任一次（内容变化后重新询问）。Agent 的工作树边界是防误操作的护栏，不是沙箱。详见 [ADR D7.1](./adr-d7-1-managed-git-delivery.md)。
 2. **单写者与 OS 级退出栅栏**：无论是子 Agent 停止/归档/中断、跨 CLI 热接力（`HandoffAgent`），还是原生会话与交互终端之间的热接管（`handoffToTerminal` / `reclaim`），写者槽位（`WriterFence`）**仅在驱动确认 OS 进程已退出（`processExited` / `exitConfirmed`）后才释放**，绝不因传输断连或 `close()` 超时提前释放。有活写者时拒绝 `InspectAgentOutcome`；强杀中断将结果标为未知（I4）。
 3. **仅人工可确认与权限天花板继承**：高影响确认（`/teamwork` 蓝图审批 `swarm(action="approve_plan")`、一次性越界授权 `swarm(action="grant")`）仅在由用户本人消息启动的回合内（校验 `submittedAt` / 原始 `queuedAt`）有效，系统唤醒或宿主组装回合永远不可代为确认。Worktree 边界与主机归属 Git 命令（`commit`/`reset`/`rebase`/`checkout`/`merge`/`push`/`stash`）永不可经 `grant` 放行。子 Agent 始终继承协调者/Orchestrator 对话权限作为上限且只降不升。
 4. **Schema 前向安全与旧文件零触碰**：所有业务数据仅存于 `<userData>/profiles/default/`，单次运行态文件存于 `<userData>/runtime/`。AhaStudio 绝不读取、写入、迁移、`stat` 或删除历史遗留 JSON 存储；高版本或未完成的高版本升级保持整组只读且零副作用；编排持久化提交失败立即熔断后续写入。详见 [SQLite 存储与恢复契约](./sqlite-storage.md)。
@@ -100,11 +100,11 @@ flowchart LR
 
 - **6 款原生无头会话驱动**：
   - **Codex**（App Server）：支持完整编排、实时转向（Steer）、网络控制、压缩、模型/强度、历史、技能、插件与终端续接。
-  - **Claude Code**（Stream-JSON）：支持完整编排、实时转向、压缩、模型/强度、重命名与终端续接。
-  - **Antigravity**（ACP）：支持完整编排、模型/强度、图片与终端续接。
+  - **Claude Code**（Stream-JSON）：支持完整编排、实时转向、压缩、模型/强度、历史、技能/命令、插件、重命名与终端续接。
+  - **Antigravity**（ACP）：支持完整编排、实时转向、压缩、模型/强度、历史、技能/命令、插件、图片与终端续接。
   - **Grok**（ACP）：支持完整编排、压缩、模型/强度与终端续接。
-  - **OpenCode**（ACP）：支持直接会话、压缩、模型与终端续接（不启用编排）。
-  - **Pi**（RPC）：支持直接会话、实时转向、模型/强度、重命名、终端续接与无工具后台记忆整理（不启用编排）。
+  - **OpenCode**（ACP）：支持完整编排、实时转向、压缩、模型、历史、技能/命令、图片与终端续接。
+  - **Pi**（RPC）：支持完整编排、实时转向、压缩、模型/强度、图片、重命名、终端续接与无工具后台记忆整理。
 - **4 款终端托管 CLI**：**Gemini CLI**、**Qwen Code**、**Qoder CLI**（`qoder` / `qodercli`）、**Kimi**，经持久化 PTY 终端运行，其中 Gemini CLI 与 Qwen Code 额外支持终端 Agent Hooks 状态感知。
 
 ### 4.2 5 档权限模型与双轨边界

@@ -2,6 +2,7 @@
 // the role matrix over the real stdio MCP server, lossless sync/land, and the full exit path
 // (host verification -> cross-CLI blind review -> person-confirmed publish) on a real Git repo.
 // Agents are scripted fake drivers that act only through `agent-mcp-server.cjs` (Swarm plane).
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -285,13 +286,13 @@ test('members ping each other directly until the ring breaker hands the loop to 
   assert.ok(service.store.listMembers(swarm.id).every((m) => m.state === 'waiting' && m.pendingWakeSeqs.length === 0));
 });
 
-test('the unattended accept-edits policy confines writes, whitelists read-only inspection and denies the rest', async (t) => {
+test('the unattended accept-edits policy confines writes, whitelists read-only inspection and holds the rest for the person', async (t) => {
   const { repo } = makeRepo(t, { 'calc.js': 'exports.add = (a, b) => a + b;\n' });
   const probes = [];
   const probe = async (spec, request) => {
-    const response = await spec.events.onRequest('probe', { kind: 'approval', toolInput: '', signal: new AbortController().signal, ...request });
-    probes.push({ member: spec.memberName, method: request.method, command: request.command, paths: request.paths, decision: response.decision, reason: response.reason ?? null });
-    return response;
+    const pending = spec.events.onRequest('probe', { kind: 'approval', toolInput: '', signal: new AbortController().signal, ...request });
+    const decision = await answerOrHold(pending);
+    probes.push({ member: spec.memberName, method: request.method, command: request.command, paths: request.paths, decision });
   };
   const { service } = await makeSwarm(t, {
     repo,
@@ -329,10 +330,10 @@ test('the unattended accept-edits policy confines writes, whitelists read-only i
   await waitFor(() => probes.length >= 13, { label: 'all probes answered' });
 
   const byMember = (name) => probes.filter((p) => p.member === name).map((p) => p.decision);
-  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'decline', 'decline', 'decline', 'decline', 'decline', 'accept', 'decline']);
+  assert.deepEqual(byMember('writer'), ['accept', 'decline', 'decline', 'accept', 'hold', 'hold', 'hold', 'hold', 'hold', 'accept', 'decline']);
   assert.deepEqual(byMember('reader'), ['decline', 'accept']);
-  const denial = probes.find((p) => p.member === 'writer' && p.command === 'node -e "1"');
-  assert.match(denial.reason ?? '', /@coordinator/, 'denials carry unattended guidance pointing at the board');
+  const waiting = service.store.findMember(swarm.id, 'writer').grantRequests;
+  assert.ok(waiting.some((r) => r.summary.includes('node -e')), 'a held request is shown to the person');
 });
 
 test('pre-D7 snapshots with legacy blindScopeMemberId posts stay isolated from ordinary members', async (t) => {
@@ -541,7 +542,7 @@ test('swarm(action=add) rejects an unknown policy instead of silently widening t
   assert.equal(service.store.listMembers(swarm.id).filter((m) => m.name === 'writer').length, 0, 'no member was created');
 });
 
-test('respondGrantRequest allow grants once, hashes keys, wakes the member, and matches the next identical request', async (t) => {
+test('a member waits on an approval and goes on with the same step once the person allows it, only that time', async (t) => {
   const { repo } = makeRepo(t, { 'README.md': 'x' });
   const { service, store } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
   const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo });
@@ -552,7 +553,8 @@ test('respondGrantRequest allow grants once, hashes keys, wakes the member, and 
     cwd: member.cwd, signal: new AbortController().signal,
   });
 
-  assert.equal((await ask('npm install left-pad')).decision, 'decline');
+  const waiting = ask('npm install left-pad');
+  assert.equal(await answerOrHold(waiting), 'hold');
   const pending = store.getMember(member.id).grantRequests;
   assert.equal(pending.length, 1);
   assert.ok(pending[0].key.startsWith('sha256:'), 'the persisted key is hashed');
@@ -561,17 +563,24 @@ test('respondGrantRequest allow grants once, hashes keys, wakes the member, and 
   const result = service.respondGrantRequest(swarm.id, member.id, pending[0].id, true);
   assert.ok('granted' in result);
   assert.equal(store.getMember(member.id).grantRequests.length, 0, 'the request is consumed');
-  const grants = store.getMember(member.id).grants;
-  assert.equal(grants.length, 1);
-  assert.ok(grants[0].startsWith('sha256:'));
-  assert.ok(store.getMember(member.id).pendingWakeSeqs.length > 0, 'the member is woken');
+  assert.equal((await waiting).decision, 'accept', 'the CLI gets the answer without a retry');
+  assert.deepEqual(store.getMember(member.id).grants ?? [], [], 'no retry grant is left behind');
   assert.ok(posts(service, swarm.id).some((p) => p.from === 'host' && p.text.includes('[permission granted]') && p.text.includes('人在界面上')));
 
-  assert.equal((await ask('npm install left-pad')).decision, 'accept', 'the next identical request is accepted once');
-  assert.equal((await ask('npm install left-pad')).decision, 'decline', 'the grant is one-shot');
+  assert.equal(await answerOrHold(ask('npm install left-pad')), 'hold', 'the next identical request asks again');
+  assert.equal(store.getMember(member.id).grantRequests[0].rememberable, undefined, 'a plain Swarm has nowhere to take a remembered command back');
+
+  const turn = new AbortController();
+  const aborted = service.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm run gone', command: 'npm run gone', cwd: member.cwd, signal: turn.signal,
+  });
+  const gone = store.getMember(member.id).grantRequests.at(-1);
+  turn.abort();
+  assert.equal((await aborted).decision, 'decline');
+  assert.throws(() => service.respondGrantRequest(swarm.id, member.id, gone.id, true), /没有编号/, 'a request of an ended turn cannot be answered');
 });
 
-test('respondGrantRequest deny drops the request without a grant or a wake, and read-only tiers cannot be granted', async (t) => {
+test('a denied request reaches the member with the reason, and read-only tiers cannot be granted', async (t) => {
   const { repo } = makeRepo(t, { 'README.md': 'x' });
   const { service, store } = await makeSwarm(t, { repo, behaviors: {}, availableClis: ['codex', 'claude'] });
   const swarm = await service.createSwarm({ title: 'g', objective: 'o', repoPath: repo });
@@ -582,11 +591,12 @@ test('respondGrantRequest deny drops the request without a grant or a wake, and 
     cwd: member.cwd, signal: new AbortController().signal,
   });
 
-  await ask('npm install left-pad');
+  const waiting = ask('npm install left-pad');
   const first = store.getMember(member.id).grantRequests[0];
   const wakesBefore = store.getMember(member.id).pendingWakeSeqs.length;
   const denied = service.respondGrantRequest(swarm.id, member.id, first.id, false, '太危险');
   assert.ok('declined' in denied);
+  assert.deepEqual(await waiting, { decision: 'decline', reason: '太危险' });
   assert.equal(store.getMember(member.id).grantRequests.length, 0);
   assert.deepEqual(store.getMember(member.id).grants ?? [], []);
   assert.equal(store.getMember(member.id).pendingWakeSeqs.length, wakesBefore, 'a decline never wakes the member');
@@ -594,7 +604,7 @@ test('respondGrantRequest deny drops the request without a grant or a wake, and 
   assert.ok(declinePost, 'the coordinator is told');
   assert.ok(declinePost.text.includes('@coordinator'));
 
-  await ask('npm install right-pad');
+  void ask('npm install right-pad');
   const second = store.getMember(member.id).grantRequests[0];
   // The service-level downgrade path also clears pending requests, so pin the tier directly here:
   // this test only cares that the grant guard refuses a read-only tier.

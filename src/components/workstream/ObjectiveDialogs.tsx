@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import type { ActOnObjective, SaveObjective } from '../../hooks/useWorkstreamObjective';
 import { draftFromObjective, OBJECTIVE_FORM_LIMITS, parseObjectiveDraft, type ObjectiveDraft } from '../../lib/workstream-objective-model';
-import type { WorkstreamObjectiveView } from '../../types';
+import { getWorkstreamTransport } from '../../lib/workstream-transport';
+import { useDeliveryReview } from '../../hooks/useDeliveryReview';
+import type { WorkstreamDeliveryReview, WorkstreamObjectiveView } from '../../types';
 import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, LoadingSpinner, Switch } from '../ui';
 import '../agent-model-settings.css';
 import './objective.css';
@@ -113,46 +115,106 @@ export function ObjectiveEditDialog({ view, onSave, onResume, onSaved, onClose }
   );
 }
 
-/** The completion claim: only the person confirms it, or sends it back with what is missing. */
-export function ObjectiveReviewDialog({ view, objective, onAct, onClose }: {
-  view: WorkstreamObjectiveView; objective: Objective; onAct: ActOnObjective; onClose: () => void;
+/** The files and commits that go into the target, and why they cannot yet. */
+function DeliveryFacts({ review }: { review: WorkstreamDeliveryReview }) {
+  return (
+    <section className="delivery-facts" aria-label="要合入的内容">
+      <p><strong>{review.commitCount} 个提交，{review.fileCount} 个文件</strong> · {review.branch} → {review.targetBranch}{review.sources.length > 0 && ` · 来自 ${review.sources.map((name) => `@${name}`).join('、')}`}</p>
+      <details>
+        <summary>查看提交和文件</summary>
+        <ul>
+          {review.commits.map((subject, index) => <li key={index}>{subject}</li>)}
+          {review.commitCount > review.commits.length && <li>另有 {review.commitCount - review.commits.length} 个提交</li>}
+        </ul>
+        <ul>
+          {review.files.map((file) => <li key={file.path}><code>{file.status} {file.path}</code></li>)}
+          {review.fileCount > review.files.length && <li>另有 {review.fileCount - review.files.length} 个文件</li>}
+        </ul>
+      </details>
+      {review.blocked && <p className="ams-error" role="status">{review.blocked}</p>}
+    </section>
+  );
+}
+
+/**
+ * The person's one review at the end: the completion claim (when there is an objective) and the merge into
+ * the target branch, settled together. Only the person confirms, or sends it back with what is missing.
+ */
+export function ObjectiveReviewDialog({ workstreamId, view, objective, onAct, onClose, onNotify }: {
+  workstreamId: string; view: WorkstreamObjectiveView | null; objective: Objective | null; onAct?: ActOnObjective; onClose: () => void; onNotify?: (message: string) => void;
 }) {
+  const { review, loading, refresh } = useDeliveryReview(workstreamId);
   const [note, setNote] = useState('');
-  const [busy, setBusy] = useState<'confirm' | 'reject' | null>(null);
+  const [busy, setBusy] = useState<'deliver' | 'confirm' | 'reject' | 'update' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const run = async (action: 'confirm' | 'reject') => {
+  const deliverable = review && !review.blocked ? review : null;
+  const finish = async (work: () => Promise<string | null>, action: NonNullable<typeof busy>) => {
     setBusy(action);
     setError(null);
-    const problem = await onAct(action, action === 'reject' ? note.trim() : undefined);
+    const problem = await work();
     setBusy(null);
-    if (problem) setError(problem);
-    else onClose();
+    if (!problem) return onClose();
+    setError(problem);
+    void refresh();
   };
+  const settle = (action: 'confirm' | 'reject') => finish(async () => (
+    onAct ? onAct(action, action === 'reject' ? note.trim() : undefined) : null
+  ), action);
+  const deliver = (target: WorkstreamDeliveryReview) => finish(async () => {
+    const res = await getWorkstreamTransport().deliver({ workstreamId, headOid: target.headOid, targetOid: target.targetOid });
+    if (!res.ok) return res.error;
+    onNotify?.(`已合入 ${target.targetBranch}，没有推送。可以在 Workstream 设置里撤销`);
+    const problem = objective && onAct ? await onAct('confirm') : null;
+    return problem ? `已合入 ${target.targetBranch}，但目标没能标记为达成：${problem}` : null;
+  }, 'deliver');
+  const askUpdate = () => finish(async () => {
+    const res = await getWorkstreamTransport().requestTargetUpdate({ workstreamId });
+    if (res.ok) onNotify?.('已让协调者更新整合结果，完成后会再请你审查');
+    return res.ok ? null : res.error;
+  }, 'update');
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
       <DialogContent busy={busy !== null} className="ams-dialog">
         <DialogHeader>
-          <DialogTitle>核对目标</DialogTitle>
-          <DialogDescription>以下证据由协调者提供，AhaStudio 没有验证。</DialogDescription>
+          <DialogTitle>{objective ? '验收' : '审查并合入'}</DialogTitle>
+          <DialogDescription>{objective ? '以下证据由协调者提供，AhaStudio 没有验证。' : '检查结果来自 Agent 的报告，AhaStudio 没有验证。'}</DialogDescription>
         </DialogHeader>
         <div className="ams-form">
-          <p className="objective-goal">{view.goal}</p>
-          <CriteriaList objective={objective} />
-          <label className="ams-field">
-            <span>还差什么（退回时必填）</span>
-            <textarea
-              className="aha-ui-input ams-textarea" rows={2} disabled={busy !== null} maxLength={OBJECTIVE_FORM_LIMITS.note} value={note}
-              onChange={(event) => { setError(null); setNote(event.target.value); }}
-            />
-          </label>
-          <p className="ams-hint">退回后协调者会马上继续，接着用剩下的预算；已经用完的重新计算。</p>
+          {view && objective && <p className="objective-goal">{view.goal}</p>}
+          {objective && <CriteriaList objective={objective} />}
+          {review && <DeliveryFacts review={review} />}
+          {loading && <p className="ams-hint"><LoadingSpinner size={12} /> 正在读取要合入的内容…</p>}
+          {!loading && !review && !objective && <p>没有等待合入的内容。</p>}
+          {objective && (
+            <label className="ams-field">
+              <span>还差什么（退回时必填）</span>
+              <textarea
+                className="aha-ui-input ams-textarea" rows={2} disabled={busy !== null} maxLength={OBJECTIVE_FORM_LIMITS.note} value={note}
+                onChange={(event) => { setError(null); setNote(event.target.value); }}
+              />
+            </label>
+          )}
+          {objective && <p className="ams-hint">退回后协调者会马上继续，接着用剩下的预算；已经用完的重新计算。</p>}
+          {deliverable && <p className="ams-hint">合入只更新本地的 {deliverable.targetBranch}，不会推送。你未提交的修改会保留；和要合入的文件重叠时不会合入。</p>}
           {error && <p className="ams-error" role="alert">{error}</p>}
         </div>
         <DialogFooter>
-          <Button variant="secondary" disabled={busy !== null || !note.trim()} onClick={() => void run('reject')}>
-            {busy === 'reject' && <LoadingSpinner size={12} />}退回继续
-          </Button>
-          <Button disabled={busy !== null} onClick={() => void run('confirm')}>{busy === 'confirm' && <LoadingSpinner size={12} />}确认达成</Button>
+          {objective && (
+            <Button variant="secondary" disabled={busy !== null || !note.trim()} onClick={() => void settle('reject')}>
+              {busy === 'reject' && <LoadingSpinner size={12} />}退回继续
+            </Button>
+          )}
+          {review?.needsUpdate && <Button variant="secondary" disabled={busy !== null} onClick={() => void askUpdate()}>{busy === 'update' && <LoadingSpinner size={12} />}让协调者更新</Button>}
+          {objective && (
+            <Button variant={review ? 'secondary' : 'default'} disabled={busy !== null || loading} onClick={() => void settle('confirm')}>
+              {busy === 'confirm' && <LoadingSpinner size={12} />}{review ? '只确认达成' : '确认达成'}
+            </Button>
+          )}
+          {deliverable && (
+            <Button disabled={busy !== null} onClick={() => void deliver(deliverable)}>
+              {busy === 'deliver' && <LoadingSpinner size={12} />}{objective ? `确认并合入 ${deliverable.targetBranch}` : `合入 ${deliverable.targetBranch}`}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -72,7 +72,7 @@ AhaStudio **绝不读取、写入、迁移、`stat` 或删除**退休版本遗�
 
 | 表 | 职责与核心约束 |
 | --- | --- |
-| `state_documents` / `state_document_parts` | 设置、工作区布局（按窗口分片 + `ordinal`）、记忆日志水位（`memory:journal`）、抢救状态（`memory:salvage:<projectId>`）与单个 Workstream 的模型设置（`agent-models:<workstreamId>`，包含被暂停和被人换过模型的子 Agent）和目标（`objective:<workstreamId>`），后两者随 Workstream 删除，支持 `(domain, revision)` CAS |
+| `state_documents` / `state_document_parts` | 设置、工作区布局（按窗口分片 + `ordinal`）、记忆日志水位（`memory:journal`）、抢救状态（`memory:salvage:<projectId>`）与单个 Workstream 的模型设置（`agent-models:<workstreamId>`，包含被暂停和被人换过模型的子 Agent）、目标（`objective:<workstreamId>`）和创建时所用的模板（`workstream-template:<workstreamId>`），后三者随 Workstream 删除，支持 `(domain, revision)` CAS |
 | `app_secrets` | 系统 `safeStorage` 密文凭据（如语音密钥）；拒绝明文降级与 Linux `basic_text` |
 | `worktree_setups` | 每仓库工作树初始化脚本，以规范化 `commonDir` 为键，保存命令、修订号与 `trusted_head`（每次修改撤销旧信任） |
 | `memory_projects` | 项目 UUID 与 Git `commonDir`、文件系统身份绑定（同一仓库所有 Worktree 共享） |

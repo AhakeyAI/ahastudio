@@ -23,7 +23,7 @@ import {
   permissionChoiceForClaudeMode, permissionStateFrom, samePermissionState, toLegacySessionPolicy,
   type AgentPermissionState, type ClaudePermissionPlan, type EffectivePermissionState, type PermissionExecutionScope,
 } from '../../orchestration/agent-permissions.js';
-import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from '../../orchestration/codex-catalog.js';
 import { AHA_TOOL_DENIED, ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import { DEFAULT_PERMISSION_POLICY, evaluatePermissionRequest, isShellPermissionTool } from '../../orchestration/permission-policy.js';
 import type { WorkerTimelineEvent } from '../../orchestration/worker-timeline.js';
@@ -37,6 +37,7 @@ import {
   JsonlRpcWriteError,
   type JsonlRecord,
 } from '../jsonl-rpc.js';
+import { parseClaudeCommands, scanClaudeDiskSkills } from './claude-skills.js';
 import {
   asArray,
   asNonEmptyText,
@@ -216,6 +217,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private serverCapabilities = new Set<string>();
   private rawModels: unknown[] = [];
   private modelOptions: CodexModelOption[] = [];
+  private skillOptions: CodexSkillOption[] = [];
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
@@ -280,6 +282,10 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.modelOptions;
   }
 
+  skills(): CodexSkillOption[] {
+    return this.skillOptions;
+  }
+
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
@@ -308,6 +314,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       this.readCapabilities(init.capabilities);
       const initPermMode = asNonEmptyText(init.current_permission_mode);
       if (initPermMode) this.currentPermissionMode = initPermMode as ClaudePermissionMode;
+      this.skillOptions = parseClaudeCommands(init.commands, scanClaudeDiskSkills(cwd));
 
       const initModels = asArray(init.models);
       if (initModels.length > 0) {

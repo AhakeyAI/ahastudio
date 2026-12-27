@@ -165,7 +165,7 @@ export const launcherCatalog: LauncherCatalog = createLauncherCatalog({
 // ---------------------------------------------------------------- Agents
 
 /** Drivers that may act as the resident Workstream Orchestrator when the host has not said (D6). */
-export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok', 'pi'];
+export const ORCHESTRATOR_DRIVER_IDS: readonly AgentDriverId[] = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi'];
 
 export type LauncherMode = 'orchestrator' | 'session';
 

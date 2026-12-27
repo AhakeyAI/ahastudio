@@ -849,7 +849,7 @@ export function sidebarWorkstreamRows(
         id: ws.id,
         title: ws.title,
         tooltip: `${ws.title} · ${repos ? `${repos} 个仓库` : '未绑定仓库'}`,
-        attention: (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0),
+        attention: (summary?.pendingAsks ?? 0) + (summary?.waitingOnYou ?? 0) + (summary?.attention?.length ?? 0),
         live,
         current: Boolean(opts.activeSessionId && session && session.id === opts.activeSessionId),
         active: ws.id === snapshot.activeWorkstreamId,

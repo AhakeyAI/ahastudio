@@ -1,5 +1,6 @@
 // Golden path 7: starting work. 「新建对话」 opens the default agent at once and returns to a conversation still empty;
 // 「新建 Workstream」 picks a template, then its name, models and autonomy, which the Orchestrator starts with together with the playbook.
+// The pilots also ask what the work is for and look for the skill they go well with.
 
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -56,8 +57,24 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   assert.equal(await rows.count(), 1, 'an empty conversation is reused');
   await composer.click();
   await composer.fill('整理登录流程');
+  const other = join(ctx.root, 'another-folder');
+  mkdirSync(other);
+  await native.nextOpenDialog({ filePaths: [other] });
+  await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
+  await page.getByRole('button', { name: /选择工作文件夹.*demo-app/ }).click();
+  await page.getByRole('menuitem', { name: /选择其他文件夹/ }).click();
+  const changed = page.getByRole('button', { name: /选择工作文件夹.*another-folder/ });
+  await changed.waitFor();
+  assert.equal(await composer.inputValue(), '整理登录流程');
+  assert.equal(threads().at(-1).params.cwd, other);
+  await changed.click();
+  await page.getByRole('menuitem', { name: /demo-app/ }).click();
+  await page.getByRole('button', { name: /选择工作文件夹.*demo-app/ }).waitFor();
+  assert.equal(await composer.inputValue(), '整理登录流程');
+  await composer.click();
   await page.keyboard.press('Enter');
   await page.getByText(/模拟输出 1/).first().waitFor({ timeout: 30_000 });
+  assert.equal(await page.locator('.esas-row:visible').count(), 0);
   await rows.filter({ hasText: '整理登录流程' }).waitFor();
   await rows.filter({ hasText: 'main' }).first().waitFor();
   await newChat.click();
@@ -105,8 +122,15 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   await dialog.getByRole('checkbox', { name: /相同的模型/ }).uncheck();
   assert.match(await agentModel.innerText(), /由协调者决定/);
   await dialog.getByRole('checkbox', { name: /相同的模型/ }).check();
-  await dialog.getByRole('button', { name: /^自主程度/ }).click();
-  await page.getByRole('menuitemradio', { name: /智能代审/ }).click();
+  const autonomy = dialog.getByRole('button', { name: /^自主程度/ });
+  assert.match(await autonomy.innerText(), /标准/);
+  await autonomy.click();
+  await page.getByRole('menuitemradio', { name: /^高自治/ }).waitFor();
+  await shot('07-autonomy-menu');
+  await page.getByRole('menuitemradio', { name: /^高自治/ }).click();
+  await shot('07-autonomy-high');
+  await autonomy.click();
+  await page.getByRole('menuitemradio', { name: /^标准/ }).click();
   await shot('07-setup-done');
 
   const before = threads().length;
@@ -120,12 +144,16 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   const saved = await page.evaluate(async () => {
     const { snapshot } = await window.vibeMeet.workstream.snapshot({});
     const id = snapshot.activeWorkstreamId;
+    const { autonomy, gitDeliveryConfig, gitDeliveryGoal } = snapshot.workstreams.find((one) => one.id === id);
     return {
-      ceiling: snapshot.workstreams.find((one) => one.id === id).autonomy.memberCeiling.permission.permissionMode,
+      ceiling: autonomy.memberCeiling.permission.permissionMode, network: autonomy.memberCeiling.network,
+      git: [gitDeliveryGoal, gitDeliveryConfig.allowedRemotes, gitDeliveryConfig.pushApproval],
       models: (await window.vibeMeet.workstream.agentModels({ workstreamId: id })).agentModels.override,
     };
   });
   assert.equal(saved.ceiling, 'auto');
+  assert.equal(saved.network, true);
+  assert.deepEqual(saved.git, ['push-branch', ['origin'], 'always']);
   assert.equal(saved.models.coordinator.model, saved.models.task.model);
   assert.equal(started.params.model, saved.models.coordinator.model, 'the Orchestrator was started on the picked model');
   await composer.click();
@@ -140,6 +168,67 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
     return res.text;
   });
   assert.match(docs, /怎样算完成/);
+
+  // A template with questions: the answers and the skill reach the Orchestrator, blank ones become its first question.
+  const skillFile = join(ctx.root, 'home', '.codex', 'skills', 'autoresearch', 'SKILL.md');
+  const openTemplate = async (role, title) => {
+    await sidebar.getByRole('button', { name: '新建 Workstream' }).first().click();
+    await dialog.getByRole('button', { name: /^角色：/ }).click();
+    await page.getByRole('menuitemradio', { name: role }).click();
+    await dialog.getByRole('radio', { name: title }).click();
+    await dialog.getByRole('button', { name: '继续' }).click();
+  };
+  await openTemplate('工程', /自动化实验/);
+  await dialog.getByText('没有找到 autoresearch skill，会按模板自带的步骤进行。').waitFor();
+  assert.equal(await dialog.getByRole('checkbox', { name: /autoresearch/ }).count(), 0);
+  await shot('09-experiments-no-skill');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  mkdirSync(join(skillFile, '..'), { recursive: true });
+  writeFileSync(skillFile, '---\nname: autoresearch\ndescription: test\n---\n');
+  await openTemplate('工程', /自动化实验/);
+  const metric = dialog.getByRole('textbox', { name: /想优化什么指标/ });
+  await metric.fill('长'.repeat(401));
+  await dialog.getByRole('alert').filter({ hasText: '写得太长了' }).waitFor();
+  assert.ok(await dialog.getByRole('button', { name: '启动 Workstream' }).isDisabled());
+  await metric.fill('构建时间降到 4 分钟以内');
+  await dialog.getByRole('textbox', { name: /哪些不能变差/ }).fill('测试全部通过');
+  // Looking at another template loses nothing.
+  await dialog.getByRole('button', { name: '返回' }).click();
+  await dialog.getByRole('radio', { name: /日常开发/ }).click();
+  await dialog.getByRole('button', { name: '继续' }).click();
+  assert.equal(await dialog.getByRole('textbox').count(), 1, 'other templates ask nothing');
+  await dialog.getByRole('button', { name: '返回' }).click();
+  await dialog.getByRole('radio', { name: /自动化实验/ }).click();
+  await dialog.getByRole('button', { name: '继续' }).click();
+  assert.equal(await metric.inputValue(), '构建时间降到 4 分钟以内');
+  assert.ok(await dialog.getByRole('checkbox', { name: '使用 autoresearch skill' }).isChecked());
+  await shot('10-experiments');
+  const known = threads().length;
+  await dialog.getByRole('button', { name: '启动 Workstream' }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 60_000 });
+  const experiments = JSON.stringify(await waitFor('the second Orchestrator started', () => threads()[known]));
+  assert.match(experiments, /想优化什么指标，目标是多少？构建时间降到 4 分钟以内/);
+  assert.match(experiments, /协调者开工前先问我：用什么命令或方法测量？/);
+  assert.match(experiments, /先加载 autoresearch skill/);
+  assert.match(experiments, /不能变差的地方也测过/, 'the playbook arrives whole');
+  const goal = await page.evaluate(async () => {
+    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+    const { objective } = await window.vibeMeet.workstream.objective({ workstreamId: snapshot.activeWorkstreamId });
+    return [snapshot.workstreams.find((one) => one.id === snapshot.activeWorkstreamId).goal, objective.objective];
+  });
+  assert.deepEqual(goal, ['构建时间降到 4 分钟以内', null], 'the goal is set and nothing pushes it on');
+
+  await openTemplate('通用', /^研究/);
+  await dialog.getByRole('textbox', { name: /想回答什么问题/ }).waitFor();
+  assert.equal(await dialog.getByText(/skill/).count(), 0);
+  await shot('11-research');
+  const beforeResearch = threads().length;
+  await dialog.getByRole('button', { name: '启动 Workstream' }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 60_000 });
+  const research = JSON.stringify(await waitFor('the research Orchestrator started', () => threads()[beforeResearch]));
+  assert.match(research, /协调者开工前先问我：想回答什么问题？结论用来做什么决定？/);
 
   // The other way in stays reachable with every tab open.
   await page.keyboard.press('ControlOrMeta+k');
