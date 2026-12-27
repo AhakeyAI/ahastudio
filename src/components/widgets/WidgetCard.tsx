@@ -34,6 +34,7 @@ function useNearScreen() {
     if (!element || typeof IntersectionObserver === 'undefined') return;
     const owner = {};
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // The margin only widens the root, so the root has to be what scrolls: the timeline or the right panel.
     const observer = new IntersectionObserver((entries) => {
       clearTimeout(timer);
       if (entries.at(-1)?.isIntersecting) {
@@ -45,7 +46,7 @@ function useNearScreen() {
         if (touched.current) parkedFrames.park(owner, () => { touched.current = false; setLive(false); });
         else setLive(false);
       }, UNLOAD_MS);
-    }, { root: element.closest('.asv-scroll'), rootMargin: UNLOAD_MARGIN });
+    }, { root: element.closest('.asv-scroll, .swarm-body'), rootMargin: UNLOAD_MARGIN });
     observer.observe(element);
     return () => {
       clearTimeout(timer);
@@ -184,7 +185,9 @@ export function WidgetPanel({ record, version, place = 'inline', fold }: {
         </div>
       )}
       {askWorkspace && <WorkspaceReadBar record={record} onClose={() => setAskWorkspace(false)} />}
-      {(askNetwork || (blocked && showErrors)) && <NetworkBar record={record} onClose={() => { setAskNetwork(false); setShowErrors(false); }} />}
+      {(askNetwork || (blocked && showErrors) || (open && record.networkPaused)) && (
+        <NetworkBar record={record} onClose={() => { setAskNetwork(false); setShowErrors(false); }} />
+      )}
       {open && showErrors && errors.length > 0 && (
         <div className="aha-widget-errors">
           {errors.map((error, index) => <pre key={index}>{error.text}</pre>)}

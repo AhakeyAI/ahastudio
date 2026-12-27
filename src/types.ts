@@ -869,6 +869,8 @@ export interface WidgetRecord {
   errors: { source: string; text: string; at: number }[];
   /** Absent: it belongs to its conversation. */
   scope?: 'session' | 'workstream'; workstreamId?: string | null; pinned?: boolean; workspaceRead?: boolean;
+  /** An agent changed it since the person allowed the network; off until they allow it again. */
+  networkPaused?: boolean;
 }
 export type WidgetPlace = 'inline' | 'dialog' | 'panel';
 /** What `aha.workspace` shows a widget; the renderer only passes it on. */

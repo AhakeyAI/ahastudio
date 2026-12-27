@@ -41,18 +41,19 @@ function SendBar({ ask, to, onDone }: { ask: WidgetAsk; to: string; onDone: (sen
 
 export function NetworkBar({ record, onClose }: { record: WidgetRecord; onClose: () => void }) {
   const { onNotify } = useAgentSession();
-  const allow = async () => {
-    const res = await widgetsApi()?.setNetwork({ id: record.id, on: true });
+  const again = record.networkPaused === true;
+  const answer = async (on: boolean) => {
+    const res = await widgetsApi()?.setNetwork({ id: record.id, on });
     if (res && !res.ok) onNotify?.(res.error);
     onClose();
   };
   return (
     <div className="aha-widget-bar" role="group" aria-label="允许联网">
-      <span className="aha-widget-bar-title">允许「{record.name}」联网？</span>
-      <span className="aha-widget-bar-text">它能访问任意 https 网址，也能把界面里的内容{record.workspaceRead ? '，以及这个 Workstream 的任务、代理和共享文档' : ''}发出去。以后的新版本同样可以联网，直到你关掉。组件会重新加载。</span>
+      <span className="aha-widget-bar-title">{again ? `助手改过「${record.name}」，重新允许联网？` : `允许「${record.name}」联网？`}</span>
+      <span className="aha-widget-bar-text">{again ? '新版本已先断开网络。' : ''}它能访问任意 https 网址，也能把界面里的内容{record.workspaceRead ? '，以及这个 Workstream 的任务、代理和共享文档' : ''}发出去。能联网的助手还可以在它里面运行代码。助手改出新版本后会先断开，再来问你。组件会重新加载。</span>
       <div className="aha-widget-bar-actions">
-        <Button size="sm" variant="secondary" onClick={onClose}>取消</Button>
-        <Button size="sm" onClick={() => void allow()}>允许</Button>
+        <Button size="sm" variant="secondary" onClick={() => { if (again) void answer(false); else onClose(); }}>{again ? '保持断开' : '取消'}</Button>
+        <Button size="sm" onClick={() => void answer(true)}>允许</Button>
       </div>
     </div>
   );

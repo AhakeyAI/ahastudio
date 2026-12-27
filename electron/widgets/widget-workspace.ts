@@ -9,6 +9,8 @@ export interface WidgetWorkspaceSnapshot {
   workstream: { id: string; title: string; goal: string; status: string };
   /** The budget counts the host's automatic follow-ups. */
   objective: { status: string; budgetUsed: number; budgetLimit: number; criteriaCount: number } | null;
+  /** What waits for the person, counted like the Activity Center: permissions, questions, unknown outcomes and decisions. */
+  needsPerson: number;
   tasks: { id: string; title: string; status: string; priority: string; blockedBy: string[]; assigneeHandle: string | null }[];
   agents: {
     id: string; handle: string; role: string; status: string; waitingOn: string | null; paused: boolean; cli: string; model: string | null;
