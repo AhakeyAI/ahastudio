@@ -245,7 +245,7 @@ spec('06-workstream-panel', 'a Workstream keeps its panels: template, pasted, pi
 
   // The template's panel is there, and its tab with it.
   const right = page.locator('.workspace-right-panel');
-  if (!await right.isVisible()) await page.keyboard.press('ControlOrMeta+Shift+g');
+  if (!await right.isVisible()) await page.keyboard.press('Control+Shift+g');
   await right.getByRole('tab', { name: '面板' }).click();
   const panel = (name, root = right) => root.locator('.aha-widget.is-panel').filter({ hasText: name });
   const checklist = panel('发布检查');
