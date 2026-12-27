@@ -598,6 +598,24 @@ test('an unanswered grant request does not keep a finished Swarm open and is voi
   assert.equal((swarm.store.getMember(member.id).grants ?? []).length, 0);
 });
 
+test('a member waiting for the person is still stopped when the store can no longer be written', async t => {
+  const { orch, swarm } = await makeBridged(t, { behaviors: { backend: async () => 'edited' } });
+  const started = await orch.call('StartTaskSwarm', { objective: 'audit' });
+  await orch.call('swarm', { action: 'add', name: 'backend', brief: 'fix add', cli: 'codex' });
+  const member = swarm.store.findMember(started.swarmId, 'backend');
+  await waitFor(() => member.turnCount === 1 && member.state === 'waiting');
+  const waiting = swarm.onRequest(member.id, {
+    kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: 'npm install left-pad', command: 'npm install left-pad',
+    cwd: member.cwd, signal: new AbortController().signal,
+  });
+  assert.equal(await answerOrHold(waiting), 'hold');
+  const { driver } = swarm.runtime.get(member.id);
+  swarm.store.isReadOnly = () => true;
+  await swarm.dispose();
+  assert.equal(driver.alive, false, 'the CLI process was stopped');
+  assert.equal(await answerOrHold(waiting), 'decline');
+});
+
 test('deleting a task closes its nested Swarm; an older closed task is reconciled at startup with one board note', async t => {
   const { orch, service, ws, swarm, store } = await makeBridged(t, {});
   const first = await orch.call('StartTaskSwarm', { objective: 'first' });

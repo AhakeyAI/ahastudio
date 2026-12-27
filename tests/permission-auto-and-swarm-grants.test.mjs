@@ -241,6 +241,7 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   const swarmStore = new RuntimeSwarms({ store: rt.store, ownerFor: () => rt.ws.id });
   swarmStore.load();
   const opened = [];
+  const turns = [];
   const swarmService = new SwarmService({
     store: swarmStore,
     launchDriver: (spec) => {
@@ -249,10 +250,8 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
         provider: spec.cliId, alive: true, busy: false, sessionId: `s-${spec.memberName}`,
         exitConfirmed: new Promise((resolve) => { markExited = resolve; }),
         async open(input) { opened.push({ name: spec.memberName, specPermission: spec.permission, openPermission: input.permission }); return `s-${spec.memberName}`; },
-        async startTurn({ turnKey }) {
-          setImmediate(() => spec.events.onTurnCompleted(turnKey, { turnId: turnKey, stopReason: 'completed', finalText: 'ok', diff: null, usage: null, error: null }));
-          return { status: 'accepted' };
-        },
+        // Turns stay open: an approval only exists inside a running turn.
+        async startTurn() { turns.push(spec.memberName); return { status: 'accepted' }; },
         redactText: (x) => x,
         async close() { markExited(); },
       };
@@ -267,7 +266,8 @@ test('review follow-ups: Codex workers distinguish auto_review vs full-access ne
   const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
   const writer = await swarmService.addMember(coordinator, { name: 'writer', cli: 'codex', brief: 'code' });
   const verifier = await swarmService.addMember(coordinator, { name: 'verifier', cli: 'claude', brief: 'review', readOnly: true });
-  await waitFor(() => opened.some((o) => o.name === 'writer'), { label: 'writer opened' });
+  // Until the turn is sent, a ceiling change relaunches the member and voids its requests.
+  await waitFor(() => turns.includes('writer'), { label: 'writer turn running' });
   assert.deepEqual(opened.find((o) => o.name === 'writer').openPermission, { permissionMode: 'auto', readOnly: false });
 
   writeFileSync(join(writer.cwd, 'feature.ts'), 'export const x = 1;\n');

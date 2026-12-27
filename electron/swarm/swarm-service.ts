@@ -1991,8 +1991,11 @@ export class SwarmService {
       const settle = (response: AgentRuntimeResponse) => {
         if (!this.held.delete(id)) return;
         request.signal.removeEventListener('abort', onAbort);
-        this.store.runMutation(() => { member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== id); });
-        this.changed(session.id, 'swarm:grant-settled');
+        // `stopRuntime` settles before it stops the process, so a closed or failed store must not throw here.
+        if (!this.store.isReadOnly()) {
+          this.store.runMutation(() => { member.grantRequests = (member.grantRequests ?? []).filter((r) => r.id !== id); });
+          this.changed(session.id, 'swarm:grant-settled');
+        }
         resolve(response);
       };
       const onAbort = () => settle({ decision: 'decline', reason: 'the turn ended before a decision' });
