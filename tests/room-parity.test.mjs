@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { readMaterials } from '../dist-electron/artifact-host/room-materials.js';
 import { RoomHistory, roomTurn } from '../dist-electron/artifact-host/room-turn.js';
 const png = { name: 'data.png', bytes: Buffer.from('89504e470d0a1a0a', 'hex') };
-const note = { name: 'note.md', bytes: Buffer.from('讨论') };
+const noteText = '讨论 验证码 密码 token=FAKE_TEXT';
+const note = { name: 'token.md', bytes: Buffer.from(noteText) };
 test('room materials reject path, oversized, disguised and malformed inputs', () => {
-  assert.equal(readMaterials([png, note])[1].text, '讨论');
+  assert.equal(readMaterials([png, note])[1].text, noteText);
   for (const items of [
     Array(5).fill(note),
     [{ ...png, bytes: Buffer.alloc(5242881) }],
@@ -29,6 +30,7 @@ for (const result of ['ok', 'error', 'stop'])
       createReady: async (o) => ({ id: 'test', permission: { readOnly: true }, policy: o.policy }),
       send: async (id, o) => {
         path = o.attachments[0].path;
+        assert.ok(o.text.includes(noteText));
         if (result === 'error') throw Error('failed');
         if (result === 'stop') c.abort();
         return { status: 'accepted' };
@@ -286,7 +288,7 @@ test('confirmation cancellation and drift prevent model delivery, no implicit cl
   await f.act('approval', 'confirm');
   f.confirmed = false;
   await assert.rejects(f.act('ask', { text: '@小屿 看边界', files: [note] }), /取消/);
-  assert.match(f.confirmation.join(' '), /小屿.*note.md/s);
+  assert.match(f.confirmation.join(' '), /小屿.*token\.md/s);
   f.confirmed = true;
   f.drift = () => {
     f.packet = { token: 'new' };

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createProfileBackup } from '../../dist-electron/persistence/profile-backup.js';
+import { openProfile } from '../../dist-electron/persistence/sqlite/client.js';
 import { deflateSync } from 'node:zlib';
 import { dialogs, git, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
 
@@ -41,6 +43,7 @@ function fixture(ctx, { codex = false, ready = false, extra = [] } = {}) {
   return { program, login };
 }
 
+const restoreLabel = '已有旧数据？从外部备份恢复…';
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const setup = (page) => page.locator('.room-onboarding');
 const status = (page, value) => waitFor('profile status ' + value, () =>
@@ -60,10 +63,15 @@ async function shot(page, name) {
   mkdirSync(dir, { recursive: true });
   await page.screenshot({ path: join(dir, 'r3-' + name + '.png'), animations: 'disabled', scale: 'css' });
 }
-async function launch(ctx, createProfile = true) {
-  const app = await launchApp(ctx, { roomShell: true, createProfile });
+async function launch(ctx, firstRun = true) {
+  const app = await launchApp(ctx, { roomShell: true, firstRun });
   app.page.setDefaultTimeout(9000);
-  if (createProfile) await status(app.page, 'pending');
+  if (firstRun) {
+    await status(app.page, 'pending');
+    await app.page.getByLabel('第 1 步，共 2 步').waitFor();
+    for (const file of ['profile.json', 'app-state.db', 'runtime.db']) assert.ok(existsSync(join(ctx.userData, 'profiles/default', file)));
+    assert.deepEqual(await dialogs(app).calls(), []);
+  }
   return app;
 }
 async function pick(app, cwd, confirm = '确认', label = '选择或新建本地文件夹') {
@@ -116,6 +124,12 @@ spec('16-room-setup', 'R3 fresh Profile, local login, live model, empty folder, 
   await shot(page, 'unavailable');
   await resize(app, 540, 520);
   assert.ok(await setup(page).evaluate((el) => el.scrollWidth <= el.clientWidth && el.offsetHeight <= innerHeight));
+  for (const name of [restoreLabel, '下一步']) {
+    assert.ok(await button(page, name).evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.x >= 0 && r.right <= innerWidth && r.y >= 0 && r.bottom <= innerHeight;
+    }));
+  }
   await shot(page, 'narrow');
   await resize(app, 1440, 960);
   await button(page, 'Codex 安装与设置').click();
@@ -134,6 +148,10 @@ spec('16-room-setup', 'R3 fresh Profile, local login, live model, empty folder, 
   await button(page, 'Codex 复检').click();
   await codex.getByText('已登录', { exact: true }).waitFor();
   await page.locator('.ro-model input').fill('r3-local');
+  await native.nextOpenDialog({ filePaths: [], canceled: true });
+  await button(page, restoreLabel).click();
+  await waitFor('cancel keeps engine and model', () => button(page, restoreLabel).isEnabled());
+  assert.equal(await page.locator('.ro-model input').inputValue(), 'r3-local');
   await shot(page, 'configured');
   await next(page);
   await demo(page).waitFor();
@@ -345,6 +363,10 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   await setup(page).getByText(/请直接选择仓库根目录/).waitFor();
   await pick(app, mixed);
   await button(page, 'dist/index.html').waitFor();
+  await dialogs(app).nextOpenDialog({ filePaths: [bad] });
+  await button(page, restoreLabel).click();
+  await setup(page).getByRole('alert').filter({ hasText: /manifest.json/ }).waitFor();
+  await status(page, 'pending');
   assert.equal(await setup(page).locator('.ro-products button').count(), 2);
   await button(page, '重新选择').click();
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
@@ -475,3 +497,105 @@ spec('16-room-daily', 'R4 empty state and project sidebar use the R3 directory c
   await quitApp(app);
   await leakCheck(ctx);
 });
+
+
+spec('16-room-blocked', 'R5: a residual Profile blocks before any main window and stays intact', async (t, ctx) => {
+  const dir = join(ctx.userData, 'profiles/default');
+  mkdirSync(join(dir, 'memory'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'memory/keep'), 'existing');
+  const app = await launchApp(ctx, { roomShell: true, expectBlocked: true });
+  assert.equal(app.blocker.method, 'showMessageBox');
+  const { type, buttons, message } = app.blocker.options;
+  assert.equal(type, 'error');
+  assert.match(message, /无法识别工作区/);
+  assert.ok(buttons.includes('从备份恢复…') && buttons.includes('导出诊断与数据库副本…') && buttons.includes('退出'));
+  assert.deepEqual(readdirSync(dir), ['memory']);
+  await quitApp(app, () => app.electronApp.evaluate((_electron, response) => globalThis.__ahaResolveStartup({ response }), buttons.indexOf('退出')));
+  assert.deepEqual(readdirSync(dir), ['memory']);
+  assert.equal(readFileSync(join(dir, 'memory/keep'), 'utf8'), 'existing');
+  await leakCheck(ctx);
+});
+
+for (const storage of [false, true]) {
+  const source = storage ? 'storage' : 'guide';
+  spec('16-room-restore-' + source, `R5: ${source} external restore, cancellation, drained quit, automatic relaunch and rollback`, async (t, ctx) => {
+    ctx.env.AHA_E2E_FIXTURE_ONLY = '1';
+    ctx.env.AHA_E2E_RESTORE = '1';
+    const origin = join(ctx.root, 'external-source');
+    const external = await openProfile(origin);
+    const identity = external.profileId;
+    const title = 'R5 external ' + source;
+    let gen;
+    try {
+      await external.orchestration.createTask({ workstreamId: 'ws_default', title, at: 1 });
+      gen = await createProfileBackup(external, { profileRoot: origin, backupsRoot: join(ctx.root, 'exports') });
+    } finally { await external.close(); }
+    assert.ok(gen.manifest.complete);
+    if (storage) {
+      gen.manifest.complete = false;
+      gen.manifest.checks.references = 'incomplete';
+      gen.manifest.missing = [{ kind: 'attachment', path: 'attachments/missing.png', reason: 'missing on disk' }];
+      writeFileSync(join(gen.dir, 'manifest.json'), JSON.stringify(gen.manifest));
+    }
+    const app = await launch(ctx);
+    const { page } = app;
+    const native = dialogs(app);
+    const json = name => JSON.parse(readFileSync(join(ctx.root, name), 'utf8'));
+    const profiles = join(ctx.userData, 'profiles');
+    const live = join(profiles, 'default');
+    const original = json('userData/profiles/default/profile.json').profileId;
+    assert.notEqual(original, identity);
+    if (storage) {
+      await skip(page);
+      await status(page, 'skipped');
+      await button(page, '全局搜索').click();
+      await button(page, '存储').click();
+      await page.getByText('还没有备份。', { exact: true }).waitFor();
+    }
+    const restore = button(page, restoreLabel);
+    await restore.waitFor();
+    await shot(page, 'restore-' + source);
+    const choose = async accept => {
+      await native.nextOpenDialog({ filePaths: [gen.dir] });
+      await native.nextMessageBox({ match: '恢复到', button: storage || accept ? '恢复并重启' : '取消' });
+      if (storage) await native.nextMessageBox({ match: 'attachments/missing.png', button: accept ? '仍然恢复' : '取消' });
+      await restore.click();
+    };
+    await choose(false);
+    await waitFor('decline stays on the same page', async () =>
+      (await native.calls()).length === (storage ? 3 : 2) && await restore.isEnabled());
+    await native.assertClean();
+    await status(page, storage ? 'skipped' : 'pending');
+    assert.equal(existsSync(join(profiles, 'restore-pending.json')), false);
+    assert.deepEqual(readdirSync(profiles), ['default']);
+    await quitApp(app, () => choose(true));
+    const scheduled = json('scheduled.json');
+    assert.equal(scheduled.live, original);
+    assert.equal(scheduled.pending.generation, gen.id);
+    assert.deepEqual(scheduled.queue, []);
+    assert.ok(scheduled.calls.every(call => !call.unexpected));
+    assert.ok(scheduled.calls.filter(c => c.kind === 'messageBox').every(c => c.defaultId === c.cancelId && c.buttons[c.cancelId] === '取消'));
+    assert.equal(scheduled.calls.at(-1).buttons[0], storage ? '仍然恢复' : '恢复并重启');
+    const result = await waitFor('actual Electron relaunch, main window and quit', () => json('restarted.json'));
+    assert.deepEqual(result, { initial: { ok: true, autoShow: false, status: null }, guide: false, dialogs: [] });
+    await leakCheck(ctx);
+    assert.equal(existsSync(join(profiles, 'restore-pending.json')), false);
+    const copies = () => readdirSync(profiles).filter(name => name.startsWith('default.before-restore-'));
+    assert.equal(copies().length, 1);
+    const old = await openProfile(join(profiles, copies()[0]), undefined, { allowCreate: false });
+    try {
+      assert.equal(old.profileId, original);
+      assert.equal((await old.appState.readSettings()).document.onboarding.status, storage ? 'skipped' : 'pending');
+    } finally { await old.close(); }
+    const current = await openProfile(live, undefined, { allowCreate: false });
+    try {
+      assert.equal(current.profileId, identity);
+      assert.deepEqual((await current.orchestration.listTasks({ workstreamId: 'ws_default' })).tasks.map(task => task.title), [title]);
+    } finally { await current.close(); }
+    const again = await launch(ctx, false);
+    await status(again.page, null);
+    await quitApp(again);
+    assert.equal(copies().length, 1);
+    await leakCheck(ctx);
+  });
+}

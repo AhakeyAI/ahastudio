@@ -123,6 +123,7 @@ function backupDeps(calls) {
     isPersonSender: isPerson,
     create: async () => { calls.push('create'); return { id: 'g', createdAt: 1, complete: true, assets: 0, missing: [] }; },
     list: async () => { calls.push('list'); return []; },
+    restoreExternal: async () => { calls.push('external'); return { scheduled: false }; },
     restore: async (id) => { calls.push(`restore:${id}`); return { scheduled: false }; },
     reviews: async () => { throw new Error('reviews failed'); },
     resolveReview: async (id, note) => { calls.push(['resolve', id, note]); },
@@ -134,6 +135,14 @@ test('Profile backup IPC: person top frame only, strict ids, bounded notes, unch
   const unregister = registerProfileBackupIpc(backupDeps(calls));
   const call = (channel, event, ...args) => handlers.get(channel)(event, ...args);
   const id = '123e4567-e89b-12d3-a456-426614174000';
+  const external = 'profile-backup:restore-external';
+  for (const event of [stranger, nestedFrame, { sender: person.sender }, { ...person, senderFrame: null },
+    { sender: { id: 1 }, senderFrame: top }, { sender: { id: 1 } }]) {
+    assert.deepEqual(await call(external, event), { ok: false, error: 'permission_denied' });
+  }
+  for (const value of ['/backup', { allowIncomplete: true }, true, null, undefined]) {
+    assert.deepEqual(await call(external, person, value), { ok: false, error: 'invalid_argument' });
+  }
   assert.deepEqual(await call('profile-backup:list', stranger), { ok: false, error: 'permission_denied' });
   assert.deepEqual(await call('profile-backup:create', nestedFrame), { ok: false, error: 'permission_denied' });
   assert.deepEqual(await call('profile-backup:restore', person, 'C:/Windows/System32'), { ok: false, error: 'invalid_argument' });
@@ -149,8 +158,11 @@ test('Profile backup IPC: person top frame only, strict ids, bounded notes, unch
   assert.deepEqual(await call('delivery:reviews', person), { ok: false, error: 'reviews failed' });
   assert.equal(calls[2][2].length, 2000, 'notes are cut to 2000 characters');
   assert.equal(calls[3][2], null);
+  assert.deepEqual(await call(external, person), { ok: true, value: { scheduled: false } });
+  assert.equal(calls.at(-1), 'external');
   unregister();
   assert.equal(handlers.has('profile-backup:list'), false);
+  assert.equal(handlers.has(external), false);
 });
 
 test('diagnostics IPC: rate-limited reports, bundle export outcomes, logs folder and persistence state', async (t) => {
@@ -229,7 +241,9 @@ test('shutdown fence: writes are refused once stopping, reads keep working, acce
   });
   const accepted = handlers.get('test:slow-write')(person);
   const calls = [];
-  registerProfileBackupIpc(backupDeps(calls));
+  const restoreGate = Promise.withResolvers();
+  registerProfileBackupIpc({ ...backupDeps(calls), restoreExternal: () => restoreGate.promise });
+  const acceptedRestore = handlers.get('profile-backup:restore-external')(person);
   let cleared = 0;
   registerProfileSearchIpc({ isPersonSender: isPerson, search: { query: async () => [], status: async () => ({}) }, clearModels: async () => { cleared += 1; } });
   const guard = createIpcGuard(() => true);
@@ -241,6 +255,7 @@ test('shutdown fence: writes are refused once stopping, reads keep working, acce
   const closing = { ok: false, error: '应用正在退出' };
   assert.deepEqual(await handlers.get('test:slow-write')(person), { ok: false, reason: 'stopping', error: '应用正在退出' });
   assert.deepEqual(await handlers.get('profile-backup:create')(person), closing);
+  assert.deepEqual(await handlers.get('profile-backup:restore-external')(person), closing);
   assert.deepEqual(await handlers.get('profile-backup:restore')(person, '123e4567-e89b-12d3-a456-426614174000'), closing);
   assert.deepEqual(await handlers.get('delivery:resolve-review')(person, 'outbox:1'), closing);
   assert.deepEqual(await handlers.get('profile-search:maintain')(person, 'clear-cache'), closing);
@@ -253,6 +268,11 @@ test('shutdown fence: writes are refused once stopping, reads keep working, acce
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(drained, false, 'shutdown waits for writes accepted before the fence');
   gate.resolve();
+  await accepted;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false, 'shutdown still awaits the accepted external restore');
+  restoreGate.resolve({ scheduled: false });
+  assert.deepEqual(await acceptedRestore, { ok: true, value: { scheduled: false } });
   await stopped;
   assert.equal(finished, true);
   assert.deepEqual(await accepted, { ok: true });

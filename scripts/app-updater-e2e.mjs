@@ -298,7 +298,7 @@ async function connectRenderer(timeoutMs = 60_000) {
         const click = async (label, scope = '.app-update-panel') => {
           const { x, y } = await until(`(() => {
             const btn = [...document.querySelectorAll(${JSON.stringify(scope + ' button')})].find(b =>
-              b.offsetWidth && !b.disabled && b.textContent.trim() === ${JSON.stringify(label)});
+              b.offsetWidth && !b.disabled && (b.textContent.trim() || b.getAttribute('aria-label')) === ${JSON.stringify(label)});
             if (!btn) return null;
             btn.scrollIntoView({block:'center'});
             const r = btn.getBoundingClientRect();
@@ -474,11 +474,9 @@ try {
   assert.ok(existsSync(join(installDir, 'resources', 'app-update.yml')), 'app-update.yml missing in installed resources');
 
   // 4. First start of v0.1.0 -> create V3 Profile + seed real data (settings + task + memory).
-  const firstDialog = watchDialog('新建工作区', 0);
-  await firstDialog.ready;
   let appProc = launchApp('v1-first', feedUrl);
-  await firstDialog.done;
   let page = await connectRenderer();
+  await page.until("!!document.querySelector('.room-onboarding .ro-restore')");
   const v1Ver = await page.evaluate('window.vibeMeet.appVersion()');
   assert.equal(v1Ver, '0.1.0');
   assert.ok((await page.evaluate(`window.vibeMeet.voiceInput.set({ voicePolishBaseUrl: 'https://keep.example.test', voicePolishModel: 'v3-keep-model' })`)).ok);
@@ -489,7 +487,9 @@ try {
   assert.equal(memAdd.ok, true, JSON.stringify(memAdd));
 
   // Use real Chromium mouse input through the onboarding and settings pages.
-  await page.click('在设置中管理本机工具', '.qs');
+  await page.click('稍后再说', '.room-onboarding');
+  await page.until("!document.querySelector('.room-onboarding')");
+  await page.click('设置', '.room-shell');
   await page.click('应用更新', '.settings-nav');
   await page.until("!!document.querySelector('.app-update-panel .app-update-status-text')");
   await page.shot('01-settings');

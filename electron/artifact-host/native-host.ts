@@ -11,7 +11,7 @@ import {
   SourceGrants,
   simulators,
   simulatorFrame,
-  confirmedCrop,
+  cropSchema,
   type Source,
 } from '../artifacts/adapters/native-surface.js';
 import type { ArtifactViewHost } from './artifact-view-host.js';
@@ -92,7 +92,7 @@ export class NativeHost {
     if (!view) return false;
     const p = this.host.evidenceService.getActivePacket(id);
     if (op === 'highlight' && p && token === p.token && p.selection.type === 'image-rect') {
-      view.send({ highlight: p.screenshot?.dataUrl, note: '已确认的历史选区 · 点击图片返回' });
+      view.send({ highlight: p.screenshot?.dataUrl, note: '历史选区 · 点击图片返回' });
       return true;
     }
     if (['mode', 'cancel', 'clear'].includes(op)) view.send({ mode: op === 'mode' ? value : 'operate' });
@@ -358,7 +358,7 @@ export class NativeHost {
         await windows?.verify();
         assertCurrent();
       };
-      const { width, height, rect, png } = confirmedCrop.parse(input);
+      const { width, height, rect, png } = cropSchema.parse(input);
       if (!owns() || displaySize!==width+'x'+height) throw Error();
       const bytes = Buffer.from(png.split(',')[1], 'base64');
       if (
@@ -382,7 +382,7 @@ export class NativeHost {
       )
         throw Error();
       await validateSource();
-      const snapshotId = (await host.workspaceBinding.captureCheckpoint(d.workspaceRoot, '确认画面选区'))
+      const snapshotId = (await host.workspaceBinding.captureCheckpoint(d.workspaceRoot, '保存画面选区'))
         .snapshot.snapshotId;
       await validateSource();
       const normalized = image.toPNG();
@@ -395,7 +395,7 @@ export class NativeHost {
         token: randomUUID(),
         snapshotId,
         artifact: { artifactId: d.artifactId, title: d.title, entry: d.entry, kind: d.kind },
-        label: d.title + ' · 已确认区域',
+        label: d.title + ' · 画面选区',
         selection: {
           type: 'image-rect',
           file: d.entry,
@@ -404,7 +404,6 @@ export class NativeHost {
           naturalHeight: height,
         },
         excerpts: [],
-        privacy: { verified: true, redacted: false },
         screenshot: {
           mime: 'image/png',
           dataUrl: 'data:image/png;base64,' + normalized.toString('base64'),
@@ -414,8 +413,8 @@ export class NativeHost {
       };
       assertCurrent();
       row.mode = 'operate';
-      host.documents.publish(id, row, packet, '已保存确认区域');
-      send({ note: '已保存确认区域' });
+      host.documents.publish(id, row, packet, '已保存选区');
+      send({ note: '已保存选区' });
     };
     wc.ipc.on('capture:action', (event, op, value, shownGeneration) => {
       if (event.senderFrame !== wc.mainFrame) return;

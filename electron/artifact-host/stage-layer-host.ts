@@ -95,7 +95,7 @@ export class StageLayerHost {
     if (!rect) return null;
     const bounds = this.clip(rect);
     if (!spec.capture) return bounds;
-    // Reserve the capture controls and privacy confirmation even when dragging the dock.
+    // Reserve the capture controls even when dragging the dock.
     const top = bounds.width < 700 ? 156 : 112;
     return {...bounds, y:bounds.y+top, height:Math.max(0,bounds.height-top-96)};
   }

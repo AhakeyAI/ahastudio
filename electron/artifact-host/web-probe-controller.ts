@@ -243,7 +243,6 @@ export class WebProbeController {
         height: bytes.readUInt32BE(20),
       },
       excerpts: [],
-      privacy: { verified: false, redacted: false },
     };
     if (epoch !== this.epoch) return false;
     if (!(await this.call('highlight', { id: 'selection' }))) throw new ProbeError(captureMessage);

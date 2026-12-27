@@ -1,6 +1,8 @@
 // Test-only Electron entry. Keep first-start and tool discovery real, with only
-// the isolated home, scripted workspace choice and test programs available.
+// the isolated home and test programs available.
 import { app, dialog } from 'electron';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { basename, dirname, join } from 'node:path';
 import { localTools } from '../../../dist-electron/local-tools/service.js';
 
@@ -15,12 +17,37 @@ app.setPath('appData', process.env.HOME);
 app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1');
 localTools.systemLocations = false;
 localTools.npmProbe = 'done';
-if (process.env.AHA_E2E_CREATE_PROFILE === '1') {
-  dialog.showMessageBox = async ({ buttons }) => {
-    if (globalThis.__ahaE2eCreatedProfile || buttons?.[0] !== '新建工作区')
-      throw Error('Unexpected dialog before the main window');
-    globalThis.__ahaE2eCreatedProfile = true;
-    return { response: 0 };
+// Capture dialogs before Playwright can connect. Never answer a recovery prompt automatically.
+globalThis.__ahaStartupDialogs = [];
+for (const method of ['showMessageBox', 'showOpenDialog', 'showErrorBox']) {
+  dialog[method] = (...args) => {
+    globalThis.__ahaStartupDialogs.push({ method, options: args.at(-1) });
+    return new Promise(resolve => { globalThis.__ahaResolveStartup = resolve; });
+  };
+}
+
+// Exercise Electron's real relaunch without inheriting the Playwright inspector and debug ports.
+if (app.commandLine.hasSwitch('aha-test-restored')) {
+  const report = join(root, 'restarted.json');
+  app.once('browser-window-created', (_, win) => {
+    win.webContents.once('did-finish-load', async () => {
+      const result = await win.webContents.executeJavaScript(`(async () => {
+        while (!document.querySelector('.room-shell')) await new Promise(resolve => setTimeout(resolve, 50));
+        const initial = await window.vibeMeet.onboarding.get();
+        return { initial, guide: !!document.querySelector('.room-onboarding') };
+      })()`);
+      app.once('will-quit', () => writeFileSync(report, JSON.stringify({ ...result, dialogs: globalThis.__ahaStartupDialogs })));
+      app.quit();
+    });
+  });
+} else if (process.env.AHA_E2E_RESTORE === '1') {
+  const relaunch = app.relaunch.bind(app);
+  app.relaunch = () => {
+    const profiles = join(userData, 'profiles');
+    const json = name => JSON.parse(readFileSync(join(profiles, name), 'utf8'));
+    const record = { live: json('default/profile.json').profileId, pending: json('restore-pending.json'), ...globalThis.__ahaE2eDialogs };
+    writeFileSync(join(root, 'scheduled.json'), JSON.stringify(record), { flag: 'wx' });
+    relaunch({ args: [fileURLToPath(import.meta.url), `--user-data-dir=${userData}`, '--aha-test-restored'] });
   };
 }
 // R4 exercises a policy source that the current settings schema cannot

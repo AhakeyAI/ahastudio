@@ -8,7 +8,7 @@ import { initProfile } from './support/profile.mjs';
 
 spec(
   '10-artifact-room',
-  'room roles, synthetic simulator, confirmed crop delivery and durable recall',
+  'room roles, synthetic simulator, explicit crop delivery and durable recall',
   async (t, ctx) => {
     if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
     const cwd = join(ctx.root, 'empty-demo');
@@ -53,7 +53,7 @@ if (!process.argv.includes('app-server'))`)
         )
         .replace(
           "if (prompt.includes('P0C_DISPATCH')",
-          "log('input '+prompt); if(params.input.some(x=>x.type==='localImage'&&existsSync(x.path)))log('confirmed attachment'); if (prompt.includes('P0C_DISPATCH')",
+          "log('input '+prompt); if(params.input.some(x=>x.type==='localImage'&&existsSync(x.path)))log('crop attachment'); if (prompt.includes('P0C_DISPATCH')",
         ),
     );
     symlinkSync(process.execPath, join(ctx.root, 'node'));
@@ -182,6 +182,9 @@ if (!process.argv.includes('app-server'))`)
         const g = c.getContext('2d');
         g.fillStyle = 'teal';
         g.fillRect(0, 0, 240, 320);
+      g.fillStyle = 'white';
+      g.textAlign = 'center';
+      g.fillText('验证码 密码 token', 120, 160);
         return c.toDataURL().split(',')[1];
       });
       writeFileSync(join(ctx.root, 'synthetic.png'), Buffer.from(png, 'base64'));
@@ -229,11 +232,14 @@ if (!process.argv.includes('app-server'))`)
        canvas.setPointerCapture=()=>{};
        canvas.onpointerdown({clientX:r.left+r.width/2-20,clientY:r.top+r.height/2-20});
        canvas.onpointerup({clientX:r.left+r.width/2+20,clientY:r.top+r.height/2+20});
-       document.querySelector('#safe').click();document.querySelector('#confirm').click()
+       if(document.querySelector('footer input') || document.querySelector('#confirm').disabled) throw Error('save unavailable');
+        document.querySelector('#confirm').click()
       }`);
       await page.locator('.art-selection img').waitFor();
       const packet = await page.evaluate(() => window.latest.packet);
       assert.equal(packet.artifact.kind, 'mobile-simulator');
+      assert.equal('privacy' in packet, false);
+      assert.doesNotMatch(events(), /crop attachment/);
       assert.notEqual(packet.snapshotId, 'working');
       assert.ok(packet.screenshot.width < 240);
       assert.equal(packet.sceneState.sourceKind,'android');
@@ -251,13 +257,13 @@ if (!process.argv.includes('app-server'))`)
       await waitFor('crop opened and answered', async () =>
         (await page.locator('#messages .answer').filter({ hasText: 'ROOM_REPLY' }).count()) === 4);
       assert.deepEqual(dispatch(), ['codex', null, null]);
-      assert.match(events(), /confirmed attachment/);
+      assert.match(events(), /crop attachment/);
       assert.match(events(), /ROOM_CONFIG disabled read-only/);
       assert.match(events(), /ROOM_TURN readOnly false/);
       await page.locator('#avatars .working').waitFor({ state: 'detached' });
       await send('@主助手 P0C_WRITE_direct',5);
       t.diagnostic(events().split('\n').filter(line => line.includes('ROOM_DISPATCH')).join('\n'));
-      assert.equal((events().match(/confirmed attachment/g)??[]).length,2);
+      assert.equal((events().match(/crop attachment/g)??[]).length,2);
       await capture('document.querySelector("#stop").click()');
       await page.evaluate(()=>window.vibeMeet.artifacts.closeRooms());
       await waitFor('closed before recall', () =>

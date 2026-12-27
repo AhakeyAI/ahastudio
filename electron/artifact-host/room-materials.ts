@@ -1,7 +1,6 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { sensitiveText } from '../artifacts/probe-guard.js';
 
 export type Upload = { name: string; bytes: Uint8Array };
 export type Material = { name: string; ext: string; raw?: Buffer; text?: string };
@@ -43,7 +42,6 @@ export function readMaterials(items: Upload[] = []): Material[] {
     } catch {
       throw Error('请将文本保存为 UTF-8 后重新添加');
     }
-    if (sensitiveText(text)) throw Error('文本附件可能包含敏感数据');
     return { name, ext, text };
   });
 }

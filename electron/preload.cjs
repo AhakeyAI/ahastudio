@@ -263,6 +263,7 @@ const api = {
     create: () => ipcRenderer.invoke('profile-backup:create'),
     list: () => ipcRenderer.invoke('profile-backup:list'),
     restore: (id) => ipcRenderer.invoke('profile-backup:restore', id),
+    restoreExternal: () => ipcRenderer.invoke('profile-backup:restore-external'),
     reviews: () => ipcRenderer.invoke('delivery:reviews'),
     resolveReview: (id, note) => ipcRenderer.invoke('delivery:resolve-review', id, note),
   },

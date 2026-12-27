@@ -98,7 +98,6 @@ export function TerminalArtifactView({
     <div className="art-document">
       <div>
         {live ? (frame?.alive ? '实时终端' : '终端已结束') : '历史画面 · 只读'} · 拖选行号或选择终端文字
-        {frame?.redacted ? ' · 已隐藏敏感行' : ''}
       </div>
       {error && <div role="alert">{error}</div>}
       <div className="art-scroll">

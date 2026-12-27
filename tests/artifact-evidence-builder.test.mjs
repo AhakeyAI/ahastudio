@@ -13,16 +13,19 @@ const packet = (entry, bytes, input) =>
     input,
   );
 const normRect = { x: 0, y: 0, width: 1, height: 1 };
-test('code and markdown use only frozen bytes, refuse forged content and sensitive excerpts', async () => {
+test('code, diff and markdown keep frozen excerpts and refuse forged content', async () => {
   const input = { type: 'code-range', startLine: 2, endLine: 2 };
-  for (const path of ['file.ts', 'notes.md']) {
+  for (const path of ['token.ts', '验证码.diff', '密码.md']) {
     const bytes = Buffer.from('zero\n正确');
     const result = await packet(path, bytes, input);
     assert.equal(result.excerpts[0].content, '正确');
     assert.equal(result.schemaVersion, 1);
     assert.equal(result.snapshotId, 'a'.repeat(64));
     await assert.rejects(packet(path, bytes, { ...input, content: 'fake' }));
-    await assert.rejects(packet(path, Buffer.from('x\npassword=123'), input), /敏感/);
+    const text = '验证码 密码 token=fixture';
+    const selected = await packet(path, Buffer.from('x\n' + text), input);
+    assert.equal(selected.excerpts[0].content, text);
+    assert.equal('privacy' in selected, false);
     await assert.rejects(packet(path, bytes, { ...input, endLine: 3 }));
   }
 });
@@ -40,7 +43,7 @@ test('image and document bounds use parsed dimensions and page order', async () 
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aYQAAAAASUVORK5CYII=',
     'base64',
   );
-  assert.equal((await packet('x.png', bytes, { type: 'image-rect', normRect })).privacy.verified, false);
+  assert.equal('privacy' in await packet('密码.png', bytes, { type: 'image-rect', normRect }), false);
   assert.equal((await packet('x.png', bytes, { type: 'image-rect', normRect })).selection.naturalWidth, 1);
   await assert.rejects(packet('x.png', bytes, { type: 'image-rect', normRect: { ...normRect, x: 1 } }));
   const input = { type: 'doc-page-rect', page: 1, normRect };
@@ -73,7 +76,7 @@ test('worker job reads and selects frozen bytes, refuses cancelled jobs', async 
   await assert.rejects(documentJob(args, controller.signal), { name: 'AbortError' });
 });
 
-test('converted page evidence has geometry only and cannot advertise verified pixels', async () => {
+test('converted page evidence has geometry only and contains no screenshot', async () => {
   const pdf = await PDFDocument.create();
   pdf.addPage();
   const d = {
@@ -88,6 +91,6 @@ test('converted page evidence has geometry only and cannot advertise verified pi
     Buffer.from(await pdf.save()),
   );
   assert.deepEqual(value.excerpts, []);
-  assert.equal(value.privacy.verified, false);
+  assert.equal('privacy' in value, false);
   assert.equal(value.screenshot, undefined);
 });

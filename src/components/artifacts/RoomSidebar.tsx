@@ -1004,7 +1004,7 @@ export function RoomSidebar({
               </>
             ) : (
               <>
-                <img src={image} alt="已确认的历史选区" />
+                <img src={image} alt="历史选区" />
                 {drawer === '当前选区' && (
                   <button
                     className="link"

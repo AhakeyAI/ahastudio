@@ -558,6 +558,9 @@ spec(
       const g = c.getContext('2d');
       g.fillStyle = 'teal';
       g.fillRect(0, 0, 240, 320);
+      g.fillStyle = 'white';
+      g.textAlign = 'center';
+      g.fillText('验证码 密码 token', 120, 160);
       return c.toDataURL().split(',')[1];
     });
     writeFileSync(join(ctx.root, 'synthetic.png'), Buffer.from(png, 'base64'));
@@ -611,7 +614,7 @@ spec(
       }`);
     assert.equal(
       await capture(
-        'document.querySelector("#confirm").disabled && !document.querySelector("footer").hidden',
+        '!document.querySelector("#confirm").disabled && !document.querySelector("footer").hidden',
       ),
       true,
     );
@@ -621,13 +624,14 @@ spec(
     );
     await shot('confirm');
     await capture(`{
-        document.querySelector('#safe').click();document.querySelector('#confirm').click()
+        if(document.querySelector('footer input') || document.querySelector('#confirm').disabled) throw Error('save unavailable');
+        document.querySelector('#confirm').click()
       }`);
 
     await page.getByRole('button', { name: '裁片发给开发' }).waitFor();
     await shot('08-synthetic');
     await page.getByRole('button', { name: '裁片发给开发' }).click();
-    await waitFor('confirmed direct attachment and cleanup', () => {
+    await waitFor('explicit direct attachment and cleanup', () => {
       const data = readFileSync(join(ctx.root, 'events'), 'utf8');
       const hit = data.match(/CROP_PATH ([^\n]+)/);
       return !!hit && !existsSync(hit[1]);

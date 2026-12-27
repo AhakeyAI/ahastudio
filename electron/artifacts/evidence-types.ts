@@ -82,8 +82,4 @@ export interface ArtifactEvidencePacket {
   };
   excerpts: ArtifactEvidenceExcerpt[];
   sceneState?: Record<string, unknown>;
-  privacy: {
-    verified: boolean;
-    redacted: boolean;
-  };
 }

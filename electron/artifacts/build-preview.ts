@@ -2,7 +2,6 @@ import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workspaceIgnore } from '../snapshots/ignore-rules.js';
-import { sensitiveText } from './probe-guard.js';
 import { requestPath } from './static-snapshot-server.js';
 
 export const buildNotice = '当前构建预览（未纳入快照版本冻结）';
@@ -20,10 +19,8 @@ function segments(path: string) {
       !name ||
       /^[. ]|[. ]$|[\\/%:?#\x00-\x1f\x7f~]/.test(name) ||
       /^(?:node_modules|target|__pycache__|venv|con|aux|nul|prn|com\d|lpt\d)(?:\.|$)/i.test(name) ||
-      /credential|id_(?:rsa|dsa|ed25519|ecdsa)|(?:^|[._-])(?:env|keys?|pem|p12|pfx|jks|kdbx|keystore|auth|cookies?|sessions?|passwd|config\.local)(?:[._-]|$)/i.test(
-        name,
-      ) ||
-      sensitiveText(name)
+      /^id_(?:rsa|dsa|ed25519|ecdsa)$/i.test(name) ||
+      /\.(?:keys?|pem|p12|pfx|jks|kdbx|keystore)$/i.test(name)
     )
       deny();
   }

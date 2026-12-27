@@ -1,5 +1,4 @@
-// Profile initialization through the product's own code path (what 「新建工作区」 does), so the
-// first Electron launch never hits the blocking native first-start dialog.
+// Only for specs that need an existing Profile. First-run specs launch on untouched data.
 
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -15,7 +14,6 @@ export async function initProfile(userData) {
     profileRoot: paths.profile,
     backupsRoot: paths.backups,
     open: openProfile,
-    create: true,
   });
   assert.equal(result.kind, 'opened', `profile init must open, got ${result.kind}`);
   await result.profile.close();

@@ -88,7 +88,7 @@ export function roomError(error: unknown) {
     : '操作未完成，请重试或重新打开讨论室';
 }
 
-// A crop must keep its native pixel geometry through the confirmation step.
+// A crop must keep its native pixel geometry until saved or canceled.
 export function hideRoomAside(kind: string | undefined, side: string, selecting: boolean) {
   if (!selecting) return !side;
   return !(side === '画面' && (kind === 'native-window' || kind === 'mobile-simulator'));

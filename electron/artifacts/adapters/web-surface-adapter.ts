@@ -3,7 +3,6 @@ import type { ArtifactDescriptor, ArtifactSurfaceAdapter, PreparedArtifact } fro
 import type { ArtifactWorkspaceBinding } from '../workspace-binding.js';
 import { buildReader, buildNotice, historyNotice, outputs } from '../build-preview.js';
 import { serveStatic, serveSnapshot } from '../static-snapshot-server.js';
-import { sensitiveText } from '../probe-guard.js';
 
 export function localUrl(input: string) {
   try {
@@ -37,8 +36,9 @@ export function webDescriptor(
       throw new Error('请选择工作区内的 HTML 文件');
   } else {
     const url = localUrl(entry);
-    if (!url || sensitiveText(decodeURIComponent(url.href)))
+    if (!url)
       throw new Error('仅支持不含凭据的本机 HTTP 服务');
+    decodeURIComponent(url.href); // Reject malformed URL encoding without interpreting route text.
     entry = url.href;
     if (entry.length > 2048) throw new Error('本地服务地址过长');
   }

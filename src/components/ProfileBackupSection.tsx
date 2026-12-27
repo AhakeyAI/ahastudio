@@ -36,8 +36,8 @@ export function ProfileBackupSection() {
     if (!reply.ok) return reply.error ?? '备份失败';
     return reply.value.complete ? '备份完成' : `备份不完整：${reply.value.missing.map(m => m.path).join('、')}`;
   });
-  const restore = (id: string) => run('正在准备恢复…', async () => {
-    const reply = await api!.restore(id);
+  const restore = (id?: string) => run('正在准备恢复…', async () => {
+    const reply = id === undefined ? await api!.restoreExternal() : await api!.restore(id);
     if (!reply.ok) return reply.error ?? '恢复失败';
     return reply.value.scheduled ? '即将重启并切换到所选备份' : '';
   });
@@ -53,6 +53,7 @@ export function ProfileBackupSection() {
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void create()}>立即备份</Button>
       </header>
       <p>{SCOPE}恢复会在重启后生效，当前工作区目录会原样保留。</p>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void restore()}>已有旧数据？从外部备份恢复…</Button>
       <div role="status">{notice}</div>
       {backups && !backups.length && <p>还没有备份。</p>}
       {!!backups?.length && <ul>

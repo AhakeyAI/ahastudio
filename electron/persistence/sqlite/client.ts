@@ -105,6 +105,9 @@ export const REQUEST_TIMEOUTS = {
 } as const;
 
 export interface OpenProfileOptions {
+  /** Startup forbids fresh initialization if preflight saw an existing or restored Profile. */
+  allowCreate?: boolean;
+  expectedSnapshot?: { app: string; runtime: string; profile: string };
   /** Per-request timeouts (ms); tests shorten them. `close` keeps its own deadline. */
   timeouts?: Partial<Record<keyof typeof REQUEST_TIMEOUTS, number>>;
   /** Test seam: a worker speaking the same protocol. */
@@ -117,7 +120,7 @@ function requestTimeout(cmd: Command, timeouts: Record<keyof typeof REQUEST_TIME
   switch (cmd.type) {
     case 'close': return null;
     case 'open': return timeouts.open;
-    case 'snapshot': case 'snapshotReferences': return timeouts.long;
+    case 'snapshot': case 'snapshotReferences': case 'restoreReferences': return timeouts.long;
     case 'application': case 'runtime': case 'orchestration':
       return LONG_METHODS.test(String(cmd.call.method)) ? timeouts.long : timeouts.default;
     default: return timeouts.default;
@@ -221,7 +224,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
     return closing;
   }
   try {
-    const info = await send<Awaited<ReturnType<Profile['open']>>>({ type: 'open', directory, restoreFrom });
+    const info = await send<Awaited<ReturnType<Profile['open']>>>({ type: 'open', directory, restoreFrom, allowCreate: options.allowCreate, expectedSnapshot: options.expectedSnapshot });
     const operation = <K extends keyof AppState>(method: K) => (...args: Parameters<AppState[K]>) =>
       send<Awaited<ReturnType<AppState[K]>>>({ type: 'application', call: { method, args } as AppCall });
     const appState: AppState = {
@@ -311,6 +314,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       },
       probe: () => send<ReturnType<Profile['probe']>>({ type: 'probe' }),
       snapshot: (destination: string) => send<void>({ type: 'snapshot', destination }),
+      restoreReferences: () => send<ReturnType<Profile['restoreReferences']>>({ type: 'restoreReferences' }),
       snapshotReferences: (source: string) => send<ReturnType<Profile['snapshotReferences']>>({ type: 'snapshotReferences', source }),
     };
   } catch (err) {

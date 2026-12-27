@@ -1202,6 +1202,34 @@ test('code highlight LRU cache, large CodeBlock windowing, and volume-based turn
   assert.equal(helpers.shouldVirtualizeTurns(sixteenLightTurns), true, '16 turns triggers virtualization');
 });
 
+test('B-1: room Markdown keeps a standalone upstream placeholder and the following paragraph', () => {
+  const text = '<redacted>\n验证码模块仍有两项未完成\n请检查密码输入框';
+  assert.equal(ui.renderRoom(text),
+    '<div class="answer"><p>&lt;redacted&gt;\n验证码模块仍有两项未完成\n请检查密码输入框</p></div>');
+  const html = ui.renderRoom('<redacted>\n中文**“按钮文案”**中文\n- 复查\n- ~~完成~~');
+  assert.match(html, /&lt;redacted&gt;\n中文<strong>“按钮文案”<\/strong>中文/);
+  assert.match(html, /<li>复查<\/li>\s*<li><del>完成<\/del><\/li>/);
+});
+
+test('B-1: inline placeholders stay literal and inline and fenced code are escaped exactly once', () => {
+  assert.equal(ui.renderRoom('前<redacted>后，token=<redacted>。'),
+    '<div class="answer"><p>前&lt;redacted&gt;后，token=&lt;redacted&gt;。</p></div>');
+  const code = ui.renderRoom('`<redacted>`\n\n```txt\n<redacted>\n**原样**\n```');
+  assert.match(code, /<p><code>&lt;redacted&gt;<\/code><\/p>/);
+  assert.match(code, /<pre><code class="language-txt">&lt;redacted&gt;\n\*\*原样\*\*\n<\/code><\/pre>/);
+});
+
+test('B-1: room Markdown still drops real HTML and leaves links and images inert', () => {
+  const html = ui.renderRoom([
+    '<script>alert(1)</script>', '<div>隐藏块</div>', '<img src="bad" onerror="alert(2)">',
+    '正文<img src="bad" onerror="alert(3)"><redacted data-x="1">结束',
+    '[外链](https://example.invalid) ![图片](https://example.invalid/img) <https://example.invalid>',
+  ].join('\n\n'));
+  assert.match(html, /正文结束/);
+  assert.match(html, /<span>外链<\/span> <span>图片<\/span> <span>https:\/\/example\.invalid<\/span>/);
+  assert.doesNotMatch(html, /<(?:script|img|a|redacted)\b|<div>|隐藏块|alert\(|onerror|data-x|href=|src=/i);
+});
+
 test('R4 Chinese punctuation emphasis preserves escapes, code, line mapping and inert room content', () => {
   const masks = 'SECRET_KEY=*** redis://:***@example.invalid:6379/0 TOKEN=*** 结束';
   assert.ok(ui.renderRoom(masks).includes(masks));

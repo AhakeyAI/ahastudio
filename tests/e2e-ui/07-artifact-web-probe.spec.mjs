@@ -15,7 +15,7 @@ spec(
     mkdirSync(cwd);
     writeFileSync(
       join(cwd, 'index.html'),
-      '<!doctype html><meta charset="utf-8"><button style="margin:12px;width:110px;height:45px">Buy now</button><input style="position:absolute;top:118px;left:10px" type=password value="HIDDEN_VALUE"><input type=hidden value="NEVER_SEND">',
+      '<!doctype html><meta charset="utf-8"><button style="margin:12px;width:110px;height:45px">验证码 token</button><input style="position:absolute;top:118px;left:10px" type=password value="HIDDEN_VALUE"><input type=hidden value="NEVER_SEND">',
     );
     const dist = join(cwd, 'dist');
     mkdirSync(dist);
@@ -24,7 +24,8 @@ spec(
       '<button style="margin:12px;width:110px;height:45px">Loading</button><script>document.title="inline";for(const run of [()=>eval("1"),()=>new Function("return 1")]){try{run();document.title+=" unsafe"}catch{document.title+=" blocked"}};window.checked=0;for(const src of ["data:text/javascript,document.title%2B%3D1",URL.createObjectURL(new Blob(["document.title+=2"],{type:"text/javascript"}))]){const s=document.createElement("script");s.onerror=()=>window.checked++;s.src=src;document.head.append(s)}</script><script src="/app.js"></script>',
     );
     writeFileSync(join(dist, 'app.js'), "document.querySelector('button').textContent='Built'");
-    writeFileSync(join(dist, 'credentials.json'), '{}');
+    writeFileSync(join(dist, 'tokens.css'), 'button { color: teal }');
+    writeFileSync(join(dist, 'server.key'), 'fixture');
     const cli = join(ctx.root, 'fixture.mjs');
     writeFileSync(
       cli,
@@ -138,7 +139,7 @@ spec(
       const captured = async () => {
         await waitFor('new user crop', () => page.evaluate(() => !!window.latest.packet));
         const crop = await page.evaluate(() => window.latest.packet);
-        assert.equal(crop.privacy.verified, false);
+        assert.equal('privacy' in crop, false);
         assert.match(crop.screenshot.dataUrl, /^data:image\/png;base64,/);
         assert.doesNotMatch(JSON.stringify(crop), /HIDDEN_VALUE|NEVER_SEND/);
         assert.ok(await inject('!!document.querySelector("html > div")'));
@@ -161,10 +162,10 @@ spec(
       await page.locator('.art-selection img').waitFor();
       const p = await page.evaluate(() => window.latest.packet);
       assert.equal(p.schemaVersion, 1);
-      assert.equal(p.privacy.verified, false);
+      assert.equal('privacy' in p, false);
       assert.equal(p.sceneState.pagePath, p.artifact.entry);
       assert.deepEqual(p.excerpts, []);
-      assert.equal(p.selection.anchor, 'BUTTON:Buy now');
+      assert.equal(p.selection.anchor, 'BUTTON:验证码 token');
       assert.match(p.snapshotId, /^[a-f0-9]{64}$/);
       assert.match(p.screenshot.dataUrl, /^data:image\/png;base64,/);
       assert.ok(p.screenshot.width <= 800 && p.screenshot.height <= 600);
@@ -181,9 +182,14 @@ spec(
       await page.getByRole('button', { name: '发送到对话', exact: true }).click();
       await waitFor(
         'desktop session received evidence',
-        () => events().includes('BUTTON:Buy now') && events().includes(p.snapshotId),
+        () => events().includes('BUTTON:验证码 token') && events().includes(p.snapshotId),
       );
       const id = await page.locator('.art-stage').getAttribute('data-instance');
+      const badge = badgeName => page.evaluate(({ instanceId, token, badgeName }) =>
+        window.vibeMeet.artifactView.command({ instanceId, token, op: 'highlight', value: { agent: true, badgeName } }),
+        { instanceId: id, token: p.token, badgeName });
+      assert.equal((await badge('验证码 token')).ok, true);
+      assert.equal((await badge('x'.repeat(65))).ok, false);
       await first.electronApp.evaluate(
         ({ webContents }, url) =>
           webContents
@@ -225,19 +231,19 @@ spec(
               .executeJavaScript('document.body.innerText'),
           history.url,
         ),
-        'Buy now',
+        '验证码 token',
       );
       await page.getByRole('button', { name: '关闭产物', exact: true }).click();
       await waitFor('view disposed', async () => !(await nativeState()));
       await assert.rejects(fetch(history.url));
       const service = createServer((_req, res) => {
         res.setHeader('Content-Type', 'text/html');
-        res.end('<button>Local service</button>');
+        res.end('<meta charset="utf-8"><button>密码 token</button>');
       });
       service.listen(0, '127.0.0.1');
       await once(service, 'listening');
       try {
-        const url = 'http://127.0.0.1:' + service.address().port + '/';
+        const url = 'http://127.0.0.1:' + service.address().port + '/' + encodeURIComponent('验证码') + '?token=fixture';
         const detected = await page.evaluate(
           ({ cwd, url }) => window.vibeMeet.artifacts.detect({ cwd, localUrls: [url] }),
           { cwd, url },
@@ -258,7 +264,7 @@ spec(
                 .executeJavaScript("document.body.innerText + ':' + typeof vibeMeet + ':' + typeof ahaFocus"),
             url,
           ),
-          'Local service:undefined:undefined',
+          '密码 token:undefined:undefined',
         );
         current = await nativeState();
         await drag(3, 60);
@@ -266,8 +272,13 @@ spec(
         const local = await page.evaluate(() => window.latest.packet);
         assert.equal(local.artifact.kind, 'web-local-server');
         assert.equal(local.selection.type, 'dom-area');
-        assert.equal(local.privacy.verified, false);
+        assert.equal(local.selection.anchor, 'BUTTON:密码 token');
+        assert.equal('privacy' in local, false);
         assert.match(local.screenshot.dataUrl, /^data:image\/png;base64,/);
+        await page.getByRole('button', { name: '发送到对话', exact: true }).click();
+        await waitFor('local selection delivered', () => events().includes(local.selection.anchor));
+        await page.getByRole('button', { name: '清除选区' }).click();
+        await page.locator('.art-selection').waitFor({ state: 'hidden' });
         await page.getByRole('button', { name: '关闭产物', exact: true }).click();
         await waitFor('local view disposed', async () => !(await nativeState()));
       } finally {
@@ -286,7 +297,8 @@ spec(
       assert.equal(await inject('document.body.innerText'), 'Built');
       await waitFor('CSP refused data and blob scripts',async()=>await inject('window.checked')===2);
       assert.equal(await inject('document.title'),'inline blocked blocked');
-      assert.equal(await inject("fetch('/credentials.json').then(r=>r.status)"), 404);
+      assert.equal(await inject("fetch('/tokens.css').then(r=>r.text())"), 'button { color: teal }');
+      assert.equal(await inject("fetch('/server.key').then(r=>r.status)"), 404);
       await drag(5, 85);
       await page.locator('.art-selection img').waitFor();
       const live = await page.evaluate(() => window.latest.packet);
@@ -321,7 +333,7 @@ spec(
       await page.getByRole('button', { name: '关闭产物', exact: true }).click();
       await waitFor('build disposed', async () => !(await nativeState()));
       assert.deepEqual(readdirSync(cwd), ['dist', 'index.html']);
-      assert.deepEqual(readdirSync(dist), ['app.js', 'credentials.json', 'preview.html']);
+      assert.deepEqual(readdirSync(dist), ['app.js', 'preview.html', 'server.key', 'tokens.css']);
       t.diagnostic(
         JSON.stringify({
           anchor: p.selection.anchor,

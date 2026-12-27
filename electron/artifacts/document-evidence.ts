@@ -4,7 +4,6 @@ import { z } from 'zod';
 import { parseDocx } from './office/docx-parser.js';
 import { parsePptx } from './office/pptx-parser.js';
 import { parseXlsx, columnName, cellPoint } from './office/xlsx-parser.js';
-import { sensitiveText, privacyMessage } from './probe-guard.js';
 import type { ArtifactDescriptor } from './surface-types.js';
 import type { ArtifactEvidencePacket, ArtifactSelectionGeometry } from './evidence-types.js';
 const unit = z.number().min(0).max(1);
@@ -131,7 +130,6 @@ export async function buildDocumentPacket(
       ('paragraphs' in doc && !s.converted ? '' : ' 页');
     selection = { type: s.type, page: s.page, file, normRect: s.normRect, totalPages };
   } else throw invalid();
-  if (sensitiveText(label + '\n' + content)) throw Error(privacyMessage);
   const { artifactId, kind, title, entry, snapshotId } = d;
   return {
     schemaVersion: 1,
@@ -150,7 +148,6 @@ export async function buildDocumentPacket(
         : s.type === 'sheet-cells'
           ? { sheet: s.sheet }
           : undefined,
-    privacy: { verified: !!content, redacted: false },
     excerpts: content
       ? [
           {

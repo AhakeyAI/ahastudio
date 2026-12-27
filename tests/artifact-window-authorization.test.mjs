@@ -99,10 +99,19 @@ for (const scenario of [
     });
     const mock = (globalThis.fixture = { status: 'granted', packets: [] });
     const { NativeHost } = await fakeDesktop('darwin');
+    const published = [];
+    const row = { descriptor: { workspaceRoot: root, kind: 'native-window', title: '验证码 token' }, mode: 'area', sequence: 1 };
     let view, hide;
     const host = new NativeHost({
-      workspaceBinding: { inspect: async () => ({ rootPath: root }) },
-      documents: { rows: new Map([['id', { descriptor: { workspaceRoot: root } }]]) },
+      workspaceBinding: {
+        inspect: async () => ({ rootPath: root }),
+        captureCheckpoint: async () => ({ snapshot: { snapshotId: 'desktop-version' } }),
+      },
+      documents: {
+        rows: new Map([['id', row]]),
+        publish: (_id, _row, packet) => published.push(packet),
+        command: () => {},
+      },
       layers: {
         mount: (_, v, h) => {
           view = v;
@@ -156,10 +165,25 @@ for (const scenario of [
     try {
       await picker.authorize();
       frames++;
-      picker.send(
-        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-      );
+      picker.send('data:image/png;base64,' + png(240, 320).toString('base64'));
     } catch {}
+    if (scenario === 'authorized') {
+      const emit = (op, value) => wc.ipc.emit('capture:action', { senderFrame: wc.mainFrame }, op, value);
+      emit('hold', true);
+      assert.equal(published.length, 0);
+      const crop = {
+        width: 240, height: 320, rect: { x: 0, y: 0, width: 0.5, height: 0.5 },
+        png: 'data:image/png;base64,' + png(120, 160).toString('base64'),
+      };
+      emit('confirm', crop);
+      emit('confirm', crop);
+      for (let i = 0; i < 80 && !published.length; i++) await delay(5);
+      assert.equal(published.length, 1);
+      assert.equal(published[0].artifact.kind, 'native-window');
+      assert.equal(published[0].snapshotId, 'desktop-version');
+      assert.equal('privacy' in published[0], false);
+      assert.equal(published[0].screenshot.dataUrl, crop.png);
+    }
     if (scenario === 'revoked-while-frozen') {
       wc.ipc.emit('capture:action', { senderFrame: wc.mainFrame }, 'hold', true);
       mock.status = 'denied';
@@ -305,7 +329,7 @@ for (const mode of ['timeout', 'cancel', 'title', 'disconnect', 'signal', 'frame
     if (['cancel', 'title', 'disconnect', 'signal'].includes(mode))
       child.emit('close', { cancel: 2, title: 11, disconnect: 4 }[mode] ?? null);
     else {
-      child.stdout.write('selected:VGVzdA==\n');
+      child.stdout.write('selected:' + Buffer.from('密码 验证码 token').toString('base64') + '\n');
       await new Promise((r) => setImmediate(r));
       if (mode === 'abort') c.abort();
       if (mode === 'frame') child.stdout.write('iVBORw0KGgo=\n');
@@ -508,7 +532,6 @@ for (const scenario of [
     else if (scenario === 'offline') mock.online = false;
     else
       op('confirm', {
-        confirmed: true,
         width:fresh?320:240, height:fresh?240:320,
         rect:{x:0,y:0,width:fresh?120/320:0.5,height:fresh?160/240:0.5},
         png: 'data:image/png;base64,' + png(120, 160).toString('base64'),

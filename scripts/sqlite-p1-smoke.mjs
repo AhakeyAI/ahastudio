@@ -22,15 +22,16 @@ try {
     import { app, dialog } from 'electron';
     import { Worker } from 'node:worker_threads';
     import assert from 'node:assert/strict';
+    app.setPath('home', process.env.HOME);
+    app.setPath('appData', process.env.HOME);
     app.setPath('userData', ${JSON.stringify(data)});
     app.setPath('sessionData', ${JSON.stringify(data)});
     app.disableHardwareAcceleration();
     dialog.showErrorBox = (title, text) => { console.error(title, text); app.exit(2); };
-    // Only the first start may ask anything: choose a new workspace.
-    dialog.showMessageBox = async options => {
-      if (options?.buttons?.[0] !== '新建工作区') { console.error('unexpected dialog', options?.message, options?.detail); app.exit(4); }
-      console.log('P1 first start');
-      return { response: 0 };
+    // A fresh or valid existing Profile needs no startup dialog.
+    dialog.showMessageBox = dialog.showOpenDialog = async options => {
+      console.error('unexpected startup dialog', options?.message, options?.detail);
+      app.exit(4);
     };
     // Observe the real worker close, not just a process exit that also frees OS locks.
     const post = Worker.prototype.postMessage;
@@ -71,20 +72,26 @@ try {
         } catch (err) { console.error(err); app.exit(1); }
       });
     });
+    const { localTools } = await import('./dist-electron/local-tools/service.js');
+    localTools.systemLocations = false;
+    localTools.npmProbe = 'done';
     await import('./dist-electron/main.js');
   `);
   const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home };
   for (const key of ['ELECTRON_RUN_AS_NODE', 'VITE_DEV_SERVER_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CLI_HOME']) delete env[key];
+  if (process.platform !== 'win32') env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+  const args = [dir, `--user-data-dir=${data}`];
+  if (process.platform === 'darwin') args.push('--use-mock-keychain');
   for (const phase of ['early', 'yes', 'drain', 'no']) {
-    const child = spawnSync(electron, [dir], { cwd: root, env: { ...env, P1_WRITE: phase }, timeout: 30000, encoding: 'utf8' });
+    const child = spawnSync(electron, args, { cwd: root, env: { ...env, P1_WRITE: phase }, timeout: 30000, killSignal: 'SIGKILL', encoding: 'utf8' });
     if (child.error) throw child.error;
     assert.equal(child.status, 0, child.stderr);
     const marker = { early: /P1 early quit/, drain: /P1 quit during accepted IPC/ }[phase] ?? /P1 IPC OK/;
     assert.match(child.stdout, marker, child.stderr);
     assert.match(child.stdout, /P1 worker closed 0/, child.stderr);
-    assert.equal(/P1 first start/.test(child.stdout), phase === 'early', 'only the first start asks');
+    assert.doesNotMatch(child.stderr, /unexpected startup dialog/);
   }
-  assert.ok(existsSync(join(data, 'profiles/default/app-state.db')));
+  for (const file of ['profile.json', 'app-state.db', 'runtime.db']) assert.ok(existsSync(join(data, 'profiles/default', file)));
   assert.equal(readFileSync(join(data, 'settings.json'), 'utf8'), '{invalid-legacy', 'a retired settings.json is never touched');
   for (const name of ['workspace-state.json', 'worktree-setup', 'project-brain', 'sqlite-preview']) assert.ok(!existsSync(join(data, name)), name);
 } finally {

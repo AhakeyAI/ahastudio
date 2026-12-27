@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
-import { writeFileDurableSync } from './durable-file-write.js';
+import { constants, createReadStream, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { z } from 'zod';
+import { publishFileDurableSync, renameDurableSync, writeFileDurableSync } from './durable-file-write.js';
+import { uuidPattern } from './sqlite/layout.js';
 import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 
 // Whole-group Profile backup (docs/sqlite-storage.md): one generation holds both standalone SQLite snapshots
@@ -34,28 +36,12 @@ export interface BackupSource {
   snapshotReferences(source: string): Promise<SnapshotReferences>;
 }
 
-export interface BackupManifest {
-  format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
-  id: string;
-  createdAt: number;
-  profileId: string;
-  /** Schema version of the build that wrote the generation; older generations are upgraded after a restore. */
-  schemaVersion: number;
-  /** False when a referenced asset could not be captured consistently; such a generation is not restorable by default. */
-  complete: boolean;
-  db: Record<typeof DB_FILES[number], string>;
-  assets: Array<{ path: string; sha256: string; size: number }>;
-  missing: Array<{ kind: 'asset' | 'shared-doc' | 'attachment' | 'pending-write'; path: string; reason: string }>;
-  checks: { quickCheck: 'ok'; foreignKeyCheck: 'ok'; references: 'ok' | 'incomplete' };
-  /** Not in any generation: Git worktrees, repositories and CLI-owned history. */
-  excludes: string[];
-}
+export type BackupManifest = z.infer<typeof backupSchema>;
 
 export interface BackupGeneration { id: string; dir: string; manifest: BackupManifest }
 
 export class BackupError extends Error {
-  constructor(readonly code: 'INVALID_BACKUP' | 'INCOMPLETE_BACKUP' | 'RESTORE_CONFLICT' | 'BUSY', message: string) { super(message); }
+  constructor(readonly code: 'INVALID_BACKUP' | 'INCOMPLETE_BACKUP' | 'RESTORE_CONFLICT' | 'BUSY' | 'INCOMPATIBLE', message: string) { super(message); }
 }
 
 /** One backup or restore preparation at a time per process; staging directories in use are never rotated away. */
@@ -118,17 +104,52 @@ function sharedDocPath(doc: { workstreamId: string; path: string }) {
   return `shared-space/${doc.workstreamId}/${doc.path}`;
 }
 
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+const backupSchema = z.strictObject({
+  format: z.literal(BACKUP_FORMAT), version: z.literal(BACKUP_VERSION),
+  id: z.uuid().lowercase(), profileId: z.uuid(), createdAt: z.int().min(0).max(8.64e15), schemaVersion: z.int().positive(),
+  complete: z.boolean(),
+  db: z.strictObject({ 'profile.json': sha256, 'app-state.db': sha256, 'runtime.db': sha256, 'snapshot.json': sha256 }),
+  assets: z.array(z.strictObject({ path: z.string(), sha256, size: z.int().nonnegative() })),
+  missing: z.array(z.strictObject({
+    kind: z.enum(['asset', 'shared-doc', 'attachment', 'pending-write']), path: z.string().min(1), reason: z.string(),
+  })),
+  checks: z.strictObject({ quickCheck: z.literal('ok'), foreignKeyCheck: z.literal('ok'), references: z.enum(['ok', 'incomplete']) }),
+  excludes: z.array(z.string()),
+});
+
 async function readManifest(dir: string): Promise<BackupManifest> {
-  let manifest: BackupManifest;
   try {
-    manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as BackupManifest;
+    const path = join(dir, 'manifest.json');
+    if (!(await lstat(dir)).isDirectory() || !(await lstat(path)).isFile()) throw new Error();
+    const manifest = backupSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+    if (manifest.complete !== (manifest.missing.length === 0) || manifest.complete !== (manifest.checks.references === 'ok')) throw new Error();
+    return manifest;
   } catch {
-    throw new BackupError('INVALID_BACKUP', 'Missing or unreadable backup manifest');
+    throw new BackupError('INVALID_BACKUP', 'Missing, invalid or unsupported backup manifest');
   }
-  if (manifest?.format !== BACKUP_FORMAT || manifest.version !== BACKUP_VERSION || typeof manifest.id !== 'string' || !Array.isArray(manifest.assets)) {
-    throw new BackupError('INVALID_BACKUP', 'Unsupported backup manifest');
+}
+
+async function statIfPresent(path: string) {
+  try { return await lstat(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
-  return manifest;
+}
+
+/** Unlike backup capture, verification must never silently skip a link, a special file or a read error. */
+async function checkedFiles(root: string, dir = root, skipBackups = false): Promise<string[]> {
+  if (!(await lstat(dir)).isDirectory()) throw new BackupError('INVALID_BACKUP', 'Expected an ordinary directory');
+  const files: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (skipBackups && entry.name === 'backups' && entry.isDirectory()) continue;
+    if (entry.isDirectory()) files.push(...await checkedFiles(root, full));
+    else if (entry.isFile()) files.push(posix(relative(root, full)));
+    else throw new BackupError('INVALID_BACKUP', 'Unexpected link or special file');
+  }
+  return files.sort();
 }
 
 async function dirSize(dir: string): Promise<number> {
@@ -301,24 +322,34 @@ export async function rotateBackups(backupsRoot: string, opts: { keep?: number; 
 /** Re-hashes every file of a generation against its manifest; refuses extras, gaps and changed bytes. */
 export async function verifyBackup(dir: string): Promise<BackupManifest> {
   const manifest = await readManifest(dir);
-  const dbFiles = (await readdir(join(dir, 'db')).catch(() => [])).sort();
-  if (dbFiles.join('\n') !== [...DB_FILES].sort().join('\n')) throw new BackupError('INVALID_BACKUP', 'Snapshot files differ from the manifest');
+  if (manifest.schemaVersion > SCHEMA_VERSION) throw new BackupError('INCOMPATIBLE', 'Unsupported backup schema');
+  const dbFiles = await checkedFiles(join(dir, 'db'));
+  if (dbFiles.length !== DB_FILES.length || !DB_FILES.every(name => dbFiles.includes(name))) {
+    throw new BackupError('INVALID_BACKUP', 'Snapshot files differ from the manifest');
+  }
   for (const name of DB_FILES) {
     if (await digest(join(dir, 'db', name)) !== manifest.db[name]) throw new BackupError('INVALID_BACKUP', `Checksum mismatch: db/${name}`);
   }
-  const listed = new Map(manifest.assets.map(a => [a.path, a]));
-  const present = await listFiles(join(dir, 'assets'));
-  if (present.length !== listed.size || present.some(p => !listed.has(p))) throw new BackupError('INVALID_BACKUP', 'Asset files differ from the manifest');
+  const assets = join(dir, 'assets');
+  const present = new Set(await statIfPresent(assets) ? await checkedFiles(assets) : []);
   for (const asset of manifest.assets) {
-    const full = inside(join(dir, 'assets'), asset.path);
-    if (!BACKUP_ASSET_ROOTS.some(root => asset.path.startsWith(`${root}/`))) throw new BackupError('INVALID_BACKUP', `Unexpected asset: ${asset.path}`);
-    if (await digest(full) !== asset.sha256) throw new BackupError('INVALID_BACKUP', `Checksum mismatch: ${asset.path}`);
+    const parts = asset.path.split('/');
+    if (!BACKUP_ASSET_ROOTS.some(root => parts[0] === root) || parts.length < 2
+      || parts.some(p => !p || p === '.' || p === '..' || /[\\:\0]/.test(p)) || !present.delete(asset.path)) {
+      throw new BackupError('INVALID_BACKUP', 'Unexpected, duplicate or missing asset');
+    }
+    const full = inside(assets, asset.path);
+    if (await digest(full) !== asset.sha256 || (await lstat(full)).size !== asset.size) {
+      throw new BackupError('INVALID_BACKUP', 'Checksum mismatch: ' + asset.path);
+    }
   }
+  if (present.size) throw new BackupError('INVALID_BACKUP', 'Unlisted asset files');
   return manifest;
 }
 
 export interface OpenForRestore {
-  (directory: string, restoreFrom: string): Promise<{ readOnly: boolean; profileId: string; close(): Promise<void> }>;
+  (directory: string, restoreFrom: string, options: { expectedSnapshot: { app: string; runtime: string; profile: string } }):
+    Promise<{ readOnly: boolean; profileId: string; close(): Promise<void>; restoreReferences(): Promise<SnapshotReferences> }>;
 }
 
 /**
@@ -330,91 +361,166 @@ export function prepareRestore(input: PrepareInput) {
   return withExclusive('restore', () => prepareOnce(input));
 }
 
-/** The isolated directory an armed restore will switch in, if any. */
-async function armedTarget(profilesRoot: string): Promise<string | null> {
-  try {
-    const marker = JSON.parse(await readFile(join(profilesRoot, PENDING_RESTORE_FILE), 'utf8')) as { target?: unknown };
-    return typeof marker.target === 'string' ? marker.target : null;
-  } catch {
-    return null;
-  }
-}
-
 interface PrepareInput {
   generationDir: string; profilesRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean;
-  /** Startup recovery only (the Profile is closed): first drop a pending restore the next start can never apply. */
-  discardStale?: boolean;
+  /** Bind consent to the exact generation verified before showing the dialog. */
+  confirmed?: BackupManifest;
 }
 
-/** The armed restore, or null when none is armed; a marker or prepared copy that cannot be applied throws. */
-async function pendingRestore(profilesRoot: string) {
-  let text: string;
+const restoreName = new RegExp(`^\\.restore-${uuidPattern}(?:-${uuidPattern})?$`);
+const pendingSchema = z.strictObject({
+  target: z.string().regex(restoreName), generation: z.uuid(), profileId: z.uuid(), at: z.int(),
+  fingerprint: sha256,
+}).refine(marker => marker.target === `.restore-${marker.generation}` || marker.target.startsWith(`.restore-${marker.generation}-`));
+
+async function preparedFingerprint(dir: string, profileId: string, switched = false) {
+  const files = await checkedFiles(dir, dir, switched);
+  if (!['profile.json', 'app-state.db', 'runtime.db'].every(name => files.includes(name))) {
+    throw new BackupError('INVALID_BACKUP', 'Prepared restore is incomplete');
+  }
+  const meta = JSON.parse(await readFile(join(dir, 'profile.json'), 'utf8'));
+  if (meta?.state !== 'ready' || meta.profileId !== profileId) throw new BackupError('INVALID_BACKUP', 'Unexpected restored Profile');
+  const hash = createHash('sha256');
+  for (const name of files) hash.update(JSON.stringify([name, await digest(join(dir, name))]));
+  return hash.digest('hex');
+}
+
+/** A missing target can mean a crash after the second rename. Prove that the live copy is the prepared one. */
+async function pendingRestore(profilesRoot: string, name = 'default') {
+  const path = join(profilesRoot, PENDING_RESTORE_FILE);
   try {
-    text = await readFile(join(profilesRoot, PENDING_RESTORE_FILE), 'utf8');
+    const file = await statIfPresent(path);
+    if (!file) return null;
+    if (!file.isFile() || !(await lstat(profilesRoot)).isDirectory()) throw new Error();
+    const marker = pendingSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+    const prepared = join(profilesRoot, marker.target);
+    const exists = !!await statIfPresent(prepared);
+    const actual = await preparedFingerprint(exists ? prepared : join(profilesRoot, name), marker.profileId, !exists);
+    if (marker.fingerprint !== actual) throw new Error();
+    return { prepared, exists, generation: marker.generation };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw new BackupError('INVALID_BACKUP', `Unreadable pending restore marker: ${(error as Error).message}`);
-  }
-  let marker: { target?: unknown; generation?: unknown };
-  try { marker = JSON.parse(text); } catch { throw new BackupError('INVALID_BACKUP', 'Corrupt pending restore marker'); }
-  if (typeof marker?.target !== 'string' || !/^\.restore-[0-9a-f-]{36}$/.test(marker.target)) {
-    throw new BackupError('INVALID_BACKUP', 'Invalid pending restore marker');
-  }
-  const prepared = join(profilesRoot, marker.target);
-  const exists = Boolean(await lstat(prepared).catch(() => null));
-  if (exists && !(await lstat(join(prepared, 'profile.json')).catch(() => null))) throw new BackupError('INVALID_BACKUP', 'Prepared restore is incomplete');
-  return { target: marker.target, generation: typeof marker.generation === 'string' ? marker.generation : null, prepared, exists };
-}
-
-/** Removes a marker that can never be applied; its prepared copy becomes an orphan that `prepareOnce` removes. */
-async function discardStaleRestore(profilesRoot: string) {
-  try {
-    await pendingRestore(profilesRoot);
-  } catch (error) {
-    if (!(error instanceof BackupError)) throw error;
-    await rm(join(profilesRoot, PENDING_RESTORE_FILE), { force: true });
+    // A temporary read failure blocks startup but does not prove the old request is stale.
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code && code !== 'ENOENT' && code !== 'ENOTDIR' && !(error instanceof BackupError)) throw error;
+    throw new BackupError('INVALID_BACKUP', 'Invalid pending restore marker or prepared copy');
   }
 }
 
-async function prepareOnce(input: PrepareInput) {
+function conflict(): never {
+  throw new BackupError('RESTORE_CONFLICT', 'A restore is already armed for the next start');
+}
+
+// Only closed-Profile recovery may replace a stale marker. Bind that decision to the same file and
+// bytes, and re-check the prepared copy in case it became usable while the replacement was built.
+function markerVersion(path: string) {
+  const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!file?.isFile()) conflict();
+  return { id: [file.dev, file.ino, file.ctimeNs].join(':'), bytes: readFileSync(path) };
+}
+
+async function requireStale(root: string, name: string) {
+  try { await pendingRestore(root, name); }
+  catch (error) {
+    if (error instanceof BackupError && error.code === 'INVALID_BACKUP') return;
+    throw error;
+  }
+  conflict();
+}
+
+export function armStartupRestore(input: PrepareInput, name: string) {
+  return withExclusive('restore', async () => {
+    const path = join(input.profilesRoot, PENDING_RESTORE_FILE);
+    const stale = await statIfPresent(path) ? markerVersion(path) : undefined;
+    if (stale) await requireStale(input.profilesRoot, name);
+    const prepared = await prepareOnce(input, !!stale);
+    if (stale) await requireStale(input.profilesRoot, name);
+    publishRestore(input.profilesRoot, prepared, Date.now(), stale);
+    if (stale) {
+      // Never sweep arbitrary siblings or follow a malformed marker outside the staging namespace.
+      let old: unknown;
+      try { old = JSON.parse(stale.bytes.toString())?.target; } catch { /* truncated marker */ }
+      if (typeof old === 'string' && restoreName.test(old) && old !== basename(prepared.target)) {
+        await rm(join(input.profilesRoot, old), { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
+      }
+    }
+    return prepared.manifest;
+  });
+}
+
+async function prepareOnce(input: PrepareInput, replacing = false) {
   const manifest = await verifyBackup(input.generationDir);
-  if (!manifest.complete && !input.allowIncomplete) throw new BackupError('INCOMPLETE_BACKUP', 'This generation is incomplete; restoring it needs explicit consent');
-  if (input.discardStale) await discardStaleRestore(input.profilesRoot);
-  const armed = await armedTarget(input.profilesRoot);
-  if (armed) throw new BackupError('RESTORE_CONFLICT', `A restore is already armed for the next start: ${armed}`);
-  // Isolated copies no marker refers to are leftovers of an interrupted preparation (never used): remove them.
-  for (const name of await readdir(input.profilesRoot).catch(() => [])) {
-    if (/^\.restore-[0-9a-f-]{36}$/.test(name)) await rm(join(input.profilesRoot, name), { recursive: true, force: true, maxRetries: 5 });
+  if (input.confirmed && JSON.stringify(input.confirmed) !== JSON.stringify(manifest)) {
+    throw new BackupError('INVALID_BACKUP', 'Backup changed after confirmation');
   }
-  const target = join(input.profilesRoot, `.restore-${manifest.id}`);
-  if (await lstat(target).catch(() => null)) throw new BackupError('RESTORE_CONFLICT', `A prepared restore already exists: ${target}`);
+  if (!manifest.complete && !(input.allowIncomplete && input.confirmed)) {
+    throw new BackupError('INCOMPLETE_BACKUP', 'This generation is incomplete; restoring it needs explicit consent');
+  }
+  await mkdir(input.profilesRoot, { recursive: true, mode: 0o700 });
+  if (!(await lstat(input.profilesRoot)).isDirectory()) throw new BackupError('INVALID_BACKUP', 'Invalid profiles directory');
+  if (!replacing && await statIfPresent(join(input.profilesRoot, PENDING_RESTORE_FILE))) conflict();
+  const source = relative(await realpath(input.profilesRoot), await realpath(input.generationDir));
+  if (restoreName.test(source.split(sep)[0])) throw new BackupError('INVALID_BACKUP', 'Cannot restore from a staging directory');
+  // A second attempt for the very same generation must never reuse the first attempt's directory.
+  const target = inside(input.profilesRoot, `.restore-${manifest.id}-${randomUUID()}`);
+  await mkdir(target, { mode: 0o700 });
   try {
-    const opened = await input.openProfile(target, join(input.generationDir, 'db'));
-    await opened.close();
-    if (opened.readOnly) throw new BackupError('INVALID_BACKUP', 'The backup was written by a newer version; it can only be read there');
+    const sourceDb = join(input.generationDir, 'db');
+    const opened = await input.openProfile(target, sourceDb, { expectedSnapshot: {
+      app: manifest.db['app-state.db'], runtime: manifest.db['runtime.db'], profile: manifest.db['profile.json'],
+    } });
+    try {
+      if (opened.profileId !== manifest.profileId || opened.readOnly) throw new BackupError('INVALID_BACKUP', 'Incompatible Profile');
+      // A missing file cannot be hidden by removing its manifest entry or changing the complete flag.
+      const refs = await opened.restoreReferences();
+      const assets = new Map(manifest.assets.map(asset => [asset.path, asset.sha256]));
+      const declared = new Set(manifest.missing.map(item => item.path));
+      const missing = [
+        ...refs.sharedDocs.filter(doc => assets.get(sharedDocPath(doc)) !== doc.sha256).map(sharedDocPath),
+        ...refs.attachments.map(key => `attachments/${key}`).filter(path => !assets.has(path)),
+        ...(refs.pendingSharedWrites ? ['shared-space'] : []),
+        ...(refs.pendingMemoryWrites ? ['memory'] : []),
+      ];
+      if (missing.some(path => !declared.has(path))) throw new BackupError('INVALID_BACKUP', 'Undeclared missing assets');
+    } finally { await opened.close(); }
     for (const asset of manifest.assets) {
       const to = inside(target, asset.path);
       await mkdir(join(to, '..'), { recursive: true, mode: 0o700 });
-      await copyFile(inside(join(input.generationDir, 'assets'), asset.path), to);
+      await copyFile(inside(join(input.generationDir, 'assets'), asset.path), to, constants.COPYFILE_EXCL);
       if (await digest(to) !== asset.sha256) throw new BackupError('INVALID_BACKUP', `Restored asset differs: ${asset.path}`);
     }
+    return { target, manifest, fingerprint: await preparedFingerprint(target, manifest.profileId) };
   } catch (error) {
     // The isolated copy is ours and was never used; the live Profile is untouched.
     await rm(target, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
     throw error;
   }
-  return { target, manifest };
 }
 
-/** Arms the switch for the next start (after the person confirmed and the app stopped its writers). */
-export function requestRestore(profilesRoot: string, prepared: { target: string; manifest: BackupManifest }, at = Date.now()) {
-  const marker = { target: relative(profilesRoot, prepared.target), generation: prepared.manifest.id, profileId: prepared.manifest.profileId, at };
-  writeFileDurableSync(join(profilesRoot, `.${PENDING_RESTORE_FILE}.tmp`), join(profilesRoot, PENDING_RESTORE_FILE), JSON.stringify(marker), 0o600);
+/** Publish once without overwriting another pending request, even if it arrived during preparation. */
+export function requestRestore(profilesRoot: string, prepared: Awaited<ReturnType<typeof prepareRestore>>, at = Date.now()) {
+  return publishRestore(profilesRoot, prepared, at);
+}
+
+function publishRestore(profilesRoot: string, prepared: Awaited<ReturnType<typeof prepareRestore>>, at: number,
+  stale?: ReturnType<typeof markerVersion>) {
+  const marker = pendingSchema.parse({ target: relative(profilesRoot, prepared.target), generation: prepared.manifest.id,
+    profileId: prepared.manifest.profileId, fingerprint: prepared.fingerprint, at });
+  const tmp = join(profilesRoot, `.${PENDING_RESTORE_FILE}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmp, JSON.stringify(marker), { flag: 'wx', mode: 0o600, flush: true });
+    const path = join(profilesRoot, PENDING_RESTORE_FILE);
+    if (stale) {
+      const current = markerVersion(path);
+      if (current.id !== stale.id || !current.bytes.equals(stale.bytes)) conflict();
+      renameDurableSync(tmp, path); // No unlink gap, including after the first directory rename.
+    } else if (!publishFileDurableSync(tmp, path)) conflict();
+  } finally { rmSync(tmp, { force: true }); }
   return marker;
 }
 
 async function latestPreserved(profilesRoot: string, name: string): Promise<string | null> {
-  const names = (await readdir(profilesRoot).catch(() => [])).filter(n => n.startsWith(`${name}.before-restore-`)).sort();
+  const names = (await readdir(profilesRoot, { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && entry.name.startsWith(`${name}.before-restore-`)).map(entry => entry.name).sort();
   return names.length ? join(profilesRoot, names.at(-1)!) : null;
 }
 
@@ -426,21 +532,23 @@ async function latestPreserved(profilesRoot: string, name: string): Promise<stri
 export async function applyPendingRestore(profilesRoot: string, name = 'default', at = Date.now()): Promise<{ applied: boolean; preservedAs: string | null; generation: string | null }> {
   const markerPath = join(profilesRoot, PENDING_RESTORE_FILE);
   // Only an absent marker means "nothing armed"; a truncated or unreadable one must stop the start.
-  const pending = await pendingRestore(profilesRoot);
+  const pending = await pendingRestore(profilesRoot, name);
   if (!pending) return { applied: false, preservedAs: null, generation: null };
   const { prepared } = pending;
   const live = join(profilesRoot, name);
   let preservedAs: string | null = null;
   if (pending.exists) {
-    if (await lstat(live).catch(() => null)) {
+    if (await statIfPresent(live)) {
       preservedAs = join(profilesRoot, `${name}.before-restore-${new Date(at).toISOString().replace(/[-:.]/g, '')}`);
+      if (await statIfPresent(preservedAs)) throw new BackupError('RESTORE_CONFLICT', 'Existing preserved Profile');
       await rename(live, preservedAs);
     }
     await rename(prepared, live);
   }
   // Backup generations live under the Profile: carry them over so earlier generations stay restorable.
   const previous = preservedAs ?? (await latestPreserved(profilesRoot, name));
-  if (previous && await lstat(join(previous, 'backups')).catch(() => null) && !(await lstat(join(live, 'backups')).catch(() => null))) {
+  if (previous && (await lstat(previous)).isDirectory() && (await statIfPresent(join(previous, 'backups')))?.isDirectory()
+    && !await statIfPresent(join(live, 'backups'))) {
     await rename(join(previous, 'backups'), join(live, 'backups'));
   }
   await rm(markerPath, { force: true });

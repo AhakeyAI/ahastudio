@@ -101,7 +101,7 @@ test('only working output serves current assets and navigation, preserves baseli
   assert.deepEqual(await manager.list(root), list);
   assert.deepEqual(await readdir(join(data, 'snapshots'), { recursive: true }), storage);
 });
-test('deny missing, other ignored paths, secrets, traversal, hard links and switched directory chains', async (t) => {
+test('deny missing, other ignored paths, key files, traversal, hard links and switched directory chains', async (t) => {
   const { dir, root, prepare } = await fixture(t);
   await writeFile(join(root, '.gitignore'), 'ignored/\n');
   for (const path of [
@@ -120,41 +120,32 @@ test('deny missing, other ignored paths, secrets, traversal, hard links and swit
     'ignored/dist', 'frontend/out',
     'node_modules/build',
     'target',
-    'dist/credentials',
     'out',
     'missing',
   ])
     await assert.rejects(prepare(path + '/index.html'));
   const dist = join(root, 'dist');
-  for (const name of [
-    '.env.js',
-    'client.key.json',
-    'credentials.json',
-    'private-key.txt',
-    'token.js',
-    'secret.html',
-    'id_rsa.txt',
-  ])
-    await writeFile(join(dist, name), 'private');
-  await assert.rejects(prepare('dist/secret.html'));
+  const allowed = ['tokens.css', '验证码.js', 'credentials.json', 'private-key.txt', 'auth.js', 'session.css', 'token.js', 'secret.html'];
+  const blocked = ['.env.js', 'client.key', 'client.keys', 'cert.pem', 'backup.p12', 'backup.PFX', 'id_rsa', 'secret.keystore', 'aux.txt'];
+  for (const name of [...allowed, ...blocked]) {
+    if (process.platform !== 'win32' || name !== 'aux.txt') await writeFile(join(dist, name), 'fixture');
+  }
+  await prepare('dist/secret.html');
+  await prepare('dist/credentials/index.html');
   await writeFile(join(dir, 'other.html'), 'outside');
   await link(join(dir, 'other.html'), join(dist, 'hard.html'));
   const p = await prepare('dist/index.html');
+  for (const name of [...allowed, 'credentials/index.html']) {
+    assert.equal((await request(p, '/' + encodeURI(name))).body, 'fixture', name);
+  }
   for (const path of [
-    '/.env.js',
+    ...blocked.map(name => '/' + name),
     '/%2eenv.js',
-    '/credentials.json',
-    '/client.key.json',
-    '/private-key.txt',
-    '/token.js',
-    '/secret.html',
-    '/id_rsa.txt',
     '/hard.html',
     '/../other.html',
     '/%2e%2e/other.html',
     '/%252e%252e%252fother.html',
     '/a%5c..%5cother.html',
-    '/credentials/index.html',
     '/index.html:stream.js',
   ]) {
     assert.ok((await request(p, path)).status >= 400, path);

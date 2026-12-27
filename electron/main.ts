@@ -74,13 +74,14 @@ import {
 } from './store.js';
 import { installWorkspaceState } from './persistence/workspace-state-store.js';
 import { openProfile, rollbackUpgrade } from './persistence/sqlite/client.js';
-import { createProfileBackup, listBackups, prepareRestore, requestRestore, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
+import { createProfileBackup, listBackups, verifyBackup, type BackupGeneration, type BackupManifest } from './persistence/profile-backup.js';
 import {
   BACKUP_SCOPE_NOTE, describeStartup, diagnoseProfile, exportDiagnostics, startupError, restoreAtStartup, rollbackUpgradeAtStartup, startProfile,
   type ProfileDiagnostics, type StartupError, type StartupResult,
 } from './persistence/profile-startup.js';
 import { setAgentOutputPaused } from './agent-drivers/stream-pressure.js';
 import { registerProfileSearchIpc } from './ipc/profile-search.js';
+import { confirmRestore, createRestoreHandler, pickBackupFolder, restoreError } from './profile-restore.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -524,7 +525,7 @@ if (gotLock) {
   app.quit();
 }
 
-type StartupChoice = 'retry' | 'create' | 'quit' | 'again';
+type StartupChoice = 'retry' | 'quit' | 'again';
 
 type AskOptions = { message: string; detail: string; buttons: string[]; type?: 'info' | 'warning' | 'error' | 'question'; confirm?: boolean; title?: string };
 
@@ -583,45 +584,26 @@ async function restoreFromBackupAtStartup(diagnostics: ProfileDiagnostics): Prom
       + BACKUP_SCOPE_NOTE,
     buttons,
   });
-  let generationDir: string | undefined = shown[index]?.dir;
-  if (index === shown.length) {
-    const picked = await dialog.showOpenDialog({ title: '选择备份文件夹', properties: ['openDirectory'] });
-    generationDir = picked.canceled ? undefined : picked.filePaths[0];
-  }
+  const generationDir = index === shown.length ? await pickBackupFolder() : shown[index]?.dir;
   if (!generationDir) return false;
   let manifest: BackupManifest;
   try { manifest = await verifyBackup(generationDir); } catch (err) {
-    dialog.showErrorBox('备份无效', err instanceof Error ? err.message : String(err));
+    dialog.showErrorBox('备份无效', restoreError(err));
     return false;
   }
-  const confirm = await ask({
-    message: `恢复到 ${new Date(manifest.createdAt).toLocaleString()} 的备份？`,
-    detail: (manifest.complete ? '' : `此备份不完整：${manifest.missing.map(m => m.path).join('、')}。\n`)
-      + '当前工作区目录会原样保留为 default.before-restore-*，不会删除。' + BACKUP_SCOPE_NOTE
-      + '恢复后不会自动重发任何未确认的外部调用，旧的一次性授权需要重新确认。',
-    buttons: [manifest.complete ? '恢复' : '仍然恢复', '取消'], confirm: true,
-  });
-  if (confirm === '取消') return false;
+  if (!await confirmRestore(manifest, ask, false)) return false;
   try {
-    const result = await restoreAtStartup({ generationDir, profilesRoot: paths.profiles, profileRoot, openProfile, allowIncomplete: !manifest.complete });
+    const result = await restoreAtStartup({ generationDir, profilesRoot: paths.profiles, profileRoot, openProfile, confirmed: manifest, allowIncomplete: !manifest.complete });
     console.info('[profile] restored backup generation', result.manifest.id, 'previous Profile kept at', result.preservedAs);
     return true;
   } catch (err) {
-    dialog.showErrorBox('恢复失败', `${err instanceof Error ? err.message : String(err)}\n当前工作区目录保持不变。`);
+    dialog.showErrorBox('恢复失败', restoreError(err));
     return false;
   }
 }
 
 async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 'opened' }>): Promise<StartupChoice> {
   const restore = '从备份恢复…', exportLabel = '导出诊断与数据库副本…', folder = '打开数据目录', quit = '退出';
-  if (result.kind === 'first-start') {
-    const text = describeStartup('first-start');
-    const create = '新建工作区';
-    const choice = await ask({ type: 'info', title: text.title, message: text.message, detail: text.detail, buttons: [create, restore, quit] });
-    if (choice === create) return 'create';
-    if (choice === restore) await restoreFromBackupAtStartup(result.diagnostics);
-    return choice === quit ? 'quit' : 'retry';
-  }
   const text = describeStartup(result.kind === 'newer' ? 'newer' : result.problem);
   const error = result.kind === 'failed' ? result.error : undefined;
   const updateCtx = describeUpdateContextForStartupRecovery(paths.updateState, app.getVersion());
@@ -655,11 +637,10 @@ async function recoverAtStartup(result: Exclude<StartupResult<unknown>, { kind: 
   return choice === exportLabel || choice === folder ? 'again' : 'retry';
 }
 
-/** Opens the Profile, asking the person how to proceed on first start or any failure. */
+/** Opens the Profile, asking the person how to proceed only when startup is blocked. */
 async function openProfileAtStartup() {
-  let create = false;
   for (;;) {
-    const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile, create });
+    const result = await startProfile({ profilesRoot: paths.profiles, profileRoot, backupsRoot: paths.backups, open: openProfile });
     if (result.kind === 'opened') {
       if (result.restored.applied) console.info('[profile] restored backup generation', result.restored.generation, 'previous Profile kept at', result.restored.preservedAs);
       return { profile: result.profile, created: result.created };
@@ -667,7 +648,6 @@ async function openProfileAtStartup() {
     if (quitting) return undefined;
     const next = await recoverAtStartup(result);
     if (next === 'quit' || quitting) return undefined;
-    create = next === 'create';
   }
 }
 
@@ -1852,26 +1832,16 @@ async function startApp() {
       return release;
     },
   });
+  const scheduleRestore = createRestoreHandler({
+    profilesRoot, backupsRoot, openProfile, ask, pick: pickBackupFolder, stopping: () => quitting,
+    restart: () => { app.relaunch(); app.quit(); },
+  });
   const disposeProfileBackup = registerProfileBackupIpc({
     isPersonSender: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     create: async () => summary(await runWholeProfileBackup()),
     list: async () => (await listBackups(backupsRoot)).map(summary),
-    restore: async (id) => {
-      const generation = (await listBackups(backupsRoot)).find((g) => g.id === id);
-      if (!generation) throw new Error('备份不存在');
-      const choice = await dialog.showMessageBox({
-        type: 'warning', buttons: ['恢复并重启', '取消'], defaultId: 1, cancelId: 1,
-        message: `恢复到 ${new Date(generation.manifest.createdAt).toLocaleString()} 的备份？`,
-        detail: '此后的所有改动不会出现在恢复后的工作区；当前工作区目录会原样保留（default.before-restore-*），不会删除。'
-          + '备份不包含 Git 工作树、仓库与各 CLI 自有的会话历史。恢复后不会自动重发任何未确认的外部调用，旧的一次性授权和整合进度需要重新确认。',
-      });
-      if (choice.response !== 0) return { scheduled: false };
-      const prepared = await prepareRestore({ generationDir: generation.dir, profilesRoot, openProfile });
-      requestRestore(profilesRoot, prepared);
-      app.relaunch();
-      app.quit();
-      return { scheduled: true };
-    },
+    restore: (id) => scheduleRestore(id),
+    restoreExternal: () => scheduleRestore(),
     reviews: async () => (await deliveryLedger.openReviews()).map((r) => ({ id: r.id, kind: r.kind, workstreamId: r.workstreamId,
       agentId: r.agentId, target: r.target, reason: r.reason, createdAt: r.createdAt })),
     resolveReview: (id, note) => deliveryLedger.resolveReview(id, note),

@@ -10,7 +10,7 @@ import type { IpcContext } from './context.js';
 import { handleSecure, mainWindowSenderPolicy } from './validators.js';
 import { verifyPickedFolder } from './dialog.js';
 import type { ArtifactViewHost } from '../artifact-host/artifact-view-host.js';
-import { sceneTarget, sensitiveText } from '../artifacts/probe-guard.js';
+import { sceneTarget } from '../artifacts/probe-guard.js';
 
 const cwd = z.string().min(1).max(1024);
 const snapshotId = z.union([z.literal('working'), z.string().regex(/^[a-f0-9]{64}$/)]);
@@ -37,11 +37,7 @@ const command = z.discriminatedUnion('op', [
           .regex(/^(selection|t\d{1,2})$/)
           .optional(),
         agent: z.boolean().optional(),
-        badgeName: z
-          .string()
-          .max(64)
-          .refine((s) => !sensitiveText(s))
-          .optional(),
+        badgeName: z.string().max(64).optional(),
       })
       .optional(),
   }),
@@ -131,11 +127,7 @@ export function registerArtifactsIpc(
     'artifacts:capture-checkpoint',
     instance.extend({
       cwd,
-      label: z
-        .string()
-        .max(128)
-        .refine((t) => !sensitiveText(t))
-        .optional(),
+      label: z.string().max(128).optional(),
       scene: scene.optional(),
     }),
     (i) => host().checkpoint(i.instanceId, i.cwd, i.label ?? '产物对比点', i.scene),

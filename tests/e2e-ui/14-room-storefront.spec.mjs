@@ -165,7 +165,7 @@ spec(
     const rows = readRows();
     const packet = rows[0].packet;
     assert.equal(packet.screenshot.dataUrl, data);
-    assert.deepEqual(packet.privacy, { verified: false, redacted: false });
+    assert.equal('privacy' in packet, false);
     const { evidence } = JSON.parse(wire.text.split('\n')[1]);
     assert.equal(evidence.source.page, join(cwd, 'index.html'));
     assert.deepEqual(

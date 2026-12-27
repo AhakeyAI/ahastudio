@@ -213,8 +213,7 @@ export function nativeDescriptor(workspaceRoot: string, source: Source, entry: s
   };
 }
 const unit = z.number().min(0).max(1);
-export const confirmedCrop = z.strictObject({
-  confirmed: z.literal(true),
+export const cropSchema = z.strictObject({
   width: z.int().positive().max(16384),
   height: z.int().positive().max(16384),
   rect: z

@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { setImmediate as tick } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 
-const editor = { token: 'a'.repeat(32), name: 'Editor', kind: 'window' };
+const editor = { token: 'a'.repeat(32), name: '密码和验证码 · token', kind: 'window' };
 const mockPng =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDv+AAAAAElFTkSuQmCC';
 async function setup(t, { authorize = async () => {}, timeout = 1000 } = {}) {
@@ -55,7 +55,7 @@ test('bound Windows object requires a separate explicit selection, host permissi
       grants++;
     },
   });
-  f.list(editor, { ...editor, token: 'b'.repeat(32), name: 'password=hidden' });
+  f.list(editor, { ...editor, token: 'b'.repeat(32), name: 'hidden\u200btitle' });
   assert.deepEqual(f.catalogs, [[{ token: editor.token, name: editor.name }]]);
   assert.deepEqual(f.writes, []);
   f.picker.choose(editor.token);

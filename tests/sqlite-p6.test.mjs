@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -15,7 +15,8 @@ import { Worker } from 'node:worker_threads';
 import { openProfile, rollbackUpgrade } from '../dist-electron/persistence/sqlite/client.js';
 import { Profile } from '../dist-electron/persistence/sqlite/profile.js';
 import { SCHEMA_VERSION } from '../dist-electron/persistence/sqlite/schema-version.js';
-import { createProfileBackup } from '../dist-electron/persistence/profile-backup.js';
+import { createRestoreHandler } from '../dist-electron/profile-restore.js';
+import { createProfileBackup, prepareRestore, requestRestore, verifyBackup } from '../dist-electron/persistence/profile-backup.js';
 import * as startup from '../dist-electron/persistence/profile-startup.js';
 const { classifyStartupError, describeStartup, exportDiagnostics, restoreAtStartup, startProfile } = startup;
 import { schemaV2 } from './fixtures/sqlite-schema-v2.mjs';
@@ -269,7 +270,7 @@ test('§8.1: startup, first start, backup and search never touch legacy files in
   child.stderr.on('data', chunk => { stderr += chunk; });
   const [code] = await once(child, 'exit');
   assert.equal(code, 0, stderr);
-  assert.deepEqual(JSON.parse(stdout), ['first-start', 'opened', 'found', 'opened', 'sentinel']);
+  assert.deepEqual(JSON.parse(stdout), ['opened', true, 'found', 'opened', false, 'sentinel']);
   const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   // The main thread, the SQLite worker(s) and the search worker all ran under the sentinel.
   assert.ok(new Set(events.filter(e => e.type === 'thread').map(e => e.threadId)).size >= 3, JSON.stringify(events));
@@ -306,13 +307,13 @@ test('the legacy sentinel itself records ESM, promise and worker-thread access',
 // ------------------------------------------------------------------------------------------------
 // An initialized V3 Profile that lost an authoritative database refuses to start (no empty DB).
 
-const startWith = (root, create = false) => startProfile({
-  profilesRoot: join(root, 'profiles'), profileRoot: join(root, 'profiles', 'default'), open: openProfile, create,
+const startWith = root => startProfile({
+  profilesRoot: join(root, 'profiles'), profileRoot: join(root, 'profiles', 'default'), open: openProfile,
 });
 
 async function initialized(t) {
   const { root } = fixture(t);
-  const result = await startWith(root, true);
+  const result = await startWith(root);
   assert.equal(result.kind, 'opened');
   try {
     await result.profile.orchestration.createTask({ workstreamId: 'ws_default', title: '缺库前的任务', at: 1 });
@@ -320,15 +321,62 @@ async function initialized(t) {
   return { root, dir: join(root, 'profiles', 'default') };
 }
 
-test('an empty Profile is a first start and nothing is created until the person chooses', async t => {
+for (const state of ['absent', 'empty', 'lock', 'temp', 'both']) {
+  test(`R5: ${state} opens without a dialog, only once as a new Profile`, async t => {
+    const { root } = fixture(t);
+    const dir = join(root, 'profiles', 'default');
+    if (state !== 'absent') mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (['lock', 'both'].includes(state)) writeFileSync(join(dir, '.profile.lock.db'), '');
+    if (['temp', 'both'].includes(state)) writeFileSync(join(dir, `.profile-${randomUUID()}.tmp`), 'interrupted');
+    for (const first of [true, false]) {
+      const result = await startWith(root);
+      await closeIfOpened(result);
+      assert.deepEqual([result.kind, result.created, result.profile?.created], ['opened', first, first]);
+      assert.equal(manifest(dir).state, 'ready');
+      for (const db of ['app-state.db', 'runtime.db']) assert.equal(version(join(dir, db)), SCHEMA_VERSION);
+    }
+  });
+}
+
+test('R5: fake manifest temps, directories named like temps, and bad manifests stay untouched', async t => {
+  for (const name of ['.profile-not-a-uuid.tmp', `.profile-${randomUUID()}.tmp`, 'profile.json']) {
+    const { root } = fixture(t);
+    const dir = join(root, 'profiles', 'default');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (name.length > 40) mkdirSync(join(dir, name));
+    else writeFileSync(join(dir, name), 'invalid');
+    const before = tree(dir);
+    const result = await startWith(root);
+    await closeIfOpened(result);
+    assert.deepEqual([result.kind, result.problem], ['failed', 'invalid']);
+    assert.deepEqual(tree(dir), before);
+  }
+});
+
+test('R5: startup reports the locked batch, including races and resumed initialization', async t => {
   const { root } = fixture(t);
-  const result = await startWith(root);
-  assert.equal(result.kind, 'first-start');
-  assert.deepEqual([result.diagnostics.exists, result.diagnostics.empty], [false, true]);
-  assert.deepEqual(readdirSync(root), []);
-  mkdirSync(join(root, 'profiles', 'default'), { recursive: true });
-  writeFileSync(join(root, 'profiles', 'default', '.profile.lock.db'), '');
-  assert.equal((await startWith(root)).kind, 'first-start');
+  const profilesRoot = join(root, 'profiles');
+  const dir = join(profilesRoot, 'default');
+  const start = open => startProfile({ profilesRoot, profileRoot: dir, open });
+  const raced = await start(async (...args) => {
+    await (await openProfile(dir)).close();
+    return openProfile(...args);
+  });
+  await closeIfOpened(raced);
+  assert.deepEqual([raced.kind, raced.created], ['opened', false]);
+  const meta = manifest(dir);
+  writeFileSync(join(dir, 'profile.json'), JSON.stringify({ ...meta, state: 'initializing' }));
+  rmSync(join(dir, 'runtime.db'));
+  const resumed = await startWith(root);
+  await closeIfOpened(resumed);
+  assert.deepEqual([resumed.kind, resumed.created], ['opened', false]);
+  const disappeared = await start(async (...args) => {
+    renameSync(dir, join(profilesRoot, 'moved'));
+    return openProfile(...args);
+  });
+  await closeIfOpened(disappeared);
+  assert.equal(disappeared.kind, 'failed');
+  assert.equal(existsSync(dir), false);
 });
 
 test('a Profile path that cannot be listed is not mistaken for a first start', async t => {
@@ -336,7 +384,9 @@ test('a Profile path that cannot be listed is not mistaken for a first start', a
   mkdirSync(join(root, 'profiles'), { recursive: true });
   const file = join(root, 'profiles', 'default');
   writeFileSync(file, 'keep');
-  const result = await startWith(root);
+  let opens = 0;
+  const result = await startProfile({ profilesRoot: join(root, 'profiles'), profileRoot: file, open: () => { opens++; } });
+  assert.equal(opens, 0);
   assert.equal(result.kind, 'failed');
   assert.equal(result.diagnostics.empty, false);
   assert.ok(result.diagnostics.directoryError);
@@ -348,8 +398,8 @@ for (const kind of ['app-state', 'runtime']) {
     const { root, dir } = await initialized(t);
     rmSync(join(dir, `${kind}.db`));
     const before = tree(dir);
-    for (const create of [false, true]) {
-      const result = await startWith(root, create);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await startWith(root);
       assert.equal(result.kind, 'failed');
       assert.equal(result.problem, 'missing');
       assert.equal(result.error.code, 'MISSING');
@@ -365,14 +415,14 @@ test('a Profile without its manifest, or with only assets, is never treated as a
   const { root, dir } = await initialized(t);
   rmSync(join(dir, 'profile.json'));
   const before = tree(dir);
-  const result = await startWith(root, true);
+  const result = await startWith(root);
   assert.deepEqual([result.kind, result.problem], ['failed', 'invalid']);
   assert.deepEqual(tree(dir), before);
 
   const other = fixture(t).root;
   mkdirSync(join(other, 'profiles', 'default'), { recursive: true, mode: 0o700 });
   mkdirSync(join(other, 'profiles', 'default', 'memory'), { mode: 0o700 });
-  const assetsOnly = await startWith(other, true);
+  const assetsOnly = await startWith(other);
   assert.deepEqual([assetsOnly.kind, assetsOnly.problem], ['failed', 'invalid']);
   assert.deepEqual(readdirSync(join(other, 'profiles', 'default')), ['memory']);
 });
@@ -388,7 +438,7 @@ test('a corrupt database is reported as corrupt and kept byte for byte', async t
   assert.deepEqual(tree(dir), before);
   assert.equal(classifyStartupError({ code: 'UPGRADE_FAILED' }), 'upgrade-failed');
   assert.equal(classifyStartupError({ code: 'BUSY' }), 'busy');
-  for (const kind of ['first-start', 'newer', 'missing', 'corrupt', 'upgrade-failed']) {
+  for (const kind of ['newer', 'missing', 'corrupt', 'upgrade-failed']) {
     assert.match(describeStartup(kind).detail, /\S/);
   }
   assert.match(describeStartup('missing').detail, /不包含 Git 工作树与仓库.*CLI 自己保存的会话历史/);
@@ -597,4 +647,355 @@ test('M1: the rollback client fails fast when its worker dies and terminates a w
   await assert.rejects(rollbackUpgrade(dir, { worker: hanging, closeTimeoutMs: 200 }), { code: 'IO' });
   assert.ok(Date.now() - started < 5000);
   assert.equal(stuck.threadId, -1, 'the stuck worker was terminated');
+});
+
+// R5: an independent external generation, a live destination, and the real SQLite restore worker.
+async function externalFixture(t, incomplete = false) {
+  const { root, dir } = await initialized(t);
+  const profilesRoot = join(root, 'profiles');
+  const source = join(root, 'source');
+  await seedV1(source);
+  mkdirSync(join(source, 'memory'));
+  writeFileSync(join(source, 'memory/USER_MEMORY.md'), 'external asset');
+  const other = await openProfile(source);
+  let generation;
+  try { generation = await createProfileBackup(other, { profileRoot: source, backupsRoot: join(root, 'external') }); }
+  finally { await other.close(); }
+  const generationDir = generation.dir;
+  const path = join(generationDir, 'manifest.json');
+  const change = mutate => {
+    const data = JSON.parse(readFileSync(path, 'utf8'));
+    mutate(data);
+    writeFileSync(path, JSON.stringify(data));
+  };
+  if (incomplete) change(m => {
+    m.complete = false;
+    m.checks.references = 'incomplete';
+    m.missing = [{ kind: 'attachment', path: 'attachments/lost', reason: 'missing on disk' }];
+  });
+  const decisions = [], prompts = [], events = [];
+  const deps = {
+    profilesRoot, backupsRoot: join(dir, 'backups'), openProfile,
+    pick: async () => generationDir, stopping: () => false,
+    ask: async options => {
+      prompts.push(options);
+      return decisions.shift();
+    },
+    restart: () => events.push('restart'),
+  };
+  return { root, dir, profilesRoot, generationDir, change, decisions, prompts, events, deps, schedule: createRestoreHandler(deps) };
+}
+
+test('R5: cancel picker or confirmation, decline incomplete backup, reject concurrent IPC and changed consent', async t => {
+  const { root, dir, generationDir, change, decisions, prompts, events, deps, schedule } = await externalFixture(t, true);
+  const before = tree(dir);
+  deps.pick = async () => undefined;
+  assert.deepEqual(await schedule(), { scheduled: false });
+  assert.deepEqual(prompts, []);
+  deps.pick = async () => generationDir;
+  decisions.push('取消', '恢复并重启', '取消');
+  assert.deepEqual(await schedule(), { scheduled: false });
+  assert.deepEqual(await schedule(), { scheduled: false });
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts.every(p => p.confirm && p.buttons.at(-1) === '取消'));
+  assert.match(prompts[0].detail, /重启.*default.before-restore-/);
+  assert.match(prompts[2].detail, /attachments\/lost/);
+  let release;
+  deps.pick = () => new Promise(resolve => { release = resolve; });
+  const first = schedule();
+  await assert.rejects(schedule(), /正在选择/);
+  release(undefined);
+  assert.deepEqual(await first, { scheduled: false });
+  deps.pick = async () => generationDir;
+  deps.ask = async options => {
+    if (options.buttons[0] === '仍然恢复') change(m => { m.missing[0].path = 'attachments/other'; });
+    return options.buttons[0];
+  };
+  await assert.rejects(schedule(), /校验/);
+  assert.deepEqual(events, []);
+  assert.equal(existsSync(pendingMarker(root)), false);
+  assert.deepEqual(tree(dir), before);
+});
+
+test('R5: invalid IDs, paths, metadata, links and changed bytes never arm a restore', async t => {
+  const { root, dir, generationDir, prompts, events, deps, schedule } = await externalFixture(t);
+  const before = tree(dir);
+  const edits = [
+    m => { m.id = '../../outside'; }, m => { m.id = '-'.repeat(36); },
+    m => { m.schemaVersion = SCHEMA_VERSION + 1; }, m => { m.complete = 'false'; },
+    m => { m.complete = false; }, m => { m.assets[0].path = 'memory/../../outside'; },
+    m => { m.assets[0].path = 'memory/..\\..\\outside'; }, m => { m.assets.push(m.assets[0]); },
+    m => { m.assets[0].size++; }, m => { m.db['runtime.db'] = '0'.repeat(64); },
+  ];
+  for (const [i, edit] of edits.entries()) {
+    const copy = join(root, 'invalid-' + i);
+    cpSync(generationDir, copy, { recursive: true });
+    const path = join(copy, 'manifest.json');
+    const m = JSON.parse(readFileSync(path, 'utf8'));
+    edit(m);
+    writeFileSync(path, JSON.stringify(m));
+    deps.pick = async () => copy;
+    await assert.rejects(schedule(), /校验|不兼容/);
+  }
+  const db = join(generationDir, 'db');
+  renameSync(db, join(root, 'outside'));
+  symlinkSync(join(root, 'outside'), db, 'junction');
+  deps.pick = async () => generationDir;
+  await assert.rejects(schedule(), /校验/);
+  rmSync(db);
+  renameSync(join(root, 'outside'), db);
+  writeFileSync(join(generationDir, 'assets/memory/USER_MEMORY.md'), 'tampered');
+  deps.pick = async () => generationDir;
+  await assert.rejects(schedule(), /校验/);
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(events, []);
+  assert.equal(existsSync(pendingMarker(root)), false);
+  assert.deepEqual(tree(dir), before);
+});
+
+for (const incomplete of [false, true]) {
+  test(`R5: ${incomplete ? 'twice-confirmed incomplete' : 'complete'} backup switches only on restart with rollback copy`, async t => {
+    const { root, dir, profilesRoot, generationDir, decisions, prompts, events, schedule } = await externalFixture(t, incomplete);
+    const selected = await verifyBackup(generationDir);
+    const live = await openProfile(dir);
+    const oldId = live.profileId;
+    try {
+      decisions.push('恢复并重启', '仍然恢复');
+      assert.deepEqual(await schedule(), { scheduled: true });
+      assert.equal(prompts.length, incomplete ? 2 : 1);
+      assert.deepEqual(events, ['restart']);
+      assert.equal(JSON.parse(readFileSync(pendingMarker(root))).generation, selected.id);
+      assert.equal(manifest(dir).profileId, oldId);
+      assert.equal(readdirSync(profilesRoot).some(n => n.startsWith('default.before-restore-')), false);
+      await live.orchestration.createTask({ workstreamId: 'ws_default', title: 'still live', at: 2 });
+      await assert.rejects(prepareRestore({ profilesRoot, generationDir, openProfile, confirmed: selected, allowIncomplete: incomplete }),
+        { code: 'RESTORE_CONFLICT' });
+    } finally { await live.close(); }
+    for (const first of [true, false]) {
+      const switched = await startWith(root);
+      await closeIfOpened(switched);
+      assert.deepEqual([switched.kind, switched.created, switched.restored?.applied], ['opened', false, first]);
+      assert.equal(manifest(dir).profileId, selected.profileId);
+      assert.deepEqual(taskTitles(join(dir, 'runtime.db')), ['升级前的任务']);
+      assert.equal(readFileSync(join(dir, 'memory/USER_MEMORY.md'), 'utf8'), 'external asset');
+      assert.equal(existsSync(pendingMarker(root)), false);
+      const copies = readdirSync(profilesRoot).filter(n => n.startsWith('default.before-restore-'));
+      assert.equal(copies.length, 1);
+      const old = join(profilesRoot, copies[0]);
+      assert.equal(manifest(old).profileId, oldId);
+      assert.deepEqual(taskTitles(join(old, 'runtime.db')), ['still live', '缺库前的任务']);
+    }
+  });
+}
+
+test('R5: invalid or missing prepared copies block before open and a switch interrupted at either rename resumes', async t => {
+  const { root, dir, profilesRoot, generationDir } = await externalFixture(t);
+  const prepared = await prepareRestore({ generationDir, profilesRoot, openProfile });
+  requestRestore(profilesRoot, prepared);
+  const before = tree(dir);
+  const asset = join(prepared.target, 'memory/USER_MEMORY.md');
+  writeFileSync(asset, 'tampered');
+  assert.equal((await startWith(root)).problem, 'restore');
+  writeFileSync(asset, 'external asset');
+  renameSync(prepared.target, join(root, 'missing'));
+  assert.equal((await startWith(root)).problem, 'restore');
+  assert.deepEqual(tree(dir), before);
+  renameSync(dir, join(profilesRoot, 'default.before-restore-1'));
+  assert.equal((await startWith(root)).problem, 'restore');
+  assert.equal(existsSync(dir), false);
+  renameSync(join(root, 'missing'), prepared.target);
+  const marker = readFileSync(pendingMarker(root));
+  const { applyPendingRestore } = await import('../dist-electron/persistence/profile-backup.js');
+  assert.equal((await applyPendingRestore(profilesRoot)).applied, true);
+  writeFileSync(pendingMarker(root), marker);
+  const resumed = await startWith(root);
+  await closeIfOpened(resumed);
+  assert.deepEqual([resumed.kind, resumed.created, resumed.restored?.applied], ['opened', false, true]);
+  assert.deepEqual(tree(join(profilesRoot, 'default.before-restore-1')), before);
+});
+
+test('R5: even an invalid pending marker protects an empty Profile and cannot be superseded online', async t => {
+  const { root, dir, profilesRoot, generationDir } = await externalFixture(t);
+  renameSync(dir, join(root, 'aside'));
+  writeFileSync(pendingMarker(root), '{');
+  assert.equal((await startWith(root)).problem, 'restore');
+  assert.equal(existsSync(dir), false);
+  await assert.rejects(prepareRestore({ generationDir, profilesRoot, openProfile }), { code: 'RESTORE_CONFLICT' });
+  assert.equal(readFileSync(pendingMarker(root), 'utf8'), '{');
+});
+
+
+test('R5: ID restore skips the picker, rejects incomplete local entries and still requires confirmation', async t => {
+  const { root, dir, generationDir, change, decisions, deps, schedule } = await externalFixture(t, true);
+  const id = (await verifyBackup(generationDir)).id;
+  deps.backupsRoot = join(root, 'external');
+  deps.pick = async () => assert.fail('ID restore must not pick a path');
+  await assert.rejects(schedule(id), /不完整/);
+  change(m => { m.complete = true; m.checks.references = 'ok'; m.missing = []; });
+  decisions.push('取消', '恢复并重启');
+  assert.deepEqual(await schedule(id), { scheduled: false });
+  assert.equal(existsSync(pendingMarker(root)), false);
+  const before = tree(dir);
+  assert.deepEqual(await schedule(id), { scheduled: true });
+  assert.deepEqual(tree(dir), before);
+  assert.equal(JSON.parse(readFileSync(pendingMarker(root))).generation, id);
+});
+
+test('I-1: quit after preparation removes only this attempt, preserving live data, backups and sibling copies', async t => {
+  const { root, dir, profilesRoot, generationDir, decisions, events, deps, schedule } = await externalFixture(t);
+  const sibling = await prepareRestore({ generationDir, profilesRoot, openProfile });
+  cpSync(generationDir, join(dir, 'backups', basename(generationDir)), { recursive: true });
+  cpSync(dir, join(profilesRoot, 'default.before-restore-1'), { recursive: true });
+  const before = tree(root);
+  let candidate;
+  deps.openProfile = (target, ...args) => {
+    candidate = target;
+    return openProfile(target, ...args);
+  };
+  deps.stopping = () => !!candidate;
+  decisions.push('恢复并重启');
+  assert.deepEqual(await schedule(), { scheduled: false });
+  assert.ok(candidate && candidate !== sibling.target);
+  assert.equal(existsSync(candidate), false);
+  assert.equal(existsSync(pendingMarker(root)), false);
+  assert.deepEqual(events, []);
+  assert.deepEqual(tree(root), before);
+});
+
+test('I-1: quit leaves a concurrently published request for the same generation intact', async t => {
+  const { root, profilesRoot, generationDir, decisions, events, deps, schedule } = await externalFixture(t);
+  const other = await prepareRestore({ generationDir, profilesRoot, openProfile });
+  let published;
+  deps.openProfile = (...args) => {
+    requestRestore(profilesRoot, other);
+    published = readFileSync(pendingMarker(root));
+    return openProfile(...args);
+  };
+  deps.stopping = () => !!published;
+  decisions.push('恢复并重启');
+  assert.deepEqual(await schedule(), { scheduled: false });
+  assert.deepEqual(events, []);
+  assert.deepEqual(readFileSync(pendingMarker(root)), published);
+  assert.deepEqual(readdirSync(profilesRoot).filter(name => name.startsWith('.restore-')), [basename(other.target)]);
+  const switched = await startWith(root);
+  await closeIfOpened(switched);
+  assert.deepEqual([switched.kind, switched.restored?.applied], ['opened', true]);
+});
+
+test('I-1: a failed relaunch preserves the published target for the next startup', async t => {
+  const { root, profilesRoot, generationDir, decisions, deps, schedule } = await externalFixture(t);
+  const selected = await verifyBackup(generationDir);
+  deps.restart = () => { throw new Error('relaunch failed'); };
+  decisions.push('恢复并重启');
+  await assert.rejects(schedule(), /自动重启失败/);
+  const marker = JSON.parse(readFileSync(pendingMarker(root)));
+  assert.equal(marker.generation, selected.id);
+  assert.equal(manifest(join(profilesRoot, marker.target)).profileId, selected.profileId);
+  const switched = await startWith(root);
+  await closeIfOpened(switched);
+  assert.deepEqual([switched.kind, switched.restored?.applied], ['opened', true]);
+});
+
+test('R5: stopping during confirmation or substituting another database before worker validation cannot arm a switch', async t => {
+  const { root, dir, profilesRoot, generationDir, events, deps, schedule } = await externalFixture(t);
+  let stopping = false;
+  deps.stopping = () => stopping;
+  deps.ask = async () => { stopping = true; return '恢复并重启'; };
+  assert.deepEqual(await schedule(), { scheduled: false });
+  stopping = false;
+  deps.ask = async () => '恢复并重启';
+  const source = await openProfile(dir);
+  const swapped = join(root, 'swapped');
+  try { await source.snapshot(swapped); } finally { await source.close(); }
+  deps.openProfile = (target, _source, options) => openProfile(target, swapped, options);
+  await assert.rejects(schedule(), /校验/);
+  assert.deepEqual(events, []);
+  assert.deepEqual(readdirSync(profilesRoot), ['default']);
+  assert.ok(existsSync(generationDir));
+});
+
+
+test('R5-1: failed and interrupted reselection after the first rename keep the old barrier, including the same generation', async t => {
+  const { root, dir, profilesRoot, generationDir, change } = await externalFixture(t);
+  const input = { generationDir, profilesRoot, profileRoot: dir, openProfile };
+  const old = await prepareRestore(input);
+  requestRestore(profilesRoot, old);
+  const preserved = join(profilesRoot, 'default.before-restore-1');
+  renameSync(dir, preserved);
+  writeFileSync(join(old.target, 'memory/USER_MEMORY.md'), 'invalid');
+  const marker = readFileSync(pendingMarker(root));
+  const oldTree = tree(old.target);
+  const original = tree(preserved);
+  const blocked = async () => {
+    const result = await startWith(root);
+    await closeIfOpened(result);
+    assert.deepEqual([result.kind, result.problem], ['failed', 'restore']);
+    assert.equal(existsSync(dir), false);
+    assert.deepEqual(tree(preserved), original);
+    assert.deepEqual(readFileSync(pendingMarker(root)), marker);
+    assert.deepEqual(tree(old.target), oldTree);
+  };
+  await blocked();
+  // Valid files and hashes, but the verified database belongs to a different Profile.
+  change(m => { m.profileId = randomUUID(); });
+  const confirmed = await verifyBackup(generationDir);
+  await assert.rejects(restoreAtStartup({ ...input, confirmed, openProfile: async (...args) => {
+    assert.notEqual(args[0], old.target);
+    assert.deepEqual(tree(old.target), oldTree);
+    assert.deepEqual(readFileSync(pendingMarker(root)), marker);
+    return openProfile(...args);
+  } }), /Incompatible Profile/);
+  await blocked();
+  change(m => { m.profileId = old.manifest.profileId; });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { restoreAtStartup } from './dist-electron/persistence/profile-startup.js';
+    await restoreAtStartup({ ...JSON.parse(process.argv[1]), openProfile: () => process.exit(42) });
+  `, JSON.stringify(input)], { stdio: ['ignore', 'ignore', 'inherit'] });
+  assert.equal((await once(child, 'exit'))[0], 42);
+  await blocked();
+  await restoreAtStartup(input);
+  assert.equal(existsSync(old.target), false);
+  assert.equal(existsSync(pendingMarker(root)), false);
+  assert.deepEqual(tree(preserved), original);
+  const back = await startWith(root);
+  await closeIfOpened(back);
+  assert.deepEqual([back.kind, back.created, back.restored?.applied], ['opened', false, false]);
+  assert.equal(manifest(dir).profileId, old.manifest.profileId);
+});
+
+test('R5-1: startup reselection cannot replace valid or concurrently changed requests', async t => {
+  const { root, dir, profilesRoot, generationDir } = await externalFixture(t);
+  const input = { generationDir, profilesRoot, profileRoot: dir, openProfile };
+  const old = await prepareRestore(input);
+  const marker = requestRestore(profilesRoot, old);
+  await assert.rejects(restoreAtStartup(input), { code: 'RESTORE_CONFLICT' });
+  for (const newer of [JSON.stringify(marker), '{different']) {
+    writeFileSync(pendingMarker(root), '{');
+    await assert.rejects(restoreAtStartup({ ...input, openProfile: (...args) => {
+      writeFileSync(pendingMarker(root), newer);
+      return openProfile(...args);
+    } }), { code: 'RESTORE_CONFLICT' });
+    assert.equal(readFileSync(pendingMarker(root), 'utf8'), newer);
+    assert.equal(existsSync(old.target), true);
+  }
+});
+
+test('R5-3: missing, malformed and wrong fingerprints block both sides of the second rename despite a rollback copy', async t => {
+  const { root, dir, profilesRoot, generationDir } = await externalFixture(t);
+  const prepared = await prepareRestore({ generationDir, profilesRoot, openProfile });
+  const marker = requestRestore(profilesRoot, prepared);
+  renameSync(dir, join(profilesRoot, 'default.before-restore-1'));
+  for (const switched of [false, true]) {
+    if (switched) renameSync(prepared.target, dir);
+    for (const fingerprint of [undefined, 'broken', '0'.repeat(64)]) {
+      const value = JSON.stringify({ ...marker, fingerprint });
+      writeFileSync(pendingMarker(root), value);
+      const result = await startWith(root);
+      await closeIfOpened(result);
+      assert.deepEqual([result.kind, result.problem], ['failed', 'restore']);
+      assert.match(describeStartup(result.problem).detail, /重新选择备份/);
+      assert.equal(readFileSync(pendingMarker(root), 'utf8'), value);
+      assert.equal(existsSync(dir), switched);
+    }
+  }
 });

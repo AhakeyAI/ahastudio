@@ -2,15 +2,15 @@ import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import {
-  applyPendingRestore, BackupError, listBackups, prepareRestore, requestRestore, type BackupManifest, type OpenForRestore,
+  applyPendingRestore, BackupError, armStartupRestore, listBackups, type BackupManifest, type OpenForRestore,
 } from './profile-backup.js';
 import { SCHEMA_VERSION } from './sqlite/schema-version.js';
 import { isProfileContent, kinds, upgradeDirName, type Kind } from './sqlite/layout.js';
 import { copyRedactedLogs } from '../diagnostics/runtime-diagnostics.js';
 
 // Startup recovery (docs/sqlite-storage.md). Everything here runs in the main process without SQLite:
-// diagnostics only read the Profile's own files (never anything else under <userData>), and nothing
-// is created, repaired or deleted unless the person picked that action.
+// diagnostics only read the Profile's own files (never anything else under <userData>), and only a verified
+// empty Profile is initialized automatically. Recovery always requires explicit consent.
 
 export const BACKUP_SCOPE_NOTE = '备份包含两个数据库、记忆文件、Shared Space 与附件；不包含 Git 工作树与仓库，也不包含各 CLI 自己保存的会话历史。';
 
@@ -75,8 +75,12 @@ async function manifestSummary(dir: string): Promise<ProfileDiagnostics['manifes
 
 /** Read-only look at the Profile directory and its backups. Never creates the directory. */
 export async function diagnoseProfile(profileRoot: string, backupsRoot = join(profileRoot, 'backups')): Promise<ProfileDiagnostics> {
-  const listing: { entries?: string[]; error?: NodeJS.ErrnoException } = await readdir(profileRoot)
-    .then(entries => ({ entries: entries.sort() })).catch(error => ({ error }));
+  const listing = await readdir(profileRoot, { withFileTypes: true })
+    .then(entries => ({
+      entries: entries.map(entry => entry.name).sort(),
+      empty: entries.every(entry => entry.isFile() && !isProfileContent(entry.name)),
+      error: undefined,
+    })).catch((error: NodeJS.ErrnoException) => ({ error, entries: null, empty: false }));
   const entries = listing.entries ?? null;
   const directoryError = listing.error && listing.error.code !== 'ENOENT'
     ? `${listing.error.code ?? 'ERROR'}: ${listing.error.message}` : undefined;
@@ -87,7 +91,7 @@ export async function diagnoseProfile(profileRoot: string, backupsRoot = join(pr
     profileRoot,
     supportedSchema: SCHEMA_VERSION,
     exists: entries !== null,
-    empty: listing.error?.code === 'ENOENT' || (entries !== null && !entries.some(isProfileContent)),
+    empty: listing.error?.code === 'ENOENT' || listing.empty,
     ...(directoryError ? { directoryError } : {}),
     entries: entries ?? [],
     manifest: entries ? await manifestSummary(profileRoot) : null,
@@ -129,14 +133,8 @@ export interface ProblemText { title: string; message: string; detail: string }
 
 const KEEP = 'AhaStudio 不会用空数据库覆盖你的工作区，也不会删除任何现有文件。';
 
-export function describeStartup(kind: StartupProblem | 'first-start' | 'newer'): ProblemText {
+export function describeStartup(kind: StartupProblem | 'newer'): ProblemText {
   switch (kind) {
-    case 'first-start': return {
-      title: '欢迎使用 AhaStudio', message: '欢迎使用 AhaStudio',
-      detail: '当前数据目录下没有找到工作区数据。第一次使用请选择「新建工作区」，它只用来保存设置、对话和任务等数据；'
-        + '新建时不会在磁盘上创建代码项目或 Git 仓库，也不会改动你的任何文件。\n\n'
-        + '如果你之前用过 AhaStudio，但当前找不到原来的数据，请选择从备份恢复；AhaStudio 无法自动区分这两种情况。' + BACKUP_SCOPE_NOTE,
-    };
     case 'newer': return {
       title: 'AhaStudio', message: '工作区由更高版本的 AhaStudio 创建',
       detail: '此版本只识别它，不修改任何文件：不升级、不修复、不启动 Agent、不整理记忆、不清理文件。请使用新版本打开；'
@@ -175,10 +173,9 @@ export interface StartupError { code?: string; message: string }
 export type StartupResult<P> =
   | {
     kind: 'opened'; profile: P; restored: Awaited<ReturnType<typeof applyPendingRestore>>;
-    /** This call created the Profile: the person chose a new workspace and the directory was empty. */
+    /** The worker started a new batch under the lock, not a restore or a resumed initialization. */
     created: boolean;
   }
-  | { kind: 'first-start'; diagnostics: ProfileDiagnostics }
   | { kind: 'newer'; diagnostics: ProfileDiagnostics }
   | { kind: 'failed'; problem: StartupProblem; error: StartupError; diagnostics: ProfileDiagnostics };
 
@@ -188,12 +185,12 @@ export function startupError(error: unknown): StartupError {
 }
 
 /**
- * Applies a confirmed restore, then opens the Profile. An empty Profile is created only with
- * `create` (the person chose a new workspace); a newer Profile is closed again without any change.
+ * Applies a confirmed restore first. Only the worker, under lock, may initialize an empty Profile.
  * No service may start before this returns `opened`.
  */
-export async function startProfile<P extends { readOnly: boolean; close(): Promise<void> }>(input: {
-  profilesRoot: string; profileRoot: string; backupsRoot?: string; open: (directory: string) => Promise<P>; create?: boolean;
+export async function startProfile<P extends { created: boolean; readOnly: boolean; close(): Promise<void> }>(input: {
+  profilesRoot: string; profileRoot: string; backupsRoot?: string;
+  open: (directory: string, restoreFrom: undefined, options: { allowCreate: boolean }) => Promise<P>;
 }): Promise<StartupResult<P>> {
   const backupsRoot = input.backupsRoot ?? join(input.profileRoot, 'backups');
   let restored: Awaited<ReturnType<typeof applyPendingRestore>>;
@@ -203,10 +200,15 @@ export async function startProfile<P extends { readOnly: boolean; close(): Promi
     return { kind: 'failed', problem: 'restore', error: startupError(error), diagnostics: await diagnoseProfile(input.profileRoot, backupsRoot) };
   }
   const before = await diagnoseProfile(input.profileRoot, backupsRoot);
-  if (before.empty && !input.create) return { kind: 'first-start', diagnostics: before };
+  if (before.directoryError) {
+    const code = before.directoryError.split(':')[0];
+    return { kind: 'failed', problem: code === 'EACCES' || code === 'EPERM' ? 'permission' : 'io',
+      error: { code, message: before.directoryError }, diagnostics: before };
+  }
+  const allowCreate = before.empty && !restored.applied;
   let profile: P;
   try {
-    profile = await input.open(input.profileRoot);
+    profile = await input.open(input.profileRoot, undefined, { allowCreate });
   } catch (error) {
     const diagnostics = await diagnoseProfile(input.profileRoot, backupsRoot);
     return { kind: 'failed', problem: classifyStartupError(error, diagnostics), error: startupError(error), diagnostics };
@@ -215,7 +217,7 @@ export async function startProfile<P extends { readOnly: boolean; close(): Promi
     await profile.close();
     return { kind: 'newer', diagnostics: await diagnoseProfile(input.profileRoot, backupsRoot) };
   }
-  return { kind: 'opened', profile, restored, created: Boolean(input.create) && before.empty && !restored.applied };
+  return { kind: 'opened', profile, restored, created: allowCreate && profile.created };
 }
 
 /**
@@ -224,16 +226,12 @@ export async function startProfile<P extends { readOnly: boolean; close(): Promi
  * `<name>.before-restore-*`.
  */
 export async function restoreAtStartup(input: {
-  generationDir: string; profilesRoot: string; profileRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean;
+  generationDir: string; profilesRoot: string; profileRoot: string; openProfile: OpenForRestore; allowIncomplete?: boolean; confirmed?: BackupManifest;
 }): Promise<{ manifest: BackupManifest; preservedAs: string | null }> {
-  // The Profile is closed here, so a pending restore that can never be applied may be dropped explicitly.
-  const prepared = await prepareRestore({
-    generationDir: input.generationDir, profilesRoot: input.profilesRoot, openProfile: input.openProfile, allowIncomplete: input.allowIncomplete,
-    discardStale: true,
-  });
-  requestRestore(input.profilesRoot, prepared);
-  const applied = await applyPendingRestore(input.profilesRoot, basename(input.profileRoot));
-  return { manifest: prepared.manifest, preservedAs: applied.preservedAs };
+  const name = basename(input.profileRoot);
+  const manifest = await armStartupRestore(input, name);
+  const applied = await applyPendingRestore(input.profilesRoot, name);
+  return { manifest, preservedAs: applied.preservedAs };
 }
 
 /**

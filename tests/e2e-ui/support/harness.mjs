@@ -95,7 +95,7 @@ function installStubsScript() {
         properties: options.properties ?? [],
       });
       if (!expectation) return Promise.resolve({ canceled: true, filePaths: [] });
-      return Promise.resolve({ canceled: false, filePaths: expectation.filePaths });
+      return Promise.resolve({ canceled: !!expectation.canceled, filePaths: expectation.filePaths });
     };
     dialog.showSaveDialog = (...args) => {
       const options = optionsOf(args);
@@ -123,7 +123,7 @@ function installStubsScript() {
       }
       state.calls.push({
         kind: 'messageBox', title: options.title ?? null, message: options.message ?? null,
-        detail: options.detail ?? null, buttons, response, unexpected: !matched,
+        detail: options.detail ?? null, buttons, response, defaultId: options.defaultId, cancelId, unexpected: !matched,
       });
       return Promise.resolve({ response, checkboxChecked: false });
     };
@@ -149,11 +149,12 @@ function installStubsScript() {
  * Launches the real built app hidden, installs the dialog stubs, asserts the isolation guards and
  * returns the launch handle. `ctx` tracks it for artifacts and teardown.
  */
-export async function launchApp(ctx, { label, roomShell = false, createProfile = false } = {}) {
+export async function launchApp(ctx, { label, roomShell = false, firstRun = false, expectBlocked = false } = {}) {
   const index = ctx.launches.length;
-  const fixtureOnly = createProfile || ctx.env.AHA_E2E_FIXTURE_ONLY === '1';
+  const fixtureOnly = firstRun || expectBlocked || ctx.env.AHA_E2E_FIXTURE_ONLY === '1';
   const entry = fixtureOnly ? join(REPO_ROOT, 'tests/e2e-ui/support/room-bootstrap.mjs') : REPO_ROOT;
-  const env = { ...ctx.env, AHA_E2E_CREATE_PROFILE: createProfile ? '1' : '0' };
+  const env = { ...ctx.env };
+  if (firstRun) assert.equal(existsSync(join(ctx.userData, 'profiles/default/profile.json')), false, 'never prebuild first run');
   if (fixtureOnly && process.platform !== 'win32') env.PATH = [ctx.root, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':');
   const electronApp = await electron.launch({
     executablePath: electronBinary,
@@ -199,8 +200,22 @@ export async function launchApp(ctx, { label, roomShell = false, createProfile =
     if (app.isPackaged) throw new Error('app must not be packaged in the E2E harness');
   }, ctx.userData);
 
-  if (createProfile) await waitFor('first-start workspace creation', () =>
-    electronApp.evaluate(() => globalThis.__ahaE2eCreatedProfile));
+  if (fixtureOnly) {
+    const startup = await waitFor('a real main window or native startup blocker', () =>
+      electronApp.evaluate(({ BrowserWindow }) => {
+        const dialogs = globalThis.__ahaStartupDialogs;
+        const windows = BrowserWindow.getAllWindows().length;
+        return dialogs && (dialogs.length || windows) ? { dialogs, windows } : null;
+      }));
+    if (expectBlocked) {
+      assert.equal(startup.windows, 0);
+      assert.equal(startup.dialogs.length, 1);
+      launch.blocker = startup.dialogs[0];
+      await electronApp.evaluate(installStubsScript());
+      return launch;
+    }
+    assert.deepEqual(startup.dialogs, [], 'no native dialog before the main window');
+  }
   await electronApp.evaluate(installStubsScript());
 
   const page = await electronApp.firstWindow();
@@ -247,7 +262,7 @@ export async function launchApp(ctx, { label, roomShell = false, createProfile =
 
   // Let the room consume the one-shot invitation before querying it from this test.
   await page.locator('.room-shell').waitFor({timeout:30000});
-  if (createProfile) await page.locator('.room-onboarding').waitFor();
+  if (firstRun) await page.locator('.room-onboarding').waitFor();
   if(!roomShell) await page.getByRole('button',{name:'开发工作台'}).click();
   if(!roomShell) await page.locator('.wl, .local-terminal-workspace').first().waitFor({ state: 'visible', timeout: 30_000 });
   const onboarding = await page.evaluate(() => window.vibeMeet.onboarding.get().catch(() => null));
@@ -255,7 +270,7 @@ export async function launchApp(ctx, { label, roomShell = false, createProfile =
     !onboarding || onboarding.autoShow !== true,
     `onboarding invitation must already be consumed: ${JSON.stringify(onboarding)}`,
   );
-  if (!createProfile) assert.equal(await page.locator('.room-onboarding').count(), 0);
+  if (!firstRun) assert.equal(await page.locator('.room-onboarding').count(), 0);
   assert.equal(
     await page.locator('.workspace-overlay.is-quick-start').count(),
     0,
@@ -329,7 +344,7 @@ function drainedShutdownRecords(userData) {
  * which skips `will-quit`, after a synchronous FATAL shutdown record — and `main.log` records the
  * flushed `[shutdown] drained` info entry.
  */
-export async function quitApp(launch) {
+export async function quitApp(launch, trigger) {
   const { electronApp, child, ctx, index } = launch;
   await assertNoVisibleWindow(launch);
   await dialogs(launch).assertClean();
@@ -356,7 +371,8 @@ export async function quitApp(launch) {
   const fatalBefore = fatalShutdownRecords(ctx.userData).length;
   const drainedBefore = drainedShutdownRecords(ctx.userData).length;
   const exited = once(child, 'exit');
-  void electronApp.evaluate(({ app }) => app.quit()).catch(() => { /* target closed mid-evaluate */ });
+  if (trigger) await trigger();
+  else void electronApp.evaluate(({ app }) => app.quit()).catch(() => { /* target closed mid-evaluate */ });
   let deadline;
   const result = await Promise.race([
     exited,

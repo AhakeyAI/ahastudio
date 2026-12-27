@@ -954,10 +954,6 @@ export interface ArtifactEvidencePacket {
   };
   excerpts: ArtifactEvidenceExcerpt[];
   sceneState?: Record<string, unknown>;
-  privacy: {
-    verified: boolean;
-    redacted: boolean;
-  };
 }
 
 export type ArtifactMeta = Pick<ArtifactDescriptor, 'artifactId'|'entry'|'snapshotId'|'kind'|'buildPreview'>;
@@ -978,7 +974,7 @@ export type ArtifactOpen = {cwd:string;kind:ArtifactSurfaceKind;entry:string;sna
 export type ArtifactResult = {instanceId:string;descriptor:ArtifactDescriptor;url:string;sceneRestored:boolean;state:Omit<ProbeState,'instanceId'>};
 type ArtReply<T = {}> = Promise<({ok:true} & T) | {ok:false;error:string;engineIssue?:import('../electron/artifacts/room-model-state').RoomEngineIssue}>;
 
-export type ArtifactFrame={lines:string[];ansi:string;cols:number;rows:number;alive:boolean;revision:string;redacted:boolean};
+export type ArtifactFrame={lines:string[];ansi:string;cols:number;rows:number;alive:boolean;revision:string};
 export type ArtifactScene={left:number;top:number;sheet?:string;page?:number;zoom?:number};
 export type DocumentRequest={instanceId:string;snapshotId:string};
 export type ArtifactSheet={name:string;cells:Record<string,string>;rows:number;cols:number};
@@ -1172,6 +1168,7 @@ export interface VibeMeetApi {
     create: () => Promise<IpcResult<ProfileBackupSummary>>;
     list: () => Promise<IpcResult<ProfileBackupSummary[]>>;
     restore: (id: string) => Promise<IpcResult<{ scheduled: boolean }>>;
+    restoreExternal: () => Promise<IpcResult<{ scheduled: boolean }>>;
     reviews: () => Promise<IpcResult<DeliveryReviewSummary[]>>;
     resolveReview: (id: string, note?: string | null) => Promise<IpcResult<{ resolved: true }>>;
   };

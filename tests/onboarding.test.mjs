@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { ipcMain, webContents } from 'electron';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import { createProfileBackup } from '../dist-electron/persistence/profile-backup.js';
-import { describeStartup, restoreAtStartup, startProfile } from '../dist-electron/persistence/profile-startup.js';
+import { restoreAtStartup, startProfile } from '../dist-electron/persistence/profile-startup.js';
 import { getSettings, installSettings, updateSettings } from '../dist-electron/store.js';
 import { createOnboardingHost, normalizeOnboardingRecord } from '../dist-electron/onboarding.js';
 import { registerOnboardingIpc } from '../dist-electron/ipc/onboarding.js';
@@ -19,13 +19,13 @@ function tempRoot(t, prefix = 'aha-b3-onboarding-') {
   return root;
 }
 
-const startWith = (root, create = false) => startProfile({
-  profilesRoot: join(root, 'profiles'), profileRoot: join(root, 'profiles', 'default'), open: openProfile, create,
+const startWith = root => startProfile({
+  profilesRoot: join(root, 'profiles'), profileRoot: join(root, 'profiles', 'default'), open: openProfile,
 });
 
 /** One app run: open (or create) the Profile, install its settings, and wire the host like main.ts does. */
-async function run(root, { create = false, now = () => 1_000 } = {}) {
-  const result = await startWith(root, create);
+async function run(root, { now = () => 1_000 } = {}) {
+  const result = await startWith(root);
   if (result.kind !== 'opened') return { result };
   await installSettings(result.profile.appState);
   const host = createOnboardingHost({ read: () => getSettings().onboarding, write: (record) => updateSettings({ onboarding: record }), now });
@@ -33,22 +33,10 @@ async function run(root, { create = false, now = () => 1_000 } = {}) {
   return { result, host, close: () => result.profile.close() };
 }
 
-test('first start text: welcome title, what the local workspace is, and that no project or repository is created', () => {
-  const text = describeStartup('first-start');
-  assert.equal(text.title, '欢迎使用 AhaStudio');
-  assert.match(text.message, /欢迎使用 AhaStudio/);
-  assert.match(text.detail, /设置.*对话.*任务/);
-  assert.match(text.detail, /不会.*代码项目.*Git 仓库/);
-  assert.match(text.detail, /备份/);
-});
-
 test('fresh install: only the run that created the Profile opens the guide; a later run never forces it', async (t) => {
   const root = tempRoot(t);
-  const first = await startWith(root);
-  assert.equal(first.kind, 'first-start', 'nothing exists until the person chooses');
-  assert.deepEqual(readdirSync(root), []);
-
-  const created = await run(root, { create: true });
+  const created = await run(root);
+  assert.equal(created.result.kind, 'opened');
   assert.equal(created.result.created, true);
   assert.deepEqual(created.host.snapshot(), { autoShow: true, status: 'pending' });
   assert.deepEqual(created.host.takeInitialSnapshot(), { autoShow: true, status: 'pending' });
@@ -56,15 +44,15 @@ test('fresh install: only the run that created the Profile opens the guide; a la
   await created.close();
 
   // Mid-exit: the person quit with the guide open. The next start opens the existing Profile.
-  const again = await run(root, { create: true });
-  assert.equal(again.result.created, false, 'create on a non-empty Profile does not count as creating it');
+  const again = await run(root);
+  assert.equal(again.result.created, false, 'an existing Profile is never a new batch');
   assert.deepEqual(again.host.snapshot(), { autoShow: false, status: 'pending' });
   await again.close();
 });
 
 test('skip and completion are kept in the settings document and survive a restart; completion is never undone', async (t) => {
   const root = tempRoot(t);
-  const created = await run(root, { create: true, now: () => 5_000 });
+  const created = await run(root, { now: () => 5_000 });
   const skipped = await created.host.report('skipped');
   assert.deepEqual(skipped, { autoShow: false, status: 'skipped' });
   assert.deepEqual(getSettings().onboarding, { status: 'skipped', at: 5_000, outcome: 'skipped' });
@@ -88,7 +76,7 @@ test('skip and completion are kept in the settings document and survive a restar
 
 test('dismissing (Esc / close) stops the guide for this run only and writes nothing', async (t) => {
   const root = tempRoot(t);
-  const created = await run(root, { create: true });
+  const created = await run(root);
   const before = structuredClone(getSettings().onboarding);
   assert.deepEqual(await created.host.report('dismissed'), { autoShow: false, status: 'pending' });
   assert.deepEqual(getSettings().onboarding, before);
@@ -97,9 +85,9 @@ test('dismissing (Esc / close) stops the guide for this run only and writes noth
 
 test('an existing Profile never opens the guide, even with no record at all (older builds)', async (t) => {
   const root = tempRoot(t);
-  const created = await startWith(root, true);
+  const created = await startWith(root);
   await created.profile.close();
-  const opened = await run(root, { create: true });
+  const opened = await run(root);
   assert.equal(opened.result.created, false);
   assert.equal(getSettings().onboarding, undefined, 'nothing is written for a Profile this run did not create');
   assert.deepEqual(opened.host.snapshot(), { autoShow: false, status: null });
@@ -108,7 +96,7 @@ test('an existing Profile never opens the guide, even with no record at all (old
 
 test('a Profile restored from a backup into an empty directory does not open the guide', async (t) => {
   const source = tempRoot(t);
-  const made = await startWith(source, true);
+  const made = await startWith(source);
   const dir = join(source, 'profiles', 'default');
   try {
     await createProfileBackup(made.profile, { profileRoot: dir, backupsRoot: join(source, 'backups') });
@@ -116,24 +104,22 @@ test('a Profile restored from a backup into an empty directory does not open the
   const generation = join(source, 'backups', readdirSync(join(source, 'backups')).find((name) => !name.startsWith('.')));
 
   const target = tempRoot(t);
-  assert.equal((await startWith(target)).kind, 'first-start');
+  assert.deepEqual(readdirSync(target), []);
   await restoreAtStartup({ generationDir: generation, profilesRoot: join(target, 'profiles'), profileRoot: join(target, 'profiles', 'default'), openProfile });
-  const restored = await run(target, { create: true });
+  const restored = await run(target);
   assert.equal(restored.result.created, false);
   assert.deepEqual(restored.host.snapshot(), { autoShow: false, status: null });
   await restored.close();
 });
 
-test('a missing database refuses to start and reports no creation, with or without create', async (t) => {
+test('a missing database refuses to start and reports no creation', async (t) => {
   const root = tempRoot(t);
-  const made = await startWith(root, true);
+  const made = await startWith(root);
   await made.profile.close();
   rmSync(join(root, 'profiles', 'default', 'runtime.db'));
-  for (const create of [false, true]) {
-    const result = await startWith(root, create);
-    assert.equal(result.kind, 'failed');
-    assert.equal('created' in result, false);
-  }
+  const result = await startWith(root);
+  assert.equal(result.kind, 'failed');
+  assert.equal('created' in result, false);
 });
 
 test('stored records are normalized; malformed ones are dropped rather than guessed', () => {

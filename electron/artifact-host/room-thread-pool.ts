@@ -1,7 +1,7 @@
 import type { AgentSessionManager, AgentSessionInfo } from '../orchestration/agent-session-manager.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Thread } from './room-turn.js';
-import { finalReply, publicText } from './room-stream.js';
+import { parseReply } from './room-stream.js';
 
 type Idle = { session: AgentSessionInfo; scope: string; timer: NodeJS.Timeout };
 // Only successful, read-only conversations can stay warm. A writer always closes
@@ -110,7 +110,7 @@ export class RoomThreadPool {
           output: (prior?.output ?? 0) + (usage?.outputTokens ?? usage?.output_tokens ?? 0),
           cached: (prior?.cached ?? 0) + (usage?.cachedInputTokens ?? usage?.cached_input_tokens ?? 0),
           summary: fresh
-            ? [...context.map((t) => publicText(t)), finalReply(answer).text.slice(0, 1600)].join('\n')
+            ? [...context, parseReply(answer).text.slice(0, 1600)].join('\n')
             : undefined,
         };
         if (fresh || !session.permission.readOnly || !this.agents.roomReady?.(id)) return false;

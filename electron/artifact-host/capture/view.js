@@ -58,7 +58,6 @@
     anchor = region = null;
     footer.hidden = canvas.hidden = true;
     canvas.width = canvas.height = 0;
-    $('#safe').checked = false;
     $('#confirm').disabled = true;
   }
   function stop(note = '已停止') {
@@ -94,7 +93,7 @@
     canvas.height = h;
     canvas.hidden = false;
     ctx.drawImage(img, 0, 0);
-    status('拖动选择，隐私不明请取消');
+    status('拖动圈选要保存的区域');
   }
   function point(e) {
     const b = canvas.getBoundingClientRect(),
@@ -143,10 +142,10 @@
     ctx.lineWidth = 2;
     ctx.strokeRect(x - 1, y - 1, w + 2, h + 2);
     footer.hidden = false;
+    $('#confirm').disabled = false;
   };
-  $('#safe').onchange = () => ($('#confirm').disabled = !$('#safe').checked);
   $('#confirm').onclick = () => {
-    if (!region || !active || !$('#safe').checked) return;
+    if (!region || !active || $('#confirm').disabled) return;
     const { x, y, w, h } = region,
       width = canvas.width,
       height = canvas.height;
@@ -164,7 +163,6 @@
     const png=c.toDataURL();
     $('#confirm').disabled=true;
     send('confirm', {
-      confirmed: true,
       width,
       height,
       rect: { x: x / width, y: y / height, width: w / width, height: h / height },

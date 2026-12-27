@@ -159,6 +159,13 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
       onEnd('workstream');
     });
   }
+  function restoreExternal() {
+    void run('正在准备恢复…', async () => {
+      const reply = await api.profileBackup?.restoreExternal();
+      if (!reply?.ok) setError(reply?.error || '无法恢复备份，请稍后重试。');
+      else if (reply.value.scheduled) setNote('即将重启并切换到所选备份');
+    });
+  }
   const skip = () => {
     if (!running.current) onEnd('skipped');
   };
@@ -272,6 +279,9 @@ export function RoomOnboardingView({ firstRun, visible, onEnd, busy, onConfigure
         {error && <p role="alert">{error}</p>}
         {(operation || note) && <p className="ro-status" role="status">{operation || note}</p>}
         <div className="ro-footer">
+          <Button className="ro-restore" size="sm" variant="ghost" disabled={blocked} onClick={restoreExternal}>
+            已有旧数据？从外部备份恢复…
+          </Button>
           {step === 1 ? (
             <>
               <span>{firstRun ? '可在「设置 › CLI 与 Agent」重新打开引导' : '关闭后返回讨论室'}</span>

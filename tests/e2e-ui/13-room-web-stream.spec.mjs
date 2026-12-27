@@ -34,8 +34,11 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
   ];
   const tail = '\n```';
   const rest = parts.map(([, chunk]) => chunk).join('') + tail;
-  const examples = "\n\n`export DB_PASSWORD=abc]FAKE_BRACKET`\n\nhttps://o'brien:FAKE_URL@example.invalid/path";
-  const rich = '\n\n中文**“按钮文案”**中文\n\n- 检查验证码按钮\n- design token\n\n```js\nconst value = 1;\n```\n\n[本地](file:///etc) [脚本](javascript:alert) ![图](https://example.invalid/p) <img src="bad" onerror="alert()"> TASK-42';
+  const examples = "\n\n`export DB_PASSWORD=abc]FAKE_BRACKET`\n\nhttps://o'brien:FAKE_URL@example.invalid/path" +
+    '\n\n<redacted>\n验证码模块仍有两项未完成\n请检查密码输入框\n\n前<redacted>后 `<redacted>`\n\n```txt\n<redacted>\n```';
+  const rich = '\n\n中文**“按钮文案”**中文\n\n- 检查验证码按钮\n- design token\n\n```js\nconst value = 1;\n```' +
+    '\n\n[本地](file:///etc) [脚本](javascript:alert) ![图](https://example.invalid/p) <img src="bad" onerror="alert()"> TASK-42' +
+    '\n\n[外链](https://example.invalid)\n\n<script>window.unsafe = true</script>\n\n<div>隐藏块</div>';
   if (text.split('当前用户请求：').at(-1).includes('只读核对选区事实')) {
     answer = '独立结果 Authorization: Basic FAKE_REVIEW SECRET_KEY=FAKE_REVIEW https://alice:1234!FAKE_REVIEW@example.invalid/' +
       typed + rest + examples + rich;
@@ -408,8 +411,8 @@ spec(
     await page.fill('#question', '@阿澈 检查支付区域 API_KEY=FAKE_INPUT');
     await page.press('#question', 'Enter');
     const cases = [
-      ['continuation', 'curl -u *** https://example.invalid'],
-      ['argv', 'curl --user *** https://example.invalid'],
+      ['continuation', 'curl -u \\ demo:FAKE_DEMO https://example.invalid'],
+      ['argv', "curl --user 'demo:one FAKE_DEMO' https://example.invalid"],
     ];
     const gitCommand = 'git add --update src/ && git status --untracked-files=all';
     for (const [id, expected] of cases) {
@@ -422,24 +425,24 @@ spec(
       const stream = await page.evaluate(() => window.patches.at(-1).stream);
       assert.equal(stream.activities.at(-1).detail, expected);
       assert.equal(stream.progress, '正在执行命令 · ' + expected);
-      assert.doesNotMatch(card + (await running.innerText()), /FAKE_|demo:|PRIVATE/);
+      assert.doesNotMatch(card + (await running.innerText()), /PRIVATE/);
       t.diagnostic(id + ' floating card and live step verified ' + expected);
       release(id);
     }
-    const liveCommand = 'curl -u *** https://example.invalid/original';
-    await waitFor('floating card masks only the credential', async () =>
+    const liveCommand = 'curl -u demo:FAKE_DEMO https://example.invalid/original';
+    await waitFor('floating card preserves the received command', async () =>
       (await probe('document.querySelector("#text").textContent', true)).includes(liveCommand),
     );
     const live = await page.locator('.workSteps').innerText();
     assert.ok(live.includes(liveCommand));
     assert.ok(live.includes('rg "token" src/'));
-    assert.doesNotMatch(live, /FAKE_|PRIVATE/);
-    assert.doesNotMatch(await probe('document.querySelector("#text").textContent', true), /FAKE_|PRIVATE/);
+    assert.doesNotMatch(live, /PRIVATE/);
+    assert.doesNotMatch(await probe('document.querySelector("#text").textContent', true), /PRIVATE/);
     release('after-command');
     await page.locator('.workSteps[open] [data-kind=tool_call]').filter({ hasText: '更新预览' }).waitFor();
     const work = await page.locator('.workSteps').innerText();
     assert.match(work, /检查页面/);
-    const finalCommand = 'curl --user=*** https://example.invalid';
+    const finalCommand = 'curl --user="demo:FAKE_LONG" https://example.invalid';
     assert.ok(work.includes(finalCommand));
     assert.match(work, /site\/layout.css/);
     assert.match(work, /整理计划.*核对按钮位置/);
@@ -458,31 +461,35 @@ spec(
     assert.ok(await page.locator('.receipt').isVisible());
     const checkPartial = async (expected) => {
       const card = () => probe('document.querySelector("#text").textContent', true);
-      await waitFor('partial value masked on dock', async () => (await card()).includes(expected));
+      await waitFor('partial value on dock', async () => (await card()).includes(expected.slice(-90)));
       await page.locator('.answer').filter({ hasText: expected }).waitFor();
       const patch = await page.evaluate(() => window.patches.at(-1).stream.text);
       assert.ok(patch.includes(expected));
-      assert.doesNotMatch((await card()) + patch + (await page.locator('#messages').innerText()), /FAKE_|abc,user=/);
+      assert.equal(await card(), patch.slice(-90));
+      assert.doesNotMatch((await card()) + patch + (await page.locator('#messages').innerText()), /PRIVATE/);
       t.diagnostic('Verified dock, IPC and live text before next delta ' + expected);
     };
-    await checkPartial('DB_PASSWORD=*** 密码输入框 TOKEN=*** .sk-title SECRET_KEY=*** redis://:***');
+    await checkPartial('DB_PASSWORD==FAKE_LITERAL 密码输入框 TOKEN=FAKE_STREAM .sk-title SECRET_KEY=FAKE_SYNTH redis://:FAKE_');
     release('grow');
-    await checkPartial('const API_KEY: string = "***');
+    await checkPartial('const API_KEY: string = "FAKE_TYP');
     release('typed');
     for (const [name, expected] of [
-      ['grouped', 'const API_KEY = ("***'],
-      ['named', 'login(user: "Alice", password: "***'],
-      ['multiple', 'const username = "Alice", API_KEY: string = "***'],
-      ['exports', 'export X=x DB_PASSWORD=***'],
-      ['inline', 'DB_PASSWORD=*** printenv DB_PASSWORD'],
-      ['env-prefix', 'DB_PASSWORD = ***'],
-      ['env-tail', 'DB_PASSWORD = ***\n# end of value'],
-      ['default', 'const auth = (token: "auto" | string = "***'],
-      ['flow', 'credentials: {password: ***, user: dev}'],
+      ['grouped', 'const API_KEY = ("FAKE_GRO'],
+      ['named', 'login(user: "Alice", password: "FAKE_PAR'],
+      ['multiple', 'const username = "Alice", API_KEY: string = "FAKE_TYP'],
+      ['exports', 'export X=x DB_PASSWORD=abc,user=FAKE_PA'],
+      ['inline', 'DB_PASSWORD=abc,user=FAKE_INLINE printenv DB_PASSWORD'],
+      ['env-prefix', 'DB_PASSWORD = FAKE_ENV'],
+      ['env-tail', 'DB_PASSWORD = FAKE_ENV(7!\n# end of value'],
+      ['default', 'const auth = (token: "auto" | string = "FAKE_DEF'],
+      ['flow', 'credentials: {password: FAKE_YAML!9, user: dev}'],
     ]) {
       await checkPartial(expected);
       release(name);
     }
+    const placeholder = '<redacted>\n验证码模块仍有两项未完成\n请检查密码输入框';
+    await page.locator('.answer p', { hasText: placeholder }).waitFor();
+    assert.ok(await page.evaluate((sample) => window.patches.some(p => p.stream.text?.includes(sample)), placeholder));
     await page.waitForFunction(() => {
       const el = document.querySelector('#scroll');
       return el.scrollHeight > el.clientHeight + 500 && el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
@@ -510,38 +517,51 @@ spec(
     await waitFor('historical selection located', marked);
     await page.getByRole('button', { name: '独立核对选区' }).click();
     const preserved = [
-      'const API_KEY = ("***");',
-      'login(user: "Alice", password: "***")',
-      'const username = "Alice", API_KEY: string = "***";',
-      'export X=x DB_PASSWORD=***',
-      'DB_PASSWORD=*** printenv DB_PASSWORD',
-      'DB_PASSWORD = ***',
-      'const auth = (token: "auto" | string = "***") => token;',
+      'const API_KEY = ("FAKE_GROUPED");',
+      'login(user: "Alice", password: "FAKE_PARAM")',
+      'const username = "Alice", API_KEY: string = "FAKE_TYPED2";',
+      'export X=x DB_PASSWORD=abc,user=FAKE_PAIR',
+      'DB_PASSWORD=abc,user=FAKE_INLINE printenv DB_PASSWORD',
+      'DB_PASSWORD = FAKE_ENV(7!',
+      'const auth = (token: "auto" | string = "FAKE_DEFAULT") => token;',
       'const parse = (token: "kind" | "tag") => token;',
-      'credentials: {password: ***, user: dev}',
+      'credentials: {password: FAKE_YAML!9, user: dev}',
       'let token; token = await getAccessToken();',
       'const session = { token: getAccessToken() };',
     ];
-    const verifyMarkdown = async () => {
+    const verifyMarkdown = async (page, phase) => {
       await page.locator('#messages summary', { hasText: '独立核对' }).click();
       const answers = page.locator('#messages .answer');
-      await answers.filter({ hasText: '独立结果 Authorization: Basic ***' }).waitFor();
-      await answers.filter({ hasText: '.sk-title SECRET_KEY=*** redis://:***@example.invalid:6379/0' }).waitFor();
-      await answers.filter({ hasText: 'SECRET_KEY=*** https://alice:***@example.invalid/' }).waitFor();
+      await answers.filter({ hasText: '独立结果 Authorization: Basic FAKE_REVIEW' }).waitFor();
+      await answers.filter({ hasText: '.sk-title SECRET_KEY=FAKE_SYNTH redis://:FAKE_PARTIAL@example.invalid:6379/0' }).waitFor();
+      await answers.filter({ hasText: 'SECRET_KEY=FAKE_REVIEW https://alice:1234!FAKE_REVIEW@example.invalid/' }).waitFor();
+      for (const prefix of ['首段内容', '独立结果 Authorization: Basic FAKE_REVIEW']) {
+        const answer = answers.filter({ hasText: prefix });
+        const paragraph = answer.locator('p', { hasText: '验证码模块仍有两项未完成' });
+        assert.ok(await paragraph.isVisible());
+        assert.equal(await paragraph.innerText(), placeholder);
+        assert.equal(await answer.locator('p', { hasText: '前<redacted>后' }).textContent(), '前<redacted>后 <redacted>');
+        assert.equal(await answer.locator('p code', { hasText: '<redacted>' }).textContent(), '<redacted>');
+        assert.equal(await answer.locator('pre code.language-txt').textContent(), '<redacted>\n');
+        assert.equal(await answer.locator('redacted').count(), 0);
+        t.diagnostic(phase + ' ' + prefix + ' placeholder, Chinese paragraph and code verified');
+      }
       assert.equal(await answers.locator('strong', { hasText: '“按钮文案”' }).count(), 2);
       assert.equal(await answers.locator('li', { hasText: '验证码按钮' }).count(), 2);
       assert.equal(await answers.locator('pre code', { hasText: 'const value' }).count(), 2);
-      assert.equal(await answers.locator('pre code', { hasText: 'const API_KEY: string = "***";' }).count(), 2);
+      assert.equal(await answers.locator('pre code', { hasText: 'const API_KEY: string = "FAKE_TYPED";' }).count(), 2);
       assert.equal(await answers.locator('pre code', { hasText: 'function parse(token: string)' }).count(), 2);
       assert.equal(await answers.locator('pre code', { hasText: 'const token = await getAccessToken();' }).count(), 2);
       for (const line of preserved) assert.equal(await answers.locator('pre code', { hasText: line }).count(), 2, line);
-      assert.equal(await answers.filter({ hasText: "https://o'brien:***@example.invalid/path" }).count(), 2);
-      assert.equal(await answers.locator('code', { hasText: 'export DB_PASSWORD=***' }).count(), 2);
-      assert.equal(await answers.locator('a,img,script,[onerror]').count(), 0);
-      assert.doesNotMatch(await page.locator('#messages').innerText(), /FAKE_/);
+      assert.equal(await answers.filter({ hasText: "https://o'brien:FAKE_URL@example.invalid/path" }).count(), 2);
+      assert.equal(await answers.locator('code', { hasText: 'export DB_PASSWORD=abc]FAKE_BRACKET' }).count(), 2);
+      assert.equal(await answers.locator('span', { hasText: '外链' }).count(), 2);
+      assert.equal(await answers.locator('a,img,script,div,[onerror],[href],[src]').count(), 0);
+      assert.equal(await answers.filter({ hasText: '隐藏块' }).count(), 0);
+      assert.match(await page.locator('#messages').innerText(), /API_KEY=FAKE_INPUT/);
       assert.equal(await answers.filter({ hasText: 'TASK-42' }).count(), 2);
     };
-    await verifyMarkdown();
+    await verifyMarkdown(page, 'current');
     await page.click('#chatClear');
     await probe("document.querySelector('#ticker').removeAttribute('data-private')");
     await captureOverlay(
@@ -575,7 +595,7 @@ spec(
     assert.ok(patches.length >= 4 && patches.every((p) => !p.rows && p.stream.rowId));
     assert.doesNotMatch(
       JSON.stringify([patches, exposed]),
-      /PRIVATE|FAKE_(?:DEMO|LONG)|SYNTHETIC_PAINT|assignments|"answer"|base64/,
+      /PRIVATE|SYNTHETIC_PAINT|assignments|"answer"|base64/,
     );
     const history = join(ctx.userData, 'profiles', 'default', 'artifact-rooms');
     const rows = readdirSync(history)
@@ -583,20 +603,24 @@ spec(
       .map((file) => JSON.parse(readFileSync(join(history, file), 'utf8')))
       .find((rows) => rows[0]?.packet);
     assert.equal(rows[0].packet.screenshot.sha256, hash);
-    assert.equal(rows[0].packet.privacy.verified, false);
+    assert.equal('privacy' in rows[0].packet, false);
     assert.equal(rows[1].job.activities.length, 9);
-    assert.match(rows[1].job.review, /Basic \*\*\*/);
-    assert.ok(rows[1].job.review.includes('SECRET_KEY=*** https://alice:***@example.invalid/'));
-    assert.ok(rows[1].text.includes('.sk-title SECRET_KEY=*** redis://:***@example.invalid:6379/0'));
-    assert.ok(rows[1].text.includes('首段内容 DB_PASSWORD=*** 密码输入框'));
+    assert.match(rows[1].job.review, /Basic FAKE_REVIEW/);
+    assert.ok(rows[1].job.review.includes('SECRET_KEY=FAKE_REVIEW https://alice:1234!FAKE_REVIEW@example.invalid/'));
+    assert.ok(rows[1].text.includes('.sk-title SECRET_KEY=FAKE_SYNTH redis://:FAKE_PARTIAL@example.invalid:6379/0'));
+    assert.ok(rows[1].text.includes('首段内容 DB_PASSWORD==FAKE_LITERAL 密码输入框'));
     for (const text of [rows[1].text, rows[1].job.review]) {
-      assert.ok(text.includes('const API_KEY: string = "***";'));
+      assert.ok(text.includes(placeholder + '\n\n前<redacted>后 `<redacted>`\n\n```txt\n<redacted>\n```'));
+      assert.ok(text.includes('const API_KEY: string = "FAKE_TYPED";'));
       for (const line of preserved) assert.ok(text.split('\n').includes(line), line);
-      assert.ok(text.includes("https://o'brien:***@example.invalid/path"));
-      assert.ok(text.includes('`export DB_PASSWORD=***`'));
+      assert.ok(text.includes("https://o'brien:FAKE_URL@example.invalid/path"));
+      assert.ok(text.includes('`export DB_PASSWORD=abc]FAKE_BRACKET`'));
     }
-    assert.equal(rows[3].job.assignments[0].question, '复查颜色 TOKEN=***');
-    assert.doesNotMatch(JSON.stringify([patches, exposed, rows]), /FAKE_/);
+    assert.equal(rows[3].job.assignments[0].question, '复查颜色 TOKEN=FAKE_TASK');
+    assert.match(rows[0].text, /API_KEY=FAKE_INPUT/);
+    assert.match(rows[1].job.question, /API_KEY=FAKE_INPUT/);
+    assert.match(JSON.stringify(exposed), /FAKE_INPUT/);
+    assert.match(JSON.stringify(patches), /FAKE_STREAM/);
     const commands = ['rg "token" src/', gitCommand, ...cases.map(([, expected]) => expected), finalCommand];
     assert.deepEqual(
       rows[1].job.activities.filter((a) => a.kind === 'command').map((a) => a.detail).sort(),
@@ -605,15 +629,15 @@ spec(
     await page.locator('.roomItem.on').click();
     await page.locator('.workSteps summary').first().click();
     await page.locator('.workSteps[open]').filter({ hasText: finalCommand }).waitFor();
-    await verifyMarkdown();
+    await verifyMarkdown(page, 'reopened');
     const reopened = await page.locator('.workSteps[open]').innerText();
     for (const command of commands) assert.ok(reopened.includes(command));
-    assert.doesNotMatch(reopened + JSON.stringify(rows), /FAKE_|demo:|PRIVATE/);
+    assert.doesNotMatch(reopened + JSON.stringify(rows), /PRIVATE/);
     t.diagnostic('Disk and reopened commands verified ' + JSON.stringify(commands));
     t.diagnostic('Captured overlays, clear before text-only follow-up, no raw session IPC');
     assert.equal(rows[3].text, '已准备好');
     assert.equal(rows[2].packet, undefined);
-    assert.doesNotMatch(JSON.stringify(rows), /PRIVATE|FAKE_(?:DEMO|LONG)|SYNTHETIC_PAINT/);
+    assert.doesNotMatch(JSON.stringify(rows), /PRIVATE|SYNTHETIC_PAINT/);
     t.diagnostic(
       JSON.stringify({
         hash,
@@ -623,6 +647,9 @@ spec(
       }),
     );
     await quitApp(first);
+    const restarted = await launchApp(ctx, { roomShell: true });
+    await verifyMarkdown(restarted.page, 'restarted');
+    await quitApp(restarted);
     const logs = join(ctx.userData, 'runtime', 'logs');
     for (const file of readdirSync(logs, { recursive: true, withFileTypes: true })) {
       if (file.isFile())

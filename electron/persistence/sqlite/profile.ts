@@ -122,21 +122,22 @@ async function validateSnapshot(source: string, plan: SchemaPlan) {
 }
 
 function hasProfileContent(dir: string) {
-  return readdirSync(dir).some(isProfileContent);
+  return readdirSync(dir, { withFileTypes: true }).some(entry => !entry.isFile() || isProfileContent(entry.name));
 }
 
-function startBatch(dir: string, restore?: Awaited<ReturnType<typeof validateSnapshot>>): Manifest {
+function startBatch(dir: string, allowCreate: boolean, restore?: Awaited<ReturnType<typeof validateSnapshot>>) {
   if (!hasProfileContent(dir)) {
+    if (!restore && !allowCreate) throw new StorageError('INVALID_PROFILE', 'Profile disappeared before open');
     const meta = restore ?? { state: 'initializing' as const, profileId: randomUUID(), ids: { 'app-state': randomUUID(), runtime: randomUUID() } };
     publish(dir, meta);
-    return meta;
+    return { meta, created: !restore };
   }
   const meta = readManifest(dir);
   if (restore && (meta.state !== 'restoring' || JSON.stringify(meta.hashes) !== JSON.stringify(restore.hashes))) {
     throw new StorageError('INVALID_PROFILE', 'Restore requires an empty destination or the original snapshot');
   }
   if (!restore && meta.state === 'restoring') throw new StorageError('RESTORE_REQUIRED', 'Retry with the original snapshot');
-  return meta;
+  return { meta, created: false };
 }
 
 /**
@@ -285,9 +286,14 @@ export class Profile {
     this.lock.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE');
   }
 
-  async open(directory: string, restoreFrom?: string) {
+  async open(directory: string, restoreFrom?: string, allowCreate = true, expectedSnapshot?: Awaited<ReturnType<typeof validateSnapshot>>['hashes']) {
     if (this.lock) throw new StorageError('BUSY', 'Profile already open');
     const restore = restoreFrom === undefined ? undefined : await validateSnapshot(restoreFrom, this.plan);
+    if (expectedSnapshot && (!restore || restore.hashes.app !== expectedSnapshot.app || restore.hashes.runtime !== expectedSnapshot.runtime
+      || restore.hashes.profile !== expectedSnapshot.profile)) throw new StorageError('INVALID_SNAPSHOT', 'Snapshot changed after confirmation');
+    if (!restore && !allowCreate && !regular(join(directory, 'profile.json'))) {
+      throw new StorageError('INVALID_PROFILE', 'Missing profile manifest');
+    }
     privateDir(directory);
     const dir = realpathSync(directory);
     const lockPath = join(dir, lockName);
@@ -299,15 +305,15 @@ export class Profile {
       if (!restore && (current.state === 'ready' || current.state === 'upgrading')) {
         // A missing database is MISSING (still without a lock file), never hidden behind read-only.
         if (!kinds.every(kind => regular(file(dir, kind)))) throw new StorageError('MISSING', 'Missing authoritative database');
-        if (isFuture(dir, current, kinds, this.plan)) return { profileId: current.profileId, readOnly: true };
+        if (isFuture(dir, current, kinds, this.plan)) return { profileId: current.profileId, readOnly: true, created: false };
       }
     }
     try {
       this.acquire(dir);
-      const meta = startBatch(dir, restore);
+      const { meta, created } = startBatch(dir, allowCreate, restore);
       if (!await prepare(dir, meta, this.plan, restoreFrom)) {
         this.close();
-        return { profileId: meta.profileId, readOnly: true };
+        return { profileId: meta.profileId, readOnly: true, created: false };
       }
       this.meta = ready(meta);
       for (const kind of kinds) {
@@ -318,10 +324,14 @@ export class Profile {
         configureWriter(db);
         for (const suffix of ['-shm', '-wal']) protect(path + suffix);
       }
+      // External bytes must carry the recovery fence even if their manifest was rewritten to match.
+      if (expectedSnapshot && !this.writers.get('runtime')!.prepare('SELECT 1 FROM domain_revisions WHERE domain=?').get(RESTORE_MARKER)) {
+        throw new StorageError('INVALID_SNAPSHOT', 'Missing restore marker');
+      }
       this.app = appRepository(this.writers.get('app-state')!, dir);
       this.history = historyRepository(this.writers.get('runtime')!);
       this.orchestration = orchestrationRepository(this.writers.get('runtime')!);
-      return { profileId: meta.profileId, readOnly: false };
+      return { profileId: meta.profileId, readOnly: false, created };
     } catch (error) {
       try { this.close(); }
       catch (cleanupError) { process.emitWarning(`Secondary SQLite close failure: ${cleanupError}`); }
@@ -389,13 +399,25 @@ export class Profile {
     const runtime = connect(file(source, 'runtime'), 'immutable');
     const app = connect(file(source, 'app-state'), 'immutable');
     try {
-      const sharedDocs = runtime.prepare('SELECT workstream_id, path, sha256, size_bytes FROM shared_space_docs ORDER BY workstream_id, path_key').all()
-        .map(row => ({ workstreamId: String(row.workstream_id), path: String(row.path), sha256: String(row.sha256), sizeBytes: Number(row.size_bytes) }));
-      const attachments = runtime.prepare('SELECT DISTINCT path FROM session_attachment_claims WHERE released_at IS NULL ORDER BY path').all().map(row => String(row.path));
-      const pendingSharedWrites = Number(runtime.prepare("SELECT COUNT(*) AS n FROM file_operations WHERE state='pending'").get()!.n);
-      const pendingMemoryWrites = Number(app.prepare('SELECT COUNT(*) AS n FROM file_operations').get()!.n);
-      return { sharedDocs, attachments, pendingSharedWrites, pendingMemoryWrites };
+      return this.readReferences(runtime, app);
     } finally { runtime.close(); app.close(); }
+  }
+
+  /** Query the validated, isolated restore itself. The external source may already have changed. */
+  restoreReferences() {
+    const runtime = this.writers.get('runtime');
+    const app = this.writers.get('app-state');
+    if (!runtime || !app) throw new StorageError('READ_ONLY', 'No writable profile');
+    return this.readReferences(runtime, app);
+  }
+
+  private readReferences(runtime: DatabaseSync, app: DatabaseSync) {
+    const sharedDocs = runtime.prepare('SELECT workstream_id, path, sha256, size_bytes FROM shared_space_docs ORDER BY workstream_id, path_key').all()
+      .map(row => ({ workstreamId: String(row.workstream_id), path: String(row.path), sha256: String(row.sha256), sizeBytes: Number(row.size_bytes) }));
+    const attachments = runtime.prepare('SELECT DISTINCT path FROM session_attachment_claims WHERE released_at IS NULL ORDER BY path').all().map(row => String(row.path));
+    const pendingSharedWrites = Number(runtime.prepare("SELECT COUNT(*) AS n FROM file_operations WHERE state='pending'").get()!.n);
+    const pendingMemoryWrites = Number(app.prepare('SELECT COUNT(*) AS n FROM file_operations').get()!.n);
+    return { sharedDocs, attachments, pendingSharedWrites, pendingMemoryWrites };
   }
 
   close() {

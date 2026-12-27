@@ -1,5 +1,4 @@
 import type { RoomEngineIssue, RoomModel, RoomProvider } from '../artifacts/room-model-state.js';
-import { publicText } from './room-stream.js';
 
 const names = { codex: 'Codex', claude: 'Claude Code', pi: 'Pi', opencode: 'OpenCode' };
 
@@ -62,5 +61,5 @@ export function actionError(e: unknown) {
   const message = e instanceof Error ? e.message : String(e);
   if (!/[\u4e00-\u9fff]/.test(message) || /Error:|[\r\n]|\bat \S+ \(.+:\d+:\d+\)/i.test(message))
     return '操作未完成，请重试或重新打开讨论室';
-  return publicText(message).slice(0, 180);
+  return message.slice(0, 180);
 }

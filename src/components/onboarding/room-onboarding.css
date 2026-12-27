@@ -178,10 +178,12 @@
   overflow-wrap: anywhere;
 }
 .ro-footer {
+  flex-wrap: wrap;
   border-top: 1px solid var(--border-subtle);
   padding-top: 14px;
 }
-.ro-footer .aha-ui-btn[data-variant="default"] { min-width: 102px; }
+.ro-footer .ro-restore { color: var(--ink-muted); }
+.ro-footer .aha-ui-btn[data-variant="default"] { min-width: 102px; margin-left: auto; }
 @media (max-height: 680px) {
   .room-onboarding.aha-ui-dialog[data-size="lg"] {
     max-height: calc(100vh - 44px);
@@ -195,6 +197,7 @@
   .ro-footer { padding-top: 10px; }
 }
 @media (max-width: 590px) {
+  .ro-footer .ro-restore { flex-basis: 100%; justify-content: flex-start; padding-inline: 0; }
   .ro-engine, .ro-summary { flex-wrap: wrap; }
   .ro-engine label { flex-basis: 100%; }
   .ro-actions { margin-left: 16px; }

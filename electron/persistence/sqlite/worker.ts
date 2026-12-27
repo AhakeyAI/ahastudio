@@ -5,20 +5,22 @@ import type { HistoryCall } from './runtime-sessions.js';
 import type { OrchestrationCall } from './runtime-orchestration.js';
 import { describeError } from './errors.js';
 
-export type Command = { type: 'open'; directory: string; restoreFrom?: string }
+export type Command = { type: 'open'; directory: string; restoreFrom?: string; allowCreate?: boolean; expectedSnapshot?: Parameters<Profile['open']>[3] }
   | { type: 'application'; call: AppCall } | { type: 'runtime'; call: HistoryCall }
   | { type: 'orchestration'; call: OrchestrationCall }
-  | { type: 'rollbackUpgrade'; directory: string } | { type: 'snapshot'; destination: string } | { type: 'snapshotReferences'; source: string } | { type: 'probe' } | { type: 'close' };
+  | { type: 'rollbackUpgrade'; directory: string } | { type: 'snapshot'; destination: string } | { type: 'snapshotReferences'; source: string }
+  | { type: 'restoreReferences' } | { type: 'probe' } | { type: 'close' };
 const profile = new Profile();
 const port = parentPort;
 if (!port) throw new Error('SQLite worker requires parentPort');
 
 function execute(cmd: Command) {
   switch (cmd.type) {
-    case 'open': return profile.open(cmd.directory, cmd.restoreFrom);
+    case 'open': return profile.open(cmd.directory, cmd.restoreFrom, cmd.allowCreate, cmd.expectedSnapshot);
     case 'rollbackUpgrade': return profile.rollbackUpgrade(cmd.directory);
     case 'snapshot': return profile.snapshot(cmd.destination);
     case 'snapshotReferences': return profile.snapshotReferences(cmd.source);
+    case 'restoreReferences': return profile.restoreReferences();
     case 'application': return profile.application(cmd.call);
     case 'runtime': return profile.runtime(cmd.call);
     case 'orchestration': return profile.orchestrate(cmd.call);

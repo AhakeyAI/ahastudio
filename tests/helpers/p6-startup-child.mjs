@@ -6,17 +6,15 @@ import { createProfileBackup } from '../../dist-electron/persistence/profile-bac
 import { startProfile } from '../../dist-electron/persistence/profile-startup.js';
 
 const paths = appPaths(process.argv[2]);
-const start = create => startProfile({ profilesRoot: paths.profiles, profileRoot: paths.profile, backupsRoot: paths.backups, open: openProfile, create });
+const start = () => startProfile({ profilesRoot: paths.profiles, profileRoot: paths.profile, backupsRoot: paths.backups, open: openProfile });
 const steps = [];
-const first = await start(false);
-steps.push(first.kind);
-for (const create of [true, false]) {
-  const result = await start(create);
-  steps.push(result.kind);
+for (const first of [true, false]) {
+  const result = await start();
+  steps.push(result.kind, result.created);
   if (result.kind !== 'opened') break;
   const { profile } = result;
   try {
-    if (create) {
+    if (first) {
       await profile.orchestration.createTask({ workstreamId: 'ws_default', title: 'sentinel', at: 1 });
       await createProfileBackup(profile, { profileRoot: paths.profile, backupsRoot: paths.backups });
       const search = profile.startSearch();

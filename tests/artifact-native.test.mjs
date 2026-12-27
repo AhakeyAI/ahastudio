@@ -10,22 +10,21 @@ import {
   SourceGrants,
   simulators,
   simulatorFrame,
-  confirmedCrop,
+  cropSchema,
   nativeDescriptor,
   NativeWindowSurfaceAdapter,
   MobileSimulatorAdapter,
 } from '../dist-electron/artifacts/adapters/native-surface.js';
 import { RoomHistory } from '../dist-electron/artifact-host/room-turn.js';
-const desktop = { platform: 'desktop', name: 'Editor', id: 'window:10:0' };
+const desktop = { platform: 'desktop', name: '密码 / 验证码 token=fixture', id: 'window:10:0' };
 const ios = { platform: 'ios', transport: '2026-12-01T10:00:00Z', name: 'Phone', id: randomUUID() };
 const android = { platform: 'android', transport: '7', name: 'Pixel', id: 'emulator-5554' };
-test('one-use grants isolate roots, targets and kinds, deny screens, sensitive titles and stale sources', async () => {
+test('one-use grants isolate roots, targets and kinds, allow business titles but deny screens, invisible characters and stale sources', async () => {
   const grants = new SourceGrants();
   const issue = () =>
     grants.issue('A', [
       desktop,
       { ...desktop, id: 'screen:0:0' },
-      { ...desktop, name: 'password=abc' },
       { ...desktop,name:'Ed\u200bitor' },{...android,name:'Pixel\u2060device'},
       ios,
       android,
@@ -167,7 +166,7 @@ test('no display or audio request, including stale desktop state and late delive
   assert.equal(h.calls.at(-1)[0], 'stop');
   assert.notEqual(h.$('img').src, 'late');
 });
-test('letterbox geometry and rotation, reject ambiguous privacy, replay confirmed pixels without resuming capture', async () => {
+test('letterbox geometry and rotation, save only once on request, replay selected pixels without resuming capture', async () => {
   const { state, $, calls } = harness();
   state({ kind: 'android' });
   await $('#start').onclick();
@@ -181,27 +180,28 @@ test('letterbox geometry and rotation, reject ambiguous privacy, replay confirme
     c.onpointerup({ clientX: 250, clientY: 200 });
   }
   drag();
-  $('#confirm').onclick();
+  assert.equal($('#confirm').disabled, false);
   assert.deepEqual(calls.map(([op])=>op),['start','hold']);
   assert.equal(calls[1][1],true);
-  $('#safe').checked = true;
   Object.assign(img, { naturalWidth: 400, naturalHeight: 200 });
   $('#confirm').onclick();
   assert.equal(calls.at(-1)[0], 'clear');
   drag();
-  $('#safe').checked = true;
   $('#confirm').onclick();
   const [op, value] = calls.at(-1);
   assert.equal(op, 'confirm');
-  assert.deepEqual(confirmedCrop.parse(value).rect, { x: 0.375, y: 0, width: 0.25, height: 0.5 });
-  for (const bad of [{ confirmed: false }, { rect: { ...value.rect, x: 1 } }, { png: 'file:///private' }])
-    assert.throws(() => confirmedCrop.parse({ ...value, ...bad }));
+  assert.equal('confirmed' in value, false);
+  $('#confirm').onclick();
+  assert.equal(calls.filter(([action]) => action === 'confirm').length, 1);
+  assert.deepEqual(cropSchema.parse(value).rect, { x: 0.375, y: 0, width: 0.25, height: 0.5 });
+  for (const bad of [{ width: 0 }, { rect: { ...value.rect, x: 1 } }, { png: 'file:///private' }])
+    assert.throws(() => cropSchema.parse({ ...value, ...bad }));
   state({ stop: '断开' });
   state({ highlight: value.png });
   assert.equal($('#history').src, value.png);
   assert.equal(calls.at(-1)[0], 'stop');
 });
-test('room history retains only verified native crops with checksum and snapshot linkage', async (t) => {
+test('room history retains valid native crops regardless of legacy flags with checksum and snapshot linkage', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'room-image-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const h = new RoomHistory(dir, 'A');
@@ -215,18 +215,19 @@ test('room history retains only verified native crops with checksum and snapshot
     screenshot,
     snapshotId: 'version',
     selection: { type: 'image-rect' },
-    privacy: { verified: true },
     artifact: { kind: 'native-window' },
   };
   await h.save(
     [
       packet,
-      { ...packet, privacy: { verified: false } },
+      { ...packet, privacy: { verified: false, redacted: true } },
+      { ...packet, privacy: { verified: true, redacted: false } },
       { ...packet, artifact: { kind: 'other' } },
       { ...packet, screenshot: { ...screenshot, sha256: 'bad' } },
     ].map((packet) => ({ packet, text: 'hello' })),
   );
-  const [first, ...rest] = await h.load();
+  const [first, legacyA, legacyB, ...rest] = await h.load();
+  for (const row of [legacyA, legacyB]) assert.deepEqual(row.packet.screenshot, screenshot);
   assert.equal(first.packet.snapshotId, 'version');
   assert.deepEqual(first.packet.screenshot, screenshot);
   assert.ok(rest.every((m) => !m.packet.screenshot));
@@ -306,7 +307,7 @@ test('pause, point crop, letterbox rejection, DPI reset, fallback and explicit r
  state({mode:'area'});
  const click=x=>{c.onpointerdown({clientX:x,clientY:100});c.onpointerup({clientX:x,clientY:100})};
  click(10);assert.ok($('footer').hidden);
- click(200);assert.equal($('footer').hidden,false);assert.equal($('#confirm').disabled,true);
+ click(200);assert.equal($('footer').hidden,false);assert.equal($('#confirm').disabled,false);
  listeners.resize();assert.ok(c.hidden);assert.equal(calls.at(-1)[0],'clear');
  state({fallback:true});assert.equal($('#fps').value,'5');assert.ok($('#fluid').disabled);
  state({stop:'断开'});$('#reselect').onclick();assert.equal(calls.at(-1)[0],'reselect');

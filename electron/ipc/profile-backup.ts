@@ -28,6 +28,7 @@ export interface ProfileBackupIpcDeps {
   list(): Promise<BackupSummary[]>;
   /** Asks the person natively, prepares the restore in isolation and relaunches; false when the person declined. */
   restore(id: string): Promise<{ scheduled: boolean }>;
+  restoreExternal(): Promise<{ scheduled: boolean }>;
   reviews(): Promise<DeliveryReviewSummary[]>;
   resolveReview(id: string, note: string | null): Promise<void>;
 }
@@ -50,6 +51,7 @@ export function registerProfileBackupIpc(deps: ProfileBackupIpcDeps): () => void
   const channels: Record<string, Channel> = {
     'profile-backup:create': { args: z.tuple([]), write: true, run: () => deps.create() },
     'profile-backup:list': { args: z.tuple([]), write: false, run: () => deps.list() },
+    'profile-backup:restore-external': { args: z.tuple([]), write: true, run: () => deps.restoreExternal() },
     'profile-backup:restore': {
       args: z.tuple([z.string().regex(ID)]),
       write: true,
@@ -69,8 +71,11 @@ export function registerProfileBackupIpc(deps: ProfileBackupIpcDeps): () => void
     ipcMain.handle(channel, async (event: IpcMainInvokeEvent, ...raw: unknown[]) => {
       const sender = senderIdOf(event);
       if (sender === null || !fromTopFrame(event) || !deps.isPersonSender(sender)) return { ok: false, error: 'permission_denied' };
+      if (channel === 'profile-backup:restore-external' && (event.senderFrame == null || event.senderFrame !== event.sender.mainFrame)) {
+        return { ok: false, error: 'permission_denied' };
+      }
       if (spec.write && isStateIpcStopping()) return { ok: false, error: IPC_REJECTION_MESSAGES.stopping };
-      while (raw.length > 0 && raw[raw.length - 1] === undefined) raw.pop();
+      if (channel === 'delivery:resolve-review' && raw.length === 2 && raw[1] === undefined) raw.pop();
       const parsed = spec.args.safeParse(raw);
       if (!parsed.success) return { ok: false, error: 'invalid_argument' };
       const run = () => (spec.run as (...args: unknown[]) => Promise<unknown>)(...parsed.data);

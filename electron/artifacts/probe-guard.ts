@@ -1,15 +1,5 @@
 import { z } from 'zod';
 
-// Shared by documents, native sources, terminal excerpts and credential checks.
-// A user-drawn web crop only validates the shape and size of its metadata.
-export function sensitiveText(value: string): boolean {
-  const text = value.normalize('NFKC').replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '');
-  return /(?:pass(?:word|wd|phrase)|api[-_ ]?key|access[-_ ]?key|token|secret|bearer\b|private[-_ ]?key|authorization|one[-_ ]?time[-_ ]?code|cc-(?:number|csc)|(?:密[码钥]|口令|验证码|令牌|私钥|银行卡号|身份证号)|(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[a-z0-9_-]{8,}|eyJ[a-z0-9_-]{5,}\.[a-z0-9_-]+\.[a-z0-9_-]+)/i.test(
-    text,
-  );
-}
-
-export const privacyMessage = '选区包含敏感内容，请重新选取';
 export const captureMessage = '无法读取网页选区，请重新框选';
 export class ProbeError extends Error {
   constructor(
@@ -163,6 +153,5 @@ export function confirmCapture(before: unknown, after: unknown, scale: number, c
 export function safeSourceTitle(value: string) {
   const name = value.normalize('NFKC');
   return value.length <= 200 && name.length <= 200 && !!name.trim() &&
-    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value) &&
-    !sensitiveText(name) && !sensitiveText(value);
+    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value);
 }

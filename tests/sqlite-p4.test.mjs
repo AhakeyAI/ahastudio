@@ -575,6 +575,23 @@ test('P4: whole-group backup, isolated verification and restore that revives no 
   writeFileSync(join(tampered, 'assets', 'memory', 'USER_MEMORY.md'), 'evil');
   await assert.rejects(verifyBackup(tampered), /Checksum mismatch/);
 
+  const omitted = join(root, 'omitted');
+  cpSync(gen.dir, omitted, { recursive: true });
+  const missingDoc = gen.manifest.assets.find(asset => asset.path.startsWith('shared-space/'));
+  rmSync(join(omitted, 'assets', missingDoc.path));
+  writeFileSync(join(omitted, 'manifest.json'), JSON.stringify({
+    ...gen.manifest, assets: gen.manifest.assets.filter(asset => asset !== missingDoc),
+  }));
+  await assert.rejects(prepareRestore({ generationDir: omitted, profilesRoot, openProfile }), /Undeclared missing assets/);
+  // Removing the claim from the external DB after the worker has opened its verified copies
+  // must not hide an undeclared gap in the actual data about to be restored.
+  await assert.rejects(prepareRestore({ generationDir: omitted, profilesRoot, openProfile: async (...args) => {
+    const opened = await openProfile(...args);
+    const external = new DatabaseSync(join(omitted, 'db', 'runtime.db'));
+    try { assert.equal(external.prepare('DELETE FROM shared_space_docs').run().changes, 1); }
+    finally { external.close(); }
+    return opened;
+  } }), /Undeclared missing assets/);
   const liveHash = sha(readFileSync(join(live, 'runtime.db')));
   const prepared = await prepareRestore({ generationDir: gen.dir, profilesRoot, openProfile });
   assert.equal(readFileSync(join(prepared.target, 'memory', 'USER_MEMORY.md'), 'utf8'), '- 偏好：中文\n');
@@ -637,10 +654,27 @@ test('P4: restore refuses newer and incomplete generations and preserves a corru
   await assert.rejects(prepareRestore({ generationDir: future, profilesRoot, openProfile }), (error) => error.code === 'INCOMPATIBLE');
   assert.deepEqual(readdirSync(profilesRoot).sort(), ['default']);
 
+  // Matching hashes alone cannot re-enable queued external calls by stripping the restore fence.
+  const stripped = join(root, 'stripped');
+  cpSync(newest.dir, stripped, { recursive: true });
+  const unsafe = new DatabaseSync(join(stripped, 'db/runtime.db'));
+  unsafe.exec("DELETE FROM domain_revisions WHERE domain='restore-pending'");
+  unsafe.close();
+  const altered = structuredClone(newest.manifest);
+  const snapshot = JSON.parse(readFileSync(join(stripped, 'db/snapshot.json')));
+  snapshot.runtime = altered.db['runtime.db'] = sha(readFileSync(join(stripped, 'db/runtime.db')));
+  writeFileSync(join(stripped, 'db/snapshot.json'), JSON.stringify(snapshot));
+  altered.db['snapshot.json'] = sha(readFileSync(join(stripped, 'db/snapshot.json')));
+  writeFileSync(join(stripped, 'manifest.json'), JSON.stringify(altered));
+  await assert.rejects(prepareRestore({ generationDir: stripped, profilesRoot, openProfile }), /Missing restore marker/);
+  assert.deepEqual(readdirSync(profilesRoot), ['default']);
+
   const incomplete = join(root, 'incomplete');
   cpSync(newest.dir, incomplete, { recursive: true });
   const m2 = JSON.parse(readFileSync(join(incomplete, 'manifest.json'), 'utf8'));
   m2.complete = false;
+  m2.checks.references = 'incomplete';
+  m2.missing = [{ kind: 'attachment', path: 'attachments/missing', reason: 'missing on disk' }];
   writeFileSync(join(incomplete, 'manifest.json'), JSON.stringify(m2));
   await assert.rejects(prepareRestore({ generationDir: incomplete, profilesRoot, openProfile }), (error) => error.code === 'INCOMPLETE_BACKUP');
 
@@ -949,6 +983,7 @@ test('P4 R1-6: a leftover isolated restore directory does not block a new restor
   const prepared = await prepareRestore({ generationDir: gen.dir, profilesRoot, openProfile });
   assert.ok(existsSync(join(prepared.target, 'runtime.db')));
   requestRestore(profilesRoot, prepared);
+  assert.throws(() => requestRestore(profilesRoot, prepared), { code: 'RESTORE_CONFLICT' });
   await assert.rejects(prepareRestore({ generationDir: gen.dir, profilesRoot, openProfile }), (error) => error.code === 'RESTORE_CONFLICT');
 });
 

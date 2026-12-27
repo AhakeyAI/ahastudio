@@ -1,5 +1,5 @@
 // First-run quick start state. Whether the guide opens by itself comes only from the main process:
-// this run created the Profile (the person chose a new workspace and the directory was empty). The
+// this run created the Profile in an empty directory under the SQLite lock. The
 // outcome is kept in the V3 settings document so a later start never forces the guide again.
 
 export type OnboardingStatus = 'pending' | 'skipped' | 'completed';

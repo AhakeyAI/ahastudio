@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { members, invite } from '../dist-electron/artifact-host/room-members.js';
+import { webDescriptor } from '../dist-electron/artifacts/adapters/web-surface-adapter.js';
+import { documentDescriptor } from '../dist-electron/artifacts/adapters/code-media-adapter.js';
 import { route, isStop } from '../dist-electron/artifact-host/room-routing.js';
 test('personal names, aliases, guests, quotes, ambiguous dictation, and targeted stop', () => {
   const list = members.slice(),
@@ -19,4 +21,17 @@ test('personal names, aliases, guests, quotes, ambiguous dictation, and targeted
   assert.throws(() => route(roster(), '林夏和小屿 检查'));
   assert.throws(() => route(roster(), '@林夏 检查', 'design'));
   assert.equal(isStop(route(roster(), '@阿澈 暂停')[0].question), true);
+});
+
+test('business words in names, roles and local routes do not change structural restrictions', () => {
+  const person = invite(members, { name: '验证码', role: '密码、token' });
+  assert.equal(person.role, '密码、token');
+  assert.throws(() => invite([...members, person], person));
+  const local = value => webDescriptor('/root', 'web-local-server', value);
+  const url = 'http://localhost:4321/验证码?token=fixture';
+  assert.equal(local(url).entry, new URL(url).href);
+  for (const bad of ['http://u:p@localhost/', 'http://example.invalid/', 'https://localhost/', 'http://127.0.0.1/%zz']) {
+    assert.throws(() => local(bad));
+  }
+  for (const bad of ['../token.ts', 'token.exe', 'a//token.ts']) assert.throws(() => documentDescriptor('/root', 'code-diff', bad));
 });

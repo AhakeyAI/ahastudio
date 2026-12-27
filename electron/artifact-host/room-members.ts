@@ -1,4 +1,3 @@
-import { sensitiveText } from '../artifacts/probe-guard.js';
 export const members = [
   {
     id: 'main',
@@ -31,8 +30,7 @@ export function invite(list: Member[], raw: unknown): Member {
     role = v.role.trim();
   if (
     !/^[\p{L}\d]{2,12}$/u.test(name) ||
-    !/^[-\p{L}\d 、，。]{1,32}$/u.test(role) ||
-    sensitiveText(name + role)
+    !/^[-\p{L}\d 、，。]{1,32}$/u.test(role)
   )
     throw Error('称呼需 2–12 字，职责需 1–32 字');
   if (

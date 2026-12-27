@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ArtifactDescriptor, ArtifactSurfaceAdapter, ArtifactSurfaceKind } from '../surface-types.js';
 import type { ArtifactWorkspaceBinding } from '../workspace-binding.js';
-import { sensitiveText } from '../probe-guard.js';
 
 const extensions: Record<string, ArtifactSurfaceKind> = {
   md: 'markdown',
@@ -30,8 +29,7 @@ export function documentDescriptor(
   if (
     documentKind(entry) !== kind ||
     /[\\\x00-\x1f]/.test(entry) ||
-    entry.split('/').some((p) => !p || p === '.' || p === '..') ||
-    sensitiveText(entry)
+    entry.split('/').some((p) => !p || p === '.' || p === '..')
   )
     throw Error('文件路径或类型不支持');
   return {

@@ -13,7 +13,7 @@ spec(
     const cwd = join(ctx.root, 'empty-demo');
     mkdirSync(cwd);
     writeFileSync(join(cwd, 'index.html'), '<button style="width:120px;height:40px">Earlier</button>');
-    writeFileSync(join(cwd, 'table.sh'), String.raw`printf '\033[32mITEM  PRICE\033[0m\nAPRICOT  42\n'`);
+    writeFileSync(join(cwd, 'table.sh'), String.raw`printf '\033[32mITEM  PRICE\033[0m\nAPRICOT  42 验证码 密码 token=FAKE_CLI\n'`);
     const cli = join(ctx.root, 'fixture.mjs');
     writeFileSync(
       cli,
@@ -80,7 +80,7 @@ spec(
       );
 
       const session = await page.evaluate(
-        (cwd) => window.vibeMeet.shellPty.create({ cwd, terminalId: 'product-cli', rows: 16, cols: 70 }),
+        (cwd) => window.vibeMeet.shellPty.create({ cwd, terminalId: 'product-token', rows: 16, cols: 70 }),
         cwd,
       );
       assert.ok(session.ok, session.error);
@@ -110,16 +110,23 @@ spec(
       const output = (await frame()).frame;
       const n = output.lines.findIndex((s) => s.includes('APRICOT')) + 1;
       assert.match(output.ansi, /38;5;2mITEM/);
+      assert.match(output.ansi, /验证码 密码 token=FAKE_CLI/);
+      assert.equal('redacted' in output, false);
       await page.getByRole('button', { name: '圈选', exact: true }).click();
       const line = (i) => view.getByRole('button', { name: '终端第 ' + i + ' 行', exact: true });
       await line(n - 1).dragTo(line(n));
       await page.locator('.art-selection').waitFor();
-      assert.match(await page.evaluate(() => window.latest.packet.excerpts[0].content), /APRICOT/);
+      assert.match(await page.evaluate(() => window.latest.packet.excerpts[0].content), /APRICOT.*验证码 密码 token=FAKE_CLI/);
       await page.getByRole('button', { name: '发送到对话', exact: true }).click();
       await waitFor(
         'agent receives CLI range',
-        () => events().includes('APRICOT') && events().includes('terminal-range'),
+        () => events().includes('token=FAKE_CLI') && events().includes('terminal-range'),
       );
+      const checkpoint = label => page.evaluate(({ cwd, label }) => window.vibeMeet.artifacts.captureCheckpoint({
+        instanceId: document.querySelector('.art-stage').dataset.instance, cwd, label,
+      }), { cwd, label });
+      assert.equal((await checkpoint('x'.repeat(129))).ok, false);
+      assert.equal((await checkpoint('密码 验证码 token')).ok, true);
       await page.getByRole('button', { name: '保存对比点' }).click();
       await page.getByText(/对比点已保存/).waitFor();
       const versions = page.getByLabel('产物版本');
@@ -151,6 +158,7 @@ spec(
       );
       assert.equal(past.frame.alive, false);
       assert.doesNotMatch(past.frame.ansi, /SECOND_SCREEN/);
+      assert.match(past.frame.ansi, /验证码 密码 token=FAKE_CLI/);
       await page.getByRole('button', { name: '关闭产物' }).click();
       await page.evaluate((id) => window.vibeMeet.shellPty.kill(id), session.ptyId);
       await panel.getByRole('button', { name: '在产物舞台预览 index.html' }).click();
@@ -191,7 +199,7 @@ spec(
             if (op === 'select') await probe.setMode('area');
             if (op === 'mark') {
               const p = host.evidenceService.getActivePacket(instanceId);
-              win.marked = await probe.highlight(p.token, { agent: true, badgeName: '测试角色' });
+              win.marked = await probe.highlight(p.token, { agent: true, badgeName: '验证码 token' });
             }
             if (op === 'back') await host.workspaceBinding.switchVersion(instanceId, previous);
           };

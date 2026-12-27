@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { sensitiveText } from '../probe-guard.js';
 import type { TerminalRuntimeTracker } from '../../terminal-runtime-tracker.js';
 import type { ArtifactDescriptor, ArtifactSurfaceAdapter } from '../surface-types.js';
 import type { ArtifactEvidencePacket } from '../evidence-types.js';
@@ -12,7 +11,6 @@ export type TerminalFrame = {
   cols: number;
   rows: number;
   revision: string;
-  redacted: boolean;
   alive: boolean;
 };
 type Workspace = ArtifactEvidencePacket['workspace'];
@@ -39,9 +37,8 @@ export function terminalPacket(
     endRow - startRow >= 200
   )
     throw Error('终端画面已变化或选区无效');
-  const text = frame.lines.slice(startRow - 1, endRow).join('\n');
-  if (!text.trim()) throw Error('所选行没有文字');
-  const content = sensitiveText(text) ? '〔敏感行已隐藏〕' : text;
+  const content = frame.lines.slice(startRow - 1, endRow).join('\n');
+  if (!content.trim()) throw Error('所选行没有文字');
   const { artifactId, entry, kind, title, snapshotId } = d;
   return {
     schemaVersion: 1,
@@ -65,7 +62,6 @@ export function terminalPacket(
         truncated: content.length > 8000,
       },
     ],
-    privacy: { verified: true, redacted: frame.redacted || text !== content },
   };
 }
 export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
@@ -74,7 +70,7 @@ export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
   private history = new Map<string, TerminalFrame>();
   constructor(private tracker: TerminalRuntimeTracker) {}
   private async checked(root: string, entry: string) {
-    if (!terminalIdPattern.test(entry) || !entry.startsWith('local-') || sensitiveText(entry))
+    if (!terminalIdPattern.test(entry) || !entry.startsWith('local-'))
       throw Error('终端 ID 无效');
     const session = this.tracker.getTerminal(entry);
     if (!session?.alive || !session.cwdKnown || session.cliId || (await realpath(session.cwd)) !== root)
@@ -150,14 +146,7 @@ export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
       throw Error('终端会话已变更');
     const data = this.tracker.artifactScreen(d.entry);
     if (!data?.alive) throw Error('终端已关闭');
-    let redacted = false;
-    const lines = data.lines.map((line) => {
-      if (sensitiveText(line.text)) {
-        redacted = true;
-        return { text: '〔敏感行已隐藏〕', ansi: '〔敏感行已隐藏〕' };
-      }
-      return line;
-    });
+    const { lines } = data;
     const ansi = lines.map((l) => l.ansi).join('\r\n');
     return {
       lines: lines.map((l) => l.text),
@@ -165,7 +154,6 @@ export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
       revision: hash([d.artifactId, ansi, data.cols, data.rows]),
       cols: data.cols,
       rows: data.rows,
-      redacted,
       alive: data.alive,
     };
   }

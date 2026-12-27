@@ -19,11 +19,10 @@
         <button id="approve" disabled>仅授权选中窗口</button>
       </div>
     </header>
-    <main><img alt="" /><canvas hidden></canvas><img id="history" alt="已确认的历史选区" hidden /></main>
+    <main><img alt="" /><canvas hidden></canvas><img id="history" alt="历史选区" hidden /></main>
     <footer hidden>
       <div class="warning">定格为暂停瞬间画面，若期间曾旋转或改动设备界面，请先恢复实时再重新定格</div>
-      <label><input type="checkbox" id="safe" />已核对画面内容，确认选区不含密码、凭据或个人隐私（无自动 OCR 脱敏）</label
-      ><button id="confirm" disabled>保存选区</button><button id="cancel">取消</button>
+      <button id="confirm" disabled>保存选区</button><button id="cancel">取消</button>
     </footer>
     <script src="view.js"></script>
   </body>

@@ -1,8 +1,8 @@
 // Windows packaged smoke (docs/sqlite-storage.md). Runs the real electron-builder output (resources/app.asar),
 // never the development tree, against a temporary --user-data-dir:
-//   1. empty Profile first start (native dialog answered through UI Automation), SQLite worker up;
+//   1. empty Profile straight to the two-step room guide, SQLite worker up;
 //   2. search worker + node:sqlite FTS5 query, whole-group backup from the renderer, restore with
-//      relaunch, and the restored state after restart;
+//      relaunch, and a separate external restore through the native folder picker;
 //   3. clean exit: every app process gone and the Profile directory free of open handles;
 //   4. legacy files left under userData by retired builds are byte-for-byte unchanged.
 // Usage: npm run build && npx electron-builder --win dir --x64 --publish never
@@ -76,7 +76,7 @@ function launch(label) {
  * with TDM_CLICK_BUTTON (Electron numbers custom buttons from 100), without focus, mouse or keys.
  * Start it before the dialog can appear (await `ready`): it answers within one poll.
  */
-function watchDialog(label, index, timeoutSec = 90) {
+function watchDialog(label, index, timeoutSec = 90, folder = '') {
   const script = `
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
@@ -85,9 +85,27 @@ function watchDialog(label, index, timeoutSec = 90) {
     $A = [System.Windows.Automation.AutomationElement]
     [Console]::Out.WriteLine('READY'); [Console]::Out.Flush()
     while ((Get-Date) -lt $deadline) {
-      $ours = @(Get-Process -Name ${JSON.stringify(basename(exe, '.exe'))} -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq '${exe.replace(/'/g, "''")}' } | ForEach-Object { $_.Id })
+      $ours = @(Get-CimInstance Win32_Process -Filter "Name='${basename(exe).replace(/'/g, "''")}'" | Where-Object {
+        $_.ExecutablePath -eq '${exe.replace(/'/g, "''")}' -and $_.CommandLine.Contains('${userData.replace(/'/g, "''")}')
+      } | ForEach-Object { $_.ProcessId })
       foreach ($w in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
         if ($ours -notcontains $w.Current.ProcessId -or $w.Current.ClassName -ne '#32770') { continue }
+        $folder = '${folder.replace(/'/g, "''")}'
+        if ($folder) {
+          if (-not $w.Current.Name.StartsWith(${JSON.stringify(label)})) { continue }
+          $scope = [System.Windows.Automation.TreeScope]::Descendants
+          $controls = $w.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition)
+          $hostBox = $controls | Where-Object { $_.Current.AutomationId -in @('FileNameControlHost', '1148') } | Select-Object -First 1
+          $ok = $controls | Where-Object { $_.Current.AutomationId -eq '1' -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' } | Select-Object -First 1
+          if (!$hostBox -or !$ok) { continue }
+          $edit = $hostBox.FindAll([System.Windows.Automation.TreeScope]::Subtree, [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Edit' } | Select-Object -First 1
+          if (!$edit) { continue }
+          $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($folder)
+          $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+          Write-Output (ConvertTo-Json @{ selected = $folder } -Compress)
+          exit 0
+        }
         $names = @($w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name })
         if (-not ($names | Where-Object { $_ -and $_.StartsWith(${JSON.stringify(label)}) })) { continue }
         [void][W.U]::SendMessageW([System.IntPtr]$w.Current.NativeWindowHandle, 0x466, [System.IntPtr](100 + ${index}), [System.IntPtr]::Zero)
@@ -185,16 +203,12 @@ try {
   }
   const legacyBefore = legacyState();
 
-  // 1. Empty Profile: the person is asked first; nothing exists until "新建工作区".
-  const firstDialog = watchDialog('新建工作区', 0);
-  await firstDialog.ready;
+  // 1. No native dialog watcher is running: a pre-window prompt would block this check.
   let app = launch('first');
-  const first = await firstDialog.done;
-  assert.ok(first.texts.some(t => t.includes('没有找到工作区数据')), JSON.stringify(first));
-  assert.ok(first.texts.some(t => t.includes('欢迎使用 AhaStudio')), JSON.stringify(first));
-  assert.ok(first.texts.some(t => t.includes('从备份恢复')), JSON.stringify(first));
-  results.firstStartDialog = first.texts.find(t => t.includes('没有找到工作区数据'));
   let page = await connect();
+  await page.until(`!!document.querySelector('.room-onboarding .ro-progress[aria-label="第 1 步，共 2 步"]')`);
+  assert.equal(await page.evaluate(`document.querySelector('.ro-footer .ro-restore')?.textContent.trim()`), '已有旧数据？从外部备份恢复…');
+  for (const name of ['profile.json', 'app-state.db', 'runtime.db']) assert.ok(existsSync(join(profile, name)), name);
   results.firstStart = await page.evaluate(`(async () => {
     const backups = await window.vibeMeet.profileBackup.list();
     return { backups: backups.ok ? backups.value.length : backups.error, electron: navigator.userAgent.match(/Electron\\/([\\d.]+)/)?.[1] };
@@ -280,7 +294,44 @@ try {
   assert.equal(readdirSync(join(userData, 'profiles')).filter(name => name.startsWith('default.before-restore-')).length, 2);
   page.ws.close();
 
-  // 5. Clean exit: no process left, no handle on the Profile directory.
+  // 5. Pick a generation created in a separate Profile, then observe the real packaged relaunch.
+  const { createProfileBackup } = await import('../dist-electron/persistence/profile-backup.js');
+  const sourceDir = join(dir, 'source');
+  const source = await openProfile(sourceDir);
+  let external;
+  try {
+    await source.orchestration.createTask({ workstreamId: 'ws_default', title: '外部备份任务', at: Date.now() });
+    external = await createProfileBackup(source, { profileRoot: sourceDir, backupsRoot: join(dir, 'exports') });
+  } finally { await source.close(); }
+  assert.equal(external.manifest.complete, true);
+  const picker = watchDialog('选择备份文件夹', 0, 90, external.dir);
+  await picker.ready;
+  page = await connect();
+  await page.evaluate(`(window.__external = window.vibeMeet.profileBackup.restoreExternal(), true)`);
+  assert.equal((await picker.done).selected, external.dir);
+  const externalConfirm = await watchDialog('恢复并重启', 0).done;
+  assert.ok(externalConfirm.texts.some(text => text.includes('default.before-restore-')));
+  page.ws.close();
+  const switched = Date.now() + 90000;
+  for (;;) {
+    try {
+      if (JSON.parse(readFileSync(join(profile, 'profile.json'), 'utf8')).profileId === source.profileId) break;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    assert.ok(Date.now() < switched, 'external restore never switched');
+    await sleep(250);
+  }
+  page = await connect(90000);
+  await page.until(SEARCH_READY, 90000);
+  await page.until(`!!document.querySelector('.room-shell')`);
+  assert.equal(await page.evaluate(`!!document.querySelector('.room-onboarding')`), false);
+  results.externalHits = await page.evaluate(`window.vibeMeet.profileSearch.query('外部备份').then(r => r.value.hits.length)`);
+  assert.equal(results.externalHits, 1);
+  assert.equal(await page.evaluate(`window.vibeMeet.profileBackup.list().then(r => r.value.length)`), 1);
+  assert.equal(readdirSync(dirname(profile)).filter(name => name.startsWith('default.before-restore-')).length, 3);
+  assert.equal(existsSync(join(dirname(profile), 'restore-pending.json')), false);
+  page.ws.close();
+
+  // 6. Clean exit: no process left, no handle on the Profile directory.
   await closeApp();
   await allExited();
   renameSync(profile, `${profile}.handle-check`);

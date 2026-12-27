@@ -46,16 +46,16 @@ test('memory and IPC image budget matches durable history', () => {
     dataUrl: 'data:image/png;base64,' + data.toString('base64'),
     sha256: createHash('sha256').update(data).digest('hex'),
   };
-  const rows = Array.from({ length: 100 }, (_, i) => ({
+  const rows = Array.from({ length: 205 }, (_, i) => ({
     text: 'a',
     packet: {
       artifact: { kind: i % 2 ? 'web-static' : 'native-window' },
       selection: { type: i % 2 ? 'dom-area' : 'image-rect' },
-      privacy: { verified: i % 2 === 0 },
       screenshot,
     },
   }));
   room.trimHistory(rows);
+  assert.equal(rows.length, 200);
   assert.ok(JSON.stringify(rows).length < 8 * 1024 * 1024 + 50000);
   assert.ok(rows.at(-1).packet.screenshot);
   assert.ok(rows.at(-2).packet.screenshot);

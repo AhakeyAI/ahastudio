@@ -1,5 +1,5 @@
 import { resolveRoomModel, roomModelConfig, type RoomEnvironment } from './room-models.js';
-import { finalReply, parseReply, publicMessage, publicText, roomStream } from './room-stream.js';
+import { parseReply, roomStream } from './room-stream.js';
 import { actionError, engineFailure, requireRoomModel, RoomEngineError } from './room-engine-error.js';
 import { RoomThreadPool } from './room-thread-pool.js';
 import type { Job, Assignment } from './room-turn.js';
@@ -332,8 +332,7 @@ export class RoomHost {
     const render = (resize = true) => {
       if (wc.isDestroyed()) return;
       const p = active(),
-        visibleRows = rows.map(publicMessage),
-        last = visibleRows.at(-1);
+        last = rows.at(-1);
       let d;
       try {
         d = descriptor();
@@ -372,7 +371,7 @@ export class RoomHost {
         chat,
         engine,
         speak,
-        rows: visibleRows.map((r) => ({
+        rows: rows.map((r) => ({
           id: r.id,
           name: r.name,
           text: r.text,
@@ -785,7 +784,7 @@ export class RoomHost {
       const recoverQueue = () => {
         if (!run.queued) return;
         if (!disposed && !deleting)
-          post({ recovery: { text: run.queued.text, intent: { op: 'queue', job: publicMessage(response).job } } });
+          post({ recovery: { text: run.queued.text, intent: { op: 'queue', job: response.job } } });
         run.queued = undefined;
       };
       const deadline = new RoomWatch(() => {
@@ -899,9 +898,8 @@ export class RoomHost {
         controller.signal.throwIfAborted();
         await guard();
         const reply = parseReply(answer);
-        const safe = publicText(reply.text);
         if (request.execution && current.kind === 'room-centered') request.origin = undefined;
-        response.text = safe;
+        response.text = reply.text;
         response.execution = request.execution;
         response.origin = request.origin;
         job.status = 'completed';
@@ -992,7 +990,7 @@ export class RoomHost {
           process.platform === 'darwin' &&
           !controller.signal.aborted
         ) {
-          replay(safe);
+          replay(reply.text);
         }
       } catch (e) {
         stream.flush();
@@ -1025,7 +1023,7 @@ export class RoomHost {
             !(sidebar ? live() : dock.view.getVisible())
           ) {
             error = '排队条件已变化，请核对后重新发送';
-            post({ recovery: { text: next.text, intent: { op: 'queue', job: publicMessage(response).job } } });
+            post({ recovery: { text: next.text, intent: { op: 'queue', job: response.job } } });
           } else
             void ask(
               next.text,
@@ -1038,7 +1036,7 @@ export class RoomHost {
               .catch((e) => {
                 engineError = e instanceof RoomEngineError ? e : undefined;
                 error = actionError(e);
-                post({ recovery: { text: next.text, intent: { op: 'queue', job: publicMessage(response).job } } });
+                post({ recovery: { text: next.text, intent: { op: 'queue', job: response.job } } });
               })
               .finally(() => render());
         }
@@ -1053,7 +1051,7 @@ export class RoomHost {
         !valid() ||
         !(sidebar ? visible : dock.view.getVisible())
       )
-        throw Error('请重新确认裁片');
+        throw Error('选区已失效，请重新圈选');
       if (!sidebar) {
         chat = true;
         mini = false;
@@ -1061,7 +1059,7 @@ export class RoomHost {
         render();
       }
       try {
-        await ask('@' + role + ' 请只读分析这张已确认的区域图片', token);
+        await ask('@' + role + ' 请只读分析这张选区图片', token);
       } finally {
         render();
       }
@@ -1265,7 +1263,7 @@ export class RoomHost {
               ),
             );
             c.signal.throwIfAborted();
-            job.review = finalReply(review).text;
+            job.review = parseReply(review).text;
             await history.save(rows);
           } finally {
             clearTimeout(timer);

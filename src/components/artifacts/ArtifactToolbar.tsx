@@ -64,7 +64,7 @@ export function ArtifactToolbar({
   };
   const send = async () => {
     if (roomNative && (!chosen || chosen==='开发' || chosen==='设计')) {
-      if (!packet?.screenshot || !packet.privacy.verified) throw Error('请重新确认裁片');
+      if (!packet?.screenshot) throw Error('选区已失效，请重新圈选');
       const role = chosen === '设计' ? '设计' : '开发';
       const result = await artifactStore.roomCrop(instanceId, packet.token, role);
       if (!result.ok) throw Error(result.error);
@@ -84,7 +84,7 @@ export function ArtifactToolbar({
             snapshotId: packet.snapshotId,
             label: packet.label,
             selection,
-            material: native && packet.screenshot ? '已确认区域图片' : packet.excerpts.length ? '文字摘录' : '仅定位信息，未附像素',
+            material: native && packet.screenshot ? '选区图片' : packet.excerpts.length ? '文字摘录' : '仅定位信息，未附像素',
             sceneState: packet.sceneState,
             excerpts: packet.excerpts,
             screenshotSha256: packet.screenshot?.sha256,
@@ -146,7 +146,7 @@ export function ArtifactToolbar({
           if(!res.ok)throw Error(res.error);
           setSourceVersion(res.snapshotId);
         })}>源码 · {(sourceVersion||packet?.snapshotId||'工作区最新').slice(0,8)} · 刷新对比点</button>
-        {packet?.screenshot && packet.privacy.verified && <button title="直发已确认裁片" disabled={busy} onClick={()=>void run(async()=>{
+        {packet?.screenshot && <button title="发送裁片给开发" disabled={busy} onClick={()=>void run(async()=>{
           const res=await artifactStore.roomCrop(instanceId, packet.token);
           if(!res.ok)throw Error(res.error);
           setMessage('已发送给开发成员');

@@ -9,20 +9,21 @@ import { initProfile } from './support/profile.mjs';
 
 spec(
   '08-artifact-docs-media',
-  'read frozen media and office files, deliver verified regions and recall versions',
+  'read frozen media and office files, deliver selected regions and recall versions',
   async (t, ctx) => {
     if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
     const cwd = join(ctx.root, 'empty-demo');
     mkdirSync(cwd);
     const pdf = await PDFDocument.create();
-    pdf.addPage([300, 400]).drawText('Hello PDF');
+    pdf.addPage([300, 400]).drawText('Hello token PDF', { x: 12, y: 370, size: 12 });
     const files = {
-      'readme.md': '# 原版本',
-      'paper.pdf': await pdf.save(),
-      'report.docx': await word(),
-      'demo.pptx': await slides(),
-      'data.xlsx': await book(),
-      'sample.ts': 'const x=1;',
+      'readme.md': '# 原版本 验证码 token=FAKE_MD',
+      'token.pdf': await pdf.save(),
+      'report.docx': await word('你好 密码 token=FAKE_WORD'),
+      'demo.pptx': await slides('开场 验证码 token=FAKE_PPT'),
+      'data.xlsx': await book('销售额 密码 token=FAKE_CELL'),
+      'token.ts': 'const x="验证码 token=FAKE_CODE";',
+      'token.diff': '@@ -1 +1 @@\n-old\n+密码 token=FAKE_DIFF\n',
     };
     for (const [name, data] of Object.entries(files)) writeFileSync(join(cwd, name), data);
     const cli = join(ctx.root, 'fixture.mjs');
@@ -68,9 +69,11 @@ spec(
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = '#42a';
         ctx.fillRect(0, 0, 240, 160);
+        ctx.fillStyle = 'white';
+        ctx.fillText('验证码 token', 18, 34);
         return canvas.toDataURL().split(',')[1];
       });
-      writeFileSync(join(cwd, 'photo.png'), Buffer.from(png, 'base64'));
+      writeFileSync(join(cwd, '密码.png'), Buffer.from(png, 'base64'));
       const original = readdirSync(cwd).sort();
       const native = dialogs(first);
       await native.nextOpenDialog({ filePaths: [cwd] });
@@ -104,7 +107,28 @@ spec(
         await panel.getByRole('button', { name: '在产物舞台预览 ' + name, exact: true }).click();
         await page.locator('.art-document').waitFor();
       };
-      const close = async () => {
+      const close = async (earlierVersion) => {
+        if (earlierVersion) {
+          await page.getByRole('button', { name: '清除选区' }).click();
+          await page.locator('.art-selection').waitFor({ state: 'hidden' });
+          // Both frozen workspaces contain the same non-Markdown fixtures.
+          // Reopen each in the earlier version and read the actual document again.
+          const versions = page.getByLabel('产物版本');
+          const current = await versions.inputValue();
+          assert.notEqual(current, earlierVersion);
+          const read = snapshotId => page.evaluate(async snapshotId => {
+            const instanceId = document.querySelector('.art-stage').dataset.instance;
+            const result = await window.vibeMeet.artifacts.readDocument({ instanceId, snapshotId });
+            if (!result.ok) throw Error(result.error);
+            return result.document;
+          }, snapshotId);
+          const shown = await read(current);
+          await versions.selectOption(earlierVersion);
+          const past = await waitFor('earlier frozen document', () => read(earlierVersion));
+          assert.deepEqual(past, shown);
+          t.diagnostic('recalled ' + earlierVersion.slice(0, 7) + ' after clearing ' + current.slice(0, 7));
+        }
+        assert.equal(await page.locator('.art-selection').count(), 0);
         await page.getByRole('button', { name: '关闭产物', exact: true }).click();
         await page.locator('.art-stage').waitFor({ state: 'hidden' });
       };
@@ -112,17 +136,23 @@ spec(
         await page.locator('.art-selection').waitFor();
         const p = await page.evaluate(() => window.latest.packet);
         assert.equal(p.schemaVersion, 1);
-        assert.equal(p.privacy.verified, p.excerpts.length > 0);
+        assert.equal('privacy' in p, false);
         if (!p.excerpts.length) assert.match(p.label, /仅发送定位信息/);
+        if (expected.startsWith('FAKE_')) assert.ok(p.excerpts[0].content.includes(expected), expected);
+        await page.getByRole('button', { name: '保存对比点', exact: true }).click();
+        await page.getByText(/对比点已保存/).waitFor();
+        const offset = events().length;
         await page.getByRole('button', { name: '发送到对话', exact: true }).click();
-        await waitFor(
-          'fixture receives ' + expected,
-          () => events().includes(expected) && events().includes(p.snapshotId),
-        );
+        await waitFor('fixture receives ' + expected, () => {
+          const sent = events().slice(offset);
+          return sent.includes(expected) && sent.includes(p.snapshotId);
+        });
+        t.diagnostic('sent ' + p.artifact.entry + ' · ' + p.selection.type + ' · ' + expected);
       };
       await open('readme.md');
       await page.locator('.art-markdown h1', { hasText: '原版本' }).click();
       await page.locator('.art-selection').waitFor();
+      await send('FAKE_MD');
       const version = await page.getByLabel('产物版本').inputValue();
       writeFileSync(join(cwd, 'readme.md'), '# 新版本');
       await page.getByRole('button', { name: /刷新 · / }).click();
@@ -131,18 +161,26 @@ spec(
       await page.locator('.art-markdown h1', { hasText: '原版本' }).waitFor();
       assert.equal(readFileSync(join(cwd, 'readme.md'), 'utf8'), '# 新版本');
       await close();
-      await open('sample.ts');
+      await open('token.ts');
       await page.locator('.wrp-code-text', { hasText: 'const x' }).waitFor();
-      await close();
+      await page.locator('.wrp-code-gutter').click();
+      await send('FAKE_CODE');
+      await close(version);
+      await open('token.diff');
+      await page.locator('.udiff-row.is-add .udiff-ln.is-pickable').last().click();
+      await send('FAKE_DIFF');
+      await close(version);
       await open('report.docx');
       await page.locator('.art-table-row span', { hasText: '乙' }).waitFor();
       await page.locator('.art-paragraph', { hasText: '你好' }).click();
+      await send('FAKE_WORD');
       await page.locator('.art-selection').waitFor();
-      await close();
+      await close(version);
       await open('demo.pptx');
-      await page.locator('.art-slide', { hasText: '开场' }).waitFor();
-      await close();
-      await open('paper.pdf');
+      await page.locator('.art-slide', { hasText: '开场' }).click();
+      await send('FAKE_PPT');
+      await close(version);
+      await open('token.pdf');
       await page.locator('.art-region canvas').waitFor();
       assert.ok(
         await page.locator('.art-region canvas').evaluate(
@@ -161,14 +199,15 @@ spec(
       await page.mouse.up();
       await send('doc-page-rect');
       assert.equal(await page.evaluate(() => window.latest.packet.screenshot), undefined);
-      await close();
+      await close(version);
       await open('data.xlsx');
       const cell = (name) => page.getByRole('gridcell', { name, exact: true });
       await cell('A1').dragTo(cell('C3'));
-      await send('A1:C3');
+      await send('FAKE_CELL');
+      assert.equal(await page.evaluate(() => window.latest.packet.selection.rangeA1), 'A1:C3');
       assert.match(await page.evaluate(() => window.latest.packet.excerpts[0].content), /销售额/);
-      await close();
-      await open('photo.png');
+      await close(version);
+      await open('密码.png');
       const rect = await page.locator('.art-region img').boundingBox();
       await page.mouse.move(rect.x + 10, rect.y + 10);
       await page.mouse.down();
@@ -176,7 +215,7 @@ spec(
       await page.mouse.up();
       await send('image-rect');
       assert.ok(await page.evaluate(() => window.latest.packet.screenshot.width > 100));
-      await close();
+      await close(version);
       assert.deepEqual(readdirSync(cwd).sort(), original);
     } catch (e) {
       t.diagnostic(events().slice(-500));

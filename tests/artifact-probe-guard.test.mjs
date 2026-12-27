@@ -5,7 +5,7 @@ import {
   captureRect,
   confirmCapture,
   parseReply,
-  sensitiveText,
+  safeSourceTitle,
 } from '../dist-electron/artifacts/probe-guard.js';
 
 const m = {
@@ -14,10 +14,12 @@ const m = {
   visible: true,
   revision: 1,
 };
-test('non-web sensitive strings remain protected and malformed web replies are rejected', () => {
-  for (const text of ['password', 'ｔｏｋｅｎ', 'api\u200b-key', '验证码', 'Authorization', 'sk-123456789'])
-    assert.ok(sensitiveText(text));
-  assert.equal(sensitiveText('Welcome'), false);
+test('window titles allow business words but reject invisible characters and invalid lengths', () => {
+  for (const title of ['password', 'ｔｏｋｅｎ', '验证码', '密码 TOKEN=fixture']) assert.ok(safeSourceTitle(title));
+  for (const title of [' ', 'api\u200b-key', 'x\n', 'a'.repeat(201)]) assert.equal(safeSourceTitle(title), false);
+});
+
+test('malformed web replies are rejected', () => {
   for (const value of [
     { ...m, html: 'x' },
     { ...m, r: { ...m.r, z: 1 } },

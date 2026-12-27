@@ -5,7 +5,6 @@ import {
   type RoomModel,
   type RoomModelConfig,
 } from './room-models.js';
-import { publicMessage, redactStoredCommand } from './room-stream.js';
 import { engineFailure, requireRoomModel } from './room-engine-error.js';
 import { temporaryMaterials, type Material } from './room-materials.js';
 import { writeScopeKey, type WorkspaceWriteMutex } from '../agent-runtime/workspace-write-mutex.js';
@@ -64,8 +63,6 @@ export type Job = {
   source?: string;
   status: 'running' | 'canceled' | 'failed' | 'completed';
   progress?: string;
-  /** History format marker. A job can mix shell and argv steps. */
-  commandFormat?: 'quoted-argv';
   activities?: import('./room-stream.js').Activity[];
   queued?: boolean;
   assignments?: Assignment[];
@@ -146,11 +143,8 @@ export function storedCrop(packet?: ArtifactEvidencePacket) {
   const kind = packet.artifact?.kind;
   const type = packet.selection?.type;
   const web = type === 'dom-area' && ['web-static', 'web-local-server'].includes(kind);
-  const confirmedExternal =
-    type === 'image-rect' &&
-    ['native-window', 'mobile-simulator'].includes(kind) &&
-    packet.privacy?.verified === true;
-  if (!web && !confirmedExternal) return;
+  const external = type === 'image-rect' && ['native-window', 'mobile-simulator'].includes(kind);
+  if (!web && !external) return;
   const image = packet.screenshot;
   const prefix = 'data:image/png;base64,';
   if (
@@ -212,25 +206,6 @@ export function trimHistory(rows: Message[]) {
   let budget = 8 * 1024 * 1024;
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
-    // Older histories may contain command lines both in the activity and
-    // in the progress copied from it. Scrub on both load and save.
-    if (r.job) {
-      const format = r.job.commandFormat;
-      if (r.job.progress) {
-        // roomStream derives command progress from the last activity.
-        const last = r.job.activities?.at(-1);
-        const label = r.job.progress.match(/^(?:正在)?执行命令(?:完成|未完成)?\s*(?:·\s*)?/)?.[0];
-        if (label) {
-          const detail = r.job.progress.slice(label.length);
-          r.job.progress = label + redactStoredCommand(detail, format, last?.commandSource);
-        } else if (format !== 'quoted-argv' && last?.kind === 'command') {
-          r.job.progress = redactStoredCommand(r.job.progress);
-        }
-      }
-      for (const step of r.job.activities ?? []) {
-        if (step.kind === 'command') step.detail = redactStoredCommand(step.detail ?? '', format, step.commandSource);
-      }
-    }
     if (!r.packet) continue;
     const image = storedCrop(r.packet);
     const screenshot = image && image.dataUrl.length <= budget ? image : undefined;
@@ -251,7 +226,7 @@ export class RoomHistory {
       await RoomHistory.writes.get(this.file);
       const rows = JSON.parse(await readFile(this.file, 'utf8'));
       trimHistory(rows);
-      return rows.map(publicMessage);
+      return rows;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw Error('讨论历史读取失败');
@@ -301,8 +276,7 @@ export class RoomHistory {
   }
   async save(rows: Message[]) {
     trimHistory(rows);
-    const safe = rows.map(publicMessage);
-    const json = JSON.stringify(safe);
+    const json = JSON.stringify(rows);
     await this.enqueue(this.file, async () => {
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       await writeFileDurable(this.file + '.' + randomUUID(), this.file, json, 0o600);
@@ -441,7 +415,7 @@ export async function roomTurn(
           material: crop
             ? evidence.selection.type === 'dom-area'
               ? '用户框选的网页截图'
-              : '已确认区域图片'
+              : '选区图片'
             : evidence.excerpts.length
               ? '文字摘录'
               : '仅定位信息，未附像素',
