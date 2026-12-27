@@ -436,7 +436,7 @@ function formatFolderReference(folderPath: string, cwd?: string): string {
   return cleanTarget;
 }
 
-/** The driver's models and (Codex only) the session's skills, loaded once the composer can use them. */
+/** The driver's models and skills, loaded once the composer can use them. */
 function useComposerCatalog(
   sessionId: string | undefined,
   provider: AgentDriverId | undefined,
@@ -448,7 +448,8 @@ function useComposerCatalog(
   const { models: listsModels, skills: hasSkills } = capabilities;
   useEffect(() => {
     setModels([]);
-  }, [sessionId, provider]);
+    setSkills(hasSkills ? null : []);
+  }, [sessionId, provider, hasSkills]);
   useEffect(() => {
     if (!sessionId || !listsModels) return;
     let live = true;
@@ -461,10 +462,22 @@ function useComposerCatalog(
       live = false;
     };
   }, [sessionId, provider, listsModels, sessionStatus]);
-  const loadSkills = useMemo(() => () => {
+  // Non-Codex drivers (e.g. Claude) enrich skills from live `initialize.commands` once the process is idle.
+  useEffect(() => {
+    if (!sessionId || !hasSkills || !provider || provider === 'codex' || sessionStatus !== 'idle') return;
+    let live = true;
+    void codexCatalogClient.skills(sessionId, true).then((list) => {
+      if (live) setSkills(list);
+    }, () => {});
+    return () => {
+      live = false;
+    };
+  }, [sessionId, provider, hasSkills, sessionStatus]);
+  const loadSkills = useMemo(() => (force = false) => {
     if (!sessionId) return;
     if (!hasSkills) return setSkills([]);
-    void codexCatalogClient.skills(sessionId).then(setSkills, () => setSkills([]));
+    if (force) codexCatalogClient.invalidateSkills(sessionId);
+    void codexCatalogClient.skills(sessionId, force).then(setSkills, () => setSkills([]));
   }, [sessionId, hasSkills]);
   // A driver that started its process after the composer mounted lists its models only then.
   const reloadModels = useCallback(async (): Promise<CodexModelOption[]> => {
@@ -691,7 +704,7 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
       }));
     }
     if (trigger.kind === 'skill') {
-      return searchSkills(catalog.skills ?? [], trigger.query, 16).map((skill) => ({
+      return searchSkills(catalog.skills ?? [], trigger.query, 24).map((skill) => ({
         kind: 'skill' as const,
         id: `skill:${skill.path}`,
         skill,
@@ -1404,7 +1417,13 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
                   }}
                 />
                 {capabilities.plugins && (
-                  <ComposerCatalogPanel sessionId={toolbar.sessionId} onNotify={toolbar.onNotify} onUseSkill={useSkill} />
+                  <ComposerCatalogPanel
+                    sessionId={toolbar.sessionId}
+                    provider={toolbar.provider}
+                    onNotify={toolbar.onNotify}
+                    onUseSkill={useSkill}
+                    onSkillsChanged={() => catalog.loadSkills(true)}
+                  />
                 )}
                 {policyControl}
               </div>

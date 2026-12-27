@@ -24,6 +24,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import {
+  formatPluginBadgeLabel,
   SKILL_SOURCE_LABELS,
   type SkillSourceKind,
   type SlashCommandItem,
@@ -73,17 +74,26 @@ function SlashIcon({ item }: { item: SlashCommandItem }) {
   }
 }
 
-function SkillSourceBadge({ kind, showSkillSuffix }: { kind: SkillSourceKind; showSkillSuffix: boolean }) {
+function SkillSourceBadge({
+  kind,
+  showSkillSuffix,
+  pluginLabel,
+}: {
+  kind: SkillSourceKind;
+  showSkillSuffix: boolean;
+  pluginLabel?: string | null;
+}) {
   const Icon = kind === 'app' ? Blocks
     : kind === 'repo' || kind === 'project' ? Folder
       : kind === 'personal' ? UserRound
         : kind === 'system' ? Settings
           : Package;
   const labels = SKILL_SOURCE_LABELS[kind];
+  const text = pluginLabel || (showSkillSuffix ? labels.skillLabel : labels.label);
   return (
-    <span className="asv-suggest-badge">
+    <span className="asv-suggest-badge" title={text}>
       <Icon size={11} aria-hidden="true" />
-      <span>{showSkillSuffix ? labels.skillLabel : labels.label}</span>
+      <span>{text}</span>
     </span>
   );
 }
@@ -109,6 +119,11 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
     ? suggestion.item.sourceKind
     : suggestion.kind === 'skill'
       ? suggestion.sourceKind
+      : null;
+  const pluginLabel = suggestion.kind === 'slash' && suggestion.item.type === 'skill'
+    ? formatPluginBadgeLabel(suggestion.item.skill.pluginId)
+    : suggestion.kind === 'skill'
+      ? formatPluginBadgeLabel(suggestion.skill.pluginId)
       : null;
 
   return (
@@ -152,7 +167,7 @@ const ComposerCommandMenuRow = memo(function ComposerCommandMenuRow({
       {hint && <span className="asv-suggest-hint">{hint}</span>}
       <span className="asv-suggest-desc" title={description}>{description}</span>
       {sourceKind && (
-        <SkillSourceBadge kind={sourceKind} showSkillSuffix={suggestion.kind === 'skill'} />
+        <SkillSourceBadge kind={sourceKind} showSkillSuffix={suggestion.kind === 'skill'} pluginLabel={pluginLabel} />
       )}
     </button>
   );

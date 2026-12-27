@@ -13,7 +13,7 @@ import {
   planTerminalPermissionLaunch, permissionStateFrom, presentationPaths, samePermissionState, stripAnsiControl, toLegacySessionPolicy,
   type AgentPermissionState, type AgentPermissionsSettings, type CodexAutoReviewDenial, type EffectivePermissionState,
 } from './agent-permissions.js';
-import type { CodexModelOption } from './codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from './codex-catalog.js';
 import { approvalToolName } from './headless-workers.js';
 import type {
   AgentGoalAction, AgentProvider, AgentQuestion, AgentRuntimeRequest, AgentRuntimeResponse, AgentSessionDriver,
@@ -537,18 +537,22 @@ export class AgentSessionManager {
    * open here is returned as it is.
    */
   adopt(input: {
+    provider?: AgentProvider;
     providerSessionId: string; cwd: string; title: string; policy: AgentSessionPolicy;
     model?: string | null; effort?: string | null;
     timeline: (sessionId: string) => WorkerTimelineSnapshot;
   }): AgentSessionInfo {
-    const open = [...this.sessions.values()].find((session) => session.info.providerSessionId === input.providerSessionId);
+    const provider = normalizeDriverId(input.provider);
+    const open = [...this.sessions.values()].find(
+      (session) => session.info.providerSessionId === input.providerSessionId && session.info.provider === provider,
+    );
     if (open) return structuredClone(open.info);
     if (this.disposing) throw new Error('应用正在退出');
     this.refuseWithoutStorage();
     const id = `agent-session-${randomUUID()}`;
     const info: AgentSessionInfo = {
-      id, provider: 'codex', capabilities: driverCapabilities('codex'), handoff: null, title: input.title.trim(), cwd: input.cwd,
-      model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission('codex', { policy: input.policy }), network: false,
+      id, provider, capabilities: driverCapabilities(provider), handoff: null, title: input.title.trim(), cwd: input.cwd,
+      model: input.model ?? null, effort: input.effort ?? null, ...sessionPermission(provider, { policy: input.policy }), network: false,
       ...(this.ownerFor(undefined) ? { workstreamId: this.ownerFor(undefined), sessionRole: 'standalone' as const } : {}),
       providerSessionId: input.providerSessionId, status: 'suspended', error: null,
       pendingQuestions: [], queued: [], queuePaused: false, goal: null, contextUsage: null, createdAt: this.now(),
@@ -1457,6 +1461,9 @@ export class AgentSessionManager {
     if (refusal) return { status: 'not_accepted', reason: refusal };
     const { info } = session;
     const capabilities = target ? driverCapabilities(target.provider) : null;
+    if (target && !capabilities) {
+      return { status: 'not_accepted', reason: '这个 CLI 不支持原生会话' };
+    }
     if (capabilities && !capabilities.orchestration && this.orchestratorOf(info)) {
       return { status: 'not_accepted', reason: '这个 CLI 不能作为协调者' };
     }
@@ -1904,6 +1911,26 @@ export class AgentSessionManager {
       }
     }
     return structuredClone(this.providerModels.get(provider) ?? []);
+  }
+
+  /**
+   * Skills and commands the session's live driver offered (e.g. Claude `initialize.commands`),
+   * or another live session of the same provider in the same folder.
+   */
+  skills(id: string): CodexSkillOption[] {
+    const session = this.sessions.get(id);
+    if (!session) return [];
+    const live = session.driver?.skills?.();
+    if (live && live.length > 0) return live;
+    const provider = session.info.provider;
+    const cwd = session.info.cwd;
+    for (const other of this.sessions.values()) {
+      if (other.info.provider === provider && other.info.cwd === cwd && other.driver?.alive) {
+        const offered = other.driver.skills?.();
+        if (offered && offered.length > 0) return offered;
+      }
+    }
+    return [];
   }
 
   /**

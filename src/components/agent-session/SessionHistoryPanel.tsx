@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Archive, ArchiveRestore, History, X } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
+import { DRIVER_LABELS } from '../../lib/session-capabilities';
 import { folderName } from '../../lib/session-title';
 import { stageWindowStore } from '../../lib/stage-window-store';
 import { formatThreadTime, groupThreadsByDay, mergeThreadPages } from '../../lib/session-history';
-import type { CodexThreadSummary } from '../../types';
+import type { AgentDriverId, CodexThreadSummary } from '../../types';
 import '../agent-session-view.css';
 
 type Tab = 'all' | 'archived';
@@ -12,9 +13,10 @@ type Tab = 'all' | 'archived';
 const SEARCH_DELAY_MS = 250;
 
 const HistoryRow = memo(function HistoryRow({
-  thread, now, selected, open, archived, busy, onSelect, onOpen, onArchive,
+  thread, now, selected, open, archived, busy, canArchive, providerLabel, onSelect, onOpen, onArchive,
 }: {
   thread: CodexThreadSummary; now: number; selected: boolean; open: boolean; archived: boolean; busy: boolean;
+  canArchive: boolean; providerLabel: string;
   onSelect: (id: string) => void; onOpen: (thread: CodexThreadSummary) => void; onArchive: (thread: CodexThreadSummary) => void;
 }) {
   return (
@@ -41,15 +43,17 @@ const HistoryRow = memo(function HistoryRow({
           <button type="button" className="asv-btn is-primary" disabled={busy} onClick={() => onOpen(thread)}>
             {open ? '切换到标签' : '在新标签打开'}
           </button>
-          <button
-            type="button"
-            className="asv-btn"
-            disabled={busy || open}
-            title={open ? '先关闭这个会话的标签再归档' : archived ? '移回会话历史' : '从历史中收起，Codex 记录仍保留'}
-            onClick={() => onArchive(thread)}
-          >
-            {archived ? <><ArchiveRestore size={12} /> 取消归档</> : <><Archive size={12} /> 归档</>}
-          </button>
+          {canArchive && (
+            <button
+              type="button"
+              className="asv-btn"
+              disabled={busy || open}
+              title={open ? '先关闭这个会话的标签再归档' : archived ? '移回会话历史' : `从历史中收起，${providerLabel} 记录仍保留`}
+              onClick={() => onArchive(thread)}
+            >
+              {archived ? <><ArchiveRestore size={12} /> 取消归档</> : <><Archive size={12} /> 归档</>}
+            </button>
+          )}
         </div>
       )}
     </li>
@@ -57,22 +61,25 @@ const HistoryRow = memo(function HistoryRow({
 });
 
 /**
- * Past Codex conversations in one folder. Opening one only reads its record; Codex resumes it
+ * Past provider conversations in one folder. Opening one only reads its record; the CLI resumes it
  * when the first message is sent from the new tab.
  */
-export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, className }: {
+export function SessionHistoryPanel({ cwd, provider = 'codex', onClose, onOpened, onNotify, className }: {
   cwd: string;
+  provider?: AgentDriverId;
   onClose: () => void;
   /** The session is open in a tab now (or already was). */
   onOpened?: () => void;
   onNotify?: (message: string) => void;
   className?: string;
 }) {
+  const providerLabel = DRIVER_LABELS[provider] ?? provider;
+  const canArchive = provider === 'codex';
   const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
   const sessions = useSyncExternalStore(agentSessionClient.subscribe, agentSessionClient.getOverview);
   const openThreads = useMemo(
-    () => new Set(sessions.flatMap((session) => (session.providerSessionId ? [session.providerSessionId] : []))),
-    [sessions],
+    () => new Set(sessions.flatMap((session) => (session.providerSessionId && session.provider === provider ? [session.providerSessionId] : []))),
+    [sessions, provider],
   );
   const [tab, setTab] = useState<Tab>('all');
   const [query, setQuery] = useState('');
@@ -95,14 +102,14 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
   const load = useCallback(async (more: string | null) => {
     if (!api?.history) {
       setLoading(false);
-      setError('当前环境无法读取 Codex 会话历史');
+      setError(`当前环境无法读取 ${providerLabel} 会话历史`);
       return;
     }
     const ticket = ++request.current;
     setLoading(true);
     setError(null);
     const res = await api.history({
-      cwd, archived: tab === 'archived', ...(search ? { search } : {}), ...(more ? { cursor: more } : {}),
+      cwd, provider, archived: canArchive && tab === 'archived', ...(search ? { search } : {}), ...(more ? { cursor: more } : {}),
     }).catch((reason: unknown) => ({ ok: false as const, error: reason instanceof Error ? reason.message : String(reason) }));
     if (ticket !== request.current) return;
     setLoading(false);
@@ -113,7 +120,7 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
     }
     setThreads((current) => (more ? mergeThreadPages(current, res.threads) : res.threads));
     setCursor(res.nextCursor);
-  }, [api, cwd, tab, search]);
+  }, [api, cwd, provider, providerLabel, canArchive, tab, search]);
 
   useEffect(() => {
     setThreads([]);
@@ -127,7 +134,7 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
   const open = useCallback(async (thread: CodexThreadSummary) => {
     if (!api?.openHistory) return;
     setBusy(thread.id);
-    const res = await agentSessionClient.openHistory(thread.id);
+    const res = await agentSessionClient.openHistory(thread.id, { provider, cwd, title: thread.title });
     setBusy(null);
     if (!res.ok) {
       onNotify?.(res.error);
@@ -135,10 +142,10 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
     }
     // Switches to the session's tab when it is already open.
     await stageWindowStore.createWindow('agent-session', {
-      workerId: res.session.id, cwd: res.session.cwd, localCliId: 'codex', title: res.session.title || 'Codex 会话',
+      workerId: res.session.id, cwd: res.session.cwd, localCliId: provider, title: res.session.title || `${providerLabel} 会话`,
     });
     onOpened?.();
-  }, [api, onNotify, onOpened]);
+  }, [api, cwd, provider, providerLabel, onNotify, onOpened]);
 
   const archive = useCallback(async (thread: CodexThreadSummary) => {
     if (!api?.archiveHistory) return;
@@ -172,7 +179,7 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
       <div className="asv-history-head">
         <History size={14} aria-hidden="true" />
         <strong>会话历史</strong>
-        <span className="asv-history-scope" title={cwd}>{folderName(cwd)} · 本机 Codex 记录</span>
+        <span className="asv-history-scope" title={cwd}>{folderName(cwd)} · 本机 {providerLabel} 记录</span>
         <span className="asv-spacer" />
         <button type="button" className="asv-act" aria-label="关闭会话历史" title="关闭 (Esc)" onClick={onClose}>
           <X size={14} />
@@ -187,20 +194,22 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
         value={query}
         onChange={(event) => setQuery(event.target.value)}
       />
-      <div className="asv-history-tabs" role="tablist">
-        {(['all', 'archived'] as const).map((value) => (
-          <button
-            key={value}
-            type="button"
-            role="tab"
-            aria-selected={tab === value}
-            className={`asv-history-tab${tab === value ? ' is-active' : ''}`}
-            onClick={() => setTab(value)}
-          >
-            {value === 'all' ? '全部' : '已归档'}
-          </button>
-        ))}
-      </div>
+      {canArchive && (
+        <div className="asv-history-tabs" role="tablist">
+          {(['all', 'archived'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={tab === value}
+              className={`asv-history-tab${tab === value ? ' is-active' : ''}`}
+              onClick={() => setTab(value)}
+            >
+              {value === 'all' ? '全部' : '已归档'}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="asv-history-list">
         {groups.map((group) => (
           <section key={group.label} className="asv-history-group">
@@ -213,8 +222,10 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
                   now={now}
                   selected={selected === thread.id}
                   open={openThreads.has(thread.id)}
-                  archived={tab === 'archived'}
+                  archived={canArchive && tab === 'archived'}
                   busy={busy === thread.id}
+                  canArchive={canArchive}
+                  providerLabel={providerLabel}
                   onSelect={select}
                   onOpen={open}
                   onArchive={archive}
@@ -232,7 +243,7 @@ export function SessionHistoryPanel({ cwd, onClose, onOpened, onNotify, classNam
         )}
         {!loading && !error && !threads.length && (
           <div className="asv-history-hint">
-            {search ? '没有匹配的会话' : tab === 'archived' ? '没有归档的会话' : '这个文件夹还没有 Codex 会话记录'}
+            {search ? '没有匹配的会话' : canArchive && tab === 'archived' ? '没有归档的会话' : `这个文件夹还没有 ${providerLabel} 会话记录`}
           </div>
         )}
         {!loading && !error && cursor && (

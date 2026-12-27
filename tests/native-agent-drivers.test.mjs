@@ -614,9 +614,16 @@ test('capability table: legacy providers fall back to Codex, policies never wide
     'Codex keeps every capability it had');
   for (const id of ['claude', 'antigravity', 'grok', 'opencode', 'pi']) {
     const caps = AGENT_DRIVER_CAPABILITIES[id];
-    assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.skills || caps.plugins || caps.history || caps.network, false, id);
-    assert.equal(caps.orchestration, id === 'claude' || id === 'antigravity' || id === 'grok' || id === 'pi', `${id} orchestration`);
+    assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.network, false, id);
+    assert.equal(caps.plugins, id === 'claude' || id === 'antigravity', `${id} plugins`);
+    assert.equal(caps.skills, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} skills`);
+    assert.equal(caps.history, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} history`);
+    assert.equal(caps.orchestration, true, `${id} orchestration`);
   }
+  assert.equal(AGENT_DRIVER_CAPABILITIES.antigravity.compact, true);
+  assert.equal(AGENT_DRIVER_CAPABILITIES.antigravity.supportsSteer, true);
+  assert.equal(AGENT_DRIVER_CAPABILITIES.opencode.images, true);
+  assert.equal(AGENT_DRIVER_CAPABILITIES.opencode.supportsSteer, true);
   const claude = AGENT_DRIVER_CAPABILITIES.claude;
   assert.deepEqual(claude.policies, ['workspace-write', 'read-only', 'full-auto']);
   assert.equal(claude.policyNeedsRelaunch, false);
@@ -682,7 +689,7 @@ test('manager: a stored session with an unknown provider loads as Codex with its
   assert.equal((await manager.send(grok.id, { text: 'x', network: true })).status, 'not_accepted');
   assert.equal(log.at(-1).provider, 'grok');
   const opencode = await manager.create({ cwd: dir, policy: 'workspace-write', provider: 'opencode' });
-  assert.deepEqual(await manager.setSwarm(opencode.id, 'sw_1'), { ok: false, error: '当前会话驱动不支持作为 Swarm 协调者' });
+  assert.deepEqual(await manager.setSwarm(opencode.id, 'sw_1'), { ok: true });
   const agy = await manager.create({ cwd: dir, policy: 'workspace-write', provider: 'antigravity' });
   assert.deepEqual(await manager.setSwarm(agy.id, 'sw_1'), { ok: true });
   await manager.dispose();
