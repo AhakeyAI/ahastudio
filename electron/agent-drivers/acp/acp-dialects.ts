@@ -59,6 +59,10 @@ export interface AcpDialect {
   compactCommand?: string;
   /** Usage reported during a compaction turn is the pre-compaction summary call's total, not the post-compaction window. */
   compactionUsageIsStale?: true;
+  /** A concurrent `session/prompt` yields the active prompt in place without cancelling background work. */
+  promptSteers?: true;
+  /** True when the agent's `initialize` reply advertises the `_session/steering` extension. */
+  sessionSteering?(initialized: Obj): boolean;
   /** The mode that makes the agent read-only, and the one it normally runs in. */
   readOnlyMode?: { value: string; normal: string };
   /** Builds `_meta` for `session/new|load|resume` when the agent accepts appended system instructions natively. */
@@ -223,6 +227,8 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
   compactCommand: '/compact',
   // agy's compaction usage_update carries the summarization call's pre-compaction total.
   compactionUsageIsStale: true,
+  // agy acp yields an active prompt on a concurrent session/prompt without cancelling background work.
+  promptSteers: true,
   systemPromptMeta: (initialized, instructions) =>
     object(object(object(object(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append === true
       ? { antigravity: { systemPrompt: { append: instructions } } }
@@ -351,6 +357,7 @@ export const OPENCODE_DIALECT: AcpDialect = {
   normalizeToolUpdate: normalizeOpenCodeToolUpdate,
   compactCommand: '/compact',
   readOnlyMode: { value: 'plan', normal: 'build' },
+  sessionSteering: (initialized) => object(object(initialized._meta).steering).supported === true,
 };
 
 export const ACP_LAUNCH_SPECS: Readonly<Record<AcpLaunchSpec['driver'], AcpLaunchSpec>> = {

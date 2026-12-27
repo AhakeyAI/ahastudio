@@ -615,12 +615,14 @@ test('capability table: legacy providers fall back to Codex, policies never wide
   for (const id of ['claude', 'antigravity', 'grok', 'opencode', 'pi']) {
     const caps = AGENT_DRIVER_CAPABILITIES[id];
     assert.equal(caps.goal || caps.feedback || caps.usageLimits || caps.plugins || caps.network, false, id);
-    assert.equal(caps.skills, id === 'claude', `${id} skills`);
-    assert.equal(caps.history, id === 'claude', `${id} history`);
+    assert.equal(caps.skills, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} skills`);
+    assert.equal(caps.history, id === 'claude' || id === 'antigravity' || id === 'opencode', `${id} history`);
     assert.equal(caps.orchestration, true, `${id} orchestration`);
   }
   assert.equal(AGENT_DRIVER_CAPABILITIES.antigravity.compact, true);
+  assert.equal(AGENT_DRIVER_CAPABILITIES.antigravity.supportsSteer, true);
   assert.equal(AGENT_DRIVER_CAPABILITIES.opencode.images, true);
+  assert.equal(AGENT_DRIVER_CAPABILITIES.opencode.supportsSteer, true);
   const claude = AGENT_DRIVER_CAPABILITIES.claude;
   assert.deepEqual(claude.policies, ['workspace-write', 'read-only', 'full-auto']);
   assert.equal(claude.policyNeedsRelaunch, false);

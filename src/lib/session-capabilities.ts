@@ -36,9 +36,9 @@ export interface HeadlessWorkerControlCapabilities {
 const HEADLESS_WORKER_CONTROLS: Partial<Record<AgentDriverId, HeadlessWorkerControlCapabilities>> = {
   codex: { policies: ['workspace-write', 'read-only', 'full-auto'], network: true, supportsSteer: true },
   claude: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
-  antigravity: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
+  antigravity: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: true },
   grok: { policies: ['workspace-write', 'full-auto'], network: false, supportsSteer: false },
-  opencode: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: false },
+  opencode: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
   pi: { policies: ['workspace-write', 'read-only', 'full-auto'], network: false, supportsSteer: true },
 };
 

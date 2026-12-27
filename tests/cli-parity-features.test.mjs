@@ -8,6 +8,14 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
+import { findAcpSkill, parseAcpAvailableCommands, scanAcpDiskSkills } from '../dist-electron/agent-drivers/acp/acp-skills.js';
+import {
+  acpReplayTimeline,
+  listAcpThreads,
+  loadAcpThread,
+  parseAcpSessionList,
+} from '../dist-electron/agent-drivers/acp/acp-thread-history.js';
+import { DriverSteerError } from '../dist-electron/orchestration/agent-session-driver.js';
 import { buildClaudeUserContent } from '../dist-electron/agent-drivers/claude/claude-protocol.js';
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
 import {
@@ -339,4 +347,249 @@ test('OpenCode orchestration + images: capabilities, allowlists, MCP tool auto-a
   assert.equal(promptReq.params.prompt.some((b) => b.type === 'image' && b.mimeType === 'image/png'), true);
   assert.equal(personRequests.length, 0, 'Aha MCP coordinator tool should be auto-approved without asking person');
   assert.deepEqual(answers, [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
+});
+
+test('OpenCode steer uses _session/steering and handles injected vs promptRequired', async (t) => {
+  assert.equal(driverCapabilities('opencode').supportsSteer, true);
+  const child = fakeChild();
+  const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  let activePromptId = null;
+  const steerRequests = [];
+  let steerMode = 'injected';
+
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+          _meta: { steering: { supported: true } },
+          authMethods: [],
+        },
+      });
+    } else if (msg.method === 'session/new') {
+      send({ id: msg.id, result: { sessionId: 'oc-steer-1' } });
+    } else if (msg.method === 'session/prompt') {
+      activePromptId = msg.id;
+      send({ method: 'session/update', params: { sessionId: 'oc-steer-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } } } });
+    } else if (msg.method === '_session/steering') {
+      steerRequests.push(msg.params);
+      send({ id: msg.id, result: { outcome: steerMode, queue: 'steering' } });
+    }
+  });
+
+  const timeline = [];
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.opencode, {
+    onTurnStarted() {},
+    onTurnCompleted: (_k, res) => resolveDone(res),
+    onTimeline: (_k, ev) => timeline.push(ev),
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  }, { acceptanceWindowMs: 100 });
+  t.after(() => acp.close());
+
+  await acp.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
+  const delivery = await acp.startTurn({ turnKey: 'oc-s1', prompt: 'Refactor foo' });
+  assert.equal(delivery.status, 'accepted');
+
+  const steered = await acp.steer('prompt-1', 'Focus only on src/a.ts');
+  assert.deepEqual(steered, { turnId: 'prompt-1' });
+  assert.deepEqual(steerRequests[0], { sessionId: 'oc-steer-1', prompt: [{ type: 'text', text: 'Focus only on src/a.ts' }] });
+  assert.equal(timeline.some((e) => e.type === 'item' && e.item.kind === 'message' && e.item.role === 'user' && e.item.text === 'Focus only on src/a.ts'), true);
+
+  steerMode = 'promptRequired';
+  await assert.rejects(
+    acp.steer('prompt-1', 'Too late'),
+    (err) => err instanceof DriverSteerError && err.certainty === 'not_sent',
+  );
+
+  send({ id: activePromptId, result: { stopReason: 'end_turn' } });
+  const result = await done;
+  assert.equal(result.stopReason, 'completed');
+});
+
+test('Antigravity steer sends concurrent session/prompt and ignores superseded prompt yield', async (t) => {
+  assert.equal(driverCapabilities('antigravity').supportsSteer, true);
+  const child = fakeChild();
+  const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  const promptIds = [];
+
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } }, authMethods: [] } });
+    } else if (msg.method === 'session/new') {
+      send({ id: msg.id, result: { sessionId: 'agy-steer-1' } });
+    } else if (msg.method === 'session/prompt') {
+      promptIds.push(msg.id);
+      if (promptIds.length === 1) {
+        send({ method: 'session/update', params: { sessionId: 'agy-steer-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Initial work' } } } });
+      } else {
+        // agy replies to the superseded prompt before emitting steered updates
+        send({ id: promptIds[0], result: { stopReason: 'end_turn' } });
+        send({ method: 'session/update', params: { sessionId: 'agy-steer-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Steered result' } } } });
+        setTimeout(() => send({ id: msg.id, result: { stopReason: 'end_turn' } }), 20);
+      }
+    }
+  });
+
+  const completions = [];
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.antigravity, {
+    onTurnStarted() {},
+    onTurnCompleted: (_k, res) => { completions.push(res); resolveDone(res); },
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  }, { acceptanceWindowMs: 200 });
+  t.after(() => acp.close());
+
+  await acp.open({ cwd: tmpdir(), model: null, policy: 'workspace-write' });
+  const delivery = await acp.startTurn({ turnKey: 'agy-s1', prompt: 'Do task A' });
+  assert.equal(delivery.status, 'accepted');
+
+  const steered = await acp.steer('prompt-1', 'Switch to task B');
+  assert.deepEqual(steered, { turnId: 'prompt-1' });
+  const finalResult = await done;
+  assert.equal(completions.length, 1, 'superseded prompt yield must not complete the turn twice');
+  assert.equal(finalResult.stopReason, 'completed');
+  assert.equal(finalResult.finalText, 'Steered result');
+});
+
+test('ACP /history lists sessions via session/list and replays session/load updates into timeline', async () => {
+  assert.equal(driverCapabilities('antigravity').history, true);
+  assert.equal(driverCapabilities('opencode').history, true);
+  const cwd = tmpdir();
+
+  const parsed = parseAcpSessionList({
+    sessions: [
+      { sessionId: 's-1', cwd, title: 'Fix ACP history', updatedAt: '2026-12-27T10:00:00Z' },
+      { sessionId: 's-worker', cwd, title: '[Worker @t1] internal', updatedAt: '2026-12-27T11:00:00Z' },
+      { sessionId: 's-other', cwd: join(cwd, 'other-dir'), title: 'Other repo', updatedAt: '2026-12-27T12:00:00Z' },
+    ],
+    nextCursor: 'cursor-2',
+  }, { cwd });
+  assert.equal(parsed.threads.length, 1);
+  assert.equal(parsed.threads[0].id, 's-1');
+  assert.equal(parsed.nextCursor, 'cursor-2');
+
+  const makeMockChild = () => {
+    const child = fakeChild();
+    const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    createInterface({ input: child.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, load: {} } } } });
+      } else if (msg.method === 'session/list') {
+        send({ id: msg.id, result: { sessions: [{ sessionId: 'ses_123', cwd, title: 'OpenCode chat', updatedAt: '2026-12-27T08:00:00Z' }] } });
+      } else if (msg.method === 'session/load') {
+        send({ method: 'session/update', params: { sessionId: 'ses_123', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Check tests' } } } });
+        send({ method: 'session/update', params: { sessionId: 'ses_123', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Running npm test' } } } });
+        send({ method: 'session/update', params: { sessionId: 'ses_123', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', kind: 'execute', title: 'npm test', status: 'in_progress', rawInput: { command: 'npm test' } } } });
+        send({ method: 'session/update', params: { sessionId: 'ses_123', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed', rawOutput: { metadata: { output: 'ok', exit: 0 } } } } });
+        send({ method: 'session/update', params: { sessionId: 'ses_123', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All tests passed.' } } } });
+        send({ id: msg.id, result: { configOptions: [{ id: 'model', category: 'model', currentValue: 'opencode/big-pickle' }] } });
+      }
+    });
+    return child;
+  };
+
+  const listed = await listAcpThreads('opencode', { cwd }, { spawn: makeMockChild });
+  assert.equal(listed.threads.length, 1);
+  assert.equal(listed.threads[0].id, 'ses_123');
+
+  const loaded = await loadAcpThread('opencode', { sessionId: 'ses_123', cwd, title: 'OpenCode chat' }, { spawn: makeMockChild });
+  assert.equal(loaded.model, 'opencode/big-pickle');
+  const snap = acpReplayTimeline('agent-session-oc', 'opencode', {
+    providerSessionId: loaded.sessionId, model: loaded.model, readOnly: false, updates: loaded.updates,
+  });
+  assert.equal(snap.turns.length, 1);
+  assert.equal(snap.turns[0].prompt, 'Check tests');
+  assert.equal(snap.turns[0].items.some((i) => i.kind === 'reasoning' && i.text.includes('Running npm test')), true);
+  assert.equal(snap.turns[0].items.some((i) => i.kind === 'command' && i.status === 'completed' && i.output === 'ok'), true);
+  assert.equal(snap.turns[0].items.some((i) => i.kind === 'message' && i.text === 'All tests passed.'), true);
+});
+
+test('ACP skills: disk scan, available_commands_update merge, and $skill -> /skill rewrite', async (t) => {
+  assert.equal(driverCapabilities('antigravity').skills, true);
+  assert.equal(driverCapabilities('opencode').skills, true);
+
+  const root = mkdtempSync(join(tmpdir(), 'aha-acp-skills-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const home = join(root, 'home');
+  mkdirSync(join(cwd, '.agents', 'skills', 'audit-api'), { recursive: true });
+  mkdirSync(join(cwd, '.opencode', 'commands'), { recursive: true });
+  mkdirSync(join(home, '.gemini', 'skills', 'plan-ui'), { recursive: true });
+
+  const agyProjectSkill = join(cwd, '.agents', 'skills', 'audit-api', 'SKILL.md');
+  writeFileSync(agyProjectSkill, '---\nname: audit-api\ndescription: Audit API endpoints\n---\n', 'utf8');
+  writeFileSync(join(home, '.gemini', 'skills', 'plan-ui', 'SKILL.md'), '---\nname: plan-ui\ndescription: Plan UI layout\n---\n', 'utf8');
+  writeFileSync(join(cwd, '.opencode', 'commands', 'lint-fix.md'), 'Fix all lint warnings.\n', 'utf8');
+
+  const agyDisk = scanAcpDiskSkills('antigravity', cwd, { homeDir: home });
+  assert.deepEqual(agyDisk.map((s) => s.name), ['audit-api', 'plan-ui']);
+  const ocDisk = scanAcpDiskSkills('opencode', cwd, { homeDir: home });
+  assert.deepEqual(ocDisk.map((s) => s.name), ['lint-fix', 'audit-api']);
+
+  const merged = parseAcpAvailableCommands('opencode', [
+    { name: 'compact', description: 'excluded' },
+    { name: 'review', description: 'Review diff' },
+    { name: 'audit-api', description: 'Live audit' },
+  ], ocDisk);
+  assert.equal(merged.some((s) => s.name === 'compact'), false);
+  assert.equal(findAcpSkill(merged, { name: 'review', path: 'acp-command:opencode:review' })?.scope, 'system');
+  assert.equal(findAcpSkill(merged, { name: 'audit-api' })?.path, agyProjectSkill);
+
+  // Live ACP driver receives available_commands_update and rewrites $skill -> /skill
+  const child = fakeChild();
+  const seenPrompts = [];
+  const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    } else if (msg.method === 'session/new') {
+      send({ id: msg.id, result: { sessionId: 'oc-skill-1' } });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'oc-skill-1',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'review', description: 'Review current changes' }],
+          },
+        },
+      });
+    } else if (msg.method === 'session/prompt') {
+      seenPrompts.push(msg.params.prompt);
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  });
+
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.opencode, {
+    onTurnStarted() {},
+    onTurnCompleted: (_k, res) => resolveDone(res),
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  }, { acceptanceWindowMs: 100 });
+  t.after(() => acp.close());
+
+  await acp.open({ cwd, model: null, policy: 'workspace-write' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(acp.skills().some((s) => s.name === 'review'), true);
+
+  await acp.startTurn({
+    turnKey: 'oc-skill-turn',
+    prompt: '$review check git diff',
+    attachments: [{ type: 'skill', name: 'review', path: 'acp-command:opencode:review' }],
+  });
+  await done;
+  assert.deepEqual(seenPrompts, [[{ type: 'text', text: '/review check git diff' }]]);
 });

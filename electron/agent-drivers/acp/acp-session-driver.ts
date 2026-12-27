@@ -3,10 +3,11 @@
 // - src/main/acp/protocol/acp-session-runtime.ts, acp-session-setup.ts, acp-permission-requests.ts
 // - src/main/acp/timeline/acp-session-update.ts, acp-tool-timeline.ts
 // - src/main/acp/requests/acp-structured-permission-handler.ts
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename, extname } from 'node:path';
 import { appClientInfo } from '../../app-identity.js';
-import { validateApprovedTools } from '../../orchestration/agent-session-driver.js';
+import { DriverSteerError, validateApprovedTools } from '../../orchestration/agent-session-driver.js';
 import type {
   AgentOutputSlice, AgentRuntimeResponse, AgentSessionDriver, AgentSessionEvents, AgentSessionPolicy,
   AgentTurnAttachment, DriverPermissionInput, PermissionApplyResult, TurnDelivery,
@@ -16,7 +17,7 @@ import {
   toLegacySessionPolicy, type AgentPermissionState, type ClampedPermission, type EffectivePermissionState,
   type PermissionExecutionScope,
 } from '../../orchestration/agent-permissions.js';
-import type { CodexModelOption } from '../../orchestration/codex-catalog.js';
+import type { CodexModelOption, CodexSkillOption } from '../../orchestration/codex-catalog.js';
 import { ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
 import type { WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
@@ -27,6 +28,7 @@ import {
 } from '../jsonl-rpc.js';
 import { AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
+import { parseAcpAvailableCommands, scanAcpDiskSkills, type AcpSkillDriver } from './acp-skills.js';
 
 const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
   own: '沿用 CLI 配置', ask: '逐项确认', 'accept-edits': '自动接受编辑', auto: '智能代审', 'full-access': '完全访问',
@@ -61,6 +63,8 @@ interface AcpTurn {
   retries: number;
   evidence: boolean;
   onEvidence: (() => void) | null;
+  promptSeq: number;
+  supersededResult: { seq: number; result: Obj; error: JsonlRpcError | null } | null;
   compacting: boolean;
   compactionNoticed: boolean;
   cancelRequested: boolean;
@@ -210,6 +214,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private prompts = 0;
   private currentModel: string | null = null;
   private modelOptions: { id: string; name: string; description: string }[] = [];
+  private skillOptions: CodexSkillOption[] = [];
+  private openCwd: string | null = null;
   private modelConfigId: string | null = null;
   private effortConfigId: string | null = null;
   private effortValues: { value: string; description: string }[] = [];
@@ -348,12 +354,24 @@ export class AcpSessionDriver implements AgentSessionDriver {
     }));
   }
 
+  /** Skills and commands from ACP `available_commands_update` merged with local skill folders. */
+  skills(): CodexSkillOption[] {
+    return this.skillOptions;
+  }
+
+  private skillDriver(): AcpSkillDriver | null {
+    return this.provider === 'antigravity' || this.provider === 'opencode' ? this.provider : null;
+  }
+
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.opening = true;
+    this.openCwd = cwd;
+    const skillDriver = this.skillDriver();
+    if (skillDriver) this.skillOptions = scanAcpDiskSkills(skillDriver, cwd, { env: this.env });
     try {
       const initialized = await this.initialize();
       const instructions = developerInstructions?.trim() || null;
@@ -440,7 +458,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const turn: AcpTurn = {
       turnKey, turnId: `prompt-${++this.prompts}`, messages: new Map(), lastMessage: null, textSeg: 0, thinkSeg: 0,
       activeMessageId: null, activeThoughtId: null, last: null,
-      tools: new Map(), retries: 0, evidence: false, onEvidence: null, compacting, compactionNoticed: false, cancelRequested: false,
+      tools: new Map(), retries: 0, evidence: false, onEvidence: null, promptSeq: 1, supersededResult: null,
+      compacting, compactionNoticed: false, cancelRequested: false,
       abort: new AbortController(), idle, finish,
     };
     this.active = turn;
@@ -480,13 +499,150 @@ export class AcpSessionDriver implements AgentSessionDriver {
     turn.evidence = true;
     this.timeline(turn, { type: 'turn_started', turnId: turn.turnId });
     this.events.onTurnStarted(turnKey);
+    const mySeq = turn.promptSeq;
     void reply.then(
-      (result) => this.completeTurn(turn, object(result), null),
+      (result) => this.handlePromptSettled(turn, mySeq, object(result), null),
       (error: unknown) => {
-        if (error instanceof JsonlRpcError) this.completeTurn(turn, {}, error);
+        if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, mySeq, {}, error);
       },
     );
     return delivery;
+  }
+
+  private takeSupersededResult(turn: AcpTurn): AcpTurn['supersededResult'] {
+    const prev = turn.supersededResult;
+    turn.supersededResult = null;
+    return prev;
+  }
+
+  private handlePromptSettled(turn: AcpTurn, seq: number, result: Obj, error: JsonlRpcError | null): void {
+    if (this.active !== turn) return;
+    if (turn.promptSeq !== seq) {
+      // Remember the previous prompt's completion only while a concurrent steer is still in flight
+      // in case the steered prompt is rejected before taking over.
+      if (seq < turn.promptSeq) turn.supersededResult = { seq, result, error };
+      return;
+    }
+    this.completeTurn(turn, result, error);
+  }
+
+  /** Steers a running ACP turn via `_session/steering` (OpenCode) or concurrent `session/prompt` (Antigravity). */
+  async steer(expectedTurnId: string, promptText: string): Promise<{ turnId: string }> {
+    const trimmed = promptText.trim();
+    const turn = this.active;
+    if (!trimmed || !this.alive || !this.acpSessionId || !turn || turn.turnId !== expectedTurnId || turn.cancelRequested || turn.compacting) {
+      throw new DriverSteerError(`${this.spec.label} 当前无法接收新的引导，指令未发送`, 'not_sent');
+    }
+    const blocks = [{ type: 'text', text: trimmed }];
+
+    if (this.spec.dialect.sessionSteering?.(this.initialized ?? {})) {
+      try {
+        const reply = object(await this.rpc.request(
+          '_session/steering',
+          { sessionId: this.acpSessionId, prompt: blocks },
+          { timeoutMs: 10_000 },
+        ));
+        const outcome = text(reply.outcome);
+        if (outcome === 'promptRequired' || outcome === 'rejected') {
+          throw new DriverSteerError(`${this.spec.label} 当前回合已结束，引导未发送`, 'not_sent');
+        }
+        this.closeStreamSegment(turn, 'both');
+        turn.textSeg++;
+        turn.thinkSeg++;
+        turn.last = null;
+        this.timeline(turn, {
+          type: 'item',
+          item: {
+            id: `steer-${randomUUID()}`,
+            kind: 'message',
+            role: 'user',
+            text: this.redact(trimmed),
+            status: 'completed',
+            completedAt: Date.now(),
+          },
+        });
+        return { turnId: turn.turnId };
+      } catch (error) {
+        if (error instanceof DriverSteerError) throw error;
+        if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
+          throw new DriverSteerError(this.redact(this.describe(error)), 'not_sent');
+        }
+        throw new DriverSteerError(`无法确认 ${this.spec.label} 是否收到引导，未自动重发`, 'unknown');
+      }
+    }
+
+    if (this.spec.dialect.promptSteers) {
+      const prevSeq = turn.promptSeq;
+      const nextSeq = prevSeq + 1;
+      turn.promptSeq = nextSeq;
+      turn.supersededResult = null;
+      this.closeStreamSegment(turn, 'both');
+      turn.textSeg++;
+      turn.thinkSeg++;
+      turn.last = null;
+      const reply = this.rpc.request(
+        'session/prompt',
+        { sessionId: this.acpSessionId, prompt: blocks },
+        { timeoutMs: null },
+      );
+      let settled = false;
+      const accepted = await new Promise<'accepted' | 'not_sent' | 'unknown'>((resolve) => {
+        const finishWait = (status: 'accepted' | 'not_sent' | 'unknown') => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (turn.onEvidence === onSteerEvidence) turn.onEvidence = null;
+          resolve(status);
+        };
+        const onSteerEvidence = () => finishWait('accepted');
+        const timer = setTimeout(() => finishWait(this.alive ? 'accepted' : 'unknown'), this.acceptanceWindowMs);
+        turn.onEvidence = onSteerEvidence;
+        reply.then(
+          () => finishWait('accepted'),
+          (error: unknown) => {
+            if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
+              finishWait('not_sent');
+            } else {
+              finishWait('unknown');
+            }
+          },
+        );
+      });
+      if (accepted !== 'accepted') {
+        if (accepted === 'not_sent' && this.active === turn && turn.promptSeq === nextSeq) {
+          turn.promptSeq = prevSeq;
+          const prev = this.takeSupersededResult(turn);
+          if (prev && prev.seq === prevSeq) this.completeTurn(turn, prev.result, prev.error);
+        }
+        throw new DriverSteerError(
+          accepted === 'not_sent'
+            ? `${this.spec.label} 拒绝了本轮引导，指令未发送`
+            : `无法确认 ${this.spec.label} 是否收到引导，未自动重发`,
+          accepted,
+        );
+      }
+      turn.supersededResult = null;
+      this.timeline(turn, {
+        type: 'item',
+        item: {
+          id: `steer-${randomUUID()}`,
+          kind: 'message',
+          role: 'user',
+          text: this.redact(trimmed),
+          status: 'completed',
+          completedAt: Date.now(),
+        },
+      });
+      void reply.then(
+        (result) => this.handlePromptSettled(turn, nextSeq, object(result), null),
+        (error: unknown) => {
+          if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, nextSeq, {}, error);
+        },
+      );
+      return { turnId: turn.turnId };
+    }
+
+    throw new DriverSteerError(`${this.spec.label} 当前不支持运行中实时引导`, 'not_sent');
   }
 
   /** Runs the agent's own `/compact` command as a turn. */
@@ -747,8 +903,22 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const images = object(object(this.initialized?.agentCapabilities).promptCapabilities).image === true;
     const blocks: Obj[] = [];
     const notes: string[] = [];
+    const missingSkills: string[] = [];
+    let rewrittenPrompt = prompt;
+    const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     for (const item of attachments) {
-      if (item.type === 'skill') continue;
+      if (item.type === 'skill') {
+        const name = item.name.trim().replace(/^\/+/u, '');
+        if (!name) continue;
+        const dollarToken = new RegExp(`(^|\\s)\\$${escapeRe(name)}(?=$|\\s|[,.;!?，。；！？])`, 'gu');
+        const slashToken = new RegExp(`(^|\\s)/${escapeRe(name)}(?=$|\\s|[,.;!?，。；！？])`, 'u');
+        if (dollarToken.test(rewrittenPrompt)) {
+          rewrittenPrompt = rewrittenPrompt.replace(dollarToken, `$1/${name}`);
+        } else if (!slashToken.test(rewrittenPrompt)) {
+          missingSkills.push(`/${name}`);
+        }
+        continue;
+      }
       const name = (item.name || basename(item.path)).replace(/"/gu, "'");
       const mime = IMAGE_MIME[extname(item.path).toLowerCase()];
       if (item.type === 'localImage' && images && mime) {
@@ -758,7 +928,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
       }
       notes.push(`[Attached ${item.type === 'localImage' ? 'image' : 'file'} "${name}" is saved at: ${item.path}]`);
     }
-    const body = [prompt, ...notes].filter(Boolean).join('\n\n');
+    const skillPrefix = missingSkills.length > 0 ? missingSkills.join(' ') : '';
+    const lead = skillPrefix && rewrittenPrompt.trim()
+      ? `${skillPrefix} ${rewrittenPrompt}`
+      : skillPrefix || rewrittenPrompt;
+    const body = [lead, ...notes].filter(Boolean).join('\n\n');
     return [...(body ? [{ type: 'text', text: body }] : []), ...blocks];
   }
 
@@ -774,9 +948,19 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (method !== 'session/update') return;
     const params = object(record.params);
     const turn = this.active;
+    const update = object(params.update);
+    // OpenCode can emit `available_commands_update` in the same stdout chunk as `session/new`
+    // before the `open()` microtask records `this.acpSessionId`.
+    if (update.sessionUpdate === 'available_commands_update' && (!this.acpSessionId || params.sessionId === this.acpSessionId)) {
+      const skillDriver = this.skillDriver();
+      if (skillDriver) {
+        const disk = this.openCwd ? scanAcpDiskSkills(skillDriver, this.openCwd, { env: this.env }) : [];
+        this.skillOptions = parseAcpAvailableCommands(skillDriver, update.availableCommands, disk);
+      }
+      return;
+    }
     // A reopened session replays its history; only the running prompt's updates are shown.
     if (params.sessionId !== this.acpSessionId) return;
-    const update = object(params.update);
     if (update.sessionUpdate === 'config_option_update') {
       this.readConfigOptions(update.configOptions);
       this.emitPermissionState();
@@ -804,9 +988,13 @@ export class AcpSessionDriver implements AgentSessionDriver {
   }
 
   private sawEvidence(turn: AcpTurn): void {
+    const callback = turn.onEvidence;
+    if (callback) {
+      turn.onEvidence = null;
+      callback();
+    }
     if (turn.evidence) return;
     turn.evidence = true;
-    turn.onEvidence?.();
   }
 
   private applyUpdate(turn: AcpTurn, update: Obj): void {

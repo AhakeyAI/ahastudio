@@ -709,7 +709,7 @@ export interface AgentSessionsApi {
   history?: (opts: { cwd: string; provider?: AgentDriverId; search?: string; archived?: boolean; cursor?: string | null }) =>
     AgentSessionResult<{ threads: CodexThreadSummary[]; nextCursor: string | null }>;
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
-  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy; provider?: AgentDriverId; cwd?: string }) =>
+  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy; provider?: AgentDriverId; cwd?: string; title?: string }) =>
     AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
   onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;

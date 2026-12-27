@@ -149,7 +149,7 @@ export const agentSessionClient = {
    */
   async openHistory(
     threadId: string,
-    opts: { provider?: AgentDriverId; cwd?: string } = {},
+    opts: { provider?: AgentDriverId; cwd?: string; title?: string } = {},
   ): Promise<{ ok: true; session: AgentSessionInfo } | { ok: false; error: string }> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.openHistory) return { ok: false, error: '当前环境不支持会话历史' };
@@ -159,6 +159,7 @@ export const agentSessionClient = {
       policy: 'workspace-write',
       ...(opts.provider ? { provider: opts.provider } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.title ? { title: opts.title } : {}),
     })
       .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
     if (!res.ok) return res;

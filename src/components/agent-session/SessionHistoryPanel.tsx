@@ -134,7 +134,7 @@ export function SessionHistoryPanel({ cwd, provider = 'codex', onClose, onOpened
   const open = useCallback(async (thread: CodexThreadSummary) => {
     if (!api?.openHistory) return;
     setBusy(thread.id);
-    const res = await agentSessionClient.openHistory(thread.id, { provider, cwd });
+    const res = await agentSessionClient.openHistory(thread.id, { provider, cwd, title: thread.title });
     setBusy(null);
     if (!res.ok) {
       onNotify?.(res.error);

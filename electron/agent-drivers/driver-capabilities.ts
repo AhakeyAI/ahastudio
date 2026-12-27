@@ -102,7 +102,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).
   antigravity: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.antigravity, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true,
-    compact: true, orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true,
+    compact: true, skills: true, history: true, orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true, supportsSteer: true,
     hookApprovalDialect: 'top-level',
   },
   // Effort is each agent's `thought_level` session option. Orchestration: Grok starts the ACP
@@ -117,7 +117,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // system prompt hook, so Coordinator rules lead the first message of each process.
   opencode: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.opencode, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, images: true, compact: true,
-    orchestration: true, resume: true, terminalResume: true,
+    skills: true, history: true, orchestration: true, resume: true, terminalResume: true, supportsSteer: true,
   },
   // Pi runs over JSON-lines RPC with AhaStudio's bridge extension for per-process Aha tools,
   // `tool_call` approval / boundary gating, and `--append-system-prompt` rules.

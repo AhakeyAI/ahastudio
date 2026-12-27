@@ -11,6 +11,8 @@ import { onGitRefresh } from './git.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
 import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
+import { findAcpSkill, scanAcpDiskSkills } from '../agent-drivers/acp/acp-skills.js';
+import { acpReplayTimeline, listAcpThreads, loadAcpThread } from '../agent-drivers/acp/acp-thread-history.js';
 import { findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
 import { claudeThreadTimeline, listClaudeThreads, readClaudeThread } from '../agent-drivers/claude/claude-thread-history.js';
 import type { CodexCatalog, CodexModelOption, CodexSkillOption } from '../orchestration/codex-catalog.js';
@@ -98,7 +100,7 @@ const historySchema = z.object({
   cursor: z.string().min(1).max(2048).nullish(),
 }).strict();
 const openHistorySchema = z.object({
-  threadId, policy, provider: z.enum(AGENT_DRIVER_IDS).optional(), cwd: absolutePath.optional(),
+  threadId, policy, provider: z.enum(AGENT_DRIVER_IDS).optional(), cwd: absolutePath.optional(), title: z.string().max(400).optional(),
 }).strict();
 const archiveSchema = z.object({ threadId, archived: z.boolean() }).strict();
 const setPermissionSchema = z.object({ id, permission }).strict();
@@ -210,6 +212,14 @@ export function registerAgentSessionsIpc(
       const seen = new Set(live.map((item) => item.name.toLowerCase()));
       return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
     }
+    if (info.provider === 'antigravity' || info.provider === 'opencode') {
+      const live = manager.skills(sessionId);
+      const disk = scanAcpDiskSkills(info.provider, info.cwd);
+      if (live.length === 0) return disk;
+      if (!reload) return live;
+      const seen = new Set(live.map((item) => item.name.toLowerCase()));
+      return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+    }
     return [];
   };
   // A message may only carry skills the provider listed for the session's folder and images saved for it here.
@@ -226,6 +236,10 @@ export function registerAgentSessionsIpc(
         } else if (info.provider === 'claude') {
           const found = findClaudeSkill(await listSessionSkills(sessionId), attachment)
             ?? findClaudeSkill(await listSessionSkills(sessionId, true), attachment);
+          if (!found) throw new Error(`技能 ${attachment.name} 不可用`);
+        } else if (info.provider === 'antigravity' || info.provider === 'opencode') {
+          const found = findAcpSkill(await listSessionSkills(sessionId), attachment)
+            ?? findAcpSkill(await listSessionSkills(sessionId, true), attachment);
           if (!found) throw new Error(`技能 ${attachment.name} 不可用`);
         } else {
           throw new Error(`技能 ${attachment.name} 不可用`);
@@ -471,6 +485,10 @@ export function registerAgentSessionsIpc(
       if (input.archived) return { threads: [], nextCursor: null };
       return listClaudeThreads({ cwd: input.cwd, search: input.search, cursor: input.cursor });
     }
+    if (provider === 'antigravity' || provider === 'opencode') {
+      if (input.archived) return { threads: [], nextCursor: null };
+      return listAcpThreads(provider, { cwd: input.cwd, search: input.search, cursor: input.cursor });
+    }
     if (provider !== 'codex') throw new Error('当前会话驱动不支持读取会话历史');
     return requireCatalog().listThreads(input);
   });
@@ -492,6 +510,28 @@ export function registerAgentSessionsIpc(
           timeline: (sessionId) => claudeThreadTimeline(sessionId, thread, {
             model: thread.summary.model,
             readOnly: input.policy === 'read-only',
+          }),
+        }),
+      };
+    }
+    if (provider === 'antigravity' || provider === 'opencode') {
+      const cwd = input.cwd ?? ctx.getCurrentCwd() ?? '';
+      if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('这个会话的项目文件夹已不存在');
+      const thread = await loadAcpThread(provider, { sessionId: input.threadId, cwd, title: input.title });
+      return {
+        session: manager.adopt({
+          provider,
+          providerSessionId: thread.sessionId,
+          cwd: thread.cwd,
+          title: thread.title,
+          policy: input.policy,
+          model: thread.model,
+          effort: null,
+          timeline: (sessionId) => acpReplayTimeline(sessionId, provider, {
+            providerSessionId: thread.sessionId,
+            model: thread.model,
+            readOnly: input.policy === 'read-only',
+            updates: thread.updates,
           }),
         }),
       };
