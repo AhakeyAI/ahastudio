@@ -93,7 +93,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // Orchestration: Aha MCP per process via `--mcp-config`, Coordinator rules via `--append-system-prompt`.
   claude: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.claude, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, efforts: true, images: true,
-    compact: true, skills: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
+    compact: true, skills: true, plugins: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
     acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
   // ACP agents ask through session/request_permission; AhaStudio answers by policy or asks the person.

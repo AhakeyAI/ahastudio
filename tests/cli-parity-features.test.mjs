@@ -23,6 +23,12 @@ import {
   parseAcpSessionList,
 } from '../dist-electron/agent-drivers/acp/acp-thread-history.js';
 import { DriverSteerError } from '../dist-electron/orchestration/agent-session-driver.js';
+import {
+  extractClaudePluginSkills,
+  parseClaudePlugins,
+  setClaudePluginEnabled,
+  toClaudePluginOptions,
+} from '../dist-electron/agent-drivers/claude/claude-plugins.js';
 import { buildClaudeUserContent } from '../dist-electron/agent-drivers/claude/claude-protocol.js';
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
 import {
@@ -740,4 +746,64 @@ test('Antigravity plugins: parses JSON, extracts enabled plugin skills with SKIL
 
   await assert.rejects(setAntigravityPluginEnabled('--evil', true), /无效的插件标识/);
   await assert.rejects(setAntigravityPluginEnabled('bad id', false), /无效的插件标识/);
+});
+
+test('Claude Code plugins: parses JSON, extracts installPath skills/commands, and rejects bad ids', async (t) => {
+  assert.equal(driverCapabilities('claude').plugins, true);
+  const root = mkdtempSync(join(tmpdir(), 'aha-claude-plugins-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pluginDir = join(root, 'acme-kit');
+  mkdirSync(join(pluginDir, 'skills', 'release-audit'), { recursive: true });
+  mkdirSync(join(pluginDir, 'commands'), { recursive: true });
+  const skillFile = join(pluginDir, 'skills', 'release-audit', 'SKILL.md');
+  writeFileSync(skillFile, '---\nname: release-audit\ndescription: Audit release checklist\n---\n', 'utf8');
+  const cmdFile = join(pluginDir, 'commands', 'ship.md');
+  writeFileSync(cmdFile, 'Ship the build safely.\n', 'utf8');
+
+  const rawJson = JSON.stringify([
+    {
+      id: 'cc-plugin-agents-md@builtin',
+      version: 'unknown',
+      scope: 'user',
+      enabled: true,
+      displayName: 'AGENTS.md',
+      summary: 'AGENTS.md as project instructions',
+      category: 'model-input',
+    },
+    {
+      id: 'acme-kit@acme-marketplace',
+      version: '1.2.0',
+      scope: 'project',
+      enabled: true,
+      displayName: 'Acme Kit',
+      summary: 'Internal release tooling',
+      installPath: pluginDir,
+    },
+    {
+      id: 'disabled-kit@acme-marketplace',
+      version: '0.1.0',
+      scope: 'user',
+      enabled: false,
+      installPath: pluginDir,
+    },
+  ]);
+
+  const parsed = parseClaudePlugins(rawJson);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].version, null, 'unknown version normalizes to null');
+  assert.equal(parsed[1].marketplace, 'acme-marketplace');
+
+  const options = toClaudePluginOptions(parsed);
+  assert.equal(options[0].developer, '内置插件');
+  assert.equal(options[1].displayName, 'Acme Kit');
+  assert.equal(options[1].category, 'v1.2.0');
+
+  const skills = extractClaudePluginSkills(parsed);
+  assert.deepEqual(skills.map((s) => s.name), ['release-audit', 'acme-kit:ship']);
+  assert.equal(skills[0].path, skillFile);
+  assert.equal(skills[0].pluginId, 'acme-kit');
+  assert.equal(skills[1].path, cmdFile);
+
+  await assert.rejects(setClaudePluginEnabled('--all', false), /无效的插件标识/);
+  await assert.rejects(setClaudePluginEnabled('bad id@foo', true), /无效的插件标识/);
 });

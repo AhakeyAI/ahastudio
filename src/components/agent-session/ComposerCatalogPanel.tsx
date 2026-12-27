@@ -20,7 +20,8 @@ export function ComposerCatalogPanel({ sessionId, provider = 'codex', onNotify, 
 }) {
   const providerLabel = DRIVER_LABELS[provider] ?? provider;
   const canToggleSkill = provider === 'codex';
-  const canTogglePlugin = provider === 'antigravity';
+  const canTogglePlugin = provider === 'antigravity' || provider === 'claude';
+  const pluginCliHint = provider === 'claude' ? 'claude plugin' : 'agy plugin';
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<'plugins' | 'skills'>('plugins');
   const [plugins, setPlugins] = useState<CodexPluginOption[] | null>(null);
@@ -207,7 +208,7 @@ export function ComposerCatalogPanel({ sessionId, provider = 'codex', onNotify, 
       </div>
       <div className="asv-pop-foot">
         {tab === 'plugins'
-          ? (canTogglePlugin ? `可在此启停已安装的 ${providerLabel} 插件；安装/卸载请在终端用 agy plugin 管理` : `插件在 ${providerLabel} 中安装和管理`)
+          ? (canTogglePlugin ? `可在此启停已安装的 ${providerLabel} 插件；安装/卸载请在终端用 ${pluginCliHint} 管理` : `插件在 ${providerLabel} 中安装和管理`)
           : '在输入框里输入 $ 或 / 也可以选技能'}
       </div>
     </ComposerPopover>

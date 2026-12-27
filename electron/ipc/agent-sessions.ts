@@ -18,6 +18,11 @@ import {
   setAntigravityPluginEnabled,
 } from '../agent-drivers/acp/antigravity-plugins.js';
 import { acpReplayTimeline, listAcpThreads, loadAcpThread } from '../agent-drivers/acp/acp-thread-history.js';
+import {
+  listClaudePlugins,
+  listClaudePluginSkills,
+  setClaudePluginEnabled,
+} from '../agent-drivers/claude/claude-plugins.js';
 import { findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
 import { claudeThreadTimeline, listClaudeThreads, readClaudeThread } from '../agent-drivers/claude/claude-thread-history.js';
 import type { CodexCatalog, CodexModelOption, CodexSkillOption } from '../orchestration/codex-catalog.js';
@@ -82,7 +87,7 @@ const searchSchema = z.object({ id, query: z.string().max(200) }).strict();
 const skillSwitchSchema = z.object({ id, path: absolutePath, enabled: z.boolean() }).strict();
 const pluginSwitchSchema = z.object({
   id,
-  pluginId: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u),
+  pluginId: z.string().trim().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/u),
   enabled: z.boolean(),
 }).strict();
 const imageSchema = z.object({
@@ -217,10 +222,18 @@ export function registerAgentSessionsIpc(
     if (info.provider === 'claude') {
       const live = manager.skills(sessionId);
       const disk = scanClaudeDiskSkills(info.cwd);
-      if (live.length === 0) return disk;
-      if (!reload) return live;
-      const seen = new Set(live.map((item) => item.name.toLowerCase()));
-      return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+      const base = live.length === 0
+        ? disk
+        : !reload
+          ? live
+          : (() => {
+              const seen = new Set(live.map((item) => item.name.toLowerCase()));
+              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
+            })();
+      const pluginSkills = await listClaudePluginSkills(reload, info.cwd);
+      if (pluginSkills.length === 0) return base;
+      const seen = new Set(base.map((item) => item.name.toLowerCase()));
+      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
     }
     if (info.provider === 'antigravity' || info.provider === 'opencode') {
       const live = manager.skills(sessionId);
@@ -404,13 +417,22 @@ export function registerAgentSessionsIpc(
     if (info.provider === 'antigravity') {
       return { plugins: await listAntigravityPlugins(input.reload, info.cwd) };
     }
+    if (info.provider === 'claude') {
+      return { plugins: await listClaudePlugins(input.reload, info.cwd) };
+    }
     return { plugins: await requireCatalog().listPlugins(info.cwd) };
   });
   secure('set-plugin-enabled', pluginSwitchSchema, async (input) => {
     const info = requireCapability(input.id, 'plugins', '插件');
-    if (info.provider !== 'antigravity') throw new Error('当前会话驱动不支持在此启停插件');
-    await setAntigravityPluginEnabled(input.pluginId, input.enabled, info.cwd);
-    return {};
+    if (info.provider === 'antigravity') {
+      await setAntigravityPluginEnabled(input.pluginId, input.enabled, info.cwd);
+      return {};
+    }
+    if (info.provider === 'claude') {
+      await setClaudePluginEnabled(input.pluginId, input.enabled, info.cwd);
+      return {};
+    }
+    throw new Error('当前会话驱动不支持在此启停插件');
   });
   // `@` searches the session's folder itself, so it works the same for every driver.
   secure('search-files', searchSchema, async (input) => ({
