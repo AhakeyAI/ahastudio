@@ -50,9 +50,10 @@ import type { FeedbackBannerState } from './agent-session/ComposerBanners';
 import { SessionComposer, type ComposerHandle, type ComposerSlashControl } from './agent-session/SessionComposer';
 import type { ComposerPermissionControl } from './agent-session/ComposerPolicyPicker';
 import { SessionTitle } from './agent-session/SessionTitle';
+import { ConversationBackdrop } from './agent-session/ConversationBackdrop';
 import { SessionEmptyState } from './agent-session/SessionEmptyState';
 import { EmptySessionAgentSwitcher } from './launcher/EmptySessionAgentSwitcher';
-import { composerFocusRequests } from '../lib/launch-actions';
+import { composerFocusRequests, launchReadyTerminal } from '../lib/launch-actions';
 import { launcherCatalog, resolveLaunchPermission, type LauncherAgent } from '../lib/launcher-catalog';
 import {
   permissionStateFrom, samePermissionState, sessionPermissionState, sessionPermissionSupport, toLegacySessionPolicy,
@@ -264,7 +265,9 @@ export function AgentSessionView({
     };
   }, [direct, info, sessionsApiForPermission, changePermission]);
 
+  const [switchingAgent, setSwitchingAgent] = useState(false);
   const send = useStableCallback(async (text: string, attachments: AgentTurnAttachment[] = [], options?: { freshContext?: boolean }) => {
+    if (switchingAgent) return false;
     if (sessionId) {
       const sessions = window.vibeMeet?.agentSessions;
       if (!sessions) return false;
@@ -382,16 +385,19 @@ export function AgentSessionView({
     composerDrafts.set(draftKey, { freshContext: armed });
     setFreshSessionArmedState(armed);
   }, [draftKey]);
-  // Before the first turn the conversation can still become another agent: start the new one,
-  // retarget this tab to it (draft included), then end the old one.
-  const [switchingAgent, setSwitchingAgent] = useState(false);
-  const switchAgent = useCallback(async (agent: LauncherAgent) => {
+  // Only a folder change keeps the same driver and its pending composer choices.
+  const folderSwitchId = useRef<string | null>(null);
+  const switchAgent = useStableCallback(async (agent: LauncherAgent | null, folder?: { path: string; select: (path: string) => void }) => {
     const oldId = win.workerId;
-    if (!agent.driverId || !oldId || !info || switchingAgent) return;
+    const driverId = agent ? agent.driverId : info?.provider;
+    if (!driverId || !oldId || !info || switchingAgent || busy || running || timeline?.turns.length || hidden) return;
+    const label = DRIVER_LABELS[driverId];
+    const stillHere = () => stageWindowStore.getSnapshot().windows.some((w) => w.id === win.id && w.workerId === oldId)
+      && agentSessionClient.getSession(oldId)?.status === info.status;
     setSwitchingAgent(true);
     try {
       const catalog = await launcherCatalog.ready();
-      const capabilities = agent.capabilities ?? catalog.drivers.find((driver) => driver.id === agent.driverId)?.capabilities;
+      const capabilities = agent?.capabilities ?? catalog.drivers.find((driver) => driver.id === driverId)?.capabilities;
       const settings = await agentPermissionsClient.ready();
       // A pick the person made here carries over; otherwise the new agent starts on its own default.
       const current = nextPolicy
@@ -399,12 +405,16 @@ export function AgentSessionView({
         : sessionPermissionState(info);
       const ownDefault = resolveLaunchPermission(info.provider, info.capabilities, settings).permission;
       const carried = samePermissionState(current, ownDefault) ? null : current;
-      const launch = resolveLaunchPermission(agent.driverId, capabilities, settings, carried);
+      const launch = resolveLaunchPermission(driverId, capabilities, settings, carried);
       const res = await agentSessionClient.create({
-        cwd: info.cwd, provider: agent.driverId, policy: launch.policy, permission: launch.permission,
+        cwd: folder?.path ?? info.cwd, provider: driverId, policy: launch.policy, permission: launch.permission,
       });
       if (!res.ok) {
         onNotify?.(res.error);
+        return;
+      }
+      if (!stillHere()) {
+        void window.vibeMeet?.agentSessions?.close({ id: res.session.id });
         return;
       }
       // Saved attachments live in the old session's own folder, which the host refuses for the new
@@ -413,20 +423,36 @@ export function AgentSessionView({
       draft.attachments.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
       composerDrafts.set(res.session.id, { text: draft.text, attachments: [], freshContext: false });
       composerDrafts.set(oldId, { text: '', attachments: [], freshContext: false });
-      if (draft.attachments.length) onNotify?.(`已换成 ${agent.label}，草稿里的 ${draft.attachments.length} 个附件需要重新添加`);
+      if (draft.attachments.length) onNotify?.(`已切换到 ${folder ? folderName(res.session.cwd) : label}，草稿里的 ${draft.attachments.length} 个附件需要重新添加`);
       const defaultTitle = win.title === `${DRIVER_LABELS[info.provider]} 会话`;
+      if (folder) folderSwitchId.current = res.session.id;
       stageWindowStore.retargetAgentSession(win.id, {
         workerId: res.session.id,
-        localCliId: agent.driverId,
-        ...(defaultTitle ? { title: `${agent.label} 会话` } : {}),
+        localCliId: driverId,
+        cwd: res.session.cwd,
+        ...(defaultTitle ? { title: `${label} 会话` } : {}),
       });
+      if (folder && stageWindowStore.getSnapshot().activeWindowId === win.id) folder.select(res.session.cwd);
       composerFocusRequests.request(res.session.id);
       void window.vibeMeet?.agentSessions?.close({ id: oldId });
       timelineSnapshotStore.forget(oldId);
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : String(error));
     } finally {
       setSwitchingAgent(false);
     }
-  }, [win.workerId, win.id, win.title, info, nextPolicy, switchingAgent, onNotify]);
+  });
+  const openTerminal = async (agent: LauncherAgent) => {
+    if (!cwd || busy || switchingAgent) return;
+    setSwitchingAgent(true);
+    try {
+      await launchReadyTerminal(agent, cwd);
+    } catch (error) {
+      onNotify?.(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSwitchingAgent(false);
+    }
+  };
   const [usageLimitsOpen, setUsageLimitsOpen] = useState(false);
   const [usageLimitsRefreshing, setUsageLimitsRefreshing] = useState(false);
   const [feedbackState, setFeedbackState] = useState<FeedbackBannerState | null>(null);
@@ -436,9 +462,12 @@ export function AgentSessionView({
     setFreshSessionArmedState(Boolean(composerDrafts.get(draftKey).freshContext));
     // Pending overrides belong to the previous session's driver (a tab can be retargeted in place).
     setNextPolicy(null);
-    setNextNetwork(null);
-    setNextModel(null);
-    setNextEffort(undefined);
+    if (folderSwitchId.current !== sessionId) {
+      setNextNetwork(null);
+      setNextModel(null);
+      setNextEffort(undefined);
+    }
+    folderSwitchId.current = null;
     setUsageLimitsOpen(false);
     setFeedbackState(null);
   }, [sessionId, draftKey]);
@@ -756,6 +785,8 @@ export function AgentSessionView({
       : info.status === 'starting' ? '正在启动会话…' : '发一条消息开始。';
 
   const showHandoff = Boolean(direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff);
+  const startingChat = !hidden && !loading && !error && !timeline?.turns.length && direct && canEdit
+    && info && info.status !== 'starting' && !orchestratorOf && !info.swarmId && !handoff && !running;
   const showStop = alive && !(direct && resumable);
   return (
     <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
@@ -763,7 +794,8 @@ export function AgentSessionView({
       <SessionDisclosureContext.Provider value={disclosures}>
         <SessionReplyRevealsContext.Provider value={replyReveals}>
         <TimelineHistoryContext.Provider value={history.controls}>
-      <div className="agent-session-view" data-running={running || undefined}>
+      <div className="agent-session-view" data-new-chat={startingChat || undefined} data-running={running || undefined}>
+        {startingChat && <ConversationBackdrop />}
         <header className="asv-header">
           {cwd && (
             <>
@@ -834,16 +866,13 @@ export function AgentSessionView({
                 <button type="button" className="asv-btn" onClick={() => setReloadKey((k) => k + 1)}>重试</button>
               </div>
             )}
-            {!hidden && !loading && !error && !timeline?.turns.length && (
+            {!hidden && !loading && !error && !timeline?.turns.length && !startingChat && (
               info && canEdit && info.status !== 'starting'
                 ? (
                   <SessionEmptyState
                     folder={cwd ? folderName(cwd) : null}
                     policy={policy}
                     onPick={editMessage}
-                    {...(direct && !orchestratorOf && !info.swarmId && !handoff ? {
-                      agentSwitch: <EmptySessionAgentSwitcher provider={info.provider} busy={switchingAgent} onSwitch={(agent) => void switchAgent(agent)} />,
-                    } : {})}
                   />
                 )
                 : (
@@ -925,12 +954,14 @@ export function AgentSessionView({
               {...(onNotify ? { onNotify } : {})}
             />
           )}
+          {startingChat && <h2 className="asv-new-title"><TerminalProfileIcon id={info.provider} size={36} />今天想做点什么？</h2>}
           <SessionComposer
             // A retargeted tab gets a fresh composer that loads the new session's draft.
             key={draftKey}
+            newChat={Boolean(startingChat)}
             alive={alive}
             running={running}
-            sending={busy === 'send'}
+            sending={switchingAgent || busy === 'send'}
             steering={steering}
             interrupting={busy === 'interrupt'}
             approvals={approvals}
@@ -961,6 +992,16 @@ export function AgentSessionView({
             onInterrupt={interrupt}
             handleRef={composerRef}
           />
+          {startingChat && (
+            <EmptySessionAgentSwitcher
+              provider={info.provider}
+              cwd={info.cwd}
+              busy={switchingAgent || Boolean(busy)}
+              onSwitch={(agent) => void switchAgent(agent)}
+              onTerminal={(agent) => void openTerminal(agent)}
+              onFolder={(path, select) => void switchAgent(null, { path, select })}
+            />
+          )}
         </div>
         {historyOpen && direct && cwd && (
           <Suspense fallback={null}>

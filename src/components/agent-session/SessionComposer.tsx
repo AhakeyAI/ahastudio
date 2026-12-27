@@ -273,6 +273,7 @@ function Chip({ icon, children, title }: { icon: ReactNode; children: ReactNode;
 
 
 export interface SessionComposerProps {
+  newChat?: boolean;
   alive: boolean;
   running: boolean;
   sending: boolean;
@@ -746,7 +747,9 @@ export const SessionComposer = memo(function SessionComposer(props: SessionCompo
   const hasDraftContent = Boolean(draft.trim() || attached.length > 0);
   const showSteer = canSteer && (Boolean(draft.trim()) || Boolean(props.steering));
   const showSendBtn = !props.running || hasDraftContent || Boolean(props.sending);
-  const placeholder = canSteer
+  const placeholder = props.newChat
+    ? '描述任务或提出问题，输入 @ 引用文件'
+    : canSteer
     ? (blocked ? '要改变当前方向，点「立即引导」' : 'Enter 留到下一轮；要改变当前方向，点「立即引导」')
     : props.direct
     ? (queueing ? '正在工作，现在发送会排队，本轮结束后自动发出' : props.running ? '正在工作，可以先写好下一条' : props.resumable ? '发送消息会恢复这个会话' : toolbar ? `给助手发消息，/ 斜杠命令，${capabilities.skills ? '$ 选技能，' : ''}@ 引用文件` : '给助手发消息')
