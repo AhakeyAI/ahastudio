@@ -158,7 +158,7 @@ function mcp(store, extra = {}) {
   const widgets = createWidgetMcp({
     store, frames, enabled: () => on, shown: (sessionId, widget) => shown.push([sessionId, widget]),
     conversation: (sessionId, workstreamId) => sessionId in kinds && kinds[sessionId] === workstreamId,
-    orchestrates: (sessionId) => kinds[sessionId] ?? null, ...extra,
+    orchestrates: (sessionId) => kinds[sessionId] ?? null, online: () => true, ...extra,
   });
   const mount = widgets.extend({
     prefix: 'x', toolPattern: /^_context$/, authenticate: () => null, isReadCall: () => false,
@@ -209,6 +209,46 @@ test('agent tools work on the caller\'s own conversation only', async (t) => {
   m.off();
   assert.deepEqual((await m.call(direct, '_context')).tools, ['Base']);
   assert.equal((await m.call(direct, 'WidgetRead')).status, 'unavailable');
+});
+
+test('the network a person allowed ends with an agent\'s next version, and a conversation without it cannot use the widget\'s', async (t) => {
+  const { database } = await memoryProfile(t, 'aha-widgets-');
+  const store = await WidgetStore.open(database, () => true);
+  let online = false;
+  const m = mcp(store, { online: () => online });
+  const direct = { brainSessionId: 'direct' };
+  const { widget } = await m.call(direct, 'WidgetMake', { name: 'n', html: '<p>one</p>' });
+  const drive = async () => (await Promise.all([
+    m.call(direct, 'WidgetRun', { widget, code: 'return 1', waitMs: 100 }), m.call(direct, 'WidgetState', { widget, ops: '[["s",["k"],1]]' }),
+  ])).map((one) => one.status);
+  const show = () => { const { frame } = m.frames.open({ id: widget, place: 'inline', theme }); m.frames.update(frame, { ready: true }); return frame; };
+  let frame = show();
+  assert.deepEqual(await drive(), ['failed', 'ok'], 'without the network the run is sent (nothing answers it here)');
+
+  await store.setNetwork(widget, true);
+  m.frames.close(frame);
+  frame = show();
+  assert.deepEqual(await drive(), ['refused', 'refused']);
+  assert.equal((await m.call(direct, 'WidgetRead', { widget, what: 'state' })).status, 'ok');
+  online = true;
+  assert.deepEqual(await drive(), ['failed', 'ok']);
+
+  // The page loaded with the network keeps it until it loads again, so it stays out of reach as well.
+  online = false;
+  const edited = await m.call(direct, 'WidgetEdit', { widget, edits: [{ old: 'one', new: 'two' }] });
+  assert.match(edited.network, /asked again/);
+  assert.deepEqual([store.get(widget).network, store.get(widget).networkPaused], [false, true]);
+  assert.deepEqual(await drive(), ['refused', 'refused']);
+  m.frames.close(frame);
+  show();
+  assert.deepEqual(await drive(), ['failed', 'ok']);
+
+  await m.call(direct, 'WidgetEdit', { widget, html: '<p>three</p>' });
+  assert.equal((await WidgetStore.open(database, () => true)).get(widget).networkPaused, true, 'still asked after another version and a restart');
+  await store.setNetwork(widget, false);
+  assert.equal('networkPaused' in store.get(widget), false);
+  await m.call(direct, 'WidgetEdit', { widget, html: '<p>four</p>' });
+  assert.equal(store.get(widget).networkPaused, undefined, 'never allowed again: nothing to ask');
 });
 
 const orchestrator = (workstreamId, sessionId) => ({ workstreamId, role: 'orchestrator', sessionId, agentId: 'a', orchestratorAgentId: 'a' });
@@ -447,9 +487,18 @@ test('the Workstream snapshot holds the agreed fields and no local path or crede
   assert.equal((await port.snapshot(ws.id)).objective, null);
   await service.setObjective(ws.id, { goal: store.getWorkstream(ws.id).goal, criteria: ['a', 'b'], limits: { maxFollowUps: 7, maxHours: null, maxAgentTurns: null } });
   const snapshot = await port.snapshot(ws.id);
-  assert.deepEqual(Object.keys(snapshot), ['workstream', 'objective', 'tasks', 'agents', 'docs']);
+  assert.deepEqual(Object.keys(snapshot), ['workstream', 'objective', 'needsPerson', 'tasks', 'agents', 'docs']);
   assert.deepEqual(Object.keys(snapshot.workstream), ['id', 'title', 'goal', 'status']);
   assert.deepEqual(snapshot.objective, { status: 'active', budgetUsed: 0, budgetLimit: 7, criteriaCount: 2 });
+
+  // The same count as the Activity Center: a question, an unknown outcome and a stopped objective, none of them a waiting agent.
+  assert.equal(snapshot.needsPerson, 0);
+  service.askUser.enqueue(ws.id, { askedByAgentId: agent.id, questions: [{ question: '选哪个方案？', header: '方案', context: '两种都可行', options: [{ label: 'A', description: '快' }, { label: 'B', description: '稳' }] }] });
+  assert.equal((await port.snapshot(ws.id)).needsPerson, 1);
+  store.markAgentOutcomeUnknown(ws.id, agent.id, 'lost');
+  const waiting = await port.snapshot(ws.id);
+  assert.equal(waiting.needsPerson, 2);
+  assert.equal(waiting.agents.some((entry) => entry.waitingOn), false);
   assert.deepEqual(snapshot.tasks[0], { id: one.id, title: '修复 /api/users/login 返回 500', status: 'done', priority: 'normal', blockedBy: [], assigneeHandle: null });
   assert.deepEqual(snapshot.tasks[1], { id: two.id, title: '看 <路径> 和 https://example.com/a/b', status: 'todo', priority: 'high', blockedBy: [one.id], assigneeHandle: 'fixer' });
   assert.deepEqual(snapshot.agents.find((entry) => entry.id === agent.id), { id: agent.id, handle: 'fixer', role: 'task-agent', status: 'idle', waitingOn: null, paused: false, cli: 'codex', model: 'gpt' });

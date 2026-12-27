@@ -33,7 +33,7 @@ You can show the person an interactive HTML widget inside this conversation with
 const guide = `A widget is one whole HTML document with inline CSS and scripts, shown in a sandboxed frame inside the conversation.
 
 SANDBOX
-- No network unless the person switches it on for that widget: no CDN, no web fonts, no fetch. Draw charts with inline SVG or <canvas>; embed images as data: URLs.
+- No network unless the person switches it on for that widget, and each version you write switches it off until they allow it again: no CDN, no web fonts, no fetch. Draw charts with inline SVG or <canvas>; embed images as data: URLs.
 - No localStorage, cookies, files, popups or access to the app. Links cannot open pages.
 - Its height follows its content. Do not use 100vh or a fixed full-screen layout; give scrolling areas their own max-height. The width is about 600-900px and may be as narrow as 320px.
 
@@ -66,6 +66,7 @@ SCRIPT API (global \`aha\`)
     await aha.workspace.get()   the same snapshot:
       { workstream: { id, title, goal, status }, objective: { status, budgetUsed, budgetLimit, criteriaCount } | null,
         tasks: [{ id, title, status: "todo"|"in_progress"|"in_review"|"done"|"canceled", priority: "urgent"|"high"|"normal"|"low", blockedBy: ["TASK-1"], assigneeHandle }],
+        needsPerson,   how many things wait for the person now, as the app counts them (permissions, questions, unknown outcomes, decisions)
         agents: [{ id, handle, role, status: "idle"|"pending"|"running", waitingOn, paused, cli, model }],
         docs: [{ path, title, mime, updatedAt, commentCount }] }
     await aha.workspace.readDoc(path)   { path, revision, content } of one text document of the Shared Space, at most 64 KiB; rejects otherwise
@@ -153,6 +154,8 @@ export interface WidgetMcpDeps {
   conversation: (sessionId: string, workstreamId: string | null) => boolean;
   /** The Workstream this open conversation orchestrates now, or null. */
   orchestrates: (sessionId: string) => string | null;
+  /** Whether this conversation may use the network itself. */
+  online: (sessionId: string) => boolean;
   /** The conversation's turn showed a widget version: its card in the timeline. */
   shown: (sessionId: string, widget: { id: string; name: string; version: number }) => void;
 }
@@ -199,6 +202,13 @@ export function createWidgetMcp(deps: WidgetMcpDeps) {
     throw new WidgetRefusal('no such widget in this conversation');
   }
 
+  /** A widget with the network would carry out whatever a conversation without it puts in. */
+  function mayDrive({ sessionId }: WidgetCaller, record: WidgetRecord): void {
+    if ((record.network || deps.frames.online(record.id)) && !deps.online(sessionId)) {
+      throw new WidgetRefusal('the person let this widget use the network, but the network is off for this conversation, so you cannot run code in it or change its state; you can still read it, or edit it (a new version starts without the network)');
+    }
+  }
+
   async function made({ sessionId }: WidgetCaller, record: WidgetRecord, signal: AbortSignal) {
     deps.shown(sessionId, { id: record.id, name: record.name, version: record.latest });
     const shown = await deps.frames.shown(record.id, record.latest, SHOWN_WAIT_MS, signal);
@@ -207,6 +217,7 @@ export function createWidgetMcp(deps: WidgetMcpDeps) {
     if (errors.length) told.set(record.id, `${record.latest}:${errors.length}`);
     return {
       status: 'ok', widget: record.id, version: record.latest, shown,
+      ...(record.networkPaused ? { network: 'Off for this version: the person allowed it for an earlier one and is asked again on the card. Blocked requests are expected until then.' } : {}),
       ...(shown ? {} : { note: 'It is not on screen now, so nothing has run it yet; check errors later.' }),
       ...(errors.length ? { errors: errors.map(({ source, text }) => ({ source, text })), about: UNTRUSTED } : {}),
     };
@@ -248,7 +259,7 @@ export function createWidgetMcp(deps: WidgetMcpDeps) {
       }
       case WIDGET_STATE: {
         const input = args[WIDGET_STATE].parse(raw ?? {});
-        own(caller, input.widget);
+        mayDrive(caller, own(caller, input.widget));
         let ops: unknown = input.ops;
         if (typeof ops === 'string') { try { ops = JSON.parse(ops); } catch { throw new WidgetRefusal('`ops` is not JSON'); } }
         if (!Array.isArray(ops) || !ops.length) throw new WidgetRefusal('`ops` must be a non-empty array');
@@ -256,7 +267,7 @@ export function createWidgetMcp(deps: WidgetMcpDeps) {
       }
       case WIDGET_RUN: {
         const input = args[WIDGET_RUN].parse(raw ?? {});
-        own(caller, input.widget);
+        mayDrive(caller, own(caller, input.widget));
         const result = await deps.frames.run(input.widget, { code: input.code, waitMs: input.waitMs, ...(input.frame ? { frame: input.frame } : {}) }, signal);
         if (!result.ok) return { status: 'failed', error: result.error, about: UNTRUSTED };
         if ((result.json?.length ?? 0) > SOURCE_PAGE) return { status: 'failed', error: `the value is ${result.json!.length} characters of JSON; return at most ${SOURCE_PAGE}` };

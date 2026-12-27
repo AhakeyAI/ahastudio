@@ -4,7 +4,7 @@ import type { WorkstreamService } from './workstream/workstream-service.js';
 import { checkSharedSpacePath } from './workstream/shared-space-provider.js';
 import { PRIORITY_FIELD, TASK_PRIORITIES, taskBlockerIds, type TaskPriority } from './workstream/workstream-task-deps.js';
 import { SHARED_DOC_TEXT_MIMES, type Workstream, type WorkstreamAgent } from './workstream/workstream-types.js';
-import { docsAndComments } from './workstream/workstream-view.js';
+import { docsAndComments, summarizeWorkstream } from './workstream/workstream-view.js';
 import { WIDGET_DOC_MAX, type WidgetWorkspacePort } from './widgets/widget-workspace.js';
 
 const PATH_MARK = '<路径>';
@@ -53,12 +53,14 @@ export function createWidgetWorkspace(service: WorkstreamService): WidgetWorkspa
       const clean = scrubber(foldersOf(ws, agents));
       const comments = new Map<string, number>();
       for (const comment of docComments) comments.set(comment.docPath, (comments.get(comment.docPath) ?? 0) + 1);
+      const { pendingAsks, waitingOnYou, attention } = summarizeWorkstream(service, ws.id);
       const { objective, usage } = service.objectives ? service.objectiveView(ws.id) : { objective: null, usage: null };
       return {
         workstream: { id: ws.id, title: clean(ws.title), goal: clean(ws.goal), status: ws.status },
         objective: objective && {
           status: objective.status, budgetUsed: usage?.followUps ?? 0, budgetLimit: objective.limits.maxFollowUps, criteriaCount: objective.criteria.length,
         },
+        needsPerson: pendingAsks + waitingOnYou + attention.length,
         tasks: service.tasks.listTasks(ws.id).map((task) => ({
           id: task.id, title: clean(task.title), status: task.status, priority: priorityOf(task.fields?.[PRIORITY_FIELD]), blockedBy: taskBlockerIds(task),
           assigneeHandle: (task.assigneeAgentId && handles.get(task.assigneeAgentId)) || null,

@@ -34,17 +34,16 @@ ${OFF_NOTE}
 ${HELPERS}
 const STATUS = { in_review: ['待验收', 'is-accent'], in_progress: ['进行中', 'is-good'], todo: ['待开始', ''] };
 const URGENT = { urgent: '紧急', high: '优先' };
-function draw({ tasks, agents }) {
+function draw({ tasks, needsPerson }) {
   const counted = tasks.filter((task) => task.status !== 'canceled');
   const done = new Set(counted.filter((task) => task.status === 'done').map((task) => task.id));
   const known = new Set(counted.map((task) => task.id));
   $('done').textContent = counted.length ? done.size + ' / ' + counted.length : '还没有任务';
   $('bar').style.setProperty('--value', counted.length ? Math.round(done.size / counted.length * 100) : 0);
-  const waiting = agents.filter((agent) => agent.waitingOn).length;
   $('counts').replaceChildren(...[
     ['进行中', counted.filter((task) => task.status === 'in_progress').length],
     ['待验收', counted.filter((task) => task.status === 'in_review').length],
-    ['等你处理', waiting],
+    ['等你处理', needsPerson],
   ].map(([label, count]) => { const box = el('div', 'aha-stat'); box.append(el('small', '', label), el('b', '', String(count))); return box; }));
   $('tasks').replaceChildren(...Object.keys(STATUS).flatMap((status) => counted.filter((task) => task.status === status)).map((task) => {
     const row = el('div', 'task');

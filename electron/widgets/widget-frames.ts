@@ -121,6 +121,11 @@ export class WidgetFrames {
     }
   }
 
+  /** Whether a window of it loaded with the network; it keeps that until it loads again. */
+  online(widgetId: string): boolean {
+    return [...this.frames.values()].some((one) => one.widgetId === widgetId && one.network);
+  }
+
   /** Waits until some window shows `version`; false when none did in time (the conversation is not on screen). */
   async shown(widgetId: string, version: number, waitMs: number, signal?: AbortSignal): Promise<boolean> {
     const showing = () => [...this.frames.values()].some((one) => one.widgetId === widgetId && one.version === version && one.ready);

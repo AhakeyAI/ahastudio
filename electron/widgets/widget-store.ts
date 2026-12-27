@@ -23,6 +23,8 @@ export interface WidgetRecord {
   name: string;
   /** The person allowed https requests for this widget. */
   network: boolean;
+  /** An agent changed it since the person allowed the network: off until they allow it again. */
+  networkPaused?: boolean;
   latest: number;
   createdAt: number;
   updatedAt: number;
@@ -147,11 +149,16 @@ export class WidgetStore {
     });
   }
 
-  /** The next version: the whole HTML, or exact replacements in the newest one (all or none). */
+  /**
+   * An agent's next version: the whole HTML, or exact replacements in the newest one (all or none). The person allowed the
+   * network for what they saw, so the new version starts without it.
+   */
   write(id: string, input: { html: string } | { edits: readonly WidgetEditOp[] }): Promise<WidgetRecord> {
     return this.change(id, async (current) => {
       const html = checkedHtml('html' in input ? input.html : editedHtml(await this.html(id, current.latest), input.edits));
-      const record = { ...current, latest: current.latest + 1, updatedAt: this.now(), errors: [] };
+      const record: WidgetRecord = {
+        ...current, latest: current.latest + 1, updatedAt: this.now(), errors: [], ...(current.network ? { network: false, networkPaused: true } : {}),
+      };
       await this.save(record, { number: record.latest, html });
       return structuredClone(record);
     });
@@ -193,7 +200,7 @@ export class WidgetStore {
 
   setNetwork(id: string, network: boolean): Promise<void> {
     // What the last setting blocked says nothing about the next one.
-    return this.change(id, (current) => this.save({ ...current, network, errors: [] }));
+    return this.change(id, ({ networkPaused: _answered, ...current }) => this.save({ ...current, network, errors: [] }));
   }
 
   setPinned(id: string, pinned: boolean): Promise<void> {

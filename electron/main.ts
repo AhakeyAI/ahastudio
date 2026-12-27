@@ -1179,6 +1179,14 @@ async function startApp() {
       return workstreamId ? info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId : info.sessionRole !== 'orchestrator';
     },
     orchestrates: (sessionId) => workstreamOfSession(sessionId),
+    online: (sessionId) => {
+      const info = openConversation(sessionId);
+      if (!info) return false;
+      if (info.capabilities.network) return info.network || info.permission.permissionMode === 'full-access';
+      // A CLI without its own switch: an Orchestrator follows the person's choice for its Workstream.
+      const orchestrated = workstreamOfSession(sessionId);
+      return orchestrated ? workstreamStore.getWorkstream(orchestrated)?.autonomy.memberCeiling.network === true : true;
+    },
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
   });
   controlPlane.mount(brain.extend(widgets.extend(swarmControlMount(swarmService))));
