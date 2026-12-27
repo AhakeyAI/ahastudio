@@ -144,14 +144,22 @@ export const agentSessionClient = {
     return res;
   },
   /**
-   * Opens a past Codex conversation as a session (the one already open, if any). No process
+   * Opens a past provider conversation as a session (the one already open, if any). No process
    * starts until the first message.
    */
-  async openHistory(threadId: string): Promise<{ ok: true; session: AgentSessionInfo } | { ok: false; error: string }> {
+  async openHistory(
+    threadId: string,
+    opts: { provider?: AgentDriverId; cwd?: string } = {},
+  ): Promise<{ ok: true; session: AgentSessionInfo } | { ok: false; error: string }> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.openHistory) return { ok: false, error: '当前环境不支持会话历史' };
     start();
-    const res = await api.openHistory({ threadId, policy: 'workspace-write' })
+    const res = await api.openHistory({
+      threadId,
+      policy: 'workspace-write',
+      ...(opts.provider ? { provider: opts.provider } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    })
       .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
     if (!res.ok) return res;
     showImmediately(res.session);
@@ -218,12 +226,12 @@ export const codexCatalogClient = {
     if (!api?.models) return Promise.resolve([]);
     return api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
   },
-  skills(sessionId: string): Promise<CodexSkillOption[]> {
+  skills(sessionId: string, force = false): Promise<CodexSkillOption[]> {
     const api = window.vibeMeet?.agentSessions;
     if (!api?.skills) return Promise.resolve([]);
     const cached = skillRequests.get(sessionId);
-    if (cached && Date.now() - cached.at < SKILL_CACHE_MS) return cached.request;
-    const request = api.skills({ id: sessionId }).then((res) => {
+    if (!force && cached && Date.now() - cached.at < SKILL_CACHE_MS) return cached.request;
+    const request = api.skills({ id: sessionId, ...(force ? { reload: true } : {}) }).then((res) => {
       if (res.ok) return res.skills;
       skillRequests.delete(sessionId);
       throw new Error(res.error);

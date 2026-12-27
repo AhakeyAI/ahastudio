@@ -964,7 +964,7 @@ export function AgentSessionView({
         </div>
         {historyOpen && direct && cwd && (
           <Suspense fallback={null}>
-            <LazySessionHistoryPanel cwd={cwd} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
+            <LazySessionHistoryPanel cwd={cwd} provider={info?.provider ?? 'codex'} onClose={closeHistory} onOpened={closeHistory} {...(onNotify ? { onNotify } : {})} />
           </Suspense>
         )}
       </div>

@@ -705,11 +705,12 @@ export interface AgentSessionsApi {
   goal?: (opts: { id: string; action: AgentGoalAction }) => AgentSessionResult<{ goal: AgentSessionGoal | null; message: string }>;
   /** Uploads the current thread and Codex logs to OpenAI (`/feedback`). */
   uploadFeedback?: (opts: { id: string; reason?: string }) => AgentSessionResult<{ feedbackId: string }>;
-  /** Past Codex conversations in a folder, newest first, without Worker threads. */
-  history?: (opts: { cwd: string; search?: string; archived?: boolean; cursor?: string | null }) =>
+  /** Past provider conversations in a folder, newest first, without Worker threads. */
+  history?: (opts: { cwd: string; provider?: AgentDriverId; search?: string; archived?: boolean; cursor?: string | null }) =>
     AgentSessionResult<{ threads: CodexThreadSummary[]; nextCursor: string | null }>;
   /** Opens a past conversation as a suspended session; one already open is returned as it is. */
-  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy }) => AgentSessionResult<{ session: AgentSessionInfo }>;
+  openHistory?: (opts: { threadId: string; policy: AgentSessionPolicy; provider?: AgentDriverId; cwd?: string }) =>
+    AgentSessionResult<{ session: AgentSessionInfo }>;
   archiveHistory?: (opts: { threadId: string; archived: boolean }) => AgentSessionResult;
   onChanged: (cb: (change: AgentSessionChange | AgentSessionInfo[]) => void) => () => void;
   /** Live timeline patches for direct sessions (swarm/workstream members use their own channels). */

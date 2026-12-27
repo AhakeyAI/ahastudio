@@ -57,6 +57,8 @@ export interface AcpDialect {
   hookBlock?(meta: unknown): { reason: string } | undefined;
   /** The prompt text that runs the agent's own context compaction. */
   compactCommand?: string;
+  /** Usage reported during a compaction turn is the pre-compaction summary call's total, not the post-compaction window. */
+  compactionUsageIsStale?: true;
   /** The mode that makes the agent read-only, and the one it normally runs in. */
   readOnlyMode?: { value: string; normal: string };
   /** Builds `_meta` for `session/new|load|resume` when the agent accepts appended system instructions natively. */
@@ -218,6 +220,9 @@ export const ANTIGRAVITY_DIALECT: AcpDialect = {
   normalizeToolUpdate: normalizeAgyToolUpdate,
   // Avoid using the full command line as the tool name.
   toolName: (update) => (update.kind === 'execute' ? 'execute' : undefined),
+  compactCommand: '/compact',
+  // agy's compaction usage_update carries the summarization call's pre-compaction total.
+  compactionUsageIsStale: true,
   systemPromptMeta: (initialized, instructions) =>
     object(object(object(object(initialized.agentCapabilities)._meta).antigravity).systemPrompt).append === true
       ? { antigravity: { systemPrompt: { append: instructions } } }
@@ -313,6 +318,7 @@ export const GROK_DIALECT: AcpDialect = {
     return { reason: text(object(parsed.cancellationContext).reason)?.trim() || '被 Hook 拦截' };
   },
   compactCommand: '/compact',
+  compactionUsageIsStale: true,
   // Prefer an API key in the environment, then the cached sign-in; never prompt interactively.
   authMethod: (advertised, env) =>
     env.XAI_API_KEY?.trim() && advertised.includes('xai.api_key') ? 'xai.api_key'

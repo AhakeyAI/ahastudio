@@ -93,7 +93,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // Orchestration: Aha MCP per process via `--mcp-config`, Coordinator rules via `--append-system-prompt`.
   claude: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.claude, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, efforts: true, images: true,
-    compact: true, orchestration: true, rename: true, resume: true, terminalResume: true,
+    compact: true, skills: true, history: true, orchestration: true, rename: true, resume: true, terminalResume: true,
     acceptsDeveloperContext: true, supportsSteer: true, hookApprovalDialect: 'hook-specific',
   },
   // ACP agents ask through session/request_permission; AhaStudio answers by policy or asks the person.
@@ -102,7 +102,7 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
   // `_meta.antigravity.systemPrompt.append` (falling back to the first prompt when absent).
   antigravity: {
     ...NONE, ...DRIVER_PERMISSION_SUPPORT.antigravity, policies: ['workspace-write', 'full-auto'], models: true, efforts: true, images: true,
-    orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true,
+    compact: true, orchestration: true, resume: true, terminalResume: true, acceptsDeveloperContext: true,
     hookApprovalDialect: 'top-level',
   },
   // Effort is each agent's `thought_level` session option. Orchestration: Grok starts the ACP
@@ -113,10 +113,11 @@ export const AGENT_DRIVER_CAPABILITIES: Readonly<Record<AgentDriverId, AgentDriv
     orchestration: true, resume: true, terminalResume: true,
   },
   // OpenCode's read-only tier is its own `plan` mode, with every permission request refused as well.
-  // No orchestration until its ACP `mcpServers` support is verified.
+  // Orchestration: OpenCode starts the ACP `mcpServers` given on session/new|load|resume; ACP has no
+  // system prompt hook, so Coordinator rules lead the first message of each process.
   opencode: {
-    ...NONE, ...DRIVER_PERMISSION_SUPPORT.opencode, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, compact: true, resume: true,
-    terminalResume: true,
+    ...NONE, ...DRIVER_PERMISSION_SUPPORT.opencode, policies: ['workspace-write', 'read-only', 'full-auto'], models: true, images: true, compact: true,
+    orchestration: true, resume: true, terminalResume: true,
   },
   // Pi runs over JSON-lines RPC with AhaStudio's bridge extension for per-process Aha tools,
   // `tool_call` approval / boundary gating, and `--append-system-prompt` rules.

@@ -220,7 +220,7 @@ function launchPi(cwd: string, events: AgentSessionEvents, options: {
 }
 
 /** CLI executable name for a non-Codex headless Worker driver (`antigravity` runs `agy`). */
-export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok' | 'pi'): string {
+export function headlessWorkerCommand(cliId: 'claude' | 'antigravity' | 'grok' | 'opencode' | 'pi'): string {
   if (cliId === 'claude') return 'claude';
   if (cliId === 'pi') return 'pi';
   return ACP_LAUNCH_SPECS[cliId].command;
@@ -237,11 +237,11 @@ export interface HeadlessWorkerDriverLaunchOptions {
 }
 
 /**
- * A headless orchestration Worker on Claude Code, Antigravity, Grok, or Pi, with the Worker's own
+ * A headless orchestration Worker on Claude Code, Antigravity, Grok, OpenCode, or Pi, with the Worker's own
  * Aha credentials. Codex Workers use the Codex app-server pilot instead.
  */
 export function launchHeadlessWorkerDriver(
-  cliId: 'claude' | 'antigravity' | 'grok' | 'pi', cwd: string, events: AgentSessionEvents,
+  cliId: 'claude' | 'antigravity' | 'grok' | 'opencode' | 'pi', cwd: string, events: AgentSessionEvents,
   options: HeadlessWorkerDriverLaunchOptions,
 ): AgentSessionDriver {
   validateAhaMcpTools(options.mcp);

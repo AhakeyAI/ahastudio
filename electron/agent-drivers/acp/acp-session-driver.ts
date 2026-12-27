@@ -61,6 +61,8 @@ interface AcpTurn {
   retries: number;
   evidence: boolean;
   onEvidence: (() => void) | null;
+  compacting: boolean;
+  compactionNoticed: boolean;
   cancelRequested: boolean;
   abort: AbortController;
   idle: Promise<void>;
@@ -409,7 +411,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private async runPrompt({ turnKey, prompt, effort, model, policy, attachments = [], permission, executionScope }: {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
-  } & DriverPermissionInput, withInstructions: boolean): Promise<TurnDelivery> {
+  } & DriverPermissionInput, withInstructions: boolean, compacting = false): Promise<TurnDelivery> {
     if (!this.alive || !this.acpSessionId || this.active) {
       return { status: 'not_accepted', reason: `${this.spec.label} 会话已关闭或正忙` };
     }
@@ -438,7 +440,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const turn: AcpTurn = {
       turnKey, turnId: `prompt-${++this.prompts}`, messages: new Map(), lastMessage: null, textSeg: 0, thinkSeg: 0,
       activeMessageId: null, activeThoughtId: null, last: null,
-      tools: new Map(), retries: 0, evidence: false, onEvidence: null, cancelRequested: false,
+      tools: new Map(), retries: 0, evidence: false, onEvidence: null, compacting, compactionNoticed: false, cancelRequested: false,
       abort: new AbortController(), idle, finish,
     };
     this.active = turn;
@@ -490,7 +492,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   /** Runs the agent's own `/compact` command as a turn. */
   async compactThread(turnKey: string): Promise<TurnDelivery> {
     if (!this.spec.dialect.compactCommand) return { status: 'not_accepted', reason: `${this.spec.label} 不支持压缩上下文` };
-    return this.runPrompt({ turnKey, prompt: this.spec.dialect.compactCommand }, false);
+    return this.runPrompt({ turnKey, prompt: this.spec.dialect.compactCommand }, false, true);
   }
 
   async interrupt(): Promise<boolean> {
@@ -782,6 +784,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
       return;
     }
     if (update.sessionUpdate === 'usage_update') {
+      // Some ACP agents (Antigravity, Grok) emit the pre-compaction summarization total during `/compact`.
+      if (turn?.compacting && this.spec.dialect.compactionUsageIsStale) return;
       // `used` is the session's current context occupancy and `size` its window (ACP usage_update).
       const used = typeof update.used === 'number' && update.used > 0 ? update.used : 0;
       const size = typeof update.size === 'number' && update.size > 0 ? update.size : null;
@@ -807,6 +811,19 @@ export class AcpSessionDriver implements AgentSessionDriver {
 
   private applyUpdate(turn: AcpTurn, update: Obj): void {
     switch (update.sessionUpdate) {
+      case 'compaction_update': {
+        const status = text(update.status);
+        if (status === 'in_progress') {
+          this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '正在压缩上下文…' });
+        } else if (status === 'completed') {
+          turn.compactionNoticed = true;
+          this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+          try { this.events.onContextCompacted?.(); } catch (error) {
+            console.warn('[agent-drivers] ACP compaction listener failed:', error);
+          }
+        }
+        return;
+      }
       case 'agent_message_chunk':
       case 'agent_thought_chunk': {
         const content = object(update.content);
@@ -1047,6 +1064,13 @@ export class AcpSessionDriver implements AgentSessionDriver {
         ? reason === 'max_tokens' ? '已达到模型输出上限' : reason === 'refusal' ? '模型拒绝回答' : `本轮结束：${reason}`
         : null;
     const usage = numericFields(result.usage);
+    if (turn.compacting && stopReason === 'completed' && !turn.compactionNoticed) {
+      turn.compactionNoticed = true;
+      this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
+      try { this.events.onContextCompacted?.(); } catch (error) {
+        console.warn('[agent-drivers] ACP compaction listener failed:', error);
+      }
+    }
     this.closeStreamSegment(turn, 'both');
     this.finishTurn(turn);
     this.events.onTurnCompleted(turn.turnKey, {

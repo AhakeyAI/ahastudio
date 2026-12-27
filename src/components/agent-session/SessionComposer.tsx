@@ -435,7 +435,7 @@ function formatFolderReference(folderPath: string, cwd?: string): string {
   return cleanTarget;
 }
 
-/** The driver's models and (Codex only) the session's skills, loaded once the composer can use them. */
+/** The driver's models and skills, loaded once the composer can use them. */
 function useComposerCatalog(
   sessionId: string | undefined,
   provider: AgentDriverId | undefined,
@@ -447,7 +447,8 @@ function useComposerCatalog(
   const { models: listsModels, skills: hasSkills } = capabilities;
   useEffect(() => {
     setModels([]);
-  }, [sessionId, provider]);
+    setSkills(hasSkills ? null : []);
+  }, [sessionId, provider, hasSkills]);
   useEffect(() => {
     if (!sessionId || !listsModels) return;
     let live = true;
@@ -460,6 +461,17 @@ function useComposerCatalog(
       live = false;
     };
   }, [sessionId, provider, listsModels, sessionStatus]);
+  // Non-Codex drivers (e.g. Claude) enrich skills from live `initialize.commands` once the process is idle.
+  useEffect(() => {
+    if (!sessionId || !hasSkills || !provider || provider === 'codex' || sessionStatus !== 'idle') return;
+    let live = true;
+    void codexCatalogClient.skills(sessionId, true).then((list) => {
+      if (live) setSkills(list);
+    }, () => {});
+    return () => {
+      live = false;
+    };
+  }, [sessionId, provider, hasSkills, sessionStatus]);
   const loadSkills = useMemo(() => () => {
     if (!sessionId) return;
     if (!hasSkills) return setSkills([]);

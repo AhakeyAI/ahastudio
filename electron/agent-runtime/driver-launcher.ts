@@ -50,7 +50,7 @@ export function launchAgentDriver(
   if (spec.cliId === 'codex') {
     return launchCodexPilot({ cwd: spec.cwd, env: workerGitEnvironment(spec.cwd, opts.userDataDir), mcp: { serverPath: opts.mcpServerPath, ...common }, events: spec.events });
   }
-  if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok' || spec.cliId === 'pi') {
+  if (spec.cliId === 'claude' || spec.cliId === 'antigravity' || spec.cliId === 'grok' || spec.cliId === 'opencode' || spec.cliId === 'pi') {
     return launchHeadlessWorkerDriver(spec.cliId, spec.cwd, spec.events, {
       policy: spec.policy, userDataDir: opts.userDataDir,
       ...(spec.permission ? { permission: spec.permission } : {}),

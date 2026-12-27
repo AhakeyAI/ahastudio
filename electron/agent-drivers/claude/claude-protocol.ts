@@ -312,10 +312,13 @@ export function isClaudeAutoRefusal(error: unknown): boolean {
   return (typeof code === 'string' && code.startsWith('auto_mode')) || AUTO_REFUSAL_RE.test(error.message);
 }
 
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
 /**
  * Builds Claude Messages API content blocks for a user turn.
  * Places inline base64 images first and the single joined text block last because Claude Code
  * reads only the trailing text block for prompt and slash-command expansion.
+ * Skill attachments (`$name` in the composer) are rewritten to Claude's native `/name` syntax.
  */
 export function buildClaudeUserContent(
   prompt: string,
@@ -324,8 +327,21 @@ export function buildClaudeUserContent(
 ): Obj[] {
   const images: Obj[] = [];
   const notes: string[] = [];
+  const missingSkills: string[] = [];
+  let rewrittenPrompt = prompt;
   for (const item of attachments) {
-    if (item.type === 'skill') continue;
+    if (item.type === 'skill') {
+      const name = item.name.trim().replace(/^\/+/u, '');
+      if (!name) continue;
+      const dollarToken = new RegExp(`(^|\\s)\\$${escapeRegExp(name)}(?=$|\\s|[,.;!?，。；！？])`, 'gu');
+      const slashToken = new RegExp(`(^|\\s)/${escapeRegExp(name)}(?=$|\\s|[,.;!?，。；！？])`, 'u');
+      if (dollarToken.test(rewrittenPrompt)) {
+        rewrittenPrompt = rewrittenPrompt.replace(dollarToken, `$1/${name}`);
+      } else if (!slashToken.test(rewrittenPrompt)) {
+        missingSkills.push(`/${name}`);
+      }
+      continue;
+    }
     const name = (item.name || basename(item.path)).replace(/"/gu, "'");
     const mime = item.type === 'localImage' ? IMAGE_MIME[extname(item.path).toLowerCase()] : undefined;
     if (item.type === 'localImage' && mime) {
@@ -339,7 +355,11 @@ export function buildClaudeUserContent(
     }
     notes.push(`[Attached ${item.type === 'localImage' ? 'image' : 'file'} "${name}" is saved at: ${item.path}]`);
   }
-  const body = [prompt, ...notes].filter(Boolean).join('\n\n');
+  const skillPrefix = missingSkills.length > 0 ? missingSkills.join(' ') : '';
+  const lead = skillPrefix && rewrittenPrompt.trim()
+    ? `${skillPrefix} ${rewrittenPrompt}`
+    : skillPrefix || rewrittenPrompt;
+  const body = [lead, ...notes].filter(Boolean).join('\n\n');
   const content: Obj[] = [...images, ...(body ? [{ type: 'text', text: body }] : [])];
   if (content.length === 0) throw new Error('消息是空的');
   return content;

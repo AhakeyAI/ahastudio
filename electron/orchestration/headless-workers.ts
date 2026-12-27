@@ -6,14 +6,13 @@ import type { AgentSessionPolicy } from './agent-session-driver.js';
 
 /**
  * Drivers that run session-coordinated Workers headless, over their native protocol, with Aha
- * orchestration tools injected per process. OpenCode is not verified yet, so its Workers keep the
- * terminal path.
+ * orchestration tools injected per process.
  */
-export const HEADLESS_WORKER_DRIVERS = ['codex', 'claude', 'antigravity', 'grok', 'pi'] as const satisfies readonly AgentDriverId[];
+export const HEADLESS_WORKER_DRIVERS = ['codex', 'claude', 'antigravity', 'grok', 'opencode', 'pi'] as const satisfies readonly AgentDriverId[];
 export type HeadlessWorkerDriver = (typeof HEADLESS_WORKER_DRIVERS)[number];
 
 /** A headless Worker's identity: `<driver>-worker-<uuid>`. Codex Workers keep their original prefix. */
-export const HEADLESS_WORKER_ID = /^(?:codex|claude|antigravity|grok|pi)-worker-[a-f0-9-]{36}$/;
+export const HEADLESS_WORKER_ID = /^(?:codex|claude|antigravity|grok|opencode|pi)-worker-[a-f0-9-]{36}$/;
 
 export function isHeadlessWorkerDriver(cliId: string | null | undefined): cliId is HeadlessWorkerDriver {
   return typeof cliId === 'string' && (HEADLESS_WORKER_DRIVERS as readonly string[]).includes(cliId);
@@ -117,7 +116,7 @@ export function headlessWorkerDriver(workerId: string): HeadlessWorkerDriver | n
 }
 
 export const HEADLESS_DRIVER_LABELS: Readonly<Record<HeadlessWorkerDriver, string>> = {
-  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok', pi: 'Pi',
+  codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', grok: 'Grok', opencode: 'OpenCode', pi: 'Pi',
 };
 
 // The host gates coordinator calls. Workers auto-approve only their explicit tool list.
@@ -158,7 +157,7 @@ export function headlessWorkerControlsError(
  */
 export function parseAhaMcpToolName(name: unknown): string | null {
   if (typeof name !== 'string') return null;
-  const match = /^\s*(?:mcp__(?:aha_orchestration|aha)__|mcp_(?:aha_orchestration|aha)_|(?:aha_orchestration|aha)(?:__|\/|\.|\s*:\s*))([a-z][a-z0-9_]*)\s*$/iu.exec(name);
+  const match = /^\s*(?:mcp__(?:aha_orchestration|aha)__|mcp_(?:aha_orchestration|aha)_|(?:aha_orchestration|aha)(?:__|_|\/|\.|\s*:\s*))([a-z][a-z0-9_]*)\s*$/iu.exec(name);
   return match ? match[1]!.toLowerCase() : null;
 }
 

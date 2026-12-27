@@ -238,7 +238,7 @@ export function buildSlashCommandItems(ctx: SlashMenuContext): SlashCommandItem[
           id: 'slash:history',
           command: 'history' as const,
           label: '/history',
-          description: '打开当前文件夹的 Codex 历史会话列表',
+          description: '打开当前文件夹的历史会话列表',
           keywords: ['history', 'threads', 'past', '历史', '记录'],
           promptStartOnly: true,
         }]

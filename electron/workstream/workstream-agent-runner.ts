@@ -66,7 +66,7 @@ import {
 
 /**
  * D6: a CLI may be the resident Orchestrator only when the capability table says it can orchestrate
- * through MCP/bridge tools and resume its conversation; OpenCode never qualifies.
+ * through MCP/bridge tools and resume its conversation.
  */
 export function canServeAsOrchestrator(cliId: unknown): boolean {
   if (typeof cliId !== 'string' || !(AGENT_DRIVER_IDS as readonly string[]).includes(cliId)) return false;

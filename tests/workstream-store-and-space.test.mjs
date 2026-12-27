@@ -104,7 +104,7 @@ test('workstreams: create with multiple repos, default Orchestrator, repo bindin
   assert.equal(orchestrator.cwd, ws.orchestratorCwd);
   assert.equal(orchestrator.lastOutcomeUnknown, false);
 
-  assertCode(() => store.createWorkstream({ title: 'x', orchestratorCwd: root, cliId: 'opencode' }), 'invalid_argument');
+  assertCode(() => store.createWorkstream({ title: 'x', orchestratorCwd: root, cliId: 'gemini' }), 'invalid_argument');
   assertCode(() => store.createWorkstream({ title: 'no cwd' }), 'invalid_argument');
   assertCode(() => store.createWorkstream({ title: 'rel', orchestratorCwd: 'relative/path' }), 'invalid_argument');
 
@@ -793,10 +793,11 @@ test('repo identity survives rebind', async (t) => {
 test('orchestrator changes preserve capability and cwd constraints, malformed acknowledgements fail closed', async (t) => {
   const { root, store, ws, parser } = await crashFixture(t);
   const orch = ws.orchestratorAgentId;
-  for (const cliId of ['opencode', 'unknown-driver', undefined]) {
+  for (const cliId of ['gemini', 'unknown-driver', undefined]) {
     assertCode(() => store.updateAgent(ws.id, orch, { cliId }), 'invalid_argument');
   }
   assertCode(() => store.updateAgent(ws.id, orch, { cwd: join(root, 'another') }), 'invalid_argument');
+  assert.equal(store.updateAgent(ws.id, orch, { cliId: 'opencode', cwd: ws.orchestratorCwd }).cliId, 'opencode');
   assert.equal(store.updateAgent(ws.id, orch, { cliId: 'pi', cwd: ws.orchestratorCwd }).cliId, 'pi');
   assert.equal(store.updateAgent(ws.id, orch, { cliId: 'claude', cwd: ws.orchestratorCwd }).cliId, 'claude');
   for (const ack of [undefined, null, {}, { via: 'other' }]) {
