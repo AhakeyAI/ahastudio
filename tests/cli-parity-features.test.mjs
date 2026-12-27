@@ -593,3 +593,76 @@ test('ACP skills: disk scan, available_commands_update merge, and $skill -> /ski
   await done;
   assert.deepEqual(seenPrompts, [[{ type: 'text', text: '/review check git diff' }]]);
 });
+
+test('ACP edge cases: empty loaded title falls back cleanly, auth_required gives login hint, overlapping steer is refused', async (t) => {
+  const cwd = tmpdir();
+  const emptyLoadChild = () => {
+    const child = fakeChild();
+    const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    createInterface({ input: child.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, load: {} } } } });
+      } else if (msg.method === 'session/load') {
+        send({ id: msg.id, result: { configOptions: [] } });
+      }
+    });
+    return child;
+  };
+  const emptyLoaded = await loadAcpThread('opencode', { sessionId: 'ses_empty', cwd }, { spawn: emptyLoadChild });
+  assert.equal(emptyLoaded.title, '未命名会话');
+
+  const authFailChild = () => {
+    const child = fakeChild();
+    const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    createInterface({ input: child.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } } });
+      } else if (msg.method === 'session/list') {
+        send({ id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+      }
+    });
+    return child;
+  };
+  await assert.rejects(listAcpThreads('antigravity', { cwd }, { spawn: authFailChild }), /需要先登录/);
+
+  // Overlapping steer on Antigravity fails closed without clobbering the in-flight steer
+  const child = fakeChild();
+  const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  let promptCount = 0;
+  let steerPromptId = null;
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    } else if (msg.method === 'session/new') {
+      send({ id: msg.id, result: { sessionId: 'agy-overlap' } });
+    } else if (msg.method === 'session/prompt') {
+      promptCount++;
+      if (promptCount === 1) {
+        send({ method: 'session/update', params: { sessionId: 'agy-overlap', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First' } } } });
+      } else {
+        steerPromptId = msg.id;
+      }
+    }
+  });
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.antigravity, {
+    onTurnStarted() {},
+    onTurnCompleted() {},
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  }, { acceptanceWindowMs: 200 });
+  t.after(() => acp.close());
+
+  await acp.open({ cwd, model: null, policy: 'workspace-write' });
+  await acp.startTurn({ turnKey: 'agy-ov-1', prompt: 'Start' });
+  const firstSteer = acp.steer('prompt-1', 'Steer 1');
+  await assert.rejects(
+    acp.steer('prompt-1', 'Steer 2 overlapping'),
+    (err) => err instanceof DriverSteerError && err.certainty === 'not_sent',
+  );
+  await firstSteer;
+  assert.ok(steerPromptId !== null);
+  send({ id: steerPromptId, result: { stopReason: 'end_turn' } });
+});

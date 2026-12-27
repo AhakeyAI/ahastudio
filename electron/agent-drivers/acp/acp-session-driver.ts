@@ -65,6 +65,7 @@ interface AcpTurn {
   onEvidence: (() => void) | null;
   promptSeq: number;
   supersededResult: { seq: number; result: Obj; error: JsonlRpcError | null } | null;
+  steering: boolean;
   compacting: boolean;
   compactionNoticed: boolean;
   cancelRequested: boolean;
@@ -458,7 +459,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const turn: AcpTurn = {
       turnKey, turnId: `prompt-${++this.prompts}`, messages: new Map(), lastMessage: null, textSeg: 0, thinkSeg: 0,
       activeMessageId: null, activeThoughtId: null, last: null,
-      tools: new Map(), retries: 0, evidence: false, onEvidence: null, promptSeq: 1, supersededResult: null,
+      tools: new Map(), retries: 0, evidence: false, onEvidence: null, promptSeq: 1, supersededResult: null, steering: false,
       compacting, compactionNoticed: false, cancelRequested: false,
       abort: new AbortController(), idle, finish,
     };
@@ -530,12 +531,13 @@ export class AcpSessionDriver implements AgentSessionDriver {
   async steer(expectedTurnId: string, promptText: string): Promise<{ turnId: string }> {
     const trimmed = promptText.trim();
     const turn = this.active;
-    if (!trimmed || !this.alive || !this.acpSessionId || !turn || turn.turnId !== expectedTurnId || turn.cancelRequested || turn.compacting) {
+    if (!trimmed || !this.alive || !this.acpSessionId || !turn || turn.turnId !== expectedTurnId || turn.cancelRequested || turn.compacting || turn.steering) {
       throw new DriverSteerError(`${this.spec.label} 当前无法接收新的引导，指令未发送`, 'not_sent');
     }
     const blocks = [{ type: 'text', text: trimmed }];
 
     if (this.spec.dialect.sessionSteering?.(this.initialized ?? {})) {
+      turn.steering = true;
       try {
         const reply = object(await this.rpc.request(
           '_session/steering',
@@ -568,10 +570,13 @@ export class AcpSessionDriver implements AgentSessionDriver {
           throw new DriverSteerError(this.redact(this.describe(error)), 'not_sent');
         }
         throw new DriverSteerError(`无法确认 ${this.spec.label} 是否收到引导，未自动重发`, 'unknown');
+      } finally {
+        turn.steering = false;
       }
     }
 
     if (this.spec.dialect.promptSteers) {
+      turn.steering = true;
       const prevSeq = turn.promptSeq;
       const nextSeq = prevSeq + 1;
       turn.promptSeq = nextSeq;
@@ -580,66 +585,75 @@ export class AcpSessionDriver implements AgentSessionDriver {
       turn.textSeg++;
       turn.thinkSeg++;
       turn.last = null;
-      const reply = this.rpc.request(
-        'session/prompt',
-        { sessionId: this.acpSessionId, prompt: blocks },
-        { timeoutMs: null },
-      );
-      let settled = false;
-      const accepted = await new Promise<'accepted' | 'not_sent' | 'unknown'>((resolve) => {
-        const finishWait = (status: 'accepted' | 'not_sent' | 'unknown') => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (turn.onEvidence === onSteerEvidence) turn.onEvidence = null;
-          resolve(status);
-        };
-        const onSteerEvidence = () => finishWait('accepted');
-        const timer = setTimeout(() => finishWait(this.alive ? 'accepted' : 'unknown'), this.acceptanceWindowMs);
-        turn.onEvidence = onSteerEvidence;
-        reply.then(
-          () => finishWait('accepted'),
+      try {
+        const reply = this.rpc.request(
+          'session/prompt',
+          { sessionId: this.acpSessionId, prompt: blocks },
+          { timeoutMs: null },
+        );
+        let settled = false;
+        const accepted = await new Promise<'accepted' | 'not_sent' | 'unknown'>((resolve) => {
+          const finishWait = (status: 'accepted' | 'not_sent' | 'unknown') => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            turn.abort.signal.removeEventListener('abort', onAbort);
+            this.disconnect.signal.removeEventListener('abort', onAbort);
+            if (turn.onEvidence === onSteerEvidence) turn.onEvidence = null;
+            resolve(status);
+          };
+          const onSteerEvidence = () => finishWait('accepted');
+          const onAbort = () => finishWait('unknown');
+          const timer = setTimeout(() => finishWait(this.alive ? 'accepted' : 'unknown'), this.acceptanceWindowMs);
+          turn.abort.signal.addEventListener('abort', onAbort, { once: true });
+          this.disconnect.signal.addEventListener('abort', onAbort, { once: true });
+          turn.onEvidence = onSteerEvidence;
+          reply.then(
+            () => finishWait('accepted'),
+            (error: unknown) => {
+              if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
+                finishWait('not_sent');
+              } else {
+                finishWait('unknown');
+              }
+            },
+          );
+        });
+        if (accepted !== 'accepted') {
+          if (accepted === 'not_sent' && this.active === turn && turn.promptSeq === nextSeq) {
+            turn.promptSeq = prevSeq;
+            const prev = this.takeSupersededResult(turn);
+            if (prev && prev.seq === prevSeq) this.completeTurn(turn, prev.result, prev.error);
+          }
+          throw new DriverSteerError(
+            accepted === 'not_sent'
+              ? `${this.spec.label} 拒绝了本轮引导，指令未发送`
+              : `无法确认 ${this.spec.label} 是否收到引导，未自动重发`,
+            accepted,
+          );
+        }
+        turn.supersededResult = null;
+        this.timeline(turn, {
+          type: 'item',
+          item: {
+            id: `steer-${randomUUID()}`,
+            kind: 'message',
+            role: 'user',
+            text: this.redact(trimmed),
+            status: 'completed',
+            completedAt: Date.now(),
+          },
+        });
+        void reply.then(
+          (result) => this.handlePromptSettled(turn, nextSeq, object(result), null),
           (error: unknown) => {
-            if (error instanceof JsonlRpcWriteError || (error instanceof JsonlRpcError && this.alive)) {
-              finishWait('not_sent');
-            } else {
-              finishWait('unknown');
-            }
+            if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, nextSeq, {}, error);
           },
         );
-      });
-      if (accepted !== 'accepted') {
-        if (accepted === 'not_sent' && this.active === turn && turn.promptSeq === nextSeq) {
-          turn.promptSeq = prevSeq;
-          const prev = this.takeSupersededResult(turn);
-          if (prev && prev.seq === prevSeq) this.completeTurn(turn, prev.result, prev.error);
-        }
-        throw new DriverSteerError(
-          accepted === 'not_sent'
-            ? `${this.spec.label} 拒绝了本轮引导，指令未发送`
-            : `无法确认 ${this.spec.label} 是否收到引导，未自动重发`,
-          accepted,
-        );
+        return { turnId: turn.turnId };
+      } finally {
+        turn.steering = false;
       }
-      turn.supersededResult = null;
-      this.timeline(turn, {
-        type: 'item',
-        item: {
-          id: `steer-${randomUUID()}`,
-          kind: 'message',
-          role: 'user',
-          text: this.redact(trimmed),
-          status: 'completed',
-          completedAt: Date.now(),
-        },
-      });
-      void reply.then(
-        (result) => this.handlePromptSettled(turn, nextSeq, object(result), null),
-        (error: unknown) => {
-          if (error instanceof JsonlRpcError) this.handlePromptSettled(turn, nextSeq, {}, error);
-        },
-      );
-      return { turnId: turn.turnId };
     }
 
     throw new DriverSteerError(`${this.spec.label} 当前不支持运行中实时引导`, 'not_sent');

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, normalize, relative } from 'node:path';
 import type { CodexSkillOption } from '../../orchestration/codex-catalog.js';
@@ -49,8 +49,19 @@ function walkFiles(
   budget: { remaining: number },
   depth = 0,
   results: string[] = [],
+  visitedDirs: Set<string> = new Set(),
 ): string[] {
   if (depth > MAX_SCAN_DEPTH || budget.remaining <= 0 || !existsSync(root)) return results;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    return results;
+  }
+  const dirKey = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  if (visitedDirs.has(dirKey)) return results;
+  visitedDirs.add(dirKey);
+
   let entries;
   try {
     entries = readdirSync(root, { withFileTypes: true });
@@ -61,9 +72,20 @@ function walkFiles(
     if (budget.remaining <= 0) break;
     if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
     const fullPath = join(root, entry.name);
-    if (entry.isDirectory()) {
-      walkFiles(fullPath, match, budget, depth + 1, results);
-    } else if (entry.isFile() && match(entry.name)) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      try {
+        const st = statSync(fullPath);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
+      walkFiles(fullPath, match, budget, depth + 1, results, visitedDirs);
+    } else if (isFile && match(entry.name)) {
       budget.remaining--;
       results.push(fullPath);
     }

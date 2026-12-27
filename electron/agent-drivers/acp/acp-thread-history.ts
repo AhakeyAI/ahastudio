@@ -9,7 +9,7 @@ import {
   type WorkerTimelineSnapshot,
 } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, spawnAgentProcess, type AgentChild } from '../agent-process.js';
-import { JSON_RPC_2_ENVELOPE, JsonlRpc, type JsonlRecord } from '../jsonl-rpc.js';
+import { JSON_RPC_2_ENVELOPE, JsonlRpc, JsonlRpcError, type JsonlRecord } from '../jsonl-rpc.js';
 import { ACP_LAUNCH_SPECS, type AcpDialect, type AcpToolUpdate } from './acp-dialects.js';
 
 export type AcpHistoryDriver = 'antigravity' | 'opencode';
@@ -22,6 +22,7 @@ const textOrNull = (value: unknown): string | null => (typeof value === 'string'
 
 const WORKER_BRIEF = /^\s*\[Worker @/u;
 const ACP_PROTOCOL_VERSION = 1;
+const AUTH_REQUIRED = -32000;
 const LIST_TIMEOUT_MS = 15_000;
 const LOAD_TIMEOUT_MS = 20_000;
 
@@ -355,17 +356,26 @@ export async function listAcpThreads(
   options: { timeoutMs?: number; spawn?: () => AgentChild } = {},
 ): Promise<{ threads: CodexThreadSummary[]; nextCursor: string | null }> {
   const timeoutMs = options.timeoutMs ?? LIST_TIMEOUT_MS;
-  return withAcpHelper(driver, input.cwd, async (rpc, initialized) => {
+  const normalizedCwd = resolve(input.cwd);
+  return withAcpHelper(driver, normalizedCwd, async (rpc, initialized) => {
     const caps = object(initialized.agentCapabilities);
     const sessionCaps = object(caps.sessionCapabilities ?? caps.session_capabilities);
     if (!('list' in sessionCaps)) {
       throw new Error(`${ACP_LAUNCH_SPECS[driver].label} 当前版本不支持列出历史会话`);
     }
-    const result = await rpc.request('session/list', {
-      cwd: input.cwd,
-      ...(input.cursor ? { cursor: input.cursor } : {}),
-    }, { timeoutMs });
-    return parseAcpSessionList(result, { cwd: input.cwd, search: input.search });
+    try {
+      const result = await rpc.request('session/list', {
+        cwd: normalizedCwd,
+        ...(input.cursor ? { cursor: input.cursor } : {}),
+      }, { timeoutMs });
+      return parseAcpSessionList(result, { cwd: normalizedCwd, search: input.search });
+    } catch (error) {
+      if (error instanceof JsonlRpcError && error.code === AUTH_REQUIRED) {
+        const spec = ACP_LAUNCH_SPECS[driver];
+        throw new Error(`${spec.label} 需要先登录：请在终端运行 ${spec.command} 完成登录后重试`);
+      }
+      throw error;
+    }
   }, { timeoutMs, ...(options.spawn ? { spawn: options.spawn } : {}) });
 }
 
@@ -384,12 +394,22 @@ export async function loadAcpThread(
   options: { timeoutMs?: number; spawn?: () => AgentChild } = {},
 ): Promise<LoadedAcpThread> {
   const timeoutMs = options.timeoutMs ?? LOAD_TIMEOUT_MS;
-  return withAcpHelper(driver, input.cwd, async (rpc, _initialized, updates) => {
-    const loaded = object(await rpc.request('session/load', {
-      sessionId: input.sessionId,
-      cwd: input.cwd,
-      mcpServers: [],
-    }, { timeoutMs }));
+  const normalizedCwd = resolve(input.cwd);
+  return withAcpHelper(driver, normalizedCwd, async (rpc, _initialized, updates) => {
+    let loaded: Obj;
+    try {
+      loaded = object(await rpc.request('session/load', {
+        sessionId: input.sessionId,
+        cwd: normalizedCwd,
+        mcpServers: [],
+      }, { timeoutMs }));
+    } catch (error) {
+      if (error instanceof JsonlRpcError && error.code === AUTH_REQUIRED) {
+        const spec = ACP_LAUNCH_SPECS[driver];
+        throw new Error(`${spec.label} 需要先登录：请在终端运行 ${spec.command} 完成登录后重试`);
+      }
+      throw error;
+    }
     const model = textOrNull(object(loaded.models).currentModelId)
       ?? array(loaded.configOptions).map(object).find((c) => c.category === 'model' || c.id === 'model')?.currentValue as string | undefined
       ?? null;
@@ -397,10 +417,10 @@ export async function loadAcpThread(
       .filter((u) => u.sessionUpdate === 'user_message_chunk')
       .map((u) => text(object(u.content).text))
       .join('');
-    const title = textOrNull(input.title) ?? firstLine(firstUser).slice(0, 80) ?? '未命名会话';
+    const title = textOrNull(input.title) || firstLine(firstUser).slice(0, 80) || '未命名会话';
     return {
       sessionId: input.sessionId,
-      cwd: input.cwd,
+      cwd: normalizedCwd,
       title,
       model: typeof model === 'string' && model.trim() ? model.trim() : null,
       updates,
