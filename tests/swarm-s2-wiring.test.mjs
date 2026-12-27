@@ -1,5 +1,6 @@
 // Phase S2 wiring: /teamwork blueprint gate, coordinator-session binding and wakes, member
 // timelines pushed from `electron/swarm/`, renderer snapshots, and the Swarm coordinator session.
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -403,7 +404,7 @@ test('members follow the coordinator tier as a ceiling, per-member caps, and rel
   const ask = (member, command) => service.onRequest(member.id, { kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal: new AbortController().signal });
   assert.equal((await ask(claude, 'npm install')).decision, 'accept');
   assert.equal((await ask(claude, 'git commit -am x')).decision, 'decline');
-  assert.equal((await ask(strict, 'npm install')).decision, 'decline', 'a capped member keeps the strict rule');
+  assert.equal(await answerOrHold(ask(strict, 'npm install')), 'hold', 'a capped member keeps the strict rule');
   assert.ok(service.memberTimeline(claude.id), 'answers are recorded on the timeline');
 
   // The coordinator conversation drops to workspace-write: the next turn relaunches under it.
@@ -414,5 +415,5 @@ test('members follow the coordinator tier as a ceiling, per-member caps, and rel
   service.postMessage(coordinator, { text: '@api next step' });
   await waitFor(() => launches.filter((l) => l.name === 'api').length === 2, 'api relaunch');
   assert.deepEqual(launches.filter((l) => l.name === 'api').map((l) => l.policy), ['full-auto', 'workspace-write']);
-  assert.equal((await ask(claude, 'npm install')).decision, 'decline', 'autonomy ends with the ceiling');
+  assert.equal(await answerOrHold(ask(claude, 'npm install')), 'hold', 'autonomy ends with the ceiling');
 });

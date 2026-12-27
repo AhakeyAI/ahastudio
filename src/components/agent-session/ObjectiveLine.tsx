@@ -32,7 +32,7 @@ export function ObjectiveLine({ workstreamId, locked, onNotify }: { workstreamId
       {objective.status === 'paused' && <Button variant="outline" size="sm" disabled={busy || locked} onClick={() => void run('resume')}>继续推进</Button>}
       {objective.status === 'active' && <ObjectivePauseButton workstreamId={workstreamId} variant="ghost" disabled={busy || locked} onPause={(stopAgents) => void run('pause', stopAgents)} />}
       {reviewing && objective.status === 'proposed' && (
-        <ObjectiveReviewDialog view={view} objective={objective} onAct={act} onClose={() => setReviewing(false)} />
+        <ObjectiveReviewDialog workstreamId={workstreamId} view={view} objective={objective} onAct={act} onClose={() => setReviewing(false)} onNotify={onNotify} />
       )}
     </div>
   );

@@ -4,6 +4,8 @@ import {
   CEILING_DESCRIPTIONS,
   CEILING_LABELS,
   GIT_DELIVERY_CEILINGS,
+  PUSH_APPROVAL_OPTIONS,
+  PUSH_NEVER_ASKS_HINT,
   checkDeliveryDraft,
   deliverySettingsView,
   draftFromSnapshot,
@@ -104,7 +106,8 @@ export function GitDeliverySettings({
     setError(null);
     setDraft((current) => {
       const next = { ...current, ...patch };
-      if (next.goal && GIT_DELIVERY_CEILINGS.indexOf(next.goal) > GIT_DELIVERY_CEILINGS.indexOf(next.ceiling)) next.goal = null;
+      // Picking a ceiling means wanting it; a lower goal can still be chosen below.
+      if (patch.ceiling) next.goal = null;
       return next;
     });
   };
@@ -192,6 +195,21 @@ export function GitDeliverySettings({
           />
         </label>
       ))}
+      {['push-branch', 'deliver-target'].includes(draft.goal ?? draft.ceiling) && (
+        <label className="wrp-field">
+          <span>推送前询问</span>
+          <SelectBox
+            disabled={disabled}
+            value={draft.pushApproval}
+            onChange={(event) => edit({ pushApproval: event.target.value as GitDeliveryDraft['pushApproval'] })}
+          >
+            {PUSH_APPROVAL_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </SelectBox>
+        </label>
+      )}
+      {draft.pushApproval === 'never' && ['push-branch', 'deliver-target'].includes(draft.goal ?? draft.ceiling) && (
+        <p className="gds-notice is-warn"><TriangleAlert size={12} /><span>{PUSH_NEVER_ASKS_HINT}</span></p>
+      )}
       {check.errors.map((text) => (
         <p key={text} className="wrp-inline-error">{text}</p>
       ))}

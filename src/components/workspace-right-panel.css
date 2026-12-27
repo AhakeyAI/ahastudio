@@ -288,6 +288,7 @@
 .wrp-wt-actions .wrp-icon-btn { margin-left: auto; }
 .wrp-wt-form { display: flex; flex-direction: column; gap: 8px; margin: 0 8px 8px; padding: 10px; border: 1px solid var(--wrp-border-accent); border-radius: var(--radius-sm); background: var(--wrp-surface-tint); }
 .wrp-wt-form-head { display: flex; align-items: center; justify-content: space-between; }
+.wrp-wt-trust { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-meta); }
 .wrp-segmented { display: inline-flex; align-self: flex-start; padding: 2px; border-radius: 5px; background: var(--wrp-segmented-bg); }
 .wrp-segmented button { border: 0; background: transparent; padding: 3px 10px; border-radius: var(--radius-xs); color: var(--wrp-muted); cursor: pointer; }
 .wrp-segmented button.is-on { background: var(--wrp-surface); color: var(--wrp-ink); box-shadow: var(--shadow-xs); }

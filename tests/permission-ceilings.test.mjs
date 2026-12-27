@@ -1,6 +1,7 @@
 // Stage 4: sub-agent ceilings follow the coordinator's running permission across all five modes plus
 // read-only; worker approvals stay inside the worktree, person-only requests always reach the person,
 // and no sandboxed worker launch can escalate past its sandbox.
+import { answerOrHold } from './helpers/held-approval.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -159,32 +160,33 @@ test('Swarm members: accept-edits allows only confined edits, ask holds edits, p
   const swarm = await service.createSwarm({ title: 'c', objective: 'o', repoPath: repo, memberCeiling: ceiling('accept-edits') });
   const coordinator = { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null };
   const member = await service.addMember(coordinator, { name: 'api', cli: 'claude', brief: 'build' });
+  // A ceiling change during the first launch relaunches the member, which settles its waiting requests.
+  const deadline = Date.now() + 10_000;
+  while (opens.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  while (service.isMemberBusy(service.store.getMember(member.id)) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   const signal = new AbortController().signal;
   const edit = (path, extra = {}) => service.onRequest(member.id, { kind: 'approval', method: 'item/fileChange/requestApproval', toolInput: path, paths: [path], cwd: member.cwd, signal, ...extra });
   const run = (command, extra = {}) => service.onRequest(member.id, { kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal, ...extra });
 
   assert.equal((await edit(join(member.cwd, 'a.txt'))).decision, 'accept', 'confined edit at accept-edits');
   assert.equal((await edit(join(repo, 'a.txt'))).decision, 'decline', 'main checkout edit');
-  assert.equal((await run('npm install left-pad')).decision, 'decline', 'shell stays on the whitelist');
+  assert.equal(await answerOrHold(run('npm install left-pad')), 'hold', 'other shell commands wait for the person');
   assert.equal((await run('git status')).decision, 'accept', 'read-only inspection');
 
   service.setMemberCeiling(swarm.id, ceiling('ask'));
-  assert.equal((await edit(join(member.cwd, 'b.txt'))).decision, 'decline', 'ask holds edits for the person');
+  assert.equal(await answerOrHold(edit(join(member.cwd, 'b.txt'))), 'hold', 'ask holds edits for the person');
   assert.ok(service.store.getMember(member.id).grantRequests.some((r) => r.summary.includes('b.txt')), 'the coordinator is offered a one-time grant');
 
   service.setMemberCeiling(swarm.id, ceiling('full-access'));
   assert.equal((await run('npm install left-pad')).decision, 'accept', 'autonomous inside the worktree');
-  const personOnly = await run('npm test', { personOnly: true });
-  assert.equal(personOnly.decision, 'decline', 'person-only never auto-answered, even autonomous');
-  assert.match(personOnly.reason, /only the person/);
-  assert.equal((await edit(join(member.cwd, 'c.txt'), { personOnly: true })).decision, 'decline');
+  assert.equal(await answerOrHold(run('npm test', { personOnly: true })), 'hold', 'person-only never auto-answered, even autonomous');
+  assert.match(service.store.getMember(member.id).grantRequests.at(-1).reason, /only the person/);
+  assert.equal(await answerOrHold(edit(join(member.cwd, 'c.txt'), { personOnly: true })), 'hold');
 
   service.setMemberCeiling(swarm.id, ceiling('auto', true));
   assert.equal((await edit(join(member.cwd, 'd.txt'))).decision, 'decline', 'a read-only ceiling never auto-allows edits');
 
   // Every member launch is a sandboxed worker.
-  const deadline = Date.now() + 10_000;
-  while (opens.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(specs.length > 0 && specs.every((spec) => spec.executionScope === 'sandboxed-worker'));
   assert.ok(opens.length > 0);
   for (const open of opens) assert.equal(open.executionScope, 'sandboxed-worker', `${open.member} opens as a sandboxed worker`);
@@ -192,19 +194,21 @@ test('Swarm members: accept-edits allows only confined edits, ask holds edits, p
 
 test('Swarm hard sandbox and person-only decisions precede cached same-key grants', async (t) => {
   const repo = makeRepo(t);
-  const { service } = await makeService(t);
+  const { service, opens } = await makeService(t);
   const swarm = await service.createSwarm({ title: 'c', objective: 'o', repoPath: repo, memberCeiling: ceiling('ask') });
   const member = await service.addMember(
     { swarmId: swarm.id, role: 'coordinator', name: 'coordinator', memberId: null },
     { name: 'api', cli: 'claude', brief: 'build' },
   );
+  const deadline = Date.now() + 10_000;
+  while ((opens.length === 0 || service.isMemberBusy(service.store.getMember(member.id))) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   const signal = new AbortController().signal;
   const command = 'npm run person-only-check';
   const run = (extra = {}) => service.onRequest(member.id, {
     kind: 'approval', method: 'item/commandExecution/requestApproval', toolInput: command, command, cwd: member.cwd, signal, ...extra,
   });
 
-  assert.equal((await run()).decision, 'decline');
+  assert.equal(await answerOrHold(run()), 'hold');
   const pending = service.store.getMember(member.id).grantRequests.at(-1);
   assert.ok(pending?.key);
   service.store.runMutation(() => {
@@ -213,9 +217,7 @@ test('Swarm hard sandbox and person-only decisions precede cached same-key grant
   });
   service.setMemberCeiling(swarm.id, ceiling('full-access'));
 
-  const person = await run({ personOnly: true });
-  assert.equal(person.decision, 'decline');
-  assert.match(person.reason, /only the person/);
+  assert.equal(await answerOrHold(run({ personOnly: true })), 'hold');
   assert.deepEqual(service.store.getMember(member.id).grants, [pending.key], 'a cached grant is not this request\'s confirmation');
 
   const bypass = await run({ dangerouslyDisableSandbox: true });

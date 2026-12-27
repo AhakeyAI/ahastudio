@@ -11,6 +11,7 @@ export interface WorkstreamSessionLike {
   error?: string | null;
   policy: AgentSessionPolicy;
   network: boolean;
+  capabilities?: { network: boolean };
   /** The 5-choice state the conversation asked for, and what its driver really runs. */
   permission?: AgentPermissionState;
   effectivePermission?: EffectivePermissionState | null;
@@ -151,8 +152,11 @@ export class WorkstreamSessionSync {
   private syncCeiling(workstreamId: string, info: WorkstreamSessionLike): void {
     const ws = this.service.store.getWorkstream(workstreamId)!;
     // Sub-agents follow what the Orchestrator really runs; a pick that has not landed counts as ask.
-    const ceiling = snapshotRunningPermission(info);
     const current = ws.autonomy.memberCeiling;
+    // Only some CLIs have a network switch. The others always report `false`, which says nothing about
+    // the person's choice for the Workstream, so that choice stands.
+    const network = info.capabilities?.network === false ? current.network : info.network;
+    const ceiling = snapshotRunningPermission({ ...info, network });
     if (!sameCeiling(current, ceiling) || current.permission === undefined) {
       this.service.store.updateWorkstream(workstreamId, { autonomy: { memberCeiling: ceiling } });
       this.service.runner.enforceCeiling(workstreamId);

@@ -140,7 +140,7 @@ export function ObjectiveSection({ workstreamId, locked, onNotify }: { workstrea
               <>
                 {objective.status === 'draft' && <Button size="sm" disabled={busy || locked} onClick={() => void approve()}>同意并开始</Button>}
                 {objective.status === 'draft' && <Button variant="secondary" size="sm" disabled={busy || locked} onClick={() => setDialog('edit')}>修改</Button>}
-                {objective.status === 'proposed' && <Button size="sm" disabled={locked} onClick={() => setDialog('review')}>核对并确认</Button>}
+                {objective.status === 'proposed' && <Button size="sm" disabled={locked} onClick={() => setDialog('review')}>验收</Button>}
                 {objective.status === 'paused' && <Button size="sm" disabled={busy || locked} onClick={() => void run('resume')}>继续推进</Button>}
                 {objective.status === 'paused' && objective.pauseReason === 'budget' && <Button variant="secondary" size="sm" disabled={busy || locked} onClick={() => setDialog('edit')}>调整预算</Button>}
                 {objective.status === 'active' && <ObjectivePauseButton workstreamId={workstreamId} variant="secondary" disabled={busy || locked} onPause={(stopAgents) => void run('pause', stopAgents)} />}
@@ -160,7 +160,7 @@ export function ObjectiveSection({ workstreamId, locked, onNotify }: { workstrea
         />
       )}
       {dialog === 'review' && view && objective?.status === 'proposed' && !locked && (
-        <ObjectiveReviewDialog view={view} objective={objective} onAct={act} onClose={() => setDialog(null)} />
+        <ObjectiveReviewDialog workstreamId={workstreamId} view={view} objective={objective} onAct={act} onClose={() => setDialog(null)} onNotify={onNotify} />
       )}
     </section>
   );

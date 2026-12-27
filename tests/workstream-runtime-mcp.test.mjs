@@ -429,14 +429,16 @@ test('a writable task-agent is confined by agent-runtime/autonomy.ts: hard bound
   for (const command of ['git commit -am wip', 'git merge main', 'git push']) {
     const refusal = verdict({ toolName: 'bash', command, cwd: agent.cwd });
     assert.match(refusal.reason, /^"git (commit|merge|push)" is never run by agents/);
-    assert.match(refusal.reason, /the person reviews and merges them/);
+    assert.match(refusal.reason, /with the GitCommit tool when it is allowed/);
     assert.doesNotMatch(refusal.reason, /syncs and lands|done by the host/);
   }
   const preamble = buildTaskAgentPreamble(ws, agent, null, 'full-auto');
-  assert.match(preamble, /leave the changes uncommitted/);
   assert.match(preamble, /Never run git commit, reset, rebase, checkout, merge, push or stash/);
-  assert.match(preamble, /By default leave the changes uncommitted: the person reviews your diff in the right panel's Changes \/ Worktrees tabs/);
-  assert.match(preamble, /use the GitCommit tool/);
+  assert.match(preamble, /Commit each finished and checked piece of work with the GitCommit tool/);
+  assert.match(
+    buildTaskAgentPreamble({ ...ws, gitDeliveryConfig: null }, agent, null, 'full-auto'),
+    /Leave your changes uncommitted: the person reviews your diff in the right panel's Changes \/ Worktrees tabs/,
+  );
   assert.doesNotMatch(preamble, /host owns|host-owned|syncs and lands/i);
   assert.equal(verdict({ toolName: 'edit', paths: [join(agent.cwd, 'a.txt')], cwd: agent.cwd }).kind, 'accept');
   assert.equal(verdict({ toolName: 'bash', command: 'npm test', cwd: agent.cwd }).kind, 'hold');

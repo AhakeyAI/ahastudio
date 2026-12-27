@@ -44,3 +44,6 @@
 .ams-delete-actions { display: flex; gap: 6px; margin-top: 8px; }
 .ams-delete-kind { margin-right: auto; }
 .ams-form .ams-error, .ams-section > .ams-error { margin: 0; color: var(--status-danger-ink); font-size: var(--fs-meta); line-height: 1.5; overflow-wrap: anywhere; }
+.ws-trusted-commands { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.ws-trusted-commands li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ws-trusted-commands code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-meta); }

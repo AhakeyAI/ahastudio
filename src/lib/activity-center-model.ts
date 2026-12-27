@@ -9,6 +9,7 @@ import type {
   WorkerTimelineSnapshot,
   WorkerTimelineTurn,
   WorkstreamAgentView,
+  WorkstreamAttention,
   WorkstreamSnapshot,
 } from '../types';
 import { approvalCardModel } from './agent-permissions';
@@ -76,6 +77,8 @@ export type ActivityDetail =
   | { kind: 'auto-review'; sessionId: string; denial: NonNullable<AgentSessionInfo['autoReviewDenial']> }
   | { kind: 'question'; sessionId: string; requestId: string; questions: AgentSessionQuestion[]; more: number }
   | { kind: 'ask-user'; ask: AskUserQueueItem; readOnly: boolean; askedByHandle?: string | null }
+  /** A decision of the whole Workstream: its objective, a team blueprint, or a finished result to merge. */
+  | { kind: 'attention'; attention: WorkstreamAttention; workstreamId: string; readOnly: boolean }
   | { kind: 'terminal'; status: AgentPaneStatus }
   | { kind: 'outcome-unknown' }
   | { kind: 'queue-paused'; queued: number }
@@ -424,6 +427,22 @@ function workstreamItems(snapshot: WorkstreamSnapshot, inputs: ActivityInputs): 
   return items;
 }
 
+export const ATTENTION_LABELS: Record<WorkstreamAttention['kind'], string> = {
+  'objective-draft': '等你同意目标', 'objective-review': '等你验收', 'objective-paused': '目标已暂停', plan: '等你批准蓝图', deliver: '可以合入',
+};
+
+/** From the index summaries, so a Workstream need not be loaded for its decisions to show. */
+function attentionItems(inputs: ActivityInputs): ActivityItem[] {
+  return (inputs.index?.workstreams ?? []).flatMap((ws) => (ws.status === 'archived' ? [] : (inputs.index?.summaries[ws.id]?.attention ?? []).map((attention): ActivityItem => ({
+    id: `ws-attention:${ws.id}:${attention.kind}${attention.swarmId ? `:${attention.swarmId}` : ''}`,
+    group: 'needs', statusLabel: ATTENTION_LABELS[attention.kind], title: clip(attention.text, 60) || ws.title,
+    projectKey: `ws:${ws.id}`, projectLabel: ws.title, agentLabel: 'Orchestrator', cliId: null,
+    at: parseTime(attention.at, inputs.now), cwd: null, branch: null, workstreamId: ws.id, workstreamTitle: ws.title,
+    detail: { kind: 'attention', attention, workstreamId: ws.id, readOnly: inputs.index?.summaries[ws.id]?.readOnly ?? false },
+    target: { kind: 'orchestrator', workstreamId: ws.id }, signature: attention.id,
+  }))));
+}
+
 export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
   const items: ActivityItem[] = [];
   for (const session of inputs.sessions) {
@@ -440,6 +459,7 @@ export function buildActivityItems(inputs: ActivityInputs): ActivityBuild {
     loaded.add(snapshot.activeWorkstreamId);
     items.push(...workstreamItems(snapshot, inputs));
   }
+  items.push(...attentionItems(inputs));
   const gitIds = new Set<string>();
   for (const delivery of inputs.gitDelivery ?? []) {
     for (const item of gitDeliveryItems(delivery, inputs.now, inputs.projectOf)) {
@@ -641,8 +661,9 @@ export function gitDeliveryItems(input: GitDeliveryActivityInput, now: number, p
 // ---- Dismissal, filters, grouping ----
 
 export const dismissKey = (item: Pick<ActivityItem, 'id' | 'signature'>) => `${item.id}|${item.signature}`;
-/** Only settled rows can be cleared; a request waiting on the person never hides itself. */
-export const isDismissible = (item: Pick<ActivityItem, 'group'>) => item.group === 'error' || item.group === 'done';
+/** Only settled rows can be cleared, and a result the person does not want to merge now: nothing waits for that. */
+export const isDismissible = (item: Pick<ActivityItem, 'group'> & { detail?: ActivityDetail }) => item.group === 'error' || item.group === 'done'
+  || (item.detail?.kind === 'attention' && item.detail.attention.kind === 'deliver');
 
 export interface ActivityView {
   filter: ActivityFilter;

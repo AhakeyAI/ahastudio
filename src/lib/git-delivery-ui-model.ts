@@ -34,7 +34,13 @@ export const MANAGED_DELIVERY_LABEL = '受管交付上限（仅约束 Workstream
 export const LEGACY_HINT = '这个记录创建于受管交付之前，按「仅保留修改」处理；升级不会自动扩大权限，保存一次设置后才生效。';
 export const READ_ONLY_HINT = '记录来自更新版本的 AhaStudio 或无法读取，当前只读，设置已锁定。';
 export const ISOLATION_HINT =
-  '子 Agent 的受管提交 / 推送还要求当前系统上的驱动通过隔离实测。目前 Windows 上 Codex / Claude 的自主模式隔离尚待加固，未验证的写入者仍按「仅保留修改」运行，普通任务不受影响。';
+  '子 Agent 在自己分支上的本地提交直接执行；仓库有提交 Hook 时，第一次会请你信任。推送会离开本机，默认逐次询问，可以在下面的「推送前询问」里改。';
+export const PUSH_APPROVAL_OPTIONS: ReadonlyArray<{ value: GitDeliveryTargetConfig['pushApproval']; label: string }> = [
+  { value: 'always', label: '每次推送都询问' },
+  { value: 'sub-agents', label: '只询问子 Agent 的推送' },
+  { value: 'never', label: '不询问，直接推送到允许的远程' },
+];
+export const PUSH_NEVER_ASKS_HINT = '推送可能触发 CI，也很难完全撤回。子 Agent 仍然不能推送默认分支、受保护分支和目标分支，强制推送始终禁止。';
 
 export const ceilingRank = (ceiling: GitDeliveryCeiling) => GIT_DELIVERY_CEILINGS.indexOf(ceiling);
 export const isCeiling = (value: unknown): value is GitDeliveryCeiling =>
@@ -46,19 +52,20 @@ export function effectiveCeiling(snapshot: Pick<GitDeliverySnapshot, 'legacy' | 
   return isCeiling(snapshot.config.ceiling) ? snapshot.config.ceiling : 'keep-changes';
 }
 
-/** The task goal actually used: never above the ceiling, the ceiling itself when unset. */
+/** The task goal the host really uses: never above the ceiling, and local commits at most until one is saved. */
 export function effectiveGoal(snapshot: Pick<GitDeliverySnapshot, 'legacy' | 'config' | 'goal'> | null): GitDeliveryCeiling {
   const ceiling = effectiveCeiling(snapshot);
-  const goal = snapshot?.goal;
-  return goal && isCeiling(goal) && ceilingRank(goal) < ceilingRank(ceiling) ? goal : ceiling;
+  const goal = isCeiling(snapshot?.goal) ? snapshot.goal : 'local-commit';
+  return ceilingRank(goal) < ceilingRank(ceiling) ? goal : ceiling;
 }
 
 // ---- Settings form ----
 
 export interface GitDeliveryDraft {
   ceiling: GitDeliveryCeiling;
-  /** null: follow the ceiling. */
+  /** null: follow the ceiling (saved as that level). */
   goal: GitDeliveryCeiling | null;
+  pushApproval: GitDeliveryTargetConfig['pushApproval'];
   allowedRepos: string;
   allowedRemotes: string;
   allowedTargetBranches: string;
@@ -86,7 +93,8 @@ export const formatListInput = (list: readonly string[] | null | undefined) => (
 export function draftFromSnapshot(snapshot: GitDeliverySnapshot | null): GitDeliveryDraft {
   const config = snapshot && !snapshot.legacy ? snapshot.config : null;
   const ceiling = effectiveCeiling(snapshot);
-  const goal = snapshot?.goal && isCeiling(snapshot.goal) ? snapshot.goal : null;
+  const effective = effectiveGoal(snapshot);
+  const goal = effective === ceiling ? null : effective;
   return {
     ceiling,
     goal,
@@ -94,6 +102,7 @@ export function draftFromSnapshot(snapshot: GitDeliverySnapshot | null): GitDeli
     allowedRemotes: formatListInput(config?.allowedRemotes),
     allowedTargetBranches: formatListInput(config?.allowedTargetBranches),
     protectedBranches: formatListInput(config?.protectedBranches),
+    pushApproval: config?.pushApproval ?? 'sub-agents',
   };
 }
 
@@ -155,7 +164,7 @@ export function checkDeliveryDraft(draft: GitDeliveryDraft): GitDeliveryDraftChe
   return {
     errors,
     warnings,
-    update: errors.length ? null : { config: { ceiling: draft.ceiling, ...lists }, goal: draft.goal },
+    update: errors.length ? null : { config: { ceiling: draft.ceiling, ...lists, pushApproval: draft.pushApproval }, goal: wants },
   };
 }
 
@@ -352,16 +361,20 @@ export const settleOutcomeLabel = (outcome: string) => SETTLE_OUTCOME_LABELS[out
 export const shortOid = (oid: string | null | undefined) => (oid ? oid.slice(0, 7) : '—');
 export const shortRef = (ref: string) => ref.replace(/^refs\/heads\//, '');
 
-// ---- ASK approvals: sub-agent GitCommit / GitPush waiting only on unverified isolation ----
+// ---- ASK approvals: hooks the person has not trusted, or a push from an unverified CLI ----
 
 export const GIT_APPROVAL_DECISION_LABELS: Record<GitApprovalDecision, string> = {
   'allow-once': '允许本次',
   'allow-session': '本次会话信任',
   deny: '拒绝',
 };
-export const SESSION_TRUST_LABEL = '当前会话已信任受控 Git 提交/推送';
-export const SESSION_TRUST_HINT = '受控提交 / 推送不再逐次询问，但上限、目标、受保护分支等限制照常检查；接管、降低上限或重启后自动失效。';
-export const GIT_APPROVAL_HINT = '当前 CLI 的隔离能力未经验证，宿主不会自动放行。批准后宿主会在执行前重新核对 HEAD、文件内容和全部策略，有任何变化就拒绝执行。';
+/** What the middle button trusts depends on why the request stopped. */
+export const gitApprovalTrust = (view: Pick<GitDeliveryApprovalView, 'cause'>) => (view.cause === 'hooks'
+  ? { label: '信任此仓库的 Hook', hint: '以后在这个仓库提交和推送时直接运行这组 Hook，直到 Hook 配置或文件变化。Hook 调用的项目脚本可能被子 Agent 改过，这类变化不会再询问。' }
+  : { label: GIT_APPROVAL_DECISION_LABELS['allow-session'], hint: SESSION_TRUST_HINT });
+export const SESSION_TRUST_LABEL = '当前会话已信任受控 Git 推送';
+export const SESSION_TRUST_HINT = '受控推送不再逐次询问，但上限、目标、受保护分支等限制照常检查；接管、降低上限或重启后自动失效。';
+export const GIT_APPROVAL_HINT = '批准后宿主会在执行前重新核对 HEAD、文件内容、Hook 和全部策略，有任何变化就拒绝执行。';
 
 export function gitApprovalTitle(view: Pick<GitDeliveryApprovalView, 'tool' | 'branch' | 'paths' | 'remote' | 'targetRef'>): string {
   return view.tool === 'GitCommit'
@@ -387,6 +400,7 @@ export function gitApprovalFacts(view: GitDeliveryApprovalView): GitApprovalFact
     facts.push({ label: '远端', value: view.remoteUrl ? `${view.remote ?? '?'}（${view.remoteUrl}）` : view.remote ?? '?', mono: true });
     if (view.targetRef) facts.push({ label: '目标', value: shortRef(view.targetRef), mono: true, title: view.targetRef });
   }
+  if (view.hooks.length) facts.push({ label: 'Hook', value: view.hooks.join('、'), mono: true });
   facts.push({ label: '指纹', value: view.payloadHash.slice(0, 12), mono: true, title: view.payloadHash });
   return facts;
 }
@@ -397,7 +411,7 @@ export function gitApprovalOutcomeText(outcome: GitApprovalOutcome): string {
   const result = outcome.result;
   if (result && result.ok === true) {
     const oid = typeof result.commitOid === 'string' ? result.commitOid : typeof result.sourceOid === 'string' ? result.sourceOid : '';
-    return `已执行${oid ? ` ${oid.slice(0, 7)}` : ''}${outcome.decision === 'allow-session' ? '，并信任本次会话' : ''}`;
+    return `已执行${oid ? ` ${oid.slice(0, 7)}` : ''}${outcome.decision === 'allow-session' ? '，并记住了信任' : ''}`;
   }
   const code = result && typeof result.code === 'string' ? result.code : 'failed';
   const error = result && typeof result.error === 'string' ? result.error : '执行前核对失败';

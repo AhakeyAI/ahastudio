@@ -4,7 +4,9 @@ import { gitCapabilities } from '../git/git-exec.js';
 import { gitError, observeGitWrites } from '../git/git-lock.js';
 import { deleteMergedBranch } from '../git/git-merge-proof.js';
 import { remoteTargets, syncRemote } from '../git/git-remotes.js';
+import { repoIdentityOf } from '../git/git-compare.js';
 import { setupCommand, worktreeSetup } from '../git/worktree-setup.js';
+import { hookTrustScope, personTrust } from '../shared/person-trust.js';
 import { z } from 'zod';
 import {
   addGitWorktree,
@@ -257,16 +259,22 @@ export function registerGitIpc(ctx: IpcContext): void {
 
   handleSecure('git:worktree-setup', {
     stateWrite: true,
-    schema: gitCwdSchema.extend({ command: setupCommand.optional() }).strict(),
+    schema: gitCwdSchema.extend({ command: setupCommand.optional(), revoke: z.enum(['setup', 'hooks']).optional() }).strict(),
     authorize,
     authorizeError,
-    handler: async ({ cwd, command }) => {
+    handler: async ({ cwd, command, revoke }) => {
       const repo = await inspectGitRepo(cwd);
       if (!repo.ok) return repo;
       if (!repo.commonDir || !worktreeSetup) return { ok: false, error: '无法配置工作树初始化' };
       try {
         if (command !== undefined) await worktreeSetup.save(repo.commonDir, command);
-        return { ok: true, command: await worktreeSetup.command(repo.commonDir) };
+        const hooks = hookTrustScope(await repoIdentityOf(repo.commonDir));
+        if (revoke === 'setup') await worktreeSetup.revoke(repo.commonDir);
+        if (revoke === 'hooks') await personTrust.clear(hooks);
+        return {
+          ok: true, command: await worktreeSetup.command(repo.commonDir),
+          setupTrusted: await worktreeSetup.standing(repo.commonDir), hooksTrusted: personTrust.list(hooks).length > 0,
+        };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : '初始化设置失败' };
       }

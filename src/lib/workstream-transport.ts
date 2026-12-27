@@ -1,14 +1,17 @@
 import type {
   AgentModelRole,
   AgentModelSetting,
-  AgentPermissionState,
   AgentTurnAttachment,
   AskUserQueueItem,
   CliSkillStatus,
+  NewWorkstreamInput,
   OrchestratorRolloverMode,
   SharedDocComment,
   SharedSpaceDocument,
   SwarmMode,
+  TrustedCommand,
+  WorkstreamDelivery,
+  WorkstreamDeliveryReview,
   WorkerTimelinePatch,
   WorkerTimelineSnapshot,
   Workstream,
@@ -48,7 +51,7 @@ export interface WorkstreamTransport {
 
   // Workstreams and repositories
   setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
-  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState; template?: { id: string; version: number } }): Promise<TransportResult<{ workstream: Workstream }>>;
+  createWorkstream(input: NewWorkstreamInput): Promise<TransportResult<{ workstream: Workstream }>>;
   skillStatus(input: { skill: string; cliIds: string[] }): Promise<TransportResult<{ status: Record<string, CliSkillStatus> }>>;
   renameWorkstream(input: { workstreamId: string; title: string }): Promise<TransportResult<{ workstream: Workstream }>>;
   /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
@@ -69,7 +72,16 @@ export interface WorkstreamTransport {
   renameAgent(input: { workstreamId: string; agentId: string; title: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   handoffAgent(input: WorkstreamHandoffInput): Promise<TransportResult<WorkstreamHandoffResult>>;
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
-  respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string }): Promise<TransportResult<{ resolved: boolean }>>;
+  respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }): Promise<TransportResult<{ resolved: boolean }>>;
+  /** The person's review of the integration result, merging it into the target, and taking that back. */
+  deliveryReview(input: { workstreamId: string }): Promise<TransportResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }>>;
+  deliver(input: { workstreamId: string; headOid: string; targetOid: string }): Promise<TransportResult<{ delivery: WorkstreamDelivery }>>;
+  undoDelivery(input: { workstreamId: string; deliveryId: string }): Promise<TransportResult<{ delivery: WorkstreamDelivery }>>;
+  requestTargetUpdate(input: { workstreamId: string }): Promise<TransportResult<object>>;
+  /** Commands the person allowed for the whole Workstream, and taking one back. */
+  setNetwork(input: { workstreamId: string; network: boolean }): Promise<TransportResult<object>>;
+  trustedCommands(input: { workstreamId: string }): Promise<TransportResult<{ commands: TrustedCommand[] }>>;
+  forgetTrustedCommand(input: { workstreamId: string; id: string }): Promise<TransportResult<{ commands: TrustedCommand[] }>>;
   acknowledgeUnknownOutcome(input: { workstreamId: string; agentId: string }): Promise<TransportResult<{ agent: WorkstreamAgentView }>>;
   /** Compacts the Orchestrator's context or rolls it over onto a fresh thread (W3a). */
   rolloverOrchestrator(input: { workstreamId: string; mode: OrchestratorRolloverMode }): Promise<TransportResult<{ mode: OrchestratorRolloverMode; accepted: true }>>;
@@ -148,6 +160,13 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   handoffAgent: via('handoffAgent'),
   answerAskUser: via('answerAskUser'),
   respondAgentPermission: via('respondAgentPermission'),
+  deliveryReview: via('deliveryReview'),
+  deliver: via('deliver'),
+  undoDelivery: via('undoDelivery'),
+  requestTargetUpdate: via('requestTargetUpdate'),
+  setNetwork: via('setNetwork'),
+  trustedCommands: via('trustedCommands'),
+  forgetTrustedCommand: via('forgetTrustedCommand'),
   acknowledgeUnknownOutcome: via('acknowledgeUnknownOutcome'),
   rolloverOrchestrator: via('rolloverOrchestrator'),
   agentModels: via('agentModels'),

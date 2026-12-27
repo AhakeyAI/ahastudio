@@ -1,6 +1,6 @@
 // Ported from stablyai/orca (9632b2a32d1) src/renderer/src/components/bots/BotTidyUpReview.tsx — MIT.
 // See THIRD_PARTY_NOTICES.md. The last tidy-up: what it learned as expandable rows, what else it
-// tidied, and a quiet, confirmed "撤回本次整理".
+// tidied, and a quiet "撤回本次整理".
 import { useRef, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { MemoryTidyUpView } from '../../types';
@@ -23,7 +23,6 @@ function ReviewRow({ text, expanded, muted = false, onToggle }: { text: string; 
 function Body({ run, doneRef, onClose, onUndo }: { run: Run; doneRef: React.RefObject<HTMLButtonElement>; onClose: () => void; onUndo: () => void }) {
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
   const [tidiedOpen, setTidiedOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const learned = run.learned;
   const tidiedCount = tidyUpChangeCount(run) - learned.length;
@@ -61,22 +60,14 @@ function Body({ run, doneRef, onClose, onUndo }: { run: Run; doneRef: React.RefO
       )}
       {collapsed && <button type="button" className="mtr-more" onClick={() => setShowAll(true)}>显示全部（{rowCount}）</button>}
       {run.skipped && run.skipped.length > 0 && !collapsed && <p className="mtr-note">跳过了 {run.skipped.length} 个不适用的操作。</p>}
-      {confirming && canUndo ? (
-        <DialogFooter className="mtr-footer">
-          <span className="mtr-note">MEMORY.md 会回到整理前的样子。</span>
-          <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>取消</Button>
-          <Button size="sm" onClick={() => { setConfirming(false); onUndo(); }}>撤回</Button>
-        </DialogFooter>
-      ) : (
-        <DialogFooter className="mtr-footer">
-          {canUndo && (
-            <Button variant="ghost" size="sm" title="把 MEMORY.md 恢复到这次整理之前；主题文件和归档里的副本保留。" onClick={() => setConfirming(true)}>
-              撤回本次整理
-            </Button>
-          )}
-          <Button ref={doneRef} size="sm" onClick={onClose}>完成</Button>
-        </DialogFooter>
-      )}
+      <DialogFooter className="mtr-footer">
+        {canUndo && (
+          <Button variant="ghost" size="sm" title="把 MEMORY.md 恢复到这次整理之前；主题文件和归档里的副本保留。" onClick={onUndo}>
+            撤回本次整理
+          </Button>
+        )}
+        <Button ref={doneRef} size="sm" onClick={onClose}>完成</Button>
+      </DialogFooter>
     </>
   );
 }

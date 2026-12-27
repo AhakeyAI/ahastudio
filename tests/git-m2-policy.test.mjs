@@ -51,7 +51,7 @@ test('intersection matrix: person ceiling x task goal x role x isolation x netwo
             if (role === 'task-agent' || role === 'swarm-member') {
               assert.notEqual(access.effective, 'deliver-target');
               assert.equal(access.can.finalizeTarget || access.can.pushTarget || access.can.integrate || access.can.preview, false);
-              if (!isolation) assert.equal(access.effective, 'keep-changes');
+              if (!isolation) assert.equal(access.can.pushBranch, false, 'an unverified CLI pushes only with a person');
             }
             if (parent === READ_ONLY || parent === null) assert.equal(access.effective, 'keep-changes');
             if (parent !== AUTO_NET) assert.equal(access.can.pushBranch || access.can.pushTarget, false);
@@ -83,7 +83,11 @@ test('sub-agents inheriting deliver-target cap at push-branch; coordinator capab
   assert.equal(member.effective, 'push-branch');
   assert.deepEqual(member.can, { commit: true, pushBranch: true, preview: false, integrate: false, finalizeTarget: false, pushTarget: false, cleanup: false });
   const partial = evaluate({ config: config('push-branch'), requests: person('push-branch'), parentCeiling: AUTO_NET, role: 'task-agent', isolation: { isolatedIndex: true } });
-  assert.equal(partial.effective, 'keep-changes');
+  assert.equal(partial.effective, 'local-commit');
+  const free = evaluate({ config: config('push-branch', { pushApproval: 'never' }), requests: person('push-branch'), parentCeiling: AUTO_NET, role: 'task-agent' });
+  assert.equal(free.can.pushBranch, true, 'the person said pushes need no question');
+  assert.equal(evaluate({ config: config('local-commit', { pushApproval: 'never' }), requests: person('push-branch'), parentCeiling: AUTO_NET, role: 'task-agent' }).effective, 'local-commit', 'never above the ceiling');
+  assert.equal(readGitDeliveryConfig({ ceiling: 'push-branch', pushApproval: 'yes' }).pushApproval, 'sub-agents');
   const coord = evaluate({ config: config('deliver-target'), requests: person('deliver-target'), parentCeiling: AUTO_NET, role: 'coordinator' });
   assert.deepEqual(coord.can, { commit: true, pushBranch: true, preview: true, integrate: true, finalizeTarget: true, pushTarget: true, cleanup: true });
   const offline = evaluate({ config: config('deliver-target'), requests: person('deliver-target'), parentCeiling: AUTO_OFFLINE, role: 'coordinator' });

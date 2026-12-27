@@ -118,7 +118,7 @@ export function draftFromObjective(view: WorkstreamObjectiveView): ObjectiveDraf
   return {
     goal: view.goal, criteria: view.objective?.criteria.join('\n') ?? '',
     maxFollowUps: String(limits.maxFollowUps), maxHours: text(limits.maxHours), maxAgentTurns: text(limits.maxAgentTurns),
-    resumeOnRestart: view.objective?.resumeOnRestart ?? false,
+    resumeOnRestart: view.objective?.resumeOnRestart ?? view.resumeByDefault ?? false,
   };
 }
 
