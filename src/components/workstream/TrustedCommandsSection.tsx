@@ -29,7 +29,7 @@ export function TrustedCommandsSection({ workstreamId, locked }: { workstreamId:
   return (
     <section className="ams-section" aria-label="不再询问的命令">
       <div className="ams-section-head"><h3>不再询问的命令</h3></div>
-      <p>这个 Workstream 里的 Agent 运行完全相同的命令时直接放行。工作树边界和 Git 限制照常检查。</p>
+      <p>这个 Workstream 里的 Agent 运行完全相同的命令时直接放行。工作树边界、Git 限制和联网开关照常检查。</p>
       {error && <p className="ams-error" role="alert">{error}</p>}
       <ul className="ws-trusted-commands">
         {commands.map((command) => (

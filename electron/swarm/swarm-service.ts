@@ -1962,7 +1962,7 @@ export class SwarmService {
     return `commands:${this.git.scopeKey(swarmIdValue)}`;
   }
 
-  /** The person allows this exact command for the whole Workstream; the same requests of other members go on too. */
+  /** The person allows this exact command for the whole Workstream. */
   async trustHeldCommand(memberId: string, requestId: string): Promise<void> {
     const member = this.store.getMember(memberId);
     const request = member?.grantRequests?.find((r) => r.id === requestId);
@@ -1970,10 +1970,13 @@ export class SwarmService {
     if (!member || !request?.rememberable || held?.memberId !== memberId || !held.command) {
       throw new OrchestrationError('operation_rejected', '这个请求不能记住，只能放行一次。');
     }
-    const scope = this.commandScope(member.swarmId);
-    await trustCommand(scope, held.command, request.summary);
+    await trustCommand(this.commandScope(member.swarmId), held.command, request.summary);
+  }
+
+  /** Lets waiting requests go on whose command is trusted in `scope` by now, except the one being answered. */
+  releaseTrusted(scope: string, exceptId: string): void {
     for (const [id, other] of [...this.held]) {
-      if (id === requestId || !isCommandTrusted(scope, other.command)) continue;
+      if (id === exceptId || !isCommandTrusted(scope, other.command)) continue;
       const owner = this.store.getMember(other.memberId);
       if (owner && this.commandScope(owner.swarmId) === scope && owner.grantRequests?.find((r) => r.id === id)?.rememberable) other.settle({ decision: 'accept' });
     }
@@ -1987,7 +1990,8 @@ export class SwarmService {
   private holdForPerson(session: SwarmSession, member: SwarmMember, request: AgentRuntimeRequest, reason: string): Promise<AgentRuntimeResponse> {
     const facts = permissionFactsFromRuntime(approvalToolName(request.method), request);
     return new Promise((resolve) => {
-      const id = this.recordGrantRequest(session, member, facts, request.toolInput, grantKey(facts, request.toolInput) ?? '', reason, request.personOnly !== true);
+      const id = this.recordGrantRequest(session, member, facts, request.toolInput, grantKey(facts, request.toolInput) ?? '', reason,
+        request.personOnly !== true && !networkBoundaryProblem(facts, session.memberCeiling?.network === true));
       const settle = (response: AgentRuntimeResponse) => {
         if (!this.held.delete(id)) return;
         request.signal.removeEventListener('abort', onAbort);
@@ -2200,7 +2204,9 @@ export class SwarmService {
       if (this.deps.onMemberRequest || (session && member.roleKind === 'member' && tier !== 'read-only')) return { hold: PERSON_ONLY_REASON };
       return { decision: 'decline', reason: 'Not answered for Swarm members: only the person can answer this request, and nobody is attending this member. Do it another way, or ask @coordinator on the board.' };
     }
-    if (session && tier !== 'read-only' && isCommandTrusted(this.commandScope(session.id), facts.command)) return { decision: 'accept' };
+    // The network switch wins over a remembered command: with it off the person is asked again.
+    if (session && tier !== 'read-only' && isCommandTrusted(this.commandScope(session.id), facts.command)
+      && !networkBoundaryProblem(facts, session.memberCeiling?.network === true)) return { decision: 'accept' };
     const key = grantKey(facts, request.toolInput);
     if (key && tier !== 'read-only' && member.grants?.includes(key)) {
       this.store.runMutation(() => { member.grants = (member.grants ?? []).filter((g) => g !== key); });

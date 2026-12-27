@@ -480,6 +480,7 @@ test('IPC: a remembered command is listed, taken back and forgotten with its Wor
   const scope = workstreamCommandScope(other.id);
   await trustCommand(scope, 'npm ci', 'bash: npm ci');
   await trustCommand(scope, 'npm test', 'bash: npm test');
+  await Promise.all([trustCommand(scope, 'npm test', 'shell: npm test'), trustCommand(scope, 'npm test', 'bash: npm test')]);
   const listed = await invoke('trusted-commands', { workstreamId: other.id });
   assert.deepEqual(listed.commands.map((c) => c.summary), ['bash: npm ci', 'bash: npm test']);
   const left = await invoke('forget-trusted-command', { workstreamId: other.id, id: listed.commands[0].id });
@@ -487,6 +488,11 @@ test('IPC: a remembered command is listed, taken back and forgotten with its Wor
   assert.equal(isCommandTrusted(scope, 'npm ci'), false);
   assert.equal((await invoke('forget-trusted-command', { workstreamId: other.id, id: 'x' })).ok, false);
   assert.equal((await invoke('trusted-commands', { workstreamId: other.id }, 99)).ok, false);
+  // Pure reads still answer once a failed write has fenced the store.
+  const flush = store.flushDurable;
+  store.flushDurable = async () => { throw new Error('disk full'); };
+  for (const channel of ['trusted-commands', 'delivery-review']) assert.equal((await invoke(channel, { workstreamId: other.id })).ok, true, channel);
+  store.flushDurable = flush;
   assert.equal((await invoke('delete', { workstreamId: other.id })).ok, true);
   assert.equal(isCommandTrusted(scope, 'npm test'), false);
 });

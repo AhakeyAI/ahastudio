@@ -1839,7 +1839,9 @@ export class WorkstreamAgentRunner {
     // Only the person answers this exact request (held under its own id); no tier and no earlier
     // same-key grant stands in for that answer.
     if (personOnly) return { kind: 'hold', reason: PERSON_ONLY_REASON, key: null };
-    if (isCommandTrusted(workstreamCommandScope(workstream.id), facts.command)) return { kind: 'accept' };
+    // The network switch wins over a remembered command: with it off the person is asked again.
+    if (isCommandTrusted(workstreamCommandScope(workstream.id), facts.command)
+      && !networkBoundaryProblem(facts, workstream.autonomy.memberCeiling.network === true)) return { kind: 'accept' };
     const grants = this.grants.get(agent.id);
     if (key && grants?.has(key)) {
       grants.delete(key);
@@ -1875,7 +1877,8 @@ export class WorkstreamAgentRunner {
     const record: PendingPermissionRequest = {
       id: `perm_${randomBytes(4).toString('hex')}`, workstreamId, agentId, handle: agent.handle, toolName: facts.toolName,
       key: verdict.key, summary: tail(summary ? `${facts.toolName}: ${summary}` : facts.toolName, 300), reason: tail(verdict.reason, 300), at: this.iso(),
-      rememberable: Boolean(facts.command?.trim()) && request.personOnly !== true && !this.effectiveReadOnly(workstreamId, agentId),
+      rememberable: Boolean(facts.command?.trim()) && request.personOnly !== true && !this.effectiveReadOnly(workstreamId, agentId)
+        && !networkBoundaryProblem(facts, workstream.autonomy.memberCeiling.network === true),
     };
     return new Promise<AgentRuntimeResponse>((resolve) => {
       const onAbort = () => this.settleHeld(record.id, 'decline', 'aborted', 'the turn ended before a decision', false);
@@ -1957,14 +1960,18 @@ export class WorkstreamAgentRunner {
     return true;
   }
 
-  /** Allows this exact command for every agent of the Workstream from now on, including requests already waiting. */
+  /** Allows this exact command for every agent of the Workstream from now on. */
   async trustHeldCommand(requestId: string): Promise<void> {
     const held = this.held.get(requestId);
     if (!held?.record.rememberable) throw new WorkstreamError('operation_rejected', '这个请求不能记住，只能放行一次。');
     const { workstreamId, summary } = held.record;
     await trustCommand(workstreamCommandScope(workstreamId), held.facts.command!, summary);
+  }
+
+  /** Lets waiting requests go on whose command is trusted by now, except the one being answered. */
+  releaseTrusted(workstreamId: string, exceptId: string): void {
     for (const other of [...this.held.values()]) {
-      if (other.record.id === requestId || other.record.workstreamId !== workstreamId || !other.record.rememberable) continue;
+      if (other.record.id === exceptId || other.record.workstreamId !== workstreamId || !other.record.rememberable) continue;
       if (isCommandTrusted(workstreamCommandScope(workstreamId), other.facts.command)) this.settle(other.record.id, 'accept', 'trusted');
     }
   }

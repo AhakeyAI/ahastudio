@@ -34,6 +34,7 @@ export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
   'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective', 'skill-status',
+  'delivery-review', 'trusted-commands',
 ]);
 
 export interface WorkstreamIpcHost {

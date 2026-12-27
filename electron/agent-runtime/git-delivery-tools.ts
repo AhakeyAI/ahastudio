@@ -1306,7 +1306,8 @@ export class GitDeliveryEngine {
             cause, hooks: untrusted?.names ?? [], reason,
           },
           execute: () => this.run('GitPush', args, { approved }),
-          ...rememberHooks(untrusted, evaluated.repoIdentity),
+          // The push question offers session trust only; lasting hook trust needs its own question.
+          ...(cause === 'hooks' ? rememberHooks(untrusted, evaluated.repoIdentity) : {}),
         });
         return { ...this.approvalRequired(req.approvalId, req.deduped, 'GitPush', reason), effective: evaluated.access.effective };
       }

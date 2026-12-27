@@ -2,8 +2,8 @@
 // app, what may and may not be in the way, taking it back, and the Workstream decisions listed for the person.
 // Real Git and the real Workstream service throughout.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import { WorkstreamDeliveries } from '../dist-electron/workstream/workstream-deliveries.js';
@@ -19,10 +19,11 @@ async function ready(t) {
   const root = tmpDir(t);
   const repo = makeRepo(root, { 'README.md': '# app\n', 'notes.md': 'notes\n', '.gitignore': '.env\n' });
   const rows = new Map();
+  const terminals = new Set();
   const objectives = new WorkstreamObjectives({
     readObjectives: async () => [], saveObjective: async ({ workstreamId, objective }) => { rows.set(workstreamId, objective); },
   });
-  const rt = await makeRuntime(t, { root, repo, behaviors: {}, extra: { objectives } });
+  const rt = await makeRuntime(t, { root, repo, behaviors: {}, extra: { objectives, terminalsAt: (path) => [...terminals].some((dir) => resolve(dir) === resolve(path)) } });
   const { service, store, ws } = rt;
   await service.updateGitDelivery(ws.id, PRESET);
   const worktree = join(root, 'wt-dev');
@@ -45,7 +46,7 @@ async function ready(t) {
     const { review } = await service.git.deliveryReview(ws.id);
     return service.git.deliverToTarget(ws.id, { headOid: review.headOid, targetOid: review.targetOid });
   };
-  return { ...rt, repo, dev, tool, head, deliver, orchestrator, attention: () => service.attention(ws.id).map((one) => one.kind) };
+  return { ...rt, terminals, repo, dev, tool, head, deliver, orchestrator, attention: () => service.attention(ws.id).map((one) => one.kind) };
 }
 
 test('the person merges exactly what they reviewed, keeps their own changes, and takes it back', { timeout: 300_000 }, async (t) => {
@@ -87,7 +88,7 @@ test('the person merges exactly what they reviewed, keeps their own changes, and
 });
 
 test('overlapping local changes, later commits and a pushed target refuse without touching anything', { timeout: 300_000 }, async (t) => {
-  const { service, ws, repo, head, deliver } = await ready(t);
+  const { service, ws, repo, head, deliver, terminals } = await ready(t);
   const before = head();
   writeFileSync(join(repo, 'feature.txt'), 'my own version\n');
   await assert.rejects(deliver(), (error) => reason('target_dirty')(error) && /feature\.txt/.test(error.message));
@@ -100,6 +101,29 @@ test('overlapping local changes, later commits and a pushed target refuse withou
   await assert.rejects(service.git.undoDelivery(ws.id, delivery.id), reason('target_dirty'));
   assert.equal(readFileSync(join(repo, 'feature.txt'), 'utf8'), 'edited after the merge\n');
   git(repo, 'checkout', '--', 'feature.txt');
+  // `reset --keep` would drop what is staged, so the person's staged work refuses and stays exactly as it is.
+  writeFileSync(join(repo, 'notes.md'), 'staged\n');
+  writeFileSync(join(repo, 'new.txt'), 'new\n');
+  git(repo, 'add', 'notes.md', 'new.txt');
+  writeFileSync(join(repo, 'notes.md'), 'staged and edited\n');
+  const status = git(repo, 'status', '--porcelain');
+  await assert.rejects(service.git.undoDelivery(ws.id, delivery.id), (error) => reason('target_dirty')(error) && /已暂存.*new\.txt/.test(error.message));
+  assert.equal(git(repo, 'status', '--porcelain'), status);
+  assert.equal(head(), delivery.afterOid);
+  git(repo, 'rm', '-q', '--cached', 'new.txt');
+  git(repo, 'clean', '-fq', 'new.txt');
+  git(repo, 'checkout', 'HEAD', '--', 'notes.md');
+  // A real Git failure is reported as one, not as overlapping changes.
+  const refLock = join(repo, '.git', 'refs', 'heads', 'main.lock');
+  writeFileSync(refLock, '');
+  await assert.rejects(service.git.undoDelivery(ws.id, delivery.id), (error) => reason('git_failed')(error) && /main\.lock/.test(error.message));
+  rmSync(refLock);
+  git(repo, 'reset', '-q', '--hard', 'HEAD');
+  // An open terminal in the checkout is in the way, as for the merge.
+  terminals.add(repo);
+  await assert.rejects(service.git.undoDelivery(ws.id, delivery.id), reason('target_busy'));
+  terminals.clear();
+  assert.equal(head(), delivery.afterOid);
   git(repo, 'update-ref', 'refs/remotes/origin/main', delivery.afterOid);
   await assert.rejects(service.git.undoDelivery(ws.id, delivery.id), reason('already_pushed'));
   git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');

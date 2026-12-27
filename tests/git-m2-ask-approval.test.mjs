@@ -319,6 +319,33 @@ test('TOCTOU: an edited file or an advanced HEAD refuses the approved commit; a 
   assert.match(h.notices.at(-1), /已推送/);
 });
 
+test('session trust given on a push never stores the trust of its hooks; those get their own question', { timeout: 300_000 }, async (t) => {
+  const fx = fixture(t);
+  const h = host(fx);
+  const A = await agentFor(fx, 'a');
+  h.state.actors.a = A;
+  installHook(fx.repo, HOOK, 'pre-push');
+  write(A.worktreePath, 'a.txt', 'a\n');
+  plainCommit(A.worktreePath, 'a.txt');
+  const push = () => h.call('a', 'GitPush', { sourceOid: fx.head(A.worktreePath), remote: 'origin', targetRef: 'aha/a' });
+  const asked = await push();
+  const view = h.center.list(SCOPE)[0];
+  assert.deepEqual([view.cause, view.hooks], ['push', ['pre-push']]);
+  assert.equal((await h.center.respond(SCOPE, asked.approvalId, 'allow-session')).result.ok, true);
+  assert.equal(h.center.isTrusted(SCOPE), true);
+  assert.deepEqual(await hookTrusts(fx.repo), [], 'the button only promised this session');
+
+  write(A.worktreePath, 'b.txt', 'b\n');
+  plainCommit(A.worktreePath, 'b.txt');
+  const hooks = await push();
+  assert.equal(h.center.list(SCOPE)[0].cause, 'hooks');
+  assert.equal((await h.center.respond(SCOPE, hooks.approvalId, 'allow-session')).result.ok, true);
+  assert.equal((await hookTrusts(fx.repo)).length, 1);
+  write(A.worktreePath, 'c.txt', 'c\n');
+  plainCommit(A.worktreePath, 'c.txt');
+  assert.equal((await push()).ok, true, 'both answered: no further question');
+});
+
 test('allow-session skips push prompts but keeps every guard; revoke and deny; ceiling prune', { timeout: 300_000 }, async (t) => {
   const fx = fixture(t);
   const h = host(fx);

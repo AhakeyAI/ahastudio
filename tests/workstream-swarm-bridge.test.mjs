@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { SwarmHttpServer } from '../dist-electron/swarm/swarm-http.js';
 import { SwarmService } from '../dist-electron/swarm/swarm-service.js';
 import { RuntimeSwarms } from '../dist-electron/workstream/runtime-swarms.js';
-import { forgetCommand, trustedCommands, workstreamCommandScope } from '../dist-electron/shared/person-trust.js';
+import { forgetCommand, trustCommand, trustedCommands, workstreamCommandScope } from '../dist-electron/shared/person-trust.js';
 import { delay, git, makeRepo, makeRuntime, McpToolError, startMcp, tmpDir, waitFor } from './helpers/workstream-harness.mjs';
 
 const SWARM_MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist-electron', 'agent-runtime', 'agent-mcp-server.cjs');
@@ -106,10 +106,10 @@ class SwarmMemberDriver {
 
 const CALC = { 'calc.js': 'exports.add = (a, b) => a - b;\n', 'check.js': "if (require('./calc').add(2, 3) !== 5) process.exit(1);\nconsole.log('ok');\n" };
 
-async function makeBridged(t, { autonomy, behaviors = {} } = {}) {
+async function makeBridged(t, { autonomy, behaviors = {}, agentBehaviors = {} } = {}) {
   const root = tmpDir(t, 'aha-ws-bridge-');
   const repo = makeRepo(root, CALC);
-  const rt = await makeRuntime(t, { root, repo, autonomy });
+  const rt = await makeRuntime(t, { root, repo, autonomy, behaviors: agentBehaviors });
   // P2: the nested Swarm lives in the Workstream's own records (members are its agents).
   const swarmStore = new RuntimeSwarms({
     store: rt.store,
@@ -492,7 +492,11 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   let finishTurn;
   const turn = new Promise((resolve) => { finishTurn = resolve; });
   t.after(() => finishTurn());
-  const rt = await makeBridged(t, { behaviors: { backend: async () => { await turn; return 'done'; } } });
+  let holderAnswer = null;
+  const rt = await makeBridged(t, {
+    behaviors: { backend: async () => { await turn; return 'done'; } },
+    agentBehaviors: { holder: async ({ request, cwd }) => { holderAnswer = await request({ command: 'npm install left-pad', cwd }); return 'ok'; } },
+  });
   const { service, store, ws, swarm, orch } = rt;
   const { buildWorkstreamSnapshot, summarizeWorkstream } = await import('../dist-electron/workstream/workstream-view.js');
 
@@ -522,6 +526,7 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   assert.ok((view.pendingPermissions ?? []).some((p) => p.id === request.id), 'the grant request shows as a pending permission');
   assert.ok(!('key' in (view.pendingPermissions ?? []).find((p) => p.id === request.id) ?? {}), 'the key never reaches the view');
   assert.ok(summarizeWorkstream(service, ws.id).waitingOnYou >= 1, 'waitingOnYou counts it');
+  assert.equal(service.objectiveWaitingOn(ws.id), 'person', 'an objective waits for the person, not for a working agent');
 
   const result = service.respondSwarmGrantRequest(ws.id, agent.id, request.id, true);
   assert.ok('granted' in result);
@@ -533,7 +538,11 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   assert.equal(await answerOrHold(twins[0]), 'hold');
   const again = swarm.store.getMember(member.id).grantRequests[0];
   assert.equal(again.rememberable, true);
+  await service.spawnAgent(service.personCaller(ws.id), { handle: 'holder', cli: 'codex', brief: 'install' });
+  await waitFor(() => service.listPermissionRequests(ws.id).length, { label: 'the sub-agent waits too' });
   await service.rememberAgentCommand(ws.id, agent.id, again.id);
+  await waitFor(() => holderAnswer, { label: 'the sub-agent goes on' });
+  assert.equal(holderAnswer.decision, 'accept', 'one answer covers sub-agents and Swarm members');
   service.respondSwarmGrantRequest(ws.id, agent.id, again.id, true);
   assert.equal((await twins[0]).decision, 'accept');
   assert.equal((await twins[1]).decision, 'accept', 'the same command already waiting goes on too');
@@ -545,6 +554,20 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   assert.notEqual(verdict('npm install left-pad', { readOnly: true }), 'accept', 'a read-only agent never uses it');
   const scope = workstreamCommandScope(ws.id);
   assert.equal(trustedCommands(scope).length, 1);
+
+  // The network switch wins over a remembered command, which cannot be remembered while it is off.
+  const curl = 'curl https://x.example';
+  await trustCommand(scope, curl, `bash: ${curl}`);
+  const heldCurl = ask(curl);
+  assert.equal(await answerOrHold(heldCurl), 'hold');
+  assert.equal(swarm.store.getMember(member.id).grantRequests.at(-1).rememberable, undefined);
+  assert.equal(verdict(curl), 'hold');
+  service.setNetwork(ws.id, true);
+  assert.equal(await answerOrHold(ask(curl)), 'accept');
+  assert.equal(verdict(curl), 'accept');
+  service.setNetwork(ws.id, false);
+  assert.equal(verdict(curl), 'hold');
+  await forgetCommand(scope, trustedCommands(scope).find((c) => c.summary.includes('curl')).id);
   await forgetCommand(scope, trustedCommands(scope)[0].id);
   assert.equal(await answerOrHold(ask('npm install left-pad')), 'hold', 'asks again after it was taken back');
 
@@ -553,6 +576,9 @@ test('nested Swarm grant requests surface on the mirrored agent and are answerab
   const foreign = { ...agent, id: 'foreign', workstreamId: other.id };
   const lookup = store.getAgent.bind(store);
   store.getAgent = (owner, id) => owner === other.id && id === foreign.id ? foreign : lookup(owner, id);
+  const pendingId = swarm.store.getMember(member.id).grantRequests.at(-1).id;
+  await assert.rejects(service.rememberAgentCommand(other.id, foreign.id, pendingId), (error) => error.code === 'permission_denied');
+  assert.deepEqual(trustedCommands(scope), [], 'nothing was remembered for the Workstream that owns the team');
   assert.throws(() => service.respondSwarmGrantRequest(other.id, foreign.id, request.id, true), (error) => {
     assert.equal(error.code, 'permission_denied');
     return true;

@@ -745,7 +745,7 @@ export class WorkstreamService {
       const session = this.bridge.swarm?.store.getSession(id);
       return session?.phase === 'scoping' && Boolean(session.plan) && !session.plan?.approvedAt;
     });
-    if (this.askUser.listPending(workstreamId).length > 0 || agents.some((agent) => agent.waitingOn) || planPending
+    if (this.askUser.listPending(workstreamId).length > 0 || agents.some((agent) => agent.waitingOn || agent.mesh?.grantRequests?.length) || planPending
       || this.git.approvals.list(workstreamId).length > 0 || this.store.getAgent(workstreamId, ws.orchestratorAgentId)?.lastOutcomeUnknown) return 'person';
     if (this.objectiveWorkingAgents(workstreamId).length > 0) return 'agents';
     // Everything else is quiet and unfinished work sits behind a pause: only the person can move it.
@@ -2138,32 +2138,41 @@ export class WorkstreamService {
    * agent must belong to a Swarm of this Workstream; the Swarm service owns the grant itself.
    */
   respondSwarmGrantRequest(workstreamId: string, agentId: string, requestId: string, allow: boolean, reason?: string): { granted: string } | { declined: string } {
-    const agent = this.store.getAgent(workstreamId, agentId);
-    const swarm = this.bridge.swarm;
-    const member = agent?.swarmMemberId && swarm ? swarm.store.getMember(agent.swarmMemberId) : undefined;
-    if (!agent || !member || !swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
-    if (!this.store.getWorkstream(workstreamId)?.swarmSessionIds.includes(member.swarmId)) {
-      throw new WorkstreamError('permission_denied', '该请求不属于这个 Workstream 的团队。', { reason: 'permission_denied' });
-    }
+    const { swarm, member } = this.ownedSwarmMember(workstreamId, agentId, requestId);
     const result = swarm.respondGrantRequest(member.swarmId, member.id, requestId, allow, reason);
     this.bridge.sync(member.swarmId);
     return result;
   }
 
-  /** The person allows this exact command for the whole Workstream (IPC only), then this request. */
+  private ownedSwarmMember(workstreamId: string, agentId: string, requestId: string) {
+    const agent = this.store.getAgent(workstreamId, agentId);
+    const swarm = this.bridge.swarm;
+    const member = agent?.swarmMemberId && swarm ? swarm.store.getMember(agent.swarmMemberId) : undefined;
+    if (!member || !swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+    if (!this.store.getWorkstream(workstreamId)?.swarmSessionIds.includes(member.swarmId)) {
+      throw new WorkstreamError('permission_denied', '该请求不属于这个 Workstream 的团队。', { reason: 'permission_denied' });
+    }
+    return { swarm, member };
+  }
+
+  /**
+   * The person allows this exact command for the whole Workstream (IPC only); the caller then answers this
+   * request. Other sub-agents and Swarm members already waiting on the same command go on.
+   */
   async rememberAgentCommand(workstreamId: string, agentId: string, requestId: string): Promise<void> {
     this.assertNotArchived(this.requireWorkstream(workstreamId));
     if (requestId.startsWith('g')) {
-      const memberId = this.store.getAgent(workstreamId, agentId)?.swarmMemberId;
-      if (!memberId || !this.bridge.swarm) throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
-      await this.bridge.swarm.trustHeldCommand(memberId, requestId);
-      return;
+      const { swarm, member } = this.ownedSwarmMember(workstreamId, agentId, requestId);
+      await swarm.trustHeldCommand(member.id, requestId);
+    } else {
+      const found = this.runner.findPermissionRequest(requestId);
+      if (!found?.pending || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) {
+        throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
+      }
+      await this.runner.trustHeldCommand(requestId);
     }
-    const found = this.runner.findPermissionRequest(requestId);
-    if (!found?.pending || found.request.workstreamId !== workstreamId || found.request.agentId !== agentId) {
-      throw new WorkstreamError('not_found', `没有编号为 ${requestId} 的权限请求。`);
-    }
-    await this.runner.trustHeldCommand(requestId);
+    this.runner.releaseTrusted(workstreamId, requestId);
+    this.bridge.swarm?.releaseTrusted(workstreamCommandScope(workstreamId), requestId);
   }
 
   denyAgentPermission(workstreamId: string, agentId: string, requestId: string, reason = '人拒绝了这个请求。'): boolean {

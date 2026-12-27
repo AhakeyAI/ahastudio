@@ -97,7 +97,9 @@ combination is added to `VERIFIED_DRIVER_ISOLATION`, its pushes no longer ask un
   `"session-trust"`.
 - **Remembered answers.** On a hook request `allow-session` stores the repository's hook trust in
   `app-state.db` (`electron/shared/person-trust.ts`, domain `person-trust:hooks:<repo>`); the person takes it
-  back in the Worktrees panel's setup form. On a push request it is session trust, below.
+  back in the Worktrees panel's setup form. On a push request it is session trust, below, and never stores
+  hook trust, also when the push would run untrusted hooks: those are asked about on the next push. A command
+  remembered for a Workstream still obeys the network switch: with it off, a known network command asks again.
 - **Session trust.** `allow-session` trusts the scope only after the approved operation itself
   succeeded (a refused or drifted request grants nothing, and a revoke during execution wins). Trust
   then covers later managed pushes that pass every non-isolation limit, without asking.
@@ -126,8 +128,9 @@ A target that gained commits after `prepare` is brought into the integration wit
 `GitMerge(action="merge", source=<target branch>)`, checked again, and reviewed again.
 
 Each merge from the card is recorded (`app-state.db`, domain `git-deliveries:<workstreamId>`). The person can take it back
-while the target still stands on it and no remote-tracking branch of the target contains it; `git reset --keep`
-keeps their local changes or refuses. Agents have no undo tool.
+while the target still stands on it and no remote-tracking branch of the target contains it. The checkout must be
+idle; unstaged local changes stay, while staged changes or changes to the same files refuse, because
+`git reset --keep` would drop what is staged. Agents have no undo tool.
 
 ### Side effects follow durable write-ahead records
 

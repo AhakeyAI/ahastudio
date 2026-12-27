@@ -167,6 +167,11 @@ export interface WorkstreamGitConfigUpdate {
   goal?: GitDeliveryCeiling | null;
 }
 
+const pathsNote = (paths: unknown): string => {
+  const list = Array.isArray(paths) ? paths.map(String) : [];
+  return list.length ? `（${list.slice(0, 5).join('、')}${list.length > 5 ? ` 等 ${list.length} 个` : ''}）` : '';
+};
+
 /**
  * The Workstream side of the D7.1 managed Git tools: resolves identity from the caller's token and
  * the agent records, recomputes access on every call, and persists every write-ahead record into
@@ -489,8 +494,7 @@ export class WorkstreamGitDelivery {
       throw workstreamGitError(error);
     }
     if (!result.ok) {
-      const paths = Array.isArray(result.paths) ? result.paths.map(String) : [];
-      throw new WorkstreamError('operation_rejected', `没有合入：${String(result.error)}${paths.length ? `（${paths.slice(0, 5).join('、')}${paths.length > 5 ? ` 等 ${paths.length} 个` : ''}）` : ''}`, { reason: result.status });
+      throw new WorkstreamError('operation_rejected', `没有合入：${String(result.error)}${pathsNote(result.paths)}`, { reason: result.status });
     }
     const delivery: WorkstreamDelivery = {
       id: randomUUID(), integrationId: review.integrationId, repoRootPath, targetBranch: review.targetBranch,
@@ -509,8 +513,9 @@ export class WorkstreamGitDelivery {
     const delivery = this.deliveries.list(ws.id).find((one) => one.id === deliveryId);
     if (!delivery || delivery.undoneAt) throw new WorkstreamError('not_found', '找不到这次合入，或者已经撤销。');
     return withGitScopeLock(gitScopeKey('workstream', ws.id), async () => {
-      const result = await undoIntegrationTarget({ cwd: delivery.repoRootPath, targetBranch: delivery.targetBranch, beforeOid: delivery.beforeOid, afterOid: delivery.afterOid });
-      if (!result.ok) throw new WorkstreamError('operation_rejected', `没有撤销：${result.error}。`, { reason: result.status });
+      const result = await undoIntegrationTarget({ cwd: delivery.repoRootPath, targetBranch: delivery.targetBranch, beforeOid: delivery.beforeOid, afterOid: delivery.afterOid,
+        isWorktreeBusy: (path) => this.busyAt(this.requireWorkstream(ws.id), path) });
+      if (!result.ok) throw new WorkstreamError('operation_rejected', `没有撤销：${result.error}${pathsNote(result.paths)}。`, { reason: result.status });
       const record = this.requireWorkstream(ws.id).gitIntegration;
       if (record?.id === delivery.integrationId && record.finalizedOid === delivery.afterOid) {
         this.store.updateWorkstreamGit(ws.id, {

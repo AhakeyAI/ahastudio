@@ -15,6 +15,8 @@ const MAX_VALUES = 200;
 
 export class PersonTrust {
   private readonly records = new Map<string, string[]>();
+  /** Bumped by `clear`, so an answer still being written cannot bring a cleared scope back. */
+  private readonly epochs = new Map<string, number>();
   private writes: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly storage: PersonTrustStorage | null = null) {}
@@ -34,25 +36,29 @@ export class PersonTrust {
     return [...(this.records.get(scope) ?? [])];
   }
 
-  /** Counts only once it is durable. The oldest answers go first when a scope is full. */
-  add(scope: string, value: string): Promise<void> {
-    return this.write(scope, (values) => [...values.filter((entry) => entry !== value), value].slice(-MAX_VALUES));
+  /** Counts only once it is durable and takes the place of `same` entries. The oldest answers go first when a scope is full. */
+  add(scope: string, value: string, same = (entry: string) => entry === value): Promise<void> {
+    return this.write(scope, (values) => [...values.filter((entry) => !same(entry)), value].slice(-MAX_VALUES));
   }
 
-  async remove(scope: string, value: string): Promise<void> {
-    await this.write(scope, (values) => values.filter((entry) => entry !== value));
+  remove(scope: string, same: (entry: string) => boolean): Promise<void> {
+    return this.write(scope, (values) => values.filter((entry) => !same(entry)));
   }
 
   /** Takes effect at once, so nothing slips through while it is being written. */
   clear(scope: string): Promise<void> {
     this.records.delete(scope);
+    this.epochs.set(scope, (this.epochs.get(scope) ?? 0) + 1);
     return this.write(scope, () => []);
   }
 
   private write(scope: string, change: (values: string[]) => string[]): Promise<void> {
+    const epoch = this.epochs.get(scope);
     const run = this.writes.then(async () => {
+      if (this.epochs.get(scope) !== epoch) return;
       const next = change(this.list(scope));
       await this.storage?.saveTrust({ scope, values: next });
+      if (this.epochs.get(scope) !== epoch) return;
       if (next.length) this.records.set(scope, next);
       else this.records.delete(scope);
     });
@@ -79,14 +85,14 @@ export function isCommandTrusted(scope: string, command: string | undefined): bo
 
 /** `summary` is the redacted text the person saw; the command itself is stored only as a hash. */
 export function trustCommand(scope: string, command: string, summary: string): Promise<void> {
-  return personTrust.add(scope, `${commandHash(command)} ${summary}`);
+  const id = `${commandHash(command)} `;
+  return personTrust.add(scope, `${id}${summary}`, (entry) => entry.startsWith(id));
 }
 
 export function trustedCommands(scope: string): { id: string; summary: string }[] {
   return personTrust.list(scope).map((value) => ({ id: value.slice(0, 64), summary: value.slice(65) }));
 }
 
-export async function forgetCommand(scope: string, id: string): Promise<void> {
-  const value = personTrust.list(scope).find((entry) => entry.startsWith(`${id} `));
-  if (value) await personTrust.remove(scope, value);
+export function forgetCommand(scope: string, id: string): Promise<void> {
+  return personTrust.remove(scope, (entry) => entry.startsWith(`${id} `));
 }
