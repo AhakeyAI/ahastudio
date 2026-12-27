@@ -456,6 +456,7 @@ const api = {
     askPage: (opts) => ipcRenderer.invoke('workstream:ask-page', opts),
     agentTimeline: (opts) => ipcRenderer.invoke('workstream:agent-timeline', opts),
     createWorkstream: (opts) => ipcRenderer.invoke('workstream:create', opts),
+    skillStatus: (opts) => ipcRenderer.invoke('workstream:skill-status', opts),
     renameWorkstream: (opts) => ipcRenderer.invoke('workstream:rename', opts),
     archiveWorkstream: (opts) => ipcRenderer.invoke('workstream:archive', opts),
     restoreWorkstream: (opts) => ipcRenderer.invoke('workstream:restore', opts),

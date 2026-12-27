@@ -109,6 +109,8 @@ export interface WorkstreamServiceDeps {
   agentModels?: WorkstreamAgentModels;
   /** The person's objectives; without it a Workstream has none and is never pushed on. */
   objectives?: WorkstreamObjectives;
+  /** Keeps which template a Workstream was created from (null: forget it). */
+  saveTemplate?: (input: { workstreamId: string; template: { id: string; version: number } | null }) => Promise<unknown>;
   /** How long everything must be quiet before an unfinished objective is pushed on (default 2 min; tests shorten it). */
   objectiveQuietMs?: number;
   /** Live timeline patches of standalone sub-agents (pushed to the renderer, coalesced). */
@@ -620,6 +622,15 @@ export class WorkstreamService {
 
   flushTimelineHistory(): void {
     this.runner.flushHistory();
+  }
+
+  /** Bookkeeping only: a failure never stops a Workstream from being created or deleted. */
+  async recordTemplate(workstreamId: string, template: { id: string; version: number } | null): Promise<void> {
+    try {
+      await this.deps.saveTemplate?.({ workstreamId, template });
+    } catch (error) {
+      console.warn(`[workstream] could not save the template of ${workstreamId}:`, error);
+    }
   }
 
   /** The Workstream's `setup-notes/*.md` for agent instructions ('' when none, or when they cannot be read). */
@@ -3295,6 +3306,7 @@ export class WorkstreamService {
     this.deps.timelineHistory?.confirmDetach(ws.id);
     await this.deps.agentModels?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] model settings of a deleted Workstream were kept:', error));
     await this.objectives?.forget(ws.id).catch((error: unknown) => console.warn('[workstream] the objective of a deleted Workstream was kept:', error));
+    await this.recordTemplate(ws.id, null);
     for (const agent of agents) this.runner.releaseAgentTimeline(agent.id, { forget: true });
     const kept = new Set(dirty);
     for (const agent of agents) {

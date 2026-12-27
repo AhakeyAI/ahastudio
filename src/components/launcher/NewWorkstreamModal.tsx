@@ -23,15 +23,16 @@ import { composerFocusRequests } from '../../lib/launch-actions';
 import { isSamePath } from '../../lib/git-panel-model';
 import { localToolsStore } from '../../lib/local-tools-store';
 import { repoConflicts, uniqueFolders, type NewWorkstreamRequest } from '../../lib/new-conversation-model';
-import { initialModelSetup, modelSetupChanges, type WorkstreamModelSetup } from '../../lib/new-workstream-setup';
+import { initialModelSetup, modelSetupChanges, skillClis, skillOffer, type WorkstreamModelSetup } from '../../lib/new-workstream-setup';
 import { folderName } from '../../lib/session-title';
 import { workstreamClient } from '../../lib/workstream-client';
 import { getWorkstreamTransport } from '../../lib/workstream-transport';
 import {
-  PLAYBOOK_PATH, WORKSTREAM_CATEGORIES, defaultWorkstreamName, readTemplateCategory, workstreamCategory, workstreamPlaybook, writeTemplateCategory,
+  ANSWERS_MAX_BYTES, PLAYBOOK_PATH, WORKSTREAM_CATEGORIES, answersBytes, defaultWorkstreamName, readTemplateCategory, workstreamCategory, workstreamGoal,
+  workstreamPlaybook, writeTemplateCategory,
   type WorkstreamTemplateArt as ArtName,
 } from '../../lib/workstream-templates';
-import type { AgentDriverId, AgentHarness, AgentModelSettings, Workstream } from '../../types';
+import type { AgentDriverId, AgentHarness, AgentModelSettings, CliSkillStatus, Workstream } from '../../types';
 import { ModelFields } from '../AgentModelEditor';
 import { TerminalProfileIcon } from '../TerminalProfileIcon';
 import {
@@ -195,6 +196,31 @@ function NewWorkstreamBody({
   const autonomyModes = AGENT_PERMISSION_CHOICES.filter((choice) =>
     sessionPermissionSupport({ provider: cliId, capabilities: cli?.capabilities ?? null }).permissionModes.includes(choice));
 
+  /** Per template, so going back to look at another one loses nothing. */
+  const [allAnswers, setAllAnswers] = useState<Record<string, string[]>>({});
+  const answers = allAnswers[template.id] ?? [];
+  const setAnswer = (index: number, text: string) => setAllAnswers((all) => {
+    const next = (template.questions ?? []).map((_, at) => all[template.id]?.[at] ?? '');
+    next[index] = text;
+    return { ...all, [template.id]: next };
+  });
+  const answersTooLong = answersBytes(answers) > ANSWERS_MAX_BYTES;
+
+  const skill = template.skill?.name ?? null;
+  const skillKey = skill && globalModels ? [skill, ...skillClis(models)].join(' ') : null;
+  const [skillCheck, setSkillCheck] = useState<{ key: string; status: Record<string, CliSkillStatus> } | null>(null);
+  useEffect(() => {
+    if (!skillKey) return;
+    let live = true;
+    const [name, ...cliIds] = skillKey.split(' ');
+    void getWorkstreamTransport().skillStatus({ skill: name, cliIds })
+      .then((res) => { if (live) setSkillCheck({ key: skillKey, status: res.ok ? res.status : {} }); });
+    return () => { live = false; };
+  }, [skillKey]);
+  const offer = skillKey && skillCheck?.key === skillKey ? skillOffer(models, skillCheck.status, cliLabel) : null;
+  const [skillPick, setSkillPick] = useState<boolean | null>(null);
+  const useSkill = Boolean(offer?.usable && (skillPick ?? offer.preset));
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A failed start continues where it stopped, so a retry never creates a second Workstream.
@@ -210,7 +236,8 @@ function NewWorkstreamBody({
         : null;
   const suggestedName = defaultWorkstreamName(template, repos[0] ? folderName(repos[0]) : null);
   const finalName = (name ?? suggestedName).trim();
-  const canStart = !blocker && !modelProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName);
+  const canStart = !blocker && !modelProblem && Boolean(harnesses && globalModels && cli) && repos.length > 0 && Boolean(finalName)
+    && !answersTooLong && (!skill || offer !== null);
 
   const chooseCategory = (id: string) => {
     const next = workstreamCategory(id);
@@ -244,7 +271,9 @@ function NewWorkstreamBody({
     try {
       const transport = getWorkstreamTransport();
       if (!run.workstream) {
-        const res = await transport.createWorkstream({ title: finalName, goal: '', repoPaths: repos, cliId, permission });
+        const res = await transport.createWorkstream({
+          title: finalName, goal: workstreamGoal(template, answers), repoPaths: repos, cliId, permission, template: { id: template.id, version: template.version ?? 1 },
+        });
         if (!res.ok) return setError(res.error);
         run.workstream = res.workstream;
         setCreated(res.workstream.title);
@@ -256,7 +285,7 @@ function NewWorkstreamBody({
         const res = await transport.setAgentModel({ workstreamId: workstream.id, role, setting });
         if (!res.ok) return setError(`模型设置没有保存：${res.error}`);
       }
-      const playbook = workstreamPlaybook(template);
+      const playbook = workstreamPlaybook(template, { answers, useSkill });
       if (playbook && !run.playbook) {
         const res = await transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook });
         if (!res.ok) return setError(`模板规则没有保存：${res.error}`);
@@ -400,6 +429,36 @@ function NewWorkstreamBody({
             </label>
             <Pencil size={14} aria-hidden="true" />
           </div>
+
+          {template.questions && (
+            <section className="nws-brief" aria-labelledby="nws-brief">
+              <h3 className="nws-section" id="nws-brief">先说清楚<small>可以不填，协调者会先问你</small></h3>
+              {template.questions.map((question, index) => (
+                <label key={question.label} className="nws-field">
+                  <span className="nws-label">{question.label}</span>
+                  <textarea
+                    className="aha-ui-input nws-answer" rows={1} value={answers[index] ?? ''} placeholder={question.placeholder} disabled={locked}
+                    aria-invalid={answersTooLong || undefined} aria-describedby={answersTooLong ? 'nws-brief-error' : undefined}
+                    onChange={(event) => setAnswer(index, event.target.value)}
+                  />
+                </label>
+              ))}
+              {answersTooLong && <p id="nws-brief-error" className="nws-error" role="alert">写得太长了，合计大约 400 个汉字以内。更多细节可以启动后在对话里说。</p>}
+              {skill && (
+                <div className="nws-field">
+                  {offer?.usable && (
+                    <label className="nws-same">
+                      <input type="checkbox" checked={useSkill} disabled={locked} aria-describedby="nws-skill-status" onChange={(event) => setSkillPick(event.target.checked)} />
+                      使用 {skill} skill
+                    </label>
+                  )}
+                  <p id="nws-skill-status" className="nws-hint" role="status">
+                    {!offer ? `正在检查 ${skill} skill…` : offer.usable ? offer.text : `没有找到 ${skill} skill，会按模板自带的步骤进行。`}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
 
           <h3 className="nws-section" id="nws-where">运行位置</h3>
           <div className="nws-where" role="group" aria-labelledby="nws-where">

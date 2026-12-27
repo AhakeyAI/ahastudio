@@ -3,6 +3,7 @@ import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.
 import { WorkerTimelinePatchCoalescer, type WorkerTimelineChange, type WorkerTimelineSnapshot } from '../orchestration/worker-timeline.js';
 import { AGENT_PERMISSION_CHOICES, DRIVER_PERMISSION_SUPPORT, clampPermissionChoice, snapshotRunningPermission } from '../orchestration/agent-permissions.js';
 import { normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
+import type { CliSkillStatus } from '../local-tools/cli-skills.js';
 import type { SwarmService } from '../swarm/swarm-service.js';
 import type { WorkstreamService } from '../workstream/workstream-service.js';
 import { WorkstreamError, type WorkstreamAutonomyConfig } from '../workstream/workstream-types.js';
@@ -31,7 +32,7 @@ const askAnswers = z.record(
 export const WORKSTREAM_CHANGE_THROTTLE_MS = 120;
 export const WORKSTREAM_TIMELINE_PATCH_MS = 40;
 const WORKSTREAM_READ_CHANNELS: ReadonlySet<string> = new Set([
-  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective',
+  'snapshot', 'board-since', 'ask-page', 'agent-timeline', 'git-delivery-snapshot', 'read-doc', 'agent-models', 'objective', 'skill-status',
 ]);
 
 export interface WorkstreamIpcHost {
@@ -51,6 +52,8 @@ export interface WorkstreamIpcHost {
   onAgentTimeline?: (listener: (change: WorkerTimelineChange) => void) => () => void;
   /** Resolves a folder to its Git root and default branch (null: not a repository). */
   resolveRepo?: (path: string) => Promise<{ rootPath: string; defaultBranch: string } | null>;
+  /** Whether a skill is in the person's own folders of a CLI. */
+  skillStatus?: (cliId: string, skill: string) => Promise<CliSkillStatus>;
   /** Default Orchestrator CLI and autonomy for a new Workstream (app settings, I3). */
   defaultOrchestratorCli?: () => string | undefined;
   defaultAutonomy?: (cliId?: string) => Partial<WorkstreamAutonomyConfig>;
@@ -192,6 +195,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     title: z.string().trim().min(1).max(200), goal: z.string().max(4_000), repoPaths: z.array(absolutePath).min(1).max(12),
     cliId: z.string().regex(/^[a-z][a-z0-9-]{1,31}$/).optional(),
     permission: z.object({ permissionMode: z.enum(AGENT_PERMISSION_CHOICES), readOnly: z.boolean() }).strict().optional(),
+    template: z.object({ id: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/), version: z.number().int().min(1).max(10_000) }).strict().optional(),
   }).strict(), async (input) => {
     const repos = [];
     for (const path of input.repoPaths) {
@@ -208,8 +212,17 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       autonomy: { ...host.defaultAutonomy?.(cliId), ...(memberCeiling ? { memberCeiling } : {}) },
     });
     service.store.setActiveWorkstream(workstream.id);
+    if (input.template) {
+      await service.store.flushDurable();
+      await service.recordTemplate(workstream.id, input.template);
+    }
     return { workstream: service.store.getWorkstream(workstream.id) };
   });
+  secure('skill-status', z.object({
+    skill: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), cliIds: z.array(z.string().regex(/^[a-z][a-z0-9-]{1,31}$/)).min(1).max(8),
+  }).strict(), async (input) => ({
+    status: Object.fromEntries(await Promise.all(input.cliIds.map(async (cliId) => [cliId, await host.skillStatus?.(cliId, input.skill) ?? 'unknown']))),
+  }));
   secure('rename', z.object({ workstreamId, title: z.string().trim().min(1).max(200) }).strict(), (input) => {
     writable(input.workstreamId);
     return { workstream: service.store.updateWorkstream(input.workstreamId, { title: input.title }) };

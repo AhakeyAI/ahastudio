@@ -4,6 +4,7 @@ import type {
   AgentPermissionState,
   AgentTurnAttachment,
   AskUserQueueItem,
+  CliSkillStatus,
   OrchestratorRolloverMode,
   SharedDocComment,
   SharedSpaceDocument,
@@ -47,7 +48,8 @@ export interface WorkstreamTransport {
 
   // Workstreams and repositories
   setActive(opts: { workstreamId: string }): Promise<TransportResult<object>>;
-  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState }): Promise<TransportResult<{ workstream: Workstream }>>;
+  createWorkstream(input: { title: string; goal: string; repoPaths: string[]; cliId?: string; permission?: AgentPermissionState; template?: { id: string; version: number } }): Promise<TransportResult<{ workstream: Workstream }>>;
+  skillStatus(input: { skill: string; cliIds: string[] }): Promise<TransportResult<{ status: Record<string, CliSkillStatus> }>>;
   renameWorkstream(input: { workstreamId: string; title: string }): Promise<TransportResult<{ workstream: Workstream }>>;
   /** Stops sub-agents and nested Swarm members, keeps every file; the active slot moves on. */
   archiveWorkstream(input: { workstreamId: string }): Promise<TransportResult<{ workstream: Workstream; activeWorkstreamId: string | null }>>;
@@ -129,6 +131,7 @@ export const desktopWorkstreamTransport: WorkstreamTransport = {
   onAgentTimelinePatch: (cb) => ipc()?.onAgentTimelinePatch?.(cb) ?? (() => {}),
   setActive: via('setActive'),
   createWorkstream: via('createWorkstream'),
+  skillStatus: via('skillStatus'),
   renameWorkstream: via('renameWorkstream'),
   archiveWorkstream: via('archiveWorkstream'),
   restoreWorkstream: via('restoreWorkstream'),
