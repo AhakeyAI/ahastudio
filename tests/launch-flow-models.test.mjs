@@ -325,6 +325,61 @@ test('Workstream templates: every role offers five, playbooks are complete and f
   }
 });
 
+test('Workstream templates: answers and the skill go into the playbook; only the pilots ask', () => {
+  const all = templates.WORKSTREAM_CATEGORIES.flatMap((category) => category.templates);
+  const pilots = all.filter((item) => item.questions);
+  assert.deepEqual(pilots.map((item) => [item.id, item.version, item.questions.length, item.skill?.name]), [
+    ['general-research', 2, 3, undefined], ['engineering-experiments', 2, 3, 'autoresearch'],
+  ]);
+  const [research, experiments] = pilots;
+
+  for (const item of all.filter((one) => !one.questions)) {
+    const plain = templates.workstreamPlaybook(item);
+    assert.equal(templates.workstreamPlaybook(item, { answers: ['x', 'y'], useSkill: true }), plain, item.id);
+    assert.equal(templates.workstreamGoal(item, ['x']), '', item.id);
+    assert.ok(!plain?.includes('这次的要求'), item.id);
+  }
+
+  const none = templates.workstreamPlaybook(experiments);
+  assert.match(none, /- 我还没说明，协调者开工前先问我：想优化什么指标，目标是多少？用什么命令或方法测量？哪些不能变差或不能改？/);
+  assert.ok(!none.includes('autoresearch'));
+  const some = templates.workstreamPlaybook(experiments, { answers: ['构建时间\n\n## 假标题', '  ', '测试要通过'], useSkill: true });
+  assert.match(some, /^- 想优化什么指标，目标是多少？构建时间 ## 假标题$/m, 'an answer stays on its line');
+  assert.match(some, /^- 哪些不能变差或不能改？测试要通过$/m);
+  assert.match(some, /先问我：用什么命令或方法测量？$/m);
+  assert.match(some, /先加载 autoresearch skill/);
+  assert.equal(templates.workstreamGoal(experiments, [' 构建\n时间 ']), '构建 时间');
+  assert.ok(!templates.workstreamPlaybook(research, { answers: ['a', 'b', 'c'], useSkill: true }).includes('skill'));
+  assert.ok(!templates.workstreamPlaybook(research, { answers: ['a', 'b', 'c'] }).includes('我还没说明'));
+
+  // The longest allowed answers still reach the agents whole: 4 KiB minus the header the app adds.
+  const longest = Array.from({ length: 3 }, () => '长'.repeat(templates.ANSWERS_MAX_BYTES / 9 | 0));
+  assert.ok(templates.answersBytes(longest) <= templates.ANSWERS_MAX_BYTES);
+  assert.ok(templates.answersBytes([...longest, '再长一点']) > templates.ANSWERS_MAX_BYTES);
+  for (const item of pilots) {
+    assert.ok(Buffer.byteLength(templates.workstreamPlaybook(item, { useSkill: true })) <= templates.PLAYBOOK_MAX_BYTES, item.id);
+    assert.ok(Buffer.byteLength(templates.workstreamPlaybook(item, { answers: longest, useSkill: true })) <= 4_096 - 200, item.id);
+  }
+});
+
+test('new Workstream skill: looked up per CLI, preset once one has it, never offered when all lack it', () => {
+  const pick = (cliId) => ({ cliId, model: '', effort: null });
+  const same = { coordinator: pick('codex'), sameForAgents: true, agent: pick(null) };
+  const mixed = { coordinator: pick('codex'), sameForAgents: false, agent: pick('claude') };
+  const open = { ...mixed, agent: pick(null) };
+  const label = (id) => id.toUpperCase();
+  assert.deepEqual([same, mixed, open].map(setupModel.skillClis), [['codex'], ['codex', 'claude'], ['codex']]);
+  assert.deepEqual(setupModel.skillOffer(same, { codex: 'installed' }, label), { usable: true, preset: true, text: 'CODEX：已安装' });
+  assert.deepEqual(setupModel.skillOffer(mixed, { codex: 'missing', claude: 'installed' }, label),
+    { usable: true, preset: true, text: '协调者（CODEX）：没有找到；子 Agent（CLAUDE）：已安装' });
+  assert.deepEqual(setupModel.skillOffer(open, { codex: 'installed' }, label),
+    { usable: true, preset: true, text: '协调者（CODEX）：已安装；子 Agent：CLI 由协调者决定，无法确认' });
+  const none = setupModel.skillOffer(mixed, { codex: 'missing', claude: 'missing' }, label);
+  assert.deepEqual([none.usable, none.preset], [false, false]);
+  const unknown = setupModel.skillOffer(same, {}, label);
+  assert.deepEqual([unknown.usable, unknown.preset, unknown.text], [true, false, 'CODEX：无法确认']);
+});
+
 test('new Workstream name: the template, or the project for a blank one', () => {
   const list = templates.workstreamCategory('engineering').templates;
   assert.equal(templates.defaultWorkstreamName(list[0], 'site'), '日常开发');

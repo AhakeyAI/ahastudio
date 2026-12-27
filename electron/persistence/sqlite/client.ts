@@ -238,6 +238,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       readObjectives: operation('readObjectives'), saveObjective: operation('saveObjective'),
       readTrust: operation('readTrust'), saveTrust: operation('saveTrust'),
       readDeliveries: operation('readDeliveries'), saveDeliveries: operation('saveDeliveries'),
+      saveWorkstreamTemplate: operation('saveWorkstreamTemplate'),
       readWidgets: operation('readWidgets'), readWidgetHtml: operation('readWidgetHtml'), readWidgetState: operation('readWidgetState'),
       saveWidget: operation('saveWidget'), saveWidgetState: operation('saveWidgetState'), deleteWidgets: operation('deleteWidgets'),
       clearModels: operation('clearModels'), readModels: operation('readModels'), saveModels: input => unavailable.size ? Promise.resolve() : operation('saveModels')(input),

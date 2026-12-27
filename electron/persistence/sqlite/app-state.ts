@@ -20,6 +20,7 @@ const agentModelsPrefix = 'agent-models:';
 const objectivePrefix = 'objective:';
 const trustPrefix = 'person-trust:';
 const deliveriesPrefix = 'git-deliveries:';
+const templatePrefix = 'workstream-template:';
 // One HTML widget: its record, its state, and one document per version (big ones are read alone).
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
@@ -221,6 +222,14 @@ export function appRepository(db: DatabaseSync, root: string) {
       const domain = deliveriesPrefix + workstreamId;
       immediate(db, () => {
         if (entries.length) save(domain, read(domain).revision, { entries });
+        else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
+      });
+    },
+    /** Which template a Workstream was created from; it cannot be worked out later. */
+    saveWorkstreamTemplate({ workstreamId, template }: { workstreamId: string; template: { id: string; version: number } | null }) {
+      const domain = templatePrefix + workstreamId;
+      immediate(db, () => {
+        if (template) save(domain, read(domain).revision, template);
         else db.prepare('DELETE FROM state_documents WHERE domain=?').run(domain);
       });
     },

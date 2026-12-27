@@ -286,8 +286,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   (`src/lib/autonomy-presets.ts`: 谨慎 / 标准 (default) / 高自治 set `permission`, `network` and `gitDelivery` of `workstream:create` together; new Workstreams only).
   Only Codex has a network switch of its own; for other CLIs `WorkstreamSessionSync` keeps the Workstream's `memberCeiling.network`, which the person changes in `NetworkSection.tsx`.
   The models and the playbook (`setup-notes/playbook.md`) are saved before the Orchestrator starts, which reads both only at launch; all
-  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`.
-  Tests: `tests/launch-flow-models.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
+  notes share 4 KiB, a playbook stays under `PLAYBOOK_MAX_BYTES`, the person's answers on top of it under `ANSWERS_MAX_BYTES`.
+  A template may ask `questions` (optional; answers go into the playbook, the first is also `Workstream.goal` and never starts an objective) and name a
+  `skill` (`workstream:skill-status`, `electron/local-tools/cli-skills.ts`: only the person's Codex / Claude folders; a hint in the playbook, never
+  enforced or installed). Raise a template's `version` when its playbook changes; its id and version are kept in `state_documents`, domain `workstream-template:<workstreamId>`.
+  Tests: `tests/launch-flow-models.test.mjs`, `tests/workstream-template-origin.test.mjs`, `tests/e2e-ui/07-start-work.spec.mjs`.
 - Final review and Workstream-level decisions: `WorkstreamGitDelivery.{deliveryReview,deliverToTarget,undoDelivery}` (person-only IPC; history in
   `workstream/workstream-deliveries.ts`, `app-state.db` domain `git-deliveries:<workstreamId>`) and `WorkstreamService.attention` (objective draft /
   claim / stop, team blueprint, result ready to merge), which travels in `summaries[id].attention` and feeds the Activity Center and the sidebar count.
