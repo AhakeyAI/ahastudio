@@ -24,7 +24,7 @@ const STATUS_SCHEMA = { type: 'string', enum: ['todo', 'in_progress', 'in_review
 /** Workstream MCP tools (Orchestrators, sub-agents, the person): names must equal WORKSTREAM_TOOL_NAMES. */
 export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
   CreateTask: {
-    description: 'Create a Workstream task (TASK-N). Listeners may only file new proposals or alerts.',
+    description: 'Create a Workstream task (TASK-N) for work that does not start now. For work you hand out right away, SpawnAgent(taskTitle) opens the task itself. Listeners may only file new proposals or alerts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,7 +99,8 @@ export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
       properties: {
         handle: { type: 'string', description: 'Unique lowercase @handle.' },
         brief: { type: 'string' },
-        taskId: { type: 'string' },
+        taskTitle: { type: 'string', description: 'Opens the task for this work in the same call: this title, with the brief as its notes. Use it instead of CreateTask for work that starts now; never together with taskId.' },
+        taskId: { type: 'string', description: 'An existing task.' },
         title: { type: 'string' },
         cli: { type: 'string', description: 'codex | claude | antigravity | grok | opencode | pi' },
         model: { type: 'string' },

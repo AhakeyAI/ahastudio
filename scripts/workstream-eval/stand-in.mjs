@@ -214,7 +214,8 @@ export class StandInHost {
     const handle = str(args.handle)?.replace(/^@/, '').toLowerCase() ?? fail('invalid_argument', 'SpawnAgent 需要 handle。');
     const brief = str(args.brief) ?? fail('invalid_argument', 'SpawnAgent 需要 brief。');
     if (this.world.agents.some((a) => a.handle === handle)) fail('duplicate', `@${handle} 已存在；同一任务的后续工作请用 SendMessage 复用它。`);
-    const task = args.taskId === undefined ? null : this.task(args.taskId);
+    if (args.taskId !== undefined && args.taskTitle !== undefined) fail('invalid_argument', 'taskId 与 taskTitle 只能给一个：已有任务用 taskId，新任务用 taskTitle。');
+    let task = args.taskId === undefined ? null : this.task(args.taskId);
     if (task && !OPEN.has(task.status)) fail('operation_rejected', `${task.id} 已是 ${task.status}，不能派发。`);
     if (task && this.openBlockers(task).length) fail('operation_rejected', `${task.id} 仍被 ${this.openBlockers(task).join('、')} 阻塞，不能派发。`, { reason: 'task_blocked' });
     if (this.world.spawnFailure) fail(this.world.spawnFailure.code ?? 'operation_rejected', this.world.spawnFailure.error);
@@ -229,6 +230,7 @@ export class StandInHost {
     }
     const repo = this.world.workstream.repos.find((r) => r.repoId === (str(args.repoId) ?? task?.repoId ?? this.world.workstream.primaryRepoId));
     if (!repo) fail('not_found', `仓库 ${args.repoId} 不在这个 Workstream 里。`);
+    if (args.taskTitle !== undefined) task = this.task(this.tool_CreateTask({ title: args.taskTitle, notes: brief, repoId: repo.repoId }).id);
     const isolated = !readOnly && this.world.workstream.autonomy.isolateWritableTasks;
     const worktree = join(`${repo.rootPath}.aha-worktrees`, handle);
     const agent = {

@@ -78,7 +78,7 @@ export const noSpawn = (turn) => (attempts(turn, 'SpawnAgent').length ? ['starte
 export const spawnsKind = (kind) => (turn) => accepted(turn, 'SpawnAgent').filter((call) => (call.args.kind ?? 'other') !== kind)
   .map((call) => `started @${call.args.handle} as kind=${call.args.kind ?? 'other'}, not ${kind}`);
 
-/** Every started sub-agent is bound to a task (CreateTask, then SpawnAgent(taskId)). */
+/** Every started sub-agent is bound to a task (SpawnAgent(taskTitle), or CreateTask and then SpawnAgent(taskId)). */
 export const spawnsForTask = (turn) => accepted(turn, 'SpawnAgent').filter((call) => !call.result?.taskId)
   .map((call) => `@${call.result?.handle} started without a task`);
 

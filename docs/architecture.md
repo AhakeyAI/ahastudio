@@ -162,7 +162,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 
 `WORKSTREAM_TOOL_NAMES` 共包含 29 个受控工具（外加挂载的 3 个 Auto Memory 工具）：
 
-- **任务管理**：`CreateTask`、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
+- **任务管理**：`SpawnAgent(taskTitle)` 一次完成建任务和派发（简报即任务说明）；`CreateTask`（稍后才开始或有依赖的任务）、`ListTasks`、`ReadTask`、`UpdateTask`、`DeleteTask`
 - **子 Agent 生命周期与热接力**：`SpawnAgent`（可写 Agent 立即返回并异步后台建工作树 `workspacePending`，失败自动退场并唤醒 `[spawn-failed]`）、`ListAgents`、`ReadAgentTranscript`、`InspectAgentOutcome`、`SendMessage`（含实时 `steer`）、`InterruptAgent`、`HandoffAgent`（同 Worktree / 分支跨 CLI 接力）、`RenameAgent`、`ArchiveAgent`
 - **人机协同与共享空间**：`AskUser`、`WithdrawAskUser`、`RequestAttention`、`SpaceDoc`
 - **目标**：`ReportObjective`（仅 Orchestrator；读取目标、提议目标、在人同意后开始或继续、附逐条证据报告完成、或说明无法继续）

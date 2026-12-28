@@ -1224,7 +1224,13 @@ export class WorkstreamService {
     }
     const taskId = str(args.taskId) ?? null;
     // Pre-check the task before any worktree exists: present, open, writable.
-    const task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
+    let task = taskId ? this.requireAssignableTask(ws.id, taskId, '派发') : null;
+    const opensTask = args.taskTitle !== undefined;
+    if (opensTask && (taskId || args.integration === true)) {
+      throw new WorkstreamError('invalid_argument', taskId
+        ? 'taskId 与 taskTitle 只能给一个：已有任务用 taskId，新任务用 taskTitle。'
+        : '临时整合 Agent 不新建任务：请去掉 taskTitle。');
+    }
     const role = args.role === 'listener' ? 'listener' : 'task-agent';
     // The host knows an integration agent itself; every other kind is the coordinator's to name.
     const kind = args.integration === true ? 'integration' : this.deps.agentModels?.findKind(str(args.kind)) ?? null;
@@ -1245,8 +1251,20 @@ export class WorkstreamService {
     const inspectNote = plan.inspectOnly
       ? `${cliId} 不能强制只读，所以它改在自己的独立 worktree 里运行，并已要求它只检查、不改文件；那里只有已提交的代码，看不到主检出里未提交的改动。`
       : null;
+    // Every check of the spawn has passed: a refused one leaves no card behind.
+    if (opensTask) {
+      task = this.createTask(caller, { title: args.taskTitle, notes: brief, repoId: plan.agent.repoId });
+      plan.agent.taskId = task.id;
+      if (plan.worktree) plan.worktree.taskId = task.id;
+    }
     // The worktree is created in the background after the record is durable: no turn starts before it exists.
-    const agent = this.store.insertAgent(ws.id, plan.agent);
+    let agent: WorkstreamAgent;
+    try {
+      agent = this.store.insertAgent(ws.id, plan.agent);
+    } catch (error) {
+      if (opensTask && task) this.tasks.deleteTask(ws.id, task.id);
+      throw error;
+    }
     if (task) {
       try {
         this.tasks.updateTask(ws.id, task.id, {
@@ -1258,6 +1276,7 @@ export class WorkstreamService {
         try {
           this.store.deleteAgent(ws.id, agent.id);
           this.runner.releaseAgentTimeline(agent.id, { forget: true });
+          if (opensTask) this.tasks.deleteTask(ws.id, task.id);
         } catch (rollback) {
           const detail = rollback instanceof Error ? rollback.message : String(rollback);
           throw new WorkstreamError(error instanceof WorkstreamError ? error.code : 'operation_rejected',
@@ -1278,9 +1297,10 @@ export class WorkstreamService {
         summary: `[风险提示] @${agent.handle} 使用 Antigravity：它在任何权限模式下都可能不经询问写入自己工作树以外的文件。Git 提交和推送仍会被拦截，写入主检出会在回合结束后被审计标记，但写入其他工作树无法发现。需要严格隔离时请改用 Codex 或 Claude。`,
       });
     }
-    const queued = this.runner.enqueueMessage(ws.id, agent.id, plan.inspectOnly
+    const taskNote = opensTask && task ? `[host] ${task.id} was opened from this brief: its notes are the text below, so you need not read the task first.\n\n` : '';
+    const queued = this.runner.enqueueMessage(ws.id, agent.id, taskNote + (plan.inspectOnly
       ? `[host] This is a read-only assignment: inspect and report, do not edit files. You work in your own worktree of the committed code; uncommitted changes in the main checkout are not visible there, so say so if they matter.\n\n${brief}`
-      : brief);
+      : brief));
     await this.store.flushWorkstreamDurable(ws.id);
     if (plan.inspectOnly) {
       await this.deps.agentModels?.setControl(ws.id, agent.id, { inspectOnly: true })
@@ -1299,6 +1319,7 @@ export class WorkstreamService {
       ...(plan.inspectOnly ? { inspectOnly: true } : {}),
       ...queue.fields,
       note: [
+        ...(opensTask && task ? [`已建任务 ${task.id}，简报就是它的说明，无需再 CreateTask。`] : []),
         ...(inspectNote ? [inspectNote] : []),
         plan.worktree
           ? `已派发并立即返回；它的独立 worktree 正在后台创建，建好后${queue.fields.queuedFor ? '排队等空位' : '自动开始'}。创建失败会通知你。它完成、被阻塞或产出依赖物时会回报你。`

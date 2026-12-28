@@ -15,7 +15,7 @@ function shortTime(iso: string | null): string {
 const LINK_ICONS = { document: FileText, experiment: FileText, pr: GitPullRequest, url: ExternalLink, session: UserRound, swarm: Network } as const;
 
 /**
- * Compact receipt for an Orchestrator `CreateTask` / `UpdateTask` call in the conversation: the task
+ * Compact receipt for an Orchestrator `CreateTask` / `UpdateTask` call, or a `SpawnAgent` that opened its task: the task
  * number and title, a status pill (`in_review` highlighted), repo and time, folded notes, links that
  * open the shared doc / PR / agent, custom fields and where the task came from.
  */

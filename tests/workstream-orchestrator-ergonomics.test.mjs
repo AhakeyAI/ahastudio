@@ -500,3 +500,69 @@ test('swarmAutoTeam: plain conversations get the Swarm lobby only when explicitl
   assert.deepEqual(normalizeOrchestrationSettings({ memoryTidyUp: { on: false, every: 'week', at: '25:00' } }),
     { memoryTidyUp: { on: false, every: 'week', at: '03:00' } });
 });
+
+// SpawnAgent(taskTitle) ------------------------------------------------------------------------
+
+test('SpawnAgent(taskTitle) opens the task from the brief and starts the agent on it in one call', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root), behaviors: { writer: async () => 'done' } });
+  const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
+  t.after(() => orch.close());
+
+  const brief = 'Draft the notes.\n\nDone when README covers setup.';
+  const spawned = await orch.call('SpawnAgent', { handle: 'writer', cli: 'codex', taskTitle: 'Setup notes', brief });
+  assert.equal(spawned.taskId, 'TASK-1');
+  assert.match(spawned.note, /TASK-1/);
+  const { task } = await orch.call('ReadTask', { taskId: 'TASK-1' });
+  assert.deepEqual([task.title, task.notes, task.status, task.assigneeAgentId], ['Setup notes', brief, 'in_progress', spawned.agentId]);
+  assert.equal(task.repoId, rt.ws.primaryRepoId);
+  assert.ok(task.links.some((link) => link.kind === 'session' && link.sessionId === spawned.agentId));
+
+  await waitFor(() => agentByHandle(rt.store, rt.ws.id, 'writer')?.lastTurnText, { label: 'writer turn' });
+  const seen = (await orch.call('ReadAgentTranscript', { sessionId: 'writer' })).turns[0].prompt;
+  assert.match(seen, /need not read the task first/);
+  assert.ok(seen.includes('Done when README covers setup.'));
+  assert.equal((await orch.call('ListTasks')).tasks.length, 1);
+});
+
+test('SpawnAgent(taskTitle): a refused spawn leaves no task, and taskId / integration cannot be combined with it', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Existing' });
+  await orch.call('SpawnAgent', { handle: 'taken', cli: 'codex', readOnly: true, brief: 'x' });
+
+  const spawn = (args) => orch.call('SpawnAgent', { handle: 'fresh', cli: 'codex', brief: 'x', taskTitle: 'New', ...args });
+  await rejects(spawn({ taskId: 'TASK-1' }), 'invalid_argument');
+  await rejects(spawn({ integration: true }), 'invalid_argument');
+  await rejects(spawn({ handle: 'taken' }), 'duplicate');
+  await rejects(spawn({ cli: 'missing-cli' }), 'invalid_argument');
+  await rejects(spawn({ repoId: 'repo_nope' }), 'invalid_argument');
+  await rejects(spawn({ taskTitle: '' }), 'invalid_argument');
+  await rejects(spawn({ taskTitle: 'x'.repeat(201) }), 'invalid_argument');
+  assert.deepEqual((await orch.call('ListTasks', { includeDeleted: true })).tasks.map((task) => task.id), ['TASK-1']);
+  assert.equal(agentByHandle(rt.store, rt.ws.id, 'fresh'), undefined);
+});
+
+test('SpawnAgent rollback: a task opened by the failed call goes with it, an existing one stays', async (t) => {
+  const root = tmpDir(t);
+  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const orch = startMcp(rt.service.orchestratorCredentials(rt.ws.id));
+  t.after(() => orch.close());
+  await orch.call('CreateTask', { title: 'Existing' });
+
+  const { tasks } = rt.service;
+  const update = tasks.updateTask;
+  tasks.updateTask = () => { throw new Error('link failed'); };
+  await assert.rejects(orch.call('SpawnAgent', { handle: 'a', cli: 'codex', readOnly: true, brief: 'x', taskTitle: 'New' }));
+  await assert.rejects(orch.call('SpawnAgent', { handle: 'b', cli: 'codex', readOnly: true, brief: 'x', taskId: 'TASK-1' }));
+  tasks.updateTask = update;
+  const insert = rt.store.insertAgent;
+  rt.store.insertAgent = () => { throw new Error('insert failed'); };
+  await assert.rejects(orch.call('SpawnAgent', { handle: 'c', cli: 'codex', readOnly: true, brief: 'x', taskTitle: 'New' }));
+  rt.store.insertAgent = insert;
+
+  assert.deepEqual((await orch.call('ListTasks')).tasks.map((task) => [task.id, task.status]), [['TASK-1', 'todo']]);
+  assert.equal((await orch.call('ListAgents', { includeArchived: true })).agents.filter((a) => ['a', 'b', 'c'].includes(a.handle)).length, 0);
+});
