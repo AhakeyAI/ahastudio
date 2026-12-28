@@ -9,9 +9,9 @@ import type { DriverRegistry } from '../agent-drivers/driver-registry.js';
 import { WorkspaceFileSearch } from '../agent-drivers/workspace-file-search.js';
 import { onGitRefresh } from './git.js';
 import type { AgentTurnAttachment } from '../orchestration/agent-session-driver.js';
-import { AGENT_SESSION_ID, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
+import { AGENT_SESSION_ID, type AgentSessionInfo, type AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import { AGENT_PERMISSION_CHOICES } from '../orchestration/agent-permissions.js';
-import { findAcpSkill, scanAcpDiskSkills } from '../agent-drivers/acp/acp-skills.js';
+import { acpSkillDirsSignature, findAcpSkill, scanAcpDiskSkills } from '../agent-drivers/acp/acp-skills.js';
 import {
   listAntigravityPlugins,
   listAntigravityPluginSkills,
@@ -23,7 +23,7 @@ import {
   listClaudePluginSkills,
   setClaudePluginEnabled,
 } from '../agent-drivers/claude/claude-plugins.js';
-import { findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
+import { claudeSkillDirsSignature, findClaudeSkill, scanClaudeDiskSkills } from '../agent-drivers/claude/claude-skills.js';
 import { claudeThreadTimeline, listClaudeThreads, readClaudeThread } from '../agent-drivers/claude/claude-thread-history.js';
 import type { CodexCatalog, CodexModelOption, CodexSkillOption } from '../orchestration/codex-catalog.js';
 import type { CodexRuntimeReport } from '../orchestration/codex-runtime-diagnostics.js';
@@ -193,6 +193,8 @@ export function registerAgentSessionsIpc(
     skillLoaders?: {
       scanClaudeDiskSkills?: typeof scanClaudeDiskSkills;
       scanAcpDiskSkills?: typeof scanAcpDiskSkills;
+      claudeSkillDirsSignature?: typeof claudeSkillDirsSignature;
+      acpSkillDirsSignature?: typeof acpSkillDirsSignature;
       listClaudePluginSkills?: typeof listClaudePluginSkills;
       listAntigravityPluginSkills?: typeof listAntigravityPluginSkills;
     };
@@ -224,35 +226,86 @@ export function registerAgentSessionsIpc(
   };
   const scanClaudeDisk = options.skillLoaders?.scanClaudeDiskSkills ?? scanClaudeDiskSkills;
   const scanAcpDisk = options.skillLoaders?.scanAcpDiskSkills ?? scanAcpDiskSkills;
+  const claudeDirSig = options.skillLoaders?.claudeSkillDirsSignature ?? claudeSkillDirsSignature;
+  const acpDirSig = options.skillLoaders?.acpSkillDirsSignature ?? acpSkillDirsSignature;
   const listClaudePluginsSkills = options.skillLoaders?.listClaudePluginSkills ?? listClaudePluginSkills;
   const listAntigravityPluginsSkills = options.skillLoaders?.listAntigravityPluginSkills ?? listAntigravityPluginSkills;
+  const sessionSkillDirCache = new Map<string, {
+    cwd: string;
+    provider: AgentDriverId;
+    dirSig: string;
+    extraDiskSkills: CodexSkillOption[] | null;
+  }>();
+  const computeSkillDirSig = (provider: AgentDriverId, cwd: string): string | null => {
+    if (provider === 'claude') return claudeDirSig(cwd);
+    if (provider === 'antigravity' || provider === 'opencode') return acpDirSig(provider, cwd);
+    return null;
+  };
+  const seedSkillDirBaseline = (info: Pick<AgentSessionInfo, 'id' | 'provider' | 'cwd' | 'capabilities' | 'status'>) => {
+    if (!info.capabilities?.skills) return;
+    if (info.status === 'starting' || info.status === 'suspended' || info.status === 'closed') {
+      sessionSkillDirCache.delete(info.id);
+      return;
+    }
+    const dirSig = computeSkillDirSig(info.provider, info.cwd);
+    if (dirSig === null) return;
+    if (typeof manager.skills === 'function' && manager.skills(info.id).length === 0) return;
+    sessionSkillDirCache.set(info.id, { cwd: info.cwd, provider: info.provider, dirSig, extraDiskSkills: null });
+  };
+  if (typeof manager.list === 'function') {
+    for (const session of manager.list()) seedSkillDirBaseline(session);
+  }
   const mergeUniqueSkills = (base: readonly CodexSkillOption[], extra: readonly CodexSkillOption[]): CodexSkillOption[] => {
     if (extra.length === 0) return [...base];
     const seen = new Set(base.map((item) => item.name.toLowerCase()));
     return [...base, ...extra.filter((item) => !seen.has(item.name.toLowerCase()))];
+  };
+  const resolveSessionBaseSkills = (
+    sessionId: string,
+    provider: 'claude' | 'antigravity' | 'opencode',
+    cwd: string,
+    reload: boolean,
+    scanDisk: () => CodexSkillOption[],
+  ): CodexSkillOption[] => {
+    const live = manager.skills(sessionId);
+    if (live.length === 0) {
+      sessionSkillDirCache.delete(sessionId);
+      return scanDisk();
+    }
+    const dirSig = computeSkillDirSig(provider, cwd);
+    const cached = sessionSkillDirCache.get(sessionId);
+    if (reload) {
+      const disk = scanDisk();
+      if (dirSig !== null) {
+        sessionSkillDirCache.set(sessionId, { cwd, provider, dirSig, extraDiskSkills: disk });
+      }
+      return mergeUniqueSkills(live, disk);
+    }
+    if (dirSig === null) return live;
+    if (!cached || cached.cwd !== cwd || cached.provider !== provider) {
+      sessionSkillDirCache.set(sessionId, { cwd, provider, dirSig, extraDiskSkills: null });
+      return live;
+    }
+    if (cached.dirSig !== dirSig) {
+      const disk = scanDisk();
+      sessionSkillDirCache.set(sessionId, { cwd, provider, dirSig, extraDiskSkills: disk });
+      return mergeUniqueSkills(live, disk);
+    }
+    return cached.extraDiskSkills ? mergeUniqueSkills(live, cached.extraDiskSkills) : live;
   };
   const listSessionSkills = async (sessionId: string, reload = false): Promise<CodexSkillOption[]> => {
     const info = sessionInfo(sessionId);
     if (!info.capabilities.skills) return [];
     if (info.provider === 'codex') return requireCatalog().listSkills(info.cwd, reload);
     if (info.provider === 'claude') {
-      const live = manager.skills(sessionId);
-      const base = live.length === 0
-        ? scanClaudeDisk(info.cwd)
-        : reload
-          ? mergeUniqueSkills(live, scanClaudeDisk(info.cwd))
-          : live;
+      const base = resolveSessionBaseSkills(sessionId, 'claude', info.cwd, reload, () => scanClaudeDisk(info.cwd));
       const pluginSkills = await listClaudePluginsSkills(reload, info.cwd);
       return pluginSkills.length === 0 ? base : mergeUniqueSkills(base, pluginSkills);
     }
     if (info.provider === 'antigravity' || info.provider === 'opencode') {
-      const live = manager.skills(sessionId);
-      const base = live.length === 0
-        ? scanAcpDisk(info.provider, info.cwd)
-        : reload
-          ? mergeUniqueSkills(live, scanAcpDisk(info.provider, info.cwd))
-          : live;
-      if (info.provider !== 'antigravity') return base;
+      const acpProvider = info.provider;
+      const base = resolveSessionBaseSkills(sessionId, acpProvider, info.cwd, reload, () => scanAcpDisk(acpProvider, info.cwd));
+      if (acpProvider !== 'antigravity') return base;
       const pluginSkills = await listAntigravityPluginsSkills(reload, info.cwd);
       return pluginSkills.length === 0 ? base : mergeUniqueSkills(base, pluginSkills);
     }
@@ -370,13 +423,13 @@ export function registerAgentSessionsIpc(
     if (input.provider && options.drivers && !options.drivers.list().some((driver) => driver.id === input.provider && driver.installed)) {
       throw new Error('这台电脑没有安装对应的 CLI');
     }
-    return {
-      session: await manager.createReady({
-        cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
-        ...(input.permission ? { permission: input.permission } : {}),
-        ...(input.provider ? { provider: input.provider } : {}),
-      }),
-    };
+    const session = await manager.createReady({
+      cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
+      ...(input.permission ? { permission: input.permission } : {}),
+      ...(input.provider ? { provider: input.provider } : {}),
+    });
+    seedSkillDirBaseline(session);
+    return { session };
   });
   secure('send', sendSchema, async ({ id: sessionId, ...message }) => {
     if (message.attachments?.length) await checkAttachments(sessionId, message.attachments);
@@ -487,6 +540,7 @@ export function registerAgentSessionsIpc(
     return {};
   });
   secure('close', targetSchema, async (input) => {
+    sessionSkillDirCache.delete(input.id);
     await manager.close(input.id);
     if (options.attachmentClaims) collect();
     else if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });
@@ -667,6 +721,14 @@ export function registerAgentSessionsIpc(
     for (const id of change.removed) {
       background.delete(id);
       ctx.timelineWatches?.delete(id);
+      sessionSkillDirCache.delete(id);
+    }
+    for (const session of change.upsert) {
+      if (session.status === 'starting' || session.status === 'suspended' || session.status === 'closed') {
+        sessionSkillDirCache.delete(session.id);
+      } else if (session.status === 'idle' && !sessionSkillDirCache.has(session.id)) {
+        seedSkillDirBaseline(session);
+      }
     }
     send('agent-sessions:changed', change);
     const settingsWin = getSettingsWindow();
@@ -678,6 +740,7 @@ export function registerAgentSessionsIpc(
     dispose: () => {
       if (timer) clearTimeout(timer);
       background.clear();
+      sessionSkillDirCache.clear();
       ctx.timelineWatches?.clear();
       offTimeline();
       offSessions();

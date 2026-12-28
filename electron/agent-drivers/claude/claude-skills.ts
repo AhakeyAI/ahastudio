@@ -188,23 +188,61 @@ function scanCommandDir(dir: string, scope: string, budget: { remaining: number 
   return out;
 }
 
+export interface ClaudeSkillScanOptions {
+  configDir?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function claudeSkillRoots(
+  cwd: string,
+  options: ClaudeSkillScanOptions = {},
+): { dir: string; kind: 'skill' | 'command'; scope: 'project' | 'user' }[] {
+  const configDir = options.configDir ?? claudeConfigDir(options.env ?? process.env, options.homeDir);
+  // Project entries come first so they win over user entries with the same name.
+  return [
+    { dir: join(cwd, '.claude', 'skills'), kind: 'skill', scope: 'project' },
+    { dir: join(cwd, '.claude', 'commands'), kind: 'command', scope: 'project' },
+    { dir: join(configDir, 'skills'), kind: 'skill', scope: 'user' },
+    { dir: join(configDir, 'commands'), kind: 'command', scope: 'user' },
+  ];
+}
+
+function dirStatSignature(dir: string): string {
+  try {
+    const st = statSync(dir, { bigint: true });
+    if (!st.isDirectory()) return 'notdir';
+    return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/**
+ * Computes a lightweight signature over Claude's fixed top-level skill/command directories
+ * (4 `statSync` calls, zero recursive traversal) so long-lived sessions can detect newly
+ * added or removed local skill directories / command files without paying a steady-state scan cost.
+ */
+export function claudeSkillDirsSignature(
+  cwd: string,
+  options: ClaudeSkillScanOptions = {},
+): string {
+  return claudeSkillRoots(cwd, options).map(({ dir }) => dirStatSignature(dir)).join('|');
+}
+
 /**
  * Discovers Claude Code skills and custom slash commands from project and user folders
  * without launching a Claude process (used while a session is suspended or as path lookup).
  */
 export function scanClaudeDiskSkills(
   cwd: string,
-  options: { configDir?: string; homeDir?: string } = {},
+  options: ClaudeSkillScanOptions = {},
 ): CodexSkillOption[] {
-  const configDir = options.configDir ?? claudeConfigDir(process.env, options.homeDir);
   const budget = { remaining: MAX_SCAN_FILES };
-  // Project entries come first so they win over user entries with the same name.
-  const collected = [
-    ...scanSkillDir(join(cwd, '.claude', 'skills'), 'project', budget),
-    ...scanCommandDir(join(cwd, '.claude', 'commands'), 'project', budget),
-    ...scanSkillDir(join(configDir, 'skills'), 'user', budget),
-    ...scanCommandDir(join(configDir, 'commands'), 'user', budget),
-  ];
+  const collected: CodexSkillOption[] = [];
+  for (const root of claudeSkillRoots(cwd, options)) {
+    collected.push(...(root.kind === 'skill' ? scanSkillDir(root.dir, root.scope, budget) : scanCommandDir(root.dir, root.scope, budget)));
+  }
   const seen = new Set<string>();
   const deduped: CodexSkillOption[] = [];
   for (const item of collected) {

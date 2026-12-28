@@ -28,7 +28,7 @@ import {
 } from '../jsonl-rpc.js';
 import { AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
-import { parseAcpAvailableCommands, scanAcpDiskSkills, type AcpSkillDriver } from './acp-skills.js';
+import { acpSkillDirsSignature, parseAcpAvailableCommands, scanAcpDiskSkills, type AcpSkillDriver } from './acp-skills.js';
 
 const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
   own: '沿用 CLI 配置', ask: '逐项确认', 'accept-edits': '自动接受编辑', auto: '智能代审', 'full-access': '完全访问',
@@ -94,7 +94,12 @@ export interface AcpDriverOptions {
   secrets?: readonly string[];
   /** The 5-choice state the session starts in; `open`'s `permission` / `policy` win when given. */
   permission?: AgentPermissionState;
-  /** Absent means `sandboxed-worker`: only a direct conversation may get launch-granted full access. */
+  /**
+   * Execution scope for this driver instance. Absent defaults to `'sandboxed-worker'`: only a
+   * direct desktop conversation may get launch-granted full access or disk skill traversal.
+   * Security invariant: direct sessions MUST pass `executionScope: 'direct'` here at construction;
+   * `open()` and `startTurn()` only narrow `direct -> sandboxed-worker` and never widen back.
+   */
   executionScope?: PermissionExecutionScope;
   /** The process was spawned with the spec's `fullAccessArgs` (see `acpLaunchArgs`). */
   launchedFullAccess?: boolean;
@@ -230,7 +235,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private currentModel: string | null = null;
   private modelOptions: { id: string; name: string; description: string }[] = [];
   private skillOptions: CodexSkillOption[] = [];
-  private cachedDiskSkills: { cwd: string; skills: CodexSkillOption[] } | null = null;
+  private cachedDiskSkills: { cwd: string; dirSig: string; skills: CodexSkillOption[] } | null = null;
   private readonly scanDiskSkills: typeof scanAcpDiskSkills;
   private openCwd: string | null = null;
   private modelConfigId: string | null = null;
@@ -261,6 +266,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.mcpServers = options.mcpServers ?? [];
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
+    // Security invariant: defaults to `'sandboxed-worker'`; later calls may only narrow to
+    // `'sandboxed-worker'`, never widen from `'sandboxed-worker'` to `'direct'`.
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.launchedFullAccess = options.launchedFullAccess === true;
     this.scanDiskSkills = options.scanDiskSkills ?? scanAcpDiskSkills;
@@ -382,24 +389,41 @@ export class AcpSessionDriver implements AgentSessionDriver {
   }
 
   /**
-   * Scans disk skills only for direct desktop sessions and caches them per `cwd` so
-   * `available_commands_update` reuses the `open()` scan instead of synchronously traversing disk twice.
+   * Scans disk skills only for direct desktop sessions and caches them per `(cwd, dirSig)` so
+   * `available_commands_update` reuses the `open()` scan when top-level skill directories have not
+   * changed, while still detecting newly added/removed local skills during a long session.
    * Headless workers (`sandboxed-worker`) have no skill picker and skip disk traversal completely.
    */
   private loadDiskSkills(skillDriver: AcpSkillDriver, cwd: string, refresh = false): CodexSkillOption[] {
     if (this.scope === 'sandboxed-worker') return [];
-    if (!refresh && this.cachedDiskSkills && this.cachedDiskSkills.cwd === cwd) {
+    const dirSig = acpSkillDirsSignature(skillDriver, cwd, { env: this.env });
+    if (
+      !refresh
+      && this.cachedDiskSkills
+      && this.cachedDiskSkills.cwd === cwd
+      && this.cachedDiskSkills.dirSig === dirSig
+    ) {
       return this.cachedDiskSkills.skills;
     }
     const skills = this.scanDiskSkills(skillDriver, cwd, { env: this.env });
-    this.cachedDiskSkills = { cwd, skills };
+    this.cachedDiskSkills = { cwd, dirSig, skills };
     return skills;
   }
 
+  /**
+   * Opens or resumes the ACP session.
+   *
+   * Security invariant for `executionScope`: this parameter may only narrow `this.scope`
+   * (`direct -> sandboxed-worker`) and MUST NEVER widen `'sandboxed-worker'` to `'direct'`.
+   * Direct desktop sessions must declare `executionScope: 'direct'` in the constructor options;
+   * otherwise both permissions and disk skill scanning stay restricted to `'sandboxed-worker'`.
+   */
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
+    // Narrow-only security invariant: must run before `loadDiskSkills` and any session setup so a
+    // narrowed worker never traverses disk skills or exercises direct-session privileges.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.opening = true;
     this.openCwd = cwd;
