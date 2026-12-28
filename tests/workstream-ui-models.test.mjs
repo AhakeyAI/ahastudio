@@ -66,6 +66,21 @@ test('task receipt card: a running CreateTask falls back to its arguments; long 
   assert.equal(m.parseTaskToolCard({ kind: 'tool_call', tool: 'ListTasks' }), null);
 });
 
+test('task receipt card: a SpawnAgent that opened its task shows that task; other spawns stay plain rows', () => {
+  const call = (args, output, over = {}) => ({ kind: 'tool_call', tool: 'mcp__aha__SpawnAgent', args: JSON.stringify(args), output: JSON.stringify(output), error: null, status: 'completed', ...over });
+  const item = call({ handle: 'fixer', brief: 'Fix add()', taskTitle: '修 add' }, { agentId: 'wsa_1', handle: 'fixer', cliId: 'codex', taskId: 'TASK-4', queuedFor: '名额已满' });
+  assert.equal(m.isWorkstreamTaskToolItem(item), true);
+  const card = m.parseTaskToolCard(item);
+  assert.deepEqual([card.heading, card.title, card.notes, card.status], ['Create Task · TASK-4', '修 add', 'Fix add()', 'in_progress']);
+  assert.deepEqual(card.links, [{ kind: 'session', label: '@fixer', target: 'wsa_1' }]);
+  assert.deepEqual(card.fields, [['CLI', 'codex'], ['排队', '名额已满']]);
+  const failed = m.parseTaskToolCard(call({ handle: 'fixer', brief: 'x', taskTitle: 'y' }, { ok: false, error: '@fixer 已存在' }));
+  assert.deepEqual([failed.taskId, failed.status, failed.error], [null, null, '@fixer 已存在']);
+  const plain = call({ handle: 'fixer', brief: 'x', taskId: 'TASK-1' }, { taskId: 'TASK-1' });
+  assert.equal(m.isWorkstreamTaskToolItem(plain), false);
+  assert.equal(m.parseTaskToolCard(plain), null);
+});
+
 test('AskUser card model: pending queue order, counter, recommended options and complete answers only', () => {
   const item = (id, createdAt, status = 'pending') => ({
     id, workstreamId: 'ws_1', askedByAgentId: 'wsa_o', taskId: null, status, createdAt, answeredAt: null,

@@ -331,6 +331,20 @@ test('stand-in: read-only on a CLI that cannot enforce it is refused with the re
   assert.deepEqual([host.tool_ListAgents({}).capacity.maxRunning, host.tool_ListAgents({}).capacity.maxRunningPerCli], [4, 2]);
 });
 
+test('stand-in SpawnAgent(taskTitle) opens the task as the app does and counts as bound to one', () => {
+  const host = new StandInHost(makeWorld({ workstream: {
+    id: 'ws-eval', title: 'calc', goal: '', primaryRepoId: 'calc', repos: [{ repoId: 'calc', label: 'calc', rootPath: 'C:/eval/calc', defaultBranch: 'main' }],
+    autonomy: { isolateWritableTasks: false },
+  } }));
+  const args = { handle: 'fixer', brief: 'Fix add()', cli: 'codex', taskTitle: 'Fix add' };
+  assert.throws(() => host.tool_SpawnAgent({ ...args, repoId: 'nope' }));
+  assert.equal(host.world.tasks.length, 0);
+  const result = host.tool_SpawnAgent(args);
+  const [task] = host.world.tasks;
+  assert.deepEqual([task.id, task.title, task.notes, task.status, task.assigneeAgentId], [result.taskId, 'Fix add', 'Fix add()', 'in_progress', result.agentId]);
+  passes(spawnsForTask, turn({ calls: [call('SpawnAgent', args, { result })] }));
+  assert.throws(() => host.tool_SpawnAgent({ ...args, handle: 'b', taskId: task.id }), (error) => error.code === 'invalid_argument' || error.data?.code === 'invalid_argument' || /taskTitle/.test(error.message));
+});
 test('objective scenarios: the real idle wake, and each grade tells the right move from the wrong ones', async () => {
   const report = (status, over) => turn({ calls: [call('ReportObjective', { status }, over)], tools: ['Read'] });
   const messaged = turn({ calls: [call('SendMessage', { sessionId: '@fixer' })], tools: ['Read'] });
