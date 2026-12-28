@@ -1,9 +1,14 @@
-import { spawn } from 'node:child_process';
-import { win32 } from 'node:path';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// The job owns Codex and its MCP/command descendants. Windows closes the job on
+// The job owns the child CLI and its MCP/command descendants. Windows closes the job on
 // launcher exit, including after a crash. The launcher also watches Electron.
-const launcher = String.raw`
+// Kept as Level-3 fallback when neither the prebuilt exe nor csc.exe is available.
+const powershellLauncher = String.raw`
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 try {
@@ -148,23 +153,183 @@ public static class AhaCodexJob {
 }
 `;
 
-function quoteWindowsArgument(argument: string): string {
+export type WindowsJobLauncherResolution =
+  | { kind: 'prebuilt'; exePath: string }
+  | { kind: 'compiled'; exePath: string }
+  | { kind: 'powershell' };
+
+export interface ResolveWindowsJobLauncherOptions {
+  /** Override prebuilt exe path for testing. */
+  prebuiltExePath?: string;
+  /** Override candidate C# source paths for Level-2 compilation testing. */
+  sourcePaths?: readonly string[];
+  /** Override cache directory for Level-2 compiled exe (defaults to os.tmpdir()). */
+  cacheDir?: string;
+  /** Override Windows SystemRoot used to locate csc.exe. */
+  systemRoot?: string;
+  /** Override csc.exe path (pass null to simulate missing csc.exe). */
+  cscPath?: string | null;
+  /** Override compilation step for deterministic tests. */
+  compile?: (cscPath: string, sourcePath: string, outExePath: string) => void;
+}
+
+const CSC_COMPILE_TIMEOUT_MS = 30_000;
+
+let cachedResolution: WindowsJobLauncherResolution | null = null;
+let cachedEncodedPowershell: string | null = null;
+
+/** Rewrites an app.asar file path to its asarUnpack location, matching repo convention. */
+export function unpackAsarPath(filePath: string): string {
+  return filePath.replace(/\.asar([\\/])/, '.asar.unpacked$1');
+}
+
+export function quoteWindowsArgument(argument: string): string {
   const escaped = argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
   return '"' + escaped + '"';
 }
 
-export function spawnWindowsCodexJob(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
-  const powershell = win32.join(process.env.SystemRoot ?? 'C:\\Windows',
-    'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  return spawn(powershell, [
-    '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(launcher, 'utf16le').toString('base64'),
-  ], {
-    cwd, windowsHide: true, stdio: 'pipe',
-    env: {
-      ...env,
-      AHA_PILOT_JOB_FILE: file,
-      AHA_PILOT_JOB_ARGS: [file, ...args].map(quoteWindowsArgument).join(' '),
-      AHA_PILOT_JOB_OWNER: String(process.pid),
+export function findWindowsCsc(
+  systemRoot: string = process.env.SystemRoot ?? 'C:\\Windows',
+  exists: (candidate: string) => boolean = existsSync,
+): string | null {
+  const candidates = [
+    win32.join(systemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    win32.join(systemRoot, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+function defaultPrebuiltExePath(): string {
+  return unpackAsarPath(fileURLToPath(new URL('./aha-job-launcher.exe', import.meta.url)));
+}
+
+function defaultSourcePaths(): string[] {
+  const bundled = unpackAsarPath(fileURLToPath(new URL('./aha-job-launcher.cs', import.meta.url)));
+  const here = dirname(fileURLToPath(import.meta.url));
+  const repoSource = resolve(here, '..', '..', 'electron', 'orchestration', 'aha-job-launcher.cs');
+  return bundled === repoSource ? [bundled] : [bundled, repoSource];
+}
+
+function defaultCompileWithCsc(cscPath: string, sourcePath: string, outExePath: string): void {
+  execFileSync(
+    cscPath,
+    ['/nologo', '/optimize+', '/target:exe', '/platform:anycpu', `/out:${outExePath}`, sourcePath],
+    { windowsHide: true, timeout: CSC_COMPILE_TIMEOUT_MS, stdio: 'ignore' },
+  );
+}
+
+function resolveLauncherUncached(options?: ResolveWindowsJobLauncherOptions): WindowsJobLauncherResolution {
+  // Level 1: Prebuilt exe compiled at build time (dist-electron or app.asar.unpacked).
+  const prebuiltExePath = options?.prebuiltExePath ?? defaultPrebuiltExePath();
+  if (existsSync(prebuiltExePath)) {
+    return { kind: 'prebuilt', exePath: prebuiltExePath };
+  }
+
+  // Level 2: One-time atomic compile of aha-job-launcher.cs into a content-hashed temp exe.
+  try {
+    const sourceCandidates = options?.sourcePaths ?? defaultSourcePaths();
+    const sourcePath = sourceCandidates.find((candidate) => existsSync(candidate));
+    const cscPath = options && 'cscPath' in options
+      ? (options.cscPath ?? null)
+      : findWindowsCsc(options?.systemRoot);
+    if (sourcePath && cscPath) {
+      const sourceBytes = readFileSync(sourcePath);
+      const hash = createHash('sha256').update(sourceBytes).digest('hex').slice(0, 16);
+      const cacheDir = options?.cacheDir ?? tmpdir();
+      const targetExe = join(cacheDir, `aha-job-launcher-${hash}.exe`);
+      if (existsSync(targetExe)) {
+        return { kind: 'compiled', exePath: targetExe };
+      }
+      mkdirSync(cacheDir, { recursive: true });
+      const tmpExe = join(cacheDir, `aha-job-launcher-${hash}.${process.pid}.${randomBytes(6).toString('hex')}.tmp.exe`);
+      const compile = options?.compile ?? defaultCompileWithCsc;
+      try {
+        compile(cscPath, sourcePath, tmpExe);
+        try {
+          renameSync(tmpExe, targetExe);
+        } catch (error) {
+          // Another process may have published the same content-hashed exe concurrently.
+          if (!existsSync(targetExe)) throw error;
+        }
+      } finally {
+        rmSync(tmpExe, { force: true });
+      }
+      if (existsSync(targetExe)) {
+        return { kind: 'compiled', exePath: targetExe };
+      }
+    }
+  } catch {
+    // Any compilation or filesystem error falls through seamlessly to Level 3.
+  }
+
+  // Level 3: Legacy PowerShell + Add-Type fallback.
+  return { kind: 'powershell' };
+}
+
+/**
+ * Resolves the Windows Job Object launcher using the 3-tier fallback strategy:
+ * prebuilt exe -> content-hashed csc.exe cache -> PowerShell Add-Type.
+ * Calling without options uses and populates the in-process cache.
+ */
+export function resolveWindowsJobLauncher(options?: ResolveWindowsJobLauncherOptions): WindowsJobLauncherResolution {
+  if (options) {
+    return resolveLauncherUncached(options);
+  }
+  if (!cachedResolution) {
+    cachedResolution = resolveLauncherUncached();
+  }
+  return cachedResolution;
+}
+
+/** Spawns a child under a specific resolved launcher mode (used by spawnWindowsCodexJob and tests). */
+export function spawnWindowsCodexJobWithLauncher(
+  resolution: WindowsJobLauncherResolution,
+  file: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams {
+  const jobEnv: NodeJS.ProcessEnv = {
+    ...env,
+    AHA_PILOT_JOB_FILE: file,
+    AHA_PILOT_JOB_ARGS: [file, ...args].map(quoteWindowsArgument).join(' '),
+    AHA_PILOT_JOB_OWNER: String(process.pid),
+  };
+
+  if (resolution.kind !== 'powershell') {
+    return spawn(resolution.exePath, [], {
+      cwd,
+      windowsHide: true,
+      stdio: 'pipe',
+      env: jobEnv,
+    });
+  }
+
+  const powershell = win32.join(
+    process.env.SystemRoot ?? 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  if (!cachedEncodedPowershell) {
+    cachedEncodedPowershell = Buffer.from(powershellLauncher, 'utf16le').toString('base64');
+  }
+  return spawn(
+    powershell,
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', cachedEncodedPowershell],
+    {
+      cwd,
+      windowsHide: true,
+      stdio: 'pipe',
+      env: jobEnv,
     },
-  });
+  );
+}
+
+export function spawnWindowsCodexJob(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
+  return spawnWindowsCodexJobWithLauncher(resolveWindowsJobLauncher(), file, args, cwd, env);
 }
