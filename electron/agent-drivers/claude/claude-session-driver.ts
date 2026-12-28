@@ -147,6 +147,8 @@ export interface ClaudeDriverOptions {
   };
   /** Credentials the process was given, redacted from everything the driver reports. */
   secrets?: readonly string[];
+  /** Optional disk skill scanner override (used by tests). */
+  scanDiskSkills?: typeof scanClaudeDiskSkills;
 }
 
 const AHA_MCP_FINAL_STATES = new Set(['connected', 'failed', 'needs-auth', 'disabled']);
@@ -218,6 +220,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private rawModels: unknown[] = [];
   private modelOptions: CodexModelOption[] = [];
   private skillOptions: CodexSkillOption[] = [];
+  private readonly scanDiskSkills: typeof scanClaudeDiskSkills;
   private currentModel: string | null = null;
   private currentEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
@@ -251,6 +254,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.setupTimeoutMs = options.setupTimeoutMs ?? 60_000;
     this.ahaMcp = options.ahaMcp ?? null;
     this.secrets = options.secrets ?? [];
+    this.scanDiskSkills = options.scanDiskSkills ?? scanClaudeDiskSkills;
     this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
     this.proc = new AgentProcessHandle(child, this.secrets);
     this.rpc = new JsonlRpc(child.stdout, child.stdin, CLAUDE_CONTROL_ENVELOPE, {
@@ -314,7 +318,9 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       this.readCapabilities(init.capabilities);
       const initPermMode = asNonEmptyText(init.current_permission_mode);
       if (initPermMode) this.currentPermissionMode = initPermMode as ClaudePermissionMode;
-      this.skillOptions = parseClaudeCommands(init.commands, scanClaudeDiskSkills(cwd));
+      // Headless Workstream/Swarm workers have no UI skill picker; skip synchronous disk traversal.
+      const diskSkills = this.scope === 'sandboxed-worker' ? [] : this.scanDiskSkills(cwd);
+      this.skillOptions = parseClaudeCommands(init.commands, diskSkills);
 
       const initModels = asArray(init.models);
       if (initModels.length > 0) {
