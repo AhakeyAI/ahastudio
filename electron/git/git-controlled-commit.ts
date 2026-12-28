@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { FULL_GIT_OID, runGitCommand, validateRepoRelativePath } from './git-exec.js';
@@ -90,6 +91,18 @@ function samePath(a: string, b: string) {
   return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function sameCanonicalDir(a: string, b: string): boolean {
+  return samePath(canonicalDir(a), canonicalDir(b));
+}
+
 async function sameDir(a: string, b: string) {
   if (samePath(a, b)) return true;
   const [ra, rb] = await Promise.all([realpath(a).catch(() => null), realpath(b).catch(() => null)]);
@@ -164,7 +177,11 @@ export async function captureWorktreeBaseline(input: {
   { ok: true; baseline: WorktreeBaseline } | ControlledCommitFailure
 > {
   const pre = input.repo;
-  const repo = pre && pre.rootPath && pre.commonDir && pre.head && FULL_GIT_OID.test(pre.head)
+  const preMatches = Boolean(
+    pre && pre.rootPath && pre.commonDir && pre.head && FULL_GIT_OID.test(pre.head)
+    && sameCanonicalDir(pre.rootPath, input.worktreePath),
+  );
+  const repo = preMatches && pre
     ? { ok: true as const, rootPath: resolve(pre.rootPath), commonDir: resolve(pre.commonDir), branch: pre.branch, head: pre.head }
     : await inspectGitRepo(input.worktreePath).catch(() => null);
   if (!repo || !repo.ok || !repo.rootPath || !repo.commonDir) return fail('not_repo', '不是 Git 工作树');
