@@ -21,6 +21,7 @@ public static class AhaJobLauncher {
   private const uint INFINITE = 0xFFFFFFFF;
   private const uint FORMAT_MESSAGE_IGNORE_INSERTS = 0x00000200;
   private const uint FORMAT_MESSAGE_FROM_SYSTEM = 0x00001000;
+  private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
   [StructLayout(LayoutKind.Sequential)]
   private struct BasicLimits {
@@ -132,9 +133,14 @@ public static class AhaJobLauncher {
   }
 
   private static IntPtr Inherit(int handle) {
+    IntPtr raw = GetStdHandle(handle);
+    // INVALID_HANDLE_VALUE (-1) equals the GetCurrentProcess() pseudo-handle; never duplicate it.
+    if (raw == IntPtr.Zero || raw == INVALID_HANDLE_VALUE) {
+      return IntPtr.Zero;
+    }
     IntPtr result;
     IntPtr self = GetCurrentProcess();
-    Check(DuplicateHandle(self, GetStdHandle(handle), self, out result, 0, true, DUPLICATE_SAME_ACCESS));
+    Check(DuplicateHandle(self, raw, self, out result, 0, true, DUPLICATE_SAME_ACCESS));
     return result;
   }
 
@@ -199,12 +205,15 @@ public static class AhaJobLauncher {
       output = Inherit(-11);
       error = Inherit(-12);
 
+      bool hasStdHandles = input != IntPtr.Zero || output != IntPtr.Zero || error != IntPtr.Zero;
       StartupInfoEx startup = new StartupInfoEx();
       startup.Start.Size = Marshal.SizeOf(typeof(StartupInfoEx));
-      startup.Start.Flags = STARTF_USESTDHANDLES;
-      startup.Start.Input = input;
-      startup.Start.Output = output;
-      startup.Start.Error = error;
+      if (hasStdHandles) {
+        startup.Start.Flags = STARTF_USESTDHANDLES;
+        startup.Start.Input = input;
+        startup.Start.Output = output;
+        startup.Start.Error = error;
+      }
       startup.Attributes = list;
 
       Check(CreateProcess(
@@ -212,7 +221,7 @@ public static class AhaJobLauncher {
         new StringBuilder(commandLine),
         IntPtr.Zero,
         IntPtr.Zero,
-        true,
+        hasStdHandles,
         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
         IntPtr.Zero,
         null,
