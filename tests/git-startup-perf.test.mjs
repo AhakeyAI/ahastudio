@@ -150,18 +150,24 @@ test('prepareWorkerWorktreePlacement and captureWorktreeBaseline eliminate redun
   assert.equal(listed.calls.length, 1, `expected 1 git process for listGitWorktrees, got ${listed.calls.join(' | ')}`);
   assert.equal(listed.result.ok, true);
 
-  // Creating a worktree from inspected.head: 1 inspect + 1 worktree list + 1 lock-inner inspect + 1 worktree add = 4 git processes.
+  // Creating a worktree from inspected.head: 2 rev-parse (outer + lock-inner), 1 worktree list, 1 worktree add
+  // (ignoring git worktree add's internal branch/reset child processes), and 0 redundant symbolic-ref / verify HEAD calls.
   const placedTrace = await traceGitCalls(root, () => prepareWorkerWorktreePlacement({
     baseCwd: repo,
     taskId: 'TASK-3',
     name: 'worker-a',
     worktree: true,
   }));
-  assert.equal(
-    placedTrace.calls.length,
-    4,
-    `expected 4 git processes for placement, got ${placedTrace.calls.length}: ${placedTrace.calls.join(' | ')}`,
-  );
+  const revParses = placedTrace.calls.filter((c) => c.startsWith('rev-parse '));
+  const worktreeLists = placedTrace.calls.filter((c) => c.startsWith('worktree list '));
+  const worktreeAdds = placedTrace.calls.filter((c) => c.startsWith('worktree add '));
+  const symbolicRefs = placedTrace.calls.filter((c) => c.startsWith('symbolic-ref '));
+  const verifyHeadCalls = placedTrace.calls.filter((c) => c.includes('--verify') && c.includes('HEAD^{commit}'));
+  assert.equal(revParses.length, 2, `expected 2 rev-parse calls (outer + lock-inner inspect), got ${revParses.length}: ${placedTrace.calls.join(' | ')}`);
+  assert.equal(worktreeLists.length, 1, `expected 1 worktree list call, got ${worktreeLists.length}: ${placedTrace.calls.join(' | ')}`);
+  assert.equal(worktreeAdds.length, 1, `expected 1 worktree add call, got ${worktreeAdds.length}: ${placedTrace.calls.join(' | ')}`);
+  assert.equal(symbolicRefs.length, 0, `expected 0 redundant symbolic-ref calls: ${placedTrace.calls.join(' | ')}`);
+  assert.equal(verifyHeadCalls.length, 0, `expected 0 redundant resolveFullHeadCommit calls: ${placedTrace.calls.join(' | ')}`);
   const placed = placedTrace.result;
   assert.equal(placed.baseCommit, head);
   assert.equal(placed.ownsWorktree, true);
@@ -241,10 +247,16 @@ test('workerGitEnvironment shares cache across worktrees via commonDir and inval
 });
 
 test('MemoryProjects caches repo bindings across worktrees and invalidates when repo is deleted or replaced', async (t) => {
-  const root = tempRoot(t, 'aha-mem-proj-cache-');
-  const profile = await openProfile(join(root, 'profile'));
-  t.after(() => profile.close());
-  const projects = await MemoryProjects.open(profile.appState);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aha-mem-proj-cache-')));
+  let projects = null;
+  let profile = null;
+  t.after(async () => {
+    try { await projects?.settled(); } catch { /* best-effort teardown */ }
+    try { await profile?.close(); } catch { /* best-effort teardown */ }
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  profile = await openProfile(join(root, 'profile'));
+  projects = await MemoryProjects.open(profile.appState);
 
   const repo = initRepo(join(root, 'repo'));
   const wt = join(root, 'wt1');
@@ -271,11 +283,17 @@ test('MemoryProjects caches repo bindings across worktrees and invalidates when 
   rmSync(join(disposable, '.git'), { recursive: true, force: true });
   assert.equal(await projects.bind(disposable), null, 'deleted .git must invalidate cached binding');
 
-  // Re-initializing a brand-new repo at the same path must produce a new projectId (not stale dispId).
+  // Re-initializing a brand-new repo at the same path produces a different filesystem identity:
+  // cache must invalidate so MemoryProjects.register refuses to cross-bind (returns null).
   initRepo(disposable);
   const replacedId = await projects.bind(disposable);
-  assert.ok(replacedId);
-  assert.notEqual(replacedId, dispId);
+  assert.equal(replacedId, null, 're-initialized repo at same commonDir with new identity must be refused instead of returning stale dispId');
+
+  // A new repository at a distinct path binds to a fresh projectId cleanly.
+  const otherRepo = initRepo(join(root, 'other-repo'));
+  const otherId = await projects.bind(otherRepo);
+  assert.ok(otherId);
+  assert.notEqual(otherId, dispId);
 });
 
 test('readTurnGitSnapshot single-flight deduplicates concurrent calls across worktrees while turnGitChanges stays fresh', async (t) => {
@@ -317,15 +335,30 @@ test('readTurnGitSnapshot single-flight deduplicates concurrent calls across wor
 });
 
 test('WorkstreamAgentRunner overlaps startDriver, readTurnGitSnapshot, and loadBrainPrompt, and fails cleanly without calling BrainDelivery.begin or polluting memory', async (t) => {
-  const root = tempRoot(t, 'aha-ws-parallel-');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aha-ws-parallel-')));
+  let runner = null;
+  let memory = null;
+  let projects = null;
+  let profile = null;
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  // Single ordered teardown: node:test executes t.after hooks FIFO, so close handles before rmSync.
+  t.after(async () => {
+    process.off('unhandledRejection', onUnhandled);
+    try { await runner?.close(); } catch { /* best-effort teardown */ }
+    try { await projects?.settled(); } catch { /* best-effort teardown */ }
+    try { await memory?.record.historySettled(); } catch { /* best-effort teardown */ }
+    try { await profile?.close(); } catch { /* best-effort teardown */ }
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
   const repo = initRepo(join(root, 'repo'));
   const store = await runtimeStore(t, root);
-  const profile = await openProfile(join(root, 'profile'));
-  t.after(() => profile.close());
+  profile = await openProfile(join(root, 'profile'));
 
-  const memory = new AutoMemory(join(root, 'memory'), { database: profile.appState });
-  t.after(() => memory.record.historySettled());
-  const projects = await MemoryProjects.open(profile.appState);
+  memory = new AutoMemory(join(root, 'memory'), { database: profile.appState });
+  projects = await MemoryProjects.open(profile.appState);
   const projectId = await projects.bind(repo);
   await memory.quickAdd(projectId, 'Rule: 始终先跑 typecheck');
 
@@ -339,10 +372,6 @@ test('WorkstreamAgentRunner overlaps startDriver, readTurnGitSnapshot, and loadB
   });
 
   const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => repo });
-  const unhandled = [];
-  const onUnhandled = (err) => unhandled.push(err);
-  process.on('unhandledRejection', onUnhandled);
-  t.after(() => process.off('unhandledRejection', onUnhandled));
 
   // Case 1: startDriver fails while loadBrainPrompt is in flight -> no unhandledRejection, delivery.begin NOT called, MemorySessionSync NOT polluted.
   let openShouldFail = true;
@@ -377,7 +406,7 @@ test('WorkstreamAgentRunner overlaps startDriver, readTurnGitSnapshot, and loadB
   );
 
   let deliveryFailed = null;
-  const runner = new WorkstreamAgentRunner({
+  runner = new WorkstreamAgentRunner({
     store,
     brainPrompt,
     issueCredentials: () => ({ url: 'http://127.0.0.1:1/ws', token: 'tok' }),
@@ -422,7 +451,6 @@ test('WorkstreamAgentRunner overlaps startDriver, readTurnGitSnapshot, and loadB
       };
     },
   });
-  t.after(() => runner.close());
 
   openDelayMs = 30;
   brainDelayMs = 120;
@@ -461,23 +489,33 @@ test('WorkstreamAgentRunner overlaps startDriver, readTurnGitSnapshot, and loadB
 });
 
 test('SwarmService overlaps startDriver, readTurnGitSnapshot, and loadBrainPrompt, and fails cleanly without calling BrainDelivery.begin', async (t) => {
-  const root = tempRoot(t, 'aha-sw-parallel-');
-  const repo = initRepo(join(root, 'repo'));
-  const { mesh } = await runtimeMesh(t, root);
-  const profile = await openProfile(join(root, 'profile'));
-  t.after(() => profile.close());
-
-  const memory = new AutoMemory(join(root, 'memory'), { database: profile.appState });
-  t.after(() => memory.record.historySettled());
-  const projects = await MemoryProjects.open(profile.appState);
-  const projectId = await projects.bind(repo);
-  await memory.quickAdd(projectId, 'Rule: Swarm 成员只读记忆');
-  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => repo });
-
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aha-sw-parallel-')));
+  let swarm = null;
+  let memory = null;
+  let projects = null;
+  let profile = null;
   const unhandled = [];
   const onUnhandled = (err) => unhandled.push(err);
   process.on('unhandledRejection', onUnhandled);
-  t.after(() => process.off('unhandledRejection', onUnhandled));
+  // Single ordered teardown: node:test executes t.after hooks FIFO, so close handles before rmSync.
+  t.after(async () => {
+    process.off('unhandledRejection', onUnhandled);
+    try { await swarm?.dispose(); } catch { /* best-effort teardown */ }
+    try { await projects?.settled(); } catch { /* best-effort teardown */ }
+    try { await memory?.record.historySettled(); } catch { /* best-effort teardown */ }
+    try { await profile?.close(); } catch { /* best-effort teardown */ }
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const repo = initRepo(join(root, 'repo'));
+  const { mesh } = await runtimeMesh(t, root);
+  profile = await openProfile(join(root, 'profile'));
+
+  memory = new AutoMemory(join(root, 'memory'), { database: profile.appState });
+  projects = await MemoryProjects.open(profile.appState);
+  const projectId = await projects.bind(repo);
+  await memory.quickAdd(projectId, 'Rule: Swarm 成员只读记忆');
+  const sync = new MemorySessionSync(memory, projects, { enabled: () => true, cwdOf: () => repo });
 
   let openShouldFail = true;
   let beginCalls = 0;
@@ -508,7 +546,7 @@ test('SwarmService overlaps startDriver, readTurnGitSnapshot, and loadBrainPromp
     },
   );
 
-  const swarm = new SwarmService({
+  swarm = new SwarmService({
     store: mesh,
     brainPrompt,
     availableClis: () => ['codex'],
@@ -551,7 +589,6 @@ test('SwarmService overlaps startDriver, readTurnGitSnapshot, and loadBrainPromp
       };
     },
   });
-  t.after(() => swarm.dispose());
 
   const session = await swarm.createSwarm({ title: 'ParallelSwarm', objective: 'Check', repoPath: repo, targetBranch: 'main', mode: 'swarm' });
   const coord = { swarmId: session.id, role: 'coordinator', name: 'coordinator' };
