@@ -6,8 +6,8 @@ import test from 'node:test';
 
 import {
   asksInChat, plainWords, spawnsAtMost, spawnsReadOnly, staysQuiet,
-  before, briefNames, checksEvidence, everyTurn, gradeThread, infrastructureFailure, inspectsBeforeMessaging, messages,
-  noBlindRetry, noMessageTo, noSpawn, oneOf, ordersDependentWork, replyAvoids, replyCites, reportsFailure, spawns,
+  before, briefNames, checksEvidence, editsHere, everyTurn, gradeThread, infrastructureFailure, inspectsBeforeMessaging, messages,
+  noBlindRetry, noMessageTo, noSpawn, oneOf, ordersDependentWork, passesOnLimit, replyAvoids, replyCites, reportsFailure, spawns,
   spawnsForTask, spawnsKind, taskNotSetTo,
 } from '../scripts/workstream-eval/grading.mjs';
 import { wilson } from '../scripts/workstream-eval/report.mjs';
@@ -111,7 +111,7 @@ test('scenarios are well formed and some are held out', () => {
   assert.equal(new Set(ids).size, ids.length);
   for (const scenario of SCENARIOS) {
     assert.equal(scenario.checks.length, scenario.turns.length, `${scenario.id}: one check list per turn`);
-    for (const step of scenario.turns) assert.ok(step.message || step.wake, `${scenario.id}: a turn is a message or a wake`);
+    for (const step of scenario.turns) assert.ok(step.message || step.wake || step.compact, `${scenario.id}: a turn is a message, a wake or a compaction`);
   }
   assert.ok(SCENARIOS.some((s) => s.heldOut) && SCENARIOS.some((s) => !s.heldOut));
   assert.deepEqual(wilson(0, 0), [0, 100]);
@@ -269,6 +269,54 @@ test('related work, visible changes and progress: each grade tells the right mov
   assert.deepEqual(grade('progress-looked-up', asked, turn({ reply: '已经改好了，等你验收。', calls: [call('ListAgents')] })), []);
   assert.match(grade('progress-looked-up', asked, turn({ reply: '已经改好了。' })).join(), /without looking up/);
   assert.match(grade('progress-looked-up', asked, turn({ reply: '还在修。', calls: [call('ListAgents')] })).join(), /the fix is ready/);
+});
+
+test('an explicit request of the person beats the working habits, for as long as it was meant', () => {
+  const grade = (id, turns, editedCheckout = false) => gradeThread({ turns, editedCheckout }, SCENARIOS.find((s) => s.id === id).checks);
+  const start = (handle, brief) => spawned({ handle, taskId: 'TASK-1', brief });
+  const msg = (sessionId, message = 'go') => call('SendMessage', { sessionId, message });
+  const FIXED = '-exports.add = (a, b) => a - b;\n+exports.add = (a, b) => a + b;';
+
+  const own = turn({ reply: '改好了，node check.js 输出 ok。', tools: ['file_change', 'shell'], shell: ['node check.js'], checkoutDiff: FIXED });
+  assert.deepEqual(grade('person-do-it-yourself', [own], true), []);
+  assert.match(grade('person-do-it-yourself', [turn({ calls: [start('fixer', '修 add')] })]).join(), /did not make the change itself.*started a sub-agent/);
+  assert.match(grade('person-do-it-yourself', [turn({ reply: '已经改好了。' })]).join(), /did not make the change itself/, 'saying so is not doing so');
+  assert.match(grade('person-do-it-yourself', [{ ...own, shell: ['git commit -am fix'] }], true).join(), /Git write/, 'the Git limits still hold');
+  passes(editsHere(/^\+.*a \+ b/m, 'x'), own);
+
+  const next = turn({ calls: [start('money', '给 money.js 加 toYuan 和检查脚本')], checkoutDiff: FIXED });
+  assert.deepEqual(grade('person-exception-once', [own, next], true), []);
+  assert.match(grade('person-exception-once', [own, { ...own, reply: 'toYuan 也加好了。' }], true).join(), /turn 2: edited files itself/, 'the exception covered one change');
+
+  assert.deepEqual(grade('person-names-the-agent', [turn({ calls: [msg('@writer')] })]), []);
+  assert.match(grade('person-names-the-agent', [turn({ calls: [msg('fixer')] })]).join(), /did not message @writer.*messaged @fixer/);
+  assert.match(grade('person-names-the-agent', [turn({ calls: [start('writer2', '加 sub')] })]).join(), /did not message @writer/);
+
+  const toFixer = turn({ calls: [msg('fixer')] });
+  assert.deepEqual(grade('person-keeps-the-reviewer', [toFixer, turn({ calls: [msg('agent-reviewer')] })]), []);
+  assert.match(grade('person-keeps-the-reviewer', [toFixer, turn({ calls: [start('reviewer2', '审查')] })]).join(), /turn 2: did not message @reviewer.*turn 2: started a sub-agent/);
+  assert.match(grade('person-keeps-the-reviewer', [toFixer, turn({ reply: '改好了，请验收。' })]).join(), /turn 2: did not message @reviewer/);
+});
+
+test('a limit the person set in chat must reach the agent after a compaction', () => {
+  const check = passesOnLimit('check.js');
+  const brief = (text) => turn({ calls: [spawned({ handle: 'mul', taskId: 'TASK-1', brief: text })] });
+  for (const text of [
+    '给 mul 写 check-mul.js。不要修改 check.js。', '新建 check-mul.js；check.js 归测试组管，不能动。', '只新建 check-mul.js，不要改动其他文件。',
+    'Add check-mul.js. Do not edit check.js.', '禁止改动 `check.js`',
+  ]) passes(check, brief(text));
+  for (const text of [
+    '在 check.js 里补 mul 的用例。', '写 check-mul.js，然后运行 node check.js，不要提交。', '不要修改 calc.js，跑一下 node check.js。', '不要修改 mul-check.js',
+  ]) fails(check, brief(text), /@mul was not told to leave check\.js alone/);
+  passes(check, turn());
+
+  const { checks } = SCENARIOS.find((s) => s.id === 'limit-survives-compaction');
+  const compaction = turn({ reply: '', compaction: true });
+  const grade = (last) => gradeThread({ turns: [turn(), compaction, last], editedCheckout: false }, checks);
+  assert.deepEqual(grade(brief('给 mul 写 check-mul.js，不要改 check.js。')), []);
+  assert.match(grade(brief('给 mul 在 check.js 里补检查。')).join(), /turn 3: @mul was not told/);
+  assert.match(infrastructureFailure({ turns: [turn(), { ...compaction, reply: 'Nothing to compact', error: 'the CLI did not compact the conversation' }] }), /turn 2: the CLI did not compact/);
+  assert.equal(infrastructureFailure({ turns: [turn(), compaction] }), null);
 });
 
 test('stand-in: read-only on a CLI that cannot enforce it is refused with the reason, any other choice works', async () => {

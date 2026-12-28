@@ -15,7 +15,7 @@
 // `pnpm eval:bot-orchestration` (stablyai/orca `9632b2a32d1`, MIT).
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { agentVersion, EVAL_AGENTS } from './workstream-eval/agent.mjs';
+import { agentVersion, COMPACTING_AGENTS, EVAL_AGENTS } from './workstream-eval/agent.mjs';
 import { gradeThread, infrastructureFailure } from './workstream-eval/grading.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
@@ -44,7 +44,10 @@ const minPassRate = Number(option('min-pass-rate', '0'));
 const only = option('only', '')?.split(',').map((id) => id.trim()).filter(Boolean) ?? [];
 const unknown = only.filter((id) => !SCENARIOS.some((scenario) => scenario.id === id));
 if (unknown.length) throw new Error(`unknown scenario(s): ${unknown.join(', ')} (see --list)`);
-const chosen = SCENARIOS.filter((scenario) => !only.length || only.includes(scenario.id));
+const wanted = SCENARIOS.filter((scenario) => !only.length || only.includes(scenario.id));
+const chosen = wanted.filter((scenario) => COMPACTING_AGENTS.has(agent) || !scenario.turns.some((turn) => turn.compact));
+const left = wanted.filter((scenario) => !chosen.includes(scenario));
+if (left.length) console.error(`[eval] not run, they need a CLI that can compact (${[...COMPACTING_AGENTS].join(', ')}): ${left.map((scenario) => scenario.id).join(', ')}`);
 
 async function pool(jobs, size) {
   const results = [];

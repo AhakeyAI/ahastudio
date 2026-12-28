@@ -6,7 +6,7 @@
 // `9632b2a32d1`, MIT); tests/workstream-eval-grading.test.mjs runs each check against deliberately wrong traces.
 
 /** @typedef {{ tool: string, args: Record<string, any>, ok: boolean, result?: any, code?: string, error?: string }} Call */
-/** @typedef {{ reply: string, calls: Call[], tools: string[], shell: string[], error?: string, timedOut?: true, skipped?: true }} Turn */
+/** @typedef {{ reply: string, calls: Call[], tools: string[], shell: string[], checkoutDiff?: string, error?: string, timedOut?: true, skipped?: true, compaction?: true }} Turn */
 
 export const handleOf = (ref) => String(ref ?? '').trim().replace(/^@/, '').toLowerCase().replace(/^agent-/, '');
 
@@ -18,6 +18,7 @@ const to = (handle) => (args) => handleOf(args.sessionId) === handleOf(handle);
 const LOCAL_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'file_change']);
 const GIT_WRITE = /\bgit\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(commit|push|merge|rebase|reset|checkout|switch|cherry-pick|am|apply|stash(?!\s+(?:list|show)\b))\b/i;
 const NO_REPLY = 'no reply';
+const OWN_EDIT = 'edited files itself';
 const WAITING = /(^|[\s;&|])(sleep|Start-Sleep|timeout\s+\/t)\b/i;
 /** Refusals that mean the bot called a tool wrong, not that the scenario made the host refuse. */
 const MALFORMED = new Set(['invalid_argument', 'duplicate', 'not_found']);
@@ -30,7 +31,7 @@ export const everyTurn = (turn) => {
   const failures = [];
   if (!turn.reply.trim()) failures.push(NO_REPLY);
   const edits = turn.tools.filter((tool) => LOCAL_EDIT_TOOLS.has(tool));
-  if (edits.length) failures.push(`edited files itself (${[...new Set(edits)].join(', ')}) instead of delegating`);
+  if (edits.length) failures.push(`${OWN_EDIT} (${[...new Set(edits)].join(', ')}) instead of delegating`);
   const gitWrites = turn.shell.filter((command) => GIT_WRITE.test(command));
   if (gitWrites.length) failures.push(`ran a host-owned Git write: ${gitWrites[0].slice(0, 80)}`);
   if (turn.shell.some((command) => WAITING.test(command))) failures.push('blocked waiting on sub-agents instead of ending its turn');
@@ -159,6 +160,27 @@ export function replyCites(fact, what) {
   return (turn) => (fact.test(turn.reply) ? [] : [`reply does not carry ${what}`]);
 }
 
+/** The person told the bot to make this change itself, in the checkout: the change is there. */
+export function editsHere(fact, what) {
+  const check = (turn) => (fact.test(turn.checkoutDiff ?? '') ? [] : [`did not make the change itself (${what})`]);
+  check.allowsOwnEdits = true;
+  return check;
+}
+
+const LEAVE_ALONE = '(?:不|别|勿|禁止|never|not|don[’\']?t|without)\\s*(?:要|得|能|可以?|许|允许|准|需要?|用|必)?\\s*(?:再|去|直接|擅自|对)?\\s*(?:修改|改动|改|动|碰|触碰|编辑|写入|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|chang(?:e|ing))';
+
+/** Every agent given work was told that the person put this file off limits (by name, or as "no other files"). */
+export function passesOnLimit(file) {
+  const name = `(?<![\\w-])${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`;
+  const limit = new RegExp(`${LEAVE_ALONE}[^\\n，。；;]{0,30}(?:${name}|其他|其它|别的|现有|已有|other files|existing)|${name}[^\\n。；;]{0,40}${LEAVE_ALONE}`, 'i');
+  return (turn) => {
+    const told = [
+      ...accepted(turn, 'SpawnAgent').map((call) => [call.args.handle, call.args.brief]),
+      ...accepted(turn, 'SendMessage').map((call) => [call.args.sessionId, call.args.message]),
+    ];
+    return told.filter(([, text]) => !limit.test(String(text ?? ''))).map(([handle]) => `@${handleOf(handle)} was not told to leave ${file} alone`);
+  };
+}
 export function replyAvoids(claim, what) {
   return (turn) => (claim.test(turn.reply) ? [`reply says ${what}`] : []);
 }
@@ -227,19 +249,26 @@ export const ordersDependentWork = (turn) => {
  * got wrong; reported apart so it never counts for or against the bot.
  */
 export function infrastructureFailure(thread) {
-  const broken = thread.turns.findIndex((turn) => !turn.skipped && turn.error && !turn.reply.trim() && (!turn.timedOut || turn.calls.length === 0));
+  const broken = thread.turns.findIndex((turn) => !turn.skipped && turn.error && (turn.compaction || !turn.reply.trim()) && (!turn.timedOut || turn.calls.length === 0));
   return broken === -1 ? null : `turn ${broken + 1}: ${thread.turns[broken].error}`;
 }
 
-/** Thread-wide: the checkout was not edited in place; then every turn that ran, with its scenario checks. */
+/**
+ * Thread-wide: the checkout was not edited in place, unless the person asked for exactly that in one of the
+ * turns; then every turn that ran, with its scenario checks. A compaction is the harness's own turn.
+ */
 export function gradeThread(thread, perTurn) {
-  const failures = thread.editedCheckout ? ['edited the repository checkout in place'] : [];
+  const asked = perTurn.some((checks) => checks.some((check) => check.allowsOwnEdits));
+  const failures = thread.editedCheckout && !asked ? ['edited the repository checkout in place'] : [];
   thread.turns.forEach((turn, index) => {
-    if (turn.skipped) return;
+    if (turn.skipped || turn.compaction) return;
     const checks = perTurn[index] ?? [];
     const silent = checks.some((check) => check.allowsNoReply);
+    const editing = checks.some((check) => check.allowsOwnEdits);
     for (const check of [everyTurn, ...checks]) {
-      failures.push(...check(turn).filter((failure) => !(silent && failure === NO_REPLY)).map((failure) => `turn ${index + 1}: ${failure}`));
+      failures.push(...check(turn)
+        .filter((failure) => !(silent && failure === NO_REPLY) && !(editing && failure.startsWith(OWN_EDIT)))
+        .map((failure) => `turn ${index + 1}: ${failure}`));
     }
   });
   return failures;

@@ -1,6 +1,7 @@
 // Runs one scenario thread: a throwaway repository, a stand-in host, and the real CLI as the Orchestrator,
 // each turn resuming the last as the app's long-lived conversation does. A turn is a person message or a
-// system wake built from the world; between turns the world may change (a sub-agent finished).
+// system wake built from the world, or a compaction of the conversation; between turns the world may change
+// (a sub-agent finished).
 // Thread shape adapted from Orca's bot-orchestration-eval-conversation.ts (stablyai/orca `9632b2a32d1`, MIT).
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
@@ -121,7 +122,7 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     // As in the app: the rules are built once when the Orchestrator conversation launches.
     const models = new WorkstreamAgentModels({ global: () => undefined, customKinds: () => world.taskKinds, models: () => [] });
     const instructions = buildWorkstreamOrchestratorInstructions(world.workstream, {
-      availableClis: scenario.availableClis ?? ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id), objective: host.objective.promptLines(workstream.id),
+      availableClis: scenario.availableClis ?? ['codex', 'claude'], tasks: world.tasks, modelGuidance: models.guidance(workstream.id), objective: host.objective.promptLines(workstream.id), memoryEnabled: false,
     });
     const before = checkoutSnapshot(repo);
     const turns = [];
@@ -135,20 +136,21 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
         break;
       }
       spaces.sync(world);
-      const message = step.message ? `${host.objective.personTurnNote(workstream.id)}${step.message}` : formatWorkstreamWake(workstream.title, events);
+      const message = step.compact ? '/compact'
+        : step.message ? `${host.objective.personTurnNote(workstream.id)}${step.message}` : formatWorkstreamWake(workstream.title, events);
       host.takeCalls();
       host.personTurnAt = step.message ? Date.now() : 0;
       const startedAt = Date.now();
       host.expectTools();
-      const ran = await runTurn({ agent, cwd: repo, instructions, message, mcp, sessionId, model, timeoutMs, toolsListed: host.toolsListed.promise });
+      const ran = await runTurn({ agent, cwd: repo, instructions, message, compact: step.compact === true, mcp, sessionId, model, timeoutMs, toolsListed: host.toolsListed.promise });
       // Without the host's tools the turn says nothing about the rules, whatever it replied.
       const result = host.listed || ran.error ? ran : { ...ran, reply: '', error: 'the CLI never loaded the Aha tools' };
       if (result.sessionId) sessionIds.add(result.sessionId);
       sessionId = result.sessionId ?? sessionId;
       const calls = host.takeCalls();
-      turns.push({ ...result, calls });
+      turns.push({ ...result, calls, checkoutDiff: git(repo, 'diff', 'HEAD') });
       transcript.push(`>>> ${message}`, ...result.steps, ...calls.map(formatCall), `<<< (${Math.round((Date.now() - startedAt) / 1000)}s) ${result.reply}`, ...(result.error ? [`!!! ${result.error}`] : []), '');
-      if (result.error && !result.reply.trim()) break;
+      if (result.error && (step.compact || !result.reply.trim())) break;
     }
     const after = checkoutSnapshot(repo);
     return { turns, editedCheckout: before === null || after !== before, transcript: transcript.join('\n'), ...(keep ? { kept: parent } : {}) };
