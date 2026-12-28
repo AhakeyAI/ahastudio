@@ -1048,6 +1048,21 @@ export class WorkstreamAgentRunner {
       const agent = this.deps.store.getAgent(workstreamId, agentId)!;
       let rt: AgentRuntime;
       let policy: AgentSessionPolicy;
+      const canWriteMemory = agent.role === 'task-agent';
+      const memoryTarget = { kind: 'agent' as const, id: agentId, workstreamId };
+      const memoryText = queue.messages.map(m => m.text).join('\n').slice(0, 2048);
+      const exposure: BrainDelivery = {};
+      let memoryAbort: AbortController | null = null;
+      let auditPromise: Promise<Awaited<ReturnType<typeof readTurnGitSnapshot>>> | null = null;
+      let preloadedMemoryPromise: Promise<string> | null = null;
+      let preloadedFreshMemory = false;
+      let preparedBrainPromise: Promise<void> | null = null;
+      const abandonPreload = async () => {
+        memoryAbort?.abort();
+        await Promise.allSettled([auditPromise, preloadedMemoryPromise, preparedBrainPromise]);
+        // Never invoke `exposure.begin()` on an abandoned delivery; reset any fresh-thread state instead.
+        if (preloadedFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
+      };
       try {
         policy = resolveAgentPolicy(workstream.autonomy, agent);
         const permission = driverPermissionFor(workstream.autonomy, agent);
@@ -1059,8 +1074,43 @@ export class WorkstreamAgentRunner {
           current = undefined;
         }
         if (!current && this.runtimes.has(agentId)) throw new Error('上一个进程尚未确认退出。');
-        rt = current ?? await this.startDriver(workstream, agent, policy, permission, network);
+
+        // Overlap boundary Git snapshot and memory preparation/loading with driver startup.
+        // Every promise attaches its own rejection handler immediately to prevent unhandledRejections if startDriver fails.
+        auditPromise = readTurnGitSnapshot(agent.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+        if (current) {
+          const loadFresh = current.needsPreamble || current.needsMemoryRefresh === true;
+          if (loadFresh && this.deps.brainPrompt) {
+            preloadedFreshMemory = true;
+            memoryAbort = new AbortController();
+            preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: current.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+              hasQuery: true, canWrite: canWriteMemory, signal: memoryAbort.signal,
+            }).catch(() => '');
+          } else {
+            preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+          }
+          rt = current;
+        } else if (!agent.providerSessionId) {
+          // Fresh agent start: guaranteed non-resumed (`needsPreamble === true`), so reset before loading opening memory in parallel.
+          this.deps.brainPrompt?.reset?.(agent.id);
+          if (this.deps.brainPrompt) {
+            preloadedFreshMemory = true;
+            memoryAbort = new AbortController();
+            preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: { kind: 'first' }, hasQuery: true, canWrite: canWriteMemory, signal: memoryAbort.signal,
+            }).catch(() => '');
+          }
+          rt = await this.startDriver(workstream, agent, policy, permission, network, { skipBrainReset: true });
+        } else {
+          // Resuming an existing conversation: prepare memory binding concurrently; if resume falls back to fresh, load below.
+          preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+          rt = await this.startDriver(workstream, agent, policy, permission, network);
+        }
       } catch (error) {
+        await abandonPreload();
         // Nothing was handed to the provider yet, so the messages stay queued.
         const reason = error instanceof Error ? error.message : String(error);
         // A timed-out open already stopped its process behind the exit fence (`startAgentProcess`).
@@ -1072,19 +1122,25 @@ export class WorkstreamAgentRunner {
         this.deps.onDeliveryFailed?.(current ?? agent, { status: 'not_accepted', reason }, this.retryAfterFailure(workstreamId, agentId, error instanceof HostTimeoutError));
         return;
       }
-      rt.auditStart = await readTurnGitSnapshot(agent.cwd);
-      const exposure: BrainDelivery = {};
-      const canWriteMemory = agent.role === 'task-agent';
       const loadFreshMemory = rt.needsPreamble || rt.needsMemoryRefresh === true;
-      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'agent', id: agentId, workstreamId });
-      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'agent', id: agentId, workstreamId }, delivery: exposure,
-        text: queue.messages.map(m => m.text).join('\n').slice(0, 2048),
-        budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
-        hasQuery: true, canWrite: canWriteMemory,
-      }) : '';
+      const [auditStart, memory] = await Promise.all([
+        auditPromise ?? readTurnGitSnapshot(agent.cwd),
+        preloadedFreshMemory
+          ? (preloadedMemoryPromise ?? Promise.resolve(''))
+          : loadFreshMemory && this.deps.brainPrompt
+            ? (preparedBrainPromise ?? Promise.resolve()).then(() =>
+                loadBrainPrompt(this.deps.brainPrompt, {
+                  target: memoryTarget, delivery: exposure, text: memoryText,
+                  budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+                  hasQuery: true, canWrite: canWriteMemory,
+                }),
+              )
+            : (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => ''),
+      ]);
+      rt.auditStart = auditStart;
       // Re-check after the await: an archive, interrupt, stop or shutdown may have begun meanwhile.
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
         if (this.runtimes.get(agentId) === rt && !rt.stopping && !this.holds.has(agentId) && !this.closed) {
           await this.stopInstance(agentId, rt, 'superseded before the turn started').catch(() => undefined);
         }
@@ -1094,10 +1150,14 @@ export class WorkstreamAgentRunner {
       // process stops behind the exit fence, and the next delivery reopens under the latest tier.
       const latestWorkstream = this.deps.store.getWorkstream(workstreamId);
       const latestAgent = this.deps.store.getAgent(workstreamId, agentId);
-      if (!latestWorkstream || !latestAgent) return;
+      if (!latestWorkstream || !latestAgent) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
+        return;
+      }
       policy = resolveAgentPolicy(latestWorkstream.autonomy, latestAgent);
       const latestPermission = driverPermissionFor(latestWorkstream.autonomy, latestAgent);
       if (rt.policy !== driverPolicyFor(latestAgent.cliId, policy) || !samePermissionState(rt.permission, latestPermission) || rt.network !== resolveAgentNetwork(latestWorkstream.autonomy, latestAgent)) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
         await this.stopInstance(agentId, rt, 'ceiling changed before the turn started').catch((error) => {
           this.bumpTimeline(agentId, `could not confirm the old process stopped: ${error instanceof Error ? error.message : String(error)}`);
         });
@@ -1134,6 +1194,7 @@ export class WorkstreamAgentRunner {
       const claimed = queue.claimed;
       queue.claimed = 0;
       if (this.queues.get(agentId) !== queue || !this.mayStart(agentId) || this.runtimes.get(agentId) !== rt || rt.stopping || this.integrationHalt(workstreamId, agentId)) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
         cancelOutbox('dispatch_aborted_before_send');
         // The marker was durable but dispatch never began. Do not strand a canceled delivery as running.
         if (!this.deps.store.isWorkstreamReadOnly(workstreamId) && this.deps.store.getAgent(workstreamId, agentId)?.status === 'running') {
@@ -1147,6 +1208,7 @@ export class WorkstreamAgentRunner {
       if (rt.policy !== driverPolicyFor(currentAgent.cliId, resolveAgentPolicy(currentWs.autonomy, currentAgent)) ||
           !samePermissionState(rt.permission, driverPermissionFor(currentWs.autonomy, currentAgent)) ||
           rt.network !== resolveAgentNetwork(currentWs.autonomy, currentAgent)) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(agent.id);
         cancelOutbox('ceiling_changed_before_send');
         this.deps.store.updateAgent(workstreamId, agentId, { status: 'pending', pendingMessageCount: queue.messages.length });
         await this.stopInstance(agentId, rt, 'ceiling changed during durable dispatch');
@@ -1358,7 +1420,10 @@ export class WorkstreamAgentRunner {
    * was launched to resume (Claude takes `--resume` at launch and cannot drop it) is stopped and a
    * fresh process opens a new conversation, which gets the preamble again and is reported as such.
    */
-  private async startDriver(workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean): Promise<AgentRuntime> {
+  private async startDriver(
+    workstream: Workstream, agent: WorkstreamAgent, policy: AgentSessionPolicy, permission: AgentPermissionState, network: boolean,
+    opts?: { skipBrainReset?: boolean },
+  ): Promise<AgentRuntime> {
     const resumeId = agent.providerSessionId;
     const resuming = new WeakSet<AgentRuntime>();
     // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
@@ -1405,7 +1470,7 @@ export class WorkstreamAgentRunner {
     const offeredModels = started.rt.driver.models?.() ?? [];
     if (offeredModels.length > 0) this.deps.onDriverModels?.(agent.cliId, offeredModels);
     if (started.resumed) started.rt.needsPreamble = false;
-    else this.deps.brainPrompt?.reset?.(agent.id);
+    else if (!opts?.skipBrainReset) this.deps.brainPrompt?.reset?.(agent.id);
     this.deps.store.updateAgent(workstream.id, agent.id, { providerSessionId: started.sessionId });
     this.timelineFor(agent).setMeta({ alive: true, providerSessionId: started.sessionId });
     return started.rt;

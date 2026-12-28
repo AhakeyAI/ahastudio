@@ -6,6 +6,7 @@ import { lstat, mkdir, readlink, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { isUncOrDevicePath } from '../shared/path-safety.js';
 import {
+  FULL_GIT_OID,
   hasAlternateDataStreamColon,
   hasWindowsReservedDeviceSegment,
   runGitCommand,
@@ -95,13 +96,18 @@ export async function stagedHash(cwd: string) {
 }
 
 type BoundRepo = GitInspectResult & { rootPath: string; commonDir: string };
-type WriteInput = { cwd: string; identity?: string; stagedHash?: string; worktreePath?: string };
+type WriteInput = { cwd: string; identity?: string; stagedHash?: string; worktreePath?: string; repo?: GitInspectResult };
 
 export async function gitWrite<T extends { ok: boolean; error?: string }>(
   input: WriteInput, shared: boolean, action: (repo: BoundRepo) => Promise<T>,
 ): Promise<T | GitErrorResult> {
   try {
-    const first = await inspectGitRepo(input.cwd);
+    const pre = input.repo;
+    const resolvedCwd = resolve(input.cwd);
+    const first = pre && pre.ok && pre.isGitRepo && pre.rootPath && pre.commonDir &&
+      (isSamePath(pre.rootPath, resolvedCwd) || isSamePath(pre.cwd, resolvedCwd))
+      ? pre
+      : await inspectGitRepo(input.cwd);
     if (!first.ok) return first;
     if (!first.commonDir || !first.rootPath) return gitError('当前目录不是 Git 仓库');
     const identity = input.identity ?? gitIdentity(first);
@@ -244,6 +250,38 @@ function isUnsupportedPathFormatError(stderr: string): boolean {
   return lower.includes('path-format') || lower.includes('unrecognized') || lower.includes('usage:');
 }
 
+function parseCombinedInspectOutput(validCwd: string, stdout: string): GitInspectResult | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('-'));
+  if (lines.length !== 4 && lines.length !== 5) return null;
+  const [rawTop, rawCommon, rawGitDir, rawHead, rawSym] = lines;
+  if (!rawTop || !rawCommon || !rawGitDir || !rawHead || !FULL_GIT_OID.test(rawHead)) return null;
+
+  let branch: string | null = null;
+  if (rawSym !== undefined) {
+    if (rawSym.startsWith('refs/heads/')) {
+      branch = rawSym.slice('refs/heads/'.length) || null;
+    } else if (rawSym === 'HEAD') {
+      branch = null;
+    } else {
+      return null;
+    }
+  }
+
+  return {
+    ok: true,
+    isGitRepo: true,
+    cwd: validCwd,
+    rootPath: resolve(validCwd, rawTop),
+    commonDir: resolve(validCwd, rawCommon),
+    gitDir: resolve(validCwd, rawGitDir),
+    head: rawHead,
+    branch,
+  };
+}
+
 export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | GitErrorResult> {
   const validCwd = validateLocalDirectoryPath(cwd);
   if (!validCwd) {
@@ -265,11 +303,43 @@ export async function inspectGitRepo(cwd: string): Promise<GitInspectResult | Gi
   const git = localTools.get('git', { fresh: true });
   if (!git.path) return { ok: false, code: 'git-unavailable', error: git.problemText ?? 'Git 不可用' };
 
-  let revRes = await runGitCommand(
-    ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir'],
+  // Fast path: resolve toplevel, commonDir, gitDir, HEAD commit, and symbolic branch in a single process.
+  let pathFormatSupported = true;
+  let mergedRes = await runGitCommand(
+    ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD'],
     { cwd: validCwd, readOnly: true },
   );
-  if (revRes.exitCode !== 0 && isUnsupportedPathFormatError(revRes.stderr)) {
+  if (mergedRes.exitCode !== 0 && isUnsupportedPathFormatError(mergedRes.stderr)) {
+    pathFormatSupported = false;
+    mergedRes = await runGitCommand(
+      ['rev-parse', '--show-toplevel', '--git-common-dir', '--git-dir', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD'],
+      { cwd: validCwd, readOnly: true },
+    );
+  }
+  if (mergedRes.exitCode === 0) {
+    const parsed = parseCombinedInspectOutput(validCwd, mergedRes.stdout);
+    if (parsed) return parsed;
+  } else if (/not a git repository|must be run in a work tree/i.test(mergedRes.stderr)) {
+    return {
+      ok: true,
+      isGitRepo: false,
+      cwd: validCwd,
+      rootPath: null,
+      commonDir: null,
+      gitDir: null,
+      head: null,
+      branch: null,
+    };
+  }
+
+  // Fallback for unborn HEAD (empty repository) or unusual symbolic refs.
+  let revRes = await runGitCommand(
+    pathFormatSupported
+      ? ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir']
+      : ['rev-parse', '--show-toplevel', '--git-common-dir', '--git-dir'],
+    { cwd: validCwd, readOnly: true },
+  );
+  if (pathFormatSupported && revRes.exitCode !== 0 && isUnsupportedPathFormatError(revRes.stderr)) {
     revRes = await runGitCommand(
       ['rev-parse', '--show-toplevel', '--git-common-dir', '--git-dir'],
       { cwd: validCwd, readOnly: true },
@@ -730,8 +800,10 @@ async function checkoutGitBranchUnlocked(opts: {
   return { ok: true };
 }
 
-export async function listGitWorktrees(cwd: string): Promise<GitWorktreeListResult | GitErrorResult> {
-  const inspected = await inspectGitRepo(cwd);
+export async function listGitWorktrees(cwd: string, preInspected?: GitInspectResult): Promise<GitWorktreeListResult | GitErrorResult> {
+  const inspected = preInspected && preInspected.ok && preInspected.isGitRepo && preInspected.rootPath
+    ? preInspected
+    : await inspectGitRepo(cwd);
   if (!inspected.ok) return inspected;
   if (!inspected.isGitRepo || !inspected.rootPath) {
     return {
@@ -889,7 +961,7 @@ async function removeGitWorktreeUnlocked(opts: {
     return { ok: false, error: '无效的 Worktree 路径' };
   }
 
-  const listed = await listGitWorktrees(inspected.rootPath);
+  const listed = await listGitWorktrees(inspected.rootPath, inspected);
   if (!listed.ok) return listed;
 
   let matched = listed.worktrees.find((wt) => isSamePath(wt.path, validWorktreePath));

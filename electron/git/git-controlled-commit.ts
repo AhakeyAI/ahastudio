@@ -145,24 +145,40 @@ async function headOf(cwd: string): Promise<string | null> {
   return FULL_GIT_OID.test(oid) ? oid.toLowerCase() : null;
 }
 
+export interface KnownWorktreeRepo {
+  rootPath: string;
+  commonDir: string;
+  branch: string | null;
+  head: string | null;
+}
+
 /**
  * Snapshot of a worktree when an agent is assigned to it, so pre-existing or setup-generated
  * changes are never claimed as the agent's output.
  */
-export async function captureWorktreeBaseline(input: { worktreePath: string; setupArtifacts?: string[] }): Promise<
+export async function captureWorktreeBaseline(input: {
+  worktreePath: string;
+  setupArtifacts?: string[];
+  repo?: KnownWorktreeRepo;
+}): Promise<
   { ok: true; baseline: WorktreeBaseline } | ControlledCommitFailure
 > {
-  const repo = await inspectGitRepo(input.worktreePath).catch(() => null);
+  const pre = input.repo;
+  const repo = pre && pre.rootPath && pre.commonDir && pre.head && FULL_GIT_OID.test(pre.head)
+    ? { ok: true as const, rootPath: resolve(pre.rootPath), commonDir: resolve(pre.commonDir), branch: pre.branch, head: pre.head }
+    : await inspectGitRepo(input.worktreePath).catch(() => null);
   if (!repo || !repo.ok || !repo.rootPath || !repo.commonDir) return fail('not_repo', '不是 Git 工作树');
   const cwd = repo.rootPath;
-  const repoIdentity = await repoIdentityOf(repo.commonDir);
-  const head = await headOf(cwd);
+  const head = repo.head && FULL_GIT_OID.test(repo.head) ? repo.head.toLowerCase() : null;
   if (!head) return fail('unknown', '无法读取 HEAD');
-  const entries = await statusEntries(cwd);
+  const [repoIdentity, entries] = await Promise.all([
+    repoIdentityOf(repo.commonDir),
+    statusEntries(cwd),
+  ]);
   if (!entries) return fail('unknown', '无法读取工作树状态');
   if (entries.length > MAX_BASELINE_ENTRIES) return fail('unknown', '工作树改动过多，无法建立基线');
   const paths = [...new Set(entries.flatMap((e) => (e.origPath ? [e.path, e.origPath] : [e.path])))];
-  const blobs = await hashFiles(cwd, paths);
+  const blobs = paths.length > 0 ? await hashFiles(cwd, paths) : new Map<string, string | null>();
   if (!blobs) return fail('unknown', '无法计算文件内容摘要');
   const byPath: Record<string, BaselineEntry> = {};
   for (const entry of entries) {

@@ -4,8 +4,20 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { inspectGitRepo } from '../git/git-service.js'
+import { resolveGitCommonDirSync } from '../git/worker-git.js'
 import { PendingTasks } from '../shared/pending-tasks.js'
 import type { AppState } from '../persistence/sqlite/client.js'
+
+const CWD_CACHE_TTL_MS = 60_000
+const MAX_CWD_CACHE_ENTRIES = 256
+
+type CachedRepoLocation = {
+  at: number
+  realCwd: string
+  dotGitPath: string
+  dotGitSig: string
+  target: Location
+}
 
 const registry = z.object({
   version: z.literal(1), revision: z.int().nonnegative(),
@@ -35,6 +47,7 @@ function decodeRegistry(raw: unknown): Registry {
 
 export class MemoryProjects {
   private readonly bindings = new PendingTasks()
+  private readonly cwdCache = new Map<string, CachedRepoLocation>()
   private pending = Promise.resolve()
 
   private constructor(private readonly db: AppState, private data: Registry, private readonly clock: () => number) {}
@@ -64,11 +77,71 @@ export class MemoryProjects {
     return this.bindings.track(this.bindRepo(cwd, register))
   }
 
+  private resolveCachedLocation(cwd: string): Location | null {
+    const found = resolveGitCommonDirSync(cwd)
+    if (!found) {
+      this.cwdCache.delete(cwd)
+      return null
+    }
+    const now = this.clock()
+    const cached = this.cwdCache.get(cwd)
+    if (
+      cached &&
+      now - cached.at < CWD_CACHE_TTL_MS &&
+      cached.realCwd === found.realCwd &&
+      cached.dotGitPath === found.dotGitPath &&
+      cached.dotGitSig === found.dotGitSig
+    ) {
+      const live = projectLocation(cached.target.commonDir)
+      if (live && live.commonDir === cached.target.commonDir && live.identity === cached.target.identity) {
+        return live
+      }
+      this.cwdCache.delete(cwd)
+    }
+    // For a fresh worktree of an already-registered repository, verify commonDir + filesystem identity directly.
+    const live = projectLocation(found.commonDir)
+    if (live && this.data.projects.some(p => p.commonDir === live.commonDir && p.identity === live.identity)) {
+      this.storeCachedLocation(cwd, {
+        at: now, realCwd: found.realCwd, dotGitPath: found.dotGitPath, dotGitSig: found.dotGitSig, target: live,
+      })
+      return live
+    }
+    return null
+  }
+
+  private storeCachedLocation(cwd: string, entry: CachedRepoLocation) {
+    this.cwdCache.delete(cwd)
+    this.cwdCache.set(cwd, entry)
+    if (this.cwdCache.size > MAX_CWD_CACHE_ENTRIES) {
+      const now = this.clock()
+      for (const [key, value] of this.cwdCache) {
+        if (now - value.at >= CWD_CACHE_TTL_MS) this.cwdCache.delete(key)
+      }
+      while (this.cwdCache.size > MAX_CWD_CACHE_ENTRIES) {
+        const oldest = this.cwdCache.keys().next().value
+        if (oldest === undefined) break
+        this.cwdCache.delete(oldest)
+      }
+    }
+  }
+
   private async bindRepo(cwd: string, register: boolean) {
-    const git = await inspectGitRepo(cwd).catch(() => null)
-    if (!git?.ok || !git.isGitRepo || !git.commonDir) return null
-    const target = projectLocation(git.commonDir)
-    if (!target) return null
+    let target = this.resolveCachedLocation(cwd)
+    if (!target) {
+      const git = await inspectGitRepo(cwd).catch(() => null)
+      if (!git?.ok || !git.isGitRepo || !git.commonDir) {
+        this.cwdCache.delete(cwd)
+        return null
+      }
+      target = projectLocation(git.commonDir)
+      if (!target) return null
+      const found = resolveGitCommonDirSync(cwd)
+      if (found && found.commonDir === target.commonDir) {
+        this.storeCachedLocation(cwd, {
+          at: this.clock(), realCwd: found.realCwd, dotGitPath: found.dotGitPath, dotGitSig: found.dotGitSig, target,
+        })
+      }
+    }
     const run = this.pending.then(() => this.register(target, register))
     this.pending = run.then(() => undefined, () => undefined)
     return run

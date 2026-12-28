@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isCommandTrusted, trustCommand } from '../shared/person-trust.js';
 import { inspectGitRepo } from '../git/git-service.js';
+import { captureWorktreeBaseline } from '../git/git-controlled-commit.js';
 import type { CodexModelOption } from '../orchestration/codex-catalog.js';
 import type {
   AgentRuntimeRequest,
@@ -918,7 +919,12 @@ export class SwarmService {
       cwd = placed.worktreePath;
       worktree = { worktreePath: placed.worktreePath, branch: placed.branch, baseCommit: placed.baseCommit, ownsBranch: placed.ownsBranch };
       // Taken before the member's first turn so GitCommit can tell its edits from setup.
-      gitBaseline = await captureMemberBaseline(placed.worktreePath);
+      gitBaseline = placed.commonDir && placed.baseCommit
+        ? await captureWorktreeBaseline({
+          worktreePath: placed.worktreePath,
+          repo: { rootPath: placed.worktreePath, commonDir: placed.commonDir, branch: placed.branch, head: placed.baseCommit },
+        }).then((captured) => (captured.ok ? captured.baseline : null), () => null)
+        : await captureMemberBaseline(placed.worktreePath);
     } else if (input.inheritFrom) {
       const source = this.requireMember(session.id, input.inheritFrom);
       if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
@@ -1653,6 +1659,21 @@ export class SwarmService {
     let outboxId: string | null = null;
     /** Set immediately before the provider is called: only from then on may a failure be "unknown". */
     let sent = false;
+    const exposure: BrainDelivery = {};
+    let memoryAbort: AbortController | null = null;
+    let auditPromise: Promise<Awaited<ReturnType<typeof readTurnGitSnapshot>>> | null = null;
+    let preloadedMemoryPromise: Promise<string> | null = null;
+    let preloadedFreshMemory = false;
+    let preparedBrainPromise: Promise<void> | null = null;
+    const abandonPreload = async () => {
+      memoryAbort?.abort();
+      await Promise.allSettled([auditPromise, preloadedMemoryPromise, preparedBrainPromise]);
+      // Never call `exposure.begin()` on an abandoned delivery; reset any fresh-thread state instead.
+      if (preloadedFreshMemory) {
+        preloadedFreshMemory = false;
+        this.deps.brainPrompt?.reset?.(member.id);
+      }
+    };
     const settleOutbox = (outcome: OutboxOutcome) => {
       if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
       outboxId = null;
@@ -1698,11 +1719,48 @@ export class SwarmService {
       }
       if (!this.store.canDispatch(session.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state === 'killed') return;
-      rt ??= await this.startDriver(session, member) ?? undefined;
+      const memoryTarget = { kind: 'member' as const, id: member.id, swarmId: session.id };
+      const memoryText = `${member.brief}\n${session.objective}`;
+      // Overlap boundary Git snapshot and memory preparation/loading with driver startup and durable flush.
+      auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+      if (rt) {
+        const loadFresh = rt.needsPreamble || rt.needsMemoryRefresh === true;
+        if (loadFresh && this.deps.brainPrompt) {
+          preloadedFreshMemory = true;
+          memoryAbort = new AbortController();
+          preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+            target: memoryTarget, delivery: exposure, text: memoryText,
+            budget: rt.needsPreamble ? { kind: 'first' } : { kind: 'rollover' },
+            hasQuery: true, canWrite: false, signal: memoryAbort.signal,
+          }).catch(() => '');
+        } else {
+          preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+        }
+      } else if (!member.providerSessionId) {
+        // Fresh member start: guaranteed non-resumed (`needsPreamble === true`), so reset before loading opening memory in parallel.
+        this.deps.brainPrompt?.reset?.(member.id);
+        if (this.deps.brainPrompt) {
+          preloadedFreshMemory = true;
+          memoryAbort = new AbortController();
+          preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
+            target: memoryTarget, delivery: exposure, text: memoryText,
+            budget: { kind: 'first' }, hasQuery: true, canWrite: false, signal: memoryAbort.signal,
+          }).catch(() => '');
+        }
+        rt = await this.startDriver(session, member, { skipBrainReset: true }) ?? undefined;
+      } else {
+        // Resuming an existing conversation: prepare memory binding concurrently; if resume falls back to fresh, load below.
+        preparedBrainPromise = prepareBrainPrompt(this.deps.brainPrompt, memoryTarget).catch(() => undefined);
+        rt = await this.startDriver(session, member) ?? undefined;
+      }
       // A kill that began while the driver was starting owns the worktree now.
-      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
+      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') {
+        await abandonPreload();
+        return;
+      }
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
+        await abandonPreload();
         retry = await this.stopForRelaunch(memberId);
         return;
       }
@@ -1727,23 +1785,31 @@ export class SwarmService {
       // The dispatch intent commits with the working marker, before anything reaches the provider.
       outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId: member.id, target: `@${member.name} (${member.cliId})`, dedupeKey: turnKey,
         payload: { cliId: member.cliId, swarmId: session.id, seqs } }) ?? null;
-      await this.store.flushDurable();
-      rt.auditStart = await readTurnGitSnapshot(member.cwd);
-      const exposure: BrainDelivery = {};
       const loadFreshMemory = freshThread || rt.needsMemoryRefresh === true;
-      if (!loadFreshMemory) await prepareBrainPrompt(this.deps.brainPrompt, { kind: 'member', id: member.id, swarmId: session.id });
-      const memory = loadFreshMemory && this.deps.brainPrompt ? await loadBrainPrompt(this.deps.brainPrompt, {
-        target: { kind: 'member', id: member.id, swarmId: session.id }, delivery: exposure,
-        text: `${member.brief}\n${session.objective}`,
-        budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
-        hasQuery: true, canWrite: false,
-      }) : '';
+      const [, auditStart, memory] = await Promise.all([
+        this.store.flushDurable(),
+        auditPromise ?? readTurnGitSnapshot(member.cwd),
+        preloadedFreshMemory
+          ? (preloadedMemoryPromise ?? Promise.resolve(''))
+          : loadFreshMemory && this.deps.brainPrompt
+            ? (preparedBrainPromise ?? Promise.resolve()).then(() =>
+                loadBrainPrompt(this.deps.brainPrompt, {
+                  target: memoryTarget, delivery: exposure, text: memoryText,
+                  budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
+                  hasQuery: true, canWrite: false,
+                }),
+              )
+            : (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => ''),
+      ]);
+      rt.auditStart = auditStart;
       if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(member.id);
         settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
         return;
       }
       if (this.runtimeIsStale(member, rt)) {
+        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(member.id);
         settleOutbox({ state: 'cancelled', reason: 'ceiling_changed_before_send' });
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1796,6 +1862,7 @@ export class SwarmService {
       });
       this.hostPost(session, `@coordinator [delivery ${lost ? 'unknown' : 'failed'}] @${member.name}：${delivery.reason}${lost ? '（可能已开始执行，宿主不会重发；请先查看 status/diff）' : ''}`);
     } catch (error) {
+      if (!sent) await abandonPreload();
       failed = true;
       const reason = error instanceof Error ? error.message : String(error);
       this.timelines.get(memberId)?.endActiveTurn('failed', reason);
@@ -1910,7 +1977,7 @@ export class SwarmService {
    * Starts the member's process on the shared resume-or-fresh path: a stored conversation is
    * rejoined; if that fails, the resuming process is stopped and a fresh one opens a new conversation.
    */
-  private async startDriver(session: SwarmSession, member: SwarmMember): Promise<MemberRuntime | null> {
+  private async startDriver(session: SwarmSession, member: SwarmMember, opts?: { skipBrainReset?: boolean }): Promise<MemberRuntime | null> {
     const developerInstructions = this.memberInstructions(session, member);
     // The launch intent is durable before a process can exist; an unconfirmed exit keeps it unknown.
     const launchId = this.deps.outbox?.begin({ kind: 'cli-launch', agentId: member.id, target: `@${member.name} (${member.cliId})`,
@@ -1951,7 +2018,7 @@ export class SwarmService {
       return null;
     }
     if (started.resumed) started.rt.needsPreamble = false;
-    else this.deps.brainPrompt?.reset?.(member.id);
+    else if (!opts?.skipBrainReset) this.deps.brainPrompt?.reset?.(member.id);
     this.store.runMutation(() => {
       member.providerSessionId = started.sessionId;
       if (member.state === 'stopped') member.state = 'waiting';
