@@ -121,41 +121,79 @@ function scanCommandDir(dir: string, scope: string, budget: { remaining: number 
   return out;
 }
 
+export interface AcpSkillScanOptions {
+  homeDir?: string;
+  geminiDir?: string;
+  opencodeConfigDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function acpSkillRoots(
+  driver: AcpSkillDriver,
+  cwd: string,
+  options: AcpSkillScanOptions = {},
+): { dir: string; kind: 'skill' | 'command'; scope: 'project' | 'user' }[] {
+  const env = options.env ?? process.env;
+  const home = options.homeDir ?? homedir();
+  if (driver === 'antigravity') {
+    const geminiOverride = options.geminiDir ?? env.GEMINI_HOME?.trim();
+    const geminiDir = geminiOverride && isAbsolute(geminiOverride) ? geminiOverride : join(home, '.gemini');
+    return [
+      { dir: join(cwd, '.agents', 'skills'), kind: 'skill', scope: 'project' },
+      { dir: join(cwd, '.gemini', 'skills'), kind: 'skill', scope: 'project' },
+      { dir: join(home, '.agents', 'skills'), kind: 'skill', scope: 'user' },
+      { dir: join(geminiDir, 'skills'), kind: 'skill', scope: 'user' },
+      { dir: join(geminiDir, 'config', 'skills'), kind: 'skill', scope: 'user' },
+      { dir: join(geminiDir, 'antigravity-cli', 'skills'), kind: 'skill', scope: 'user' },
+    ];
+  }
+  const ocOverride = options.opencodeConfigDir ?? env.OPENCODE_CONFIG_DIR?.trim();
+  const ocDir = ocOverride && isAbsolute(ocOverride) ? ocOverride : join(home, '.config', 'opencode');
+  return [
+    { dir: join(cwd, '.opencode', 'skills'), kind: 'skill', scope: 'project' },
+    { dir: join(cwd, '.opencode', 'commands'), kind: 'command', scope: 'project' },
+    { dir: join(cwd, '.agents', 'skills'), kind: 'skill', scope: 'project' },
+    { dir: join(ocDir, 'skills'), kind: 'skill', scope: 'user' },
+    { dir: join(ocDir, 'commands'), kind: 'command', scope: 'user' },
+    { dir: join(home, '.agents', 'skills'), kind: 'skill', scope: 'user' },
+  ];
+}
+
+function dirStatSignature(dir: string): string {
+  try {
+    const st = statSync(dir, { bigint: true });
+    if (!st.isDirectory()) return 'notdir';
+    return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+/**
+ * Computes a lightweight signature over ACP's fixed top-level skill/command directories
+ * (6 `statSync` calls, zero recursive traversal) so long-lived sessions can detect newly
+ * added or removed local skill directories / command files without paying a steady-state scan cost.
+ */
+export function acpSkillDirsSignature(
+  driver: AcpSkillDriver,
+  cwd: string,
+  options: AcpSkillScanOptions = {},
+): string {
+  return acpSkillRoots(driver, cwd, options).map(({ dir }) => dirStatSignature(dir)).join('|');
+}
+
 /**
  * Scans project and user skill/command directories for Antigravity or OpenCode without launching a CLI.
  */
 export function scanAcpDiskSkills(
   driver: AcpSkillDriver,
   cwd: string,
-  options: { homeDir?: string; geminiDir?: string; opencodeConfigDir?: string; env?: NodeJS.ProcessEnv } = {},
+  options: AcpSkillScanOptions = {},
 ): CodexSkillOption[] {
-  const env = options.env ?? process.env;
-  const home = options.homeDir ?? homedir();
   const budget = { remaining: MAX_SCAN_FILES };
   const collected: CodexSkillOption[] = [];
-
-  if (driver === 'antigravity') {
-    const geminiOverride = options.geminiDir ?? env.GEMINI_HOME?.trim();
-    const geminiDir = geminiOverride && isAbsolute(geminiOverride) ? geminiOverride : join(home, '.gemini');
-    collected.push(
-      ...scanSkillDir(join(cwd, '.agents', 'skills'), 'project', budget),
-      ...scanSkillDir(join(cwd, '.gemini', 'skills'), 'project', budget),
-      ...scanSkillDir(join(home, '.agents', 'skills'), 'user', budget),
-      ...scanSkillDir(join(geminiDir, 'skills'), 'user', budget),
-      ...scanSkillDir(join(geminiDir, 'config', 'skills'), 'user', budget),
-      ...scanSkillDir(join(geminiDir, 'antigravity-cli', 'skills'), 'user', budget),
-    );
-  } else {
-    const ocOverride = options.opencodeConfigDir ?? env.OPENCODE_CONFIG_DIR?.trim();
-    const ocDir = ocOverride && isAbsolute(ocOverride) ? ocOverride : join(home, '.config', 'opencode');
-    collected.push(
-      ...scanSkillDir(join(cwd, '.opencode', 'skills'), 'project', budget),
-      ...scanCommandDir(join(cwd, '.opencode', 'commands'), 'project', budget),
-      ...scanSkillDir(join(cwd, '.agents', 'skills'), 'project', budget),
-      ...scanSkillDir(join(ocDir, 'skills'), 'user', budget),
-      ...scanCommandDir(join(ocDir, 'commands'), 'user', budget),
-      ...scanSkillDir(join(home, '.agents', 'skills'), 'user', budget),
-    );
+  for (const root of acpSkillRoots(driver, cwd, options)) {
+    collected.push(...(root.kind === 'skill' ? scanSkillDir(root.dir, root.scope, budget) : scanCommandDir(root.dir, root.scope, budget)));
   }
 
   const seen = new Set<string>();

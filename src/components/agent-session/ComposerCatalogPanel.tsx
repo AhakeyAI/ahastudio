@@ -32,18 +32,29 @@ export function ComposerCatalogPanel({ sessionId, provider = 'codex', onNotify, 
   const close = useCallback(() => setOpen(false), []);
   const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
 
-  const load = useCallback(async (reload = false) => {
-    if (!api) return;
+  const load = useCallback(async (reload = false): Promise<boolean> => {
+    if (!api) return false;
     setError(null);
-    const [pluginRes, skillRes] = await Promise.all([
-      api.plugins({ id: sessionId, ...(reload ? { reload: true } : {}) }),
-      api.skills({ id: sessionId, reload }),
-    ]);
-    if (pluginRes.ok) setPlugins(pluginRes.plugins);
-    if (skillRes.ok) setSkills(skillRes.skills);
-    const failed = [pluginRes, skillRes].find((res) => !res.ok);
-    if (failed && !failed.ok) setError(failed.error);
+    try {
+      const [pluginRes, skillRes] = await Promise.all([
+        api.plugins({ id: sessionId, ...(reload ? { reload: true } : {}) }),
+        api.skills({ id: sessionId, reload }),
+      ]);
+      if (pluginRes.ok) setPlugins(pluginRes.plugins);
+      if (skillRes.ok) setSkills(skillRes.skills);
+      const failed = [pluginRes, skillRes].find((res) => !res.ok);
+      if (failed && !failed.ok) setError(failed.error);
+      return skillRes.ok;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
   }, [api, sessionId]);
+
+  const handleManualRefresh = useCallback(async () => {
+    const ok = await load(true);
+    if (ok) onSkillsChanged?.();
+  }, [load, onSkillsChanged]);
 
   useEffect(() => {
     setPlugins(null);
@@ -124,7 +135,7 @@ export function ComposerCatalogPanel({ sessionId, provider = 'codex', onNotify, 
             技能{skills ? ` ${skills.length}` : ''}
           </button>
         </div>
-        <button type="button" className="asv-icon-btn" aria-label="刷新" title="重新读取" onClick={() => void load(true)}>
+        <button type="button" className="asv-icon-btn" aria-label="刷新" title="重新读取" onClick={() => void handleManualRefresh()}>
           <RefreshCw size={13} />
         </button>
       </div>

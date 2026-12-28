@@ -129,7 +129,13 @@ export interface ClaudeDriverOptions {
   policy?: AgentSessionPolicy;
   /** Initial 5-choice state passed at launch; wins over `policy`. */
   permission?: AgentPermissionState;
-  /** Absent means `sandboxed-worker`: never Claude's bypass mode, the host answers instead. */
+  /**
+   * Execution scope for this driver instance. Absent defaults to `'sandboxed-worker'`: never
+   * Claude's bypass mode (the host answers instead) and skips disk skill traversal.
+   * Security invariant: direct desktop sessions MUST pass `executionScope: 'direct'` here at
+   * construction; `open()` and `startTurn()` only narrow `direct -> sandboxed-worker` and never
+   * widen `'sandboxed-worker'` to `'direct'`.
+   */
   executionScope?: PermissionExecutionScope;
   /** How long a written user message waits for Claude's first sign of work before counting as accepted. */
   acceptanceWindowMs?: number;
@@ -241,6 +247,8 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   ) {
     if (options.ahaMcp) validateAhaMcpTools(options.ahaMcp);
     this.claudeSessionId = options.sessionId ?? null;
+    // Security invariant: defaults to `'sandboxed-worker'`; later calls may only narrow to
+    // `'sandboxed-worker'`, never widen from `'sandboxed-worker'` to `'direct'`.
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.requestedPermission = permissionStateFrom({ permission: options.permission, policy: options.policy ?? 'workspace-write' });
     const clamped = clampPermissionChoice(DRIVER_PERMISSION_SUPPORT.claude, this.requestedPermission, this.scope);
@@ -290,10 +298,20 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     return this.skillOptions;
   }
 
+  /**
+   * Initializes the Claude Code stream-json session.
+   *
+   * Security invariant for `executionScope`: this parameter may only narrow `this.scope`
+   * (`direct -> sandboxed-worker`) and MUST NEVER widen `'sandboxed-worker'` to `'direct'`.
+   * Direct desktop sessions must declare `executionScope: 'direct'` in the constructor options;
+   * otherwise both permissions and disk skill scanning stay restricted to `'sandboxed-worker'`.
+   */
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
   } & DriverPermissionInput): Promise<string> {
+    // Narrow-only security invariant: must run before initialize hooks and disk skill scanning so a
+    // narrowed worker never widens privileges or traverses disk skills.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     this.openCwd = cwd;
     this.opening = true;
@@ -475,6 +493,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     turnKey: string; prompt: string; effort?: string | null; model?: string | null; policy?: AgentSessionPolicy;
     network?: boolean; attachments?: readonly AgentTurnAttachment[];
   } & DriverPermissionInput): Promise<TurnDelivery> {
+    // Narrow-only security invariant: a turn may narrow to `'sandboxed-worker'`, never widen.
     if (executionScope === 'sandboxed-worker') this.scope = 'sandboxed-worker';
     return this.dispatchTurn({ turnKey, prompt, effort, model, policy, ...(permission ? { permission } : {}), attachments, command: null });
   }

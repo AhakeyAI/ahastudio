@@ -5,7 +5,7 @@
 // - AcpSessionDriver caches open() disk skills for direct sessions and reuses them on available_commands_update
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,9 +17,9 @@ import { ipcMain } from 'electron';
 
 import { ACP_LAUNCH_SPECS } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
-import { scanAcpDiskSkills } from '../dist-electron/agent-drivers/acp/acp-skills.js';
+import { acpSkillDirsSignature, scanAcpDiskSkills } from '../dist-electron/agent-drivers/acp/acp-skills.js';
 import { ClaudeSessionDriver } from '../dist-electron/agent-drivers/claude/claude-session-driver.js';
-import { scanClaudeDiskSkills } from '../dist-electron/agent-drivers/claude/claude-skills.js';
+import { claudeSkillDirsSignature, scanClaudeDiskSkills } from '../dist-electron/agent-drivers/claude/claude-skills.js';
 import { AGENT_DRIVER_CAPABILITIES } from '../dist-electron/agent-drivers/driver-capabilities.js';
 import { registerAgentSessionsIpc } from '../dist-electron/ipc/agent-sessions.js';
 
@@ -169,6 +169,7 @@ async function loadComposerCatalogHarness(dir) {
       contents: `
         export { __harness } from 'react';
         export { useComposerCatalog } from './src/components/agent-session/SessionComposer.tsx';
+        export { ComposerCatalogPanel } from './src/components/agent-session/ComposerCatalogPanel.tsx';
         export { codexCatalogClient } from './src/lib/agent-session-client.ts';
       `,
       resolveDir: repoRoot,
@@ -184,7 +185,11 @@ async function loadComposerCatalogHarness(dir) {
         }));
         buildApi.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({ path: 'jsx', namespace: 'hooks-harness' }));
         buildApi.onLoad({ filter: /^jsx$/, namespace: 'hooks-harness' }, () => ({
-          contents: 'export const jsx = () => null; export const jsxs = () => null; export const Fragment = Symbol("Fragment");',
+          contents: `
+            export const Fragment = Symbol("Fragment");
+            export const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
+            export const jsxs = jsx;
+          `,
           loader: 'js',
         }));
         buildApi.onResolve({ filter: /^react-dom(?:\/.*)?$/ }, () => ({ path: 'react-dom', namespace: 'hooks-harness' }));
@@ -658,4 +663,483 @@ test('ClaudeSessionDriver skips disk skill scan for sandboxed workers and preser
   assert.equal(directScans, 1, 'direct Claude driver scans disk skills once during open()');
   assert.deepEqual(directDriver.skills().map((s) => s.name), ['deploy-check', 'simplify']);
   assert.equal(directDriver.skills()[0].path, deployPath);
+});
+
+test('H5: useComposerCatalog recovers after failed idle sync, deduplicates in-flight requests, and resyncs after starting/suspended relaunch', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-composer-h5-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const mod = await loadComposerCatalogHarness(dir);
+  const { __harness, useComposerCatalog, codexCatalogClient } = mod;
+
+  const skillCalls = [];
+  let nextHandler = null;
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    vibeMeet: {
+      agentSessions: {
+        models: async () => ({ ok: true, models: [] }),
+        skills: (opts) => {
+          skillCalls.push(opts);
+          return nextHandler(opts);
+        },
+      },
+    },
+  };
+  t.after(() => {
+    __harness.reset();
+    codexCatalogClient.invalidateSkills();
+    globalThis.window = prevWindow;
+  });
+
+  const claudeCaps = AGENT_DRIVER_CAPABILITIES.claude;
+  const sessionId = 'agent-session-00000000-0000-4000-8000-000000000101';
+  const v1Skills = [{ name: 'cmd-v1', description: 'V1', path: 'claude-command:cmd-v1', scope: 'system', enabled: true, pluginId: null }];
+  const v2Skills = [{ name: 'cmd-v2', description: 'V2', path: 'claude-command:cmd-v2', scope: 'system', enabled: true, pluginId: null }];
+  const v3Skills = [{ name: 'cmd-v3', description: 'V3', path: 'claude-command:cmd-v3', scope: 'system', enabled: true, pluginId: null }];
+
+  // 1) In-flight deduplication + recovery from { ok: false } failure on first idle.
+  let resolveFirst;
+  nextHandler = () => new Promise((resolve) => { resolveFirst = resolve; });
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.equal(skillCalls.length, 1);
+
+  // Re-entering idle while first request is still in flight must NOT dispatch a duplicate IPC.
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.equal(skillCalls.length, 1, 'inFlightIdleKeyRef prevents concurrent duplicate IPC');
+
+  resolveFirst({ ok: false, error: 'transient failure' });
+  await flushMicrotasks();
+  await flushMicrotasks();
+  let state = __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.equal(state.skills, null, 'failed sync keeps skills unset');
+
+  // 2) Direct Promise rejection also clears client cache and allows retry.
+  nextHandler = () => Promise.reject(new Error('ipc lost'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 2, 'failed first idle did not permanently lock syncedIdleKeyRef');
+
+  // 3) Retry succeeds and locks syncedIdleKeyRef for subsequent running -> idle turns.
+  nextHandler = async () => ({ ok: true, skills: v1Skills });
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 3);
+  assert.deepEqual(skillCalls[2], { id: sessionId });
+  state = __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.deepEqual(state.skills, v1Skills);
+
+  // Normal running -> idle turns after successful sync must still trigger 0 extra IPCs.
+  for (let i = 0; i < 3; i++) {
+    __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+    __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  }
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 3, 'running -> idle after successful sync must stay silent');
+
+  // 4) Same sessionId going idle -> starting -> idle (relaunch) resyncs once with force=false.
+  nextHandler = async () => ({ ok: true, skills: v2Skills });
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'starting'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 4, 'idle -> starting -> idle must resync live commands');
+  assert.deepEqual(skillCalls[3], { id: sessionId });
+  state = __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.deepEqual(state.skills, v2Skills);
+
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 4, 'running -> idle after relaunch sync stays silent');
+
+  // 5) Same sessionId going idle -> suspended -> idle (handoff/reclaim) resyncs once with force=false.
+  nextHandler = async () => ({ ok: true, skills: v3Skills });
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'suspended'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 5, 'idle -> suspended -> idle must resync live commands');
+  assert.deepEqual(skillCalls[4], { id: sessionId });
+  state = __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  assert.deepEqual(state.skills, v3Skills);
+
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'running'));
+  __harness.render(() => useComposerCatalog(sessionId, 'claude', claudeCaps, 'idle'));
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 5, 'running -> idle after suspend/reclaim sync stays silent');
+});
+
+test('M3: listSessionSkills keeps 0 disk scans when unchanged and merges newly created local SKILL.md automatically', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-ipc-skills-m3-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const home = join(root, 'home');
+  const claudeHome = join(root, 'claude-home');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(claudeHome, { recursive: true });
+
+  const agyId = 'agent-session-00000000-0000-4000-8000-000000000201';
+  const claudeId = 'agent-session-00000000-0000-4000-8000-000000000202';
+  const sessions = new Map([
+    [agyId, {
+      id: agyId,
+      provider: 'antigravity',
+      cwd,
+      status: 'idle',
+      capabilities: AGENT_DRIVER_CAPABILITIES.antigravity,
+      liveSkills: [
+        { name: 'review', description: 'Live review', path: 'acp-command:antigravity:review', scope: 'system', enabled: true, pluginId: null },
+      ],
+    }],
+    [claudeId, {
+      id: claudeId,
+      provider: 'claude',
+      cwd,
+      status: 'idle',
+      capabilities: AGENT_DRIVER_CAPABILITIES.claude,
+      liveSkills: [
+        { name: 'simplify', description: 'Live simplify', path: 'claude-command:simplify', scope: 'system', enabled: true, pluginId: null },
+      ],
+    }],
+  ]);
+
+  let acpDiskCalls = 0;
+  let claudeDiskCalls = 0;
+
+  const fakeManager = {
+    sessionRevision: 1,
+    list: () => [...sessions.values()],
+    sessionInfo: (id) => sessions.get(id) ?? null,
+    skills: (id) => sessions.get(id)?.liveSkills ?? [],
+    onTimelineChange: () => () => {},
+    onSessionChange: () => () => {},
+  };
+
+  const handlers = new Map();
+  t.mock.method(ipcMain, 'handle', (channel, fn) => handlers.set(channel, fn));
+  const contents = Object.assign(new EventEmitter(), { id: 12, send() {}, isDestroyed: () => false });
+  const ipc = registerAgentSessionsIpc({
+    liveWindow: () => ({ webContents: contents, isDestroyed: () => false }),
+    getCurrentCwd: () => cwd,
+  }, fakeManager, {
+    skillLoaders: {
+      scanAcpDiskSkills: (driver, dir) => {
+        acpDiskCalls++;
+        return scanAcpDiskSkills(driver, dir, { homeDir: home });
+      },
+      acpSkillDirsSignature: (driver, dir) => acpSkillDirsSignature(driver, dir, { homeDir: home }),
+      scanClaudeDiskSkills: (dir) => {
+        claudeDiskCalls++;
+        return scanClaudeDiskSkills(dir, { configDir: claudeHome, homeDir: home });
+      },
+      claudeSkillDirsSignature: (dir) => claudeSkillDirsSignature(dir, { configDir: claudeHome, homeDir: home }),
+      listAntigravityPluginSkills: async () => [],
+      listClaudePluginSkills: async () => [],
+    },
+  });
+  t.after(() => ipc.dispose());
+
+  const callSkills = (id, reload) =>
+    handlers.get('agent-sessions:skills')({ sender: { id: 12 } }, reload === undefined ? { id } : { id, reload });
+
+  // Steady state: live skills present & !reload => 0 disk scans.
+  const agy1 = await callSkills(agyId, false);
+  const agy2 = await callSkills(agyId, false);
+  assert.equal(agy1.ok, true);
+  assert.equal(agy2.ok, true);
+  assert.deepEqual(agy1.skills.map((s) => s.name), ['review']);
+  assert.equal(acpDiskCalls, 0, 'steady-state Antigravity call must do 0 disk scans');
+
+  const claude1 = await callSkills(claudeId, false);
+  assert.equal(claude1.ok, true);
+  assert.deepEqual(claude1.skills.map((s) => s.name), ['simplify']);
+  assert.equal(claudeDiskCalls, 0, 'steady-state Claude call must do 0 disk scans');
+
+  // Create a brand new local SKILL.md for Antigravity during the live session.
+  const agySkillDir = join(cwd, '.agents', 'skills', 'fresh-local-skill');
+  mkdirSync(agySkillDir, { recursive: true });
+  writeFileSync(join(agySkillDir, 'SKILL.md'), '---\nname: fresh-local-skill\ndescription: Added mid-session\n---\n', 'utf8');
+
+  const agy3 = await callSkills(agyId, false);
+  assert.equal(agy3.ok, true);
+  assert.deepEqual(agy3.skills.map((s) => s.name), ['review', 'fresh-local-skill']);
+  assert.equal(acpDiskCalls, 1, 'new local skill directory triggers exactly one disk rescan');
+
+  // Next call with no further directory change stays at 0 extra disk scans and keeps the merged skill.
+  const agy4 = await callSkills(agyId, false);
+  assert.equal(agy4.ok, true);
+  assert.deepEqual(agy4.skills.map((s) => s.name), ['review', 'fresh-local-skill']);
+  assert.equal(acpDiskCalls, 1, 'subsequent unchanged call reuses merged disk skills with 0 extra scans');
+
+  // Adding a second skill into the already-existing `.agents/skills` folder is also picked up once mtime advances.
+  const agySkillDir2 = join(cwd, '.agents', 'skills', 'second-local-skill');
+  mkdirSync(agySkillDir2, { recursive: true });
+  writeFileSync(join(agySkillDir2, 'SKILL.md'), '---\nname: second-local-skill\ndescription: Added later\n---\n', 'utf8');
+  const bumped = new Date(Date.now() + 2_000);
+  utimesSync(join(cwd, '.agents', 'skills'), bumped, bumped);
+
+  const agy5 = await callSkills(agyId, false);
+  assert.equal(agy5.ok, true);
+  assert.deepEqual(agy5.skills.map((s) => s.name), ['review', 'fresh-local-skill', 'second-local-skill']);
+  assert.equal(acpDiskCalls, 2);
+
+  // Create a brand new local SKILL.md for Claude during the live session.
+  const claudeSkillDir = join(cwd, '.claude', 'skills', 'claude-fresh-skill');
+  mkdirSync(claudeSkillDir, { recursive: true });
+  writeFileSync(join(claudeSkillDir, 'SKILL.md'), '---\nname: claude-fresh-skill\ndescription: Added for Claude\n---\n', 'utf8');
+
+  const claude2 = await callSkills(claudeId, false);
+  assert.equal(claude2.ok, true);
+  assert.deepEqual(claude2.skills.map((s) => s.name), ['simplify', 'claude-fresh-skill']);
+  assert.equal(claudeDiskCalls, 1);
+
+  const claude3 = await callSkills(claudeId, false);
+  assert.equal(claude3.ok, true);
+  assert.deepEqual(claude3.skills.map((s) => s.name), ['simplify', 'claude-fresh-skill']);
+  assert.equal(claudeDiskCalls, 1, 'Claude steady-state after detection stays at 0 extra scans');
+});
+
+test('M3: AcpSessionDriver rescans cached disk skills on available_commands_update only when dir signature changes', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-acp-m3-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  const home = join(root, 'home');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(home, { recursive: true });
+
+  const child = fakeChild();
+  const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  createInterface({ input: child.stdin }).on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
+    } else if (msg.method === 'session/new') {
+      send({ id: msg.id, result: { sessionId: 'agy-m3-1' } });
+    }
+  });
+
+  let scans = 0;
+  const driver = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.antigravity, {
+    onTurnStarted() {},
+    onTurnCompleted() {},
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  }, {
+    executionScope: 'direct',
+    scanDiskSkills: (...args) => {
+      scans++;
+      return scanAcpDiskSkills(args[0], args[1], { ...args[2], homeDir: home });
+    },
+  });
+  t.after(() => driver.close());
+
+  await driver.open({ cwd, model: null, policy: 'workspace-write', executionScope: 'direct' });
+  assert.equal(scans, 1);
+
+  // Unchanged directory: available_commands_update reuses cache (0 extra scans).
+  send({
+    method: 'session/update',
+    params: {
+      sessionId: 'agy-m3-1',
+      update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'remote-a', description: 'A' }] },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(scans, 1);
+  assert.deepEqual(driver.skills().map((s) => s.name), ['remote-a']);
+
+  // Create a new local SKILL.md: next available_commands_update detects dirSig change and rescans once.
+  const newSkillDir = join(cwd, '.agents', 'skills', 'mid-session-acp');
+  mkdirSync(newSkillDir, { recursive: true });
+  writeFileSync(join(newSkillDir, 'SKILL.md'), '---\nname: mid-session-acp\ndescription: New ACP skill\n---\n', 'utf8');
+
+  send({
+    method: 'session/update',
+    params: {
+      sessionId: 'agy-m3-1',
+      update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'remote-a', description: 'A' }] },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(scans, 2);
+  assert.deepEqual(driver.skills().map((s) => s.name), ['remote-a', 'mid-session-acp']);
+
+  // Subsequent unchanged update stays cached (0 extra scans).
+  send({
+    method: 'session/update',
+    params: {
+      sessionId: 'agy-m3-1',
+      update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'remote-b', description: 'B' }] },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(scans, 2);
+  assert.deepEqual(driver.skills().map((s) => s.name), ['remote-b', 'mid-session-acp']);
+});
+
+test('M3: ComposerCatalogPanel manual refresh invokes onSkillsChanged on success and skips it on skills failure', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aha-catalog-panel-m3-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const mod = await loadComposerCatalogHarness(dir);
+  const { __harness, ComposerCatalogPanel } = mod;
+
+  const findElement = (node, predicate) => {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const found = findElement(child, predicate);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (predicate(node)) return node;
+    const children = node.props?.children;
+    return children ? findElement(children, predicate) : null;
+  };
+
+  const pluginCalls = [];
+  const skillCalls = [];
+  let skillsOk = true;
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    vibeMeet: {
+      agentSessions: {
+        plugins: async (opts) => {
+          pluginCalls.push(opts);
+          return { ok: true, plugins: [] };
+        },
+        skills: async (opts) => {
+          skillCalls.push(opts);
+          return skillsOk
+            ? { ok: true, skills: [{ name: 'local-new', description: 'New', path: '/tmp/SKILL.md', scope: 'project', enabled: true, pluginId: null }] }
+            : { ok: false, error: 'skills failed' };
+        },
+      },
+    },
+  };
+  t.after(() => {
+    __harness.reset();
+    globalThis.window = prevWindow;
+  });
+
+  const sessionId = 'agent-session-00000000-0000-4000-8000-000000000301';
+  let skillsChangedCount = 0;
+  const tree = __harness.render(() => ComposerCatalogPanel({
+    sessionId,
+    provider: 'antigravity',
+    onUseSkill: () => {},
+    onSkillsChanged: () => { skillsChangedCount++; },
+  }));
+
+  const refreshBtn = findElement(tree, (node) => node.type === 'button' && node.props?.['aria-label'] === '刷新');
+  assert.ok(refreshBtn, 'refresh button must exist in ComposerCatalogPanel');
+  assert.equal(typeof refreshBtn.props.onClick, 'function');
+
+  // 1) Successful manual refresh reloads plugins & skills and notifies Composer via onSkillsChanged.
+  refreshBtn.props.onClick();
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.deepEqual(pluginCalls, [{ id: sessionId, reload: true }]);
+  assert.deepEqual(skillCalls, [{ id: sessionId, reload: true }]);
+  assert.equal(skillsChangedCount, 1, 'successful manual refresh must invoke onSkillsChanged');
+
+  // 2) Failed skills reload does not invoke onSkillsChanged.
+  skillsOk = false;
+  refreshBtn.props.onClick();
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(skillCalls.length, 2);
+  assert.equal(skillsChangedCount, 1, 'failed manual refresh must not invoke onSkillsChanged');
+});
+
+test('L4: AcpSessionDriver and ClaudeSessionDriver open() only narrow executionScope and never widen sandboxed-worker to direct', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'aha-scope-l4-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'repo');
+  mkdirSync(join(cwd, '.agents', 'skills', 's1'), { recursive: true });
+  writeFileSync(join(cwd, '.agents', 'skills', 's1', 'SKILL.md'), '---\nname: s1\ndescription: S1\n---\n', 'utf8');
+  mkdirSync(join(cwd, '.claude', 'skills', 'c1'), { recursive: true });
+  writeFileSync(join(cwd, '.claude', 'skills', 'c1', 'SKILL.md'), '---\nname: c1\ndescription: C1\n---\n', 'utf8');
+
+  const baseEvents = {
+    onTurnStarted() {},
+    onTurnCompleted() {},
+    onRequest: async () => ({ decision: 'decline' }),
+    onExit() {},
+  };
+
+  const wireAcp = (child, sid) => {
+    const send = (msg) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    createInterface({ input: child.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
+      else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: sid } });
+    });
+  };
+
+  // ACP: default (sandboxed-worker) cannot be widened by open({ executionScope: 'direct' }).
+  let acpWidenScans = 0;
+  const acpChild1 = fakeChild();
+  wireAcp(acpChild1, 'agy-l4-widen');
+  const acpDriver1 = new AcpSessionDriver(acpChild1, ACP_LAUNCH_SPECS.antigravity, baseEvents, {
+    scanDiskSkills: (...args) => { acpWidenScans++; return scanAcpDiskSkills(...args); },
+  });
+  t.after(() => acpDriver1.close());
+  await acpDriver1.open({ cwd, model: null, policy: 'workspace-write', executionScope: 'direct' });
+  assert.equal(acpWidenScans, 0, 'AcpSessionDriver.open must never widen sandboxed-worker to direct');
+
+  // ACP: direct narrowed to sandboxed-worker in open() must happen BEFORE loadDiskSkills (0 scans).
+  let acpNarrowScans = 0;
+  const acpChild2 = fakeChild();
+  wireAcp(acpChild2, 'agy-l4-narrow');
+  const acpDriver2 = new AcpSessionDriver(acpChild2, ACP_LAUNCH_SPECS.antigravity, baseEvents, {
+    executionScope: 'direct',
+    scanDiskSkills: (...args) => { acpNarrowScans++; return scanAcpDiskSkills(...args); },
+  });
+  t.after(() => acpDriver2.close());
+  await acpDriver2.open({ cwd, model: null, policy: 'workspace-write', executionScope: 'sandboxed-worker' });
+  assert.equal(acpNarrowScans, 0, 'AcpSessionDriver.open narrowing must precede loadDiskSkills');
+
+  // Claude: default (sandboxed-worker) cannot be widened by open({ executionScope: 'direct' }).
+  const wireClaude = (child) => {
+    createInterface({ input: child.stdin }).on('line', (line) => {
+      const msg = JSON.parse(line);
+      if (msg.type !== 'control_request') return;
+      const response = msg.request?.subtype === 'initialize' ? { commands: [], models: [] } : {};
+      child.stdout.write(JSON.stringify({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: msg.request_id, response },
+      }) + '\n');
+    });
+  };
+
+  let claudeWidenScans = 0;
+  const claudeChild1 = fakeChild();
+  wireClaude(claudeChild1);
+  const claudeDriver1 = new ClaudeSessionDriver(claudeChild1, baseEvents, {
+    scanDiskSkills: (dir) => { claudeWidenScans++; return scanClaudeDiskSkills(dir); },
+  });
+  t.after(() => claudeDriver1.close());
+  await claudeDriver1.open({ cwd, model: null, policy: 'workspace-write', executionScope: 'direct' });
+  assert.equal(claudeWidenScans, 0, 'ClaudeSessionDriver.open must never widen sandboxed-worker to direct');
+
+  // Claude: direct narrowed to sandboxed-worker in open() skips disk skill scan.
+  let claudeNarrowScans = 0;
+  const claudeChild2 = fakeChild();
+  wireClaude(claudeChild2);
+  const claudeDriver2 = new ClaudeSessionDriver(claudeChild2, baseEvents, {
+    executionScope: 'direct',
+    scanDiskSkills: (dir) => { claudeNarrowScans++; return scanClaudeDiskSkills(dir); },
+  });
+  t.after(() => claudeDriver2.close());
+  await claudeDriver2.open({ cwd, model: null, policy: 'workspace-write', executionScope: 'sandboxed-worker' });
+  assert.equal(claudeNarrowScans, 0, 'ClaudeSessionDriver.open narrowing must skip disk skill scan');
 });
