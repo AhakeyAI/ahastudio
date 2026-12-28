@@ -90,12 +90,15 @@ export class MemoryProjects {
       now - cached.at < CWD_CACHE_TTL_MS &&
       cached.realCwd === found.realCwd &&
       cached.dotGitPath === found.dotGitPath &&
-      cached.dotGitSig === found.dotGitSig
+      cached.dotGitSig === found.dotGitSig &&
+      cached.target.commonDir === found.commonDir
     ) {
       const live = projectLocation(cached.target.commonDir)
       if (live && live.commonDir === cached.target.commonDir && live.identity === cached.target.identity) {
         return live
       }
+      this.cwdCache.delete(cwd)
+    } else if (cached) {
       this.cwdCache.delete(cwd)
     }
     // For a fresh worktree of an already-registered repository, verify commonDir + filesystem identity directly.

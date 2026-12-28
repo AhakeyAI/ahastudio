@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, normalize, relative, resolve } from 'node:path';
+import { dirname, join, normalize, resolve } from 'node:path';
 import { gitBinary, runGitCommand } from './git-exec.js';
 import { parseWorktreeListPorcelain, type GitWorktreeEntry } from './porcelain-parser.js';
 
@@ -39,6 +39,14 @@ export interface ResolvedGitCommonDir {
 function normPathKey(path: string): string {
   const n = normalize(resolve(path));
   return process.platform === 'win32' ? n.toLowerCase() : n;
+}
+
+function canonicalPathKey(path: string): string {
+  try {
+    return normPathKey(realpathSync.native(path));
+  } catch {
+    return normPathKey(path);
+  }
 }
 
 /**
@@ -105,25 +113,68 @@ export function resolveGitCommonDirSync(cwd: string): ResolvedGitCommonDir | nul
   return null;
 }
 
+const GIT_CONFIG_INCLUDE_RE = /^\s*\[include(?:If\b|[\s\]])/im;
+const EXTERNAL_GIT_CONFIG_ENV = new Set([
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+]);
+
 function gitConfigSignature(commonDir: string): string | null {
   try {
     const st = statSync(join(commonDir, 'config'), { bigint: true });
     if (!st.isFile()) return null;
-    return `${st.ino}:${st.mtimeNs}:${st.size}`;
+    return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
   } catch {
     return null;
   }
 }
 
-function canonicalCommonDir(raw?: string): string | null {
-  if (!raw) return null;
-  if (process.env.GIT_DIR || process.env.GIT_COMMON_DIR) return null;
+function configHasIncludes(commonDir: string): boolean {
   try {
-    const real = realpathSync.native(raw);
-    return statSync(real).isDirectory() ? real : null;
+    return GIT_CONFIG_INCLUDE_RE.test(readFileSync(join(commonDir, 'config'), 'utf8'));
   } catch {
-    return null;
+    // Fail closed: if `<commonDir>/config` cannot be inspected, do not share across worktrees.
+    return true;
   }
+}
+
+function resolveCacheableCommonDir(cwd: string): string | null {
+  const resolved = resolveGitCommonDirSync(cwd);
+  if (!resolved) return null;
+  // Worktree-local `config.worktree` (extensions.worktreeConfig) may define worktree-specific remotes/pushurls.
+  if (existsSync(join(resolved.gitDir, 'config.worktree'))) return null;
+  return resolved.commonDir;
+}
+
+function gitConfigEnvState(): { hasExternalOverride: boolean; digest: string } {
+  const pairs: Array<[string, string]> = [];
+  let hasExternalOverride = false;
+  for (const [rawKey, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const key = process.platform === 'win32' ? rawKey.toUpperCase() : rawKey;
+    if (EXTERNAL_GIT_CONFIG_ENV.has(key)) {
+      hasExternalOverride = true;
+      pairs.push([key, value]);
+    } else if (key === 'GIT_CONFIG_COUNT') {
+      if ((Number.parseInt(value, 10) || 0) > 0) hasExternalOverride = true;
+      pairs.push([key, value]);
+    } else if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) {
+      hasExternalOverride = true;
+      pairs.push([key, value]);
+    }
+  }
+  if (pairs.length === 0) return { hasExternalOverride: false, digest: '' };
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const hash = createHash('sha256');
+  for (const [k, v] of pairs) {
+    hash.update(k);
+    hash.update('=');
+    hash.update(v);
+    hash.update('\0');
+  }
+  return { hasExternalOverride, digest: hash.digest('hex') };
 }
 
 function hooksDir(userDataDir?: string): string {
@@ -142,8 +193,8 @@ function hooksDir(userDataDir?: string): string {
   return dir;
 }
 
-function cacheKey(target: string, userDataDir: string | undefined, binary: string): string {
-  return `${target}\0${userDataDir ?? ''}\0${process.env.GIT_CONFIG_COUNT ?? ''}\0${binary}`;
+function cacheKey(target: string, userDataDir: string | undefined, binary: string, envDigest: string): string {
+  return `${target}\0${userDataDir ?? ''}\0${envDigest}\0${binary}`;
 }
 
 function pruneCaches(now: number): void {
@@ -169,10 +220,10 @@ function pruneCaches(now: number): void {
   }
 }
 
-function lookupCommonDirCache(commonDir: string, userDataDir: string | undefined, binary: string): Record<string, string> | null {
+function lookupCommonDirCache(commonDir: string, userDataDir: string | undefined, binary: string, envDigest: string): Record<string, string> | null {
   const configSig = gitConfigSignature(commonDir);
   if (!configSig) return null;
-  const key = cacheKey(normPathKey(commonDir), userDataDir, binary);
+  const key = cacheKey(normPathKey(commonDir), userDataDir, binary, envDigest);
   const hit = preparedByCommonDir.get(key);
   if (!hit) return null;
   if (Date.now() - hit.at >= COMMON_DIR_TTL_MS || hit.configSig !== configSig) {
@@ -182,10 +233,21 @@ function lookupCommonDirCache(commonDir: string, userDataDir: string | undefined
   return hit.env;
 }
 
-function storeCommonDirCache(commonDir: string, userDataDir: string | undefined, binary: string, env: Record<string, string>, now: number): void {
+function storeCommonDirCache(
+  commonDir: string,
+  userDataDir: string | undefined,
+  binary: string,
+  envDigest: string,
+  env: Record<string, string>,
+  now: number,
+): void {
+  const key = cacheKey(normPathKey(commonDir), userDataDir, binary, envDigest);
   const configSig = gitConfigSignature(commonDir);
-  if (!configSig) return;
-  preparedByCommonDir.set(cacheKey(normPathKey(commonDir), userDataDir, binary), { at: now, configSig, env });
+  if (!configSig || configHasIncludes(commonDir)) {
+    preparedByCommonDir.delete(key);
+    return;
+  }
+  preparedByCommonDir.set(key, { at: now, configSig, env: { ...env } });
 }
 
 /**
@@ -227,16 +289,17 @@ function* buildEnvironment(dir: string): Generator<GitStep, Record<string, strin
  */
 export function workerGitEnvironment(cwd: string, userDataDir?: string, timeoutMs = WORKER_GIT_TIMEOUT_MS): Record<string, string> {
   const binary = gitBinary();
-  const key = cacheKey(cwd, userDataDir, binary);
+  const envState = gitConfigEnvState();
+  const key = cacheKey(cwd, userDataDir, binary, envState.digest);
   const hit = prepared.get(key);
   if (hit && Date.now() - hit.at < PREPARED_TTL_MS) {
     prepared.delete(key);
     if (hit.error) throw hit.error;
     if (hit.env) return { ...hit.env };
   }
-  const commonDir = resolveGitCommonDirSync(cwd)?.commonDir ?? null;
+  const commonDir = envState.hasExternalOverride ? null : resolveCacheableCommonDir(cwd);
   if (commonDir) {
-    const shared = lookupCommonDirCache(commonDir, userDataDir, binary);
+    const shared = lookupCommonDirCache(commonDir, userDataDir, binary, envState.digest);
     if (shared) {
       hooksDir(userDataDir);
       return { ...shared };
@@ -253,10 +316,10 @@ export function workerGitEnvironment(cwd: string, userDataDir?: string, timeoutM
   }
   if (commonDir) {
     const now = Date.now();
-    storeCommonDirCache(commonDir, userDataDir, binary, step.value, now);
+    storeCommonDirCache(commonDir, userDataDir, binary, envState.digest, { ...step.value }, now);
     pruneCaches(now);
   }
-  return step.value;
+  return { ...step.value };
 }
 
 /**
@@ -272,15 +335,17 @@ export async function prepareWorkerGitEnvironment(
   timeoutMs = WORKER_GIT_TIMEOUT_MS,
   opts?: { commonDir?: string },
 ): Promise<void> {
+  void opts;
   const binary = gitBinary();
-  const key = cacheKey(cwd, userDataDir, binary);
-  const commonDir = canonicalCommonDir(opts?.commonDir) ?? resolveGitCommonDirSync(cwd)?.commonDir ?? null;
+  const envState = gitConfigEnvState();
+  const key = cacheKey(cwd, userDataDir, binary, envState.digest);
+  const commonDir = envState.hasExternalOverride ? null : resolveCacheableCommonDir(cwd);
   if (commonDir) {
-    const shared = lookupCommonDirCache(commonDir, userDataDir, binary);
+    const shared = lookupCommonDirCache(commonDir, userDataDir, binary, envState.digest);
     if (shared) {
       hooksDir(userDataDir);
       const now = Date.now();
-      prepared.set(key, { at: now, env: shared });
+      prepared.set(key, { at: now, env: { ...shared } });
       pruneCaches(now);
       return;
     }
@@ -299,8 +364,8 @@ export async function prepareWorkerGitEnvironment(
       step = steps.next(probe);
     }
     const now = Date.now();
-    prepared.set(key, { at: now, env: step.value });
-    if (commonDir) storeCommonDirCache(commonDir, userDataDir, binary, step.value, now);
+    prepared.set(key, { at: now, env: { ...step.value } });
+    if (commonDir) storeCommonDirCache(commonDir, userDataDir, binary, envState.digest, { ...step.value }, now);
   } catch (error) {
     prepared.set(key, { at: Date.now(), error: error instanceof Error ? error : new Error(String(error)) });
     throw error;
@@ -314,9 +379,13 @@ interface TurnGitSnapshot {
   statuses: Map<string, string>;
 }
 
-/** Single-flight in-flight deduplication for concurrent `readTurnGitSnapshot` probes. */
-const inFlightWorktreeLists = new Map<string, Promise<GitWorktreeEntry[] | null>>();
-const inFlightMainStatuses = new Map<string, Promise<string | null>>();
+/**
+ * Same-tick microtask batching for simultaneous `readTurnGitSnapshot` probes (e.g. `Promise.all`
+ * across sibling worktrees). Entries are evicted at the end of the current microtask turn so
+ * later turns never reuse an older `worktree list` or main checkout `status` snapshot.
+ */
+const batchWorktreeLists = new Map<string, Promise<GitWorktreeEntry[] | null>>();
+const batchMainStatuses = new Map<string, Promise<string | null>>();
 
 function readAuditGit(args: string[], dir: string) {
   return runGitCommand(args, { cwd: dir, readOnly: true }).catch(error => {
@@ -326,9 +395,9 @@ function readAuditGit(args: string[], dir: string) {
 }
 
 function fetchWorktreeList(cwd: string, dedupe: boolean): Promise<GitWorktreeEntry[] | null> {
-  const key = dedupe ? normPathKey(resolveGitCommonDirSync(cwd)?.commonDir ?? cwd) : null;
+  const key = dedupe ? canonicalPathKey(resolveGitCommonDirSync(cwd)?.commonDir ?? cwd) : null;
   if (key) {
-    const existing = inFlightWorktreeLists.get(key);
+    const existing = batchWorktreeLists.get(key);
     if (existing) return existing;
   }
   const run = readAuditGit(['worktree', 'list', '--porcelain', '-z'], cwd).then(list => {
@@ -336,18 +405,18 @@ function fetchWorktreeList(cwd: string, dedupe: boolean): Promise<GitWorktreeEnt
     return parseWorktreeListPorcelain(list.stdout);
   });
   if (key) {
-    inFlightWorktreeLists.set(key, run);
-    void run.finally(() => {
-      if (inFlightWorktreeLists.get(key) === run) inFlightWorktreeLists.delete(key);
+    batchWorktreeLists.set(key, run);
+    queueMicrotask(() => {
+      if (batchWorktreeLists.get(key) === run) batchWorktreeLists.delete(key);
     });
   }
   return run;
 }
 
 function fetchMainStatusHash(mainPath: string, dedupe: boolean): Promise<string | null> {
-  const key = dedupe ? normPathKey(mainPath) : null;
+  const key = dedupe ? canonicalPathKey(mainPath) : null;
   if (key) {
-    const existing = inFlightMainStatuses.get(key);
+    const existing = batchMainStatuses.get(key);
     if (existing) return existing;
   }
   const run = readAuditGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], mainPath).then(status => {
@@ -357,9 +426,9 @@ function fetchMainStatusHash(mainPath: string, dedupe: boolean): Promise<string 
     return null;
   });
   if (key) {
-    inFlightMainStatuses.set(key, run);
-    void run.finally(() => {
-      if (inFlightMainStatuses.get(key) === run) inFlightMainStatuses.delete(key);
+    batchMainStatuses.set(key, run);
+    queueMicrotask(() => {
+      if (batchMainStatuses.get(key) === run) batchMainStatuses.delete(key);
     });
   }
   return run;
@@ -370,10 +439,10 @@ async function readTurnGitSnapshotInternal(cwd: string, dedupe: boolean): Promis
   if (!existsSync(cwd)) return snapshot;
   const trees = await fetchWorktreeList(cwd, dedupe);
   if (!trees) return snapshot;
-  const resolvedCwd = resolve(cwd);
+  const cwdKey = canonicalPathKey(cwd);
   await Promise.all(trees.map(async tree => {
     if (tree.isBare || tree.prunable) return;
-    if (!relative(resolvedCwd, resolve(tree.path))) {
+    if (canonicalPathKey(tree.path) === cwdKey) {
       snapshot.head = tree.head;
       return;
     }

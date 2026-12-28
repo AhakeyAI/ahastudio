@@ -140,7 +140,13 @@ export class WorktreeSetup {
       if (result.exitCode || !FULL_GIT_OID.test(result.stdout.trim())) throw new Error('无法确认工作树版本');
       return result.stdout.trim();
     };
-    const head = await readHead();
+    const readSymbolicHead = async () => {
+      const result = await runGitCommand(['symbolic-ref', '--quiet', 'HEAD'], { cwd, readOnly: true });
+      if (result.exitCode === 0) return result.stdout.trim();
+      if (result.exitCode === 1) return null;
+      throw new Error('无法确认工作树分支');
+    };
+    const [head, symbolicHead] = await Promise.all([readHead(), readSymbolicHead()]);
     const detail = [commonDir, cwd, head, command].join('\n');
     const current = async () => {
       const value = await this.load(file);
@@ -186,13 +192,16 @@ export class WorktreeSetup {
       if (status.exitCode !== 0 || status.truncated || status.stdout) {
         throw new Error('工作树内容已改变或无法确认，已停止初始化');
       }
-      if (await readHead() !== head || !trusted(await current())) {
+      const [beforeHead, beforeSymbolicHead] = await Promise.all([readHead(), readSymbolicHead()]);
+      if (beforeHead !== head || beforeSymbolicHead !== symbolicHead || !trusted(await current())) {
         throw new Error('工作树版本或初始化命令已改变');
       }
       retry = true;
       const failure = await runSetup(command, cwd, undefined, this.controller.signal);
       if (!failure) {
-        if (await readHead() !== head) throw new Error('初始化期间提交已改变，已停止启动');
+        const [afterHead, afterSymbolicHead] = await Promise.all([readHead(), readSymbolicHead()]);
+        if (afterHead !== head) throw new Error('初始化期间提交已改变，已停止启动');
+        if (afterSymbolicHead !== symbolicHead) throw new Error('初始化期间分支已改变，已停止启动');
         return;
       }
       if (this.controller.signal.aborted) throw new Error('应用正在退出');

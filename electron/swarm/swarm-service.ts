@@ -1663,16 +1663,29 @@ export class SwarmService {
     let memoryAbort: AbortController | null = null;
     let auditPromise: Promise<Awaited<ReturnType<typeof readTurnGitSnapshot>>> | null = null;
     let preloadedMemoryPromise: Promise<string> | null = null;
-    let preloadedFreshMemory = false;
+    let fallbackMemoryPromise: Promise<string> | null = null;
+    let freshMemoryLoaded = false;
+    let freshThread = false;
+    let memorySettled = false;
     let preparedBrainPromise: Promise<void> | null = null;
+    const rollbackFreshMemory = () => {
+      if (!freshMemoryLoaded || memorySettled) return;
+      freshMemoryLoaded = false;
+      memorySettled = true;
+      if (freshThread || !exposure.begin) {
+        this.deps.brainPrompt?.reset?.(member.id);
+      } else {
+        try {
+          exposure.begin()(false);
+        } catch {
+          this.deps.brainPrompt?.reset?.(member.id);
+        }
+      }
+    };
     const abandonPreload = async () => {
       memoryAbort?.abort();
-      await Promise.allSettled([auditPromise, preloadedMemoryPromise, preparedBrainPromise]);
-      // Never call `exposure.begin()` on an abandoned delivery; reset any fresh-thread state instead.
-      if (preloadedFreshMemory) {
-        preloadedFreshMemory = false;
-        this.deps.brainPrompt?.reset?.(member.id);
-      }
+      await Promise.allSettled([auditPromise, preloadedMemoryPromise, fallbackMemoryPromise, preparedBrainPromise]);
+      rollbackFreshMemory();
     };
     const settleOutbox = (outcome: OutboxOutcome) => {
       if (outboxId && !this.store.isReadOnly()) this.deps.outbox!.settle(outboxId, outcome);
@@ -1721,12 +1734,15 @@ export class SwarmService {
           this.store.getMember(memberId)?.state === 'killed') return;
       const memoryTarget = { kind: 'member' as const, id: member.id, swarmId: session.id };
       const memoryText = `${member.brief}\n${session.objective}`;
-      // Overlap boundary Git snapshot and memory preparation/loading with driver startup and durable flush.
-      auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+      // Overlap memory preparation/loading with driver startup. Only warm processes start the boundary
+      // Git snapshot up front; cold starts take the snapshot after `startDriver()` so user edits during
+      // multi-second CLI cold boot are not misreported as first-turn boundary drift (M1).
       if (rt) {
+        auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+        freshThread = rt.needsPreamble;
         const loadFresh = rt.needsPreamble || rt.needsMemoryRefresh === true;
         if (loadFresh && this.deps.brainPrompt) {
-          preloadedFreshMemory = true;
+          freshMemoryLoaded = true;
           memoryAbort = new AbortController();
           preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
             target: memoryTarget, delivery: exposure, text: memoryText,
@@ -1738,9 +1754,10 @@ export class SwarmService {
         }
       } else if (!member.providerSessionId) {
         // Fresh member start: guaranteed non-resumed (`needsPreamble === true`), so reset before loading opening memory in parallel.
+        freshThread = true;
         this.deps.brainPrompt?.reset?.(member.id);
         if (this.deps.brainPrompt) {
-          preloadedFreshMemory = true;
+          freshMemoryLoaded = true;
           memoryAbort = new AbortController();
           preloadedMemoryPromise = loadBrainPrompt(this.deps.brainPrompt, {
             target: memoryTarget, delivery: exposure, text: memoryText,
@@ -1766,8 +1783,8 @@ export class SwarmService {
       }
       seqs = [...member.pendingWakeSeqs];
       const turnKey = `${member.id}:${member.turnCount + 1}:${randomUUID().slice(0, 8)}`;
-      const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
-      const freshThread = rt.needsPreamble;
+      freshThread = rt.needsPreamble;
+      const prompt = this.composePrompt(session, member, seqs, freshThread);
       this.store.runMutation(() => {
         member.state = 'working';
         member.pendingWakeSeqs = member.pendingWakeSeqs.filter((s) => !seqs.includes(s));
@@ -1779,37 +1796,45 @@ export class SwarmService {
       rt.turnKey = turnKey;
       rt.lastActivity = this.now();
       rt.activeTurnId = null;
-      rt.needsPreamble = false;
       const timeline = this.timelineFor(member);
       timeline.beginTurn({ dispatchId: turnKey, prompt, origin: 'system' });
       // The dispatch intent commits with the working marker, before anything reaches the provider.
       outboxId = this.deps.outbox?.begin({ kind: 'cli-turn', agentId: member.id, target: `@${member.name} (${member.cliId})`, dedupeKey: turnKey,
         payload: { cliId: member.cliId, swarmId: session.id, seqs } }) ?? null;
       const loadFreshMemory = freshThread || rt.needsMemoryRefresh === true;
+      if (!auditPromise) {
+        auditPromise = readTurnGitSnapshot(member.cwd).catch(() => ({ statuses: new Map<string, string>() }));
+      }
+      if (!freshMemoryLoaded && loadFreshMemory && this.deps.brainPrompt) {
+        freshMemoryLoaded = true;
+        memoryAbort = new AbortController();
+        fallbackMemoryPromise = (preparedBrainPromise ?? Promise.resolve())
+          .then(() =>
+            loadBrainPrompt(this.deps.brainPrompt, {
+              target: memoryTarget, delivery: exposure, text: memoryText,
+              budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
+              hasQuery: true, canWrite: false, signal: memoryAbort!.signal,
+            }),
+          )
+          .catch(() => '');
+      }
+      const memoryPromise = preloadedMemoryPromise
+        ?? fallbackMemoryPromise
+        ?? (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => '');
       const [, auditStart, memory] = await Promise.all([
         this.store.flushDurable(),
-        auditPromise ?? readTurnGitSnapshot(member.cwd),
-        preloadedFreshMemory
-          ? (preloadedMemoryPromise ?? Promise.resolve(''))
-          : loadFreshMemory && this.deps.brainPrompt
-            ? (preparedBrainPromise ?? Promise.resolve()).then(() =>
-                loadBrainPrompt(this.deps.brainPrompt, {
-                  target: memoryTarget, delivery: exposure, text: memoryText,
-                  budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
-                  hasQuery: true, canWrite: false,
-                }),
-              )
-            : (preparedBrainPromise ?? prepareBrainPrompt(this.deps.brainPrompt, memoryTarget)).then(() => ''),
+        auditPromise,
+        memoryPromise,
       ]);
       rt.auditStart = auditStart;
       if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
-        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(member.id);
+        rollbackFreshMemory();
         settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
         return;
       }
       if (this.runtimeIsStale(member, rt)) {
-        if (loadFreshMemory) this.deps.brainPrompt?.reset?.(member.id);
+        rollbackFreshMemory();
         settleOutbox({ state: 'cancelled', reason: 'ceiling_changed_before_send' });
         // Lowered while the turn was being persisted: put the wake back and reopen under the new tier.
         timeline.endActiveTurn('interrupted', 'ceiling changed before the turn started');
@@ -1833,6 +1858,7 @@ export class SwarmService {
         }
       }
       const settle = exposure.begin?.();
+      memorySettled = true;
       sent = true;
       const delivery = await startTurnClassified(rt.driver, { turnKey, prompt: (correction?.text ?? '') + (recall?.text ?? '') + (memory ?? '') + prompt, permission: rt.permission });
       settle?.(delivery.status !== 'not_accepted');
@@ -1843,6 +1869,7 @@ export class SwarmService {
       if (delivery.status === 'accepted') {
         correction?.accepted();
         recall?.accepted();
+        rt.needsPreamble = false;
         rt.needsMemoryRefresh = false;
         // Only the owning Workstream's verified acknowledgement may clear an unknown outcome.
         return;
@@ -1851,7 +1878,7 @@ export class SwarmService {
       timeline.endActiveTurn('failed', delivery.reason);
       if (this.disposed || this.gitHeld.has(memberId) || this.store.getMember(memberId)?.state === 'killed') return;
       const lost = delivery.status === 'unknown_acceptance';
-      if (!lost) rt.needsPreamble = freshThread;
+      if (lost) rt.needsPreamble = false;
       this.store.runMutation(() => {
         if (rt.turnKey === turnKey) rt.turnKey = null;
         if (member.state === 'working') member.state = 'waiting';
@@ -1879,6 +1906,7 @@ export class SwarmService {
       });
       this.hostPost(session, `@coordinator [launch failed] @${member.name}（${member.cliId}）无法启动：${reason}`);
     } finally {
+      if (freshMemoryLoaded && !memorySettled) rollbackFreshMemory();
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
       if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
