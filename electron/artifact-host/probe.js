@@ -1,8 +1,8 @@
 // Evaluated only in a private Chromium world. All coordinates are CSS pixels.
 function installArtifactProbe(captureMessage) {
   if (globalThis.ahaFocus) return;
-  const selector =
-    '[data-aha-key],button,a[href],input,select,textarea,[role="button"],.wl-title,.wl-subtitle';
+  const interactive = 'button,a[href],input,select,textarea,[role="button"]';
+  const selector = interactive + ',[data-aha-key],.wl-title,.wl-subtitle';
   const box = (el) => {
     const { x, y, width, height } = el.getBoundingClientRect();
     return { x, y, width, height };
@@ -38,12 +38,7 @@ function installArtifactProbe(captureMessage) {
       const fragments = [...range.getClientRects()].filter((r) => r.width && r.height);
       if (
         fragments.length &&
-        fragments.every(
-          (r) =>
-            encloses(bounds, r) &&
-            encloses(crop, r) &&
-            document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === parent,
-        )
+        fragments.every((r) => encloses(bounds, r) && encloses(crop, r) && painted(parent, r, true))
       )
         text += node.data.trim().slice(0, 70) + ' ';
     }
@@ -85,7 +80,7 @@ function installArtifactProbe(captureMessage) {
   function controls() {
     const index = new Map();
     for (const el of document.querySelectorAll(selector)) {
-      if (!el.clientWidth || !visible(el)) continue;
+      if (!el.getClientRects().length || !visible(el)) continue;
       const id = semantic(el);
       index.set(id, index.has(id) ? null : el);
     }
@@ -110,46 +105,340 @@ function installArtifactProbe(captureMessage) {
     x: Math.max(0, Math.min(e.clientX, innerWidth)),
     y: Math.max(0, Math.min(e.clientY, innerHeight)),
   });
-  const hit = (p) => {
-    const el = document.elementFromPoint(p.x, p.y);
-    return el?.closest(selector) || el;
+  const media = 'img,canvas,svg,video,iframe,object,embed';
+  const viewport = () => {
+    const v = window.visualViewport;
+    return {
+      x: v?.offsetLeft ?? 0,
+      y: v?.offsetTop ?? 0,
+      width: v?.width ?? innerWidth,
+      height: v?.height ?? innerHeight,
+    };
   };
-  // Test the visible paint stack, excluding the page behind a modal or popover.
-  function regionTargets(r) {
-    const targets = new Set();
-    for (const el of document.querySelectorAll('body *')) {
-      const control = el.closest(selector);
-      if (control && el !== control) continue;
-      const b = box(el);
-      const x = b.x + b.width / 2,
-        y = b.y + b.height / 2;
-      if (!b.width || !b.height || !contains(r, x, y) || !visible(el)) continue;
+  function intersection(a, b) {
+    const x = Math.max(a.x, b.x),
+      y = Math.max(a.y, b.y);
+    const width = Math.min(a.x + a.width, b.x + b.width) - x;
+    const height = Math.min(a.y + a.height, b.y + b.height) - y;
+    if (width > 0 && height > 0) return { x, y, width, height };
+  }
+  function union(a, b) {
+    if (!a) return b;
+    const x = Math.min(a.x, b.x),
+      y = Math.min(a.y, b.y);
+    return {
+      x,
+      y,
+      width: Math.max(a.x + a.width, b.x + b.width) - x,
+      height: Math.max(a.y + a.height, b.y + b.height) - y,
+    };
+  }
+  // Ask Chromium for paint order, including pointer-transparent text and covers.
+  // Restore normal input synchronously, before any page event or capture.
+  const hitRules = new CSSStyleSheet();
+  hitRules.replaceSync('*,::before,::after { pointer-events:auto !important }');
+  const pseudoOnly = new CSSStyleSheet();
+  pseudoOnly.replaceSync('* { pointer-events:none !important }');
+  function withHits(read, rules = hitRules) {
+    document.adoptedStyleSheets.push(rules);
+    try {
+      return read();
+    } finally {
+      document.adoptedStyleSheets.pop();
+    }
+  }
+  // A sibling pseudo hits its owner. Look through a single empty decoration
+  // only outside the owner's own boxes and inside the pseudo's border.
+  const pseudoInterior = new CSSStyleSheet();
+  pseudoInterior.replaceSync('::before,::after { clip-path:padding-box !important }');
+  function transparentPseudoAt(el, x, y) {
+    if ([...el.getClientRects()].some((r) => contains(r, x, y))) return false;
+    const boxes = ['::before', '::after']
+      .map((p) => getComputedStyle(el, p))
+      .filter((s) => s.content !== 'none');
+    if (boxes.length !== 1) return false;
+    const [style] = boxes;
+    if (
+      style.content !== '""' ||
+      (!/^rgba\(.*, 0\)$/.test(style.backgroundColor) && !style.backgroundColor.endsWith(' / 0)')) ||
+      style.backgroundImage !== 'none' ||
+      style.boxShadow !== 'none'
+    )
+      return false;
+    return (
+      style.borderWidth === '0px' ||
+      withHits(() => document.elementsFromPoint(x, y).includes(el), pseudoInterior)
+    );
+  }
+  function painted(el, r, exact = false) {
+    const x = r.x + r.width / 2,
+      y = r.y + r.height / 2;
+    for (const hit of document.elementsFromPoint(x, y)) {
+      if (!exact && el.contains(hit)) return true;
+      if (!hit.contains(el)) {
+        if (transparentPseudoAt(hit, x, y)) continue;
+        return false;
+      }
+      // Generated boxes hit their owner. For a painted pseudo on the text
+      // carrier itself, check whether that box actually crosses the sample.
+      for (const pseudo of ['::before', '::after']) {
+        const style = getComputedStyle(hit, pseudo);
+        if (style.content === 'none' || style.opacity !== '1') continue;
+        // Chromium serializes translucent colors as rgba. A masked sheen over
+        // a transparent background also leaves the underlying title visible.
+        if (
+          style.backgroundColor.startsWith('rgba(') &&
+          (style.backgroundImage === 'none' || style.maskImage !== 'none')
+        )
+          continue;
+        if (hit !== el || withHits(() => document.elementsFromPoint(x, y).includes(el), pseudoOnly))
+          return false;
+      }
+      if (hit === el) return true;
+    }
+    return false;
+  }
+  // A small identity check for historical node indices. Never serialize the text itself.
+  function fingerprint(value) {
+    let result = 2166136261;
+    for (let i = 0; i < value.length; i++) result = Math.imul(result ^ value.charCodeAt(i), 16777619) >>> 0;
+    return result;
+  }
+  // Split only crossing fragments. This also handles bidi, wrapped lines and multiple
+  // disjoint pieces of a single Text node without measuring every glyph on the page.
+  function textRuns(node, crop, limit) {
+    const range = document.createRange();
+    const runs = [];
+    function visit(start, end) {
+      if (runs.length >= limit || end <= start) return;
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const rects = [...range.getClientRects()].filter((r) => r.width && r.height);
+      if (!rects.some((r) => intersection(r, crop))) return;
+      let mid = (start + end) >>> 1;
+      if (mid > start && /[\uDC00-\uDFFF]/.test(node.data[mid])) mid--;
+      if (mid > start && !rects.every((r) => encloses(crop, r))) {
+        visit(start, mid);
+        visit(mid, end);
+        return;
+      }
       if (
-        !control &&
-        !el.matches('img,canvas,svg,video') &&
-        ![...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.data.trim())
+        !rects.some(
+          (r) =>
+            contains(crop, r.x + r.width / 2, r.y + r.height / 2) && painted(node.parentElement, r, true),
+        )
       )
+        return;
+      const last = runs.at(-1);
+      if (last?.end === start) last.end = end;
+      else runs.push({ node, start, end });
+    }
+    visit(0, node.length);
+    return runs.filter((run) => node.substringData(run.start, run.end - run.start).trim());
+  }
+  function relativeRect(area, b) {
+    return {
+      x: (area.x - b.x) / b.width,
+      y: (area.y - b.y) / b.height,
+      width: area.width / b.width,
+      height: area.height / b.height,
+    };
+  }
+  function spaceBox(el) {
+    if (el !== document.documentElement) return box(el);
+    return { x: -scrollX, y: -scrollY, width: el.scrollWidth, height: el.scrollHeight };
+  }
+  function regionTargets(crop) {
+    const leaves = new Map();
+    const partials = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        // The whole semantic control already owns its label, icon and hit area.
+        const owner = leaves.get(node.parentElement);
+        if (owner && !owner.runs) return NodeFilter.FILTER_REJECT;
+        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        if (node.matches('script,style,template,option,noscript')) return NodeFilter.FILTER_REJECT;
+        return node.matches(selector + ',' + media) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      },
+    });
+    let remaining = 96;
+    for (let node = walker.nextNode(); node && leaves.size < 24 && remaining; node = walker.nextNode()) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const b = box(node);
+        const area = intersection(crop, b);
+        if (!area || !visible(node) || !painted(node, area)) continue;
+        const control = node.matches(interactive);
+        const surface = node.matches(media);
+        if (!control && !surface && (node.children.length || partials.some(({ el }) => el.contains(node))))
+          continue;
+        if (encloses(crop, b)) {
+          leaves.set(node, { el: node });
+        } else if (surface || control) {
+          // Keep the part actually inside the drag, even for a sliver of a neighbouring image.
+          const leaf = { el: node, part: relativeRect(area, b) };
+          // Prefer selected characters inside a partial link or button. Keep its
+          // local intersection only if walking the subtree finds no target.
+          if (surface || node.matches('input,textarea,select')) leaves.set(node, leaf);
+          else if (partials.length < 24) partials.push(leaf);
+        }
         continue;
-      const top = document.elementFromPoint(x, y);
-      if (top && el.contains(top)) targets.add(el);
-      if (targets.size === 24) break;
+      }
+      const el = node.parentElement;
+      if (!node.data.trim() || !visible(el)) continue;
+      const runs = textRuns(node, crop, remaining);
+      if (!runs.length) continue;
+      const leaf = leaves.get(el) ?? { el, runs: [] };
+      leaf.runs.push(...runs);
+      leaves.set(el, leaf);
+      remaining -= runs.length;
     }
-    // Small selections and non-text surfaces (including blank space) still have a DOM owner.
-    if (!targets.size) {
-      const center = hit({ x: r.x + r.width / 2, y: r.y + r.height / 2 });
-      targets.add(center && visible(center) ? center : document.documentElement);
+    for (const leaf of partials.reverse()) {
+      if (![...leaves.keys()].some((el) => leaf.el.contains(el))) leaves.set(leaf.el, leaf);
     }
-    return [...targets];
+    if (leaves.size) return [...leaves.values()].slice(0, 24);
+    // Only whitespace uses proportional coordinates. Start with the innermost
+    // painted container at the drag centre and climb past zero-sized owners.
+    let el = document.elementFromPoint(crop.x + crop.width / 2, crop.y + crop.height / 2);
+    while (el) {
+      const bounds = box(el);
+      if (visible(el) && bounds.width >= crop.width / 2 && bounds.height >= crop.height / 2) break;
+      el = el.parentElement;
+    }
+    el ??= document.documentElement;
+    return [{ el, space: relativeRect(crop, spaceBox(el)) }];
+  }
+  function runStamp({ node, start, end }) {
+    return fingerprint(node.substringData(start, end - start));
+  }
+  function elementStamp(el) {
+    return fingerprint(
+      [
+        el.tagName,
+        el.id,
+        el.getAttribute('role'),
+        el.getAttribute('data-aha-key'),
+        el.getAttribute('src'),
+        el.getAttribute('href'),
+      ].join('\n'),
+    );
+  }
+  function serialize({ el, runs, space, part }) {
+    if (space) return { kind: 'space', rect: space, stamp: elementStamp(el) };
+    if (!runs) return { kind: 'element', stamp: elementStamp(el), ...(part && { part }) };
+    return {
+      kind: 'text',
+      runs: runs.map((run) => ({
+        child: Array.prototype.indexOf.call(el.childNodes, run.node),
+        start: run.start,
+        end: run.end,
+        stamp: runStamp(run),
+      })),
+    };
+  }
+  function restore(el, leaf) {
+    if (leaf.kind !== 'text' && leaf.stamp !== elementStamp(el)) return;
+    if (leaf.kind === 'space') return { el, space: leaf.rect };
+    if (leaf.kind === 'element') return { el, part: leaf.part };
+    const runs = [];
+    for (const { child, start, end, stamp } of leaf.runs) {
+      const node = el.childNodes[child];
+      if (node?.nodeType !== Node.TEXT_NODE || end > node.length) return;
+      const run = { node, start, end };
+      if (runStamp(run) !== stamp) return;
+      runs.push(run);
+    }
+    return { el, runs };
+  }
+  function fragments({ el, runs, space, part }) {
+    if (!el.isConnected || !visible(el)) return [];
+    if (space || part) {
+      const b = space ? spaceBox(el) : box(el);
+      const local = space || part;
+      const r = {
+        x: b.x + local.x * b.width,
+        y: b.y + local.y * b.height,
+        width: local.width * b.width,
+        height: local.height * b.height,
+      };
+      return space ? [r] : [...el.getClientRects()].map((rect) => intersection(rect, r)).filter(Boolean);
+    }
+    if (!runs) return [...el.getClientRects()];
+    const range = document.createRange();
+    const rects = [];
+    for (const { node, start, end } of runs) {
+      if (node.parentElement !== el || end > node.length) continue;
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      rects.push(...range.getClientRects());
+    }
+    return rects;
+  }
+  function boundsOf(leaves, checkPaint = false) {
+    let bounds, first;
+    for (const leaf of leaves) {
+      for (const rect of fragments(leaf)) {
+        if (!rect.width || !rect.height) continue;
+        if (checkPaint) {
+          const part = intersection(rect, viewport());
+          if (!part || !painted(leaf.el, part, !!leaf.runs)) continue;
+        }
+        first ??= leaf.el;
+        bounds = union(bounds, rect);
+      }
+    }
+    if (bounds) return { el: first, r: bounds };
+  }
+  function margins(crop, b) {
+    return [
+      b.x - crop.x,
+      b.y - crop.y,
+      crop.x + crop.width - b.x - b.width,
+      crop.y + crop.height - b.y - b.height,
+    ].map((n) => Math.max(0, Math.min(8, n)));
+  }
+  function offsetRect(el, offset) {
+    const b = box(el);
+    return offset ? { ...offset, x: b.x + offset.x, y: b.y + offset.y } : b;
+  }
+  function locate(leaves, padding, checkPaint = false, offset) {
+    // Legacy offsets already encode the full crop. Do not fit it to rediscovered targets.
+    if (offset) {
+      const { el } = leaves[0];
+      if (!el.isConnected || !visible(el) || (checkPaint && !boundsOf(leaves, true))) return;
+      return { el, r: offsetRect(el, offset) };
+    }
+    const found = boundsOf(leaves, checkPaint);
+    if (!found || !padding) return found;
+    const { el, r } = found;
+    const [left, top, right, bottom] = padding;
+    return {
+      el,
+      r: { x: r.x - left, y: r.y - top, width: r.width + left + right, height: r.height + top + bottom },
+    };
+  }
+  function reveal(leaves, padding) {
+    const found = locate(leaves, padding);
+    if (found && !intersection(found.r, viewport()))
+      found.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const current = locate(leaves, padding, true);
+    const r = current && intersection(current.r, viewport());
+    if (r && leaves[0].space) {
+      const [owner] = regionTargets(r);
+      if (!owner.space || owner.el !== leaves[0].el) return;
+    }
+    return r;
   }
   const previousCursor = document.documentElement.style.cursor;
   let mode = 'operate',
     start,
     result,
     focus,
+    live = [],
     guardUntil = 0,
     highlighted;
   const layer = document.createElement('div');
-  layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none';
+  layer.style.cssText =
+    'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none!important;overflow:hidden';
   const root = layer.attachShadow({ mode: 'closed' });
   let revision = 0;
   const mark = document.createElement('div');
@@ -159,24 +448,59 @@ function installArtifactProbe(captureMessage) {
     'position:absolute;white-space:nowrap;border-radius:9px;background:#116a56;color:white;font:600 12px sans-serif;padding:4px 8px';
   root.append(mark, badge);
   let redrawFrame;
-  let observer;
+  let observer, mutations;
+  const motionEvents = [
+    'transitionstart',
+    'transitionend',
+    'transitioncancel',
+    'animationstart',
+    'animationend',
+    'animationcancel',
+  ];
+  function trackMotion(el) {
+    // Position-only transitions need frames even when ResizeObserver is silent.
+    // Bound each animation, including infinite ones. End/cancel always remeasure.
+    for (const animation of el.getAnimations()) {
+      if (animation.playState === 'running' && !highlighted.motions.has(animation))
+        highlighted.motions.set(animation, performance.now() + 2000);
+    }
+  }
+  function onMotion(event) {
+    if (!highlighted?.watched.has(event.target)) return;
+    if (event.type.endsWith('start')) trackMotion(event.target);
+    scheduleRedraw();
+  }
   function scheduleRedraw() {
     if (!highlighted || redrawFrame !== undefined) return;
     redrawFrame = requestAnimationFrame(() => {
       redrawFrame = undefined;
+      if (!highlighted) return;
       redraw();
+      const { motions } = highlighted;
+      for (const [animation, deadline] of motions)
+        if (animation.playState !== 'running' || performance.now() >= deadline) motions.delete(animation);
+      if (motions.size) scheduleRedraw();
     });
+  }
+  function reset() {
+    clear();
+    live = [];
+    focus = result = null;
   }
   function clear() {
     highlighted = null;
     observer?.disconnect();
     observer = undefined;
+    mutations?.disconnect();
+    mutations = undefined;
     if (redrawFrame !== undefined) cancelAnimationFrame(redrawFrame);
     redrawFrame = undefined;
     window.removeEventListener('scroll', scheduleRedraw, true);
     window.removeEventListener('resize', scheduleRedraw);
     window.visualViewport?.removeEventListener('resize', scheduleRedraw);
-    window.removeEventListener('pagehide', clear);
+    window.visualViewport?.removeEventListener('scroll', scheduleRedraw);
+    window.removeEventListener('pagehide', reset);
+    for (const type of motionEvents) window.removeEventListener(type, onMotion, true);
     badge.hidden = true;
     layer.remove();
   }
@@ -191,78 +515,120 @@ function installArtifactProbe(captureMessage) {
       boxShadow: '0 0 0 2px ' + color + ',0 0 0 6px ' + color + '25',
     });
   }
-  function locate(f, id) {
-    const selected = id && id !== 'selection' ? f.items.find((i) => i.id === id) : null;
-    if (id && id !== 'selection' && !selected) return;
-    const el = find(selected?.key || f.anchor);
-    if (!el) return;
-    const r = box(el);
-    if (selected || !f.offset) return { el, r };
-    const crop = { ...f.offset, x: r.x + f.offset.x, y: r.y + f.offset.y };
-    // Locating this selection again (including an agent badge) must not
-    // restore its pre-reflow width or mutate the saved capture rectangle.
-    if (highlighted?.selection === f && highlighted.el === el && highlighted.fit) {
-      crop.width = highlighted.r.width + r.width - highlighted.base.width;
-      crop.height = highlighted.r.height + r.height - highlighted.base.height;
-    }
-    return { el, r: crop };
-  }
-  // Follow the selected element on scroll. If a framework replaces it, keep
-  // the original document position until clear, re-selection or navigation.
   function redraw() {
     if (!highlighted) return;
-    const { el, base, r, left, top, agent } = highlighted;
-    const current = el?.isConnected ? box(el) : null;
-    const x = r.x + (current ? current.x - base.x : left - scrollX);
-    const y = r.y + (current ? current.y - base.y : top - scrollY);
-    // Preserve the dragged margins around a single enclosed target. A
-    // partial or multi-element crop keeps its own independent dimensions.
-    const fit = current && highlighted.fit;
-    const width = fit ? r.width + current.width - base.width : r.width;
-    const height = fit ? r.height + current.height - base.height : r.height;
-    draw({ x, y, width, height }, agent ? '#009372' : '#5261ef');
-    badge.style.left = Math.max(0, Math.min(innerWidth - 75, x)) + 'px';
-    badge.style.top = Math.max(0, Math.min(innerHeight - 26, y > 26 ? y - 25 : y + 4)) + 'px';
+    const { leaves, padding, agent, offset } = highlighted;
+    const current = withHits(() => locate(leaves, padding, true, offset));
+    const view = viewport();
+    const r = current && intersection(current.r, view);
+    if (!r) {
+      layer.remove();
+      return;
+    }
+    draw(r, agent ? '#009372' : '#5261ef');
+    badge.style.left = Math.max(view.x, Math.min(view.x + view.width - 75, r.x)) + 'px';
+    badge.style.top =
+      Math.max(view.y, Math.min(view.y + view.height - 26, r.y > view.y + 26 ? r.y - 25 : r.y + 4)) + 'px';
   }
   function highlight(f, id, agent, name) {
-    const whole = !id || id === 'selection';
-    const found = locate(f, id);
-    if (!found && !whole) return false;
-    const el = found?.el;
-    let r = whole && !highlighted ? f.r : (found?.r ?? f.r);
-    if (el && (r.y < 0 || r.y + r.height > innerHeight || r.x < 0 || r.x + r.width > innerWidth)) {
-      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-      r = locate(f, id)?.r ?? r;
-    }
-    const base = el && box(el);
-    const fit = base && (!whole || f.items.length === 1) && encloses(r, base);
     clear();
-    highlighted = { el, base, fit, r, left: scrollX, top: scrollY, agent, selection: whole && f };
+    const whole = !id || id === 'selection';
+    const leaves = whole ? live : [live[f.items.findIndex((i) => i.id === id)]];
+    if (!leaves[0]) return false;
+    const padding = whole ? f.tracking?.margins : null;
+    const offset = whole ? f.offset : null;
+    const found = locate(leaves, padding, false, offset);
+    if (found && !intersection(found.r, viewport()))
+      found.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const watched = new Set([document.documentElement]);
+    highlighted = { leaves, padding, agent, offset, watched, motions: new Map() };
+    for (const type of motionEvents) window.addEventListener(type, onMotion, true);
     window.addEventListener('scroll', scheduleRedraw, true);
     window.addEventListener('resize', scheduleRedraw);
     window.visualViewport?.addEventListener('resize', scheduleRedraw);
-    window.addEventListener('pagehide', clear);
+    window.visualViewport?.addEventListener('scroll', scheduleRedraw);
+    window.addEventListener('pagehide', reset);
     observer = new ResizeObserver(scheduleRedraw);
-    observer.observe(document.documentElement);
-    if (el) observer.observe(el);
+    // A sibling can move an inline run or hide it without resizing its own box.
+    mutations = new MutationObserver(scheduleRedraw);
+    // An existing sibling or a stylesheet can start covering a run without a resize.
+    mutations.observe(document, { subtree: true, attributeFilter: ['style', 'class', 'hidden'] });
+    if (document.head)
+      mutations.observe(document.head, { subtree: true, childList: true, characterData: true });
+    for (const { el } of leaves) {
+      for (let parent = el; parent && !watched.has(parent); parent = parent.parentElement) {
+        watched.add(parent);
+        if (parent.offsetParent) observer.observe(parent.offsetParent);
+      }
+    }
+    for (const el of watched) {
+      observer.observe(el);
+      trackMotion(el);
+      mutations.observe(el, { attributes: true, childList: true });
+    }
+    for (const { runs } of leaves)
+      for (const { node } of runs ?? []) mutations.observe(node, { characterData: true });
     badge.hidden = !agent || !name;
     badge.textContent = badge.hidden ? '' : '↖ ' + name;
     redraw();
+    // The room restores its sidebar after the capture has been published.
+    scheduleRedraw();
     return true;
   }
   function pick(p) {
     const r = rectangle(start, p);
     if (r.width < 10 || r.height < 10) return { error: '请拖出一个更大的选区' };
-    const targets = regionTargets(r);
-    const anchor = targets[0];
-    const b = box(anchor);
-    return describe(targets, r, mode, { ...r, x: r.x - b.x, y: r.y - b.y });
+    const leaves = regionTargets(r);
+    const bounds = boundsOf(leaves);
+    if (!bounds) return { error: captureMessage };
+    return describe(leaves, r, mode, margins(r, bounds.r));
+  }
+  function resolve(data) {
+    reset();
+    const index = controls();
+    const targets = data.items.map((item) => find(item.key, index));
+    if (!data.tracking) {
+      if (targets.some((el) => !el)) return null;
+      // Legacy records have no character offsets. Retain the old crop only
+      // when its original keys still match the visible contents.
+      const [first] = targets;
+      if (!intersection(box(first), viewport()))
+        first.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const r = intersection(offsetRect(first, data.offset), viewport());
+      if (!r) return null;
+      const candidates = regionTargets(r);
+      const leaves = targets.map((el) => candidates.find((leaf) => leaf.el === el));
+      if (leaves.some((leaf) => !leaf)) return null;
+      const bounds = boundsOf(leaves);
+      return bounds ? describe(leaves, r, data.kind, margins(r, bounds.r), data.offset) : null;
+    }
+    const { leaves, margins: padding } = data.tracking;
+    const restored = [];
+    for (const [i, el] of targets.entries()) {
+      // A responsive breakpoint may drop a leaf. A stale path that now
+      // resolves to different content must never acquire the old highlight.
+      if (!el || !visible(el)) continue;
+      const leaf = restore(el, leaves[i]);
+      if (!leaf) return null;
+      restored.push(leaf);
+    }
+    if (!restored.length) return null;
+    const r = reveal(restored, padding);
+    if (!r) return null;
+    return describe(
+      restored.filter((leaf) => boundsOf([leaf], true)),
+      r,
+      data.kind,
+      padding,
+    );
   }
   // Both new selections and recalls derive every outbound key from the current crop.
-  function describe(targets, r, kind, offset, index = controls()) {
-    const items = targets.map((el, i) => {
+  function describe(leaves, r, kind, padding, offset) {
+    live = leaves;
+    const index = controls();
+    const items = leaves.map(({ el, space }, i) => {
       const rect = box(el);
-      const label = name(el, r);
+      const label = space ? el.tagName : name(el, r);
       const id = encloses(r, rect) && label !== el.tagName ? el.tagName + ':' + label : el.tagName;
       const steps = path(el);
       return {
@@ -286,7 +652,7 @@ function installArtifactProbe(captureMessage) {
           .join(' · ') + (items.length > 5 ? ' …' : ''),
       items,
       anchor: items[0].key,
-      offset,
+      ...(offset ? { offset } : { tracking: { margins: padding, leaves: leaves.map(serialize) } }),
       r,
     };
   }
@@ -318,7 +684,7 @@ function installArtifactProbe(captureMessage) {
     if (e.type === 'pointerup' && start && e.button === 0) {
       guardUntil = performance.now() + 350;
       try {
-        finish(pick(point(e)));
+        finish(withHits(() => pick(point(e))));
       } catch {
         finish({ error: captureMessage });
       }
@@ -351,7 +717,7 @@ function installArtifactProbe(captureMessage) {
   globalThis.ahaFocus = (op, data) => {
     if (op === 'ready') return !!document.body;
     if (op === 'mode') {
-      result = null;
+      reset();
       setMode(data);
       return true;
     }
@@ -361,33 +727,13 @@ function installArtifactProbe(captureMessage) {
       return value ?? null;
     }
     if (op === 'clear') {
-      result = null;
-      focus = null;
+      reset();
       setMode('operate');
       return true;
     }
     if (op === 'resolve') {
-      const current = locate(data);
-      if (!current) return null;
-      const r = current.r;
-      if (r.y < 0 || r.y + r.height > innerHeight)
-        current.el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      const updated = locate(data);
-      if (!updated) return null;
-      const targets = [];
-      const index = controls();
-      for (const item of data.items) {
-        const el = find(item.key, index);
-        if (!el || !visible(el)) return null;
-        const b = box(el);
-        const x = b.x + b.width / 2,
-          y = b.y + b.height / 2;
-        if (!el.contains(document.elementFromPoint(x, y))) return null;
-        if (data.offset && !contains(updated.r, x, y) && data.items.length > 1) return null;
-        targets.push(el);
-      }
-      revision++;
-      focus = describe(targets, updated.r, data.kind, data.offset, index);
+      focus = withHits(() => resolve(data));
+      if (focus) revision++;
       return focus;
     }
     if (op === 'valid') return !!focus;

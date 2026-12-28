@@ -68,20 +68,60 @@ const item = targetItem.extend({
   x: coordinate.int(),
   y: coordinate.int(),
 });
+const margin = z.number().min(0).max(8);
+const offset = z.int().min(0).max(100_000_000);
+const run = z
+  .strictObject({
+    child: z.int().min(0).max(100_000),
+    start: offset,
+    end: offset,
+    stamp: z.uint32(),
+  })
+  .refine((r) => r.start < r.end);
+const fraction = z.number().positive().max(2);
+const position = z.number().min(-1).max(1);
+const unit = z.number().min(0).max(1);
+const part = z
+  .strictObject({ x: unit, y: unit, width: unit.positive(), height: unit.positive() })
+  .refine((r) => r.x + r.width <= 1 + Number.EPSILON && r.y + r.height <= 1 + Number.EPSILON);
+const leaf = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('element'), stamp: z.uint32(), part: part.optional() }),
+  z.strictObject({ kind: z.literal('text'), runs: z.array(run).min(1).max(96) }),
+  z.strictObject({
+    kind: z.literal('space'),
+    stamp: z.uint32(),
+    rect: z.strictObject({ x: position, y: position, width: fraction, height: fraction }),
+  }),
+]);
+const tracking = z.strictObject({
+  margins: z.tuple([margin, margin, margin, margin]),
+  leaves: z.array(leaf).min(1).max(24),
+});
+export type WebTracking = z.infer<typeof tracking>;
 const target = z.strictObject({
   kind: z.enum(['area', 'point']),
   label: safeString(380),
   anchor: key,
   offset: rect.optional(),
+  tracking: tracking.optional(),
   items: z.array(targetItem).min(1).max(24),
 });
 function validTarget(value: z.infer<typeof target>): boolean {
+  const leaves = value.tracking?.leaves;
+  if (
+    leaves &&
+    (leaves.length !== value.items.length ||
+      (leaves.length > 1 && leaves.some((l) => l.kind === 'space')) ||
+      leaves.reduce((n, l) => n + (l.kind === 'text' ? l.runs.length : 0), 0) > 96)
+  )
+    return false;
   return (
     value.items[0].key === value.anchor &&
     value.items.every((element, i) => element.id === 't' + i) &&
     new Set(value.items.map((element) => element.key)).size === value.items.length
   );
 }
+
 export const sceneTarget = target.refine(validTarget);
 export const selection = target.extend({ items: z.array(item).min(1).max(24), r: rect }).refine(validTarget);
 const measurement = z.strictObject({

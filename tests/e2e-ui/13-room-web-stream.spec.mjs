@@ -39,7 +39,12 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
   const rich = '\n\n中文**“按钮文案”**中文\n\n- 检查验证码按钮\n- design token\n\n```js\nconst value = 1;\n```' +
     '\n\n[本地](file:///etc) [脚本](javascript:alert) ![图](https://example.invalid/p) <img src="bad" onerror="alert()"> TASK-42' +
     '\n\n[外链](https://example.invalid)\n\n<script>window.unsafe = true</script>\n\n<div>隐藏块</div>';
-  if (text.split('当前用户请求：').at(-1).includes('只读核对选区事实')) {
+  const announcement = text.split('当前用户请求：').at(-1).match(/公告栏定位 (center|end|cover|decor|plain|edge|srgbPlain|srgbEdge|solid|transition|canvas|graze|linked|copy)/);
+  if (announcement) {
+    answer = '已检查公告栏 ' + announcement[1];
+    item('agentMessage', 'msg');
+    delta(answer);
+  } else if (text.split('当前用户请求：').at(-1).includes('只读核对选区事实')) {
     answer = '独立结果 Authorization: Basic FAKE_REVIEW SECRET_KEY=FAKE_REVIEW https://alice:1234!FAKE_REVIEW@example.invalid/' +
       typed + rest + examples + rich;
   } else if (text.split('当前用户请求：').at(-1).includes('安排分工')) {
@@ -113,6 +118,725 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
   item('agentMessage', 'msg', { text: answer }, true);
 }
 
+async function launchWeb(ctx, cwd) {
+  const cli = join(ctx.root, 'fixture.mjs');
+  writeFileSync(
+    cli,
+    readFileSync(new URL('./support/folder-cli.mjs', import.meta.url), 'utf8').replace(
+      "send({ method: 'turn/completed'",
+      'await (' +
+        respond.toString() +
+        ")({params,send,threadId,turn,root,delay,join,existsSync,writeFileSync});send({ method: 'turn/completed'",
+    ),
+  );
+  symlinkSync(process.execPath, join(ctx.root, 'node'));
+  writeFileSync(join(ctx.root, 'codex'), '#!/bin/sh\nexec "' + process.execPath + '" "' + cli + '" "$@"\n', {
+    mode: 0o755,
+  });
+  ctx.env.PATH = ctx.root + ':' + ctx.env.PATH;
+  await initProfile(ctx.userData);
+  const first = await launchApp(ctx, { roomShell: true });
+  const { page, electronApp } = first;
+  await first.cdp.send('Emulation.clearDeviceMetricsOverride');
+  page.setDefaultTimeout(12000);
+  const native = dialogs(first);
+  await native.nextOpenDialog({ filePaths: [cwd] });
+  await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
+  await page.getByRole('button', { name: '新建项目' }).click();
+  await page.waitForFunction(() => document.querySelector('#chatArea')?.disabled === false);
+  const release = (name) => writeFileSync(join(ctx.root, name), '');
+  const probe = (code, dock = false) =>
+    electronApp.evaluate(
+      ({ webContents }, { code, dock }) =>
+        webContents
+          .getAllWebContents()
+          .find((wc) =>
+            dock ? wc.getURL().endsWith('/room/dock.html') : wc.getURL().startsWith('http://127.0.0.1:'),
+          )
+          .executeJavaScript(code),
+      { code, dock },
+    );
+  const marked = () => probe('!!document.querySelector("html > div")');
+  // Read the actual blue rectangle through CDP, leaving the probe's closed
+  // shadow root and the page's isolated execution world intact.
+  const rectangle = () =>
+    electronApp.evaluate(async ({ webContents }) => {
+      const wc = webContents.getAllWebContents().find((w) => w.getURL().startsWith('http://127.0.0.1:'));
+      const debug = wc.debugger;
+      const attached = debug.isAttached();
+      if (!attached) debug.attach();
+      try {
+        const { root } = await debug.sendCommand('DOM.getDocument', { depth: -1, pierce: true });
+        const html = root.children.find((node) => node.nodeName === 'HTML');
+        const layer = html.children.find((node) => node.nodeName === 'DIV' && node.shadowRoots?.length);
+        const mark = layer.shadowRoots[0].children[0];
+        const { object } = await debug.sendCommand('DOM.resolveNode', { nodeId: mark.nodeId });
+        const { result } = await debug.sendCommand('Runtime.callFunctionOn', {
+          objectId: object.objectId,
+          functionDeclaration:
+            'function(){return {rect:this.getBoundingClientRect().toJSON(),color:this.style.boxShadow}}',
+          returnByValue: true,
+        });
+        return result.value;
+      } finally {
+        if (!attached) debug.detach();
+      }
+    });
+  const resize = (width) =>
+    electronApp.evaluate(
+      ({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 800),
+      width,
+    );
+  const pointer = (type, x, y) =>
+    electronApp.evaluate(
+      ({ webContents }, input) => {
+        const wc = webContents.getAllWebContents().find((w) => w.getURL().startsWith('http://127.0.0.1:'));
+        wc.focus();
+        wc.sendInputEvent({ ...input, button: 'left', clickCount: 1 });
+      },
+      { type, x, y },
+    );
+  return { first, page, electronApp, release, probe, marked, rectangle, resize, pointer };
+}
+
+spec(
+  '13-room-web-reflow',
+  'announcement selection follows sidebar reflow and historical recall',
+  async (t, ctx) => {
+    if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+    const cwd = join(ctx.root, 'web');
+    mkdirSync(cwd);
+    writeFileSync(
+      join(cwd, 'index.html'),
+      `<!doctype html><meta charset="utf-8"><style>
+      body { margin:0; font:18px/44px sans-serif }
+      div { margin:32px 0; background:#fff1d6; text-align:center }
+      #end { display:flex; justify-content:flex-end; gap:14px; padding-right:24px }
+      :is([data-case="end"],[data-case="cover"],[data-case="decor"],
+          [data-case="plain"],[data-case="edge"],[data-case^="srgb"],[data-case="solid"]) #end span { pointer-events:none }
+      :is([data-case="plain"],[data-case="edge"],[data-case^="srgb"],[data-case="solid"]) #ticker::after {
+        content:""; position:fixed; inset:108px 128px auto 0; height:44px; box-sizing:border-box;
+        background:transparent; pointer-events:none; z-index:1; border-bottom:1px solid black
+      }
+      :is([data-case="plain"],[data-case="srgbPlain"]) #ticker::after { border:none }
+      [data-case^="srgb"] #ticker::after { background:color(srgb 0 0 0 / 0) }
+      [data-case="solid"] #ticker::after { background:black }
+      :is([data-case="cover"],[data-case="decor"]) #end { position:relative }
+      :is([data-case="cover"],[data-case="decor"]) #end::after {
+        content:""; position:absolute; inset:0 128px 0 0; background:black; z-index:1; pointer-events:auto
+      }
+      [data-case="decor"] #end::after { background:rgba(255,255,255,0); border-bottom:1px solid black }
+      #copy { display:none; width:75%; margin:30px auto; text-align:right; font:20px/30px monospace; word-break:break-all }
+      [data-case="copy"] main { display:none }
+      [data-case="copy"] #copy { display:block }
+      @media(max-width:900px) { #copy { width:10ch } }
+      [data-case="transition"] #end { transition:gap 420ms linear }
+      @media(max-width:900px) { #end { gap:36px } }
+      #canvas, #graze { display:none; margin:40px auto }
+      canvas { background:linear-gradient(45deg, #238, #8de) }
+      [data-case="canvas"] main, [data-case="graze"] main { display:none }
+      [data-case="canvas"] #canvas { display:block }
+      [data-case="graze"] #graze { display:flex; gap:10px; justify-content:center }
+      #graze button { width:120px; height:40px }
+    </style>
+    <main><div id="center">新客首单立减 ¥50 / 全场满 <b>¥399</b> 包邮 <a href="#shop">即刻选购 ↗</a></div>
+    <div id="end"><span>新客首单立减 ¥50 / 全场满 ¥399 包邮</span><a href="#shop">即刻选购 ↗</a></div></main>
+    <a id="copy" href="#shop">abcdefghijklmnopqrstuvwx</a>
+    <canvas id="canvas" width="400" height="160"></canvas>
+    <section id="graze"><button>保存</button><canvas width="320" height="40"></canvas></section>
+    <section id="ticker"></section>`,
+    );
+    const { first, page, probe, pointer, rectangle, resize, marked } = await launchWeb(ctx, cwd);
+    await resize(1280);
+    const edges = ['left', 'top', 'right', 'bottom'];
+    await page.evaluate(() =>
+      window.vibeMeet.artifactView.onState((state) => {
+        if (state.packet) window.latestSelection = state;
+      }),
+    );
+    await probe('window.resizes = 0; addEventListener("resize", () => window.resizes++)');
+    const siblings = ['plain', 'edge', 'srgbPlain', 'srgbEdge', 'solid'];
+    for (const id of [
+      'center',
+      'end',
+      'cover',
+      'decor',
+      ...siblings,
+      'transition',
+      'canvas',
+      'graze',
+      'linked',
+      'copy',
+    ]) {
+      const covered = id === 'cover' || id === 'solid';
+      if (id === 'linked')
+        await probe(`document.querySelector('#end').outerHTML =
+        '<a id="end" href="#shop"><span>新客首单立减 ¥50 / 全场满 ¥399 包邮</span><span>即刻选购 ↗</span></a>'`);
+      await probe(`document.body.dataset.case = "${id}"`);
+      if (id.startsWith('srgb'))
+        assert.equal(
+          await probe('getComputedStyle(document.querySelector("#ticker"), "::after").backgroundColor'),
+          'color(srgb 0 0 0 / 0)',
+        );
+      const media = id === 'canvas' || id === 'graze';
+      // Independent geometry from the chosen characters or local intersection, never the probe's targets.
+      const geometry = () =>
+        probe(`(() => {
+      const row = document.getElementById("${media || id === 'center' || id === 'copy' ? id : 'end'}");
+      const view = { width: innerWidth, height: innerHeight, gap: getComputedStyle(row).gap };
+      if (row.id === 'canvas' || row.id === 'graze') {
+        const canvas = row.id === 'canvas';
+        const b = (canvas ? row : row.querySelector('button')).getBoundingClientRect();
+        const left = b.left + (canvas ? 160 : 0), top = b.top + (canvas ? 60 : 0);
+        return { ...view, left, top, right: left + (canvas ? 80 : 135), bottom: top + 40 };
+      }
+      const start = row.querySelector("span")?.firstChild ?? row.firstChild;
+      const range = document.createRange();
+      if (row.id === 'copy') {
+        range.setStart(start, 4);
+        range.setEnd(start, 21);
+      } else {
+        range.setStart(start, start.data.indexOf("全场"));
+        if (row.matches('a')) {
+          const last = row.lastElementChild.firstChild;
+          range.setEnd(last, last.length);
+        } else range.setEndAfter(row.querySelector("a"));
+      }
+      if (${covered}) view.linkLeft = row.querySelector('a').getBoundingClientRect().left;
+      const rects = [...range.getClientRects()];
+      return { left: Math.min(...rects.map(r => r.left)), top: Math.min(...rects.map(r => r.top)),
+        right: Math.max(...rects.map(r => r.right)), bottom: Math.max(...rects.map(r => r.bottom)),
+        ...view };
+    })()`);
+      const narrow = await geometry();
+      if (['end', 'cover', 'decor', ...siblings].includes(id))
+        assert.equal(
+          await probe('getComputedStyle(document.querySelector("#end span")).pointerEvents'),
+          'none',
+        );
+      await page.click('#chatArea');
+      await page.locator('aside[hidden]').waitFor({ state: 'attached' });
+      const wide = await waitFor('room aside hidden', async () => {
+        const g = await geometry();
+        return g.width > narrow.width + 100 && (id !== 'transition' || g.gap === '14px') && g;
+      });
+      const drag =
+        id === 'copy'
+          ? edges.map((side, i) => (i < 2 ? Math.floor(wide[side]) - 2 : Math.ceil(wide[side]) + 2))
+          : media
+            ? edges.map((side) => Math.round(wide[side]))
+            : [
+                Math.floor(wide.left),
+                Math.floor(wide.top) - 4,
+                Math.ceil(wide.right) + 4,
+                Math.ceil(wide.bottom) + 4,
+              ];
+      if (id === 'linked') [drag[1], drag[3]] = [116, 144];
+      const margins = edges.map((side, i) => drag[i] - wide[side]);
+      await pointer('mouseMove', drag[0], drag[1]);
+      await pointer('mouseDown', drag[0], drag[1]);
+      await pointer('mouseMove', drag[2], drag[3]);
+      if (id === 'transition')
+        await probe(
+          `document.querySelector('#end').addEventListener('transitionend', () => window.gapFinished = true, {once: true})`,
+        );
+      await pointer('mouseUp', drag[2], drag[3]);
+      await page.locator('aside:not([hidden]) #chatSelection img').waitFor();
+      const original = await page.getAttribute('#chatSelection img', 'src');
+      const assertGeometry = async (stage) => {
+        const expected = await waitFor('room aside restored', async () => {
+          const g = await geometry();
+          return g.width === narrow.width && (id !== 'transition' || g.gap === '36px') && g;
+        });
+        if (id === 'transition' && stage === 'restored') {
+          const count = await probe('window.resizes');
+          await page.waitForTimeout(240);
+          assert.equal(await probe('window.gapFinished'), true);
+          assert.equal(await probe('window.resizes'), count, 'settling the gap needs no further resize');
+        }
+        await probe(
+          'new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))',
+        );
+        const { rect, color } = await rectangle();
+        const wanted = edges.map((side, i) => expected[side] + margins[i]);
+        if (covered) wanted[0] = expected.linkLeft - 8;
+        const errors = edges.map((side, i) => rect[side] - wanted[i]);
+        const { selection, screenshot } = await page.evaluate(() => window.latestSelection.packet);
+        const { x, y, width, height } = selection.rect;
+        const crop = [x, y, x + width, y + height];
+        const cropExpected = stage === 'restored' ? drag : wanted;
+        const pixels = [screenshot.width, screenshot.height];
+        const dpr = await probe('devicePixelRatio');
+        t.diagnostic(
+          JSON.stringify({ id, stage, wide, drag, expected, wanted, rect, errors, crop, pixels, dpr }),
+        );
+        if (covered) {
+          assert.deepEqual(
+            selection.items.map((item) => item.role),
+            ['A'],
+          );
+          assert.doesNotMatch(JSON.stringify(selection), /全场|包邮|新客|SPAN/);
+        } else if (siblings.includes(id)) {
+          assert.deepEqual(
+            selection.items.map((item) => item.role),
+            ['SPAN', 'A'],
+          );
+          assert.deepEqual(
+            selection.tracking.leaves.map((leaf) => leaf.kind),
+            ['text', 'element'],
+          );
+        }
+        assert.ok(
+          crop.every((v, i) => Math.abs(v - cropExpected[i]) <= 1),
+          JSON.stringify(crop),
+        );
+        assert.equal(await page.getAttribute('#chatSelection img', 'src'), screenshot.dataUrl);
+        // Independently round the intended CSS crop inward before scaling to physical PNG pixels.
+        const bytes = Buffer.from(screenshot.dataUrl.split(',')[1], 'base64');
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), screenshot.sha256);
+        for (const i of [0, 1]) {
+          const cssSize = Math.floor(cropExpected[i + 2]) - Math.ceil(cropExpected[i]);
+          assert.equal(bytes.readUInt32BE(16 + i * 4), pixels[i]);
+          assert.ok(Math.abs(pixels[i] - dpr * cssSize) <= 1);
+        }
+        assert.match(color, /82, 97, 239/);
+        assert.ok(
+          errors.every((e) => Math.abs(e) <= 1),
+          JSON.stringify(errors),
+        );
+        assert.ok(
+          rect.left >= 0 && rect.top >= 0 && rect.right <= expected.width && rect.bottom <= expected.height,
+        );
+      };
+      await assertGeometry('restored');
+      if (!media && id !== 'copy') assert.match(await page.locator('#chatSelection').innerText(), /即刻选购/);
+      await page.click('#chatLocate');
+      await page.locator('#drawer img').waitFor();
+      assert.equal(await page.getAttribute('#drawer img', 'src'), original);
+      await page.keyboard.press('Escape');
+      await page.fill('#question', '@阿澈 公告栏定位 ' + id);
+      await page.press('#question', 'Enter');
+      await page
+        .locator('.answer')
+        .filter({ hasText: '已检查公告栏 ' + id })
+        .waitFor();
+      assert.equal(await page.getAttribute('#chatSelection img', 'src'), original);
+      await page.click('#chatClear');
+      await waitFor('selection cleared', async () => !(await marked()));
+      const row = page.locator('.question').filter({ hasText: '公告栏定位 ' + id });
+      const checkOriginal = async () => {
+        await row.locator('.snap img').click();
+        await page.locator('#drawer img').waitFor();
+        assert.equal(await page.getAttribute('#drawer img', 'src'), original);
+        await page.keyboard.press('Escape');
+      };
+      await checkOriginal();
+      await row.locator('..').getByRole('button', { name: '定位', exact: true }).click();
+      await page.locator('#chatSelection img').waitFor();
+      await assertGeometry('recalled');
+      if (id === 'end') {
+        // An existing multi-target history must also drop newly covered text.
+        await probe('document.body.dataset.case="cover"');
+        const link = await probe('document.querySelector("#end a").getBoundingClientRect().toJSON()');
+        await waitFor('only the uncovered link stays marked', async () => {
+          const { rect } = await rectangle();
+          return rect.left >= link.left - 8 && rect.left <= link.left && rect.right === link.right + 4;
+        });
+        await page.click('#chatClear');
+        await waitFor('selection cleared', async () => !(await marked()));
+        await row.locator('..').getByRole('button', { name: '定位', exact: true }).click();
+        await page.locator('#chatSelection img').waitFor();
+        const packet = await page.evaluate(() => window.latestSelection.packet);
+        assert.deepEqual(
+          packet.selection.items.map((item) => item.role),
+          ['A'],
+        );
+        assert.deepEqual(
+          packet.selection.tracking.leaves.map((leaf) => leaf.kind),
+          ['element'],
+        );
+        assert.match(packet.label, /^即刻选购 ↗$/);
+      }
+      if (id === 'canvas') {
+        const legacy = await page.evaluate(() => {
+          const { instanceId, packet } = window.latestSelection;
+          const { kind, anchor, items } = packet.selection;
+          return window.vibeMeet.artifactView.command({
+            instanceId,
+            op: 'recall',
+            value: {
+              kind,
+              anchor,
+              label: packet.label,
+              items: items.map(({ id, key, role }) => ({ id, key, role })),
+              offset: { x: 160, y: 60, width: 80, height: 40 },
+            },
+          });
+        });
+        assert.ok(legacy.ok && legacy.result, JSON.stringify(legacy));
+        await page.waitForFunction(() => !!window.latestSelection.packet.selection.offset);
+        await page.locator('#chatSelection img').waitFor();
+        await assertGeometry('legacy');
+      }
+      await checkOriginal();
+      await page.click('#chatClear');
+      await waitFor('selection cleared', async () => !(await marked()));
+      const history = join(ctx.userData, 'profiles', 'default', 'artifact-rooms');
+      const saved = readdirSync(history)
+        .filter((file) => /^[a-f0-9]{64}\.json$/.test(file))
+        .flatMap((file) => JSON.parse(readFileSync(join(history, file), 'utf8')))
+        .find((row) => row.packet && row.text.endsWith('公告栏定位 ' + id)).packet;
+      const hash = createHash('sha256')
+        .update(Buffer.from(original.split(',')[1], 'base64'))
+        .digest('hex');
+      assert.equal(saved.screenshot.dataUrl, original);
+      assert.equal(saved.screenshot.sha256, hash);
+      assert.deepEqual(saved.selection.rect, {
+        x: drag[0],
+        y: drag[1],
+        width: drag[2] - drag[0],
+        height: drag[3] - drag[1],
+      });
+      const { leaves } = saved.selection.tracking;
+      if (media) {
+        assert.equal(leaves.length, id === 'canvas' ? 1 : 2);
+        assert.equal(leaves.at(-1).part.width, id === 'canvas' ? 80 / 400 : 5 / 320);
+      } else if (covered) {
+        assert.deepEqual(
+          leaves.map((leaf) => leaf.kind),
+          ['element'],
+        );
+        assert.match(saved.label, /^即刻选购 ↗$/);
+      } else if (id === 'copy') {
+        assert.equal(leaves.length, 1);
+        assert.deepEqual(
+          leaves[0].runs.map(({ start, end }) => [start, end]),
+          [[4, 21]],
+        );
+        await probe('document.querySelector("#copy").firstChild.data="ABCDEFGHIJKLMNOPQRSTUVWX"');
+        await row.locator('..').getByRole('button', { name: '定位', exact: true }).click();
+        await page.getByText('未找到历史选区，请重新框选', { exact: false }).first().waitFor();
+        assert.equal(await marked(), false);
+        await checkOriginal();
+      } else {
+        assert.deepEqual(
+          leaves.map((leaf) => leaf.kind),
+          id === 'center'
+            ? ['text', 'text', 'element']
+            : id === 'linked'
+              ? ['text', 'text']
+              : ['text', 'element'],
+        );
+        assert.deepEqual(
+          leaves[0].runs.map((run) => run.child),
+          id === 'center' ? [0, 2] : [0],
+        );
+        assert.equal(leaves[0].runs[0].start, '新客首单立减 ¥50 / '.length);
+      }
+      t.diagnostic(id + ' original PNG ' + hash);
+    }
+    await quitApp(first);
+    await leakCheck(ctx);
+  },
+);
+
+// Exercise the installed probe at exact CSS widths, independent of the room's sidebar dimensions.
+spec(
+  '13-room-web-geometry',
+  'web geometry at 1200 and 800 with wrapping, clipping and missing targets',
+  async (t, ctx) => {
+    if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+    const cwd = join(ctx.root, 'web');
+    mkdirSync(cwd);
+    writeFileSync(
+      join(cwd, 'index.html'),
+      `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0 }
+      #row { display:flex; justify-content:center; gap:20px; margin-top:40px }
+      button { box-sizing:border-box; width:120px; height:40px }
+      #copy { display:block; height:auto; padding:0; border:0; margin:30px auto; width:75%; text-align:right; font:20px/30px monospace; word-break:break-all }
+      #blank { width:50%; height:100px; margin:auto }
+      body[class^="tick"] #ticker::after, body[class^="footer"] footer::after {
+        content:""; position:fixed; inset:20px 0 auto; height:70px;
+        box-sizing:border-box; background:transparent; pointer-events:none; z-index:1 }
+      body.tickEdge #ticker::after { border-bottom:1px solid black }
+      body.tickBorder #ticker::after { border-bottom:70px solid black }
+      body.footerSrgb footer::after { background:color(srgb 0 0 0 / 0) }
+      body.tickSolid #ticker::after, body.footerSolid footer::after { background:black }
+      @media(max-width:900px) {
+        #row { flex-direction:row-reverse; gap:60px }
+        #copy { width:10ch }
+      }
+      @media(max-width:700px) { #row { display:none } }
+    </style>
+    <section id="row" data-aha-key="group"><button><span>保存</span><svg width="8" height="8"></svg></button><canvas width="80" height="40"></canvas></section>
+    <button id="copy">abcdefghijklmnopqrstuvwx</button><section id="blank"></section>`,
+    );
+    const { first, electronApp, probe, pointer, marked, rectangle } = await launchWeb(ctx, cwd);
+    const width = async (w) => {
+      await electronApp.evaluate(async ({ webContents }, width) => {
+        const debug = webContents
+          .getAllWebContents()
+          .find((w) => w.getURL().startsWith('http://127.0.0.1:')).debugger;
+        if (!debug.isAttached()) debug.attach();
+        await debug.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width,
+          height: 750,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+      }, w);
+      await waitFor('viewport ' + w, async () => (await probe('innerWidth')) === w);
+    };
+    const call = (op, data) =>
+      electronApp.evaluate(
+        ({ webContents }, args) =>
+          webContents
+            .getAllWebContents()
+            .find((w) => w.getURL().startsWith('http://127.0.0.1:'))
+            .executeJavaScriptInIsolatedWorld(1012, [{ code: 'ahaFocus(...' + JSON.stringify(args) + ')' }]),
+        [op, data],
+      );
+    async function drag(x, y, right, bottom) {
+      await call('mode', 'area');
+      await pointer('mouseDown', x, y);
+      await pointer('mouseMove', right, bottom);
+      await pointer('mouseUp', right, bottom);
+      const picked = await waitFor('probe returned selection', () => call('poll'));
+      assert.ok(picked.tracking, JSON.stringify(picked));
+      assert.equal(await call('highlight', { id: 'selection' }), true);
+      return picked;
+    }
+    const check = async (what, expected) => {
+      const measured = await waitFor(
+        what,
+        async () => {
+          const { rect } = await rectangle();
+          const errors = ['left', 'top', 'right', 'bottom'].map((edge, i) => rect[edge] - expected[i]);
+          assert.ok(
+            errors.every((n) => Math.abs(n) <= 0.5),
+            JSON.stringify({ expected, rect, errors }),
+          );
+          return { expected, errors };
+        },
+        { timeoutMs: 4000 },
+      );
+      t.diagnostic(what + ' ' + JSON.stringify(measured));
+    };
+    await width(1200);
+    const centered = await drag(486, 36, 714, 84);
+    assert.deepEqual(
+      centered.items.map((item) => item.role),
+      ['BUTTON', 'CANVAS'],
+    );
+    assert.equal(centered.anchor, 'BUTTON:保存');
+    await width(800);
+    await check('center reversed flex', [266, 36, 534, 84]);
+    assert.deepEqual((await call('measure')).r, centered.r);
+    await width(680);
+    await waitFor('breakpoint hides both', async () => !(await marked()));
+    await width(800);
+    await check('breakpoint restored', [266, 36, 534, 84]);
+    const legacy = await call('resolve', {
+      kind: centered.kind,
+      anchor: centered.anchor,
+      label: '保存',
+      items: [centered.items[0]],
+      offset: { x: -4, y: -4, width: 128, height: 48 },
+    });
+    assert.deepEqual(legacy.r, { x: 406, y: 36, width: 128, height: 48 });
+    const padded = await call('resolve', { ...legacy, offset: { x: -20, y: -15, width: 160, height: 70 } });
+    assert.deepEqual(padded.r, { x: 390, y: 25, width: 160, height: 70 });
+    await call('highlight', { id: 'selection' });
+    await check('legacy offsets preserve large margins', [390, 25, 550, 95]);
+    const recalled = await call('resolve', centered);
+    assert.deepEqual(recalled.r, { x: 266, y: 36, width: 268, height: 48 });
+    await call('highlight', { id: 'selection' });
+    await check('recalled after flex reversal', [266, 36, 534, 84]);
+    await probe('document.querySelector("canvas").style.visibility="hidden"');
+    await check('only button remains', [406, 36, 534, 84]);
+    const single = await call('resolve', centered);
+    assert.equal(single.items.length, 1);
+    assert.deepEqual(single.r, { x: 406, y: 36, width: 128, height: 48 });
+    await call('highlight', { id: 'selection' });
+    await probe('document.querySelector("button").style.cssText="position:fixed;top:-10px;left:-20px"');
+    await check('top left clipped', [0, 0, 104, 34]);
+    await probe('document.querySelector("button").style.cssText="position:fixed;right:-20px;bottom:-10px"');
+    const h = await probe('innerHeight');
+    await check('bottom right clipped', [696, h - 34, 800, h]);
+    await probe('document.querySelector("#row button").remove()');
+    await waitFor('all leaves gone', async () => !(await marked()));
+    assert.equal(await call('resolve', centered), null);
+    assert.equal(await marked(), false);
+    await call('clear');
+    await width(1200);
+    const text = () =>
+      probe(`(() => {
+    const n = document.querySelector('#copy').firstChild, r = document.createRange();
+    r.setStart(n, 4); r.setEnd(n, 21);
+    const { left, top, right, bottom } = r.getBoundingClientRect();
+    return [left, top, right, bottom];
+  })()`);
+    const wide = await text();
+    const crop = wide.map((n, i) => (i < 2 ? Math.floor(n) - 2 : Math.ceil(n) + 2));
+    const selection = await drag(...crop);
+    assert.deepEqual(
+      selection.items.map((item) => item.role),
+      ['BUTTON'],
+    );
+    const [run] = selection.tracking.leaves[0].runs;
+    assert.deepEqual([run.child, run.start, run.end], [0, 4, 21]);
+    await probe('document.querySelector("#copy").style.width="75%"');
+    await width(800);
+    await check(
+      'right aligned range',
+      (await text()).map((v, i) => v + crop[i] - wide[i]),
+    );
+    await probe('document.querySelector("#copy").style.width=""');
+    const wrapped = await text();
+    assert.ok(wrapped[3] - wrapped[1] > 60);
+    await check(
+      'range wrapped across three lines',
+      wrapped.map((v, i) => v + crop[i] - wide[i]),
+    );
+    const buttonRecall = await call('resolve', selection);
+    assert.deepEqual(buttonRecall.tracking, selection.tracking);
+    await call('highlight', { id: 'selection' });
+    await check(
+      'recalled button text',
+      wrapped.map((v, i) => v + crop[i] - wide[i]),
+    );
+    await probe('document.querySelector("#copy").firstChild.data="abcdefghijklmnopqrstuvwx".toUpperCase()');
+    assert.equal(await call('resolve', selection), null);
+    assert.equal(await marked(), false);
+    await width(1200);
+    const blankY = () => probe('document.querySelector("#blank").getBoundingClientRect().y');
+    const y = await blankY();
+    const blank = await drag(450, y + 20, 600, y + 60);
+    assert.equal(blank.tracking.leaves[0].kind, 'space');
+    await width(800);
+    const top = await blankY();
+    await check('normalized blank area', [300, top + 20, 400, top + 60]);
+    const area = await call('resolve', blank);
+    assert.deepEqual(area.r, { x: 300, y: top + 20, width: 100, height: 40 });
+    await call('highlight', { id: 'selection' });
+    await probe('dispatchEvent(new Event("pagehide"))');
+    await width(1200);
+    assert.equal(await marked(), false);
+    assert.equal(await call('valid'), false);
+
+    // A small decoration outside the drag leaves the pointer-transparent text visible.
+    await probe(`document.body.innerHTML =
+      '<section style="pointer-events:none;margin:40px"><span>继承文字</span></section><aside hidden></aside><section id="ticker"></section><footer></footer>';
+      document.head.insertAdjacentHTML('beforeend','<style>span::before{content:"";position:fixed;left:0;top:0;width:4px;height:4px;background:black}aside,body.blocked::after,body.direct span::after{content:"";position:fixed;inset:0;z-index:2;background:black}</style>')`);
+    const bounds = await probe('document.querySelector("span").getBoundingClientRect().toJSON()');
+    const inheritedDrag = [bounds.left, bounds.top, bounds.right, bounds.bottom].map((n, i) =>
+      i < 2 ? Math.floor(n) - 2 : Math.ceil(n) + 2,
+    );
+    const inherited = await drag(...inheritedDrag);
+    assert.equal(inherited.items[0].label, '继承文字');
+    assert.equal(inherited.tracking.leaves[0].kind, 'text');
+    await check('inherited pointer-events:none', inheritedDrag);
+    // Toggle the same sibling while the original text is highlighted.
+    for (const state of ['tickPlain', 'tickEdge', 'footerSrgb']) {
+      await probe(`document.body.className="${state}";
+        new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))`);
+      if (state === 'footerSrgb')
+        assert.equal(
+          await probe('getComputedStyle(document.querySelector("footer"), "::after").backgroundColor'),
+          'color(srgb 0 0 0 / 0)',
+        );
+      await check(state + ' visible', inheritedDrag);
+      const current = await drag(...inheritedDrag);
+      assert.equal(current.label, inherited.label);
+      assert.deepEqual(current.tracking, inherited.tracking);
+      const history = await call('resolve', inherited);
+      assert.equal(history.label, '继承文字');
+      assert.deepEqual(history.tracking, inherited.tracking);
+      await call('highlight', { id: 'selection' });
+      await check(state + ' history', inheritedDrag);
+    }
+    for (const cover of [
+      'footerSolid',
+      'aside',
+      'aside with pointer-events:none',
+      'body::after',
+      'span::after',
+      'tickSolid',
+      'tickBorder',
+    ]) {
+      const cssClass = { 'body::after': 'blocked', 'span::after': 'direct' }[cover] ?? cover;
+      const show = cover.startsWith('aside')
+        ? `document.querySelector("aside").style.pointerEvents="${cover === 'aside' ? 'auto' : 'none'}";document.querySelector("aside").hidden=false`
+        : `document.body.className="${cssClass}"`;
+      const hide = 'document.body.className="";document.querySelector("aside").hidden=true';
+      await probe(show);
+      await waitFor('opaque cover hides range', async () => !(await marked()));
+      await probe(hide);
+      await check(cover + ' removed', inheritedDrag);
+      await probe(show);
+      assert.equal(await call('resolve', inherited), null);
+      assert.equal(await marked(), false);
+      for (let i = 0; i < 2; i++) {
+        const covered = await drag(...inheritedDrag);
+        assert.doesNotMatch(JSON.stringify(covered), /继承文字/);
+        assert.deepEqual(
+          covered.tracking.leaves.map((leaf) => leaf.kind),
+          ['space'],
+        );
+        const history = await call('resolve', covered);
+        assert.ok(history);
+        assert.doesNotMatch(JSON.stringify(history), /继承文字/);
+        assert.equal(history.tracking.leaves[0].kind, 'space');
+        await call('clear');
+        assert.equal(await marked(), false);
+      }
+      await probe(hide);
+      assert.deepEqual((await call('resolve', inherited)).tracking, inherited.tracking);
+      await call('highlight', { id: 'selection' });
+      await check(cover + ' history restored', inheritedDrag);
+    }
+
+    // The large button's label is outside this drag. Its empty portion still scales locally.
+    for (const tag of ['img', 'video', 'svg', 'input', 'button']) {
+      await call('clear');
+      await width(1052);
+      await probe(
+        `document.body.innerHTML = '<${tag} style="display:block;box-sizing:border-box;margin:40px auto;width:400px;height:160px;background:navy;text-align:left">${tag === 'button' ? '局部按钮' : ''}</${tag}>'`,
+      );
+      const part = await drag(486, 100, 566, 140);
+      assert.deepEqual(part.tracking.leaves[0].part, { x: 0.4, y: 0.375, width: 0.2, height: 0.25 });
+      await width(681);
+      await check(tag + ' local intersection', [300.5, 100, 380.5, 140]);
+      assert.deepEqual((await call('resolve', part)).r, { x: 300.5, y: 100, width: 80, height: 40 });
+      await call('highlight', { id: 'selection' });
+    }
+    await probe('document.querySelector("button").style.width="200px"');
+    await check('local crop scales with control', [320.5, 100, 360.5, 140]);
+
+    // Check an intermediate frame and the final positions without another resize.
+    await probe(`document.head.insertAdjacentHTML('beforeend', '<style>@keyframes shift {0%,15%{transform:none}20%,80%{transform:translateX(32px)}100%{transform:translateX(64px)}}</style>');
+      document.querySelector('button').style.animation = 'shift 1s linear forwards'`);
+    await check('CSS animation moving', [352.5, 100, 392.5, 140]);
+    await check('CSS animation finished', [384.5, 100, 424.5, 140]);
+    await probe('document.querySelector("button").style.animation="shift 1s linear infinite"');
+    await check('CSS animation restarted', [352.5, 100, 392.5, 140]);
+    await probe('document.querySelector("button").getAnimations()[0].cancel()');
+    await check('CSS animation cancelled', [320.5, 100, 360.5, 140]);
+    await call('clear');
+    assert.equal(await marked(), false);
+    await electronApp.evaluate(({ webContents }) =>
+      webContents
+        .getAllWebContents()
+        .find((w) => w.getURL().startsWith('http://127.0.0.1:'))
+        .debugger.detach(),
+    );
+    await quitApp(first);
+    await leakCheck(ctx);
+  },
+);
+
 spec(
   '13-room-web-stream',
   'native web selection, visible overlays, provider image, durable history and live room activity',
@@ -140,84 +864,7 @@ spec(
     <div id="unsafe" data-sensitive>限时优惠</div><div id="ticker"></div>
     <script>setInterval(()=>document.querySelector('#ticker').textContent=Date.now(),12)</script>`,
     );
-    const cli = join(ctx.root, 'fixture.mjs');
-    writeFileSync(
-      cli,
-      readFileSync(new URL('./support/folder-cli.mjs', import.meta.url), 'utf8').replace(
-        "send({ method: 'turn/completed'",
-        'await (' +
-          respond.toString() +
-          ")({params,send,threadId,turn,root,delay,join,existsSync,writeFileSync});send({ method: 'turn/completed'",
-      ),
-    );
-    symlinkSync(process.execPath, join(ctx.root, 'node'));
-    writeFileSync(
-      join(ctx.root, 'codex'),
-      '#!/bin/sh\nexec "' + process.execPath + '" "' + cli + '" "$@"\n',
-      { mode: 0o755 },
-    );
-    ctx.env.PATH = ctx.root + ':' + ctx.env.PATH;
-    await initProfile(ctx.userData);
-    const first = await launchApp(ctx, { roomShell: true });
-    const { page, electronApp } = first;
-    await first.cdp.send('Emulation.clearDeviceMetricsOverride');
-    page.setDefaultTimeout(12000);
-    const native = dialogs(first);
-    await native.nextOpenDialog({ filePaths: [cwd] });
-    await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
-    await page.getByRole('button', { name: '新建项目' }).click();
-    await page.waitForFunction(() => document.querySelector('#chatArea')?.disabled === false);
-    const release = (name) => writeFileSync(join(ctx.root, name), '');
-    const probe = (code, dock = false) =>
-      electronApp.evaluate(
-        ({ webContents }, { code, dock }) =>
-          webContents
-            .getAllWebContents()
-            .find((wc) =>
-              dock ? wc.getURL().endsWith('/room/dock.html') : wc.getURL().startsWith('http://127.0.0.1:'),
-            )
-            .executeJavaScript(code),
-        { code, dock },
-      );
-    const marked = () => probe('!!document.querySelector("html > div")');
-    // Read the actual blue rectangle through CDP, leaving the probe's closed
-    // shadow root and the page's isolated execution world intact.
-    const rectangle = () =>
-      electronApp.evaluate(async ({ webContents }) => {
-        const wc = webContents.getAllWebContents().find((w) => w.getURL().startsWith('http://127.0.0.1:'));
-        const debug = wc.debugger;
-        debug.attach();
-        try {
-          const { root } = await debug.sendCommand('DOM.getDocument', { depth: -1, pierce: true });
-          const html = root.children.find((node) => node.nodeName === 'HTML');
-          const layer = html.children.find((node) => node.nodeName === 'DIV' && node.shadowRoots?.length);
-          const mark = layer.shadowRoots[0].children[0];
-          const { object } = await debug.sendCommand('DOM.resolveNode', { nodeId: mark.nodeId });
-          const { result } = await debug.sendCommand('Runtime.callFunctionOn', {
-            objectId: object.objectId,
-            functionDeclaration:
-              'function(){return {rect:this.getBoundingClientRect().toJSON(),color:this.style.boxShadow}}',
-            returnByValue: true,
-          });
-          return result.value;
-        } finally {
-          debug.detach();
-        }
-      });
-    const resize = (width) =>
-      electronApp.evaluate(
-        ({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 800),
-        width,
-      );
-    const pointer = (type, x, y) =>
-      electronApp.evaluate(
-        ({ webContents }, input) => {
-          const wc = webContents.getAllWebContents().find((w) => w.getURL().startsWith('http://127.0.0.1:'));
-          wc.focus();
-          wc.sendInputEvent({ ...input, button: 'left', clickCount: 1 });
-        },
-        { type, x, y },
-      );
+    const { first, page, electronApp, release, probe, marked, rectangle, resize, pointer } = await launchWeb(ctx, cwd);
     await page.evaluate(() => {
       window.roomErrors = [];
       new MutationObserver(() => {
@@ -313,11 +960,12 @@ spec(
       );
       await page.locator('aside #chat').waitFor();
     };
-    const expectCrop = async () => {
+    const expectCrop = async (covered = false) => {
       await page.locator('#error, #chatSelection img').first().waitFor();
       assert.deepEqual(await page.locator('#error').allInnerTexts(), []);
       assert.ok(await marked());
       assert.doesNotMatch(await page.locator('#chatSelection').innerText(), /HIDDEN_VALUE|PRIVATE/);
+      if (covered) assert.doesNotMatch(await page.locator('#chatSelection').innerText(), /确认支付/);
       await page.click('#chatClear');
       await page.locator('#chatSelection').waitFor({ state: 'detached' });
       assert.equal(await marked(), false);
@@ -344,10 +992,10 @@ spec(
     await drag(128, 202);
     await expectCrop();
     await probe("document.querySelector('#unsafe').remove()");
-    const captureOverlay = async (html) => {
+    const captureOverlay = async (html, covered = false) => {
       await probe("document.body.insertAdjacentHTML('beforeend'," + JSON.stringify(html) + ')');
       await drag(16, 114);
-      await expectCrop();
+      await expectCrop(covered);
     };
     const paint =
       'left:25px;top:34px;width:110px;height:50px;background:#ff00ff;z-index:10;pointer-events:none';
@@ -356,10 +1004,12 @@ spec(
       '<style id="paint">#ticker[data-private]::before{content:"SYNTHETIC_PAINT";position:fixed;' +
         paint +
         '}</style>',
+      true,
     );
     await probe("document.querySelector('#paint').remove()");
     await captureOverlay(
       '<style id="paint">#ticker[data-private]::after{content:"";position:fixed;' + paint + '}</style>',
+      true,
     );
     await probe(
       "document.querySelector('#ticker').removeAttribute('data-private');document.querySelector('#paint').remove()",
@@ -367,10 +1017,10 @@ spec(
     await captureOverlay(
       '<div data-sensitive id="shadow" style="position:absolute;top:260px;text-shadow:0 -220px magenta">SYNTHETIC_PAINT</div>',
     );
-    // Include a fixed generated badge in the crop sent through the real provider boundary.
+    // Keep the badge in the provider crop and the payment button visible beside it.
     await probe(`document.querySelector('#shadow').remove();
       document.querySelector('#ticker').setAttribute('data-private','');
-      document.head.insertAdjacentHTML('beforeend','<style>#ticker::before{content:"";position:fixed;${paint}}</style>')`);
+      document.head.insertAdjacentHTML('beforeend','<style>#ticker::before{content:"";position:fixed;${paint};left:260px}</style>')`);
     await drag(16, 114);
     await page.locator('#chatSelection img').waitFor();
     assert.match(await page.locator('#chatSelection').innerText(), /确认支付/);

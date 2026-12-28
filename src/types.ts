@@ -892,6 +892,7 @@ export type ArtifactSelectionGeometry =
       type: 'dom-area';
       kind: 'area' | 'point';
       anchor: string;
+      tracking?: import('../electron/artifacts/probe-guard').WebTracking;
       offset?: { x: number; y: number; width: number; height: number };
       rect: { x: number; y: number; width: number; height: number };
       items: Array<{

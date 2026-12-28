@@ -68,6 +68,7 @@ export const artifactEvidenceBus = {
         label: packet.label,
         anchor: s.anchor,
         offset: s.offset,
+        tracking: s.tracking,
         items: s.items.map(({ id, key, role }) => ({ id, key, role })),
       },
     });

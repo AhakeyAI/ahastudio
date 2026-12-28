@@ -224,6 +224,7 @@ export class WebProbeController {
         kind: picked.kind,
         anchor: picked.anchor,
         offset: picked.offset,
+        tracking: picked.tracking,
         rect: (before as { r: Pick['r'] }).r,
         items: picked.items.map(({ id, key, role, label, classes, x, y }) => ({
           id,
