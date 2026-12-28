@@ -439,7 +439,7 @@ function formatFolderReference(folderPath: string, cwd?: string): string {
 }
 
 /** The driver's models and skills, loaded once the composer can use them. */
-function useComposerCatalog(
+export function useComposerCatalog(
   sessionId: string | undefined,
   provider: AgentDriverId | undefined,
   capabilities: AgentDriverCapabilities,
@@ -448,9 +448,23 @@ function useComposerCatalog(
   const [models, setModels] = useState<CodexModelOption[]>([]);
   const [skills, setSkills] = useState<CodexSkillOption[] | null>(capabilities.skills ? null : []);
   const { models: listsModels, skills: hasSkills } = capabilities;
+  const catalogKey = sessionId ? `${sessionId}:${provider ?? ''}` : null;
+  const activeCatalogKeyRef = useRef<string | null>(catalogKey);
+  activeCatalogKeyRef.current = catalogKey;
+  const syncedIdleKeyRef = useRef<string | null>(null);
+  const preIdleSkillsLoadedRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     setModels([]);
     setSkills(hasSkills ? null : []);
+    syncedIdleKeyRef.current = null;
+    preIdleSkillsLoadedRef.current = false;
   }, [sessionId, provider, hasSkills]);
   useEffect(() => {
     if (!sessionId || !listsModels) return;
@@ -464,23 +478,35 @@ function useComposerCatalog(
       live = false;
     };
   }, [sessionId, provider, listsModels, sessionStatus]);
-  // Non-Codex drivers (e.g. Claude) enrich skills from live `initialize.commands` once the process is idle.
+  // Non-Codex drivers (e.g. Claude, ACP) enrich skills from live commands once the process first
+  // reaches idle. Sync at most once per session+provider with `force=false` so subsequent
+  // `running -> idle` transitions never re-trigger plugin CLIs and the 60s plugin cache stays warm.
   useEffect(() => {
     if (!sessionId || !hasSkills || !provider || provider === 'codex' || sessionStatus !== 'idle') return;
-    let live = true;
-    void codexCatalogClient.skills(sessionId, true).then((list) => {
-      if (live) setSkills(list);
+    const idleKey = `${sessionId}:${provider}`;
+    if (syncedIdleKeyRef.current === idleKey) return;
+    syncedIdleKeyRef.current = idleKey;
+    if (preIdleSkillsLoadedRef.current) {
+      preIdleSkillsLoadedRef.current = false;
+      codexCatalogClient.invalidateSkills(sessionId);
+    }
+    void codexCatalogClient.skills(sessionId, false).then((list) => {
+      if (mountedRef.current && activeCatalogKeyRef.current === idleKey) setSkills(list);
     }, () => {});
-    return () => {
-      live = false;
-    };
   }, [sessionId, provider, hasSkills, sessionStatus]);
   const loadSkills = useMemo(() => (force = false) => {
     if (!sessionId) return;
     if (!hasSkills) return setSkills([]);
+    const key = `${sessionId}:${provider ?? ''}`;
+    if (provider && provider !== 'codex' && syncedIdleKeyRef.current !== key) {
+      preIdleSkillsLoadedRef.current = true;
+    }
     if (force) codexCatalogClient.invalidateSkills(sessionId);
-    void codexCatalogClient.skills(sessionId, force).then(setSkills, () => setSkills([]));
-  }, [sessionId, hasSkills]);
+    void codexCatalogClient.skills(sessionId, force).then(
+      (list) => { if (mountedRef.current && activeCatalogKeyRef.current === key) setSkills(list); },
+      () => { if (mountedRef.current && activeCatalogKeyRef.current === key) setSkills([]); },
+    );
+  }, [sessionId, provider, hasSkills]);
   // A driver that started its process after the composer mounted lists its models only then.
   const reloadModels = useCallback(async (): Promise<CodexModelOption[]> => {
     if (!sessionId || !listsModels) return [];

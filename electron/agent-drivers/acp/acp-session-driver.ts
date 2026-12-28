@@ -98,6 +98,8 @@ export interface AcpDriverOptions {
   executionScope?: PermissionExecutionScope;
   /** The process was spawned with the spec's `fullAccessArgs` (see `acpLaunchArgs`). */
   launchedFullAccess?: boolean;
+  /** Optional disk skill scanner override (used by tests). */
+  scanDiskSkills?: typeof scanAcpDiskSkills;
 }
 
 /** An ACP stdio MCP server entry (`McpServerStdio`). */
@@ -228,6 +230,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private currentModel: string | null = null;
   private modelOptions: { id: string; name: string; description: string }[] = [];
   private skillOptions: CodexSkillOption[] = [];
+  private cachedDiskSkills: { cwd: string; skills: CodexSkillOption[] } | null = null;
+  private readonly scanDiskSkills: typeof scanAcpDiskSkills;
   private openCwd: string | null = null;
   private modelConfigId: string | null = null;
   private effortConfigId: string | null = null;
@@ -259,6 +263,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.secrets = options.secrets ?? [];
     this.scope = options.executionScope ?? 'sandboxed-worker';
     this.launchedFullAccess = options.launchedFullAccess === true;
+    this.scanDiskSkills = options.scanDiskSkills ?? scanAcpDiskSkills;
     this.requestedPermission = permissionStateFrom({ permission: options.permission });
     this.effectivePermission = this.clamp(this.requestedPermission).state;
     this.outputBuffer = new RedactedOutputBuffer(this.secrets, OUTPUT_LIMIT);
@@ -376,6 +381,21 @@ export class AcpSessionDriver implements AgentSessionDriver {
     return this.provider === 'antigravity' || this.provider === 'opencode' ? this.provider : null;
   }
 
+  /**
+   * Scans disk skills only for direct desktop sessions and caches them per `cwd` so
+   * `available_commands_update` reuses the `open()` scan instead of synchronously traversing disk twice.
+   * Headless workers (`sandboxed-worker`) have no skill picker and skip disk traversal completely.
+   */
+  private loadDiskSkills(skillDriver: AcpSkillDriver, cwd: string, refresh = false): CodexSkillOption[] {
+    if (this.scope === 'sandboxed-worker') return [];
+    if (!refresh && this.cachedDiskSkills && this.cachedDiskSkills.cwd === cwd) {
+      return this.cachedDiskSkills.skills;
+    }
+    const skills = this.scanDiskSkills(skillDriver, cwd, { env: this.env });
+    this.cachedDiskSkills = { cwd, skills };
+    return skills;
+  }
+
   async open({ cwd, model, effort, restoreSavedEffort, policy, resumeSessionId, developerInstructions, permission, executionScope }: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
@@ -384,7 +404,14 @@ export class AcpSessionDriver implements AgentSessionDriver {
     this.opening = true;
     this.openCwd = cwd;
     const skillDriver = this.skillDriver();
-    if (skillDriver) this.skillOptions = scanAcpDiskSkills(skillDriver, cwd, { env: this.env });
+    if (skillDriver) {
+      if (this.scope === 'sandboxed-worker') {
+        this.cachedDiskSkills = null;
+        this.skillOptions = [];
+      } else {
+        this.skillOptions = this.loadDiskSkills(skillDriver, cwd, true);
+      }
+    }
     try {
       const initialized = await this.initialize();
       const instructions = developerInstructions?.trim() || null;
@@ -989,7 +1016,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (update.sessionUpdate === 'available_commands_update' && (!this.acpSessionId || params.sessionId === this.acpSessionId)) {
       const skillDriver = this.skillDriver();
       if (skillDriver) {
-        const disk = this.openCwd ? scanAcpDiskSkills(skillDriver, this.openCwd, { env: this.env }) : [];
+        const disk = this.openCwd ? this.loadDiskSkills(skillDriver, this.openCwd) : [];
         this.skillOptions = parseAcpAvailableCommands(skillDriver, update.availableCommands, disk);
       }
       return;

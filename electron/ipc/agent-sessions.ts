@@ -189,6 +189,13 @@ export function registerAgentSessionsIpc(
       harnesses: () => AgentHarness[];
       models: (provider: AgentDriverId) => Promise<{ models: CodexModelOption[]; suggestions: string[]; efforts: string[] }>;
     };
+    /** Optional overrides for disk/plugin skill loaders (used by tests). */
+    skillLoaders?: {
+      scanClaudeDiskSkills?: typeof scanClaudeDiskSkills;
+      scanAcpDiskSkills?: typeof scanAcpDiskSkills;
+      listClaudePluginSkills?: typeof listClaudePluginSkills;
+      listAntigravityPluginSkills?: typeof listAntigravityPluginSkills;
+    };
   } = {},
 ): { dispose: () => void; checkAttachments: (sessionId: string, attachments: readonly AgentTurnAttachment[]) => Promise<void> } {
   const authorize = mainWindowSenderPolicy(() => ctx.liveWindow()?.webContents.id ?? null);
@@ -215,42 +222,39 @@ export function registerAgentSessionsIpc(
     if (!options.attachmentsDir) throw new Error('当前环境不支持图片附件');
     return join(options.attachmentsDir(), sessionId);
   };
+  const scanClaudeDisk = options.skillLoaders?.scanClaudeDiskSkills ?? scanClaudeDiskSkills;
+  const scanAcpDisk = options.skillLoaders?.scanAcpDiskSkills ?? scanAcpDiskSkills;
+  const listClaudePluginsSkills = options.skillLoaders?.listClaudePluginSkills ?? listClaudePluginSkills;
+  const listAntigravityPluginsSkills = options.skillLoaders?.listAntigravityPluginSkills ?? listAntigravityPluginSkills;
+  const mergeUniqueSkills = (base: readonly CodexSkillOption[], extra: readonly CodexSkillOption[]): CodexSkillOption[] => {
+    if (extra.length === 0) return [...base];
+    const seen = new Set(base.map((item) => item.name.toLowerCase()));
+    return [...base, ...extra.filter((item) => !seen.has(item.name.toLowerCase()))];
+  };
   const listSessionSkills = async (sessionId: string, reload = false): Promise<CodexSkillOption[]> => {
     const info = sessionInfo(sessionId);
     if (!info.capabilities.skills) return [];
     if (info.provider === 'codex') return requireCatalog().listSkills(info.cwd, reload);
     if (info.provider === 'claude') {
       const live = manager.skills(sessionId);
-      const disk = scanClaudeDiskSkills(info.cwd);
       const base = live.length === 0
-        ? disk
-        : !reload
-          ? live
-          : (() => {
-              const seen = new Set(live.map((item) => item.name.toLowerCase()));
-              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
-            })();
-      const pluginSkills = await listClaudePluginSkills(reload, info.cwd);
-      if (pluginSkills.length === 0) return base;
-      const seen = new Set(base.map((item) => item.name.toLowerCase()));
-      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
+        ? scanClaudeDisk(info.cwd)
+        : reload
+          ? mergeUniqueSkills(live, scanClaudeDisk(info.cwd))
+          : live;
+      const pluginSkills = await listClaudePluginsSkills(reload, info.cwd);
+      return pluginSkills.length === 0 ? base : mergeUniqueSkills(base, pluginSkills);
     }
     if (info.provider === 'antigravity' || info.provider === 'opencode') {
       const live = manager.skills(sessionId);
-      const disk = scanAcpDiskSkills(info.provider, info.cwd);
       const base = live.length === 0
-        ? disk
-        : !reload
-          ? live
-          : (() => {
-              const seen = new Set(live.map((item) => item.name.toLowerCase()));
-              return [...live, ...disk.filter((item) => !seen.has(item.name.toLowerCase()))];
-            })();
+        ? scanAcpDisk(info.provider, info.cwd)
+        : reload
+          ? mergeUniqueSkills(live, scanAcpDisk(info.provider, info.cwd))
+          : live;
       if (info.provider !== 'antigravity') return base;
-      const pluginSkills = await listAntigravityPluginSkills(reload, info.cwd);
-      if (pluginSkills.length === 0) return base;
-      const seen = new Set(base.map((item) => item.name.toLowerCase()));
-      return [...base, ...pluginSkills.filter((item) => !seen.has(item.name.toLowerCase()))];
+      const pluginSkills = await listAntigravityPluginsSkills(reload, info.cwd);
+      return pluginSkills.length === 0 ? base : mergeUniqueSkills(base, pluginSkills);
     }
     return [];
   };
