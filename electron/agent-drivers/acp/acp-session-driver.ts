@@ -68,6 +68,7 @@ interface AcpTurn {
   steering: boolean;
   compacting: boolean;
   compactionNoticed: boolean;
+  compacted: boolean;
   cancelRequested: boolean;
   abort: AbortController;
   idle: Promise<void>;
@@ -107,9 +108,17 @@ export interface AcpMcpServer {
   env: { name: string; value: string }[];
 }
 
-/** ACP has no developer-instructions field, so session rules lead the first prompt of each process. */
+/**
+ * ACP has no developer-instructions field, so session rules lead the first prompt of each process, and
+ * the first one after a compaction, which may have summarized them away.
+ */
 export function acpPromptWithInstructions(instructions: string, prompt: string): string {
   return `${instructions}\n\n[End of AhaStudio session instructions. The message follows.]\n\n${prompt}`;
+}
+
+/** Whether the agent reads this prompt as a slash command or skill, which must come first to be recognized. */
+function leadsWithCommand(prompt: string, attachments: readonly AgentTurnAttachment[]): boolean {
+  return /^\s*\/[^\s/]+(?:\s|$)/u.test(prompt) || attachments.some((item) => item.type === 'skill');
 }
 
 function toolStatus(status: unknown, previous?: WorkerTimelineItemStatus): WorkerTimelineItemStatus {
@@ -192,7 +201,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
   private readonly mcpServers: readonly AcpMcpServer[];
   private readonly ahaMcp: AcpDriverOptions['ahaMcp'] | null;
   private readonly secrets: readonly string[];
+  /** Rules this agent can only take inside a prompt; null when it has them as a system prompt. */
+  private promptInstructions: string | null = null;
   private pendingInstructions: string | null = null;
+  private instructionsDelivered = false;
   private initialized: Obj | null = null;
   private acpSessionId: string | null = null;
   private scope: PermissionExecutionScope;
@@ -411,7 +423,9 @@ export class AcpSessionDriver implements AgentSessionDriver {
         this.requestedPermission = { ...picked };
         this.emitPermissionState();
       }
-      this.pendingInstructions = instructions && !sessionMeta ? instructions : null;
+      this.promptInstructions = instructions && !sessionMeta ? instructions : null;
+      this.pendingInstructions = this.promptInstructions;
+      this.instructionsDelivered = false;
       return id;
     } catch (error) {
       throw new Error(this.proc.withStderr(this.redact(this.describe(error)), (value) => this.redact(value)));
@@ -447,7 +461,8 @@ export class AcpSessionDriver implements AgentSessionDriver {
     } catch (error) {
       return { status: this.alive ? 'not_accepted' : 'unknown_acceptance', reason: this.redact(this.describe(error)) };
     }
-    const instructions = withInstructions ? this.pendingInstructions : null;
+    const deferred = this.instructionsDelivered && leadsWithCommand(prompt, attachments);
+    const instructions = withInstructions && !deferred ? this.pendingInstructions : null;
     let blocks: Obj[];
     try {
       blocks = this.promptBlocks(instructions ? acpPromptWithInstructions(instructions, prompt) : prompt, attachments);
@@ -460,7 +475,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
       turnKey, turnId: `prompt-${++this.prompts}`, messages: new Map(), lastMessage: null, textSeg: 0, thinkSeg: 0,
       activeMessageId: null, activeThoughtId: null, last: null,
       tools: new Map(), retries: 0, evidence: false, onEvidence: null, promptSeq: 1, supersededResult: null, steering: false,
-      compacting, compactionNoticed: false, cancelRequested: false,
+      compacting, compactionNoticed: false, compacted: false, cancelRequested: false,
       abort: new AbortController(), idle, finish,
     };
     this.active = turn;
@@ -496,7 +511,11 @@ export class AcpSessionDriver implements AgentSessionDriver {
       this.finishTurn(turn);
       return { ...delivery, reason: this.redact(delivery.reason) };
     }
-    if (instructions && this.pendingInstructions === instructions) this.pendingInstructions = null;
+    if (instructions) {
+      this.instructionsDelivered = true;
+      // A compaction can finish before acceptance is seen, and may have swallowed this very prompt.
+      if (!turn.compacted) this.pendingInstructions = null;
+    }
     turn.evidence = true;
     this.timeline(turn, { type: 'turn_started', turnId: turn.turnId });
     this.events.onTurnStarted(turnKey);
@@ -959,10 +978,12 @@ export class AcpSessionDriver implements AgentSessionDriver {
       void this.answer(id, method, record.params);
       return;
     }
-    if (method !== 'session/update') return;
     const params = object(record.params);
     const turn = this.active;
-    const update = object(params.update);
+    const update = method === 'session/update'
+      ? object(params.update)
+      : this.spec.dialect.extensionUpdate?.(method, object(params.update));
+    if (!update) return;
     // OpenCode can emit `available_commands_update` in the same stdout chunk as `session/new`
     // before the `open()` microtask records `this.acpSessionId`.
     if (update.sessionUpdate === 'available_commands_update' && (!this.acpSessionId || params.sessionId === this.acpSessionId)) {
@@ -996,9 +1017,20 @@ export class AcpSessionDriver implements AgentSessionDriver {
       }
       return;
     }
-    if (!turn) return;
+    if (!turn) {
+      if (update.sessionUpdate === 'compaction_update' && update.status === 'completed') this.contextCompacted();
+      return;
+    }
     this.sawEvidence(turn);
     this.applyUpdate(turn, update);
+  }
+
+  private contextCompacted(): void {
+    this.pendingInstructions = this.promptInstructions;
+    if (this.active) this.active.compacted = true;
+    try { this.events.onContextCompacted?.(); } catch (error) {
+      console.warn('[agent-drivers] ACP compaction listener failed:', error);
+    }
   }
 
   private sawEvidence(turn: AcpTurn): void {
@@ -1020,9 +1052,14 @@ export class AcpSessionDriver implements AgentSessionDriver {
         } else if (status === 'completed') {
           turn.compactionNoticed = true;
           this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
-          try { this.events.onContextCompacted?.(); } catch (error) {
-            console.warn('[agent-drivers] ACP compaction listener failed:', error);
-          }
+          this.contextCompacted();
+        } else if (status === 'failed' || status === 'cancelled') {
+          turn.compactionNoticed = true;
+          const cause = text(object(update.error).message) ?? text(update.error);
+          this.timeline(turn, {
+            type: 'notice', id: `compact:${turn.turnId}`, level: 'warning',
+            text: status === 'cancelled' ? '压缩上下文已取消' : cause ? `压缩上下文失败：${this.redact(cause)}` : '压缩上下文失败',
+          });
         }
         return;
       }
@@ -1269,9 +1306,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
     if (turn.compacting && stopReason === 'completed' && !turn.compactionNoticed) {
       turn.compactionNoticed = true;
       this.timeline(turn, { type: 'notice', id: `compact:${turn.turnId}`, level: 'info', text: '上下文已压缩' });
-      try { this.events.onContextCompacted?.(); } catch (error) {
-        console.warn('[agent-drivers] ACP compaction listener failed:', error);
-      }
+      this.contextCompacted();
     }
     this.closeStreamSegment(turn, 'both');
     this.finishTurn(turn);

@@ -40,8 +40,11 @@ function fakeChild() {
   return child;
 }
 
-/** A scripted ACP agent; `permissionOptions` makes each prompt ask once before ending the turn. */
-function agent(child, { sessionNew, permissionOptions = null, refuseMode = null, toolCall = null, reply = null, stopReason = 'end_turn' } = {}) {
+/**
+ * A scripted ACP agent; `permissionOptions` makes each prompt ask once before ending the turn.
+ * `onPrompt(text, send)` runs before a prompt settles and may return its stop reason.
+ */
+function agent(child, { sessionNew, permissionOptions = null, refuseMode = null, toolCall = null, reply = null, stopReason = 'end_turn', onPrompt = null } = {}) {
   const seen = [];
   const answers = [];
   const send = (message) => child.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -65,7 +68,8 @@ function agent(child, { sessionNew, permissionOptions = null, refuseMode = null,
     } else if (method === 'session/prompt') {
       if (!permissionOptions) {
         for (const text of reply ?? []) send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
-        send({ id, result: { stopReason } });
+        const ended = onPrompt?.(params.prompt[0].text, send);
+        send({ id, result: { stopReason: ended ?? stopReason } });
         return;
       }
       const requestId = 900 + seen.length;
@@ -412,4 +416,161 @@ test('an Antigravity permission asked as a question never offers or returns allo
   assert.equal(alwaysOnly.rec.requests.length, 0);
   assert.deepEqual(alwaysOnly.io.answers[0], { outcome: { outcome: 'selected', optionId: 'no' } });
   await alwaysOnly.acp.close();
+});
+
+// ACP agents without a system-prompt field get the session rules inside a prompt, so a compaction can
+// summarize them away: the next message must carry them again.
+const RULES = 'You are @orchestrator. Never merge without asking.';
+const compaction = (status, extra = {}) => ({
+  method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'compaction_update', compactionId: 'c1', status, ...extra } },
+});
+const grokExtension = (sessionUpdate, extra = {}) => ({
+  method: '_x.ai/session_notification', params: { sessionId: 's1', update: { sessionUpdate, ...extra } },
+});
+
+async function openWithRules(t, driver, agentOptions = {}) {
+  const sessionNew = driver === 'opencode' ? OPENCODE_SESSION : { sessionId: 's1' };
+  const opened = await openDriver(driver, { sessionNew, open: { developerInstructions: RULES }, ...agentOptions });
+  t.after(() => opened.acp.close(true));
+  let compacted = 0;
+  const notices = [];
+  opened.rec.events.onContextCompacted = () => { compacted += 1; };
+  opened.rec.events.onTimeline = (_key, event) => { if (event.type === 'notice') notices.push(event.text); };
+  let turn = 0;
+  const run = async (start) => {
+    opened.rec.next();
+    assert.equal((await start(`k${++turn}`)).status, 'accepted');
+    return opened.rec.finished;
+  };
+  return {
+    ...opened, notices,
+    get compacted() { return compacted; },
+    say: (prompt, attachments) => run((turnKey) => opened.acp.startTurn({ turnKey, prompt, attachments })),
+    compact: () => run((turnKey) => opened.acp.compactThread(turnKey)),
+    /** What each prompt carried: `rules+text`, or the bare text. */
+    sent: () => opened.io.seen.filter((m) => m.method === 'session/prompt').map(({ params: { prompt: [{ text }] } }) => (
+      text.startsWith(RULES) ? `rules+${text.split('\n\n').at(-1)}` : text)),
+  };
+}
+
+for (const driver of ['grok', 'opencode', 'antigravity']) {
+  test(`${driver}: /compact makes the next message carry the session rules again, once`, async (t) => {
+    const s = await openWithRules(t, driver);
+    await s.say('one');
+    await s.say('two');
+    await s.compact();
+    await s.say('three');
+    await s.say('four');
+    assert.deepEqual(s.sent(), ['rules+one', 'two', '/compact', 'rules+three', 'four']);
+    assert.equal(s.compacted, 1);
+  });
+}
+
+test('an agent that takes the rules as a system prompt never gets them in a message', async (t) => {
+  const child = fakeChild();
+  const io = agent(child, { sessionNew: { sessionId: 's1' } });
+  const original = INIT.agentCapabilities;
+  INIT.agentCapabilities = { ...original, _meta: { antigravity: { systemPrompt: { append: true } } } };
+  t.after(() => { INIT.agentCapabilities = original; });
+  const rec = recorder();
+  const acp = new AcpSessionDriver(child, ACP_LAUNCH_SPECS.antigravity, rec.events, { acceptanceWindowMs: 100 });
+  t.after(() => acp.close(true));
+  await acp.open({ cwd: tmpdir(), model: null, policy: 'workspace-write', developerInstructions: RULES });
+  for (const start of [() => acp.compactThread('k1'), () => acp.startTurn({ turnKey: 'k2', prompt: 'hi' })]) {
+    rec.next();
+    await start();
+    await rec.finished;
+  }
+  assert.deepEqual(io.seen.filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text), ['/compact', 'hi']);
+});
+
+test('a /compact that failed or was refused does not repeat the rules', async (t) => {
+  const s = await openWithRules(t, 'opencode', {
+    onPrompt: (text, send) => {
+      if (text !== '/compact') return undefined;
+      send(compaction('in_progress'));
+      send(compaction('failed', { error: { code: -32000, message: 'context too large' } }));
+      return 'refusal';
+    },
+  });
+  await s.say('one');
+  await s.compact();
+  await s.say('two');
+  assert.deepEqual(s.sent(), ['rules+one', '/compact', 'two']);
+  assert.equal(s.compacted, 0);
+  assert.equal(s.notices.at(-1), '压缩上下文失败：context too large');
+});
+
+test('OpenCode: compactions it runs on its own are announced only to clients that ask, and bring the rules back', async (t) => {
+  const s = await openWithRules(t, 'opencode', {
+    onPrompt: (text, send) => {
+      if (text !== 'long') return;
+      send(compaction('in_progress'));
+      send(compaction('completed'));
+    },
+  });
+  const { clientCapabilities } = s.io.seen.find((m) => m.method === 'initialize').params;
+  assert.deepEqual(clientCapabilities.session, { compaction: {} });
+  await s.say('one');
+  await s.say('long');
+  await s.say('three');
+  await s.say('four');
+  assert.deepEqual(s.sent(), ['rules+one', 'long', 'rules+three', 'four']);
+  assert.equal(s.compacted, 1);
+  assert.deepEqual(s.notices, ['正在压缩上下文…', '上下文已压缩']);
+});
+
+test('Grok: its own compaction events bring the rules back; a failed or cancelled one does not', async (t) => {
+  const script = {
+    long: ['auto_compact_started', 'auto_compact_completed'],
+    broken: ['auto_compact_started', ['auto_compact_failed', { error: 'summary failed' }]],
+    stopped: ['auto_compact_started', 'auto_compact_cancelled'],
+    other: ['turn_completed', 'hook_execution'],
+  };
+  const s = await openWithRules(t, 'grok', {
+    onPrompt: (text, send) => { for (const event of script[text] ?? []) send(grokExtension(...[event].flat())); },
+  });
+  for (const text of ['one', 'long', 'three', 'broken', 'five', 'stopped', 'seven', 'other', 'nine']) await s.say(text);
+  assert.deepEqual(s.sent(), ['rules+one', 'long', 'rules+three', 'broken', 'five', 'stopped', 'seven', 'other', 'nine']);
+  assert.equal(s.compacted, 1);
+  assert.deepEqual(s.notices, [
+    '正在压缩上下文…', '上下文已压缩', '正在压缩上下文…', '压缩上下文失败：summary failed', '正在压缩上下文…', '压缩上下文已取消',
+  ]);
+});
+
+test('a compaction between turns, or in the very turn that carried the rules, still brings them back', async (t) => {
+  let send;
+  const s = await openWithRules(t, 'grok', {
+    onPrompt: (text, write) => { send = write; if (text.endsWith('one')) send(grokExtension('auto_compact_completed')); },
+  });
+  await s.say('one');
+  await s.say('two');
+  await s.say('three');
+  send(grokExtension('auto_compact_completed'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await s.say('four');
+  await s.say('five');
+  assert.deepEqual(s.sent(), ['rules+one', 'rules+two', 'three', 'rules+four', 'five']);
+  assert.equal(s.compacted, 2);
+});
+
+test('another session\'s compaction is ignored', async (t) => {
+  const s = await openWithRules(t, 'grok', {
+    onPrompt: (_text, send) => send({ method: '_x.ai/session_notification', params: { sessionId: 'child', update: { sessionUpdate: 'auto_compact_completed' } } }),
+  });
+  await s.say('one');
+  await s.say('two');
+  assert.deepEqual(s.sent(), ['rules+one', 'two']);
+  assert.equal(s.compacted, 0);
+});
+
+test('repeated rules wait for a plain message: a slash command or skill must stay first in its prompt', async (t) => {
+  const s = await openWithRules(t, 'opencode');
+  await s.say('one');
+  await s.compact();
+  await s.say('/review src');
+  await s.say('check it', [{ type: 'skill', name: 'review', path: '/skills/review/SKILL.md' }]);
+  await s.say('/home/me/app.ts is broken');
+  await s.say('thanks');
+  assert.deepEqual(s.sent(), ['rules+one', '/compact', '/review src', '/review check it', 'rules+/home/me/app.ts is broken', 'thanks']);
 });

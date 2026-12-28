@@ -49,6 +49,8 @@ export interface AcpDialect {
   clientCapabilities?: Obj;
   request?(method: string, params: unknown): AcpClaimedRequest | undefined;
   settleRequest?(method: string, params: unknown): AcpSettledRequest | undefined;
+  /** Translates one of the agent's own notifications into the ACP `session/update` it stands for. */
+  extensionUpdate?(method: string, update: Obj): Obj | undefined;
   normalizeToolUpdate?(update: AcpToolUpdate): AcpToolUpdate;
   toolName?(update: AcpToolUpdate): string | undefined;
   /** An agent message chunk that announces a retry, shown as a warning instead of reply text. */
@@ -310,8 +312,22 @@ function grokRequest(method: string, params: unknown): AcpClaimedRequest | undef
   return undefined;
 }
 
+/** Grok reports the compactions it starts itself (85% of the window by default) only on its extension channel. */
+const GROK_COMPACTION_STATUS: Readonly<Record<string, string>> = {
+  auto_compact_started: 'in_progress',
+  auto_compact_completed: 'completed',
+  auto_compact_failed: 'failed',
+  auto_compact_cancelled: 'cancelled',
+};
+
 export const GROK_DIALECT: AcpDialect = {
   request: grokRequest,
+  extensionUpdate: (method, update) => {
+    // Sent live as `session_notification`; Grok's docs and session files name the channel `session/update`.
+    if (!/^_?x\.ai\/session(?:_notification|\/update)$/u.test(method)) return undefined;
+    const status = GROK_COMPACTION_STATUS[text(update.sessionUpdate) ?? ''];
+    return status ? { sessionUpdate: 'compaction_update', status, error: update.error } : undefined;
+  },
   settleRequest: (method, params) => {
     if (method.replace(/^_/u, '') !== 'x.ai/exit_plan_mode') return undefined;
     const plan = text(object(params).planContent)?.trim() || 'The agent exited plan mode without writing a plan.';
@@ -351,7 +367,8 @@ function normalizeOpenCodeToolUpdate(update: AcpToolUpdate): AcpToolUpdate {
 }
 
 export const OPENCODE_DIALECT: AcpDialect = {
-  clientCapabilities: { elicitation: { form: {} } },
+  // OpenCode sends `compaction_update` only to clients that advertise `session.compaction`.
+  clientCapabilities: { elicitation: { form: {} }, session: { compaction: {} } },
   request: (method, params) =>
     method === ACP_FORM_ELICITATION_METHOD ? { kind: 'question', ...acpFormQuestions(params) } : undefined,
   normalizeToolUpdate: normalizeOpenCodeToolUpdate,
