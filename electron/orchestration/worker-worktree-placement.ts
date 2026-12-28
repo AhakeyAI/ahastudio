@@ -1,10 +1,11 @@
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import {
   addGitWorktree,
   getGitStatus,
   inspectGitRepo,
   listGitWorktrees,
   removeGitWorktree,
+  type GitInspectResult,
 } from '../git/git-service.js';
 import { withGitLocks, gitChanged } from '../git/git-lock.js';
 import { FULL_GIT_OID, runGitCommand, validateGitRefName } from '../git/git-exec.js';
@@ -54,6 +55,13 @@ export interface WorkerWorktreePlacementResult {
   ownsWorktree: boolean;
   ownsBranch: boolean;
   repoRootPath: string | null;
+  commonDir?: string | null;
+}
+
+function isSamePath(a: string, b: string): boolean {
+  const na = normalize(resolve(a));
+  const nb = normalize(resolve(b));
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
 function slugifySegment(raw: string, fallback: string): string {
@@ -88,10 +96,11 @@ export async function prepareWorkerWorktreePlacement(
       cwd: input.reusingTerminalCwd,
       worktreePath: input.reusingTerminalCwd,
       branch: repo ? repo.branch : null,
-      baseCommit: repo ? await resolveFullHeadCommit(input.reusingTerminalCwd, repo.head) : null,
+      baseCommit: repo ? (repo.head && FULL_GIT_OID.test(repo.head) ? repo.head : await resolveFullHeadCommit(input.reusingTerminalCwd, repo.head)) : null,
       ownsWorktree: false,
       ownsBranch: false,
       repoRootPath: repo ? repo.rootPath : null,
+      commonDir: repo ? repo.commonDir : null,
     };
   }
 
@@ -115,10 +124,11 @@ export async function prepareWorkerWorktreePlacement(
       cwd: input.baseCwd,
       worktreePath: input.baseCwd,
       branch: repo ? repo.branch : null,
-      baseCommit: repo ? await resolveFullHeadCommit(input.baseCwd, repo.head) : null,
+      baseCommit: repo ? (repo.head && FULL_GIT_OID.test(repo.head) ? repo.head : await resolveFullHeadCommit(input.baseCwd, repo.head)) : null,
       ownsWorktree: false,
       ownsBranch: false,
       repoRootPath: repo ? repo.rootPath : null,
+      commonDir: repo ? repo.commonDir : null,
     };
   }
 
@@ -154,7 +164,7 @@ export async function prepareWorkerWorktreePlacement(
     };
   }
 
-  const listed = await listGitWorktrees(inspected.rootPath);
+  const listed = await listGitWorktrees(inspected.rootPath, inspected);
   const mainWorktreeRoot =
     (listed.ok ? listed.worktrees.find((wt) => wt.isMainWorktree)?.path : null) ??
     inspected.rootPath;
@@ -180,6 +190,7 @@ export async function prepareWorkerWorktreePlacement(
   const desiredBranch = input.branch?.trim() || `${WORKER_BRANCH_PREFIX}${slug}`;
   const startPoint = input.baseBranch?.trim() ||
     (rawWt === 'new-top-level' ? undefined : inspected.head);
+  const preInspectedMain = isSamePath(inspected.rootPath, mainWorktreeRoot) ? inspected : undefined;
 
   await input.beforeWorktreeCreate?.({
     cwd: targetWorktreePath, worktreePath: targetWorktreePath, branch: desiredBranch, repoRootPath: mainWorktreeRoot,
@@ -189,6 +200,7 @@ export async function prepareWorkerWorktreePlacement(
     worktreePath: targetWorktreePath,
     newBranch: desiredBranch,
     startPoint,
+    ...(preInspectedMain ? { repo: preInspectedMain } : {}),
   });
 
   let createdNewBranch = created.ok;
@@ -197,6 +209,7 @@ export async function prepareWorkerWorktreePlacement(
       cwd: mainWorktreeRoot,
       worktreePath: targetWorktreePath,
       branch: desiredBranch,
+      ...(preInspectedMain ? { repo: preInspectedMain } : {}),
     });
     createdNewBranch = false;
   }
@@ -205,7 +218,11 @@ export async function prepareWorkerWorktreePlacement(
     throw new OrchestrationError('worktree_failed', created.error);
   }
 
-  const resolvedBaseCommit = await resolveFullHeadCommit(created.path, inspected.head);
+  // WorktreeSetup.prepare already verifies HEAD did not change if a setup script ran.
+  // When startPoint is already a full commit OID and we just created the new branch at it, reuse it directly.
+  const resolvedBaseCommit = createdNewBranch && startPoint && FULL_GIT_OID.test(startPoint)
+    ? startPoint.toLowerCase()
+    : await resolveFullHeadCommit(created.path, inspected.head);
 
   return {
     cwd: created.path,
@@ -215,6 +232,7 @@ export async function prepareWorkerWorktreePlacement(
     ownsWorktree: true,
     ownsBranch: autoBranch && createdNewBranch,
     repoRootPath: mainWorktreeRoot,
+    commonDir: inspected.commonDir,
   };
 }
 
@@ -312,7 +330,7 @@ async function deletePrefixedOwnedBranch(
   const { commonDir, rootPath } = repo;
   return withGitLocks(commonDir, [], async () => {
     try {
-      return await deleteUnlockedBranch(rootPath, valid, cleanExpectedOid, opts);
+      return await deleteUnlockedBranch(rootPath, valid, cleanExpectedOid, opts, repo);
     } finally {
       gitChanged(rootPath, commonDir);
     }
@@ -322,9 +340,10 @@ async function deletePrefixedOwnedBranch(
 async function deleteUnlockedBranch(
   repoRootPath: string, valid: string, cleanExpectedOid: string | undefined,
   opts?: { allowSquashCasDelete?: boolean; beforeDelete?: () => void },
+  preInspected?: GitInspectResult,
 ): Promise<boolean> {
   // Never delete a branch still checked out by any active worktree.
-  const listed = await listGitWorktrees(repoRootPath).catch(() => null);
+  const listed = await listGitWorktrees(repoRootPath, preInspected).catch(() => null);
   if (!listed || !listed.ok || !listed.isGitRepo) return false;
   const checkedOut = listed.worktrees.some((wt) => wt.branch === valid);
   if (checkedOut) return false;
