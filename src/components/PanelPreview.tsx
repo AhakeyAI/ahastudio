@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { ArrowUpRight, Bot, Check, ChevronDown, ClipboardPaste, Columns2, FileDiff, FileText, RefreshCw, Send, X } from 'lucide-react';
 import type { BundledLanguage } from 'shiki/langs';
 import { agentStatusLabel, buildDiffSnippet, isAgentStatusVisible } from '../lib/agent-status-view';
@@ -46,6 +46,12 @@ export type AgentPromptDelivery = 'paste' | 'send';
 
 const MAX_DIFF_ROWS = 4000;
 const MAX_FILE_LINES = 6000;
+/** A line past the default read size must still be reachable. */
+const FOCUS_READ_BYTES = 2 * 1024 * 1024;
+const FOCUS_LINES_ABOVE = 3;
+
+/** A line to scroll to; a new `nonce` scrolls there again. */
+export interface PreviewFocus { line: number | null; nonce: number }
 
 function useCodeLanguage(filePath: string): BundledLanguage | null {
   return useMemo(() => detectCodeLanguage(filePath), [filePath]);
@@ -72,6 +78,8 @@ export function PanelPreview({
   onOpenInSplit,
   onClose,
   variant = 'panel',
+  focus,
+  originLabel,
 }: {
   target: PanelPreviewTarget;
   /** Absolute root the target's relative path is resolved against. */
@@ -86,8 +94,11 @@ export function PanelPreview({
   /** Opens this preview in the main stage's secondary split pane, beside the active tab. */
   onOpenInSplit?: () => void;
   onClose: () => void;
-  /** `stage` fills a main-stage tab; `panel` sits under the right panel's list. */
+  /** `stage` fills a main-stage tab; `panel` sits beside the right panel's list. */
   variant?: 'panel' | 'stage';
+  focus?: PreviewFocus;
+  /** Names the directory of a file that is not in the folder the panel shows. */
+  originLabel?: string;
 }) {
   const [manualToken, setManualToken] = useState(0);
   const [selection, setSelection] = useState<LineSelection | null>(null);
@@ -111,6 +122,7 @@ export function PanelPreview({
         {target.kind === 'diff' && (
           <span className="wrp-chip">{target.range ? '分支成果' : target.staged ? '已暂存' : target.group === 'untracked' ? '新文件' : '工作区'}</span>
         )}
+        {originLabel && <span className="wrp-chip wrp-preview-origin" title={`来自 ${rootPath}`}>{originLabel}</span>}
         <TipButton
           className={composerOpen ? 'is-active' : ''}
           label="发送到 Agent / 桌面会话（点击行号选择行，Shift+点击扩展）"
@@ -140,7 +152,7 @@ export function PanelPreview({
       {target.kind === 'diff' ? (
         <DiffBody target={target} token={token} selection={selection} onSelectLine={selectLine} onContext={setContext} />
       ) : (
-        <FileBody target={target} token={token} selection={selection} onSelectLine={selectLine} onContext={setContext} />
+        <FileBody target={target} token={token} focus={focus} selection={selection} onSelectLine={selectLine} onContext={setContext} />
       )}
       {composerOpen && (
         <AgentComposer
@@ -258,18 +270,21 @@ function DiffBody({
 function FileBody({
   target,
   token,
+  focus,
   selection,
   onSelectLine,
   onContext,
 }: {
   target: Extract<PanelPreviewTarget, { kind: 'file' }>;
   token: string;
+  focus?: PreviewFocus;
   selection: LineSelection | null;
   onSelectLine: (index: number, extend: boolean) => void;
   onContext: (context: PromptContext | null) => void;
 }) {
   const [result, setResult] = useState<WorkspaceFsReadFileResult | null>(null);
   const { rootPath, relativePath } = target;
+  const deepRead = (focus?.line ?? 1) > 1;
 
   useEffect(() => {
     setResult(null);
@@ -283,7 +298,7 @@ function FileBody({
       return;
     }
     api
-      .readFile({ rootPath, filePath: relativePath })
+      .readFile({ rootPath, filePath: relativePath, ...(deepRead ? { maxBytes: FOCUS_READ_BYTES } : {}) })
       .then((res) => {
         if (!cancelled) setResult(res);
       })
@@ -293,7 +308,7 @@ function FileBody({
     return () => {
       cancelled = true;
     };
-  }, [rootPath, relativePath, token]);
+  }, [rootPath, relativePath, token, deepRead]);
 
   const lines = useMemo(() => {
     if (!result?.ok || result.content === null) return [];
@@ -312,6 +327,24 @@ function FileBody({
   }, [shown]);
   const { lo, hi } = selectionBounds(selection, shown.length);
   const { scrollRef, contentRef, items, pad } = useFixedLineWindow(shown.length);
+  const focusLine = focus?.line && shown.length ? Math.min(focus.line, shown.length) : null;
+  const focusNonce = focus?.nonce;
+  const focused = useRef('');
+  useEffect(() => {
+    if (focusLine === null || focusNonce === undefined) return;
+    // The clamped line is part of the key: a longer read of the same file can bring the asked line into reach.
+    const key = `${focusNonce}:${focusLine}`;
+    if (focused.current === key) return;
+    const frame = requestAnimationFrame(() => {
+      const scroller = scrollRef.current;
+      const content = contentRef.current;
+      if (!scroller || !content) return;
+      focused.current = key;
+      const top = content.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+      scroller.scrollTop = focusLine === 1 ? 0 : top + (focusLine - 1 - FOCUS_LINES_ABOVE) * DIFF_LINE_HEIGHT;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusLine, focusNonce, scrollRef, contentRef]);
 
   useEffect(() => {
     if (!result?.ok) {
@@ -358,6 +391,9 @@ function FileBody({
             style={{ top: lo * DIFF_LINE_HEIGHT, height: (hi - lo + 1) * DIFF_LINE_HEIGHT }}
             aria-hidden
           />
+        )}
+        {lo < 0 && focusLine !== null && focusLine > 1 && (
+          <div className="wrp-code-pick is-focus" style={{ top: (focusLine - 1) * DIFF_LINE_HEIGHT, height: DIFF_LINE_HEIGHT }} aria-hidden />
         )}
         <pre className="wrp-code-gutter is-pickable" aria-hidden onMouseDown={onGutter} title="点击选择行，Shift+点击扩展" style={windowStyle}>
           <span className="wrp-code-sizer">{shown.length}</span>

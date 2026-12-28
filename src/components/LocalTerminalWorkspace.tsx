@@ -44,7 +44,7 @@ import { collectSessionTargets, type PtyPromptTarget } from '../lib/agent-prompt
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
 import { isPtyStageWindow, isStagePreviewWindow, type StagePreview } from '../lib/stage-preview';
 import { resolvePreviewOwner } from '../lib/stage-preview-owner';
-import type { BrainPanelRequest, RightPanelTab, WorkstreamRightNavRequest } from './WorkspaceRightPanel';
+import type { BrainPanelRequest, FilePreviewRequest, RightPanelTab, WorkstreamRightNavRequest } from './WorkspaceRightPanel';
 import {
   clampRightPanelWidth,
   readRightPanelTabForMode,
@@ -53,6 +53,7 @@ import {
   type RightPanelMode,
 } from '../lib/right-panel-tabs-model';
 import { onOpenBrain } from '../lib/brain-panel-events';
+import { onOpenFilePreview } from '../lib/session-file-preview';
 import { OPEN_SWARM_EVENT, swarmClient } from '../lib/swarm-client';
 import { memberActivity } from '../lib/swarm-view-model';
 import {
@@ -257,6 +258,7 @@ export function LocalTerminalWorkspace({
   const [rightPanel, setRightPanel] = useState(() => localStorage.getItem('aha.rightPanel.open') === '1');
   const [workstreamNavRequest, setWorkstreamNavRequest] = useState<WorkstreamRightNavRequest | null>(null);
   const [brainRequest, setBrainRequest] = useState<BrainPanelRequest | null>(null);
+  const [filePreviewRequest, setFilePreviewRequest] = useState<FilePreviewRequest | null>(null);
   const [swarmRequest, setSwarmRequest] = useState<{ swarmId?: string; memberId?: string; nonce: number }>();
   const [workstreamRightTab, setWorkstreamRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'workstream'));
   const [projectRightTab, setProjectRightTab] = useState<RightPanelTab>(() => readRightPanelTabForMode(localStorage, 'project'));
@@ -688,6 +690,13 @@ export function LocalTerminalWorkspace({
     toggleRightPanel(true);
   }), [changeRightTab, toggleRightPanel]);
 
+  useEffect(() => onOpenFilePreview((detail) => {
+    navNonceRef.current += 1;
+    setFilePreviewRequest({ ...detail, nonce: navNonceRef.current });
+    changeRightTab('files');
+    toggleRightPanel(true);
+  }), [changeRightTab, toggleRightPanel]);
+
   useEffect(() => {
     const offs = watchedSwarmKey ? watchedSwarmKey.split(',').map((id) => swarmClient.watch(id)) : [];
     return () => offs.forEach((off) => off());
@@ -1084,6 +1093,7 @@ export function LocalTerminalWorkspace({
   }), []);
   const consumeSwarmRequest = useCallback((nonce: number) => setSwarmRequest((curr) => (curr?.nonce === nonce ? undefined : curr)), []);
   const consumeWorkstreamNavRequest = useCallback((nonce: number) => setWorkstreamNavRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
+  const consumeFilePreviewRequest = useCallback((nonce: number) => setFilePreviewRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
   const consumeBrainRequest = useCallback((nonce: number) => setBrainRequest((curr) => (curr?.nonce === nonce ? null : curr)), []);
   const closeRightPanel = useCallback(() => toggleRightPanel(false), [toggleRightPanel]);
 
@@ -1908,6 +1918,8 @@ export function LocalTerminalWorkspace({
         onConsumeWorkstreamNavRequest={consumeWorkstreamNavRequest}
         brainRequest={brainRequest}
         onConsumeBrainRequest={consumeBrainRequest}
+        filePreviewRequest={filePreviewRequest}
+        onConsumeFilePreviewRequest={consumeFilePreviewRequest}
         activeSessionId={activeIsSession ? active?.workerId : undefined}
         cwd={panelCwd}
         tab={rightTab}

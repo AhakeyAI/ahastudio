@@ -45,7 +45,7 @@ import { FileText } from 'lucide-react';
 import { openWorkstreamDoc, openWorkstreamTask, workstreamClient, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { isWorkstreamHref, linkTaskRefs, parseDocumentHref, parseTaskHref, TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../../lib/workstream-ui-model';
 import '../workstream/workstream.css';
-import { openSessionTarget, useAgentSession } from './session-context';
+import { openSessionFile, openSessionTarget, opensExternally, useAgentSession } from './session-context';
 
 const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -212,6 +212,8 @@ export interface ResolvedSessionLinkTarget {
   /** Target passed to `shellPty.openLink` (strips `:line[:column]` so Windows/POSIX local path resolution succeeds). */
   openTarget: string;
   isFile: boolean;
+  /** 1-based line the link names. */
+  line?: number;
 }
 
 /** Target handed to the main process, or null when the href is not something we open. */
@@ -220,11 +222,9 @@ export function resolveSessionLinkTarget(href: string | undefined): ResolvedSess
   if (route.kind === 'web') return { title: route.url, openTarget: route.url, isFile: false };
   if (route.kind === 'file') {
     const title = route.line ? `${route.pathText}:${route.line}` : route.pathText;
-    const openTarget =
-      route.pathKind === 'literal'
-        ? route.pathText
-        : (parseFileLinkLocation(route.pathText)?.pathText ?? route.pathText);
-    return { title, openTarget, isFile: true };
+    const location = route.pathKind === 'literal' ? null : parseFileLinkLocation(route.pathText);
+    const line = route.line ?? location?.line;
+    return { title, openTarget: location?.pathText ?? route.pathText, isFile: true, ...(line ? { line } : {}) };
   }
   return null;
 }
@@ -299,11 +299,13 @@ function FileOrWebLink({ href, children }: { href?: string; children?: ReactNode
   const hasCodeChild =
     resolved.isFile &&
     Children.toArray(children).some((child) => isValidElement(child) && child.type === 'code');
-  const open = () => void openSessionTarget(resolved.openTarget, session);
+  const open = (event: { ctrlKey: boolean; metaKey: boolean }) => void (resolved.isFile
+    ? openSessionFile(resolved.openTarget, session, { line: resolved.line, external: opensExternally(event) })
+    : openSessionTarget(resolved.openTarget, session));
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      open();
+      open(event);
     }
   };
   return (

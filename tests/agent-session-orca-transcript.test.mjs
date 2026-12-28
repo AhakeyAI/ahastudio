@@ -595,6 +595,7 @@ test('regression checks: file link IPC target stripping, history zero timestamps
     title: 'src/auth/refresh.ts:18',
     openTarget: 'src/auth/refresh.ts',
     isFile: true,
+    line: 18,
   });
   const baseCwd = process.platform === 'win32' ? 'C:\\repo' : '/repo';
   assert.ok(
@@ -606,12 +607,14 @@ test('regression checks: file link IPC target stripping, history zero timestamps
     title: 'C:/repo/src/auth/refresh.ts:12',
     openTarget: 'C:/repo/src/auth/refresh.ts',
     isFile: true,
+    line: 12,
   });
   const encodedLoc = helpers.resolveSessionLinkTarget('#aha-native-chat-file=src%2Fauth%2Frefresh.ts%3A18%3A5');
   assert.deepEqual(encodedLoc, {
     title: 'src/auth/refresh.ts:18:5',
     openTarget: 'src/auth/refresh.ts',
     isFile: true,
+    line: 18,
   });
   assert.deepEqual(helpers.resolveSessionLinkTarget('https://example.com/docs'), {
     title: 'https://example.com/docs',

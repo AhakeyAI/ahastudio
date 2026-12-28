@@ -283,6 +283,9 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   and `composerTargets.deliver`; main-stage file / diff tabs encode their target in `filePath`
   (`src/lib/stage-preview.ts`, no persisted-schema change). Tests: `tests/ui-phase4-right-panel-diff.test.mjs`.
   Visual harness: `screenshot/phase4-preview.html` (mocked bridge) + `screenshot/make-shots.py`.
+- File links in a conversation go through `openSessionFile` (`agent-session/session-context.ts`): a text file opens in the right panel's files tool
+  at the line that was read, under the conversation's own directory (`src/lib/session-file-preview.ts`), so a sub-agent's link shows its worktree's copy;
+  Ctrl / ⌘ + click, binary and missing files keep `shell-pty:open-link`. Tests: `tests/session-file-preview.test.mjs`, `tests/e2e-ui/09-session-file-preview.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

@@ -1,18 +1,18 @@
-// Right-panel split between the change / file list and the preview below it.
+// Right-panel split between the preview and the change / file list to its right.
 
 export interface KeyValueStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 }
 
-export const PREVIEW_SPLIT_KEY = 'aha.rightPanel.previewSplit';
-/** Share of the body height the list keeps by default (the preview gets the rest). */
-export const PREVIEW_SPLIT_DEFAULT = 0.42;
-/** Neither the list nor the preview gets shorter than this. */
+export const PREVIEW_SPLIT_KEY = 'aha.rightPanel.listShare';
+/** Share of the body width the list keeps by default (the preview gets the rest). */
+export const PREVIEW_SPLIT_DEFAULT = 0.38;
+/** Neither the list nor the preview gets narrower than this. */
 export const PREVIEW_PANE_MIN_PX = 120;
 
 /**
- * Clamps the list share so both panes keep `minPx`. Without a known height only the share range
+ * Clamps the list share so both panes keep `minPx`. Without a known width only the share range
  * (0.1–0.9) applies; when the body cannot fit two minimum panes it splits evenly.
  */
 export function clampPreviewSplit(ratio: number, totalPx?: number, minPx = PREVIEW_PANE_MIN_PX): number {
@@ -27,10 +27,10 @@ export function clampPreviewSplit(ratio: number, totalPx?: number, minPx = PREVI
   return Math.round(Math.min(hi, Math.max(lo, value)) * 1000) / 1000;
 }
 
-/** List share after dragging the separator from `startY` to `currentY` in a body `totalPx` tall. */
-export function splitFromDrag(startRatio: number, startY: number, currentY: number, totalPx: number, minPx = PREVIEW_PANE_MIN_PX): number {
+/** List share after dragging the separator from `startX` to `currentX` in a body `totalPx` wide; the list is on the right. */
+export function splitFromDrag(startRatio: number, startX: number, currentX: number, totalPx: number, minPx = PREVIEW_PANE_MIN_PX): number {
   if (!(totalPx > 0)) return clampPreviewSplit(startRatio);
-  return clampPreviewSplit(startRatio + (currentY - startY) / totalPx, totalPx, minPx);
+  return clampPreviewSplit(startRatio + (startX - currentX) / totalPx, totalPx, minPx);
 }
 
 export function readPreviewSplit(storage: KeyValueStorage | null | undefined): number {
@@ -45,6 +45,31 @@ export function writePreviewSplit(storage: KeyValueStorage | null | undefined, r
     storage?.setItem(PREVIEW_SPLIT_KEY, String(next));
   } catch {
     // Storage full or unavailable: the split still applies for this run.
+  }
+  return next;
+}
+
+/** The panel grows to this width when a preview opens beside its list. */
+export const PREVIEW_BESIDE_LIST_WIDTH = 640;
+
+/** Panel tabs whose list is hidden while a preview is open; each tab keeps its own choice. */
+export const HIDDEN_LISTS_KEY = 'aha.rightPanel.hiddenLists';
+
+export function readHiddenLists(storage: KeyValueStorage | null | undefined): string[] {
+  try {
+    const raw: unknown = JSON.parse(storage?.getItem(HIDDEN_LISTS_KEY) ?? '[]');
+    return Array.isArray(raw) ? raw.filter((tab): tab is string => typeof tab === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toggleHiddenList(storage: KeyValueStorage | null | undefined, hidden: readonly string[], tab: string): string[] {
+  const next = hidden.includes(tab) ? hidden.filter((one) => one !== tab) : [...hidden, tab];
+  try {
+    storage?.setItem(HIDDEN_LISTS_KEY, JSON.stringify(next));
+  } catch {
+    // Storage full or unavailable: the choice still applies for this run.
   }
   return next;
 }

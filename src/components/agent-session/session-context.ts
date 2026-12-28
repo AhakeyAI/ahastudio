@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { CodeHighlightAppearance } from '../../lib/code-syntax-highlight';
 import type { NativeChatFileLinkExistence } from '../../lib/shared/native-chat/native-chat-file-link-existence';
+import { locateSessionFile, openFilePreview } from '../../lib/session-file-preview';
 
 export interface AgentSessionContextValue {
   /** Directory that relative file links and changed-file paths resolve against. */
@@ -25,6 +26,32 @@ export interface AgentSessionContextValue {
 export const AgentSessionContext = createContext<AgentSessionContextValue>({ cwd: null, appearance: 'light' });
 
 export const useAgentSession = () => useContext(AgentSessionContext);
+
+let latestFileOpen = 0;
+
+export const FILE_OPEN_HINT = 'Ctrl / ⌘ + 点击：用系统方式打开';
+
+/** Ctrl / ⌘ + click keeps the system's own way of opening a file. */
+export const opensExternally = (event: { ctrlKey: boolean; metaKey: boolean }) => event.ctrlKey || event.metaKey;
+
+/**
+ * Shows a text file in the right panel. Anything the panel cannot show (missing or binary files,
+ * folders, web links) goes to `openSessionTarget`, which opens it or says why it cannot.
+ */
+export async function openSessionFile(
+  target: string, session: AgentSessionContextValue, opts: { line?: number | null; external?: boolean } = {},
+): Promise<void> {
+  const seq = ++latestFileOpen;
+  const file = opts.external ? null : locateSessionFile(target, session.cwd);
+  const api = window.vibeMeet?.workspaceFs;
+  if (file && api) {
+    const probe = await api.readFile({ rootPath: file.rootPath, filePath: file.relativePath, maxBytes: 8192 }).catch(() => null);
+    // A slower earlier click never replaces the file clicked last.
+    if (seq !== latestFileOpen) return;
+    if (probe?.ok && !probe.binary && openFilePreview({ ...file, line: opts.line ?? null })) return;
+  }
+  await openSessionTarget(target, session);
+}
 
 /** Same path as terminal links: the main process validates the target, then opens or reveals it. */
 export async function openSessionTarget(target: string, session: AgentSessionContextValue): Promise<void> {

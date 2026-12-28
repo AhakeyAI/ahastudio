@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -210,6 +210,12 @@ for await (const line of history) {
       notify('item/agentMessage/delta', { turnId, itemId: 'answer', delta: 'output before cancel' });
     } else if (prompt.includes('RICH_TIMELINE')) {
       richTimeline();
+    } else if (prompt.includes('READ_FILES')) {
+      const { commands, text } = JSON.parse(readFileSync(join(threadCwd, /READ_FILES:([\w.-]+)/.exec(prompt)[1]), 'utf8'));
+      commands.forEach((command, index) => notify('item/completed', { turnId, item: {
+        id: `read-${turnNumber}-${index}`, type: 'commandExecution', command, cwd: threadCwd, status: 'completed', exitCode: 0, durationMs: 5,
+      } }));
+      completed('completed', text);
     } else if (prompt.includes('ASK_FOR_MCP_CONFIRMATION')) {
       approvalId = 'mcp-approval-' + turnNumber;
       send({

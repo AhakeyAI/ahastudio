@@ -46,9 +46,9 @@ test('split: clamps so list and preview both keep 120px, and splits evenly when 
   assert.equal(split.clampPreviewSplit(0.01), 0.1, 'unknown height: share range only');
   assert.equal(split.clampPreviewSplit(Number.NaN, 600), split.PREVIEW_SPLIT_DEFAULT);
   const total = 1000;
-  assert.equal(split.splitFromDrag(0.42, 300, 400, total), 0.52, 'dragging 100px of 1000px moves the share by 0.1');
-  assert.equal(split.splitFromDrag(0.42, 300, -2000, total), 0.12, 'drag past the top stops at the list minimum');
-  assert.equal(split.splitFromDrag(0.42, 300, 5000, total), 0.88, 'drag past the bottom stops at the preview minimum');
+  assert.equal(split.splitFromDrag(0.42, 400, 300, total), 0.52, 'dragging 100px to the left of 1000px gives the list 0.1 more');
+  assert.equal(split.splitFromDrag(0.42, 300, 5001, total), 0.12, 'drag past the right edge stops at the list minimum');
+  assert.equal(split.splitFromDrag(0.42, 300, -2000, total), 0.88, 'drag past the left edge stops at the preview minimum');
 });
 
 test('split: persists the share, ignores junk, and survives a throwing storage', () => {
@@ -64,6 +64,21 @@ test('split: persists the share, ignores junk, and survives a throwing storage',
   assert.equal(split.readPreviewSplit(storage), 0.9, 'out-of-range saved share is clamped');
   assert.equal(split.writePreviewSplit({ getItem: () => null, setItem: () => { throw new Error('full'); } }, 0.3), 0.3);
   assert.equal(split.readPreviewSplit(null), split.PREVIEW_SPLIT_DEFAULT);
+});
+
+test('hidden lists: each tab keeps its own choice, and junk reads as nothing hidden', () => {
+  const data = new Map();
+  const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
+  assert.deepEqual(split.readHiddenLists(storage), []);
+  const hidden = split.toggleHiddenList(storage, [], 'files');
+  assert.deepEqual(split.readHiddenLists(storage), ['files']);
+  assert.deepEqual(split.toggleHiddenList(storage, hidden, 'changes'), ['files', 'changes']);
+  assert.deepEqual(split.toggleHiddenList(storage, split.readHiddenLists(storage), 'files'), ['changes']);
+  for (const junk of ['{', '{"a":1}', 'null', '[1]']) {
+    data.set(split.HIDDEN_LISTS_KEY, junk);
+    assert.deepEqual(split.readHiddenLists(storage), [], junk);
+  }
+  assert.deepEqual(split.toggleHiddenList({ getItem: () => null, setItem: () => { throw new Error('full'); } }, [], 'files'), ['files']);
 });
 
 // ---- main-stage preview tabs ----

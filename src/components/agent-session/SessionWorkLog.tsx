@@ -60,7 +60,7 @@ import { ApprovalFacts } from './ApprovalFacts';
 import { CopyButton, DiffBlock } from './SessionCode';
 import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
-import { openSessionTarget, useAgentSession } from './session-context';
+import { FILE_OPEN_HINT, openSessionFile, opensExternally, useAgentSession } from './session-context';
 import { SessionDisclosureContext, useSessionDisclosure } from './session-disclosure-store';
 import { ItemFullTexts, TimelineHistoryContext } from './timeline-history';
 
@@ -133,11 +133,11 @@ export function SessionToolFileTarget({
     <button
       type="button"
       className="asv-file-pill"
-      title={path}
+      title={`${path}\n${FILE_OPEN_HINT}`}
       aria-label={`打开文件 ${path}`}
       onClick={(event) => {
         event.stopPropagation();
-        void openSessionTarget(path, session);
+        void openSessionFile(path, session, { external: opensExternally(event) });
       }}
     >
       {shown}
@@ -359,11 +359,11 @@ function ExploreRow({ item, turnKey }: { item: Item<'command' | 'tool_call'>; tu
             <button
               type="button"
               className="asv-explore-target is-link"
-              title={line.openPath}
+              title={`${line.openPath}\n${FILE_OPEN_HINT}`}
               aria-label={`打开文件 ${line.openPath}`}
               onClick={(event) => {
                 event.stopPropagation();
-                void openSessionTarget(line.openPath!, session);
+                void openSessionFile(line.openPath!, session, { line: line.openLine, external: opensExternally(event) });
               }}
             >
               {line.target}{line.suffix}
@@ -734,10 +734,10 @@ function FileEditRow({
             type="button"
             className="asv-row-open"
             aria-label={`打开文件 ${target}`}
-            title={`打开文件 ${target}`}
+            title={`打开文件 ${target}\n${FILE_OPEN_HINT}`}
             onClick={(event) => {
               event.stopPropagation();
-              void openSessionTarget(target, session);
+              void openSessionFile(target, session, { external: opensExternally(event) });
             }}
           >
             <ArrowRight size={14} aria-hidden="true" />

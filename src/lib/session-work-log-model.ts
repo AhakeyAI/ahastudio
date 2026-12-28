@@ -832,6 +832,8 @@ export interface ExploreLineDescriptor {
   suffix: string;
   /** Workspace file the target opens, when it names one. */
   openPath: string | null;
+  /** First line that was read (1-based), when it names one. */
+  openLine?: number;
   title: string;
 }
 
@@ -915,9 +917,12 @@ export function describeExploreLine(
     const startLine = numberArg(obj, 'StartLine');
     const endLine = numberArg(obj, 'EndLine');
     if (startLine !== null && endLine !== null) extras.push(`lines ${startLine}-${endLine}`);
+    const sedLine = item.kind === 'command' ? /^sed\s.*?(?:^|\s)['"]?(\d+)(?:,(?:\d+|\$))?p['"]?(?:\s|$)/.exec(unwrapped)?.[1] : undefined;
+    const openLine = startLine ?? offset ?? (sedLine ? Number(sedLine) : null);
     return {
       category, verb: live ? 'Reading' : 'Read', target: displayPathIn(path, cwd), suffix: extras.length ? `, ${extras.join(', ')}` : '',
-      openPath: path || null, title: item.kind === 'command' ? unwrapped : path,
+      openPath: path || null, ...(openLine !== null && openLine > 0 ? { openLine: Math.floor(openLine) } : {}),
+      title: item.kind === 'command' ? unwrapped : path,
     };
   }
   if (category === 'search') {

@@ -11,7 +11,7 @@ import {
   type ReactElement,
 } from 'react';
 import {
-  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, LayoutDashboard, ListTodo, Maximize2, MessagesSquare, Minimize2, Network,
+  Bot, Brain, ClipboardList, FileText, FolderTree, GitBranch, GitFork, LayoutDashboard, ListTodo, ListTree, Maximize2, MessagesSquare, Minimize2, Network,
   PanelRightClose, Plus, RefreshCw, Settings2, X,
 } from 'lucide-react';
 import { buildTreeDecorations } from '../lib/git-panel-model';
@@ -48,8 +48,11 @@ import { GitChangesPanel } from './GitChangesPanel';
 import { GitWorktreesPanel, type WorktreeHostActions } from './GitWorktreesPanel';
 import { PanelPreview, previewKey, type AgentPromptDelivery, type AgentPromptTarget, type PanelPreviewTarget } from './PanelPreview';
 import type { StagePreview } from '../lib/stage-preview';
+import type { FilePreviewDetail } from '../lib/session-file-preview';
 import { previewRefreshSignal } from '../lib/preview-refresh-signal';
-import { PREVIEW_SPLIT_DEFAULT, clampPreviewSplit, readPreviewSplit, splitFromDrag, writePreviewSplit } from '../lib/preview-split';
+import {
+  PREVIEW_BESIDE_LIST_WIDTH, PREVIEW_SPLIT_DEFAULT, clampPreviewSplit, readHiddenLists, readPreviewSplit, splitFromDrag, toggleHiddenList, writePreviewSplit,
+} from '../lib/preview-split';
 import { SwarmPanel, type SwarmPanelTab, type WorkstreamPanelRequest } from './swarm/SwarmPanel';
 import { WorkstreamTaskDetailTab } from './workstream/WorkstreamTaskDetailTab';
 import { WorkspaceFilesPanel } from './WorkspaceFilesPanel';
@@ -91,6 +94,9 @@ export type RightPanelTab = 'changes' | 'files' | 'worktrees' | 'memory' | 'swar
 /** Opens the memory tool, optionally on one entry or queue; `nonce` repeats a request. */
 export interface BrainPanelRequest { tab?: 'facts' | 'history'; scope?: import('../types').MemoryScope; review?: true; salvage?: true; nonce: number }
 
+/** Previews a file named in a conversation; `nonce` repeats a request. */
+export interface FilePreviewRequest extends FilePreviewDetail { nonce: number }
+
 export interface WorkstreamRightNavRequest {
   kind: 'task' | 'doc' | 'agent' | 'settings';
   workstreamId: string | null;
@@ -117,6 +123,12 @@ interface ResolvedDetailTab {
 
 export { RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH, clampRightPanelWidth };
 const STATUS_POLL_MS = 10_000;
+
+const samePath = (a: string, b: string | null) => {
+  const fold = (value: string) => value.replace(/[\\/]+/g, '/').replace(/\/$/, '');
+  const [x, y] = [fold(a), fold(b ?? '')];
+  return /^[a-z]:/i.test(x) ? x.toLowerCase() === y.toLowerCase() : x === y;
+};
 
 export function useGitStatus(cwd: string | undefined) {
   const [state, setState] = useState<{ cwd: string | undefined; status: GitStatusResult | null }>({ cwd, status: null });
@@ -176,6 +188,8 @@ export function WorkspaceRightPanel({
   onConsumeWorkstreamNavRequest,
   brainRequest,
   onConsumeBrainRequest,
+  filePreviewRequest,
+  onConsumeFilePreviewRequest,
   activeSessionId,
   cwd,
   tab,
@@ -204,6 +218,8 @@ export function WorkspaceRightPanel({
   onConsumeWorkstreamNavRequest?: (nonce: number) => void;
   brainRequest?: BrainPanelRequest | null;
   onConsumeBrainRequest?: (nonce: number) => void;
+  filePreviewRequest?: FilePreviewRequest | null;
+  onConsumeFilePreviewRequest?: (nonce: number) => void;
   /** The conversation in the middle column, so Swarm shows the Swarm it coordinates and Memory its project. */
   activeSessionId?: string;
   cwd: string | undefined;
@@ -258,8 +274,19 @@ export function WorkspaceRightPanel({
   onOpenAgentInStageRef.current = onOpenAgentInStage;
   const wideRestore = useRef<number | null>(null);
   const [fsSignal, setFsSignal] = useState(0);
-  const [preview, setPreview] = useState<PanelPreviewTarget | null>(null);
-  const [previewMax, setPreviewMax] = useState(false);
+  const [listPreview, setListPreview] = useState<PanelPreviewTarget | null>(null);
+  // Kept apart from the list's own preview: its root is the conversation's directory, so the panel's Git
+  // root resolving late or changing must not drop it.
+  const [linkedFile, setLinkedFile] = useState<FilePreviewRequest | null>(null);
+  const preview = useMemo<PanelPreviewTarget | null>(
+    () => (linkedFile ? { kind: 'file', rootPath: linkedFile.rootPath, relativePath: linkedFile.relativePath } : listPreview),
+    [linkedFile, listPreview],
+  );
+  const setPreview = useCallback((target: PanelPreviewTarget | null) => {
+    setLinkedFile(null);
+    setListPreview(target);
+  }, []);
+  const [hiddenLists, setHiddenLists] = useState(() => readHiddenLists(typeof localStorage === 'undefined' ? null : localStorage));
   const bodyRef = useRef<HTMLDivElement>(null);
   const splitRef = useRef(readPreviewSplit(typeof localStorage === 'undefined' ? null : localStorage));
   const [splitNow, setSplitNow] = useState(splitRef.current);
@@ -362,13 +389,13 @@ export function WorkspaceRightPanel({
   }, [pollsGitStatus, refresh, refreshTarget]);
 
   useEffect(() => {
-    setPreview(null);
-    setPreviewMax(false);
+    setListPreview(null);
   }, [filesRoot, gitTarget?.worktreePath]);
 
   // A temporary target ends when the person switches the terminal directory or leaves the Git tabs.
   useEffect(() => {
     setGitTarget(null);
+    setLinkedFile(null);
   }, [cwd]);
   const previousTab = useRef(tab);
   useEffect(() => {
@@ -600,6 +627,16 @@ export function WorkspaceRightPanel({
     if (tab !== 'memory') onTabChange('memory');
   }, [brainRequest?.nonce]);
 
+  const onConsumeFilePreviewRequestRef = useRef(onConsumeFilePreviewRequest);
+  onConsumeFilePreviewRequestRef.current = onConsumeFilePreviewRequest;
+  useEffect(() => {
+    if (!filePreviewRequest) return;
+    onConsumeFilePreviewRequestRef.current?.(filePreviewRequest.nonce);
+    setActiveDetailKey(null);
+    setLinkedFile(filePreviewRequest);
+    if (tab !== 'files') onTabChange('files');
+  }, [filePreviewRequest?.nonce]);
+
   // Resolve renderable metadata for open task detail tabs belonging to the active Workstream.
   const visibleDetailTabs = mode === 'workstream' && targetWorkstreamId
     ? detailTabs.filter((t) => t.workstreamId === targetWorkstreamId)
@@ -743,10 +780,10 @@ export function WorkspaceRightPanel({
     applySplit(next);
     setSplitNow(next);
   };
-  const splitHeight = () => {
+  const splitWidth = () => {
     const body = bodyRef.current;
     const handle = body?.querySelector<HTMLElement>('.wrp-split-handle');
-    return body ? body.clientHeight - (handle?.offsetHeight ?? 0) : 0;
+    return body ? body.clientWidth - (handle?.offsetWidth ?? 0) : 0;
   };
   const startSplitDrag = (event: ReactPointerEvent<HTMLHRElement>) => {
     if (event.button !== 0) return;
@@ -757,14 +794,14 @@ export function WorkspaceRightPanel({
     } catch {
       // Synthetic or already-released pointers cannot be captured; the drag still follows moves on the handle.
     }
-    const startY = event.clientY;
+    const startX = event.clientX;
     const startRatio = splitRef.current;
-    const total = splitHeight();
+    const total = splitWidth();
     let frame = 0;
     let latest = startRatio;
     handle.dataset.dragging = 'true';
     const onMove = (move: PointerEvent) => {
-      latest = splitFromDrag(startRatio, startY, move.clientY, total);
+      latest = splitFromDrag(startRatio, startX, move.clientX, total);
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
@@ -784,10 +821,10 @@ export function WorkspaceRightPanel({
     handle.addEventListener('pointercancel', onUp);
   };
   const onSplitKey = (event: ReactKeyboardEvent<HTMLHRElement>) => {
-    const step = ({ ArrowUp: -0.04, ArrowDown: 0.04 }[event.key] ?? 0);
+    const step = ({ ArrowLeft: 0.04, ArrowRight: -0.04 }[event.key] ?? 0);
     if (event.key === 'Home' || event.key === 'End' || step) {
       event.preventDefault();
-      const total = splitHeight();
+      const total = splitWidth();
       const next = step ? splitRef.current + step : Number(event.key === 'End');
       commitSplit(clampPreviewSplit(next, total));
     }
@@ -797,8 +834,31 @@ export function WorkspaceRightPanel({
     if (previewFilesRoot) setPreview({ kind: 'file', rootPath: previewFilesRoot, relativePath });
   };
 
-  const selectedKey = previewKey(preview);
-  const showPreview = tab !== 'swarm' && tab !== 'memory' && Boolean(preview && previewFilesRoot);
+  const linkedElsewhere = Boolean(linkedFile && !samePath(linkedFile.rootPath, filesRoot));
+  const selectedKey = linkedElsewhere ? '' : previewKey(preview);
+  const showPreview = tab !== 'swarm' && tab !== 'memory' && Boolean(preview && (linkedFile || previewFilesRoot));
+  const listHidden = showPreview && hiddenLists.includes(tab);
+  const besideList = showPreview && !listHidden;
+  const hasPreview = preview !== null;
+  // Two columns do not fit the default width. The wider panel is not saved, and it goes back once the
+  // preview is closed unless the person set a width of their own meanwhile.
+  const widened = useRef<{ from: number; to: number } | null>(null);
+  const widthRef = useRef({ width, onWidthChange });
+  widthRef.current = { width, onWidthChange };
+  const restoreWidth = useCallback(() => {
+    const grown = widened.current;
+    widened.current = null;
+    if (grown && widthRef.current.width === grown.to) widthRef.current.onWidthChange(grown.from, false);
+  }, []);
+  useEffect(() => {
+    if (!hasPreview) restoreWidth();
+    const current = widthRef.current;
+    const to = clampRightPanelWidth(PREVIEW_BESIDE_LIST_WIDTH);
+    if (!besideList || current.width >= to) return;
+    widened.current = { from: widened.current?.from ?? current.width, to };
+    current.onWidthChange(to, false);
+  }, [besideList, hasPreview, restoreWidth]);
+  useEffect(() => restoreWidth, [restoreWidth]);
   const previewRoot = preview?.kind === 'file' ? preview.rootPath : (previewGitRoot ?? previewFilesRoot ?? '');
 
   const showRefresh = tab !== 'swarm' || !wsState.available;
@@ -1109,29 +1169,31 @@ export function WorkspaceRightPanel({
       </header>
       <div
         ref={bodyRef}
-        className={`wrp-body ${showPreview ? 'has-preview' : ''} ${showPreview && previewMax ? 'is-preview-max' : ''}`}
+        className={`wrp-body ${showPreview ? 'has-preview' : ''} ${listHidden ? 'is-list-hidden' : ''}`}
         style={{ '--wrp-split': String(splitRef.current) } as CSSProperties}
       >
         <div className="wrp-main">{body}</div>
-        {showPreview && !previewMax && (
+        {besideList && (
           <hr
             className="wrp-split-handle"
-            aria-orientation="horizontal"
-            aria-label="调整列表与预览高度（双击恢复默认）"
+            aria-orientation="vertical"
+            aria-label="调整列表与预览宽度（双击恢复默认）"
             aria-valuemin={10}
             aria-valuemax={90}
             aria-valuenow={Math.round(splitNow * 100)}
             tabIndex={0}
-            title="拖拽调整高度，双击恢复默认"
+            title="拖拽调整宽度，双击恢复默认"
             onPointerDown={startSplitDrag}
             onKeyDown={onSplitKey}
             onDoubleClick={() => commitSplit(PREVIEW_SPLIT_DEFAULT)}
           />
         )}
-        {showPreview && preview && previewFilesRoot && (
+        {showPreview && preview && (
           <div className="wrp-preview-host">
             <PanelPreview
-              key={previewKey(preview)}
+              key={linkedFile ? `linked:${linkedFile.rootPath}:${linkedFile.relativePath}` : previewKey(preview)}
+              {...(linkedFile ? { focus: linkedFile } : {})}
+              {...(linkedFile && linkedElsewhere ? { originLabel: linkedFile.rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? linkedFile.rootPath } : {})}
               target={preview}
               rootPath={previewRoot}
               refreshToken={previewToken}
@@ -1142,17 +1204,16 @@ export function WorkspaceRightPanel({
               headerExtra={
                 <button
                   type="button"
-                  title={previewMax ? '还原预览' : '最大化预览'}
-                  aria-label={previewMax ? '还原预览' : '最大化预览'}
-                  onClick={() => setPreviewMax((value) => !value)}
+                  className={listHidden ? '' : 'is-active'}
+                  title={listHidden ? '显示文件列表' : '隐藏文件列表'}
+                  aria-label={listHidden ? '显示文件列表' : '隐藏文件列表'}
+                  aria-expanded={!listHidden}
+                  onClick={() => setHiddenLists((hidden) => toggleHiddenList(typeof localStorage === 'undefined' ? null : localStorage, hidden, tab))}
                 >
-                  {previewMax ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                  <ListTree size={13} />
                 </button>
               }
-              onClose={() => {
-                setPreview(null);
-                setPreviewMax(false);
-              }}
+              onClose={() => setPreview(null)}
             />
           </div>
         )}

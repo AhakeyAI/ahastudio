@@ -3,7 +3,7 @@ import { ExternalLink, FileText, GitPullRequest, Link2, ListTodo, Network, UserR
 import { openSwarmPanel } from '../../lib/swarm-client';
 import { openWorkstreamAgent, openWorkstreamDoc, openWorkstreamTask, WorkstreamScopeContext } from '../../lib/workstream-client';
 import { parseDocumentHref, parseTaskToolCard, type TaskCardLink, type TaskToolItemLike } from '../../lib/workstream-ui-model';
-import { openSessionTarget, useAgentSession } from '../agent-session/session-context';
+import { openSessionFile, useAgentSession } from '../agent-session/session-context';
 import './workstream.css';
 
 function shortTime(iso: string | null): string {
@@ -36,7 +36,7 @@ export const WorkstreamTaskToolCard = memo(function WorkstreamTaskToolCard({ ite
     } else if (link.kind === 'swarm') {
       openSwarmPanel(link.target);
     } else {
-      void openSessionTarget(link.target, session);
+      void openSessionFile(link.target, session);
     }
   };
   const links = linksOpen ? card.links : card.links.slice(0, 3);
