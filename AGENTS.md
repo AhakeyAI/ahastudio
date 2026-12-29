@@ -286,6 +286,11 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
 - File links in a conversation go through `openSessionFile` (`agent-session/session-context.ts`): a text file opens in the right panel's files tool
   at the line that was read, under the conversation's own directory (`src/lib/session-file-preview.ts`), so a sub-agent's link shows its worktree's copy;
   Ctrl / ⌘ + click, binary and missing files keep `shell-pty:open-link`. Tests: `tests/session-file-preview.test.mjs`, `tests/e2e-ui/09-session-file-preview.spec.mjs`.
+- Settings: `src/lib/settings-sections.ts` lists the sections, their groups and every searchable setting; `src/components/settings/` holds the
+  navigation with search, the section switch and the page / group / row / switch building blocks every panel uses. A new setting needs an entry in
+  `SETTINGS_SEARCH_ENTRIES` and the same `settingId` on its row; a new section also goes into `SettingsSection` and `SETTINGS_SECTION_IDS`
+  (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
+  Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

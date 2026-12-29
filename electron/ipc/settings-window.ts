@@ -21,16 +21,16 @@ export const getSettingsWindow = () => (
 );
 export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id ?? null;
 
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
+/** Same ids as `SettingsSection` in src/types.ts. */
+export const SETTINGS_SECTION_IDS = [
+  'appearance', 'terminal', 'voice-input',
+  'cli-agents', 'agent-defaults', 'collaboration', 'memory', 'environment', 'hooks',
+  'updates', 'about',
+] as const;
+export type SettingsSection = typeof SETTINGS_SECTION_IDS[number];
 
 export function normalizeSettingsSection(value: unknown): SettingsSection | null {
-  return value === 'appearance'
-    || value === 'terminal'
-    || value === 'voice-input'
-    || value === 'cli-agents'
-    || value === 'updates'
-    ? value
-    : null;
+  return SETTINGS_SECTION_IDS.find((id) => id === value) ?? null;
 }
 
 function getThemeBackgroundColor(): string {

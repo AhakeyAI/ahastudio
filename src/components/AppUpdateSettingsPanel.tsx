@@ -18,7 +18,10 @@ import {
   updateErrorPhaseLabel,
 } from '../lib/app-update-client';
 import type { AppUpdateChannel } from '../types';
-import { Button } from './ui';
+import { SettingsGroup, SettingsPage, SettingsRow, SettingsSwitchRow } from './settings/SettingsLayout';
+import { Badge, Button, Segmented, SpinnerFrame } from './ui';
+
+const CHANNELS = [{ value: 'stable', label: '稳定版' }, { value: 'beta', label: '测试版' }] as const;
 
 export function AppUpdateSettingsPanel() {
   const { loaded, snapshot, error } = useSyncExternalStore(
@@ -32,25 +35,11 @@ export function AppUpdateSettingsPanel() {
     void appUpdateClient.load();
   }, []);
 
-  if (!loaded && !snapshot) {
-    return (
-      <div className="settings-panel">
-        <div className="settings-panel-heading">
-          <h2>应用更新</h2>
-          <p>正在加载更新状态…</p>
-        </div>
-      </div>
-    );
-  }
-
   if (!snapshot) {
     return (
-      <div className="settings-panel">
-        <div className="settings-panel-heading">
-          <h2>应用更新</h2>
-          <p>当前环境未启用应用更新接口。</p>
-        </div>
-      </div>
+      <SettingsPage title="应用更新">
+        {loaded && <p className="settings-empty">当前环境未启用应用更新接口。</p>}
+      </SettingsPage>
     );
   }
 
@@ -116,9 +105,9 @@ export function AppUpdateSettingsPanel() {
       case 'verifying': return '正在校验安装包来源与 SHA-512 完整性…';
       case 'downloaded': return `v${snapshot.availableUpdate?.version ?? ''} 已下载并完成校验，等待重启安装`;
       case 'waiting-for-idle': return `已计划在当前任务完成后自动备份并安装 v${snapshot.availableUpdate?.version ?? ''}`;
-      case 'installing': return '正在执行更新前 V3 工作区备份并重启安装…';
+      case 'installing': return '正在备份工作区，随后重启安装…';
       case 'error': return snapshot.lastError ? updateErrorPhaseLabel(snapshot.lastError.phase) : '更新出现错误';
-      default: return '可随时手动检查更新，或开启启动后后台自动检查';
+      default: return '还没有检查过新版本';
     }
   })();
 
@@ -127,93 +116,64 @@ export function AppUpdateSettingsPanel() {
   const progress = snapshot.progress;
 
   return (
-    <div className="settings-panel app-update-panel">
-      <div className="settings-panel-heading">
-        <h2>应用更新</h2>
-        <p>检查与安装 AhaStudio 新版本，隔离稳定版与测试版渠道，并在安装前自动备份 V3 工作区数据。</p>
-      </div>
-
+    <SettingsPage title="应用更新" className="app-update-panel">
       {recovery && (
-        <section
-          className={`settings-card app-update-recovery ${recovery.kind === 'install-failed-reverted' ? 'is-warning' : 'is-success'}`}
+        <div
+          className="settings-notice"
+          data-tone={recovery.kind === 'install-failed-reverted' ? 'warning' : 'success'}
           role={recovery.kind === 'install-failed-reverted' ? 'alert' : 'status'}
         >
-          <div className="app-update-recovery-header">
-            <div className="app-update-recovery-title">
-              {recovery.kind === 'install-failed-reverted'
-                ? <AlertTriangle size={15} aria-hidden />
-                : <CheckCircle2 size={15} aria-hidden />}
-              <strong>{recovery.message}</strong>
-            </div>
-            <button
-              type="button"
-              className="settings-icon-button"
-              aria-label="关闭更新提示"
-              onClick={() => void appUpdateClient.dismissRecovery()}
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <p>{recovery.detail}</p>
-          {recovery.kind === 'install-failed-reverted' && (
-            <div className="app-update-actions">
-              <Button size="sm" variant="outline" disabled={!canCheck} onClick={() => void handleCheck()}>
-                <RefreshCw size={13} aria-hidden />
-                重新检查更新
-              </Button>
-            </div>
-          )}
-        </section>
+          {recovery.kind === 'install-failed-reverted'
+            ? <AlertTriangle size={14} aria-hidden="true" />
+            : <CheckCircle2 size={14} aria-hidden="true" />}
+          <span><strong>{recovery.message}</strong>{recovery.detail}</span>
+          <Button variant="ghost" size="icon" aria-label="关闭更新提示" onClick={() => void appUpdateClient.dismissRecovery()}>
+            <X size={14} aria-hidden="true" />
+          </Button>
+        </div>
       )}
 
       {(error || localNotice) && (
-        <div className="settings-error" role="alert">
-          {localNotice ?? error}
-        </div>
+        <div className="settings-notice" data-tone="danger" role="alert">{localNotice ?? error}</div>
       )}
 
-      <section className="settings-card">
-        <div className="settings-heading-with-action">
+      <SettingsGroup settingId="check-update">
+        <div className="settings-about">
+          <img src="./icon-96.png" width={48} height={48} alt="" />
           <div>
-            <div className="app-update-version-row">
-              <h3>当前版本 v{snapshot.currentVersion}</h3>
-              <span className={`app-update-pill ${snapshot.currentChannel === 'beta' ? 'is-beta' : 'is-stable'}`}>
-                {updateChannelLabel(snapshot.currentChannel)}构建
-              </span>
-            </div>
-            <p className="app-update-status-text">{statusLine}</p>
-            <p className="app-update-meta">
+            <strong>
+              AhaStudio {snapshot.currentVersion}
+              <Badge tone={snapshot.currentChannel === 'beta' ? 'warning' : 'neutral'}>{updateChannelLabel(snapshot.currentChannel)}</Badge>
+            </strong>
+            <span className="app-update-status-text" role="status">{statusLine}</span>
+            <small>
               更新源：{snapshot.feedSourceLabel}
               {snapshot.lastCheckedAt ? ` · 上次检查：${new Date(snapshot.lastCheckedAt).toLocaleString()}` : ''}
-            </p>
+            </small>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!canCheck}
-            onClick={() => void handleCheck()}
-          >
-            <RefreshCw size={13} className={isChecking ? 'app-update-spin' : undefined} aria-hidden />
+          <Button variant="outline" size="sm" disabled={!canCheck} onClick={() => void handleCheck()}>
+            <SpinnerFrame spinning={isChecking}><RefreshCw size={13} aria-hidden="true" /></SpinnerFrame>
             {isChecking ? '检查中…' : '检查更新'}
           </Button>
         </div>
-      </section>
+      </SettingsGroup>
 
       {(update || snapshot.lastError) && (
-        <section className="settings-card app-update-release-card">
+        <SettingsGroup title={update ? '新版本' : '更新出错'}>
+        <div className="app-update-release">
           {update && (
             <>
               <div className="app-update-release-header">
                 <div className="app-update-version-row">
-                  <h3>最新版本 v{update.version}</h3>
-                  <span className={`app-update-pill ${update.isPrerelease ? 'is-beta' : 'is-stable'}`}>
+                  <strong>v{update.version}</strong>
+                  <Badge tone={update.isPrerelease ? 'warning' : 'info'}>
                     {updateChannelLabel(update.channel)}
-                  </span>
+                  </Badge>
                   {update.verified && (
-                    <span className="app-update-pill is-verified">
+                    <Badge tone="success">
                       <ShieldCheck size={12} aria-hidden />
                       来源与 SHA-512 已校验
-                    </span>
+                    </Badge>
                   )}
                 </div>
                 <div className="app-update-meta">
@@ -241,7 +201,7 @@ export function AppUpdateSettingsPanel() {
                 {!isVerifying && <span>{formatUpdateSpeed(progress.bytesPerSecond)}</span>}
               </div>
               <div className="app-update-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress.percent)}>
-                <div className="app-update-progress-fill" style={{ width: `${Math.max(2, Math.min(100, progress.percent))}%` }} />
+                <div className="app-update-progress-fill" style={{ transform: `scaleX(${Math.max(0.02, Math.min(1, progress.percent / 100))})` }} />
               </div>
             </div>
           )}
@@ -337,71 +297,43 @@ export function AppUpdateSettingsPanel() {
               </>
             )}
           </div>
-        </section>
+        </div>
+        </SettingsGroup>
       )}
 
-      <section className="settings-card">
-        <div className="settings-row">
-          <div>
-            <h3>更新渠道</h3>
-            <p>
-              稳定版仅接收正式版本，严格隔离测试版；测试版可体验 beta 预览并平滑升级至后续正式版。切换回稳定版时不会自动降级，以保护 V3 数据库格式。
-            </p>
-          </div>
-          <div className="settings-segmented" role="group" aria-label="更新渠道">
-            {([
-              ['stable', '稳定版'],
-              ['beta', '测试版'],
-            ] as const).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                disabled={!canSwitchChannel}
-                aria-pressed={snapshot.settings.channel === value}
-                className={snapshot.settings.channel === value ? 'is-active' : undefined}
-                onClick={() => void handleChannelChange(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="app-update-toggles">
-          <label className="settings-checkbox-row">
-            <input
-              type="checkbox"
-              disabled={actionBusy}
-              checked={snapshot.settings.autoCheck}
-              onChange={(event) => void runAction(async () => {
-                await appUpdateClient.setSettings({ autoCheck: event.target.checked });
-              })}
-            />
-            <span>启动后在后台自动检查更新（不会打断当前操作或强制重启）</span>
-          </label>
-          <label className="settings-checkbox-row">
-            <input
-              type="checkbox"
-              disabled={actionBusy}
-              checked={snapshot.settings.autoDownload}
-              onChange={(event) => void runAction(async () => {
-                await appUpdateClient.setSettings({ autoDownload: event.target.checked });
-              })}
-            />
-            <span>后台发现新版本后自动下载并通过 SHA-512 校验（下载完成后仍需你确认重启安装）</span>
-          </label>
-        </div>
-      </section>
-
-      <section className="settings-card">
-        <div className="settings-card-title">
-          <h3>安全校验与 V3 数据保护</h3>
-          <p>
-            仅接受来自官方 GitHub Releases 的更新包，下载完成和重启前均执行 SHA-512 与文件格式校验（签名版本同时核验发布者签名）。
-            每次重启安装前会自动创建完整的 V3 工作区备份（数据库、记忆、Shared Space 与附件）；若更新或数据库升级失败，原版本仍可启动，也可在启动恢复页或「全局搜索 › 存储」中一键恢复。
-          </p>
-        </div>
-      </section>
-    </div>
+      <SettingsGroup
+        title="更新方式"
+        footer="只接受官方 GitHub Releases 的安装包，下载后和重启前都会校验 SHA-512。每次安装前自动备份整个工作区；如果更新失败，原版本仍可启动，也可以在启动恢复页或「全局搜索 › 存储」中恢复备份。"
+      >
+        <SettingsRow
+          settingId="update-channel"
+          title="更新渠道"
+          description="稳定版只接收正式版本；测试版可以提前体验，之后会平滑升级到正式版。切回稳定版不会自动降级。"
+        >
+          <Segmented
+            aria-label="更新渠道"
+            value={snapshot.settings.channel}
+            options={CHANNELS.map((option) => ({ ...option, disabled: !canSwitchChannel }))}
+            onValueChange={(channel) => void handleChannelChange(channel)}
+          />
+        </SettingsRow>
+        <SettingsSwitchRow
+          settingId="auto-check"
+          title="自动检查更新"
+          description="启动后在后台检查，不会打断操作，也不会强制重启。"
+          checked={snapshot.settings.autoCheck}
+          disabled={actionBusy}
+          onCheckedChange={(autoCheck) => void runAction(async () => { await appUpdateClient.setSettings({ autoCheck }); })}
+        />
+        <SettingsSwitchRow
+          settingId="auto-download"
+          title="自动下载更新"
+          description="在后台下载并校验，安装仍需你确认重启。"
+          checked={snapshot.settings.autoDownload}
+          disabled={actionBusy}
+          onCheckedChange={(autoDownload) => void runAction(async () => { await appUpdateClient.setSettings({ autoDownload }); })}
+        />
+      </SettingsGroup>
+    </SettingsPage>
   );
 }

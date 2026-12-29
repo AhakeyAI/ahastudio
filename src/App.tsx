@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes } from 'react';
 import { Mic, MicOff, RotateCw, Search, Settings, Volume2, VolumeX } from 'lucide-react';
 import { LocalTerminalWorkspace, type QuickStartControl } from './components/LocalTerminalWorkspace';
-import type { CliAgentFocus } from './components/CliAgentSettingsPanel';
+import type { QuickStartSettingsFocus } from './components/onboarding/QuickStartView';
+import type { SettingsTarget } from './components/settings/SettingsContent';
 import { onboardingClient } from './lib/onboarding-client';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { OrchestrationPersistenceBanner } from './components/OrchestrationPersistenceBanner';
@@ -49,7 +50,7 @@ export function App() {
   const [micMuted, setMicMuted] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
-  const [cliFocus, setCliFocus] = useState<CliAgentFocus | null>(null);
+  const [settingsFocus, setSettingsFocus] = useState<SettingsTarget | null>(null);
   const onboarding = useSyncExternalStore(onboardingClient.subscribe, onboardingClient.getSnapshot);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
   const setupPending = onboarding.snapshot.status === 'pending';
@@ -182,12 +183,12 @@ export function App() {
   const openSettings = useCallback((section?: SettingsSection) => setSettingsSection((current) => section ?? current ?? 'appearance'), []);
   const closeSettings = useCallback(() => {
     setSettingsSection(null);
-    setCliFocus(null);
+    setSettingsFocus(null);
   }, []);
 
   const openQuickStart = useCallback(() => {
     setSettingsSection(null);
-    setCliFocus(null);
+    setSettingsFocus(null);
     setQuickStartOpen(true);
   }, []);
   const closeQuickStart = useCallback((reason: 'skip' | 'dismiss') => {
@@ -202,9 +203,9 @@ export function App() {
     if (onboardingClient.getSnapshot().snapshot.status === 'pending') void onboardingClient.report(outcome);
     else void onboardingClient.report('dismissed');
   }, []);
-  const openSettingsFromQuickStart = useCallback((focus: { tab: 'tools' | 'collaboration'; toolId?: string }) => {
-    setCliFocus({ ...focus, nonce: Date.now() });
-    setSettingsSection('cli-agents');
+  const openSettingsFromQuickStart = useCallback((focus: QuickStartSettingsFocus) => {
+    setSettingsFocus({ ...focus, nonce: Date.now() });
+    setSettingsSection(focus.section);
   }, []);
   const quickStart = useMemo<QuickStartControl>(() => ({
     open: quickStartOpen,
@@ -379,7 +380,7 @@ export function App() {
                 onSectionChange={setSettingsSection}
                 onClose={closeSettings}
                 voiceLock={embeddedVoiceLock}
-                cliFocus={cliFocus}
+                focus={settingsFocus}
                 onOpenQuickStart={openQuickStart}
                 {...(quickStartOpen ? { backLabel: '返回快速开始' } : {})}
               />

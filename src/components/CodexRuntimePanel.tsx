@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { agentSessionClient } from '../lib/agent-session-client';
 import { subscribeDocumentReturn } from '../lib/document-activity';
-import { SelectBox } from './ui';
+import { Badge, Button, SelectBox } from './ui';
 import type { CodexRuntimeReport, RuntimeState } from '../../electron/orchestration/codex-runtime-types';
 import type { AgentSessionInfo } from '../types';
 
@@ -95,7 +95,7 @@ export function CodexRuntimePanel({
       <summary className="settings-runtime-summary">
         <span>Codex 工具与启动检查</span>
         {!sessionId && codexSessions.length > 0 && (
-          <span className="settings-runtime-badge">{codexSessions.length} 个活跃会话</span>
+          <Badge tone="accent">{codexSessions.length} 个活跃会话</Badge>
         )}
       </summary>
       <div className="settings-runtime-body">
@@ -104,10 +104,9 @@ export function CodexRuntimePanel({
         </p>
 
         {!sessionId && codexSessions.length > 0 && (
-          <label className="settings-field settings-runtime-target">
+          <label className="settings-runtime-target">
             <span>检查与重载目标</span>
             <SelectBox
-              className="settings-select"
               value={selectedSessionId}
               disabled={busy}
               onChange={(e) => {
@@ -135,19 +134,19 @@ export function CodexRuntimePanel({
         )}
 
         <div className="settings-runtime-actions">
-          <button type="button" className="settings-button" disabled={busy} onClick={() => void inspect(false)}>检查配置</button>
-          <button type="button" className="settings-button" disabled={busy} onClick={() => void inspect(true)}>验证 Computer Use（只读）</button>
-          <button type="button" className="settings-button" disabled={busy} onClick={() => void api.revealRuntimeConfig?.()}>打开用户配置位置</button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void inspect(false)}>检查配置</Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void inspect(true)}>验证 Computer Use（只读）</Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void api.revealRuntimeConfig?.()}>打开用户配置位置</Button>
           {activeSessionId && (
-            <button
-              type="button"
-              className="settings-button"
+            <Button
+              variant="outline"
+              size="sm"
               disabled={busy || sessionRunning}
               title={sessionRunning ? '请等待当前会话回合结束后再重载工具' : undefined}
               onClick={() => void reload()}
             >
               本轮结束后重载工具
-            </button>
+            </Button>
           )}
         </div>
 

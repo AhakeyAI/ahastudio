@@ -15,7 +15,10 @@ export interface VoiceLockEnrollState {
 }
 
 export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
-export type SettingsSection = 'appearance' | 'terminal' | 'voice-input' | 'cli-agents' | 'updates';
+export type SettingsSection =
+  | 'appearance' | 'terminal' | 'voice-input'
+  | 'cli-agents' | 'agent-defaults' | 'collaboration' | 'memory' | 'environment' | 'hooks'
+  | 'updates' | 'about';
 
 export type AppUpdateChannel = 'stable' | 'beta';
 

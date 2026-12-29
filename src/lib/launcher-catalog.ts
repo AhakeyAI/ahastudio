@@ -356,7 +356,7 @@ export interface LauncherPrefs {
   defaultOrchestratorCli: string | null;
   defaultSessionCli: string | null;
   defaultSessionSurface: SessionSurface;
-  /** CLIs hidden from launch menus (still visible in Settings > CLI 与 Agent). */
+  /** CLIs hidden from launch menus (still visible in Settings > 本机 CLI). */
   disabledClis: string[];
   /** Per-CLI default surface overriding `defaultSessionSurface`. */
   defaultSurfaces: Record<string, SessionSurface>;

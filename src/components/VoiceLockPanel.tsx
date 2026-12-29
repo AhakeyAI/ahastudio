@@ -5,8 +5,9 @@
 //   idle (enrolled) → toggle on/off, re-record, clear
 //   recording → cancel → idle (previous enrollment preserved)
 
-import { Mic, Lock } from 'lucide-react';
 import { useSharedNow } from '../hooks/useSharedNow';
+import { SettingsGroup, SettingsRow, SettingsSwitchRow } from './settings/SettingsLayout';
+import { Badge, Button } from './ui';
 
 interface EnrollmentProgress {
   targetSeconds: number;
@@ -39,12 +40,12 @@ interface VoiceLockPanelProps {
 function formatRelative(ts: number): string {
   const diff = Date.now() - ts;
   const mins = Math.floor(diff / 60_000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return `${mins} min ago`;
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return `${mins} 分钟前`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} hr ago`;
+  if (hrs < 24) return `${hrs} 小时前`;
   const days = Math.floor(hrs / 24);
-  return `${days} day${days === 1 ? '' : 's'} ago`;
+  return `${days} 天前`;
 }
 
 export function VoiceLockPanel({
@@ -60,105 +61,58 @@ export function VoiceLockPanel({
   onClearEnrollment,
 }: VoiceLockPanelProps) {
   const enrolled = enrolledAt != null && modelMatches;
-  // Shared visibility-gated 30s clock keeps the "X min ago" label fresh while visible.
+  // Shared visibility-gated 30s clock keeps the relative time fresh while visible.
   useSharedNow(30_000, enrolled);
 
   if (enrollment) {
     const pct = Math.min(100, (enrollment.capturedSeconds / enrollment.targetSeconds) * 100);
     const waiting = enrollment.segments === 0 && enrollment.capturedSeconds === 0;
     return (
-      <div className="drawer-settings drawer-settings-armed">
-        <div className="drawer-settings-row">
-          <div className="drawer-settings-label">
-            <div className="drawer-settings-title voice-lock-title">
-              <Mic size={14} aria-hidden="true" />
-              <span>{waiting ? '等待麦克风启动…' : '正在录入声纹…'}</span>
-            </div>
-            <div className="drawer-settings-hint">
-              {waiting
-                ? '对着麦克风说话即可开始 · 共需 8 秒清晰语音'
-                : `已采集 ${enrollment.capturedSeconds.toFixed(1)}s / ${enrollment.targetSeconds}s · ${enrollment.segments} 段`}
-            </div>
-          </div>
-          <button
-            type="button"
-            className="voice-lock-cancel"
-            onClick={onCancelEnroll}
-            title="停止录入(已采集的样本会丢弃)"
-          >
-            停止
-          </button>
+      <SettingsGroup title="声纹锁" settingId="voice-lock">
+        <SettingsRow
+          title={waiting ? '等待麦克风启动…' : '正在录入声纹…'}
+          description={waiting
+            ? `对着麦克风说话即可开始，共需 ${enrollment.targetSeconds} 秒清晰语音。`
+            : `已采集 ${enrollment.capturedSeconds.toFixed(1)} / ${enrollment.targetSeconds} 秒，共 ${enrollment.segments} 段。停止后已采集的样本会丢弃。`}
+        >
+          <Button variant="outline" size="sm" onClick={onCancelEnroll}>停止</Button>
+        </SettingsRow>
+        <div
+          className="settings-progress"
+          role="progressbar"
+          aria-label="声纹录入进度"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(pct)}
+        >
+          <i style={{ transform: `scaleX(${pct / 100})` }} />
         </div>
-        <div className="voice-lock-progress-track">
-          <div className="voice-lock-progress-bar" style={{ width: `${pct}%` }} />
-        </div>
-      </div>
+      </SettingsGroup>
     );
   }
 
+  const hint = !enrolled
+    ? enrolledAt != null ? '识别模型已更换，需要重新录入声纹。' : '先录入声纹，才能开启。'
+    : `${enabled ? '只转写你的声音，其他人的声音会被忽略。' : '开启后只转写你的声音。'}声纹录入于${formatRelative(enrolledAt!)}。`;
   return (
-    <div className={`drawer-settings ${enabled ? 'drawer-settings-armed' : ''}`}>
-      <div className="drawer-settings-row">
-        <div className="drawer-settings-label">
-          <div className="drawer-settings-title voice-lock-title">
-            {enabled && <Lock size={14} aria-hidden="true" />}
-            <span>声纹锁定 · Voice lock</span>
-            {recentlyRejected && (
-              <span className="voice-lock-toast voice-lock-toast-warn">· ignored other voice</span>
-            )}
-            {enrollmentToast === 'saved' && (
-              <span className="voice-lock-toast voice-lock-toast-info">· 声纹已保存</span>
-            )}
-            {enrollmentToast === 'tooShort' && (
-              <span className="voice-lock-toast voice-lock-toast-warn">· 录音不足 2 秒,未保存</span>
-            )}
-            {enrollmentToast === 'cancelled' && (
-              <span className="voice-lock-toast voice-lock-toast-muted">· 已取消</span>
-            )}
-          </div>
-          <div className="drawer-settings-hint">
-            {!enrolled
-              ? '录入一段你的声音，让语音输入只识别你的声音。'
-              : enabled
-                ? `已录入 ${formatRelative(enrolledAt!)} · 仅转写你的声音。`
-                : `已录入 ${formatRelative(enrolledAt!)} · 开启后过滤其他声音。`}
-            {enrolledAt != null && !modelMatches && (
-              <span className="voice-lock-toast voice-lock-toast-error"> · model changed, re-enrollment required</span>
-            )}
-          </div>
-        </div>
-        <button
-          className={`drawer-toggle ${enabled ? 'drawer-toggle-on' : ''}`}
-          role="switch"
-          aria-checked={enabled}
-          onClick={onToggleEnabled}
-          disabled={!enrolled}
-          title={!enrolled ? '请先录入声纹' : enabled ? '关闭声纹锁' : '开启声纹锁'}
-          style={!enrolled ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-        >
-          <span className="drawer-toggle-knob" />
-        </button>
-      </div>
-      <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-        <button
-          className="drawer-toggle"
-          onClick={onStartEnroll}
-          style={{ width: 'auto', padding: '4px 10px', fontSize: 12 }}
-          title="重新录入声纹"
-        >
-          <span style={{ padding: '0 4px' }}>{enrolled ? '重新录入' : '录入声纹（8 秒）'}</span>
-        </button>
-        {enrolled && (
-          <button
-            className="drawer-toggle"
-            onClick={onClearEnrollment}
-            style={{ width: 'auto', padding: '4px 10px', fontSize: 12 }}
-            title="清除已保存的声纹"
-          >
-            <span style={{ padding: '0 4px' }}>清除</span>
-          </button>
-        )}
-      </div>
-    </div>
+    <SettingsGroup title="声纹锁" settingId="voice-lock">
+      <SettingsSwitchRow
+        title="只识别我的声音"
+        description={hint}
+        checked={enabled}
+        disabled={!enrolled}
+        onCheckedChange={onToggleEnabled}
+      />
+      <SettingsRow
+        title="声纹"
+        description={enrollmentToast === 'tooShort' ? '录音不足 2 秒，没有保存。' : '约需 8 秒清晰语音。'}
+      >
+        {recentlyRejected && <Badge tone="warning">刚忽略了其他人的声音</Badge>}
+        {enrollmentToast === 'saved' && <Badge tone="success">已保存</Badge>}
+        {enrollmentToast === 'cancelled' && <Badge>已取消</Badge>}
+        {enrolled && <Button variant="ghost" size="sm" onClick={onClearEnrollment}>清除</Button>}
+        <Button variant="outline" size="sm" onClick={onStartEnroll}>{enrolled ? '重新录入' : '录入声纹'}</Button>
+      </SettingsRow>
+    </SettingsGroup>
   );
 }

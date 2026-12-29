@@ -42,9 +42,10 @@ import {
   DropdownMenuTrigger,
   SpinnerFrame,
 } from '../ui';
+import type { SettingsTarget } from '../settings/SettingsContent';
 import './quick-start.css';
 
-export type QuickStartSettingsFocus = { tab: 'tools' | 'collaboration'; toolId?: string };
+export type QuickStartSettingsFocus = Pick<SettingsTarget, 'section' | 'settingId' | 'toolId'>;
 
 export interface QuickStartViewProps {
   /** The first-run guide (its outcome is recorded); otherwise the quick start reopened later. */
@@ -218,7 +219,7 @@ function AgentDetail({
           </button>
         )}
         {isDefault && <span className="qs-muted">新对话默认使用 {agent.label}</span>}
-        <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'tools', toolId: agent.id })}>
+        <button type="button" className="qs-link" onClick={() => onOpenSettings({ section: 'cli-agents', toolId: agent.id })}>
           在设置中查看 {agent.label}
         </button>
       </div>
@@ -441,7 +442,7 @@ export function QuickStartView({
                     </button>
                   )}
                   {(note.id === 'shell' || note.id === 'mcp') && (
-                    <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'tools' })}>查看</button>
+                    <button type="button" className="qs-link" onClick={() => onOpenSettings({ section: 'environment' })}>查看</button>
                   )}
                 </li>
               ))}
@@ -564,7 +565,7 @@ export function QuickStartView({
               <p>
                 当前权限：<strong>{permission.label}</strong>
                 {selected.surface === 'terminal' && <span className="qs-muted">（终端）</span>}
-                <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'tools' })}>查看权限</button>
+                <button type="button" className="qs-link" onClick={() => onOpenSettings({ section: 'agent-defaults', settingId: 'default-permission' })}>查看权限</button>
               </p>
             )}
             {cost && <p className="qs-muted">{cost}</p>}
@@ -614,7 +615,7 @@ export function QuickStartView({
         </section>
 
         <footer className="qs-foot">
-          <button type="button" className="qs-link" onClick={() => onOpenSettings({ tab: 'tools' })}>
+          <button type="button" className="qs-link" onClick={() => onOpenSettings({ section: 'cli-agents' })}>
             <Settings size={13} aria-hidden /> 在设置中管理本机工具
           </button>
           {firstRun && (

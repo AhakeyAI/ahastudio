@@ -279,7 +279,7 @@ export function QuickJumpPalette({
                     <Command.Item
                       key={section.id}
                       value={`settings:${section.id}`}
-                      keywords={['设置', 'settings', section.label]}
+                      keywords={['设置', 'settings', section.label, ...section.keywords]}
                       onSelect={run(() => onOpenSettings(section.id))}
                       className="qjp-item"
                     >

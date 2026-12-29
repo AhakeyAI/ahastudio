@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync, readdirSync } from 'node:fs';
 import { ipcMain } from 'electron';
+import ts from 'typescript';
 import * as desktopIpc from '../dist-electron/ipc/desktop.js';
 import * as settingsIpc from '../dist-electron/ipc/settings.js';
 import * as settingsWindow from '../dist-electron/ipc/settings-window.js';
 import * as localCli from '../dist-electron/local-cli.js';
 import { agentScheduling } from '../dist-electron/orchestration/orchestration-settings.js';
+
+const sectionsSource = readFileSync(new URL('../src/lib/settings-sections.ts', import.meta.url), 'utf8');
+const sections = await import(`data:text/javascript;base64,${Buffer.from(ts.transpileModule(sectionsSource, {
+  compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 },
+}).outputText).toString('base64')}`);
 
 test('agent permission IPC denies every sender when no trust callback is configured', async () => {
   const handlers = new Map();
@@ -35,11 +42,31 @@ test('UI preference validation keeps handheld mode out of voice preferences', ()
 
 test('settings deep links accept only real sections', () => {
   assert.equal(typeof settingsWindow.normalizeSettingsSection, 'function');
-  for (const section of ['appearance', 'terminal', 'voice-input', 'cli-agents', 'updates']) {
+  assert.equal(sections.SETTINGS_SECTIONS.length, 11);
+  for (const { id: section } of sections.SETTINGS_SECTIONS) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), section);
   }
   for (const section of ['backends-unconfigured', 'voice', '', null, 42]) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), null);
+  }
+});
+
+test('settings search ranks the setting itself first and covers other names for it', () => {
+  const first = (query) => sections.searchSettings(query)[0];
+  assert.equal(first('字号').settingId, 'terminal-font-size');
+  assert.equal(first('更新渠道').settingId, 'update-channel');
+  assert.equal(first('权限').section, 'agent-defaults');
+  assert.equal(first('CODEX').section, 'cli-agents');
+  assert.deepEqual(sections.searchSettings('   '), []);
+  assert.deepEqual(sections.searchSettings('不存在的设置'), []);
+});
+
+test('every searchable setting exists on a settings page', () => {
+  const dir = new URL('../src/components/', import.meta.url);
+  const source = readdirSync(dir).filter((name) => name.endsWith('.tsx'))
+    .map((name) => readFileSync(new URL(name, dir), 'utf8')).join('\n');
+  for (const { settingId } of sections.SETTINGS_SEARCH_ENTRIES) {
+    if (settingId) assert.match(source, new RegExp(`(?:settingId|data-setting-id)="${settingId}"`), settingId);
   }
 });
 

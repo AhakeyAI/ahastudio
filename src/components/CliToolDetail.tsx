@@ -7,11 +7,12 @@ import type {
   CodexAccountSummary,
   LocalCliMeta,
   LocalToolChecks,
+  SettingsSection,
 } from '../types';
 import { isPermissionAgentId } from '../lib/agent-permissions';
 import { parseCliEnvDraft, stringifyCliEnvDraft } from '../lib/cli-env';
 import { cliEnvClient } from '../lib/cli-env-client';
-import { launcherPrefs } from '../lib/launcher-catalog';
+import { launcherPrefs, type SessionSurface } from '../lib/launcher-catalog';
 import { localToolsStore } from '../lib/local-tools-store';
 import {
   CODEX_ACCOUNT_LABELS,
@@ -29,6 +30,19 @@ import { summarizeUsage } from '../lib/usage-limits';
 import { AgentPermissionRow, type AgentPermissionsModel } from './AgentPermissionsSettingsSection';
 import { CodexRuntimePanel } from './CodexRuntimePanel';
 import type { DefaultAgents } from './LocalToolsPage';
+import { Button, Segmented } from './ui';
+import './local-tools.css';
+
+export interface CliLaunchView {
+  /** The command line a new terminal would run; empty while the CLI is not found. */
+  preview: string;
+  /** Null when the CLI has only one way to open a conversation. */
+  surface: SessionSurface | null;
+  enabled: boolean;
+  onSurfaceChange: (next: SessionSurface) => void;
+}
+
+const SURFACE_OPTIONS = [{ value: 'desktop', label: '桌面' }, { value: 'terminal', label: '终端' }] as const;
 
 const PLATFORM_LABELS = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' } as const;
 const USAGE_STATE_TEXT: Record<UsageMode['state'], string> = { ok: '可用', blocked: '暂不可用', unsupported: '不支持' };
@@ -120,30 +134,30 @@ function CliEnvEditor({
       <div className="cli-mgr-env-editor-head">
         <label htmlFor={`cli-env-${cliId}`}>默认环境变量</label>
         <div className="cli-mgr-env-editor-actions">
-          {savedHint && <span className="settings-save-success">已保存</span>}
+          {savedHint && <span className="cli-mgr-saved">已保存</span>}
           {savedText && (
             <button
               type="button"
-              className="settings-link-button"
+              className="settings-inline-link"
               disabled={saving}
               onClick={() => void commit('')}
             >
               清空
             </button>
           )}
-          <button
-            type="button"
-            className="settings-button"
+          <Button
+            variant="outline"
+            size="sm"
             disabled={saving || (!dirty && draft === savedText)}
             onClick={() => void commit(draft)}
           >
             {saving ? '保存中…' : '保存'}
-          </button>
+          </Button>
         </div>
       </div>
       <textarea
         id={`cli-env-${cliId}`}
-        className="settings-input cli-mgr-env-textarea"
+        className="aha-ui-input cli-mgr-env-textarea"
         rows={Math.min(6, Math.max(2, draft.split('\n').length))}
         value={draft}
         disabled={saving}
@@ -197,9 +211,9 @@ function CodexAccountSection() {
     <div className="cli-mgr-section" data-section="codex-account">
       <div className="cli-mgr-section-head">
         <h5>账号与额度</h5>
-        <button type="button" className="settings-button" disabled={loading} onClick={() => void read()}>
+        <Button variant="outline" size="sm" disabled={loading} onClick={() => void read()}>
           {loading ? '正在读取…' : summary ? '重新读取' : '读取账号与额度'}
-        </button>
+        </Button>
       </div>
       <p className="cli-mgr-note">只在你点击时通过 Codex 读取，不发送对话、不消耗模型额度，结果不会保存。</p>
       {error && <p className="cli-mgr-problem">{error}</p>}
@@ -257,15 +271,15 @@ export function GuideSection({
             <li key={`${kind}-${index}`}>
               <span className="cli-mgr-command-label">{command.label}</span>
               <code>{command.command}</code>
-              <button
-                type="button"
-                className="settings-button"
+              <Button
+                variant="outline"
+                size="sm"
                 aria-label={`复制命令：${command.command}`}
                 onClick={() => copy(`${kind}-${index}`, () => localToolsStore.copy({ id, what: kind, index }))}
               >
                 <Copy size={13} aria-hidden />
                 {copied === `${kind}-${index}` ? '已复制' : '复制'}
-              </button>
+              </Button>
             </li>
           ))}
         </ul>
@@ -273,17 +287,17 @@ export function GuideSection({
         <p className="cli-mgr-note">这个平台没有可直接复制的命令，请按官方说明操作。</p>
       )}
       <div className="cli-mgr-actions">
-        <button type="button" className="settings-button" onClick={() => void localToolsStore.openGuide(id, kind === 'install' ? 'install' : meta.updateUrl ? 'update' : 'docs')}>
+        <Button variant="outline" size="sm" onClick={() => void localToolsStore.openGuide(id, kind === 'install' ? 'install' : meta.updateUrl ? 'update' : 'docs')}>
           打开官方说明
-        </button>
+        </Button>
         {commands.length > 0 && (
-          <button type="button" className="settings-button" onClick={() => void localToolsStore.openTerminal('shell', 'open')}>
+          <Button variant="outline" size="sm" onClick={() => void localToolsStore.openTerminal('shell', 'open')}>
             打开终端
-          </button>
+          </Button>
         )}
-        <button type="button" className="settings-button" onClick={() => void localToolsStore.recheck(id)}>
+        <Button variant="outline" size="sm" onClick={() => void localToolsStore.recheck(id)}>
           {kind === 'install' ? '安装后重新检测' : '更新后重新检测'}
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -303,6 +317,8 @@ export function CliToolDetail({
   cliEnv,
   now,
   refreshToken,
+  launch,
+  onOpenSection,
   onTerminal,
 }: {
   row: CliRowModel;
@@ -318,6 +334,8 @@ export function CliToolDetail({
   cliEnv: CliEnvSettings | null;
   now: number;
   refreshToken: number;
+  launch: CliLaunchView;
+  onOpenSection?: (section: SettingsSection) => void;
   onTerminal: (action: CliTerminalAction) => void;
 }) {
   const { tool, install, version, auth, usage } = row;
@@ -344,7 +362,7 @@ export function CliToolDetail({
             <span className="cli-mgr-path-line">
               <span className="cli-mgr-path" title={shownPath}>{shownPath}</span>
               {actions.has('copy-path') && (
-                <button type="button" className="settings-link-button" onClick={() => copy('path', () => localToolsStore.copy({ id: tool.id, what: 'path' }))}>
+                <button type="button" className="settings-inline-link" onClick={() => copy('path', () => localToolsStore.copy({ id: tool.id, what: 'path' }))}>
                   {copied === 'path' ? '已复制' : '复制路径'}
                 </button>
               )}
@@ -358,7 +376,7 @@ export function CliToolDetail({
             {tool.path && window.vibeMeet?.localTools?.checkUpdates && (
               <button
                 type="button"
-                className="settings-link-button"
+                className="settings-inline-link"
                 disabled={upd.status === 'checking'}
                 onClick={() => void localToolsStore.checkUpdates([tool.id], true)}
               >
@@ -399,47 +417,29 @@ export function CliToolDetail({
                 ? '安装 Node.js 后点「重新检测」；也可以在「运行环境」中选择 Node.js 程序。'
                 : '可以选择其他程序，或按官方说明重新安装。'}
           </p>
-        </div>
-      )}
-
-      {(hasPermConfig || hasEnvConfig) && (
-        <div className="cli-mgr-section" data-section="launch-config">
-          <h5>启动配置</h5>
-          {hasPermConfig && isPermissionAgentId(tool.id) && (
-            <AgentPermissionRow agent={tool.id} model={permissions} platform={platform ?? undefined} />
-          )}
-          {hasEnvConfig && (
-            <CliEnvEditor cliId={tool.id} label={tool.label} cliEnv={cliEnv} />
+          {tool.problem === 'node-missing' && onOpenSection && (
+            <div className="cli-mgr-actions">
+              <Button variant="outline" size="sm" onClick={() => onOpenSection('environment')}>打开运行环境</Button>
+            </div>
           )}
         </div>
       )}
 
-      {tool.path && (
-        <div className="cli-mgr-section" data-section="usage">
-          <h5>使用方式</h5>
-          <ul className="cli-mgr-usage-reasons">
-            {usage.map((mode) => (
-              <li key={mode.id} data-state={mode.state}>
-                <strong>{mode.label}</strong>：{USAGE_STATE_TEXT[mode.state]}{mode.reason ? ` · ${mode.reason}` : ''}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      {meta && actions.has('install-guide') && <GuideSection row={row} meta={meta} platform={platform} kind="install" />}
 
       {tool.path && (
         <div className="cli-mgr-section" data-section="auth">
           <div className="cli-mgr-section-head">
             <h5>登录与账号</h5>
             {actions.has('check-auth') && (
-              <button
-                type="button"
-                className="settings-button"
+              <Button
+                variant="outline"
+                size="sm"
                 disabled={auth.state === 'checking'}
                 onClick={() => void localToolsStore.recheck(tool.id, ['auth'])}
               >
                 {auth.state === 'checking' ? '正在检查…' : '检查登录状态'}
-              </button>
+              </Button>
             )}
           </div>
           {auth.detail && <p className="cli-mgr-note">{auth.detail}</p>}
@@ -456,26 +456,99 @@ export function CliToolDetail({
           {manualTerminal && (
             <div className="cli-mgr-actions">
               <span className="cli-mgr-note" role="status">无法自动检测终端关闭。完成「{TERMINAL_ACTION_LABELS[manualTerminal]}」后请返回此处。</span>
-              <button type="button" className="settings-button" onClick={() => void localToolsStore.recheck(tool.id, checks?.auth?.supported ? ['auth'] : undefined)}>
+              <Button variant="outline" size="sm" onClick={() => void localToolsStore.recheck(tool.id, checks?.auth?.supported ? ['auth'] : undefined)}>
                 {checks?.auth?.supported && !checks.auth.auto ? '我已完成，联网检查' : '我已完成，重新检测'}
-              </button>
+              </Button>
             </div>
           )}
           {(terminalButtons.length > 0 || (meta?.loginHint && actions.has('open-terminal'))) && (
             <div className="cli-mgr-actions">
               {terminalButtons.map((action) => (
-                <button key={action} type="button" className="settings-button" onClick={() => onTerminal(action)}>
+                <Button key={action} variant="outline" size="sm" onClick={() => onTerminal(action)}>
                   {TERMINAL_ACTION_LABELS[action]}
-                </button>
+                </Button>
               ))}
               {meta?.loginHint && actions.has('open-terminal') && !terminalButtons.includes('login') && (
-                <button type="button" className="settings-button" onClick={() => onTerminal('open')}>在终端中登录</button>
+                <Button variant="outline" size="sm" onClick={() => onTerminal('open')}>在终端中登录</Button>
               )}
             </div>
           )}
           {terminalButtons.length > 0 && (
             <p className="cli-mgr-note">登录、切换和退出都在独立终端中由你完成；AhaStudio 不读取、不保存任何凭据或命令输出。</p>
           )}
+        </div>
+      )}
+
+      {(hasPermConfig || hasEnvConfig || launch.surface || launch.preview) && (
+        <div className="cli-mgr-section" data-section="launch-config">
+          <h5>启动配置</h5>
+          {launch.preview && <code className="cli-mgr-cmd-preview" title="新开终端时运行的命令">{launch.preview}</code>}
+          {launch.surface && (
+            <div className="cli-mgr-line">
+              <span>新对话默认在</span>
+              <Segmented
+                size="sm"
+                aria-label={`${tool.label} 默认打开方式`}
+                value={launch.surface}
+                options={SURFACE_OPTIONS.map((option) => ({ ...option, disabled: !launch.enabled }))}
+                onValueChange={launch.onSurfaceChange}
+              />
+              <span>打开</span>
+            </div>
+          )}
+          {hasPermConfig && isPermissionAgentId(tool.id) && (
+            <AgentPermissionRow agent={tool.id} model={permissions} platform={platform ?? undefined} />
+          )}
+          {hasEnvConfig && (
+            <CliEnvEditor cliId={tool.id} label={tool.label} cliEnv={cliEnv} />
+          )}
+        </div>
+      )}
+
+      {((tool.path && (sessionDefault.ok || orchestratorPossible)) || isSessionDefault || isOrchestratorDefault) && (
+        <div className="cli-mgr-section" data-section="defaults">
+          <h5>默认 Agent</h5>
+          <div className="cli-mgr-default-rows">
+            <div className="cli-mgr-default-row">
+              <span>单聊：{defaultText(isSessionDefault, defaults.statuses.session, tool.id)}</span>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isSessionDefault || !sessionDefault.ok}
+                onClick={() => launcherPrefs.update({ defaultSessionCli: tool.id })}
+              >
+                设为默认单聊 Agent
+              </Button>
+              {!sessionDefault.ok && <span className="cli-mgr-muted">{sessionDefault.reason}</span>}
+            </div>
+            {orchestratorPossible && (
+              <div className="cli-mgr-default-row">
+                <span>编排：{defaultText(isOrchestratorDefault, defaults.statuses.orchestrator, tool.id)}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={isOrchestratorDefault || !orchestratorDefault.ok}
+                  onClick={() => launcherPrefs.update({ defaultOrchestratorCli: tool.id })}
+                >
+                  设为默认编排 Agent
+                </Button>
+                {!orchestratorDefault.ok && <span className="cli-mgr-muted">{orchestratorDefault.reason}</span>}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tool.path && (
+        <div className="cli-mgr-section" data-section="usage">
+          <h5>使用方式</h5>
+          <ul className="cli-mgr-usage-reasons">
+            {usage.map((mode) => (
+              <li key={mode.id} data-state={mode.state}>
+                <strong>{mode.label}</strong>：{USAGE_STATE_TEXT[mode.state]}{mode.reason ? ` · ${mode.reason}` : ''}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -488,41 +561,6 @@ export function CliToolDetail({
         </div>
       )}
 
-      {(sessionDefault.ok || orchestratorPossible || isSessionDefault || isOrchestratorDefault) && (
-        <div className="cli-mgr-section" data-section="defaults">
-          <h5>默认 Agent</h5>
-          <div className="cli-mgr-default-rows">
-            <div className="cli-mgr-default-row">
-              <span>单聊：{defaultText(isSessionDefault, defaults.statuses.session, tool.id)}</span>
-              <button
-                type="button"
-                className="settings-button"
-                disabled={isSessionDefault || !sessionDefault.ok}
-                onClick={() => launcherPrefs.update({ defaultSessionCli: tool.id })}
-              >
-                设为默认单聊 Agent
-              </button>
-              {!sessionDefault.ok && <span className="cli-mgr-muted">{sessionDefault.reason}</span>}
-            </div>
-            {orchestratorPossible && (
-              <div className="cli-mgr-default-row">
-                <span>编排：{defaultText(isOrchestratorDefault, defaults.statuses.orchestrator, tool.id)}</span>
-                <button
-                  type="button"
-                  className="settings-button"
-                  disabled={isOrchestratorDefault || !orchestratorDefault.ok}
-                  onClick={() => launcherPrefs.update({ defaultOrchestratorCli: tool.id })}
-                >
-                  设为默认编排 Agent
-                </button>
-                {!orchestratorDefault.ok && <span className="cli-mgr-muted">{orchestratorDefault.reason}</span>}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {meta && actions.has('install-guide') && <GuideSection row={row} meta={meta} platform={platform} kind="install" />}
       {meta && actions.has('update-guide') && <GuideSection row={row} meta={meta} platform={platform} kind="update" />}
 
       <details className="cli-mgr-diag">
@@ -550,16 +588,16 @@ export function CliToolDetail({
       </details>
 
       <div className="cli-mgr-actions cli-mgr-footer">
-        <button type="button" className="settings-button" onClick={() => void localToolsStore.recheck(tool.id)}>重新检测</button>
-        <button type="button" className="settings-button" disabled={busy} onClick={() => void localToolsStore.choose(tool.id)}>选择程序</button>
+        <Button variant="outline" size="sm" onClick={() => void localToolsStore.recheck(tool.id)}>重新检测</Button>
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => void localToolsStore.choose(tool.id)}>选择程序</Button>
         {actions.has('reset') && (
-          <button type="button" className="settings-button" disabled={busy} onClick={() => void localToolsStore.reset(tool.id)}>恢复自动查找</button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void localToolsStore.reset(tool.id)}>恢复自动查找</Button>
         )}
         {actions.has('open-terminal') && (
-          <button type="button" className="settings-button" onClick={() => onTerminal('open')}>在终端打开</button>
+          <Button variant="outline" size="sm" onClick={() => onTerminal('open')}>在终端打开</Button>
         )}
         {actions.has('docs') && (
-          <button type="button" className="settings-button" onClick={() => void localToolsStore.openGuide(tool.id, 'docs')}>官方文档</button>
+          <Button variant="outline" size="sm" onClick={() => void localToolsStore.openGuide(tool.id, 'docs')}>官方文档</Button>
         )}
       </div>
     </div>

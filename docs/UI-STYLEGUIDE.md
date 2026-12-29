@@ -118,6 +118,8 @@
 - **快捷键提示**一律用 `ShortcutChip`，自动在 macOS 显示 `⌘`、其他平台显示 `Ctrl+`；文案必须与真实绑定一致，不出现在“取消/关闭”上。
 - 所有浮层：挂到 Portal，`-webkit-app-region: no-drag`，输入法组合态下按 Esc 不关闭浮层，打开时让原生浏览器视图让位。
 
+**设置页**：一律用 `src/components/settings/SettingsLayout.tsx` 的 `SettingsPage` / `SettingsGroup` / `SettingsRow` / `SettingsSwitchRow`。相关的设置放进同一张卡片，行与行之间只用细线；左边是名称和一句说明，右边是控件；适用于整组的说明写在卡片下方。立即生效的设置用开关或分段控件，不加保存按钮；需要一起提交的文本（如密钥）才在卡片底部放保存。
+
 ## 8. 加载与反馈节奏
 
 | 耗时 | 表现 |

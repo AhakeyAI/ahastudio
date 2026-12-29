@@ -27,7 +27,7 @@ export function WorkstreamSettingsTab({ workstreamId, network, locked, onNotify 
           <h3>模型</h3>
           <Button variant="outline" size="sm" disabled={locked || !view} onClick={() => setEditing('coordinator')}>编辑</Button>
         </div>
-        <p>只对当前 Workstream 生效。没有单独设置的角色继承「设置 › CLI 与 Agent › 协作与调度」里的全局默认。</p>
+        <p>只对当前 Workstream 生效。没有单独设置的角色继承「设置 › 模型与权限」里的全局默认。</p>
         {error && <p className="ams-error" role="alert">{error}</p>}
         {view ? <AgentModelRows rows={workstreamModelRows(view)} kindRows={workstreamKindRows(view)} disabled={locked} onEdit={setEditing} /> : !error && <p>正在读取…</p>}
         {editing && view && !locked && (

@@ -3,6 +3,7 @@ import { customKindRole, globalKindRows, globalModelRows, globalSetting, KIND_LI
 import { launcherPrefs } from '../lib/launcher-catalog';
 import type { AgentModelRole, CustomTaskKindId, OrchestrationSettings, OrchestrationSettingsPatch } from '../types';
 import { AgentModelDialog, AgentModelRows } from './AgentModelEditor';
+import { SettingsGroup } from './settings/SettingsLayout';
 import { Button } from './ui';
 
 /** Global model defaults of the three roles, for Workstreams without their own choice. */
@@ -16,15 +17,16 @@ export function AgentModelDefaultsPanel({ settings, onSave }: {
   const kinds = settings.taskKinds ?? [];
   const addKind = () => setEditing(customKindRole(`custom-${crypto.randomUUID().slice(0, 8)}` as CustomTaskKindId));
   return (
-    <section className="settings-card" aria-label="Agent 模型">
-      <div className="ams-section">
-        <div className="ams-section-head">
-          <h3>Agent 模型</h3>
-          <Button variant="outline" size="sm" onClick={() => setEditing('coordinator')}>编辑</Button>
-        </div>
-        <p>协调者、Task agent 和 Swarm 成员默认使用的 CLI、模型和思考等级。每个 Workstream 可以在右侧「设置」标签里单独修改，只影响它自己。</p>
+    <>
+      <SettingsGroup
+        settingId="agent-models"
+        title="Agent 模型"
+        description="协调者、Task agent 和 Swarm 成员默认使用的 CLI、模型和思考等级。"
+        actions={<Button variant="outline" size="sm" onClick={() => setEditing('coordinator')}>编辑</Button>}
+        footer="每个 Workstream 可以在右侧「设置」标签里单独修改，只影响它自己。"
+      >
         <AgentModelRows rows={globalModelRows(models, prefs.defaultOrchestratorCli)} kindRows={globalKindRows(models, kinds)} onEdit={setEditing} onAddKind={addKind} canAddKind={kinds.length < KIND_LIMITS.count} />
-      </div>
+      </SettingsGroup>
       {editing && (
         <AgentModelDialog
           scope="global"
@@ -44,6 +46,6 @@ export function AgentModelDefaultsPanel({ settings, onSave }: {
           onClose={() => setEditing(null)}
         />
       )}
-    </section>
+    </>
   );
 }
