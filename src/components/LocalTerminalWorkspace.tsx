@@ -111,10 +111,10 @@ import {
 } from '../lib/sidebar-layout';
 import type { ProjectMenuModel } from './sidebar/ProjectRowMenu';
 import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
-import { reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
+import { abandonedEmptyTabs, isUnsentTab, reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
-import type { SettingsSection, Workstream } from '../types';
+import type { AgentDriverId, SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
@@ -965,6 +965,21 @@ export function LocalTerminalWorkspace({
 
   const [terminalStart, setTerminalStart] = useState<{ agent: LauncherAgent; path: string } | null>(null);
   const startingConversation = useRef(false);
+  const hasDraft = (sessionId: string) => {
+    const draft = composerDrafts.get(sessionId);
+    return Boolean(draft.text.trim() || draft.attachments.length);
+  };
+  const openConversation = async (provider: AgentDriverId, cwd: string) => {
+    const res = await launchDesktopSession({ provider, cwd });
+    if (!res.ok) return void toast.error(res.error);
+    const { windows: open, activeWindowId } = stageWindowStore.getSnapshot();
+    const shown = [activeWindowId, splitStateRef.current.secondaryId];
+    for (const win of abandonedEmptyTabs(open, agentSessionClient.getOverview(), { shown, hasDraft })) {
+      void window.vibeMeet?.agentSessions?.close({ id: win.workerId! });
+      timelineSnapshotStore.forget(win.workerId!);
+      void stageWindowStore.closeWindow(win.id);
+    }
+  };
   /** 「新建对话」: opens the default agent in this folder right away, or returns to a conversation still empty there. */
   const startConversation = async (cwd: string | undefined) => {
     if (startingConversation.current) return;
@@ -989,15 +1004,14 @@ export function LocalTerminalWorkspace({
         return;
       }
       const empty = reusableEmptyTab(windows, agentSessions, {
-        cwd: path, provider: agent.driverId, hasDraft: (id) => Boolean(composerDrafts.get(id).text.trim()),
+        cwd: path, provider: agent.driverId, hasDraft,
       });
       if (empty?.workerId) {
         composerFocusRequests.request(empty.workerId);
         stage.setActiveWindow(empty.id);
         return;
       }
-      const res = await launchDesktopSession({ provider: agent.driverId, cwd: path });
-      if (!res.ok) toast.error(res.error);
+      await openConversation(agent.driverId, path);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1010,9 +1024,7 @@ export function LocalTerminalWorkspace({
     selectFolder(path, true);
     const surface = resolveSessionSurface(agent, prefs);
     if (surface === 'desktop' && agent.driverId) {
-      void launchDesktopSession({ provider: agent.driverId, cwd: path }).then((res) => {
-        if (!res.ok) toast.error(res.error);
-      });
+      void openConversation(agent.driverId, path);
     } else {
       void launchTerminalAgent(agent, path);
     }
@@ -1813,7 +1825,7 @@ export function LocalTerminalWorkspace({
       {sidebar && (
         <RecoverableErrorBoundary boundaryId="workspace-sidebar" title="侧边栏出现了问题" className="is-workspace-sidebar">
         <WorkspaceSidebar
-          windowLineage={windowLineage}
+          windowLineage={windowLineage.filter(({ win }) => !isUnsentTab(win, agentSessions))}
           visibleFolders={visibleFolders}
           selectedCwd={selectedCwd}
           activeWindowId={active?.id ?? null}
@@ -2085,7 +2097,7 @@ export function LocalTerminalWorkspace({
             workstreams={workstreamSnapshot?.workstreams ?? []}
             activeWorkstreamId={workstreamSnapshot?.activeWorkstreamId ?? null}
             folders={projectFolders}
-            tabs={windows}
+            tabs={windows.filter((win) => !isUnsentTab(win, agentSessions))}
             activeTabId={active?.id ?? null}
             tabFolder={windowFolder}
             onOpenWorkstream={(ws) => { if (!workstreamSnapshot?.readOnly) void enterOrchestrator(ws); else void workstreamClient.setActive(ws.id); }}

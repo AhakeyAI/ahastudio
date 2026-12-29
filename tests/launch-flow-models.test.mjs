@@ -299,9 +299,29 @@ test('new conversation: returns to an empty conversation of the same folder and 
     { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' },
     { handoff: { ptyId: 'p', at: 1 } }, { sessionRole: 'orchestrator' }, { cwd: 'D:/other' }, { provider: 'claude' },
   ]) assert.equal(pick([session('a', used)]), null, JSON.stringify(used));
-  assert.equal(pick([session('a')], { hasDraft: () => true }), null);
+  const drafted = { hasDraft: (id) => id === 'd' };
+  assert.equal(pick([session('a'), session('d')], drafted), 'w-d', 'the one with a draft comes back');
+  assert.equal(pick([session('a'), session('d', { provider: 'claude' })], drafted), 'w-d', 'a draft is found again after switching agents');
+  assert.equal(pick([session('d', { cwd: 'D:/other' })], drafted), null);
   assert.equal(pick([session('a')], { cwd: undefined }), null);
   assert.equal(ncm.reusableEmptyTab([], [session('a')], { cwd: 'D:/app', provider: 'codex', hasDraft: () => false }), null, 'a closed tab is not reused');
+});
+
+test('a conversation is listed from its first message on, and blank ones left behind are closed', () => {
+  const session = (id, extra = {}) => ({ id, title: '', cwd: 'D:/app', provider: 'codex', status: 'idle', queued: [], ...extra });
+  const win = (id) => ({ id: `w-${id}`, type: 'agent-session', workerId: id });
+  const unsent = (extra) => ncm.isUnsentTab(win('a'), [session('a', extra)]);
+  for (const status of ['idle', 'starting', 'suspended']) assert.equal(unsent({ status }), true, status);
+  for (const used of [{ title: '修登录' }, { status: 'running' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' }, { sessionRole: 'orchestrator' }]) {
+    assert.equal(unsent(used), false, JSON.stringify(used));
+  }
+  assert.equal(ncm.isUnsentTab({ id: 't', type: 'terminal' }, []), false);
+  assert.equal(ncm.isUnsentTab(win('a'), []), false, 'a session not loaded yet is not hidden');
+
+  const sessions = [session('new'), session('split'), session('draft'), session('left', { cwd: 'D:/other' }), session('used', { title: 'x' })];
+  const windows = [...sessions.map((one) => win(one.id)), { id: 't', type: 'terminal' }];
+  const left = ncm.abandonedEmptyTabs(windows, sessions, { shown: ['w-new', 'w-split', null], hasDraft: (id) => id === 'draft' });
+  assert.deepEqual(left.map((one) => one.id), ['w-left']);
 });
 
 test('Workstream templates: every role offers five, playbooks are complete and fit the setup-notes budget', () => {

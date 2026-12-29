@@ -50,13 +50,19 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   assert.equal(await page.getByRole('dialog').count(), 0);
   await waitFor('composer focused', () => composer.evaluate((node) => node.contains(document.activeElement)));
   const rows = sidebar.locator('.terminal-directory-session.is-two-line');
-  await rows.filter({ hasText: '新对话' }).waitFor();
+  await page.waitForTimeout(1_000);
+  assert.equal(await rows.count(), 0, 'nothing is listed before the first message');
   await shot('02-new-chat');
+  const opened = threads().length;
   await newChat.click();
   await page.waitForTimeout(1_000);
-  assert.equal(await rows.count(), 1, 'an empty conversation is reused');
+  assert.equal(threads().length, opened, 'an empty conversation is reused');
   await composer.click();
   await composer.fill('整理登录流程');
+  await newChat.click();
+  await page.waitForTimeout(1_000);
+  assert.equal(await composer.inputValue(), '整理登录流程', 'its draft is still there');
+  assert.equal(threads().length, opened);
   const other = join(ctx.root, 'another-folder');
   mkdirSync(other);
   await native.nextOpenDialog({ filePaths: [other] });
@@ -77,8 +83,31 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   assert.equal(await page.locator('.esas-row:visible').count(), 0);
   await rows.filter({ hasText: '整理登录流程' }).waitFor();
   await rows.filter({ hasText: 'main' }).first().waitFor();
+  const used = threads().length;
   await newChat.click();
-  await waitFor('a second conversation once the first was used', async () => (await rows.count()) === 2);
+  await waitFor('a second conversation once the first was used', () => threads().length === used + 1);
+  await waitFor('its composer', async () => (await composer.inputValue()) === '');
+  assert.equal(await rows.count(), 1, 'only the conversation with a message is listed');
+  await rows.first().click();
+  await page.getByText(/模拟输出 1/).first().waitFor();
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByRole('option', { name: /新建对话/ }).waitFor();
+  assert.equal(await page.getByRole('option', { name: /Codex 会话/ }).count(), 1, 'the palette leaves the blank one out too');
+  await page.keyboard.press('Escape');
+  await newChat.click();
+  await waitFor('back in the blank one', async () => await page.getByText(/模拟输出 1/).filter({ visible: true }).count() === 0);
+  assert.equal(threads().length, used + 1);
+
+  // Starting one in another folder ends the blank one left behind, never the used one.
+  const alive = () => page.evaluate(async () => (await window.vibeMeet.agentSessions.list()).sessions
+    .filter((one) => one.status !== 'closed').map((one) => [one.title, one.cwd.split(/[\\\\/]/).at(-1)]).sort());
+  for (const [index, folder] of ['another-folder', 'demo-app'].entries()) {
+    await sidebar.locator('.terminal-directory-row', { hasText: folder }).hover();
+    await sidebar.getByRole('button', { name: `在 ${folder} 新建对话` }).click();
+    await waitFor(`a conversation in ${folder}`, () => threads().length === used + 2 + index);
+    await waitFor('the blank one left behind ended', async () => JSON.stringify(await alive()) === JSON.stringify([['', folder], ['整理登录流程', 'demo-app']]));
+  }
+  assert.equal(await rows.count(), 1);
 
   // Template step: the role changes the cards, arrows move the pick.
   await sidebar.getByRole('button', { name: '新建 Workstream' }).first().click();

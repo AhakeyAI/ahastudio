@@ -292,7 +292,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
   Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
-  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
+  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
   (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy
   (`src/lib/autonomy-presets.ts`: 谨慎 / 标准 (default) / 高自治 set `permission`, `network` and `gitDelivery` of `workstream:create` together; new Workstreams only).
