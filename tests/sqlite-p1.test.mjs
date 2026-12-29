@@ -92,6 +92,42 @@ test('settings publish only after commit; ciphertext survives failed decryption 
   assert.equal(getSettings().handheldMode, 'desktop');
 });
 
+test('Forge tokens and settings credentials share app_secrets without touching each other', async t => {
+  const { db, reopen, inspect } = await fixture(t);
+  await installSettings(db);
+  await updateSettings({ voicePolishApiKey: 'demo-credential-p1' });
+  const token = Buffer.from('demo-forge-ciphertext').toString('base64');
+  await db.saveForgeSecret({ host: 'github.com', ciphertext: 'old' });
+  await db.saveForgeSecret({ host: 'github.com', ciphertext: token });
+  await db.saveForgeSecret({ host: 'gitlab.example.org:8443', ciphertext: 'other' });
+  for (const input of [{ host: '', ciphertext: token }, { host: 'GitHub.com/x', ciphertext: token },
+    { host: 'github.com', ciphertext: '' }, { host: 'github.com', ciphertext: 'ghp_plaintext' }]) {
+    await assert.rejects(db.saveForgeSecret(input), { code: 'INVALID_PROFILE' });
+  }
+
+  const next = await reopen();
+  await installSettings(next);
+  assert.ok(!JSON.stringify(getSettings()).includes(token), 'a Forge token never enters the settings object');
+  await updateSettings({ handheldMode: 'desktop' });
+  await updateSettings({ voicePolishApiKey: undefined });
+  assert.deepEqual(await next.readForgeSecrets(), [
+    { host: 'github.com', ciphertext: token }, { host: 'gitlab.example.org:8443', ciphertext: 'other' },
+  ]);
+  const { document, secrets } = await next.readSettings();
+  assert.deepEqual(document, { schemaVersion: 2, handheldMode: 'desktop' });
+  assert.deepEqual(secrets, {});
+
+  await updateSettings({ voicePolishApiKey: 'demo-credential-p1' });
+  await next.deleteForgeSecret('github.com');
+  await installSettings(await reopen());
+  await updateSettings({ handheldMode: 'handheld' });
+  assert.equal(getSettings().voicePolishApiKey, 'demo-credential-p1');
+  assert.ok(!inspect(sql => JSON.stringify([sql.prepare('SELECT * FROM app_secrets').all(), sql.prepare('SELECT * FROM state_documents').all()])).includes(token),
+    'a deleted token leaves no copy behind');
+  assert.deepEqual(inspect(sql => sql.prepare('SELECT name FROM app_secrets ORDER BY name').all().map(row => row.name)),
+    ['forge:token:gitlab.example.org:8443', 'voicePolishApiKeyEncrypted']);
+});
+
 test('worktree approval CAS revokes stale trust; repository memory binding persists across restart', async t => {
   const { root, db, reopen } = await fixture(t);
   const cwd = join(root, 'repo');
