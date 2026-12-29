@@ -114,6 +114,7 @@ export class CodexCatalog {
   private connection: CodexQueryConnection | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private models: Cached<CodexModelOption[]> | null = null;
+  private modelsInFlight: Promise<CodexModelOption[]> | null = null;
   private readonly skillsByCwd = new Map<string, Cached<CodexSkillOption[]>>();
   private readonly pluginsByCwd = new Map<string, Cached<CodexPluginOption[]>>();
   private disposed = false;
@@ -130,32 +131,54 @@ export class CodexCatalog {
     return this.models.value.map(option => option.model);
   }
 
-  async listModels(): Promise<CodexModelOption[]> {
-    if (this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
-    const models: CodexModelOption[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < MAX_MODEL_PAGES; page++) {
-      const result = object(await this.query('model/list', cursor ? { cursor } : {}));
-      for (const entry of array(result.data).map(object)) {
-        if (entry.hidden === true || !text(entry.id)) continue;
-        models.push({
-          id: text(entry.id),
-          model: text(entry.model) || text(entry.id),
-          displayName: text(entry.displayName) || text(entry.id),
-          description: text(entry.description),
-          isDefault: entry.isDefault === true,
-          efforts: array(entry.supportedReasoningEfforts).map(object)
-            .filter((option) => text(option.reasoningEffort))
-            .map((option) => ({ value: text(option.reasoningEffort), description: text(option.description) })),
-          defaultEffort: textOrNull(entry.defaultReasoningEffort),
-          images: array(entry.inputModalities).includes('image'),
-        });
+  /**
+   * Seeds the model cache when empty (e.g. from persisted provider models), avoiding a redundant
+   * cold-started catalog app-server on first open while never overwriting a live listing.
+   */
+  seedModels(models: readonly CodexModelOption[]): void {
+    if (this.models || models.length === 0) return;
+    this.models = {
+      value: models.map((option) => ({
+        ...option,
+        efforts: option.efforts.map((effort) => ({ ...effort })),
+      })),
+      at: this.now(),
+    };
+  }
+
+  async listModels(force = false): Promise<CodexModelOption[]> {
+    if (!force && this.models && this.now() - this.models.at < MODEL_TTL_MS) return this.models.value;
+    if (!force && this.modelsInFlight) return this.modelsInFlight;
+    const pending = (async (): Promise<CodexModelOption[]> => {
+      const models: CodexModelOption[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < MAX_MODEL_PAGES; page++) {
+        const result = object(await this.query('model/list', cursor ? { cursor } : {}));
+        for (const entry of array(result.data).map(object)) {
+          if (entry.hidden === true || !text(entry.id)) continue;
+          models.push({
+            id: text(entry.id),
+            model: text(entry.model) || text(entry.id),
+            displayName: text(entry.displayName) || text(entry.id),
+            description: text(entry.description),
+            isDefault: entry.isDefault === true,
+            efforts: array(entry.supportedReasoningEfforts).map(object)
+              .filter((option) => text(option.reasoningEffort))
+              .map((option) => ({ value: text(option.reasoningEffort), description: text(option.description) })),
+            defaultEffort: textOrNull(entry.defaultReasoningEffort),
+            images: array(entry.inputModalities).includes('image'),
+          });
+        }
+        cursor = textOrNull(result.nextCursor);
+        if (!cursor) break;
       }
-      cursor = textOrNull(result.nextCursor);
-      if (!cursor) break;
-    }
-    this.models = { value: models, at: this.now() };
-    return models;
+      this.models = { value: models, at: this.now() };
+      return models;
+    })().finally(() => {
+      if (this.modelsInFlight === pending) this.modelsInFlight = null;
+    });
+    this.modelsInFlight = pending;
+    return pending;
   }
 
   async listSkills(cwd: string, reload = false): Promise<CodexSkillOption[]> {
