@@ -17,7 +17,7 @@ export interface ForgeRepoRef {
 export type ForgeErrorCode =
   | 'signed_out' | 'unauthorized' | 'credential_unreadable' | 'encryption_unavailable' | 'invalid_token'
   | 'forbidden' | 'sso_required' | 'not_found' | 'rate_limited' | 'offline' | 'timeout' | 'cancelled'
-  | 'unsupported_host' | 'bad_response' | 'server_error' | 'git_error';
+  | 'unsupported_host' | 'bad_response' | 'server_error' | 'git_error' | 'rejected' | 'draft_failed';
 
 export interface ForgeFailure {
   code: ForgeErrorCode;
@@ -193,9 +193,68 @@ export interface ForgeFilePage {
   more: boolean;
 }
 
+export interface ForgeRepoBranch {
+  /** `owner/name`. */
+  repo: string;
+  branch: string;
+}
+
+export interface ForgeCreatedPullRequest {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  draft: boolean;
+}
+
+/** What creating a pull request from the checked-out branch would do, read before the person decides. */
+export interface ForgeCreatePlan {
+  /** The checkout this was read from; every later step refuses another branch or commit. */
+  identity: string;
+  /** The push configuration this was read from. */
+  stamp: string;
+  remote: string;
+  remotes: string[];
+  head: ForgeRepoBranch & { oid: string };
+  base: ForgeRepoBranch;
+  /** Where the pull request may be opened: the repository it was forked from first, then the branch's own. */
+  baseRepos: string[];
+  /** Up to 100 names, for suggestions only. */
+  branches: string[];
+  push: 'none' | 'needed' | 'diverged';
+  /** Why the branch cannot be pushed from here; empty when it can. */
+  pushIssue: string;
+  /** Files with uncommitted changes, which stay out of the pull request. */
+  uncommitted: number;
+  /** Where the branch left the base; null when the base is not known locally. */
+  forkPoint: string | null;
+  commits: number | null;
+  /** The base was read from an older fetch, so `commits` may be too high. */
+  commitsStale: boolean;
+  /** The only commit's message, or empty. */
+  title: string;
+  body: string;
+  templates: { name: string; body: string }[];
+  existing: ForgeCreatedPullRequest | null;
+}
+
+export interface ForgePullRequestDraft {
+  title: string;
+  body: string;
+}
+
+export type ForgeCreateOutcome =
+  /** `warning`: the push needs attention although GitHub has the commit. */
+  | { kind: 'created' | 'existing'; pullRequest: ForgeCreatedPullRequest; warning?: string }
+  | { kind: 'push-failed'; message: string }
+  /** The branch is on GitHub and there certainly is no pull request: trying again is safe. */
+  | { kind: 'not-created'; failure: ForgeFailure }
+  /** GitHub could not be asked whether the request went through. */
+  | { kind: 'unknown'; failure: ForgeFailure };
+
 export type ForgeBranchStatus =
   | { kind: 'not-git' | 'no-branch' | 'no-remote' }
   | { kind: 'unsupported-host'; host: string }
-  | { kind: 'no-pull-request'; repo: ForgeRepoRef; branch: string }
+  | { kind: 'no-pull-request'; repo: ForgeRepoRef; branch: string; isDefault: boolean }
   | { kind: 'pull-request'; repo: ForgeRepoRef; branch: string; localHead: string | null; pullRequest: ForgePullRequestSummary }
   | { kind: 'failed'; failure: ForgeFailure };

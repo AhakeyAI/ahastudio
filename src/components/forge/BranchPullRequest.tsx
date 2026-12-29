@@ -3,11 +3,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { checksLabel, failureText, pullRequestStateLabel, reviewLabel, solvedInSettings } from '../../lib/forge-model';
 import type { ForgeBranchStatus } from '../../types';
 import { SpinnerFrame } from '../ui';
+import { CreatePrDialog } from './CreatePrDialog';
 
 // Coming back to the window re-reads the status, but not on every quick switch.
 const FOCUS_REFRESH_MS = 30_000;
+// GitHub's search by branch may miss a pull request created a moment ago.
+const AFTER_CREATE_MS = [0, 2_000, 5_000];
 
-/** One read-only line about the pull request of the checked-out branch; nothing while there is none to show. */
+/** One line about the pull request of the checked-out branch, or the way to create it. */
 export function BranchPullRequest({ cwd, branch, revision }: {
   cwd: string;
   branch: string;
@@ -17,6 +20,7 @@ export function BranchPullRequest({ cwd, branch, revision }: {
   const scope = `${cwd}\n${branch}`;
   const [answer, setAnswer] = useState<{ scope: string; status: ForgeBranchStatus } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
   const latest = useRef(0);
   const readAt = useRef(0);
 
@@ -29,11 +33,19 @@ export function BranchPullRequest({ cwd, branch, revision }: {
     const reply = await api.branchStatus({ cwd }).catch(() => null);
     if (id !== latest.current) return;
     setLoading(false);
-    setAnswer({
-      scope,
-      status: reply?.ok ? reply.value : { kind: 'failed', failure: reply?.failure ?? { code: 'bad_response', message: '读取 GitHub 状态失败' } },
-    });
+    const status: ForgeBranchStatus = reply?.ok
+      ? reply.value : { kind: 'failed', failure: reply?.failure ?? { code: 'bad_response', message: '读取 GitHub 状态失败' } };
+    setAnswer({ scope, status });
+    return status.kind;
   }, [cwd, scope]);
+
+  const readCreated = async () => {
+    for (const delay of AFTER_CREATE_MS) {
+      if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
+      // Anything else, also a newer read taking over, ends the wait.
+      if (await read() !== 'no-pull-request') return;
+    }
+  };
 
   useEffect(() => {
     void read();
@@ -52,11 +64,21 @@ export function BranchPullRequest({ cwd, branch, revision }: {
 
   // Another branch's answer is never shown, not even while the new one loads.
   const status = answer?.scope === scope ? answer.status : null;
-  if (!status) return null;
+  return (
+    <>
+      {status && <StatusLine status={status} loading={loading} onRefresh={() => void read()} onCreate={() => setCreating(true)} />}
+      {/* Outside the line: pushing changes the status while the dialog still has something to say. */}
+      {creating && <CreatePrDialog key={cwd} cwd={cwd} onCreated={() => void readCreated()} onClose={() => setCreating(false)} />}
+    </>
+  );
+}
 
+function StatusLine({ status, loading, onRefresh, onCreate }: {
+  status: ForgeBranchStatus; loading: boolean; onRefresh: () => void; onCreate: () => void;
+}) {
   const open = (url: string) => void window.vibeMeet.shellPty.openLink?.({ target: url });
   const refresh = (
-    <button type="button" className="wrp-icon-btn" title="刷新 PR 状态" aria-label="刷新 PR 状态" disabled={loading} onClick={() => void read()}>
+    <button type="button" className="wrp-icon-btn" title="刷新 PR 状态" aria-label="刷新 PR 状态" disabled={loading} onClick={onRefresh}>
       <SpinnerFrame spinning={loading}><RotateCw size={12} aria-hidden="true" /></SpinnerFrame>
     </button>
   );
@@ -74,6 +96,16 @@ export function BranchPullRequest({ cwd, branch, revision }: {
         {solvedInSettings(failure) && (
           <button type="button" className="wrp-link" onClick={() => void window.vibeMeet.settingsWindow.open('forge')}>设置</button>
         )}
+        {refresh}
+      </div>
+    );
+  }
+  if (status.kind === 'no-pull-request' && !status.isDefault) {
+    return (
+      <div className="wrp-pr is-muted">
+        <GitPullRequest size={13} aria-hidden="true" />
+        <span className="wrp-pr-text">这个分支还没有 PR</span>
+        <button type="button" className="wrp-link" onClick={onCreate}>创建 PR</button>
         {refresh}
       </div>
     );

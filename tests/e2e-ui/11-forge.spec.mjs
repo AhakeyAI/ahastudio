@@ -85,8 +85,8 @@ spec('11-forge', 'GitHub sign-in settings and the pull request of the current br
   await bar.getByRole('button', { name: '刷新 PR 状态' }).click();
   await bar.getByText('草稿').waitFor();
 
-  // Another branch without a pull request leaves nothing behind.
-  await answer(launch, 'forge:branch-status', { ok: true, value: { kind: 'no-pull-request', repo: { host: 'github.com', path: 'octo/demo' }, branch: 'other' } });
+  // The default branch without a pull request leaves nothing behind.
+  await answer(launch, 'forge:branch-status', { ok: true, value: { kind: 'no-pull-request', repo: { host: 'github.com', path: 'octo/demo' }, branch: 'other', isDefault: true } });
   await git(ctx, ['switch', '-c', 'other'], repo);
   await waitFor('the line is gone on the other branch', async () => (await bar.count()) === 0);
 

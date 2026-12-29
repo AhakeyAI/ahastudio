@@ -308,6 +308,10 @@ const api = {
     pullRequests: (query) => ipcRenderer.invoke('forge:pull-requests', query),
     pullRequest: (ref) => ipcRenderer.invoke('forge:pull-request', ref),
     pullRequestFiles: (ref) => ipcRenderer.invoke('forge:pull-request-files', ref),
+    createPlan: (opts) => ipcRenderer.invoke('forge:create-plan', opts),
+    draftPullRequest: (opts) => ipcRenderer.invoke('forge:draft-pull-request', opts),
+    cancelDraft: (opts) => ipcRenderer.invoke('forge:cancel-draft', opts),
+    createPullRequest: (opts) => ipcRenderer.invoke('forge:create-pull-request', opts),
     onCredentialsChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('forge:credentials-changed', listener);

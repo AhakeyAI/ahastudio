@@ -4,8 +4,8 @@ import {
 } from './github-reviews.js';
 import {
   ForgeError, GITHUB_HOST,
-  type ForgeChecksSummary, type ForgeCredential, type ForgeFilePage, type ForgePullRequestDetail, type ForgePullRequestLists,
-  type ForgePullRequestQuery, type ForgePullRequestRef, type ForgePullRequestSummary, type ForgeRepoRef, type ForgeReviewSection,
+  type ForgeChecksSummary, type ForgeCreatedPullRequest, type ForgeCredential, type ForgeFilePage, type ForgePullRequestDetail, type ForgePullRequestLists,
+  type ForgePullRequestQuery, type ForgePullRequestRef, type ForgePullRequestSummary, type ForgeRepoBranch, type ForgeRepoRef, type ForgeReviewSection,
 } from './forge-types.js';
 
 const API = 'https://api.github.com';
@@ -19,7 +19,7 @@ const CANDIDATES = `
 
 const FIND = `query($owner: String!, $name: String!, $branch: String!) {
   repository(owner: $owner, name: $name) {
-    nameWithOwner ${CANDIDATES}
+    nameWithOwner defaultBranchRef { name } ${CANDIDATES}
     parent { nameWithOwner ${CANDIDATES} }
   }
 }
@@ -40,6 +40,33 @@ const SUMMARY = `query($owner: String!, $name: String!, $number: Int!) {
     }
   }
 }`;
+
+const HEAD = `query($owner: String!, $name: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner defaultBranchRef { name } parent { nameWithOwner defaultBranchRef { name } } ref(qualifiedName: $ref) { target { oid } }
+  }
+}`;
+
+const BASE = `query($owner: String!, $name: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) { target { oid } }
+    refs(refPrefix: "refs/heads/", first: 100) { nodes { name } }
+    pullRequestTemplates { filename body }
+  }
+}`;
+
+interface NamedRepo { nameWithOwner: string; defaultBranchRef: { name: string } | null }
+interface Target { target: { oid: string } | null }
+interface PullRow { number: number; title: string; html_url: string; draft?: boolean; head: { ref: string; repo: { full_name: string } | null }; base: { ref: string } }
+
+export interface GitHubHead {
+  repo: string;
+  defaultBranch: string | null;
+  parent: { repo: string; defaultBranch: string | null } | null;
+  /** The commit the branch is at on GitHub; null when it is not there. */
+  oid: string | null;
+}
+export interface GitHubBase { oid: string | null; branches: string[]; templates: { name: string; body: string }[] }
 
 interface Candidate { number: number; headRefOid: string; headRepository: { nameWithOwner: string } | null }
 interface CandidateRepo { nameWithOwner: string; open: { nodes: (Candidate | null)[] } | null; done: { nodes: (Candidate | null)[] } | null }
@@ -68,8 +95,8 @@ export class GitHubAdapter {
    * The pull request whose head is `branch` of `head`, opened in that repository or in the one it was forked from.
    * A closed one only counts while the branch still is what was reviewed: a reused branch name is new work.
    */
-  async findPullRequest(head: ForgeRepoRef, branch: string, localHead: string | null, call: Call): Promise<ForgePullRequestRef | null> {
-    const { data, errors } = await this.graphql<{ repository: (CandidateRepo & { parent: CandidateRepo | null }) | null }>(
+  async findPullRequest(head: ForgeRepoRef, branch: string, localHead: string | null, call: Call): Promise<{ found: ForgePullRequestRef | null; isDefault: boolean }> {
+    const { data, errors } = await this.graphql<{ repository: (CandidateRepo & Partial<NamedRepo> & { parent: CandidateRepo | null }) | null }>(
       FIND, { ...ownerAndName(head.path), branch }, call);
     const repository = data?.repository;
     if (!repository?.open || !repository.done) throw graphqlFailure(errors, call.credential);
@@ -87,7 +114,62 @@ export class GitHubAdapter {
       }
       return null;
     };
-    return pick('open', () => true) ?? pick('done', node => !!localHead && node.headRefOid === localHead);
+    const found = pick('open', () => true) ?? pick('done', node => !!localHead && node.headRefOid === localHead);
+    return { found, isDefault: repository.defaultBranchRef?.name === branch };
+  }
+
+  /** The repository a branch lives in and where that branch is on GitHub. */
+  async head(repo: string, branch: string, call: Call): Promise<GitHubHead> {
+    const { data, errors } = await this.graphql<{ repository: (NamedRepo & { parent: NamedRepo | null; ref: Target | null }) | null }>(
+      HEAD, { ...ownerAndName(repo), ref: `refs/heads/${branch}` }, call);
+    const found = data?.repository;
+    if (!found) throw graphqlFailure(errors, call.credential);
+    return {
+      repo: found.nameWithOwner,
+      defaultBranch: found.defaultBranchRef?.name ?? null,
+      parent: found.parent && { repo: found.parent.nameWithOwner, defaultBranch: found.parent.defaultBranchRef?.name ?? null },
+      oid: found.ref?.target?.oid ?? null,
+    };
+  }
+
+  async base(repo: string, branch: string, call: Call): Promise<GitHubBase> {
+    const { data, errors } = await this.graphql<{ repository: {
+      ref: Target | null; refs: { nodes: ({ name: string } | null)[] } | null; pullRequestTemplates: { filename: string | null; body: string | null }[] | null;
+    } | null }>(BASE, { ...ownerAndName(repo), ref: `refs/heads/${branch}` }, call);
+    const found = data?.repository;
+    if (!found) throw graphqlFailure(errors, call.credential);
+    return {
+      oid: found.ref?.target?.oid ?? null,
+      branches: (found.refs?.nodes ?? []).flatMap(node => node?.name ?? []),
+      templates: (found.pullRequestTemplates ?? []).flatMap(({ filename, body }) => body?.trim() ? [{ name: filename || '默认模板', body }] : []),
+    };
+  }
+
+  /** The open pull request from `head` into `base`; GitHub allows one. */
+  async openPullRequest(head: ForgeRepoBranch, base: ForgeRepoBranch, call: Call): Promise<ForgeCreatedPullRequest | null> {
+    const query = new URLSearchParams({ state: 'open', head: `${ownerAndName(head.repo).owner}:${head.branch}`, base: base.branch, per_page: '100' });
+    const rows = await this.http.json<PullRow[]>({ url: `${pullsUrl(base.repo)}?${query}`, ...call });
+    if (!Array.isArray(rows)) throw new ForgeError('bad_response', 'GitHub 没有返回所需的数据');
+    // The filter names an owner only, who may have several forks of one repository. An unknown filter is ignored by GitHub.
+    const row = rows.find(item => item.head.repo?.full_name === head.repo && item.head.ref === head.branch && item.base.ref === base.branch);
+    return row ? toCreated(base.repo, row) : null;
+  }
+
+  /** Sent once and never repeated here: after an unclear answer the caller looks for the pull request. */
+  async createPullRequest(head: ForgeRepoBranch, base: ForgeRepoBranch, text: { title: string; body: string; draft: boolean }, call: Call): Promise<ForgeCreatedPullRequest> {
+    const { owner, name } = ownerAndName(head.repo);
+    const body = {
+      ...text, base: base.branch, head: head.repo === base.repo ? head.branch : `${owner}:${head.branch}`,
+      ...(head.repo === base.repo ? {} : { head_repo: name }),
+    };
+    try {
+      return toCreated(base.repo, await this.http.json<PullRow>({ url: pullsUrl(base.repo), method: 'POST', body, ...call }));
+    } catch (error) {
+      if (error instanceof ForgeError && (error.code === 'forbidden' || error.code === 'not_found')) {
+        throw new ForgeError(error.code, `当前凭据没有在 ${base.repo} 创建 PR 的权限`, error.details);
+      }
+      throw error;
+    }
   }
 
   async pullRequest(ref: ForgePullRequestRef, call: Call): Promise<ForgePullRequestSummary> {
@@ -116,8 +198,7 @@ export class GitHubAdapter {
   }
 
   async files(path: string, number: number, page: number, call: Call): Promise<ForgeFilePage> {
-    const { owner, name } = ownerAndName(path);
-    const url = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${number}/files?per_page=${FILES_PER_PAGE}&page=${page}`;
+    const url = `${pullsUrl(path)}/${number}/files?per_page=${FILES_PER_PAGE}&page=${page}`;
     const rows = await this.http.json<FileRow[]>({ url, ...call });
     if (!Array.isArray(rows)) throw new ForgeError('bad_response', 'GitHub 没有返回所需的数据');
     return { files: rows.map(toFile), more: rows.length === FILES_PER_PAGE };
@@ -151,6 +232,16 @@ function summarize(ref: ForgePullRequestRef, pr: PullRequestNode, errors: readon
     unresolvedThreads: threads ? threads.nodes.filter(node => node && !node.isResolved).length : null,
     unresolvedIncomplete: threads?.pageInfo.hasNextPage ?? false,
   };
+}
+
+function toCreated(repo: string, row: PullRow | null): ForgeCreatedPullRequest {
+  if (!Number.isInteger(row?.number) || typeof row?.html_url !== 'string') throw new ForgeError('bad_response', 'GitHub 没有返回所需的数据');
+  return { repo, number: row.number, title: row.title, url: row.html_url, draft: !!row.draft };
+}
+
+function pullsUrl(path: string): string {
+  const { owner, name } = ownerAndName(path);
+  return `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls`;
 }
 
 function ownerAndName(path: string): { owner: string; name: string } {

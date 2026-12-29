@@ -27,6 +27,10 @@ function setup(t, overrides = {}) {
       pullRequests: record('pullRequests', { sections: {}, incomplete: false }),
       pullRequest: record('pullRequest', {}),
       pullRequestFiles: record('pullRequestFiles', { files: [], more: false }),
+      createPlan: record('createPlan', {}),
+      draftPullRequest: record('draftPullRequest', { title: 'T', body: '' }),
+      cancelDraft: record('cancelDraft'),
+      createPullRequest: record('createPullRequest', { kind: 'unknown' }),
       ...overrides,
     },
     isMainWindow: id => id === MAIN,
@@ -88,6 +92,35 @@ test('pull requests are read by the main window only, with a repository name tha
   assert.equal(calls.length, before);
 });
 
+test('a pull request is created only from the main window and only with complete, well-formed input', async t => {
+  const { invoke, calls } = setup(t);
+  const place = { repo: 'octo/demo', branch: 'fix/one' };
+  const create = {
+    cwd: 'C:/repo', identity: 'a'.repeat(64), stamp: 'b'.repeat(64), remote: 'origin', head: place, base: { repo: 'octo/demo', branch: 'main' },
+    title: ' Fix it ', body: '', draft: false,
+  };
+  const draft = { cwd: 'C:/repo', identity: 'a'.repeat(64), forkPoint: 'c'.repeat(40), template: '', cli: 'codex', requestId: crypto.randomUUID() };
+  assert.equal((await invoke('forge:create-plan', { cwd: 'C:/repo' })).ok, true);
+  assert.equal((await invoke('forge:create-plan', { cwd: 'C:/repo', remote: 'origin', base: { repo: 'octo/demo' } })).ok, true);
+  assert.equal((await invoke('forge:draft-pull-request', draft)).ok, true);
+  assert.equal((await invoke('forge:cancel-draft', { requestId: draft.requestId })).ok, true);
+  assert.equal((await invoke('forge:create-pull-request', create)).ok, true);
+  assert.equal(calls.at(-1)[1].title, 'Fix it');
+  const before = calls.length;
+  for (const [channel, input] of [
+    ['forge:create-pull-request', { ...create, title: '  ' }], ['forge:create-pull-request', { ...create, title: 'x'.repeat(257) }],
+    ['forge:create-pull-request', { ...create, identity: 'x' }], ['forge:create-pull-request', { ...create, remote: '--upload-pack=x' }],
+    ['forge:create-pull-request', { ...create, base: { repo: 'octo/..', branch: 'main' } }], ['forge:create-pull-request', { ...create, head: { ...place, branch: 'a..b' } }],
+    ['forge:create-pull-request', { ...create, extra: 1 }], ['forge:draft-pull-request', { ...draft, cli: 'pi' }],
+    ['forge:draft-pull-request', { ...draft, forkPoint: '--output=x' }], ['forge:create-plan', { cwd: 'C:/repo', base: { repo: 'x' } }],
+  ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
+  for (const [channel, input] of [['forge:create-pull-request', create], ['forge:draft-pull-request', draft]]) {
+    assert.equal((await invoke(channel, input, { id: SETTINGS })).failure.code, 'forbidden');
+    assert.equal((await invoke(channel, input, { senderFrame: {} })).failure.code, 'forbidden');
+  }
+  assert.equal(calls.length, before);
+});
+
 test('a saved or deleted token is announced, a refused one is not, and replies never carry it', async t => {
   const ok = setup(t);
   const reply = await ok.invoke('forge:save-token', { host: HOST, token: 'secret-value' });
@@ -104,7 +137,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 7);
+  assert.equal(handlers.size, 11);
   dispose();
   assert.equal(handlers.size, 0);
 });

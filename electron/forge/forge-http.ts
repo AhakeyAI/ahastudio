@@ -148,6 +148,16 @@ async function readText(response: Response): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** Says what GitHub refused in our own words; its response is never quoted. */
+function rejection(text: string): string {
+  if (/No commits between/i.test(text)) return '目标分支已经包含这些提交，没有可以提交的内容';
+  if (/pull request already exists/i.test(text)) return '这个分支已经有一个打开的 PR';
+  if (/draft pull requests are not supported/i.test(text)) return '这个仓库不支持草稿 PR，请取消「草稿」后重试';
+  if (/"field":\s*"base"/i.test(text)) return '目标分支不存在或不可用';
+  if (/"field":\s*"head"/i.test(text)) return 'GitHub 上找不到要提交的分支';
+  return 'GitHub 拒绝了请求（422）';
+}
+
 function failure(response: Response, text: string, { source }: ForgeCredential, limitedUntil: number | null): ForgeError {
   const { status } = response;
   if (status === 401) return new ForgeError('unauthorized', `${SOURCE_LABEL[source]} 已失效或被撤销，请更新后重试`, { source });
@@ -160,6 +170,7 @@ function failure(response: Response, text: string, { source }: ForgeCredential, 
   }
   if (status === 403) return new ForgeError('forbidden', '当前凭据没有读取该内容的权限', { source });
   if (status === 404) return new ForgeError('not_found', '仓库不存在，或当前凭据无权访问', { source });
+  if (status === 422) return new ForgeError('rejected', rejection(text));
   if (status >= 500) return new ForgeError('server_error', `GitHub 暂时不可用（${status}）`);
   return new ForgeError('bad_response', `GitHub 拒绝了请求（${status}）`);
 }

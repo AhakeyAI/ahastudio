@@ -1,0 +1,17 @@
+.cpr-route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; font-size: var(--fs-dense); color: var(--ink-primary); }
+.cpr-route code { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-meta); }
+.cpr-route > svg { flex: none; color: var(--ink-faint); }
+.cpr-route .aha-ui-input { flex: 1 1 140px; width: auto; min-width: 0; }
+.cpr-facts { display: flex; align-items: center; gap: 6px; }
+.cpr-facts p { flex: 1; min-width: 0; }
+.cpr-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.cpr-tools .aha-ui-select { max-width: 220px; }
+.cpr-body { min-height: 200px; font-family: inherit; }
+/* Marks the end of the form for scrolling; the margin keeps the footer in view with it. */
+.cpr-end { margin-top: -12px; scroll-margin-bottom: 80px; }
+.cpr-check { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; font-size: var(--fs-dense); color: var(--ink-primary); }
+.cpr-problem { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.cpr-problem .ams-error { flex: 1 1 240px; }
+.cpr-result { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--fs-dense); color: var(--ink-strong); }
+.cpr-result svg { flex: none; color: var(--status-success-ink); }
+.cpr-result span { min-width: 0; overflow-wrap: anywhere; }
