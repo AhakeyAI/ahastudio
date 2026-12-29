@@ -253,6 +253,7 @@ test('a message carries only listed skills and images saved for its session, and
   assert.equal(created.ok, true);
   const id = created.session.id;
   const idle = () => manager.list().find((session) => session.id === id)?.status === 'idle';
+  await until(idle);
 
   const { skills } = await call('skills', { id });
   const skill = { type: 'skill', name: skills[0].name, path: skills[0].path };
