@@ -41,6 +41,7 @@ export interface WorkstreamIpcHost {
   orchestratorSessionId: (workstreamId: string) => string | null;
   /** Returns that conversation, creating and binding it on first use. */
   ensureOrchestratorSession: (workstreamId: string) => Promise<string>;
+  confirmDeletion?: (workstreamId: string) => Promise<boolean>;
   /** Closes (and forgets) the Orchestrator conversation of a Workstream that is being deleted. */
   closeOrchestratorSession?: (sessionId: string) => Promise<void>;
   /** The person's message in the Orchestrator conversation (it clears the Orchestrator's own unknown outcome). */
@@ -229,6 +230,9 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     handler: async (input: { workstreamId: string; force?: boolean }) => {
       try {
         writable(input.workstreamId);
+        if (host.confirmDeletion && !await host.confirmDeletion(input.workstreamId)) {
+          return { ok: false, error: '已取消删除，固定画布仍在原会话中' };
+        }
         const result = await service.deleteWorkstream(input.workstreamId, {
           force: input.force === true,
           beforeRemove: async () => {

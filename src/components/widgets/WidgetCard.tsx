@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { composerTargets } from '../../lib/composer-targets';
 import { widgetMention } from '../../lib/widget-bridge';
-import { parkedFrames, useWidget, widgetHeights, widgetsApi } from '../../lib/widget-client';
+import { openCanvas, parkedFrames, useCanvasEnabled, useWidget, useWidgetsEnabled, widgetHeights, widgetsApi } from '../../lib/widget-client';
 import type { WidgetRecord } from '../../types';
 import { useAgentSession } from '../agent-session/session-context';
 import {
@@ -57,6 +57,8 @@ function useNearScreen() {
 export function WidgetCard({ note }: { note: { id: string; name: string; version: number } }) {
   const record = useWidget(note.id);
   const [open, setOpen] = useState(false);
+  const enabled = useWidgetsEnabled();
+  if (!enabled) return <div className="aha-widget-line">生成式界面已关闭</div>;
   if (record === null) {
     return <div className="aha-widget-line" data-asv-row><LayoutDashboard size={13} aria-hidden="true" />组件「{note.name}」已删除</div>;
   }
@@ -80,6 +82,7 @@ export function WidgetCard({ note }: { note: { id: string; name: string; version
 function WidgetPanel({ record, version }: { record: WidgetRecord; version: number }) {
   const { sessionId, onNotify } = useAgentSession();
   const { ref, live, onTouched } = useNearScreen();
+  const canvasEnabled = useCanvasEnabled();
   const [picked, setPicked] = useState<number | null>(null);
   const [dialog, setDialog] = useState<'view' | 'source' | null>(null);
   const [askNetwork, setAskNetwork] = useState(false);
@@ -111,7 +114,8 @@ function WidgetPanel({ record, version }: { record: WidgetRecord; version: numbe
         )}
         {shown < record.latest && <button type="button" className="aha-widget-link" onClick={() => setPicked(record.latest)}>回到最新</button>}
         <span className="aha-widget-space" />
-        {record.network && <span className="aha-widget-flag" title="你允许了这个组件联网"><Globe size={12} aria-hidden="true" />可联网</span>}
+        {record.network && shown === record.latest && <span className="aha-widget-flag" title="你允许了这个组件联网"><Globe size={12} aria-hidden="true" />可联网</span>}
+        {canvasEnabled && sessionId === record.sessionId && <Button size="sm" variant="ghost" onClick={() => openCanvas(record, shown)}>在画布中打开</Button>}
         {errors.length > 0 && (
           <button type="button" className="aha-widget-flag is-error" aria-expanded={showErrors} onClick={() => setShowErrors((value) => !value)}>
             <CircleAlert size={12} aria-hidden="true" />{errors.length} 个错误

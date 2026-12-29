@@ -229,8 +229,13 @@ function runAgentMcpServer(options = {}) {
         if (!context) await loadContext(controller.signal).catch(() => undefined);
         // Without a context (e.g. `_context` refused with 401) the endpoint path tells which format the caller expects.
         const format = (context && context.errorFormat) || (target && /\/swarm$/.test(target.url) ? 'text' : 'json');
-        const text = res && res.ok ? JSON.stringify(res.result, null, 2) : errorText(res, format);
-        write({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: !(res && res.ok) } }, framing);
+        const image = res?.ok && res.result?.mcpImage;
+        const attach = image?.mimeType === 'image/jpeg' && typeof image.data === 'string' && image.data.length <= 2800000;
+        const payload = attach ? { ...res.result, mcpImage: undefined } : res?.result;
+        const text = res && res.ok ? JSON.stringify(payload, null, 2) : errorText(res, format);
+        const content = [{ type: 'text', text }];
+        if (attach) content.push({ type: 'image', mimeType: image.mimeType, data: image.data });
+        write({ jsonrpc: '2.0', id: msg.id, result: { content, isError: !(res && res.ok) } }, framing);
         // Notify only when StartTaskSwarm actually made previously unlisted Swarm tools appear.
         if (name === 'StartTaskSwarm' && res && res.ok && !listed.has('swarm')) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }, framing);
       } else {

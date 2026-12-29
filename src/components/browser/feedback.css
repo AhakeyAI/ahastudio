@@ -1,0 +1,463 @@
+.ab-pane footer.grab-strip {
+  gap: 5px;
+  background: var(--workspace-chrome);
+}
+.ab-pane footer.grab-strip span {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--workspace-ink);
+}
+.ab-pane .grab-strip button {
+  font-size: 11px;
+  padding: 4px;
+  gap: 3px;
+}
+.ab-pane .grab-strip button.ab-primary,
+.grab-review .grab-submit {
+  background: var(--accent);
+  color: var(--accent-ink);
+  padding: 6px 12px;
+  font-weight: 550;
+}
+.ab-pane .grab-strip button.ab-primary:hover,
+.grab-review .grab-submit:hover {
+  background: var(--accent);
+  filter: brightness(1.09);
+  color: var(--accent-ink);
+}
+.grab-review {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  width: min(840px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 22px 92px #0b102955;
+  border-radius: 16px;
+  font: 13px/1.55 var(--font-sans);
+}
+.grab-review :is(header, footer) {
+  padding: 16px 22px;
+}
+.grab-review :is(header, header span, h2, .grab-title, .grab-options, label, button, footer div) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.grab-review h2 {
+  font-size: 17px;
+  margin: 0 0 3px;
+}
+.grab-review :is(header span, small) {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+.grab-review header,
+.grab-review .grab-options {
+  justify-content: space-between;
+}
+.grab-review h2 small,
+.grab-title b {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+.grab-review button {
+  padding: 7px;
+  color: inherit;
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+  cursor: pointer;
+  font: inherit;
+}
+.grab-review button:hover {
+  background: var(--bg-hover);
+}
+.grab-review button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.grab-list {
+  overflow: auto;
+  padding: 14px 20px;
+  display: grid;
+  gap: 12px;
+  border-block: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+.grab-list article,
+.grab-list section {
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  padding: 14px;
+  background: var(--bg-surface);
+  min-width: 0;
+}
+.grab-list article {
+  display: grid;
+  grid-template-columns: 26% minmax(0, 1fr);
+  gap: 18px;
+}
+.grab-review button.grab-thumb {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  cursor: zoom-in;
+  min-width: 0;
+  align-self: start;
+  height: 146px;
+  border-radius: 7px;
+  background: var(--bg-hover-subtle);
+  overflow: hidden;
+}
+.grab-thumb img {
+  max-width: 100%;
+  max-height: 130px;
+  object-fit: contain;
+}
+.grab-list article.is-enlarged {
+  grid-template-columns: minmax(0, 1fr);
+}
+.grab-review .is-enlarged button.grab-thumb {
+  height: auto;
+  max-height: 48vh;
+  overflow: auto;
+  cursor: zoom-out;
+}
+.grab-review .is-enlarged img {
+  max-height: none;
+  max-width: none;
+  margin: auto;
+}
+.grab-title strong,
+.grab-selector,
+.grab-hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.grab-title code,
+.grab-review summary,
+.grab-hint {
+  color: var(--accent);
+}
+.grab-title small {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.grab-selector {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.grab-body textarea,
+.grab-review select {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: inherit;
+  font: inherit;
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+.grab-body textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 10px 0;
+  resize: vertical;
+  min-height: 55px;
+}
+.grab-review :is(textarea, select):focus {
+  outline: 1px solid var(--accent);
+}
+.grab-review :is(label, summary) {
+  cursor: pointer;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.grab-review input {
+  accent-color: var(--accent);
+}
+.grab-options details {
+  flex: 1;
+  min-width: 0;
+}
+.grab-review pre,
+.web-ref-preview pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.grab-review footer small {
+  display: block;
+  margin-top: 8px;
+}
+.grab-review select {
+  max-width: 55%;
+}
+.grab-review .grab-submit {
+  margin-left: auto;
+}
+.web-ref-preview {
+  max-height: 90vh;
+  overflow: auto;
+  max-width: 92vw;
+}
+.web-ref-preview pre {
+  max-width: min(700px, 84vw);
+}
+@media (max-width: 680px) {
+  .grab-title small {
+    display: none;
+  }
+  .grab-title button {
+    margin-left: auto;
+  }
+  .grab-list article {
+    grid-template-columns: 1fr;
+  }
+  .grab-review button.grab-thumb {
+    height: 100px;
+  }
+  .grab-thumb img {
+    max-height: 84px;
+  }
+  .grab-review select {
+    max-width: 40%;
+  }
+}
+
+.ab-pane .grab-strip button svg {
+  width: 13px;
+  height: 13px;
+}
+.grab-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  container-type: size;
+  background: var(--bg-chrome);
+  color: var(--ink-primary);
+  font: 13px/1.5 var(--font-sans);
+  overflow: hidden;
+}
+.grab-map {
+  position: relative;
+  overflow: hidden;
+}
+.grab-map img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.grab-map div {
+  position: absolute;
+  outline: 2px solid #409cff;
+  border-radius: 4px;
+  background: #459aff0a;
+}
+.grab-map b,
+.grab-chip b {
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 17px;
+  height: 17px;
+  font-size: 11px;
+  flex: none;
+  background: #469ffe;
+  color: #071828;
+}
+.grab-map b {
+  position: absolute;
+  top: -20px;
+  left: -2px;
+}
+.grab-comment {
+  position: absolute;
+  right: 12px;
+  bottom: 14px;
+  width: min(340px, calc(100% - 24px));
+  box-sizing: border-box;
+  flex: none;
+  padding: 13px;
+  box-shadow: 0 18px 60px #0004;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  overflow: auto;
+  max-height: calc(100% - 28px);
+}
+.grab-comment[data-top='true'] {
+  top: 14px;
+  bottom: auto;
+}
+.grab-comment[data-left='true'] {
+  right: auto;
+  left: 12px;
+}
+.grab-comment :is(button, header, footer),
+.grab-chip,
+.grab-intent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.grab-comment button {
+  padding: 5px;
+  border: 0;
+  color: inherit;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  border-radius: 6px;
+  justify-content: center;
+}
+.grab-comment svg {
+  width: 14px;
+  height: 14px;
+}
+.grab-comment button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.grab-comment button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.grab-comment header {
+  justify-content: space-between;
+  margin: 0 4px 7px;
+}
+.grab-chip {
+  padding: 3px 5px 3px 8px;
+  border-radius: 9px;
+  margin-top: 4px;
+  font-size: 12px;
+  background: var(--bg-hover-subtle);
+  border: 1px solid var(--border-subtle);
+  gap: 4px;
+}
+.grab-chip span {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.grab-chip code {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+.grab-comment textarea,
+.grab-group textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 95px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  color: inherit;
+  font: inherit;
+  margin: 12px 0 7px;
+}
+.grab-comment textarea:focus {
+  outline: 1px solid var(--focus-ring);
+}
+.grab-intent {
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  padding: 3px;
+}
+.grab-intent button {
+  flex: 1;
+}
+.grab-intent button[aria-pressed='true'] {
+  background: var(--bg-hover);
+  color: var(--ink-strong);
+}
+.grab-comment footer {
+  justify-content: flex-end;
+  margin-top: 12px;
+  gap: 12px;
+}
+.grab-comment footer button:last-child {
+  background: var(--ink-strong);
+  color: var(--bg-canvas);
+  padding: 6px 10px;
+}
+.grab-comment kbd {
+  opacity: 0.65;
+}
+@container (max-width:460px) {
+  .grab-strip button[aria-label^='复制'] {
+    display: none;
+  }
+  .ab-pane .grab-strip button.ab-primary {
+    padding-inline: 6px;
+  }
+}
+
+.grab-scene .grab-comment footer {
+  display: flex;
+  height: auto;
+  border: none;
+  padding: 0;
+  background: none;
+}
+.grab-scene .grab-comment footer button:last-child {
+  background: var(--ink-strong);
+  color: var(--bg-canvas);
+}
+.grab-scene .grab-comment header {
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+.grab-saved div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.grab-saved b {
+  margin-right: auto;
+  color: var(--accent-text);
+}
+.grab-saved textarea {
+  margin-top: 6px;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font: inherit;
+  color: inherit;
+  background: var(--bg-input);
+}
+.grab-saved button {
+  font-size: 12px;
+}
+@container (max-width:480px) {
+  .grab-comment {
+    padding: 9px;
+  }
+  .grab-comment textarea {
+    min-height: 66px;
+    margin: 8px 0 3px;
+  }
+  .grab-comment footer {
+    margin-top: 6px;
+  }
+}

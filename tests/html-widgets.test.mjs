@@ -91,10 +91,13 @@ test('a window serves its own version at an unguessable address and answers runs
   const events = [];
   const frames = new WidgetFrames(store, (event) => events.push(event));
   const { id } = await store.create('s', 'n', '<!doctype html><p>v1</p>');
+  const original = frames.open({ id, place: 'inline', theme });
+  assert.match(original.url, /^aha-widget:\/\/[0-9a-f]{40}\/$/);
+  await store.write(id, { html: '<p>v2</p>' });
+  assert.equal((await frames.page(original.url)).status, 404);
   const opened = frames.open({ id, place: 'inline', theme });
   assert.match(opened.url, /^aha-widget:\/\/[0-9a-f]{40}\/$/);
-  await store.write(id, { html: '<p>v2</p>' });
-  const page = await frames.page(opened.url);
+  const page = await frames.page(frames.open({ id, place: 'dialog', theme, version: 1 }).url);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /^<!doctype html><script>[\s\S]*<p>v1<\/p>$/);
   assert.equal((await frames.page('aha-widget://' + '0'.repeat(40) + '/')).status, 404);
@@ -222,6 +225,12 @@ test('the renderer takes only well-formed frame messages', async () => {
   const { widgetMessage, widgetSendText, widgetMention } = await source('../src/lib/widget-bridge.ts');
   const say = (message) => widgetMessage({ channel: 'aha-widget', ...message });
   assert.deepEqual(say({ kind: 'ready', extra: 1 }), { kind: 'ready' });
+  for (const kind of ['send', 'fill', 'change']) {
+    const payload = { kind, id: 'a', ...(kind === 'change' ? { ops: [1] } : { json: '{}' }) };
+    assert.equal(say(payload), null);
+    assert.equal(say({ ...payload, revision: -1 }), null);
+    assert.deepEqual(say({ ...payload, revision: 2 }), { ...payload, revision: 2 });
+  }
   assert.equal(widgetMessage({ kind: 'ready' }), null);
   for (const bad of [null, 'x', { kind: 'size', height: NaN }, { kind: 'size', height: -1 }, { kind: 'send', id: 'a', json: '{' }, { kind: 'send', id: 'a', json: JSON.stringify('x'.repeat(70_000)) }, { kind: 'change', id: 'a', ops: [] }, { kind: 'change', id: '', ops: [1] }, { kind: 'network', on: true }]) {
     assert.equal(bad && typeof bad === 'object' ? say(bad) : widgetMessage(bad), null);

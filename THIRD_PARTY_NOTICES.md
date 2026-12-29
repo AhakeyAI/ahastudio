@@ -7,10 +7,15 @@ Certain ported, adapted, or bundled components retain their original upstream co
 
 ## 1. Orca (`https://github.com/stablyai/orca`)
 
+- Browser interaction design adapted from Orca `9632b2a32d1`, `src/renderer/src/components/browser-pane/`: `assemble-chrome/toolbar`, `new-tab/BrowserNewTabPage.tsx`, `annotate/palette/{BrowserAnnotateToolPalette,MarkupPaletteTools,palette-placement}`, `agent-cursor/{agent-cursor-glyph,agent-cursor-elements}` `components/native-chat/tools/runs/NativeChatBrowserPageButton.tsx` and `components/artifacts/ArtifactCollection.tsx`. Local adaptations live in `src/components/browser/`, `src/components/markup/MarkupEditor.tsx`, `src/components/widgets/WidgetCanvas.tsx` and `electron/browser/{picker-palette,agent-page}.ts` (Copyright (c) 2026 Lovecast Inc., MIT).
+
+- `electron/browser/grab-guest.ts` and `src/lib/browser-selection.ts` adapt bounded text, accessibility, selectors, styles, overlay, React component hints and multi-selection from Orca `9632b2a32d1`, `src/main/browser/element-grab/grab-guest-{foundation,content,element-context,overlay,react}-script.ts` and `src/renderer/src/components/browser-pane/annotate/grab/browser-multi-selection.ts`. The native input gate, isolated-world lifecycle and feedback delivery are AhaStudio integrations.
+
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2026 Lovecast Inc.
 - **Full license text:** See [src/assets/cli-icons/THIRD-PARTY-LICENSE.txt](./src/assets/cli-icons/THIRD-PARTY-LICENSE.txt) and the MIT License section below.
 - **Ported / adapted files in this repository:**
+  - `src/lib/markup/markup-*.ts`, `useMarkupEditor.ts`, `useMarkupPointerHandlers.ts` (drawing model, hit testing, gestures, cached canvas rendering, screenshot composition and pointer editing adapted from Orca `9632b2a32d1`, `src/renderer/src/components/browser-pane/annotate/{drawing,capture}`; AhaStudio adds crop, scaled editing and local shortcuts).
   - `electron/shared/**` (terminal escape/protocol/replay/appearance/link helpers, `osc7-path-text.ts`, `powershell-command-encoding.ts`, `windows-retry-file-operations.ts`, `wsl-paths.ts`, `osc-title-extraction.ts`, `node-file-content-equality.ts`)
   - `src/lib/shared/**` (`cross-platform-path.ts`, `longest-non-overlapping-matches.ts`, `own-retained-string.ts`, `owned-utf16-suffix.ts`, `prose-url-boundary.ts`, `wsl-paths.ts`, `file-links/*`, `native-chat/*`, `terminal/links/*`, `terminal/output/*`)
   - `src/lib/session-turn-model.ts`, `src/lib/session-work-log-model.ts`, `src/lib/session-file-link-checker.ts` (live turn activity and status helpers, live reasoning disclosure, semantic tool-run summaries, and batched file-link existence adapted from `src/shared/native-chat/**`)

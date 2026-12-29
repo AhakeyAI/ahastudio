@@ -1,0 +1,312 @@
+:root:has(.wc-preview iframe[data-capturing]) .toast-viewport {
+  visibility: hidden;
+}
+.canvas-layout {
+  display: contents;
+}
+.canvas-layout:is(.is-side, .is-expanded, :has(> .canvas-reopen)) {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  container-type: inline-size;
+}
+.canvas-layout > .agent-session-view {
+  min-width: 0;
+  flex: 1;
+}
+.canvas-layout.is-expanded > .agent-session-view {
+  display: none;
+}
+.canvas-layout.is-expanded .widget-canvas {
+  width: 100%;
+  border: 0;
+}
+.canvas-reopen {
+  position: absolute;
+  right: 12px;
+  top: 42px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.widget-canvas {
+  width: clamp(375px, 52%, 900px);
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+}
+@container (max-width: 740px) {
+  .canvas-layout.is-side > .agent-session-view {
+    display: none;
+  }
+  .canvas-layout.is-side .widget-canvas {
+    width: 100%;
+    border: 0;
+  }
+}
+.widget-canvas :is(.wc-head, .wc-tools, .wc-history, .wc-foot, .wc-error) {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.widget-canvas .wc-head {
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 44px;
+}
+.wc-head strong,
+.wc-head select {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+  font-size: 13px;
+}
+.wc-head > svg {
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+.wc-version {
+  background: var(--bg-code);
+  color: var(--ink-muted);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+.wc-spacer {
+  flex: 1;
+}
+.widget-canvas :is(button, select, input) {
+  color: inherit;
+  font: inherit;
+}
+.widget-canvas :is(.wc-head, .wc-tools, .wc-history, .wc-foot, .wc-box, .wc-error) button {
+  flex-shrink: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  white-space: nowrap;
+}
+.widget-canvas button svg {
+  width: 14px;
+  height: 14px;
+}
+.widget-canvas :is(.wc-head, .wc-tools, .wc-history, .wc-foot, .wc-box, .wc-error) button:hover {
+  background: var(--bg-hover);
+}
+.widget-canvas :is(.wc-head, .wc-tools) button[aria-pressed='true'],
+.widget-canvas .wc-box button.wc-primary {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.widget-canvas button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.widget-canvas :is(select, input) {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+}
+.wc-history,
+.wc-note,
+.wc-box {
+  background: var(--bg-code);
+}
+.wc-note {
+  padding: 6px 16px;
+  color: var(--ink-muted);
+}
+.wc-box {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.wc-box img {
+  max-width: 100%;
+  max-height: 160px;
+  object-fit: contain;
+}
+.wc-box > div {
+  justify-self: end;
+}
+.wc-error {
+  color: var(--status-danger-ink);
+}
+.wc-preview:not([hidden]),
+.aha-widget-stage.is-canvas,
+.aha-widget-stage.is-canvas .aha-widget-frame {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.wc-preview:not([hidden]) {
+  min-height: 150px;
+}
+.wc-source {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+.wc-source section {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+  border-right: 1px solid var(--border-subtle);
+}
+.wc-source section > strong {
+  display: block;
+  margin-bottom: 8px;
+}
+.widget-canvas .wc-foot {
+  border-bottom: 0;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  justify-content: space-between;
+}
+.wc-foot button {
+  color: var(--accent-text);
+}
+
+.widget-canvas {
+  position: relative;
+  container-type: inline-size;
+}
+.wc-head button[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--accent-text);
+}
+.wc-collection {
+  position: absolute;
+  inset: 44px 0 0;
+  z-index: 5;
+  overflow: auto;
+  background: var(--bg-surface);
+  padding: 20px 16px;
+}
+.wc-collection :is(header, div, button, label) {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.wc-collection header {
+  margin-bottom: 20px;
+  font-size: 15px;
+}
+.wc-collection small,
+.wc-collection time {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+.wc-collection button {
+  padding: 7px;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+  background: transparent;
+}
+.wc-collection button:is(:hover, [aria-current='true'], [aria-pressed='true']) {
+  background: var(--bg-hover);
+  color: var(--ink-strong);
+}
+.wc-collection label {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  min-width: 0;
+  padding: 6px 9px;
+  flex: 1;
+}
+.wc-collection input {
+  min-width: 0;
+  outline: 0;
+  background: transparent;
+  border: 0;
+  flex: 1;
+  color: inherit;
+}
+.wc-collection label:focus-within {
+  border-color: var(--focus-ring);
+}
+.wc-collection svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.wc-columns {
+  background: var(--bg-hover-subtle);
+  margin: 12px 0 4px;
+  color: var(--ink-muted);
+}
+.wc-collection button.wc-entry {
+  padding: 12px 8px;
+  width: 100%;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.wc-entry span {
+  flex: 1;
+  text-align: left;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.wc-entry time {
+  min-width: 75px;
+  text-align: right;
+}
+.wc-collection p {
+  color: var(--ink-muted);
+  text-align: center;
+  padding: 30px 0;
+}
+@container (max-width:455px) {
+  .widget-canvas .wc-tools {
+    gap: 1px;
+    padding-inline: 5px;
+  }
+  .widget-canvas .wc-tools button {
+    padding-inline: 5px;
+    gap: 3px;
+  }
+}
+
+.widget-canvas .wc-collection input:focus-visible {
+  outline: none;
+}
+.wc-collection time {
+  font-variant-numeric: tabular-nums;
+}

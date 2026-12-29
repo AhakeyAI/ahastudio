@@ -189,8 +189,11 @@ async function backupOnce(source: BackupSource, opts: CreateBackupOptions): Prom
         let unstable = refs.pendingSharedWrites > 0 || refs.pendingMemoryWrites > 0;
         if (refs.pendingSharedWrites) missing.push({ kind: 'pending-write', path: 'shared-space', reason: `${refs.pendingSharedWrites} pending write(s)` });
         if (refs.pendingMemoryWrites) missing.push({ kind: 'pending-write', path: 'memory', reason: `${refs.pendingMemoryWrites} pending write(s)` });
+        // The renderer may be promoting a marked screenshot while this snapshot is taken.
+        const claimed = new Set(refs.attachments);
         for (const root of BACKUP_ASSET_ROOTS) {
           for (const rel of await listFiles(join(opts.profileRoot, root))) {
+            if (root === 'attachments' && /^[^/]+\/web-[0-9a-f-]{36}\.png$/i.test(rel) && !claimed.has(rel)) continue;
             const path = `${root}/${rel}`;
             const copied = await copyStable(inside(opts.profileRoot, path), inside(join(staging, 'assets'), path)).catch(() => null);
             if (!copied) { unstable = true; missing.push({ kind: root === 'attachments' ? 'attachment' : 'asset', path, reason: 'changed while copying' }); continue; }

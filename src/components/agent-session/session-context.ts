@@ -27,14 +27,17 @@ export const AgentSessionContext = createContext<AgentSessionContextValue>({ cwd
 export const useAgentSession = () => useContext(AgentSessionContext);
 
 /** Same path as terminal links: the main process validates the target, then opens or reveals it. */
-export async function openSessionTarget(target: string, session: AgentSessionContextValue): Promise<void> {
+export async function openSessionTarget(target: string, session: AgentSessionContextValue, task?: { workstreamId: string; taskId: string }): Promise<void> {
   const openLink = window.vibeMeet?.shellPty?.openLink;
   if (!openLink) {
     session.onNotify?.('当前环境不支持打开链接');
     return;
   }
   try {
-    const res = await openLink({ target, ...(session.cwd ? { cwd: session.cwd } : {}) });
+    const source = /^https?:\/\//i.test(target) && (task || session.sessionId)
+      ? { ...task, ...(session.sessionId ? { targetKey: 'session:' + session.sessionId } : {}) }
+      : undefined;
+    const res = await openLink({ target, ...(session.cwd ? { cwd: session.cwd } : {}), ...(source ? { source } : {}) });
     if (!res.ok) session.onNotify?.(res.error ?? `无法打开：${target}`);
   } catch (error) {
     session.onNotify?.(error instanceof Error ? error.message : `无法打开：${target}`);

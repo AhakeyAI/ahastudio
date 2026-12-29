@@ -14,20 +14,22 @@ const UPDATE_MS = 250;
 
 /** A value the widget wants to hand over; it is told how that went through `settle`. */
 export interface WidgetAsk {
+  valid: () => Promise<boolean>;
   kind: 'send' | 'fill';
   json: string;
   settle: (result: { ok: true } | { ok: false; error: string }) => void;
 }
 
-interface Opened { frame: string; url: string; state: WidgetStateSnapshot; windows: WidgetWindow[] }
+interface Opened { frame: string; url: string; state: WidgetStateSnapshot; windows: WidgetWindow[]; readOnly: boolean; snapshotAt: number | null }
 
-export function WidgetFrame({ id, name, version, network, place, height, onHeight, onAsk, onTouched }: {
+export function WidgetFrame({ id, name, version, network, readOnly, place, height, onHeight, onAsk, onTouched }: {
   id: string;
   name: string;
   version: number;
   /** Fixed when the frame loads, so a change loads it again. */
   network: boolean;
-  place: 'inline' | 'dialog';
+  place: WidgetWindow['place'];
+  readOnly: boolean;
   /** Pixels; undefined lets CSS size it. */
   height?: number;
   onHeight?: (height: number) => void;
@@ -49,6 +51,8 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
     let live = true;
     let frame: string | null = null;
     let state: WidgetStateSnapshot | null = null;
+    let writes = Promise.resolve();
+    let sentRevision = -1;
     let windows: WidgetWindow[] = [];
     // One per loaded document: a page that reloaded itself never gets answers meant for the one before.
     let flight: StateFlight | null = null;
@@ -63,7 +67,14 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       windows: windows.map(({ frame: one, version: shown, place: where, visible, since, value }) => ({ frame: one, version: shown, place: where, visible, since, value, me: one === frame })),
     });
 
+    let revoked = false;
     const stopEvents = widgetRecords.onEvent((event) => {
+      if (readOnly || revoked) return;
+      if (event.kind === 'windows' && event.id === id && frame && !event.windows.some(w => w.frame === frame)) {
+        revoked = true;
+        flight = null;
+        return;
+      }
       if (event.kind === 'state' && event.id === id) {
         if (state && event.revision < state.revision) return;
         state = { revision: event.revision, value: event.value };
@@ -75,19 +86,24 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
     });
 
     const onMessage = (event: MessageEvent) => {
-      if (!frame || !event.source || event.source !== iframe.current?.contentWindow) return;
+      if (revoked || !frame || !event.source || event.source !== iframe.current?.contentWindow) return;
       const message = widgetMessage(event.data);
       if (!message) return;
       const own = frame;
       // Moving from one frame straight into another fires no blur, so what a frame says while focused counts too.
       if (document.activeElement === iframe.current) touched();
       if (message.kind === 'ready') {
-        flight = new StateFlight((value) => send({ kind: 'state', value: value.value, revision: value.revision }));
+        flight = new StateFlight((value) => {
+          sentRevision = value.revision;
+          send({ kind: 'state', value: value.value, revision: value.revision });
+        });
         sentErrors = new Set();
         send({ kind: 'theme', theme: widgetTheme.get() });
         if (state) flight.push(state);
-        sendWindows();
-        void api.update({ frame: own, ready: true });
+        if (!readOnly) sendWindows();
+        const rect = iframe.current.getBoundingClientRect();
+        void api.update({ frame: own, ready: true, visible: document.visibilityState === 'visible' &&
+          rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.left < innerWidth && rect.top < innerHeight });
         return;
       }
       const loaded = flight;
@@ -95,6 +111,10 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       const settled = (call: string, result: Record<string, unknown>) => {
         if (live && flight === loaded) send({ kind: 'settled', id: call, ...result });
       };
+      if (readOnly && message.kind !== 'size') {
+        if ('id' in message) settled(message.id, { ok: false, error: 'historical preview is read only' });
+        return;
+      }
       switch (message.kind) {
         case 'size':
           grown(message.height);
@@ -115,10 +135,14 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
             settled(message.id, result);
             loaded.end(change);
           };
-          void api.change({ frame: own, ops: message.ops }).then(
-            (res) => done(res.ok ? { ok: true, revision: res.value.revision } : { ok: false, error: res.detail ?? res.error }),
-            () => done({ ok: false, error: 'the change was not saved' }),
-          );
+          writes = writes.then(async () => {
+            if (!live || flight !== loaded) return;
+            if (message.revision !== sentRevision) return done({ ok: false, error: 'stale widget state' });
+            const res = await api.change({ frame: own, revision: message.revision, ops: message.ops });
+            if (!live || flight !== loaded) return;
+            if (res.ok) sentRevision = res.value.revision;
+            done(res.ok ? { ok: true, revision: res.value.revision } : { ok: false, error: res.detail ?? res.error });
+          }).catch(() => done({ ok: false, error: 'the change was not saved' }));
           return;
         }
         case 'presence-set':
@@ -131,7 +155,14 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
             settled(message.id, { ok: false, error: `aha.${message.kind} works only from the person's click in the widget` });
             return;
           }
-          heard({ kind: message.kind, json: message.json, settle: (result) => settled(message.id, result) });
+          const revision = message.revision;
+          heard({ kind: message.kind, json: message.json, settle: (result) => settled(message.id, result),
+            valid: async () => {
+              await writes;
+              if (flight !== loaded || sentRevision !== revision) return false;
+              const result = await api.validate({ frame: own, id, version, revision });
+              return live && flight === loaded && result.ok && result.value;
+            } });
       }
     };
     window.addEventListener('message', onMessage);
@@ -146,7 +177,8 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
         if (live) setError(res.error);
         return;
       }
-      if (!live) {
+      if (!live || res.value.readOnly !== readOnly) {
+        if (live) setError('版本已更新，请重新打开');
         void api.close({ frame: res.value.frame });
         return;
       }
@@ -164,7 +196,7 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       post.current = () => {};
       if (frame) void api.close({ frame });
     };
-  }, [id, version, network, place, heard, grown, touched]);
+  }, [id, version, network, readOnly, place, heard, grown, touched]);
 
   useEffect(() => post.current({ kind: 'theme', theme }), [theme]);
 
@@ -189,11 +221,12 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
       void api.update({ frame: frameId, ...now });
     };
     const soon = () => { timer ??= setTimeout(report, UPDATE_MS); };
-    const seen = new IntersectionObserver((entries) => { onScreen = Boolean(entries.at(-1)?.isIntersecting); soon(); });
+    const visibility = () => { clearTimeout(timer); report(); };
+    const seen = new IntersectionObserver((entries) => { onScreen = Boolean(entries.at(-1)?.isIntersecting); visibility(); });
     const sized = new ResizeObserver(soon);
     seen.observe(element);
     sized.observe(element);
-    const offActivity = subscribeDocumentActivity(soon);
+    const offActivity = subscribeDocumentActivity(visibility);
     return () => {
       clearTimeout(timer);
       seen.disconnect();
@@ -206,15 +239,19 @@ export function WidgetFrame({ id, name, version, network, place, height, onHeigh
   if (error) return <div className="aha-widget-note" role="alert">{error}</div>;
   if (!opened) return <div className="aha-widget-frame" style={style} aria-busy="true" />;
   return (
+    <>
+    {opened.readOnly && place !== 'canvas' && <div className="aha-widget-note">历史版本 · 离线只读 · {opened.snapshotAt ? '数据快照 ' + new Date(opened.snapshotAt).toLocaleString() : '无数据快照，仅恢复界面'}</div>}
     <iframe
+      data-widget-frame={opened.frame}
       ref={iframe}
       key={opened.url}
       className="aha-widget-frame"
       style={style}
       src={opened.url}
       aria-label={`组件：${name}`}
-      sandbox="allow-scripts allow-forms allow-modals"
+      sandbox={opened.readOnly ? 'allow-scripts' : 'allow-scripts allow-forms allow-modals'}
       referrerPolicy="no-referrer"
     />
+    </>
   );
 }

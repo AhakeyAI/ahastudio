@@ -1,11 +1,11 @@
 // A widget's frame with what only the person may decide drawn outside it: sending a value to the conversation and
 // letting the widget reach the network.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowUp } from 'lucide-react';
 import { composerTargets } from '../../lib/composer-targets';
 import { widgetSendText, widgetValueText } from '../../lib/widget-bridge';
-import { widgetHeights, widgetsApi } from '../../lib/widget-client';
+import { useWidgetsEnabled, widgetHeights, widgetsApi } from '../../lib/widget-client';
 import type { WidgetRecord } from '../../types';
 import { useAgentSession } from '../agent-session/session-context';
 import { Button } from '../ui';
@@ -58,12 +58,50 @@ export function NetworkBar({ record, onClose }: { record: WidgetRecord; onClose:
   );
 }
 
-export function WidgetStage({ record, version, place, onTouched }: {
+type StageProps = {
   record: WidgetRecord;
   version: number;
-  place: 'inline' | 'dialog';
+  place: 'inline' | 'dialog' | 'canvas';
   onTouched?: () => void;
-}) {
+  suspended?: boolean;
+};
+
+// Claim before mounting the bridge. Dialogs take precedence over the canvas and inline cards.
+const claims = new Map<symbol, { id: string; priority: number }>();
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function notify() { for (const listener of listeners) listener(); }
+
+export function WidgetStage(props: StageProps) {
+  const { record, place } = props;
+  const enabled = useWidgetsEnabled();
+  const { hidden, sessionId } = useAgentSession();
+  const active = enabled && !hidden && sessionId === record.sessionId;
+  // An old card can sit beside a live canvas. Its offline preview never claims the live bridge.
+  const historicalCard = place === 'inline' && props.version !== record.latest;
+  const [key] = useState(() => Symbol());
+  useLayoutEffect(() => {
+    if (!active || historicalCard) return;
+    claims.set(key, { id: record.id, priority: { inline: 1, canvas: 2, dialog: 3 }[place] });
+    notify();
+    return () => { claims.delete(key); notify(); };
+  }, [active, historicalCard, record.id, key, place]);
+  const selected = useSyncExternalStore(subscribe, () => {
+    let best = 0, owner;
+    for (const [token, claim] of claims) {
+      if (claim.id === record.id && claim.priority > best) { best = claim.priority; owner = token; }
+    }
+    return owner === key;
+  }, () => false);
+  if (!active || props.suspended) return null;
+  if (!selected && !historicalCard) return <div className="aha-widget-note">已在其他视图中打开</div>;
+  return <ActiveStage key={props.version + ':' + record.network} {...props} />;
+}
+
+function ActiveStage({ record, version, place, onTouched }: StageProps) {
   const { sessionId, sendMessage, onNotify } = useAgentSession();
   const [height, setHeight] = useState(() => widgetHeights.get(record.id, version) ?? DEFAULT_HEIGHT);
   const [ask, setAsk] = useState<WidgetAsk | null>(null);
@@ -85,7 +123,8 @@ export function WidgetStage({ record, version, place, onTouched }: {
     setHeight(next);
   }, [record.id, version]);
 
-  const onAsk = (next: WidgetAsk) => {
+  const onAsk = async (next: WidgetAsk) => {
+    if (!await next.valid()) return next.settle({ ok: false, error: 'stale widget' });
     if (!own || !sessionId || !sendMessage) {
       next.settle({ ok: false, error: 'this conversation takes no messages now' });
       onNotify?.('这个会话现在不能接收消息');
@@ -111,6 +150,11 @@ export function WidgetStage({ record, version, place, onTouched }: {
       drop('the person declined');
       return;
     }
+    if (!await current.valid() || pending.current !== current) {
+      if (pending.current === current) drop('stale widget');
+      onNotify?.('组件已变化，请重新确认');
+      return;
+    }
     const sent = await sendMessage?.(widgetSendText({ name: record.name, version }, current.json));
     if (pending.current !== current) return;
     // A failed send already told the person why; the bar stays so they can try again.
@@ -127,6 +171,7 @@ export function WidgetStage({ record, version, place, onTouched }: {
         name={record.name}
         version={version}
         network={record.network}
+        readOnly={version !== record.latest}
         place={place}
         {...(place === 'inline' ? { height, onHeight } : {})}
         onAsk={onAsk}

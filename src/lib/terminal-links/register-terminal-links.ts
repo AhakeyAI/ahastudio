@@ -86,7 +86,8 @@ export function registerTerminalLinks(
     const api = typeof window !== 'undefined' ? window.vibeMeet?.shellPty?.openLink : undefined;
     if (!api) return;
     try {
-      const res = await api({ target, cwd: cwdOverride ?? options.getCwd() });
+      const pty = /^https?:\/\//i.test(target) ? session.getPtyId?.() : undefined;
+      const res = await api({ target, cwd: cwdOverride ?? options.getCwd(), ...(pty ? { source: { targetKey: 'pty:' + pty } } : {}) });
       if (!res.ok) {
         options.onNotify?.(res.error || `无法打开：${target}`);
       } else if (res.action === 'revealed') {

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { REPO_ROOT } from './harness.mjs';
 
 /** A `codex` on the isolated PATH that speaks the app-server protocol from the shared mock. */
-export function installMockCodex(ctx) {
+export function installMockCodex(ctx, { browser = false } = {}) {
   const bin = join(ctx.root, 'bin');
   const entry = join(bin, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   const trace = join(ctx.root, 'codex-trace.jsonl');
@@ -17,7 +17,7 @@ export function installMockCodex(ctx) {
   writeFileSync(entry, `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args.includes('--version')) console.log('codex-cli 0.150.0');
-else if (args.includes('app-server')) { process.argv.splice(2, Infinity, 'normal', ${JSON.stringify(trace)}); await import(${JSON.stringify(mock)}); }
+else if (args.includes('app-server')) { process.argv.splice(2, Infinity, ${JSON.stringify(browser ? 'browser' : 'normal')}, ${JSON.stringify(trace)}${browser ? ', ...args' : ''}); await import(${JSON.stringify(mock)}); }
 `);
   if (process.platform === 'win32') writeFileSync(join(bin, 'codex.cmd'), '@"node" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
   else {

@@ -117,6 +117,8 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
   const loaded: ((state: any) => void)[] = [];
   let showings = 0;
   const pending = () => batches.filter((batch) => batch.revision === undefined).length;
+  // The displayed draft includes all optimistic batches that have not yet arrived in a state push.
+  const displayedRevision = () => revision + batches.length;
   const call = (watcher: (...args: any[]) => void, ...args: unknown[]) => { try { watcher(...args); } catch (error) { console.error(error); } };
   const show = () => {
     if (server === undefined) return;
@@ -147,7 +149,7 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
       const ops = diffState(shown, JSON.parse(JSON.stringify(draft)));
       if (!ops.length) return;
       const batch: Batch = { id: '', ops };
-      const answer = ask('change', { ops });
+      const answer = ask('change', { ops, revision: displayedRevision() });
       batch.id = `change-${calls}`;
       batches.push(batch);
       show();
@@ -225,8 +227,14 @@ function widgetBridge(config: BridgeConfig, applyOps: typeof applyWidgetOps, dif
   Object.defineProperty(win, 'aha', { enumerable: false, value: Object.freeze({
     state,
     presence,
-    send: async (value: unknown) => { await ask('send', { json: json(value, config.sendMax, 'aha.send') }); },
-    fill: async (value: unknown) => { await ask('fill', { json: json(value, config.sendMax, 'aha.fill') }); },
+    send: async (value: unknown) => {
+      if (shown === undefined) await getState();
+      await ask('send', { json: json(value, config.sendMax, 'aha.send'), revision: displayedRevision() });
+    },
+    fill: async (value: unknown) => {
+      if (shown === undefined) await getState();
+      await ask('fill', { json: json(value, config.sendMax, 'aha.fill'), revision: displayedRevision() });
+    },
     theme: Object.freeze({
       get dark() { return theme.dark; },
       watch(watcher: (theme: { dark: boolean }) => void) {

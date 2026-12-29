@@ -148,11 +148,12 @@ function installStubsScript() {
  * Launches the real built app hidden, installs the dialog stubs, asserts the isolation guards and
  * returns the launch handle. `ctx` tracks it for artifacts and teardown.
  */
-export async function launchApp(ctx, { label } = {}) {
+export async function launchApp(ctx, { label, deviceScale } = {}) {
   const index = ctx.launches.length;
+  if (deviceScale !== undefined) assert.ok([1, 1.25, 1.5, 2].includes(deviceScale));
   const electronApp = await electron.launch({
     executablePath: electronBinary,
-    args: [REPO_ROOT, `--user-data-dir=${ctx.userData}`],
+    args: [REPO_ROOT, `--user-data-dir=${ctx.userData}`, ...(deviceScale ? [`--force-device-scale-factor=${deviceScale}`] : [])],
     cwd: REPO_ROOT,
     env: ctx.env,
     timeout: 60_000,

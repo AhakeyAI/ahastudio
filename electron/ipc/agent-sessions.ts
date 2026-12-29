@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MarkupDeliveries, reconcileMarkup, webImages, isWebImage } from '../browser/markup.js';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -51,12 +52,16 @@ const createSchema = z.object({
   effort: optionalName,
   network: z.boolean().optional(),
 }).strict().refine((input) => input.policy || input.permission, 'policy or permission is required');
-const sendSchema = z.object({
+const messageFields = z.object({
   hostComposed: z.literal(true).optional(),
   id, text: z.string().max(512_000), policy: policy.optional(), permission: permission.optional(), model: optionalName, effort: optionalName,
   network: z.boolean().optional(), freshContext: z.boolean().optional(),
   attachments: z.array(attachmentSchema).max(MAX_ATTACHMENTS).optional(),
-}).strict().refine((input) => input.text.trim() || input.attachments?.length, 'Message is empty');
+}).strict();
+const sendSchema = messageFields.refine(input => input.text.trim() || input.attachments?.length, 'Message is empty');
+const enqueueSchema = messageFields.extend({ webImages: webImages.optional() }).refine(input =>
+  (input.text.trim() || input.attachments?.length || input.webImages?.length) &&
+  (input.attachments?.length ?? 0) + (input.webImages?.length ?? 0) <= MAX_ATTACHMENTS);
 const goalActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('show') }).strict(),
   z.object({ type: z.literal('clear') }).strict(),
@@ -66,7 +71,10 @@ const goalActionSchema = z.discriminatedUnion('type', [
 ]);
 const goalSchema = z.object({ id, action: goalActionSchema }).strict();
 const feedbackSchema = z.object({ id, reason: z.string().max(4_000).optional() }).strict();
-const unqueueSchema = z.object({ id, messageId: z.string().min(1).max(64) }).strict();
+const unqueueSchema = z.object({
+  id, messageId: z.string().min(1).max(64), discard: z.boolean().optional(),
+  webBudget: z.number().int().min(0).max(32 * 1024 * 1024).optional(),
+}).strict();
 const catalogSchema = z.object({ id, reload: z.boolean().optional() }).strict();
 const modelsSchema = z.object({ id: id.optional() }).strict();
 const searchSchema = z.object({ id, query: z.string().max(200) }).strict();
@@ -137,6 +145,8 @@ export function registerAgentSessionsIpc(
   ctx: IpcContext,
   manager: AgentSessionManager,
   options: {
+    ownsWidget?: (sessionId: string, id: string) => boolean;
+    confirmClose?: (sessionId: string) => Promise<boolean>;
     /** Models, skills, plugins, and file search; without it the composer offers none of them. */
     catalog?: CodexCatalog;
     inspectRuntime?: (cwd: string, probe: boolean) => Promise<CodexRuntimeReport>;
@@ -149,6 +159,7 @@ export function registerAgentSessionsIpc(
      * released for a grace period. Without it they are removed at once.
      */
     attachmentClaims?: AttachmentClaimPort;
+    skipAttachmentCleanup?: boolean;
     /** Durable history of every timeline, for older pages and full output; without it only conversations page. */
     history?: TimelineHistoryReader;
     /** Native drivers the person can start sessions with. */
@@ -203,6 +214,9 @@ export function registerAgentSessionsIpc(
         if (!await requireCatalog().findSkill(cwd, attachment.path)) throw new Error(`技能 ${attachment.name} 不可用`);
       } else {
         const path = resolve(attachment.path);
+        if (isWebImage({ type: 'localImage', path }) && relative(imagesDir(sessionId), path) === basename(path)) {
+          throw new Error('请通过网页引用重新添加标注');
+        }
         if (!isInside(imagesDir(sessionId), path) || !existsSync(path)) throw new Error('附件已失效，请重新添加');
       }
     }
@@ -221,8 +235,20 @@ export function registerAgentSessionsIpc(
     })().catch((error) => console.warn('[agent-sessions] attachment cleanup skipped:', error));
   };
   // Images of sessions that no longer exist (closed, or dropped from history) are removed at start.
-  if (options.attachmentClaims) collect();
-  else if (options.attachmentsDir) {
+  const markup = new MarkupDeliveries();
+  if (!options.skipAttachmentCleanup && options.attachmentClaims && options.attachmentsDir && existsSync(options.attachmentsDir())) {
+    const pending = new Set<string>();
+    for (const session of manager.list()) {
+      for (const message of session.queued ?? []) {
+        markup.remember(message.markupRefs ?? []);
+        for (const ref of message.markupRefs ?? []) if (ref.digest !== 'text') pending.add(session.id + '/web-' + ref.id + '.png');
+      }
+    }
+    void reconcileMarkup(options.attachmentsDir(), options.attachmentClaims, pending)
+      .catch(() => console.warn('[browser] screenshot cleanup deferred'));
+  }
+  if (!options.skipAttachmentCleanup && options.attachmentClaims) collect();
+  else if (!options.skipAttachmentCleanup && options.attachmentsDir) {
     try {
       const known = new Set(manager.list().map((session) => session.id));
       for (const entry of readdirSync(options.attachmentsDir(), { withFileTypes: true })) {
@@ -305,16 +331,35 @@ export function registerAgentSessionsIpc(
     if (delivery.status !== 'accepted') throw new Error(delivery.reason);
     return {};
   });
-  secure('enqueue', sendSchema, async ({ id: sessionId, ...message }) => {
+  secure('enqueue', enqueueSchema, async ({ id: sessionId, webImages: images, ...message }) => {
     if (message.attachments?.length) await checkAttachments(sessionId, message.attachments);
+    if (images?.length) {
+      if (images.some((image) => image.source.startsWith('aha-widget://') &&
+          !options.ownsWidget?.(sessionId, new URL(image.source).host))) throw Error('画布只能引用到原会话');
+      if(images.some(i=>i.dataUrl)){
+        const owner = requireCapability(sessionId, 'images', '图片');
+        const models = owner.provider === 'codex' && catalog ? await catalog.listModels() : manager.models(sessionId);
+        const selected = message.model ?? requireCapability(sessionId, 'images', '图片').model;
+        const model = models.find(m => selected ? m.id === selected || m.model === selected : m.isDefault);
+        if (model && !model.images) throw Error('当前模型不接收图片，请切换模型后重试');
+      }
+      const info = sessionInfo(sessionId);
+      options.assertWritable?.(sessionId);
+      if (info.status === 'closed' || info.handoff || message.hostComposed) throw Error('会话已不可写');
+      return markup.submit(sessionId, imagesDir(sessionId), images, (items, refs) =>
+        manager.enqueue(sessionId, { ...message, attachments: [...(message.attachments ?? []), ...items] }, refs));
+    }
     const result = await manager.enqueue(sessionId, message);
     if (!result.ok) throw new Error(result.error);
     return { queued: result.queued };
   });
   secure('unqueue', unqueueSchema, (input) => {
+    // No await between preflight and removal. Failed reads must not consume the message.
+    const queued = options.attachmentsDir && manager.sessionInfo(input.id)?.queued.find(q => q.id === input.messageId);
+    const finish = queued && markup.prepareTake(input.id, imagesDir(input.id), queued.attachments, input.discard, input.webBudget, queued.markupRefs);
     const message = manager.unqueue(input.id, input.messageId);
     if (!message) throw new Error('这条消息已经发出或已移除');
-    return { message };
+    return { message: finish ? { ...message, ...finish() } : message };
   });
   secure('resume-queue', targetSchema, (input) => {
     if (!manager.resumeQueue(input.id)) throw new Error('会话不存在');
@@ -389,6 +434,7 @@ export function registerAgentSessionsIpc(
     return {};
   });
   secure('close', targetSchema, async (input) => {
+    if (options.confirmClose && !await options.confirmClose(input.id)) throw Error('已取消删除，画布仍在原会话中');
     await manager.close(input.id);
     if (options.attachmentClaims) collect();
     else if (options.attachmentsDir) rmSync(imagesDir(input.id), { recursive: true, force: true });

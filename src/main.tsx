@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './components/ui/ui.css';
 import './styles.css';
+// Recovered references can appear before the lazy editor is opened.
+import './components/markup/markup.css';
 import { bindDocumentAppearance } from './lib/document-theme';
 import { terminalSessionStore } from './lib/terminal-session-store';
 import { AppErrorBoundary } from './components/AppErrorBoundary';

@@ -45,6 +45,8 @@ export interface OrchestrationSettings {
   autoMemoryEnabled?: false;
   /** Agents may show interactive HTML widgets in the person's conversations (default on; stored only when off). */
   htmlWidgetsEnabled?: false;
+  widgetCanvasEnabled?: false;
+  agentBrowserEnabled?: false;
   /** Background memory tidy-up: on by default, each night at 03:00 local time. */
   memoryTidyUp?: MemoryTidyUpSettings;
   /** Sub-agent turns (Workstream agents and Swarm members) running at once; 0 = no cap. Stored only when not the default. */
@@ -103,6 +105,8 @@ export function normalizeOrchestrationSettings(
     // Project Brain's retired switches (brainChangeProposals / brainDistillation / brainMaintenance) are read and dropped.
     ...(raw.autoMemoryEnabled === false ? { autoMemoryEnabled: false as const } : {}),
     ...(raw.htmlWidgetsEnabled === false ? { htmlWidgetsEnabled: false as const } : {}),
+    ...(raw.widgetCanvasEnabled === false ? { widgetCanvasEnabled: false as const } : {}),
+    ...(raw.agentBrowserEnabled === false ? { agentBrowserEnabled: false as const } : {}),
     ...(normalizeMemoryTidyUp(raw.memoryTidyUp) ? { memoryTidyUp: normalizeMemoryTidyUp(raw.memoryTidyUp)! } : {}),
     ...(agentModels ? { agentModels } : {}),
     ...(taskKinds ? { taskKinds } : {}),

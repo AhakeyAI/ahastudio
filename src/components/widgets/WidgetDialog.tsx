@@ -5,7 +5,7 @@ import { ArrowLeft, AtSign, ClipboardPaste, LayoutDashboard, Trash2 } from 'luci
 import { composerTargets } from '../../lib/composer-targets';
 import { formatRelativeTime } from '../../lib/worker-timeline-model';
 import { widgetMention } from '../../lib/widget-bridge';
-import { useWidget, useWidgets, widgetsApi } from '../../lib/widget-client';
+import { openCanvas, useCanvasEnabled, useWidget, useWidgets, widgetsApi } from '../../lib/widget-client';
 import type { WidgetRecord } from '../../types';
 import { CodeBlock } from '../agent-session/SessionCode';
 import { useAgentSession } from '../agent-session/session-context';
@@ -32,6 +32,7 @@ export function WidgetDialog({ sessionId, start, onClose }: { sessionId: string;
 
 function OneWidget({ shown, onBack, onClose }: { shown: Shown; onBack?: () => void; onClose: () => void }) {
   const record = useWidget(shown.id);
+  const canvasEnabled = useCanvasEnabled();
   const [tab, setTab] = useState(shown.tab);
   useEffect(() => { if (record === null) (onBack ?? onClose)(); }, [record, onBack, onClose]);
   if (!record) return <DialogTitle>组件</DialogTitle>;
@@ -43,10 +44,10 @@ function OneWidget({ shown, onBack, onClose }: { shown: Shown; onBack?: () => vo
         <DialogTitle>{record.name}</DialogTitle>
         <span className="aha-widget-dim">第 {version} 版</span>
         <span className="aha-widget-space" />
+        {canvasEnabled && <Button size="sm" variant="ghost" onClick={() => { openCanvas(record, version); onClose(); }}>在画布中打开</Button>}
         <Segmented value={tab} onValueChange={setTab} options={[{ value: 'view', label: '界面' }, { value: 'source', label: '源码' }]} aria-label="显示内容" />
       </div>
-      {/* The page stays loaded under the source, with whatever was typed into it. */}
-      <div className="aha-widget-dialog-body" hidden={tab !== 'view'}><WidgetStage record={record} version={version} place="dialog" /></div>
+      <div className="aha-widget-dialog-body" hidden={tab !== 'view'}><WidgetStage record={record} version={version} place="dialog" suspended={tab !== 'view'} /></div>
       {tab === 'source' && <Source id={record.id} version={version} />}
     </>
   );

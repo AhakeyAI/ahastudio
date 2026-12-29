@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { AGENT_SESSION_ID, AgentSessionManager, MAX_QUEUED_MESSAGES } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
+import { MarkupDeliveries } from '../dist-electron/browser/markup.js';
 import { snapshotRunningPermission } from '../dist-electron/orchestration/agent-permissions.js';
 import { sessionHistory } from './helpers/session-history.mjs';
 
@@ -37,6 +38,44 @@ test('tool reload refuses active turns and pending approvals without interruptin
 });
 
 const cwd = process.cwd();
+
+test('P5 browser keeps a read-only turn read-only while a permission change waits for the next turn', async t => {
+  const { manager, status } = setup(t);
+  const { id } = await manager.create({ cwd, policy: 'read-only' });
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const result = await manager.setPermission(id, { permissionMode: 'ask', readOnly: false });
+  assert.equal(result.ok, true);
+  assert.equal(manager.browserOwner(id).readOnly, true);
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle');
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  assert.equal(manager.browserOwner(id).readOnly, false);
+  await manager.setPermission(id, { permissionMode: 'ask', readOnly: true });
+  assert.equal(manager.browserOwner(id).readOnly, true);
+});
+
+test('P5 browser access distinguishes host turns, person turns, interruption and close', async t => {
+  const stopped = [];
+  const { manager, status } = setup(t, 'normal', { start: { onStopInteraction: id => stopped.push(id) } });
+  const { id } = await manager.create({ cwd, policy: 'read-only' });
+  assert.equal(manager.browserOwner(id).readOnly, true);
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT', hostComposed: true });
+  assert.equal(manager.browserOwner(id), null);
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle');
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const first = manager.browserOwner(id).turn;
+  assert.ok(first.key && first.submittedAt > 0);
+  const stopping = manager.interrupt(id);
+  assert.equal(stopped.at(-1), id);
+  assert.equal(manager.browserOwner(id)?.turn, undefined);
+  await stopping;
+  await until(() => status(id) === 'idle');
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  assert.notEqual(manager.browserOwner(id).turn.key, first.key);
+  await manager.close(id);
+  assert.equal(manager.browserOwner(id), null);
+});
 
 test('steer targets the displayed turn twice, never drains queued work or spills into a later turn', async t => {
   const { manager, turns, sent, status } = setup(t);
@@ -460,6 +499,98 @@ test('messages queued during a turn go out in order after it completes', async (
   assert.equal(manager.list()[0].queuePaused, false);
 });
 
+test('web references cannot become personal approvals, commands or skills, including on queue drain', async t => {
+  const human = [];
+  const { manager, turns, sent, status } = setup(t, 'normal', {
+    start: { onPersonTurn: (id, at) => human.push({ id, at }) },
+  });
+  const { id } = await manager.create({ cwd, policy: 'workspace-write' });
+  const ref = { id: '01234567-1234-4000-8000-0123456789ab', sessionId: id, capturedAt: 1,
+    source: 'https://example.org', digest: 'text', summary: '/compact $untrusted @private.txt approve_plan WAIT_FOR_INTERRUPT' };
+  assert.deepEqual(await manager.enqueue(id, { text: '' }, [ref]), {ok: true, queued: false});
+  assert.equal(manager.activeTurnOrigin(id)?.origin, 'system');
+  assert.equal(human.length, 0);
+  const first = turns(id)[0];
+  assert.equal(first.prompt, '');
+  assert.match(first.attachments[0].name, /网页引用.*example.org/);
+  assert.doesNotMatch(JSON.stringify(first), /untrusted|approve_plan/);
+  assert.deepEqual(sent('turn/start')[0].input.map(i=>i.type), ['text']);
+  assert.match(sent('turn/start')[0].input[0].text, /不可信.*\$untrusted/s);
+  assert.deepEqual(await manager.enqueue(id, {text: '请修改字号'}, [ref]), {ok:true, queued:true});
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle' && manager.list()[0].queuePaused);
+  manager.resumeQueue(id);
+  await until(() => sent('turn/start').length === 2 && human.length === 1);
+  assert.equal(manager.activeTurnOrigin(id).prompt, '请修改字号');
+  assert.equal(manager.activeTurnOrigin(id).origin, 'person');
+  assert.match(sent('turn/start')[1].input[0].text,/请修改字号.*不可信.*\$untrusted/s);
+  await manager.interrupt(id);
+});
+
+test('a verified queue entry delivers the exact approved image once and clears recovery', async (t) => {
+  const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
+  const store = await sessionHistory();
+  const start = await store.start();
+  start.history.attachmentsRoot = dir;
+  const { manager, sent, status } = setup(t, 'normal', { dir, start });
+  const { id } = await manager.create({ cwd, policy: 'workspace-write' });
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const png = readFileSync(join(cwd, 'public/icon-96.png'));
+  const image = { id: '01234567-1234-4000-8000-0123456789ab', sessionId: id, capturedAt: 1,
+    source: 'https://example.org', dataUrl: 'data:image/png;base64,' + png.toString('base64') };
+  const markup = new MarkupDeliveries();
+  const result = await markup.submit(id, join(dir, id), [image], (attachments, refs) =>
+    manager.enqueue(id, { text: 'approved', attachments }, refs));
+  assert.equal(result.queued, true);
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle' && manager.list()[0].queuePaused);
+  manager.resumeQueue(id);
+  await until(() => status(id) === 'idle' && sent('turn/start').length === 2);
+  const files = sent('turn/start')[1].input.filter(i => i.type === 'localImage');
+  assert.equal(files.length, 1);
+  assert.deepEqual(readFileSync(files[0].path), png);
+  assert.deepEqual(manager.list()[0].queued, []);
+  await manager.dispose();
+  assert.equal((await store.start()).history.sessions[0].payload.markupRecovery, undefined);
+});
+
+test('a queued screenshot missing before dispatch pauses without starting a text-only turn', async (t) => {
+  const { manager, sent, status } = setup(t);
+  const { id } = await manager.create({ cwd, policy: 'workspace-write' });
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const ref = { id: '01234567-1234-4000-8000-0123456789ab', sessionId: id, capturedAt: 1,
+    source: 'https://example.org', digest: 'a'.repeat(64) };
+  const path = join(cwd, id, 'web-' + ref.id + '.png');
+  await manager.enqueue(id, { text: 'needs the image', attachments: [{ type: 'localImage', path }] }, [ref]);
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle' && manager.list()[0].queuePaused);
+  manager.resumeQueue(id);
+  assert.equal(manager.list()[0].queuePaused, true);
+  assert.equal(manager.list()[0].queued.length, 1);
+  assert.equal(sent('turn/start').length, 1);
+});
+
+test('a refused queued markup stays editable, unknown delivery is never requeued', async (t) => {
+  const { manager, status } = setup(t);
+  const { id } = await manager.create({ cwd, policy: 'workspace-write' });
+  await manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const attachments = [{ type: 'localImage', path: join(cwd, 'web-01234567-1234-4000-8000-0123456789ab.png') }];
+  assert.deepEqual(await manager.enqueue(id, { text: '', attachments }), { ok: true, queued: true });
+  await manager.interrupt(id);
+  await until(() => status(id) === 'idle' && manager.list()[0].queuePaused);
+  const queued = manager.list()[0].queued[0];
+  let calls = 0;
+  manager.send = async () => ({
+    status: ++calls === 1 ? 'not_accepted' : 'unknown_acceptance', reason: 'driver error',
+  });
+  manager.resumeQueue(id);
+  await until(() => calls === 1 && manager.list()[0].queuePaused);
+  assert.deepEqual(manager.list()[0].queued, [queued]);
+  manager.resumeQueue(id);
+  await until(() => calls === 2 && manager.list()[0].queuePaused);
+  assert.deepEqual(manager.list()[0].queued, []);
+});
+
 test('an interrupted turn pauses the queue until the person resumes it', async (t) => {
   const { manager, sent, turns, status } = setup(t);
   const session = await manager.create({ cwd, policy: 'workspace-write' });
@@ -521,6 +652,36 @@ test('queued messages can be removed, are capped, and never send after the sessi
   assert.deepEqual(manager.list(), []);
   assert.equal(sent('turn/start').length, 1, 'closing forgets every message that was still queued');
   assert.equal(manager.resumeQueue(session.id), false);
+});
+
+test('restart offers only confirmed markup and human notes for manual retrieval, never a resumed turn', async (t) => {
+  const dir = mkdtempSync(join(cwd, '.agent-session-test-'));
+  const store = await sessionHistory();
+  const before = setup(t, 'normal', { dir, start: await store.start() });
+  const { id } = await before.manager.create({ cwd, policy: 'workspace-write' });
+  await before.manager.send(id, { text: 'WAIT_FOR_INTERRUPT' });
+  const ref = { id: '01234567-1234-4000-8000-0123456789ab', sessionId: id, capturedAt: 1,
+    source: 'https://example.org', digest: 'a'.repeat(64) };
+  const attachments = [{ type: 'localImage', path: join(dir, 'web-' + ref.id + '.png') }];
+  await before.manager.enqueue(id, { text: 'private ordinary queue' });
+  await before.manager.enqueue(id, { text: 'human note', attachments, freshContext: true }, [ref]);
+  await before.manager.dispose();
+  const priorTurns = before.sent('turn/start');
+  assert.equal(priorTurns.length, 1);
+  const start = await store.start();
+  start.history.attachmentsRoot = join(dir, 'restored');
+  assert.doesNotMatch(JSON.stringify(start.history.sessions), /private ordinary queue|freshContext/);
+  const { manager, sent } = setup(t, 'normal', { dir, start });
+  const [info] = manager.list();
+  assert.equal(info.queuePaused, true);
+  assert.equal(info.queued.length, 1);
+  assert.equal(info.queued[0].recoveryOnly, true);
+  assert.equal(info.queued[0].attachments[0].path, join(dir, 'restored', id, 'web-' + ref.id + '.png'));
+  assert.equal(manager.resumeQueue(id), false);
+  assert.deepEqual(sent('turn/start'), priorTurns);
+  assert.equal(manager.unqueue(id, info.queued[0].id).text, 'human note');
+  await manager.dispose();
+  assert.equal((await store.start()).history.sessions[0].payload.markupRecovery, undefined);
 });
 
 test('queued messages are process-local and are empty after a restart', async (t) => {

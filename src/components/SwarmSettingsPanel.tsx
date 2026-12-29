@@ -57,7 +57,25 @@ export function SwarmSettingsPanel({ settings, saving, onSave }: {
             checked={settings.htmlWidgetsEnabled !== false}
             onChange={(e) => void onSave({ htmlWidgetsEnabled: e.target.checked })}
           />
-          <span>交互组件（默认开启）：模型可以在对话里放图表、对比、表单和可点击的界面原型。组件在隔离的框里运行，碰不到你的文件和账号，默认不联网；它要发消息时由你确认。已经打开的对话要重新加载工具后才生效。关闭后已有的组件仍可查看</span>
+          <span>交互组件（默认开启）。模型可以在对话中放入图表、表单或原型。组件默认离线，联网和发送消息需要你确认。关闭后停止显示组件和画布，保留已有数据。</span>
+        </label>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            disabled={saving || settings.htmlWidgetsEnabled === false}
+            checked={settings.htmlWidgetsEnabled !== false && settings.widgetCanvasEnabled !== false}
+            onChange={(e) => void onSave({ widgetCanvasEnabled: e.target.checked })}
+          />
+          <span>成果画布（默认开启）。在对话旁固定组件、查看历史、标注和导出。单独关闭画布后，仍可使用对话中的组件卡片。</span>
+        </label>
+        <label className="settings-checkbox-row">
+          <input
+            type="checkbox"
+            disabled={saving}
+            checked={settings.agentBrowserEnabled !== false}
+            onChange={(e) => void onSave({ agentBrowserEnabled: e.target.checked })}
+          />
+          <span>Agent 本地网页验证。Agent 可直接在隔离页读取、截图和操作本对话打开的本地网页。关闭会立即停止验证，保留原网页。</span>
         </label>
         <label className="settings-row" htmlFor="max-running-agents">
           <div>

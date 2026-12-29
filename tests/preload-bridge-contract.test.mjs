@@ -258,6 +258,15 @@ test('subscription payload mappers hide the IPC event object and coerce document
   const harness = loadPreload();
   const { api } = harness;
 
+  const links = [];
+  const off = api.browser.onLink((...args) => links.push(args));
+  const registration = harness.ons.at(-1);
+  assert.equal(registration.channel, 'browser:link');
+  registration.listener({}, 'https://example.org/', '/demo');
+  assert.deepEqual(links, [['https://example.org/', '/demo']]);
+  off();
+  assert.deepEqual(harness.removals.at(-1), registration);
+
   let maximized;
   api.windowControls.onMaximizedChange((value) => { maximized = value; });
   harness.ons.at(-1).listener({}, 1);

@@ -22,6 +22,7 @@ const objectivePrefix = 'objective:';
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
 const widgetHtmlDomain = (id: string, version: number) => `widget-html:${id}:${version}`;
+const widgetSnapshot = (id: string, version: number) => `widget-snapshot:${id}:${version}`;
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -208,12 +209,42 @@ export function appRepository(db: DatabaseSync, root: string) {
       return typeof document?.html === 'string' ? document.html : null;
     },
     readWidgetState(id: string) { return read(widgetStateDomain(id)); },
+    readWidgetVersion({ id, version }: { id: string; version: number }) {
+      const { document } = read(widgetHtmlDomain(id, version));
+      const snapshot = read(widgetSnapshot(id, version)).document;
+      return {
+        html: typeof document?.html === 'string' ? document.html : null,
+        restoredFrom: typeof document?.restoredFrom === 'number' ? document.restoredFrom : null,
+        snapshot: snapshot ? { at: Number(snapshot.at), revision: Number(snapshot.revision), value: snapshot.value as Json } : null,
+      };
+    },
     /** The record, and with it (all or none) a new version. */
-    saveWidget({ id, record, version }: { id: string; record: Json; version?: { number: number; html: string } }) {
+    saveWidget({ id, record, version }: { id: string; record: Json; version?: {
+      number: number; html: string; restore?: { from: number; revision: number; mode: 'snapshot' | 'keep' | 'empty' };
+    } }) {
       immediate(db, () => {
         const domain = widgetPrefix + id;
-        save(domain, read(domain).revision, record);
-        if (version) save(widgetHtmlDomain(id, version.number), 0, { html: version.html });
+        const current = read(domain);
+        if (version) {
+          const previous = version.number - 1;
+          if ((current.document?.latest ?? 0) !== previous || record.latest !== version.number) conflict();
+          const state = read(widgetStateDomain(id));
+          if (previous) save(widgetSnapshot(id, previous), 0, {
+            at: record.updatedAt, revision: state.revision, value: state.document ?? {},
+          });
+          const restore = version.restore;
+          if (restore) {
+            const { from, revision, mode } = restore;
+            if (revision !== state.revision || from < 1 || from >= previous ||
+                read(widgetHtmlDomain(id, from)).document?.html !== version.html) conflict();
+            const value = mode === 'snapshot' ? read(widgetSnapshot(id, from)).document?.value as Json | undefined
+              : mode === 'keep' ? state.document ?? {} : {};
+            if (!value) conflict();
+            save(widgetStateDomain(id), revision, value);
+          }
+          save(widgetHtmlDomain(id, version.number), 0, { html: version.html, ...(restore && { restoredFrom: restore.from }) });
+        }
+        save(domain, current.revision, record);
       });
     },
     saveWidgetState({ id, revision, value }: { id: string; revision: number; value: Json }) {
@@ -227,6 +258,7 @@ export function appRepository(db: DatabaseSync, root: string) {
           one.run(widgetPrefix + id);
           one.run(widgetStateDomain(id));
           versions.run(`widget-html:${id}:`, `widget-html:${id};`);
+          versions.run(`widget-snapshot:${id}:`, `widget-snapshot:${id};`);
         }
       });
     },

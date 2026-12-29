@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
+import { isWebImage as markedImage, recoverMarkup, verifyQueuedMarkup, webReferenceText, type MarkupRecovery, type MarkupRef } from '../browser/markup.js';
 import { loadBrainPrompt, prepareBrainPrompt, type BrainDelivery, type BrainPromptLoader, type BrainTurnReport } from '../agent-runtime/brain-prompt.js';
 import { waitForProcessExit } from './agent-session-driver.js';
 import { startTurnClassified } from '../agent-runtime/turn-delivery.js';
@@ -136,6 +137,8 @@ export interface SessionHandoff {
 }
 
 export interface QueuedMessage {
+  recoveryOnly?: boolean;
+  markupRefs?: MarkupRef[];
   id: string;
   text: string;
   attachments: AgentTurnAttachment[];
@@ -152,6 +155,7 @@ export interface QueuedMessage {
 }
 
 type MessageInput = {
+  markupRefs?: MarkupRef[];
   text: string; model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; network?: boolean;
   /** The 5-choice permission; wins over `policy`. */
   permission?: AgentPermissionState;
@@ -167,7 +171,7 @@ type MessageInput = {
 type SavedInfo = Omit<AgentSessionInfo, 'status' | 'lastTurnStatus' | 'error' | 'pendingQuestions' | 'queued' | 'queuePaused' | 'goal' | 'capabilities' | 'provider' | 'handoff' | 'permission' | 'effectivePermission' | 'autoReviewDenial' | 'contextUsage' | 'brainContext' | 'storageError'>
   & { provider?: unknown; handoff?: { ptyId?: unknown; at?: unknown } | null; permission?: unknown; brainPending?: 'first' | 'compact' };
 /** A session row's payload in durable history (its timeline lives in the history tables). */
-type StoredSession = SavedInfo & { hasTurns?: boolean };
+type StoredSession = SavedInfo & { hasTurns?: boolean; markupRecovery?: MarkupRecovery[] };
 
 interface PendingRequest {
   turnKey: string;
@@ -177,6 +181,7 @@ interface PendingRequest {
 }
 
 interface Session {
+  pendingMarkup?: Set<QueuedMessage>;
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
   /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
@@ -193,6 +198,9 @@ interface Session {
   hasTurns: boolean;
   /** The person interrupted while a `/goal` turn was being started; its goal must not stay active. */
   goalTurnInterrupted?: boolean;
+  interruptedTurnKey?: string;
+  /** A later permission selection cannot widen browser access for an already dispatched read-only turn. */
+  browserReadOnlyDispatch?: string;
   /** Policy the live process was launched with; Aha MCP approvals are baked in at that point. */
   launchedPolicy: AgentSessionPolicy | null;
   /** The Codex auto-review event behind `info.autoReviewDenial`, kept host-side only. */
@@ -209,6 +217,8 @@ interface Session {
   events?: AgentSessionEvents;
   /** When the person submitted the message behind the running turn (not when it was dequeued). */
   turnSubmittedAt?: number;
+  /** Keep the user's attachment bubble without accepting a website as a spoken confirmation. */
+  referenceOnlyDispatch?: string;
   /** The Workstream the live process was launched to orchestrate (its MCP server), if any. */
   launchedWorkstreamId?: string | null;
   /** The sub-agent model guidance in the live process's rules, and the last one the conversation was told. */
@@ -259,6 +269,7 @@ export interface AgentSessionManagerDependencies {
   turnNote?: (sessionId: string) => string | null;
   /** The conversation was closed and removed from the list. */
   onSessionRemoved?: (sessionId: string) => void;
+  onStopInteraction?: (sessionId: string) => void;
   /** Standing rules for a plain conversation that has `brainMcp` mounted. */
   brainInstructions?: (sessionId: string) => string;
   /** Whether plain conversations get the Swarm MCP in lobby mode (they decide on teams themselves). */
@@ -300,6 +311,7 @@ export interface AgentSessionManagerDependencies {
     sessions: readonly TimelineSessionRow[];
     /** The key under which an attachment file the app manages is claimed, or null for any other path. */
     attachmentKey?: (path: string) => string | null;
+    attachmentsRoot?: string;
   };
   modelCache?: { initial: Record<string, unknown>; save: (provider: string, models: CodexModelOption[]) => Promise<void> };
   /**
@@ -573,10 +585,10 @@ export class AgentSessionManager {
     if (!session) return { status: 'not_accepted', reason: 'Session not found' };
     const unsaved = this.storageRefusal();
     if (unsaved) return { status: 'not_accepted', reason: unsaved };
-    if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
+    if (!text && !input.attachments?.length && !input.markupRefs?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
-    const compact = !input.attachments?.length && /^\/compact\s*$/iu.test(text);
+    const compact = !input.markupRefs?.length && !input.attachments?.length && /^\/compact\s*$/iu.test(text);
     if (compact && (input.freshContext || !session.hasTurns)) {
       return { status: 'not_accepted', reason: '还没有可压缩的对话记录' };
     }
@@ -688,12 +700,14 @@ export class AgentSessionManager {
     }
     if (!session.info.title) {
       const firstSkill = input.attachments?.find((item) => item.type === 'skill');
-      session.info.title = (text.split('\n')[0] || (firstSkill?.type === 'skill' ? `$${firstSkill.name}` : '附件')).slice(0, 60);
+      session.info.title = (text.split('\n')[0] || (firstSkill?.type === 'skill' ? `$${firstSkill.name}` :
+        input.markupRefs?.length ? '网页引用' : '附件')).slice(0, 60);
     }
-    session.turnSubmittedAt = input.hostComposed ? undefined : submittedAt;
+    const referenceOnly = !text && !!input.markupRefs?.length;
+    session.turnSubmittedAt = input.hostComposed || referenceOnly ? undefined : submittedAt;
     const turnInput = wantedState ? { ...input, policy: wanted, permission: wantedPermission } : input;
     const delivery = await this.startTurn(session, text, turnInput, input.hostComposed ? 'system' : undefined);
-    if (delivery.status === 'accepted' && !input.hostComposed) this.deps.onPersonTurn?.(id, submittedAt);
+    if (delivery.status === 'accepted' && !input.hostComposed && !referenceOnly) this.deps.onPersonTurn?.(id, submittedAt);
     // Codex may refuse to name a thread before its first turn; try again once it has one.
     if (delivery.status === 'accepted' && session.unsyncedName) void this.syncName(session);
     return delivery;
@@ -703,7 +717,9 @@ export class AgentSessionManager {
    * Keeps a message for after the running turn. A session with nothing running takes it at once
    * instead, so a turn that just ended does not strand it; a paused queue stays where it is.
    */
-  async enqueue(id: string, input: MessageInput): Promise<{ ok: true; queued: boolean } | { ok: false; error: string }> {
+  async enqueue(id: string, input: MessageInput, markupRefs?: MarkupRef[]): Promise<
+    { ok: true; queued: boolean } | { ok: false; error: string; unknown?: boolean }
+  > {
     if (this.disposing) return { ok: false, error: '应用正在退出' };
     const session = this.sessions.get(id);
     if (!session) return { ok: false, error: '会话不存在' };
@@ -711,17 +727,20 @@ export class AgentSessionManager {
     const unsaved = this.storageRefusal();
     if (unsaved) return { ok: false, error: unsaved };
     const text = input.text.trim();
-    if (!text && !input.attachments?.length) return { ok: false, error: '消息是空的' };
+    if (!text && !input.attachments?.length && !markupRefs?.length) return { ok: false, error: '消息是空的' };
     const { info } = session;
     if (info.handoff) return { ok: false, error: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
     const busy = info.status === 'running' || info.status === 'starting' || Boolean(session.driver?.busy);
     if (!busy && (!info.queued.length || info.queuePaused)) {
-      const delivery = await this.send(id, input);
-      return delivery.status === 'accepted' ? { ok: true, queued: false } : { ok: false, error: delivery.reason };
+      const delivery = await this.send(id, markupRefs ? {...input, markupRefs} : input);
+      return delivery.status === 'accepted' ? { ok: true, queued: false } : {
+        ok: false, error: delivery.reason, ...(delivery.status === 'unknown_acceptance' ? { unknown: true } : {}),
+      };
     }
     if (info.status === 'closed') return { ok: false, error: '会话已结束' };
     if (info.queued.length >= MAX_QUEUED_MESSAGES) return { ok: false, error: `最多排队 ${MAX_QUEUED_MESSAGES} 条消息` };
     info.queued.push({
+      ...(markupRefs?.length ? { markupRefs } : {}),
       id: `q_${randomUUID().replace(/-/g, '').slice(0, 12)}`, text, attachments: [...(input.attachments ?? [])],
       ...(input.model === undefined ? {} : { model: input.model }),
       ...(input.effort === undefined ? {} : { effort: input.effort }),
@@ -733,6 +752,10 @@ export class AgentSessionManager {
       queuedAt: input.submittedAt ?? this.now(),
     });
     this.sessionChanged(session);
+    if (markupRefs?.length && this.journal) {
+      try { await this.journal.flush(); }
+      catch { return { ok: false, unknown: true, error: '排队标注尚未确认保存，请检查队列' }; }
+    }
     return { ok: true, queued: true };
   }
 
@@ -891,6 +914,7 @@ export class AgentSessionManager {
   resumeQueue(id: string): boolean {
     const session = this.sessions.get(id);
     if (!session) return false;
+    if (session.info.queued.some(q => q.recoveryOnly)) return false;
     session.info.queuePaused = false;
     this.sessionChanged(session);
     this.drainQueue(session);
@@ -900,7 +924,7 @@ export class AgentSessionManager {
   /** Sends the next queued message if the session can take a turn; true when one went out. */
   private drainQueue(session: Session): boolean {
     const { info } = session;
-    if (info.queuePaused || !info.queued.length || this.disposing) return false;
+    if (info.queuePaused || !info.queued.length || info.queued[0].recoveryOnly || this.disposing) return false;
     const ready = (info.status === 'idle' || info.status === 'failed') && Boolean(session.driver?.alive) && !session.driver?.busy && session.requests.size === 0;
     if (!ready && !this.resumable(session)) return false;
     const unsaved = this.storageRefusal();
@@ -910,13 +934,30 @@ export class AgentSessionManager {
       this.sessionChanged(session);
       return false;
     }
-    const next = info.queued.shift()!;
+    const next = info.queued[0];
+    if (next.markupRefs) {
+      try {
+        verifyQueuedMarkup(info.id, next.attachments, next.markupRefs);
+      } catch {
+        info.queuePaused = true;
+        info.error = '排队标注已失效或发生变化，消息未发送，请检查附件';
+        this.sessionChanged(session);
+        return false;
+      }
+    }
+    info.queued.shift();
+    if (next.markupRefs) (session.pendingMarkup ??= new Set()).add(next);
     this.sessionChanged(session);
-    const { id: _id, queuedAt, ...message } = next;
+    const { id: _id, queuedAt, recoveryOnly: _recovery, ...message } = next;
     // send() moves the status off idle before its first await, so nothing else takes this turn.
     void this.send(info.id, { ...message, submittedAt: queuedAt }).then((delivery) => {
-      if (delivery.status === 'accepted' || !this.sessions.has(info.id)) return;
-      if (delivery.status === 'not_accepted' && (delivery.reason === PERMISSION_CHANGED_BEFORE_SEND || Boolean(this.storageRefusal()))) {
+      if (!this.sessions.has(info.id)) return;
+      const marked = session.pendingMarkup?.delete(next);
+      if (delivery.status === 'accepted') {
+        if (marked) this.recordSession(session);
+        return;
+      }
+      if (delivery.status === 'not_accepted' && (next.markupRefs?.length || next.attachments.some(markedImage) || delivery.reason === PERMISSION_CHANGED_BEFORE_SEND || Boolean(this.storageRefusal()))) {
         info.queued.unshift(next);
         info.error = delivery.reason;
       }
@@ -930,7 +971,7 @@ export class AgentSessionManager {
     session: Session, text: string,
     input: {
       model?: string | null; effort?: string | null; policy?: AgentSessionPolicy; permission?: AgentPermissionState; network?: boolean;
-      freshContext?: boolean; attachments?: readonly AgentTurnAttachment[];
+      freshContext?: boolean; attachments?: readonly AgentTurnAttachment[]; markupRefs?: MarkupRef[];
     },
     origin?: 'system',
     display?: { prompt?: string; commandKind?: 'compact' | 'goal' },
@@ -1005,7 +1046,8 @@ export class AgentSessionManager {
     if (correction) memory = correction.text + memory;
     const guidance = display?.commandKind ? null : this.changedModelGuidance(session, briefing);
     if (guidance) memory = `${guidance.text}${memory}`;
-    const personTurn = !origin && !display?.commandKind;
+    const referenceOnly = !text && !!input.markupRefs?.length;
+    const personTurn = !origin && !display?.commandKind && !referenceOnly;
     if (personTurn && session.launchedWorkstreamId) memory += this.deps.workstreamTurnNote?.(session.launchedWorkstreamId) ?? '';
     let recall: ReturnType<NonNullable<BrainPromptLoader['recall']>>;
     if (personTurn) {
@@ -1025,7 +1067,7 @@ export class AgentSessionManager {
     const distill = !origin && !display?.commandKind && !briefing && !session.brainDistillAsked && occupancy >= BRAIN_DISTILL_RATIO && proposes;
     if (distill) memory += BRAIN_DISTILL_NOTE;
     const preamble = prefix ? `${prefix}${memory}\n\n` : memory;
-    const providerPrompt = rollover ? text + memory : preamble + text;
+    const providerPrompt = (rollover ? text + memory : preamble + text) + webReferenceText(input.markupRefs);
     const attachments = input.attachments ?? [];
     const previousPolicy = info.policy;
     const previousPermission = info.permission;
@@ -1043,15 +1085,22 @@ export class AgentSessionManager {
     info.error = null;
     info.lastTurnStatus = null;
     info.status = 'running';
+    session.referenceOnlyDispatch = referenceOnly ? turnKey : undefined;
+    session.browserReadOnlyDispatch = dispatchPermission.readOnly ? turnKey : undefined;
+    const textReferences = input.markupRefs?.filter(ref => ref.digest === 'text') ?? [];
     const begun = timeline.beginTurn({
       dispatchId: turnKey, prompt: display?.prompt ?? text, ...(origin ? { origin } : {}),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(display?.commandKind ? { commandKind: display.commandKind } : {}),
-      attachments: attachments.map((item) => item.type === 'skill'
-        ? { kind: 'skill' as const, name: item.name }
-        : { kind: item.type === 'localImage' ? 'image' as const : 'file' as const, name: item.name || basename(item.path) }),
+      attachments: [
+        ...attachments.map((item) => item.type === 'skill'
+          ? { kind: 'skill' as const, name: item.name }
+          : { kind: item.type === 'localImage' ? 'image' as const : 'file' as const, name: item.name || basename(item.path) }),
+        ...textReferences.map(ref => ({ kind: 'file' as const, name: '网页引用 · ' + new URL(ref.source).host.slice(0, 100) })),
+      ],
     });
-    this.claimAttachments(info.id, begun.key, attachments);
+    // The sender rolls back unaccepted marked screenshots. Ordinary files keep their existing claims.
+    this.claimAttachments(info.id, begun.key, attachments.filter(a => !markedImage(a)));
     // A synchronous completion may drain the queue before startTurn resolves.
     if (budget) session.brainPending = undefined;
     this.sessionChanged(session);
@@ -1069,6 +1118,7 @@ export class AgentSessionManager {
       ...(input.network !== undefined && input.network !== info.network ? { network: input.network } : {}),
     });
     settle?.(delivery.status !== 'not_accepted');
+    if (delivery.status !== 'not_accepted') this.claimAttachments(info.id, begun.key, attachments.filter(markedImage));
     if (delivery.status !== 'not_accepted' && distill) session.brainDistillAsked = true;
     if (delivery.status === 'accepted') {
       correction?.accepted();
@@ -1313,13 +1363,32 @@ export class AgentSessionManager {
     }
   }
 
+  browserOwner(id: string) {
+    const session = this.sessions.get(id);
+    if (!session || this.disposing || this.openingTerminal.has(id)) return null;
+    const { info, timeline } = session;
+    if (!info.capabilities.orchestration || info.handoff || info.sessionRole === 'member' ||
+        !['idle', 'running', 'suspended'].includes(info.status)) return null;
+    const active = timeline.activeTurn;
+    const origin = this.activeTurnOrigin(id);
+    if (active && (origin?.origin !== 'person' || active.commandKind || session.interruptedTurnKey === active.key)) return null;
+    if (!active && (info.status === 'running' || info.queued.length)) return null;
+    return {
+      cwd: info.cwd,
+      readOnly: info.policy === 'read-only' || info.permission.readOnly ||
+        info.effectivePermission?.effective.readOnly === true ||
+        Boolean(active && session.browserReadOnlyDispatch === active.dispatchId),
+      ...(active && origin ? {turn:{key:active.key,submittedAt:origin.startedAt}} : {}),
+    };
+  }
+
   /** Who started the running turn and when (Swarm chat confirmations accept only the person's turns). */
   activeTurnOrigin(id: string): { origin: 'person' | 'system'; startedAt: number; prompt: string } | null {
     const session = this.sessions.get(id);
     const turn = session?.timeline.activeTurn;
     if (!turn) return null;
     // A person turn counts from when the person submitted the message, never from when a queue released it.
-    return turn.origin === 'system'
+    return turn.origin === 'system' || session?.referenceOnlyDispatch === turn.dispatchId
       ? { origin: 'system', startedAt: turn.startedAt, prompt: turn.prompt }
       : { origin: 'person', startedAt: Math.min(session!.turnSubmittedAt ?? turn.startedAt, turn.startedAt), prompt: turn.prompt };
   }
@@ -1744,8 +1813,12 @@ export class AgentSessionManager {
   }
 
   async interrupt(id: string): Promise<boolean> {
+    this.deps.onStopInteraction?.(id);
     const session = this.sessions.get(id);
-    if (session) session.goalTurnInterrupted = true;
+    if (session) {
+      session.goalTurnInterrupted = true;
+      session.interruptedTurnKey = session.timeline.activeTurn?.key;
+    }
     if (session?.preparingBrain) {
       session.preparingBrain.abort();
       return true;
@@ -1808,6 +1881,7 @@ export class AgentSessionManager {
    * (its attachment claims are released); without durable history its saved state is forgotten.
    */
   async close(id: string, options: { requireExit?: boolean } = {}): Promise<void> {
+    this.deps.onStopInteraction?.(id);
     const session = this.sessions.get(id);
     if (!session) return;
     if (this.openingTerminal.has(id) || (options.requireExit && session.info.handoff)) throw new Error('终端仍持有会话');
@@ -1938,6 +2012,7 @@ export class AgentSessionManager {
     const args = [...resumeArgs, ...permissionLaunch.args];
     const driver = session.driver;
     session.generation++;
+    this.deps.onStopInteraction?.(id);
     this.openingTerminal.add(id);
     info.handoff = { ptyId: null, at: this.now() };
     info.status = 'suspended';
@@ -2264,6 +2339,7 @@ export class AgentSessionManager {
       },
       onExit: (reason) => {
         if (!current()) return;
+        this.deps.onStopInteraction?.(info.id);
         this.cancelRequests(session, reason);
         const expected = Boolean(session.driver?.closing) && !info.error;
         timeline.endActiveTurn(expected ? 'interrupted' : 'failed', reason);
@@ -2317,8 +2393,13 @@ export class AgentSessionManager {
         });
         continue;
       }
-      const { brainPending, hasTurns, ...rest } = entry;
+      const { brainPending, hasTurns, markupRecovery, ...rest } = entry;
       const session = this.track(this.restoreInfo(rest), undefined, row);
+      const root = this.deps.history?.attachmentsRoot;
+      if (root && Array.isArray(markupRecovery)) {
+        session.info.queued = markupRecovery.flatMap(q => recoverMarkup(row.id, root, q));
+        session.info.queuePaused = !!session.info.queued.length;
+      }
       session.hasTurns = hasTurns ?? row.turnCount > 0;
       if (brainPending === 'first' || brainPending === 'compact') session.brainPending = brainPending;
       session.timeline.setMeta({ alive: false, providerSessionId: entry.providerSessionId });
@@ -2373,6 +2454,11 @@ export class AgentSessionManager {
       brainContext: _brainContext, storageError: _storageError, ...rest
     } = info;
     const payload: StoredSession = { ...rest, hasTurns, ...(brainPending ? { brainPending } : {}) };
+    // Keep only explicitly queued screenshot references and the person's note. Never replay a queue.
+    const recovery = [...(session.pendingMarkup ?? []), ...info.queued].flatMap(
+      ({ id, text, queuedAt, markupRefs }) => markupRefs?.length ? [{ id, text, queuedAt, markupRefs }] : [],
+    );
+    if (!closedAt && recovery.length) payload.markupRecovery = recovery;
     const record: TimelineSessionRecord = {
       id: info.id, kind: 'direct', workstreamId: info.workstreamId ?? null, agentId: null, swarmId: info.swarmId ?? null,
       cliId: info.provider, providerThreadId: info.providerSessionId, createdAt: info.createdAt, updatedAt: this.now(),

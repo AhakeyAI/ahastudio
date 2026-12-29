@@ -21,6 +21,7 @@
 .aha-widget-frame { display: block; width: 100%; border: 0; background: transparent; }
 iframe.aha-widget-frame { animation: aha-ui-fade-in var(--dur-panel) var(--ease-standard) backwards; }
 .aha-widget-note { padding: 12px 16px; color: var(--status-danger-ink); font-size: var(--fs-dense); overflow-wrap: anywhere; }
+.aha-widget-note:not([role="alert"]) { color: var(--ink-muted); }
 
 .aha-widget-bar { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px; border-block: 1px solid var(--border-subtle); background: var(--bg-hover-subtle); animation: aha-ui-fade-in var(--dur-base) var(--ease-standard); }
 .aha-widget-bar-title { color: var(--ink-strong); font-size: var(--fs-dense); font-weight: 500; }
