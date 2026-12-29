@@ -45,6 +45,7 @@ import {
   extractFileEdits,
   extractInlineDiffFromText,
   fileEditFromChange,
+  fileEditNeedsFullArgs,
   formatFileEditAction,
   formatLazyToolArgs,
   latestCallPreview,
@@ -62,7 +63,7 @@ import { SessionMarkdown } from './SessionMarkdown';
 import { SessionReasoningBody } from './SessionTurnChrome';
 import { FILE_OPEN_HINT, openSessionFile, opensExternally, useAgentSession } from './session-context';
 import { SessionDisclosureContext, useSessionDisclosure } from './session-disclosure-store';
-import { ItemFullTexts, TimelineHistoryContext } from './timeline-history';
+import { ItemFullTexts, TimelineHistoryContext, useFullText } from './timeline-history';
 
 type Item<K extends WorkerTimelineItem['kind']> = Extract<WorkerTimelineItem, { kind: K }>;
 
@@ -676,6 +677,7 @@ function FileEditRow({
   turnKey,
   fullTextItem,
   fullTextField,
+  loading = false,
 }: {
   edit: FileEditInfo;
   status: string;
@@ -687,6 +689,8 @@ function FileEditRow({
   /** Owning timeline item whose full diff/args/output lives in durable history. */
   fullTextItem?: { id: string; fullText?: Record<string, number> };
   fullTextField?: string;
+  /** The diff is still being read from history. */
+  loading?: boolean;
 }) {
   const session = useAgentSession();
   const labelId = useId();
@@ -749,6 +753,8 @@ function FileEditRow({
           {error && <div className="asv-detail-note">{error}</div>}
           {edit.diff.trim() ? (
             <DiffBlock diff={edit.diff} path={target || undefined} change={edit.change} />
+          ) : loading ? (
+            <div className="asv-detail-note">正在读取完整改动…</div>
           ) : toolItem && (toolItem.args || toolItem.output) ? (
             <ToolDetail item={{ ...toolItem, error: null }} live={live} filePath={target || undefined} turnKey={turnKey} />
           ) : (
@@ -783,25 +789,29 @@ export function FileChangeRows({ files, keyPrefix }: { files: readonly WorkerTim
 
 /** One Factory edit row per file for a Codex `file_change` or a file-editing tool call. */
 function FileEditRows({ item, turnKey }: { item: Item<'file_change' | 'tool_call'>; turnKey?: string }) {
+  const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
+  const needsArgs = fileEditNeedsFullArgs(item);
+  const { open } = useSessionDisclosure(base, false);
+  const full = useFullText({ turnKey, itemId: item.id, field: 'args', enabled: needsArgs && open });
   const edits = useMemo(() => {
-    const found = extractFileEdits(item);
+    const found = extractFileEdits(needsArgs && full.text !== null && item.kind === 'tool_call' ? { ...item, args: full.text } : item);
     // A streaming or early-failing `file_change` may carry no files yet; keep it visible.
     return found.length === 0 && item.kind === 'file_change' ? [EMPTY_FILE_EDIT] : found;
-  }, [item]);
-  const base = turnKey ? `item:${turnKey}:${item.id}` : undefined;
-  const error = item.kind === 'tool_call' ? item.error : null;
+  }, [item, needsArgs, full.text]);
+  const error = item.kind === 'tool_call' || item.kind === 'file_change' ? item.error : null;
   const toolItem = item.kind === 'tool_call' ? item : undefined;
   return (
     <>
       {edits.map((edit, index) => (
         <FileEditRow
-          key={`${edit.path}:${index}`}
+          key={index}
           edit={edit}
           status={item.status}
           error={error}
           toolItem={toolItem}
           turnKey={turnKey}
-          fullTextItem={item}
+          fullTextItem={needsArgs && full.text !== null ? undefined : item}
+          loading={full.loading}
           {...(item.kind === 'file_change' ? { fullTextField: `files.${index}.diff` } : {})}
           disclosureKey={base ? (edits.length > 1 ? `${base}:file:${index}` : base) : undefined}
         />

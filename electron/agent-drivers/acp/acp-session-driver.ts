@@ -19,7 +19,7 @@ import {
 } from '../../orchestration/agent-permissions.js';
 import type { CodexModelOption, CodexSkillOption } from '../../orchestration/codex-catalog.js';
 import { ahaToolDecision, parseAhaMcpToolName } from '../../orchestration/headless-workers.js';
-import type { WorkerTimelineEvent, WorkerTimelineFileChange, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
+import type { WorkerTimelineEvent, WorkerTimelineItemStatus } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, type AgentChild } from '../agent-process.js';
 import { RedactedOutputBuffer, redactAgentQuestions, redactSecrets, redactTimelineEvent } from '../secret-redaction.js';
 import { driverCapabilities } from '../driver-capabilities.js';
@@ -28,6 +28,7 @@ import {
 } from '../jsonl-rpc.js';
 import { AcpRequestError } from './acp-form-elicitation.js';
 import { acpLaunchGrantsFullAccess, type AcpClaimedRequest, type AcpLaunchSpec, type AcpToolUpdate } from './acp-dialects.js';
+import { acpFileChanges } from '../file-edit-diff.js';
 import { acpSkillDirsSignature, parseAcpAvailableCommands, scanAcpDiskSkills, type AcpSkillDriver } from './acp-skills.js';
 
 const PERMISSION_MODE_NAMES: Record<AgentPermissionState['permissionMode'], string> = {
@@ -146,26 +147,6 @@ function toolOutput(update: AcpToolUpdate): string | undefined {
     return [raw.stdout, raw.stderr].filter((part): part is string => typeof part === 'string').join('\n');
   }
   return JSON.stringify(update.rawOutput);
-}
-
-function unifiedDiff(path: string, oldText: string | null, newText: string): string {
-  const lines = (value: string) => (value ? value.replace(/\n$/u, '').split('\n') : []);
-  const before = oldText === null ? [] : lines(oldText);
-  const after = lines(newText);
-  return [`--- ${oldText === null ? '/dev/null' : `a/${path}`}`, `+++ b/${path}`, `@@ -1,${before.length} +1,${after.length} @@`,
-    ...before.map((line) => `-${line}`), ...after.map((line) => `+${line}`)].join('\n');
-}
-
-function fileChanges(update: AcpToolUpdate): WorkerTimelineFileChange[] {
-  return array(update.content).map(object).filter((block) => block.type === 'diff' && typeof block.path === 'string')
-    .map((block) => {
-      const oldText = typeof block.oldText === 'string' ? block.oldText : null;
-      const path = block.path as string;
-      return {
-        path, change: oldText === null ? 'add' as const : 'update' as const, movePath: null,
-        diff: unifiedDiff(path, oldText, text(block.newText) ?? ''), added: 0, removed: 0, truncated: false,
-      };
-    });
 }
 
 /** Keys ACP tools use for the file or directory they act on, same set the hook dialects read. */
@@ -1180,9 +1161,10 @@ export class AcpSessionDriver implements AgentSessionDriver {
     const update = this.spec.dialect.normalizeToolUpdate?.(raw) ?? raw;
     const known = turn.tools.get(update.toolCallId);
     const input = update.rawInput === undefined ? known?.input : update.rawInput;
-    const files = fileChanges(update);
+    const files = acpFileChanges(update);
     const command = text(object(input).command);
-    const itemKind = known?.itemKind ?? (files.length ? 'file_change' : update.kind === 'execute' || command ? 'command' : 'tool_call');
+    // Grok and OpenCode open an edit before its input or diff, so a plain tool call may turn out to be one.
+    const itemKind = known && !(known.itemKind === 'tool_call' && files.length) ? known.itemKind : (files.length ? 'file_change' : update.kind === 'execute' || command ? 'command' : 'tool_call');
     const name = this.spec.dialect.toolName?.(update) ?? text(update.title) ?? known?.name ?? update.kind ?? 'tool';
     turn.tools.set(update.toolCallId, { itemKind, input, name: known?.name && !update.title ? known.name : name });
     turn.last = 'tool';
@@ -1203,7 +1185,7 @@ export class AcpSessionDriver implements AgentSessionDriver {
         },
       });
     } else if (itemKind === 'file_change') {
-      this.timeline(turn, { type: 'item', item: { id, kind: 'file_change', status, ...done, ...(files.length ? { files } : {}) } });
+      this.timeline(turn, { type: 'item', item: { id, kind: 'file_change', status, ...done, ...(files.length ? { files } : {}), ...(status === 'failed' && output ? { error: output } : {}) } });
     } else {
       this.timeline(turn, {
         type: 'item',

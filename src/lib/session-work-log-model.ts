@@ -103,6 +103,7 @@ const EDIT_TOOLS = new Set([
   'apply_patch',
   'str_replace',
   'str_replace_editor',
+  'search_replace',
   'patch',
   'diff',
   'multi_edit',
@@ -160,6 +161,37 @@ function isTitledFileRead(tool: string, args: string): boolean {
   if (!/^File\s+\S/.test(tool)) return false;
   const obj = parseToolArgsObject(args);
   return typeof obj?.Path === 'string' && Object.keys(obj).every((key) => TITLED_READ_ARG_KEYS.has(key));
+}
+
+/** What a saved Antigravity write starts with; its arguments may be cut before they parse. */
+const TITLED_WRITE_ARGS_RE = /^\{\s*"(?:Content"\s*:\s*"|Edits"\s*:\s*\[|Path"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"Replacement"\s*:\s*")/;
+
+/**
+ * Timelines saved before the driver read Antigravity's diffs hold its writes as `File <path>` calls:
+ * a whole file (`Content`), one replacement, or several (`Edits`).
+ */
+function titledFileWrite(tool: string, args: string): { path: string; whole: boolean } | null {
+  const title = /^File\s+(\S.*)$/.exec(tool.trim())?.[1];
+  if (!title) return null;
+  const obj = parseToolArgsObject(args);
+  const whole = obj ? typeof obj.Content === 'string' : /^\{\s*"Content"/.test(args);
+  const writes = obj
+    ? typeof obj.Path === 'string' && (whole || Array.isArray(obj.Edits) || (typeof obj.Target === 'string' && typeof obj.Replacement === 'string'))
+    : TITLED_WRITE_ARGS_RE.test(args);
+  if (!writes) return null;
+  return { path: obj ? (obj.Path as string) : title.replace(/^\/(?=[A-Za-z]:\/)/, ''), whole };
+}
+
+/** The file an edit's arguments name, also when they were cut before they parse. A quote inside a value is escaped, so only a key matches. */
+function editArgsPath(args: string): string | null {
+  const raw = /"(?:file_path|filePath|path)"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(args)?.[1];
+  return raw ? JSON.parse(raw) as string : null;
+}
+
+/** Whether an edit can only be shown once its full arguments are read from history. */
+export function fileEditNeedsFullArgs(item: WorkerTimelineItem): boolean {
+  return item.kind === 'tool_call' && Boolean(item.fullText?.args) && parseToolArgsObject(item.args) === null
+    && classifyWorkItem(item) === 'fileChange';
 }
 
 function classifyShellCommand(command: string): WorkCategory {
@@ -292,6 +324,7 @@ export function classifyWorkItem(item: WorkerTimelineItem): WorkCategory | null 
       if (PLAN_TOOLS.has(normalized)) return 'todoList';
       if (COMMAND_TOOLS.has(normalized)) return 'command';
       if (isTitledFileRead(item.tool.trim(), item.args)) return 'read';
+      if (titledFileWrite(item.tool, item.args)) return 'fileChange';
       return 'other';
     }
     default:
@@ -335,7 +368,7 @@ export function extractWorkItemFileTarget(
   if (item.kind === 'tool_call') {
     const category = classifyWorkItem(item);
     if (category !== 'read' && category !== 'fileChange') return null;
-    const obj = parseToolArgsObject(item.args);
+    const obj = parseToolArgsObject(item.args) ?? (category === 'fileChange' ? { path: titledFileWrite(item.tool, item.args)?.path ?? editArgsPath(item.args) } : null);
     if (!obj) return null;
     const candidate =
       obj.file_path ??
@@ -1033,25 +1066,28 @@ export function extractFileEdits(item: WorkerTimelineItem): FileEditInfo[] {
     const files = splitApplyPatch(patchText);
     if (files.length) return files;
   }
-  const path = stringArg(obj, 'file_path', 'filePath', 'path', 'target_file', 'TargetFile', 'notebook_path', 'AbsolutePath') ?? '';
+  const titled = titledFileWrite(item.tool, item.args);
+  const path = titled?.path ?? stringArg(obj, 'file_path', 'filePath', 'path', 'target_file', 'TargetFile', 'notebook_path', 'AbsolutePath') ?? (obj ? null : editArgsPath(item.args)) ?? '';
   const command = stringArg(obj, 'command');
-  let change: FileEditInfo['change'] = WRITE_TOOL_NAMES.has(tool) || command === 'create'
+  let change: FileEditInfo['change'] = WRITE_TOOL_NAMES.has(tool) || command === 'create' || titled?.whole
     ? 'add'
     : DELETE_TOOL_NAMES.has(tool) ? 'delete' : 'update';
   let diff: string | null = null;
   if (change === 'add') {
-    const content = ['content', 'file_text', 'contents', 'text', 'CodeContent']
+    const content = ['content', 'file_text', 'contents', 'text', 'CodeContent', 'Content']
       .map((key) => obj?.[key])
       .find((value): value is string => typeof value === 'string') ?? null;
     diff = content !== null ? synthesizeAddedFileDiff(content) : null;
   } else if (change === 'update') {
-    const edits = Array.isArray(obj?.edits) ? (obj!.edits as unknown[]) : null;
+    const edits = Array.isArray(obj?.edits) ? (obj!.edits as unknown[])
+      : titled && obj ? (Array.isArray(obj.Edits) ? (obj.Edits as unknown[]) : [obj])
+        : null;
     if (edits) {
       const hunks = edits
         .map((edit) => (edit && typeof edit === 'object' ? (edit as Record<string, unknown>) : null))
         .map((edit) => {
-          const oldVal = edit?.old_string ?? edit?.oldText ?? edit?.old_str;
-          const newVal = edit?.new_string ?? edit?.newText ?? edit?.new_str;
+          const oldVal = edit?.old_string ?? edit?.oldString ?? edit?.oldText ?? edit?.old_str ?? edit?.Target;
+          const newVal = edit?.new_string ?? edit?.newString ?? edit?.newText ?? edit?.new_str ?? edit?.Replacement;
           return typeof oldVal === 'string' && typeof newVal === 'string' ? synthesizeReplacementDiff(oldVal, newVal) : null;
         })
         .filter((hunk): hunk is string => Boolean(hunk));
@@ -1306,6 +1342,7 @@ export function extractInlineDiffFromText(text: string): string | null {
   }
   const pairs: Array<[unknown, unknown]> = [
     [obj.old_string, obj.new_string],
+    [obj.oldString, obj.newString],
     [obj.old_str, obj.new_str],
     [obj.oldText, obj.newText],
   ];
