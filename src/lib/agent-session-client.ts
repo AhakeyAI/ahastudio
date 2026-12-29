@@ -202,30 +202,42 @@ export const agentDriversClient = {
 };
 
 let modelsRequest: Promise<CodexModelOption[]> | null = null;
+const sessionModelRequests = new Map<string, Promise<CodexModelOption[]>>();
 const skillRequests = new Map<string, { at: number; request: Promise<CodexSkillOption[]> }>();
 const SKILL_CACHE_MS = 60_000;
 
 /** Models and skills for the composer, shared by every open session view. */
 export const codexCatalogClient = {
   models(): Promise<CodexModelOption[]> {
-    const api = window.vibeMeet?.agentSessions;
+    const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     if (!api?.models) return Promise.resolve([]);
-    modelsRequest ??= api.models().then((res) => {
-      if (res.ok) return res.models;
-      modelsRequest = null;
-      throw new Error(res.error);
-    }, (error: unknown) => {
-      modelsRequest = null;
-      throw error;
-    });
+    if (!modelsRequest) {
+      const request = api.models().then((res) => {
+        if (res.ok) return res.models;
+        if (modelsRequest === request) modelsRequest = null;
+        throw new Error(res.error);
+      }, (error: unknown) => {
+        if (modelsRequest === request) modelsRequest = null;
+        throw error;
+      });
+      modelsRequest = request;
+    }
     return modelsRequest;
   },
   /** The models a session's own driver offers: Codex's catalog, or what the live process listed. */
   sessionModels(sessionId: string, provider: AgentDriverId | undefined): Promise<CodexModelOption[]> {
     if (!provider || provider === 'codex') return this.models();
-    const api = window.vibeMeet?.agentSessions;
+    const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     if (!api?.models) return Promise.resolve([]);
-    return api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
+    const existing = sessionModelRequests.get(sessionId);
+    if (existing) return existing;
+    const request = api.models({ id: sessionId })
+      .then((res) => (res.ok ? res.models : []), () => [])
+      .finally(() => {
+        if (sessionModelRequests.get(sessionId) === request) sessionModelRequests.delete(sessionId);
+      });
+    sessionModelRequests.set(sessionId, request);
+    return request;
   },
   invalidateSkills(sessionId?: string): void {
     if (sessionId) skillRequests.delete(sessionId);

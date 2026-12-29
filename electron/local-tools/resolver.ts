@@ -47,22 +47,96 @@ function homeOf(ctx: SearchContext): string {
   return envValue(ctx.env, 'HOME', ctx.platform) ?? envValue(ctx.env, 'USERPROFILE', ctx.platform) ?? '';
 }
 
-/** The `prefix=` line of `~/.npmrc`, read without starting npm. */
-export function npmrcPrefix(home: string, platform: NodeJS.Platform = process.platform): string | null {
-  if (!home) return null;
-  let text: string;
+const NPMRC_CACHE_TTL_MS = 2_000;
+const NPMRC_CACHE_MAX_ENTRIES = 64;
+
+interface NpmrcCacheEntry {
+  signature: string;
+  prefix: string | null;
+  checkedAt: number;
+}
+
+const npmrcCache = new Map<string, NpmrcCacheEntry>();
+
+export interface NpmrcPrefixOptions {
+  now?: () => number;
+  readFile?: (path: string) => string;
+  stat?: (path: string) => {
+    isFile(): boolean;
+    dev: bigint | number;
+    ino: bigint | number;
+    mtimeNs?: bigint;
+    mtimeMs?: bigint | number;
+    size: bigint | number;
+  };
+  bypassCache?: boolean;
+}
+
+/** Clears cached `~/.npmrc` prefix lookups (for tests or forced re-reads). */
+export function clearNpmrcPrefixCache(): void {
+  npmrcCache.clear();
+}
+
+function npmrcStatSignature(
+  filePath: string,
+  statFn: NonNullable<NpmrcPrefixOptions['stat']>,
+): string {
   try {
-    text = readFileSync(pathFor(platform).join(home, '.npmrc'), 'utf8');
+    const stat = statFn(filePath);
+    if (!stat.isFile()) return 'non-file';
+    const mtime = stat.mtimeNs !== undefined ? String(stat.mtimeNs) : String(stat.mtimeMs ?? 0);
+    return `${stat.dev}:${stat.ino}:${mtime}:${stat.size}`;
   } catch {
-    return null;
+    return 'missing';
   }
-  for (const raw of text.split(/\r?\n/)) {
-    const match = /^\s*prefix\s*=\s*(.+?)\s*$/.exec(raw);
-    if (!match) continue;
-    const value = match[1]!.replace(/^["']|["']$/g, '').replace(/^~(?=$|[\\/])/, home);
-    return value || null;
+}
+
+/** The `prefix=` line of `~/.npmrc`, read without starting npm, cached by stat signature + short TTL. */
+export function npmrcPrefix(
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: NpmrcPrefixOptions,
+): string | null {
+  if (!home) return null;
+  const npmrcPath = pathFor(platform).join(home, '.npmrc');
+  const now = (options?.now ?? Date.now)();
+  const statFn = options?.stat ?? ((filePath: string) => statSync(filePath, { bigint: true }));
+  const readFn = options?.readFile ?? ((filePath: string) => readFileSync(filePath, 'utf8'));
+  const cacheKey = `${platform}\u0000${npmrcPath}`;
+  const signature = npmrcStatSignature(npmrcPath, statFn);
+
+  if (!options?.bypassCache) {
+    const cached = npmrcCache.get(cacheKey);
+    const age = cached ? now - cached.checkedAt : -1;
+    if (cached && cached.signature === signature && age >= 0 && age < NPMRC_CACHE_TTL_MS) {
+      return cached.prefix;
+    }
   }
-  return null;
+
+  let prefix: string | null = null;
+  if (signature !== 'missing' && signature !== 'non-file') {
+    try {
+      const text = readFn(npmrcPath);
+      for (const raw of text.split(/\r?\n/)) {
+        const match = /^\s*prefix\s*=\s*(.+?)\s*$/.exec(raw);
+        if (!match) continue;
+        const value = match[1]!.replace(/^["']|["']$/g, '').replace(/^~(?=$|[\\/])/, home);
+        prefix = value || null;
+        break;
+      }
+    } catch {
+      prefix = null;
+    }
+  }
+
+  if (!options?.bypassCache) {
+    if (!npmrcCache.has(cacheKey) && npmrcCache.size >= NPMRC_CACHE_MAX_ENTRIES) {
+      const oldest = npmrcCache.keys().next().value;
+      if (oldest !== undefined) npmrcCache.delete(oldest);
+    }
+    npmrcCache.set(cacheKey, { signature, prefix, checkedAt: now });
+  }
+  return prefix;
 }
 
 function npmGlobalBins(ctx: SearchContext): string[] {
@@ -143,31 +217,41 @@ function windowsExtensions(ctx: SearchContext): string[] {
   return usable.length ? [...new Set(usable)] : WINDOWS_LAUNCHABLE;
 }
 
-/** True when `file` is a program this platform can start directly. */
-export function isLaunchableFile(file: string, platform: NodeJS.Platform = process.platform): boolean {
+/**
+ * Non-null stat signature when `file` is a program this platform can start directly; returns null
+ * when missing or not launchable and changes whenever the file is modified.
+ */
+export function launchableFileStamp(file: string, platform: NodeJS.Platform = process.platform): string | null {
   if (platform === 'win32') {
-    if (!WINDOWS_LAUNCHABLE.includes(win32.extname(file).toUpperCase())) return false;
+    if (!WINDOWS_LAUNCHABLE.includes(win32.extname(file).toUpperCase())) return null;
     try {
-      return statSync(file).isFile();
+      const stat = statSync(file, { bigint: true });
+      return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}` : null;
     } catch (error) {
       // App execution aliases (WindowsApps\pwsh.exe) refuse stat but start normally.
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EACCES' && code !== 'EPERM') return false;
+      if (code !== 'EACCES' && code !== 'EPERM') return null;
       try {
-        lstatSync(file);
-        return true;
+        const stat = lstatSync(file, { bigint: true });
+        return `alias:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}`;
       } catch {
-        return false;
+        return null;
       }
     }
   }
   try {
-    if (!statSync(file).isFile()) return false;
+    const stat = statSync(file, { bigint: true });
+    if (!stat.isFile()) return null;
     accessSync(file, constants.X_OK);
-    return true;
+    return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}`;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** True when `file` is a program this platform can start directly. */
+export function isLaunchableFile(file: string, platform: NodeJS.Platform = process.platform): boolean {
+  return launchableFileStamp(file, platform) !== null;
 }
 
 function knownLocations(name: string, ctx: SearchContext): string[] {
