@@ -473,7 +473,7 @@ export function useComposerCatalog(
   useEffect(() => {
     if (!sessionId || !listsModels) return;
     let live = true;
-    void codexCatalogClient.sessionModels(sessionId, provider).then((list) => {
+    void codexCatalogClient.sessionModels(sessionId, provider, { status: sessionStatus }).then((list) => {
       if (live && (list.length > 0 || sessionStatus === 'idle' || !provider || provider === 'codex')) {
         setModels(list);
       }
@@ -542,13 +542,13 @@ export function useComposerCatalog(
   const reloadModels = useCallback(async (): Promise<CodexModelOption[]> => {
     if (!sessionId || !listsModels) return [];
     try {
-      const list = await codexCatalogClient.sessionModels(sessionId, provider);
+      const list = await codexCatalogClient.sessionModels(sessionId, provider, { status: sessionStatus, force: true });
       setModels(list);
       return list;
     } catch {
       return [];
     }
-  }, [sessionId, provider, listsModels]);
+  }, [sessionId, provider, listsModels, sessionStatus]);
   return { models, skills, loadSkills, reloadModels };
 }
 

@@ -19,15 +19,19 @@ export function uniqueFolders(...lists: ReadonlyArray<readonly string[]>): strin
   return out;
 }
 
-type EmptyCheck = Pick<AgentSessionInfo, 'title' | 'status' | 'sessionRole' | 'swarmId' | 'handoff' | 'queued'>;
+type EmptyCheck = Pick<AgentSessionInfo, 'title' | 'status' | 'sessionRole' | 'swarmId' | 'handoff' | 'queued'> & {
+  providerSessionId?: string | null;
+};
 
 /**
  * A person's own conversation nothing was said in yet. The host names a conversation with its first
  * message, so an untitled one is still empty; a running, ended or handed-over one never counts.
+ * An optimistic launch that failed before creating a provider thread stays hidden until retried.
  */
 export function isEmptySession(session: EmptyCheck): boolean {
   return !session.title
-    && (session.status === 'idle' || session.status === 'starting' || session.status === 'suspended')
+    && (session.status === 'idle' || session.status === 'starting' || session.status === 'suspended'
+      || (session.status === 'failed' && !session.providerSessionId))
     && session.sessionRole !== 'orchestrator' && session.sessionRole !== 'member'
     && !session.swarmId && !session.handoff && !session.queued?.length;
 }
@@ -62,7 +66,7 @@ export function reusableEmptyTab<W extends SessionTab>(
   });
   const found = here.find((item) => item.draft && item.session.provider === opts.provider)
     ?? here.find((item) => item.draft)
-    ?? here.find((item) => item.session.provider === opts.provider);
+    ?? here.find((item) => item.session.status !== 'failed' && item.session.provider === opts.provider);
   return found?.win ?? null;
 }
 

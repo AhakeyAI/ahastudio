@@ -1470,12 +1470,12 @@ async function startApp() {
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
       workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
-      const info = await agentSessions.createReady({
+      const info = await agentSessions.createOptimistic({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         ...agentModels.coordinator(ws.id, orchestrator?.cliId ?? 'codex'),
-        title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
+        title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator' as const,
       });
       workstreamService.restoreOrchestratorSession(ws.id, info.id);
       return info.id;
@@ -1620,12 +1620,14 @@ async function startApp() {
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
   const codexCatalog = createCodexCatalog();
+  codexCatalog.seedModels(agentSessions.providerModelList('codex'));
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   let piModelsProbe: Promise<CodexModelOption[]> | null = null;
   const agentSessionsIpc = registerAgentSessionsIpc(ipcCtx, agentSessions, {
     catalog: codexCatalog,
     drivers: driverRegistry,
+    isDriverInstalled: (provider) => driverRegistry.has(provider) && localTools.get(provider).launch !== null,
     runtimeCwd: () => resolveRuntimeCwd(workspace, app.getPath('home')),
     inspectRuntime: async (cwd, probe) => {
       return inspectCodexRuntime(cwd, probe, () => launchCodexPilot({ cwd, events: noSessionEvents, diagnostics: true }));

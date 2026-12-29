@@ -249,6 +249,8 @@ export interface AgentSessionDriver {
   open(input: {
     cwd: string; model: string | null; effort?: string | null; restoreSavedEffort?: boolean; policy: AgentSessionPolicy; resumeSessionId?: string;
     network?: boolean; developerInstructions?: string;
+    /** When true and `requiredTool` is null, warm optional MCP in the background instead of blocking `open()`. */
+    deferOptionalMcp?: boolean;
   } & DriverPermissionInput): Promise<string>;
   /** `model`, `effort`, `policy`, and `network` apply to this turn and stay in effect for later ones. */
   startTurn(input: {

@@ -296,12 +296,14 @@ test('new conversation: returns to an empty conversation of the same folder and 
   assert.equal(pick([session('a')]), 'w-a');
   assert.equal(pick([session('a', { status: 'starting' })]), 'w-a');
   for (const used of [
-    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' },
+    { title: '修登录' }, { status: 'running' }, { status: 'closed' }, { status: 'failed', providerSessionId: null }, { status: 'failed', providerSessionId: 't1' },
+    { queued: [{ id: 'm' }] }, { swarmId: 's' },
     { handoff: { ptyId: 'p', at: 1 } }, { sessionRole: 'orchestrator' }, { cwd: 'D:/other' }, { provider: 'claude' },
   ]) assert.equal(pick([session('a', used)]), null, JSON.stringify(used));
   const drafted = { hasDraft: (id) => id === 'd' };
   assert.equal(pick([session('a'), session('d')], drafted), 'w-d', 'the one with a draft comes back');
   assert.equal(pick([session('a'), session('d', { provider: 'claude' })], drafted), 'w-d', 'a draft is found again after switching agents');
+  assert.equal(pick([session('d', { status: 'failed', providerSessionId: null })], drafted), 'w-d', 'a failed blank tab with a draft is still returned to');
   assert.equal(pick([session('d', { cwd: 'D:/other' })], drafted), null);
   assert.equal(pick([session('a')], { cwd: undefined }), null);
   assert.equal(ncm.reusableEmptyTab([], [session('a')], { cwd: 'D:/app', provider: 'codex', hasDraft: () => false }), null, 'a closed tab is not reused');
@@ -312,16 +314,23 @@ test('a conversation is listed from its first message on, and blank ones left be
   const win = (id) => ({ id: `w-${id}`, type: 'agent-session', workerId: id });
   const unsent = (extra) => ncm.isUnsentTab(win('a'), [session('a', extra)]);
   for (const status of ['idle', 'starting', 'suspended']) assert.equal(unsent({ status }), true, status);
-  for (const used of [{ title: '修登录' }, { status: 'running' }, { status: 'failed' }, { queued: [{ id: 'm' }] }, { swarmId: 's' }, { sessionRole: 'orchestrator' }]) {
+  assert.equal(unsent({ status: 'failed', providerSessionId: null }), true, 'failed before start stays hidden');
+  assert.equal(unsent({ status: 'failed' }), true, 'failed without providerSessionId stays hidden');
+  for (const used of [{ title: '修登录' }, { status: 'running' }, { status: 'failed', providerSessionId: 't1' }, { queued: [{ id: 'm' }] }, { swarmId: 's' }, { sessionRole: 'orchestrator' }]) {
     assert.equal(unsent(used), false, JSON.stringify(used));
   }
   assert.equal(ncm.isUnsentTab({ id: 't', type: 'terminal' }, []), false);
   assert.equal(ncm.isUnsentTab(win('a'), []), false, 'a session not loaded yet is not hidden');
 
-  const sessions = [session('new'), session('split'), session('draft'), session('left', { cwd: 'D:/other' }), session('used', { title: 'x' })];
+  const sessions = [
+    session('new'), session('split'), session('draft'), session('left', { cwd: 'D:/other' }),
+    session('failed-blank', { status: 'failed', providerSessionId: null }),
+    session('failed-used', { status: 'failed', providerSessionId: 't-used' }),
+    session('used', { title: 'x' }),
+  ];
   const windows = [...sessions.map((one) => win(one.id)), { id: 't', type: 'terminal' }];
   const left = ncm.abandonedEmptyTabs(windows, sessions, { shown: ['w-new', 'w-split', null], hasDraft: (id) => id === 'draft' });
-  assert.deepEqual(left.map((one) => one.id), ['w-left']);
+  assert.deepEqual(left.map((one) => one.id), ['w-left', 'w-failed-blank']);
 });
 
 test('Workstream templates: every role offers five, playbooks are complete and fit the setup-notes budget', () => {
