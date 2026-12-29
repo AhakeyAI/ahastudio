@@ -121,6 +121,7 @@ export function AgentSessionView({
   const processAlive = liveTimeline?.alive === true;
   const starting = !handoff && info?.status === 'starting';
   const failedStart = !handoff && info?.status === 'failed' && !processAlive && !info.providerSessionId;
+  const hasQueued = Boolean(info?.queued?.length);
   const resumable = !handoff && Boolean(info?.providerSessionId) && !processAlive && (info?.status === 'suspended' || info?.status === 'failed');
   const title = info?.title || win.title;
   const usageTotals = totalTokenUsage(liveTimeline);
@@ -397,11 +398,12 @@ export function AgentSessionView({
   const switchAgent = useStableCallback(async (agent: LauncherAgent | null, folder?: { path: string; select: (path: string) => void }) => {
     const oldId = win.workerId;
     const driverId = agent ? agent.driverId : info?.provider;
-    if (!driverId || !oldId || !info || switchingAgent || busy || running || timeline?.turns.length || hidden) return;
+    if (!driverId || !oldId || !info || switchingAgent || busy || running || timeline?.turns.length || hasQueued || hidden) return;
     const label = DRIVER_LABELS[driverId];
-    const stillEmpty = (status: AgentSessionInfo['status'] | undefined) => status === 'starting' || status === 'idle' || status === 'failed';
+    const stillEmpty = (session: AgentSessionInfo | undefined) =>
+      session !== undefined && (session.status === 'starting' || session.status === 'idle' || session.status === 'failed') && !session.queued?.length;
     const stillHere = () => stageWindowStore.getSnapshot().windows.some((w) => w.id === win.id && w.workerId === oldId)
-      && stillEmpty(agentSessionClient.getSession(oldId)?.status);
+      && stillEmpty(agentSessionClient.getSession(oldId));
     setSwitchingAgent(true);
     try {
       const catalog = await launcherCatalog.ready();
@@ -794,7 +796,7 @@ export function AgentSessionView({
 
   const showHandoff = Boolean(direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff);
   const startingChat = !hidden && !loading && !error && !timeline?.turns.length && direct && canEdit
-    && info && !failedStart && !orchestratorOf && !info.swarmId && !handoff && !running;
+    && info && !failedStart && !hasQueued && !orchestratorOf && !info.swarmId && !handoff && !running;
   const showStop = alive && !(direct && (resumable || failedStart));
   return (
     <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
@@ -884,7 +886,7 @@ export function AgentSessionView({
                     </button>
                   </div>
                 )
-                : info && canEdit
+                : info && canEdit && !starting
                   ? (
                     <SessionEmptyState
                       folder={cwd ? folderName(cwd) : null}

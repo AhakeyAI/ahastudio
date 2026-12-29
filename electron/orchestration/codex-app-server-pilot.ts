@@ -455,6 +455,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private wantedEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
   private optionalMcpWarmup: Promise<boolean> | null = null;
+  private optionalMcpWarmupAbort: AbortController | null = null;
   private optionalMcpTurnWaited = false;
 
   constructor(
@@ -604,30 +605,35 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   }
 
   /** Non-fatal bounded warmup so optional Aha MCP (project memory) is listed before Turn 1. */
-  private async warmOptionalAhaMcp(threadId: string, toolName: string, budgetMs = 4_000): Promise<boolean> {
+  private async warmOptionalAhaMcp(threadId: string, toolName: string, budgetMs = 4_000, signal?: AbortSignal): Promise<boolean> {
     const deadline = Date.now() + budgetMs;
-    while (this.alive && !this.disconnect.signal.aborted) {
+    while (this.alive && !this.disconnect.signal.aborted && !signal?.aborted) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       try {
         if (await this.checkAhaMcpTool(threadId, toolName, Math.min(remaining, 3_000))) return true;
-      } catch (error) {
-        // A slow first listing is retried inside the budget; only a lost app-server ends the warm-up.
-        if (this.disconnected || this.stopping) {
-          if (this.alive) console.warn('[codex] optional Aha MCP warmup skipped:', error instanceof Error ? error.message : String(error));
-          return false;
-        }
+      } catch {
+        // A slow first listing is retried inside the budget; only a lost app-server or abort ends the warm-up.
+        if (this.disconnected || this.stopping || signal?.aborted) return false;
       }
       const left = deadline - Date.now();
-      if (left <= 0 || !this.alive) break;
-      await this.sleepUntilDisconnect(Math.min(250, left));
+      if (left <= 0 || !this.alive || signal?.aborted) break;
+      await this.sleepUntilDisconnect(Math.min(250, left), signal);
     }
     return false;
   }
 
+  private abortOptionalMcpWarmup(): void {
+    this.optionalMcpWarmupAbort?.abort();
+    this.optionalMcpWarmupAbort = null;
+  }
+
   private startDeferredOptionalMcpWarmup(threadId: string, toolName: string): void {
+    this.abortOptionalMcpWarmup();
     this.optionalMcpTurnWaited = false;
-    const warmup = this.warmOptionalAhaMcp(threadId, toolName)
+    const abort = new AbortController();
+    this.optionalMcpWarmupAbort = abort;
+    const warmup = this.warmOptionalAhaMcp(threadId, toolName, 4_000, abort.signal)
       .then((ready) => {
         if (this.threadId === threadId && this.optionalMcpWarmup === warmup) this._optionalMcpReady = ready;
         return ready;
@@ -638,20 +644,27 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       })
       .finally(() => {
         if (this.optionalMcpWarmup === warmup) this.optionalMcpWarmup = null;
+        if (this.optionalMcpWarmupAbort === abort) this.optionalMcpWarmupAbort = null;
       });
     this.optionalMcpWarmup = warmup;
   }
 
-  private sleepUntilDisconnect(ms: number): Promise<void> {
-    if (this.disconnect.signal.aborted || !this.alive || ms <= 0) return Promise.resolve();
+  private sleepUntilDisconnect(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.disconnect.signal.aborted || signal?.aborted || !this.alive || ms <= 0) return Promise.resolve();
     return new Promise((resolve) => {
-      const onAbort = () => { clearTimeout(timer); resolve(); };
-      const timer = setTimeout(() => {
-        this.disconnect.signal.removeEventListener('abort', onAbort);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.disconnect.signal.removeEventListener('abort', done);
+        signal?.removeEventListener('abort', done);
         resolve();
-      }, ms);
+      };
+      const timer = setTimeout(done, ms);
       timer.unref?.();
-      this.disconnect.signal.addEventListener('abort', onAbort, { once: true });
+      this.disconnect.signal.addEventListener('abort', done, { once: true });
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
 
@@ -867,6 +880,8 @@ export class CodexAppServerPilot implements AgentSessionDriver {
       this.optionalMcpTurnWaited = true;
       await this.waitBoundedForOptionalMcp(this.optionalMcpWarmup, OPTIONAL_MCP_TURN_WAIT_MS);
     }
+    // Stop background MCP polling once Turn 1 is ready to dispatch so it never competes with turn traffic.
+    this.abortOptionalMcpWarmup();
     if (!this.alive || !this.threadId || this.active) {
       return { status: 'not_accepted', reason: 'Codex thread is closed or busy' };
     }
@@ -1032,6 +1047,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.abortOptionalMcpWarmup();
     this.untrackOutput();
     this.stopPromise = Promise.resolve().then(() => this.stop(interrupt));
     return this.stopPromise;
@@ -1072,6 +1088,7 @@ export class CodexAppServerPilot implements AgentSessionDriver {
   private transportLost(reason: string, exitCode: number | null = null): void {
     if (this.disconnected) return;
     this.disconnected = true;
+    this.abortOptionalMcpWarmup();
     this.disconnect.abort();
     const summary = this.withStderr(reason);
     for (const finish of this.pending.values()) finish(new Error(summary));
