@@ -651,7 +651,7 @@ export function registerAgentSessionsIpc(
     if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) throw new Error('这个会话的项目文件夹已不存在');
     const name = typeof thread.name === 'string' ? thread.name.trim() : '';
     const preview = typeof thread.preview === 'string' ? thread.preview : '';
-    const title = name || preview.split(/\r?\n/u).map((line) => line.trim()).find(Boolean)?.slice(0, 60) || '';
+    const title = name || preview.split(/\r?\n/u).map((line) => line.trim()).find(Boolean)?.slice(0, 60) || '未命名会话';
     const model = typeof thread.model === 'string' && thread.model ? thread.model : null;
     const effort = typeof thread.reasoningEffort === 'string' && thread.reasoningEffort ? thread.reasoningEffort : null;
     return {

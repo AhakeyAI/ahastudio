@@ -287,7 +287,7 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   at the line that was read, under the conversation's own directory (`src/lib/session-file-preview.ts`), so a sub-agent's link shows its worktree's copy;
   Ctrl / ⌘ + click, binary and missing files keep `shell-pty:open-link`. Tests: `tests/session-file-preview.test.mjs`, `tests/e2e-ui/09-session-file-preview.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
-  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`).
+  `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
   (`src/lib/new-workstream-setup.ts`: only differences from the global model settings are stored) and autonomy
   (`src/lib/autonomy-presets.ts`: 谨慎 / 标准 (default) / 高自治 set `permission`, `network` and `gitDelivery` of `workstream:create` together; new Workstreams only).
