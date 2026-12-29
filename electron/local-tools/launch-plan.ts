@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import type { NpmNativeBinarySpec } from './catalog.js';
+import { isLaunchableFile } from './resolver.js';
 
 // Both dp0 spellings (npm's `%dp0%\`, Pi's managed installer's `%~dp0`), as Orca's process-host
 // windows-cmd-shim-resolution.ts reads them.
@@ -148,7 +149,9 @@ export function resolveNpmNativePlan(
 
   const isWinPath = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(entryPath) || entryPath.includes('\\');
   const pathMod = isWinPath ? win32 : posix;
-  const exists = deps.exists ?? existsSync;
+  const candidateExists = deps.exists
+    ? deps.exists
+    : (filePath: string) => (platform !== 'win32' ? isLaunchableFile(filePath, platform) : existsSync(filePath));
   const isDirectory = deps.isDirectory ?? (deps.exists ? deps.exists : defaultIsDirectory);
   const resolveRealpath = deps.realpath ?? realpathSync;
 
@@ -169,7 +172,7 @@ export function resolveNpmNativePlan(
     const archRoot = pathMod.join(vendorRoot, target.triple);
     for (const relBinary of target.binaryPaths) {
       const candidate = pathMod.join(archRoot, ...relBinary.split('/'));
-      if (!exists(candidate)) continue;
+      if (!candidateExists(candidate)) continue;
       let pathPrepend: string[] | undefined;
       if (target.legacyPathDir) {
         const legacyPath = pathMod.join(archRoot, ...target.legacyPathDir.split('/'));

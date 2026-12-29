@@ -5,14 +5,16 @@
 // 4. CodexCatalog.listModels() in-flight dedupe & seedModels()
 // 5. codexCatalogClient.sessionModels() concurrent IPC dedupe & cleanup
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { agentEnvironment, spawnAgentProcess } from '../dist-electron/agent-drivers/agent-process.js';
 import { CODEX_NPM_NATIVE } from '../dist-electron/local-tools/catalog.js';
-import { applyLaunchPlanEnv, launchPlanFor } from '../dist-electron/local-tools/launch-plan.js';
-import { clearNpmrcPrefixCache, findCommand, npmrcPrefix } from '../dist-electron/local-tools/resolver.js';
-import { LocalToolsService } from '../dist-electron/local-tools/service.js';
+import { applyLaunchPlanEnv, launchPlanFor, resolveNpmNativePlan } from '../dist-electron/local-tools/launch-plan.js';
+import { clearNpmrcPrefixCache, createNpmrcPrefixCache, findCommand, npmrcPrefix } from '../dist-electron/local-tools/resolver.js';
+import { LocalToolsService, localTools } from '../dist-electron/local-tools/service.js';
+import { launchCodexPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
 import { CodexCatalog } from '../dist-electron/orchestration/codex-catalog.js';
 
 const isWin = process.platform === 'win32';
@@ -238,6 +240,7 @@ test('resolver: npmrcPrefix caches by stat signature + TTL and invalidates immed
   clearNpmrcPrefixCache();
   t.after(() => clearNpmrcPrefixCache());
 
+  const cache = createNpmrcPrefixCache();
   let now = 5_000;
   let reads = 0;
   const { readFileSync } = await import('node:fs');
@@ -247,34 +250,201 @@ test('resolver: npmrcPrefix caches by stat signature + TTL and invalidates immed
   };
 
   // Missing file: cached as missing, zero readFile calls
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), null);
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), null);
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), null);
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), null);
   assert.equal(reads, 0, 'missing .npmrc never invokes readFile');
 
   // Create .npmrc: immediately noticed via stat signature change
   await writeFile(npmrc, 'prefix = ~/my-npm-global\n', 'utf8');
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), `${home}/my-npm-global`);
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), `${home}/my-npm-global`);
   assert.equal(reads, 1);
 
   // Cache hit within 2,000 ms TTL skips readFile
   now += 500;
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), `${home}/my-npm-global`);
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), `${home}/my-npm-global`);
   assert.equal(reads, 1, 'repeated reads within TTL hit cache without reading disk');
 
   // Modifying .npmrc immediately invalidates even within TTL
   await writeFile(npmrc, 'registry=https://registry.npmjs.org\nprefix="/custom/npm-prefix-v2"\n', 'utf8');
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), '/custom/npm-prefix-v2');
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), '/custom/npm-prefix-v2');
   assert.equal(reads, 2, 'edited .npmrc invalidates cache immediately');
 
   // TTL expiration re-reads even when file is unchanged
   now += 2_001;
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), '/custom/npm-prefix-v2');
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), '/custom/npm-prefix-v2');
   assert.equal(reads, 3, 'cache re-reads after TTL expires');
 
   // Deleting .npmrc immediately invalidates and returns null without reading
   await rm(npmrc);
-  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy }), null);
+  assert.equal(npmrcPrefix(home, process.platform, { now: () => now, readFile: readSpy, cache }), null);
   assert.equal(reads, 3);
+});
+
+test('L-1: npmrcPrefix normalizes Windows cache keys case-insensitively and isolates custom stat/readFile from shared cache', async (t) => {
+  const root = await tempRoot(t, 'aha-npmrc-l1-');
+  const home = join(root, 'home');
+  await mkdir(home, { recursive: true });
+  const npmrc = join(home, '.npmrc');
+  await writeFile(npmrc, 'prefix=/real-prefix\n', 'utf8');
+  clearNpmrcPrefixCache();
+  t.after(() => clearNpmrcPrefixCache());
+
+  // 1. Windows cache key case normalization
+  const winCache = createNpmrcPrefixCache();
+  let winReads = 0;
+  const fakeStat = () => ({ isFile: () => true, dev: 1n, ino: 2n, mtimeNs: 3n, size: 20n });
+  const fakeRead = () => {
+    winReads += 1;
+    return 'prefix=C:\\npm-global\r\n';
+  };
+  assert.equal(npmrcPrefix('C:\\Users\\Alice', 'win32', { now: () => 1_000, stat: fakeStat, readFile: fakeRead, cache: winCache }), 'C:\\npm-global');
+  assert.equal(npmrcPrefix('c:\\users\\alice', 'win32', { now: () => 1_100, stat: fakeStat, readFile: fakeRead, cache: winCache }), 'C:\\npm-global');
+  assert.equal(winReads, 1, 'Windows cache keys differing only in case share one slot');
+
+  // 2. Custom readFile/stat without explicit cache never reads or pollutes the shared module cache
+  assert.equal(npmrcPrefix(home, process.platform), '/real-prefix');
+  assert.equal(
+    npmrcPrefix(home, process.platform, {
+      stat: fakeStat,
+      readFile: () => 'prefix=/stubbed-prefix\n',
+    }),
+    '/stubbed-prefix',
+    'custom stat/readFile bypasses shared module cache instead of returning cached real value',
+  );
+  assert.equal(
+    npmrcPrefix(home, process.platform),
+    '/real-prefix',
+    'custom stat/readFile never pollutes the shared module cache',
+  );
+});
+
+test('L-2: resolveNpmNativePlan rejects non-launchable POSIX candidates when deps.exists is not mocked', async (t) => {
+  const root = await tempRoot(t, 'aha-posix-launchable-');
+  const pkgRoot = join(root, 'node_modules', '@openai', 'codex');
+  const entry = join(pkgRoot, 'bin', 'codex.js');
+  await program(join(pkgRoot, 'bin'), 'codex.js', '#!/usr/bin/env node\n', 0o755);
+
+  // A directory at vendor/<triple>/bin/codex exists on disk (existsSync=true) but is NOT a launchable file.
+  const dirCandidate = join(pkgRoot, 'node_modules', '@openai', 'codex-linux-x64', 'vendor', 'x86_64-unknown-linux-musl', 'bin', 'codex');
+  await mkdir(dirCandidate, { recursive: true });
+  assert.equal(
+    resolveNpmNativePlan(entry, CODEX_NPM_NATIVE, { platform: 'linux', arch: 'x64' }),
+    null,
+    'non-file directory at POSIX binary path is rejected by isLaunchableFile',
+  );
+
+  // On real POSIX, a regular file missing +x is also rejected until chmod 0o755.
+  if (!isWin) {
+    await rm(dirCandidate, { recursive: true, force: true });
+    await writeFile(dirCandidate, '#!/bin/sh\n', { mode: 0o644 });
+    assert.equal(
+      resolveNpmNativePlan(entry, CODEX_NPM_NATIVE, { platform: 'linux', arch: 'x64' }),
+      null,
+      'POSIX binary without execute bit falls back instead of failing with EACCES',
+    );
+    await chmod(dirCandidate, 0o755);
+    const resolved = resolveNpmNativePlan(entry, CODEX_NPM_NATIVE, { platform: 'linux', arch: 'x64' });
+    assert.equal(resolved?.file, dirCandidate);
+  }
+});
+
+test('H-1: agentEnvironment, spawnAgentProcess, and launchCodexPilot wire applyLaunchPlanEnv with caller overrides and AHA hygiene', async (t) => {
+  const root = await tempRoot(t, 'aha-h1-launch-env-');
+  const vendorPath = join(root, 'vendor-path');
+  const pkgRoot = join(root, 'codex-pkg');
+
+  // 1. agentEnvironment applies launch.env + pathPrepend, lets extra override, and strips AHA_/envToDelete
+  const built = agentEnvironment(
+    { CODEX_MANAGED_BY_NPM: 'caller-override', CUSTOM_FLAG: '1' },
+    ['DROP_ME'],
+    {
+      env: {
+        CODEX_MANAGED_BY_NPM: '1',
+        CODEX_MANAGED_PACKAGE_ROOT: pkgRoot,
+        DROP_ME: 'should-be-dropped',
+        AHA_SECRET: 'must-not-leak',
+      },
+      pathPrepend: [vendorPath],
+    },
+  );
+  assert.equal(built.CODEX_MANAGED_BY_NPM, 'caller-override', 'caller extra env overrides launch default');
+  assert.equal(built.CODEX_MANAGED_PACKAGE_ROOT, pkgRoot);
+  assert.equal(built.CUSTOM_FLAG, '1');
+  assert.equal(built.DROP_ME, undefined, 'envToDelete strips matching keys from launch env too');
+  assert.equal(built.AHA_SECRET, undefined, 'AHA_* keys never leak from launch env');
+  assert.equal((built.PATH ?? '').split(delimiter)[0], vendorPath, 'launch pathPrepend sits at front of PATH');
+
+  // 2. spawnAgentProcess passes launch.env & launch.pathPrepend to the real child process
+  const spawnOut = join(root, 'spawn-env.json');
+  const dumpScript = `require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ managed: process.env.CODEX_MANAGED_BY_NPM ?? null, root: process.env.CODEX_MANAGED_PACKAGE_ROOT ?? null, pathHead: (process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':')[0], aha: process.env.AHA_LEAK ?? null, extra: process.env.CALLER_EXTRA ?? null }));`;
+  t.mock.method(localTools, 'launchCommand', () => ({
+    file: process.execPath,
+    args: ['-e', dumpScript, spawnOut],
+    env: { CODEX_MANAGED_BY_NPM: '1', CODEX_MANAGED_PACKAGE_ROOT: pkgRoot, AHA_LEAK: 'nope' },
+    pathPrepend: [vendorPath],
+  }));
+  const child = spawnAgentProcess({
+    command: 'codex',
+    args: [],
+    cwd: root,
+    env: { CALLER_EXTRA: 'from-caller' },
+  });
+  await new Promise((resolve, reject) => {
+    child.once('close', resolve);
+    child.once('error', reject);
+  });
+  const spawnEnv = JSON.parse(await readFile(spawnOut, 'utf8'));
+  assert.deepEqual(spawnEnv, {
+    managed: '1',
+    root: pkgRoot,
+    pathHead: vendorPath,
+    aha: null,
+    extra: 'from-caller',
+  });
+
+  // 3. launchCodexPilot applies codex.launch env & pathPrepend and lets options.env override
+  const pilotOut = join(root, 'pilot-env.json');
+  t.mock.method(localTools, 'get', (id) => ({
+    id,
+    kind: 'cli',
+    label: 'Codex',
+    command: 'codex',
+    path: process.execPath,
+    source: 'auto',
+    chosenPath: null,
+    foundBy: 'path',
+    launch: {
+      file: process.execPath,
+      args: ['-e', dumpScript, pilotOut],
+      env: { CODEX_MANAGED_BY_NPM: '1', CODEX_MANAGED_PACKAGE_ROOT: pkgRoot },
+      pathPrepend: [vendorPath],
+    },
+    problem: null,
+    problemText: null,
+    checkedAt: Date.now(),
+  }));
+  let exited;
+  const exitDone = new Promise((resolve) => { exited = resolve; });
+  const pilot = launchCodexPilot({
+    cwd: root,
+    env: { CODEX_MANAGED_BY_NPM: 'explicit', CALLER_EXTRA: 'pilot-opt' },
+    events: {
+      onTurnStarted: () => {},
+      onTurnCompleted: () => {},
+      onExit: () => exited(),
+      onRequest: async () => ({ decision: 'decline' }),
+    },
+  });
+  t.after(() => pilot.close());
+  await exitDone;
+  const pilotEnv = JSON.parse(await readFile(pilotOut, 'utf8'));
+  assert.deepEqual(pilotEnv, {
+    managed: 'explicit',
+    root: pkgRoot,
+    pathHead: vendorPath,
+    aha: null,
+    extra: 'pilot-opt',
+  });
 });
 
 test('service: get(git, { fresh: true }) reuses healthy status within 1.5s without rescanning, and invalidates on delete, PATH, chosenPath, or failure', async (t) => {
@@ -436,6 +606,141 @@ test('CodexCatalog: listModels deduplicates concurrent in-flight requests, retri
   const forced = await seeded.listModels(true);
   assert.deepEqual(forced.map((m) => m.id), ['live-model']);
   assert.equal(seededLaunches, 1);
+});
+
+test('M-4: CodexCatalog protects cache with modelsEpoch against slow/forced races, cleans up on dispose, and expires seeded entries faster', async (t) => {
+  // 1. Slow listModels(false) finishing AFTER listModels(true) must NOT overwrite the newer result
+  const resolvers = [];
+  const catalog = new CodexCatalog(() => ({
+    alive: true,
+    query: () => new Promise((resolve) => { resolvers.push(resolve); }),
+    close: async () => {},
+  }), 60_000);
+  t.after(() => catalog.dispose());
+
+  const slowOld = catalog.listModels(false);
+  const fastNew = catalog.listModels(true);
+  await Promise.resolve();
+  assert.equal(resolvers.length, 2, 'force=true starts a new epoch while non-force is in flight');
+
+  // Newer forced call resolves first
+  resolvers[1]({
+    data: [{ id: 'new-model', model: 'new-model', displayName: 'New', description: '', isDefault: true, supportedReasoningEfforts: [], inputModalities: [] }],
+    nextCursor: null,
+  });
+  assert.deepEqual((await fastNew).map((m) => m.id), ['new-model']);
+
+  // Older slow call resolves later — must NOT overwrite cache
+  resolvers[0]({
+    data: [{ id: 'old-model', model: 'old-model', displayName: 'Old', description: '', isDefault: false, supportedReasoningEfforts: [], inputModalities: [] }],
+    nextCursor: null,
+  });
+  await slowOld;
+  assert.deepEqual(catalog.cachedModelIds(), ['new-model'], 'stale slower request never overwrites newer epoch');
+  assert.deepEqual((await catalog.listModels()).map((m) => m.id), ['new-model']);
+
+  // 2. dispose() invalidates in-flight responses so late responses never populate cache
+  let resolveLate;
+  const disposing = new CodexCatalog(() => ({
+    alive: true,
+    query: () => new Promise((resolve) => { resolveLate = resolve; }),
+    close: async () => {},
+  }), 60_000);
+  const pendingBeforeDispose = disposing.listModels();
+  await Promise.resolve();
+  await disposing.dispose();
+  resolveLate({
+    data: [{ id: 'late-model', model: 'late-model', displayName: 'Late', description: '', isDefault: true, supportedReasoningEfforts: [], inputModalities: [] }],
+    nextCursor: null,
+  });
+  await pendingBeforeDispose;
+  assert.deepEqual(disposing.cachedModelIds(), [], 'late response after dispose does not populate cache');
+
+  // 3. Seeded models expire after shorter 60s TTL; live fetch then uses full 10m TTL
+  let now = 1_000;
+  let liveQueries = 0;
+  const timed = new CodexCatalog(() => ({
+    alive: true,
+    async query() {
+      liveQueries += 1;
+      return {
+        data: [{ id: 'live-refreshed', model: 'live-refreshed', displayName: 'Live', description: '', isDefault: true, supportedReasoningEfforts: [], inputModalities: [] }],
+        nextCursor: null,
+      };
+    },
+    close: async () => {},
+  }), 60_000, () => now);
+  t.after(() => timed.dispose());
+
+  timed.seedModels([{
+    id: 'seeded-model', model: 'seeded-model', displayName: 'Seeded', description: '',
+    isDefault: true, efforts: [], defaultEffort: null, images: false,
+  }]);
+  now += 30_000;
+  assert.deepEqual((await timed.listModels()).map((m) => m.id), ['seeded-model']);
+  assert.equal(liveQueries, 0, 'seeded cache serves within 60s with zero cold-start');
+
+  now += 31_000; // total 61s > 60s seeded TTL
+  assert.deepEqual((await timed.listModels()).map((m) => m.id), ['live-refreshed']);
+  assert.equal(liveQueries, 1, 'seeded cache expires after 60s and refreshes live');
+
+  now += 120_000; // 2m < 10m live TTL
+  assert.deepEqual((await timed.listModels()).map((m) => m.id), ['live-refreshed']);
+  assert.equal(liveQueries, 1, 'live cache stays valid for full 10m TTL');
+});
+
+test('H-2: sessionModels isolates starting->idle transitions, provider switches, and force=true reloads', async (t) => {
+  const { codexCatalogClient } = await loadAgentSessionClient();
+  const prevWindow = globalThis.window;
+  t.after(() => {
+    globalThis.window = prevWindow;
+  });
+
+  const resolvers = [];
+  const calls = [];
+  globalThis.window = {
+    vibeMeet: {
+      agentSessions: {
+        models(opts) {
+          calls.push(opts ?? null);
+          return new Promise((resolve) => { resolvers.push(resolve); });
+        },
+      },
+    },
+  };
+
+  // 1. starting -> idle race: idle request MUST NOT reuse in-flight starting request that returns []
+  const startingReq1 = codexCatalogClient.sessionModels('sess-h2', 'claude', { status: 'starting' });
+  const startingReq2 = codexCatalogClient.sessionModels('sess-h2', 'claude', { status: 'starting' });
+  assert.equal(calls.length, 1, 'same-phase starting callers dedupe to 1 IPC');
+
+  const idleReq1 = codexCatalogClient.sessionModels('sess-h2', 'claude', { status: 'idle' });
+  const idleReq2 = codexCatalogClient.sessionModels('sess-h2', 'claude', { status: 'idle' });
+  assert.equal(calls.length, 2, 'transition to idle opens a fresh IPC instead of reusing starting');
+
+  // 2. Provider switch on same sessionId opens a separate IPC
+  const switchedProviderReq = codexCatalogClient.sessionModels('sess-h2', 'antigravity', { status: 'idle' });
+  assert.equal(calls.length, 3, 'provider switch never reuses old provider in-flight request');
+
+  // 3. force: true bypasses in-flight dedupe for manual reload
+  const forcedReq = codexCatalogClient.sessionModels('sess-h2', 'claude', { status: 'idle', force: true });
+  assert.equal(calls.length, 4, 'force=true bypasses in-flight dedupe');
+
+  const liveClaude = [{ id: 'claude-4', model: 'claude-4', displayName: 'Claude 4', description: '', isDefault: true, efforts: [], defaultEffort: null, images: true }];
+  const liveAgy = [{ id: 'gemini-4', model: 'gemini-4', displayName: 'Gemini 4', description: '', isDefault: true, efforts: [], defaultEffort: null, images: true }];
+  const reloadedClaude = [{ id: 'claude-4-reloaded', model: 'claude-4-reloaded', displayName: 'Claude 4R', description: '', isDefault: true, efforts: [], defaultEffort: null, images: true }];
+
+  resolvers[0]({ ok: true, models: [] });
+  resolvers[1]({ ok: true, models: liveClaude });
+  resolvers[2]({ ok: true, models: liveAgy });
+  resolvers[3]({ ok: true, models: reloadedClaude });
+
+  assert.deepEqual(await startingReq1, []);
+  assert.deepEqual(await startingReq2, []);
+  assert.deepEqual(await idleReq1, liveClaude, 'idle call gets live models even though starting call was in flight');
+  assert.deepEqual(await idleReq2, liveClaude);
+  assert.deepEqual(await switchedProviderReq, liveAgy);
+  assert.deepEqual(await forcedReq, reloadedClaude);
 });
 
 test('codexCatalogClient: sessionModels deduplicates concurrent IPC per session and cleans up after settlement', async (t) => {
