@@ -142,6 +142,7 @@ import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import { RecoverableErrorBoundary } from './RecoverableErrorBoundary';
 import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
+import { CodeReviewToolbarButton } from './forge/CodeReviewEntry';
 import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
 import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
@@ -149,6 +150,9 @@ import './local-terminal-workspace.css';
 
 const LazyActivityCenter = lazy(() =>
   import('./activity/ActivityCenter').then((m) => ({ default: m.ActivityCenter })),
+);
+const LazyCodeReviewCenter = lazy(() =>
+  import('./forge/CodeReviewCenter').then((m) => ({ default: m.CodeReviewCenter })),
 );
 const LazyNewWorkstreamModal = lazy(() =>
   import('./launcher/NewWorkstreamModal').then((m) => ({ default: m.NewWorkstreamModal })),
@@ -463,7 +467,9 @@ export function LocalTerminalWorkspace({
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
-  const [activityOpen, setActivityOpen] = useState(false);
+  /** The page covering the stage, opened from the sidebar; at most one. */
+  const [center, setCenter] = useState<'activity' | 'review' | null>(null);
+  const activityOpen = center === 'activity';
   const activityTerminals: ActivityTerminalInput[] = windows.filter((win) => isPtyStageWindow(win)).flatMap((win) =>
     stage.getWindowLeafIds(win.id).flatMap((leafId) => {
       const ptyId = ptyIdForLeaf(leafId);
@@ -607,7 +613,7 @@ export function LocalTerminalWorkspace({
     focus: (ptyId) => {
       const hit = findLeafByPtyId(ptyId);
       if (!hit) return;
-      setActivityOpen(false);
+      setCenter(null);
       const folder = windowFolder(hit.win);
       if (folder) selectFolder(folder);
       stage.setActiveWindow(hit.win.id);
@@ -780,22 +786,20 @@ export function LocalTerminalWorkspace({
 
   const overlayOpen = Boolean(overlay);
   const quickStartOpen = Boolean(quickStart?.open);
-  // Settings, the quick start and the activity center cover the stage; keys and tool buttons must not reach the tab underneath.
-  const stageCovered = overlayOpen || activityOpen || quickStartOpen;
+  // Settings, the quick start, the activity center and code review cover the stage; keys and tool buttons must not reach the tab underneath.
+  const stageCovered = overlayOpen || center !== null || quickStartOpen;
   useEffect(() => {
     if (activityOpen) setActivityReturn(false);
   }, [activityOpen]);
-  const showActivityReturn = activityReturn && !activityOpen && !overlayOpen;
-  const toggleActivity = () => {
-    if (overlayOpen) {
-      onCloseOverlay?.();
-      setActivityOpen(true);
-    } else {
-      setActivityOpen((open) => !open);
-    }
+  const showActivityReturn = activityReturn && center === null && !overlayOpen;
+  const toggleCenter = (page: 'activity' | 'review') => {
+    if (overlayOpen) onCloseOverlay?.();
+    setCenter((open) => (open === page && !overlayOpen ? null : page));
   };
+  const toggleActivity = () => toggleCenter('activity');
+  const toggleCodeReview = () => toggleCenter('review');
   const dismissOverlay = (keepQuickStart = false) => {
-    setActivityOpen(false);
+    setCenter(null);
     if (overlayOpen) onCloseOverlay?.();
     if (quickStartOpen && !keepQuickStart) quickStart?.onClose('dismiss');
   };
@@ -924,7 +928,7 @@ export function LocalTerminalWorkspace({
   };
 
   const openTerminalAt = (path: string) => {
-    setActivityOpen(false);
+    setCenter(null);
     selectFolder(path);
     stage.createWindow('terminal', {
       localCliId: 'shell',
@@ -1020,7 +1024,7 @@ export function LocalTerminalWorkspace({
   };
 
   const quickChat = (agent: LauncherAgent, path: string) => {
-    setActivityOpen(false);
+    setCenter(null);
     selectFolder(path, true);
     const surface = resolveSessionSurface(agent, prefs);
     if (surface === 'desktop' && agent.driverId) {
@@ -1164,7 +1168,7 @@ export function LocalTerminalWorkspace({
   /** Shows a tab as the stage's primary (active) tab, switching to its folder. */
   const showStageWindow = (id: string) => {
     onCloseOverlay?.();
-    setActivityOpen(false);
+    setCenter(null);
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
@@ -1177,7 +1181,7 @@ export function LocalTerminalWorkspace({
     if (result.state !== splitState) setSplitState(result.state);
     if (result.primaryId === stagePrimaryId && id !== stagePrimaryId) {
       onCloseOverlay?.();
-      setActivityOpen(false);
+      setCenter(null);
       return;
     }
     showStageWindow(id);
@@ -1192,7 +1196,7 @@ export function LocalTerminalWorkspace({
   const openActivityItem = (item: ActivityItem) => {
     const target = item.target;
     if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
-    setActivityOpen(false);
+    setCenter(null);
     setActivityReturn(true);
     if (target.kind === 'pane') {
       agentEventsRef.current?.focus(target.ptyId);
@@ -1247,7 +1251,7 @@ export function LocalTerminalWorkspace({
     onOpenItem: (id) => {
       dismissOverlay();
       setActivityFocus({ id, nonce: Date.now() });
-      setActivityOpen(true);
+      setCenter('activity');
     },
   });
 
@@ -1392,7 +1396,7 @@ export function LocalTerminalWorkspace({
     },
     restore: (id) => {
       const win = stage.windows.find((item) => item.id === id);
-      setActivityOpen(false);
+      setCenter(null);
       stageWindowStore.setWindowArchived(id, false);
       if (win?.cwd) selectFolder(win.cwd);
       stage.setActiveWindow(id);
@@ -1470,6 +1474,9 @@ export function LocalTerminalWorkspace({
         return;
       case 'toggle-activity':
         toggleActivity();
+        return;
+      case 'toggle-code-review':
+        toggleCodeReview();
         return;
       case 'toggle-right-panel':
         toggleChangesPanel();
@@ -1838,7 +1845,7 @@ export function LocalTerminalWorkspace({
           projectMenuModel={projectMenuModel}
           onToggleProject={toggleProject}
           onSelectFolder={(path) => {
-            setActivityOpen(false);
+            setCenter(null);
             selectFolder(path, true);
           }}
           onSelectTab={selectTab}
@@ -1858,6 +1865,7 @@ export function LocalTerminalWorkspace({
           windowActions={sidebarWindowActions}
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
+          codeReview={{ open: center === 'review', onToggle: toggleCodeReview }}
           onOpenQuickJump={() => { dismissOverlay(); setQuickJumpOpen(true); }}
           onNewConversation={() => void startConversation(selectedCwd)}
           folderOf={windowFolder}
@@ -1913,6 +1921,7 @@ export function LocalTerminalWorkspace({
               <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
             )}
             {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
+            {!sidebar && <CodeReviewToolbarButton open={center === 'review'} onToggle={toggleCodeReview} />}
             {!sidebar && toolbarExtra}
           </>
         )}
@@ -1981,7 +1990,7 @@ export function LocalTerminalWorkspace({
           <Suspense fallback={null}>
             <LazyActivityCenter
               feed={activityFeed}
-              onClose={() => setActivityOpen(false)}
+              onClose={() => setCenter(null)}
               onOpen={openActivityItem}
               onNotify={handleNotify}
               focusRequest={activityFocus}
@@ -1991,6 +2000,15 @@ export function LocalTerminalWorkspace({
         </div>
       )}
 
+      {center === 'review' && (
+        <div className="workspace-code-review">
+          <RecoverableErrorBoundary boundaryId="code-review" title="代码审查出现了问题" className="is-fill">
+            <Suspense fallback={null}>
+              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} />
+            </Suspense>
+          </RecoverableErrorBoundary>
+        </div>
+      )}
 
       <RecoverableErrorBoundary boundaryId="workspace-main-stage" resetKey={active?.id ?? null} title="主工作区出现了问题" className="is-workspace-stage">
       <ConversationFolders.Provider value={{ folders: projectFolders, pick: pickCwd, select: (path) => selectFolder(path, true) }}>
@@ -2115,6 +2133,7 @@ export function LocalTerminalWorkspace({
             {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
             onToggleSidebar={toggleSidebar}
             onToggleActivity={toggleActivity}
+            onToggleCodeReview={toggleCodeReview}
             {...(onOpenSettings ? { onOpenSettings } : {})}
             onNotify={handleNotify}
             {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}

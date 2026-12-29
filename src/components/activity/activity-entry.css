@@ -3,14 +3,14 @@
 @keyframes activity-spin { to { transform: rotate(360deg); } }
 
 /* ---- Sidebar entry ---- */
-.activity-entry {
+.activity-entry, .code-review-entry {
   display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; margin: 0; padding: 0 6px 0 9px;
   border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--workspace-ink); cursor: pointer; text-align: left;
 }
-.activity-entry > svg { flex: none; color: var(--workspace-muted); }
-.activity-entry:hover { background: var(--workspace-hover-subtle); }
-.activity-entry.is-active { background: var(--workspace-selected); color: var(--workspace-ink-strong); }
-.activity-entry > span:first-of-type { flex: 1; min-width: 0; }
+.activity-entry > svg, .code-review-entry > svg { flex: none; color: var(--workspace-muted); }
+.activity-entry:hover, .code-review-entry:hover { background: var(--workspace-hover-subtle); }
+.activity-entry.is-active, .code-review-entry.is-active { background: var(--workspace-selected); color: var(--workspace-ink-strong); }
+.activity-entry > span:first-of-type, .code-review-entry > span:first-of-type { flex: 1; min-width: 0; }
 .activity-entry-badge {
   min-width: 18px; padding: 0 6px; border-radius: var(--radius-pill); font-size: 11px; line-height: 18px; text-align: center;
   font-variant-numeric: tabular-nums; font-weight: 600;

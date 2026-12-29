@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { Command } from 'cmdk';
-import { Activity, FolderOpen, FolderPlus, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings, SquareTerminal } from 'lucide-react';
+import { Activity, FolderOpen, FolderPlus, GitPullRequest, Globe, History, Inbox, Layers, MessageSquarePlus, PanelLeft, PanelRight, Rocket, Search, Settings, SquareTerminal } from 'lucide-react';
 import { agentSessionClient } from '../../lib/agent-session-client';
 import { quickJumpWorkstreams } from '../../lib/new-conversation-model';
 import {
@@ -53,6 +53,7 @@ export interface QuickJumpPaletteProps {
   onToggleRightPanel: () => void;
   onToggleSidebar?: () => void;
   onToggleActivity?: () => void;
+  onToggleCodeReview?: () => void;
   onOpenSettings?: (section: SettingsSection) => void;
   onQuickStart?: () => void;
   onNotify?: (message: string) => void;
@@ -91,6 +92,7 @@ export function QuickJumpPalette({
   onToggleRightPanel,
   onToggleSidebar,
   onToggleActivity,
+  onToggleCodeReview,
   onOpenSettings,
   onQuickStart,
   onNotify,
@@ -261,6 +263,14 @@ export function QuickJumpPalette({
                       <span className="qjp-item-label">活动中心</span>
                       <span className="qjp-item-meta">等你处理的授权、提问和结果</span>
                       <ShortcutChip keys={['Ctrl', 'Shift', 'A']} />
+                    </Command.Item>
+                  )}
+                  {onToggleCodeReview && (
+                    <Command.Item value="page:code-review" keywords={['代码审查', 'pr', 'pull request', 'github', 'review']} onSelect={run(onToggleCodeReview)} className="qjp-item">
+                      <GitPullRequest size={14} aria-hidden="true" />
+                      <span className="qjp-item-label">代码审查</span>
+                      <span className="qjp-item-meta">浏览 GitHub 上的 PR 和改动</span>
+                      <ShortcutChip keys={['Ctrl', 'Shift', 'R']} />
                     </Command.Item>
                   )}
                   {onQuickStart && (

@@ -218,6 +218,7 @@ Workstream 提供长期目标、多仓库绑定、常驻 Orchestrator、一等�
 | **崩溃防护与脱敏诊断** | `electron/diagnostics/`、`electron/ipc/diagnostics.ts`、`src/lib/renderer-diagnostics.ts` | 主进程与终端守护进程共用 `process-guards.ts`（忽略良性 `EIO`/`EPIPE`、致命异常写记录后有序退出）、窗口崩溃恢复与 GPU 健康降级（`window-recovery.ts`）、滚动脱敏日志（`runtime/logs/{main,terminal-daemon,renderer-errors}.log`）、Crashpad 本地转储（不上传）与一键导出脱敏诊断包 |
 | **受控应用更新** | `electron/updater/`、`electron/ipc/app-update.ts`、`src/components/AppUpdate{Banner,SettingsPanel}.tsx` | 基于 `electron-updater` 检查与下载安装包，校验来源与完整性；支持在有活任务时安排“空闲后安装”（`busy-work.ts`），并通过 `runtime/app-update-state.json` 在下次启动核对更新失败恢复 |
 | **Git 工作台与工作树初始化** | `electron/git/`、`src/components/Git{Changes,Worktrees}Panel.tsx`、`src/components/diff/UnifiedDiffView.tsx` | 封装非交互 Git 执行器、操作锁、远程 fetch/ff-pull/push、AI 生成脱敏提交说明（复用无工具 CLI 执行器）、每仓库工作树初始化脚本（`worktree_setups`，带 revision 信任校验、`AHA_WORKTREE_PATH` / `AHA_WORKTREE_PORT` 与 10 分钟超时）以及全应用唯一的 `UnifiedDiffView` 渲染器 |
+| **GitHub PR 浏览** | `electron/forge/`、`electron/ipc/forge.ts`、`src/components/forge/` | 只读，仅支持 `github.com`。凭据按“应用内 Token > 环境变量 > gh”取用，应用内 Token 用 `safeStorage` 加密存入 `app_secrets`，不会返回给界面；提供「代码审查」页（PR 列表、说明、活动、检查与差异）和 Git 面板的当前分支 PR 状态。GitHub 上的文字按不可信内容渲染：不执行 HTML、不加载图片、只打开网页链接 |
 | **流式语音与声纹锁定** | `electron/asr/`、`electron/asr-polish.ts`、`src/hooks/use{Asr,VoiceLock,VoiceCapture}.ts` | 讯飞 IAT 流式 WebSocket 转写 + 浏览器端 Silero VAD + 本地 ONNX 声纹嵌入比对过滤旁人语音 + 可选提示词润色；凭据强制存 `app_secrets`（系统 `safeStorage` 密文） |
 
 ---

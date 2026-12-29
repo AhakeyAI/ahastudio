@@ -59,7 +59,7 @@ AhaStudio 不接管你的模型密钥，直接以原生协议驱动本机已登�
 ### 5. 受控 Git 交付（ADR D7.1）与统一 Diff 视图
 - **人工定界的受控交付（ADR D7.1）**：所有可写子 Agent 严格隔离在独立 Git Worktree，宿主不运行自动化验证或盲审流水线；在用户设定的交付上限（`keep-changes` / `local-commit` / `push-branch` / `deliver-target`）、角色边界与持久化 WAL 约束下，通过 5 个受管工具（`GitCommit`、`GitPush`、`GitMergePreview`、`GitMerge`、`GitCleanup`）支持分支提交、推送与宿主隔离集成工作树（`aha/integration/<id>`）整合。在驱动沙箱隔离尚未通过实测前，子 Agent 提交/推送走非阻塞人工 ASK 审批或会话信任。详见 [docs/adr-d7-1-managed-git-delivery.md](./docs/adr-d7-1-managed-git-delivery.md)。
 - **统一 Diff 渲染器**：右侧 `Changes` 预览、会话内 Diff 块与成员 Worktree Diff 共用 `UnifiedDiffView`，支持将代码评审片段直接投递至指定会话、Orchestrator 或终端窗格。
-- **工作区导航**：右侧面板集成文件树、Git 变更、Worktree 与自动记忆管理，提供 `Ctrl/Cmd+K` 全局快速跳转与 `Ctrl+Shift+A` 活动中心。
+- **工作区导航**：右侧面板集成文件树、Git 变更、Worktree 与自动记忆管理，提供 `Ctrl/Cmd+K` 全局快速跳转、`Ctrl+Shift+A` 活动中心与 `Ctrl+Shift+R` 代码审查（浏览 GitHub PR）。
 
 #### 在 Changes 中提交和同步
 
@@ -234,6 +234,7 @@ npm run dev:electron
 | `Mod+[` / `Mod+]` | 在访问过的标签页历史中后退 / 前进 |
 | `Ctrl+Shift+G` | 展开 / 收起右侧面板（Git 变更 / 文件树 / Worktrees / 记忆） |
 | `Ctrl+Shift+A` | 展开 / 收起活动中心（审批 / 提问 / 运行动态） |
+| `Ctrl+Shift+R` | 展开 / 收起代码审查（GitHub PR 列表、说明、检查与差异） |
 | `Ctrl+Shift+PageUp` / `PageDown` | 切换到上一个 / 下一个标签页 |
 | `Ctrl+Shift+W` | 关闭当前标签页或分屏窗格 |
 | `Ctrl+Shift+D` / `Ctrl+Shift+E` | 终端水平 / 垂直分屏 |

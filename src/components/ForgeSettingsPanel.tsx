@@ -66,7 +66,7 @@ export function ForgeSettingsPanel() {
   return (
     <SettingsPage
       title="代码托管"
-      description="连接 GitHub 后，可以在 Git 面板查看当前分支的 PR。目前只支持 github.com。"
+      description="连接 GitHub 后，可以在「代码审查」中浏览 PR，并在 Git 面板查看当前分支的 PR。目前只支持 github.com。"
       actions={(
         <Button variant="outline" size="sm" disabled={checking || !api} onClick={() => { setError(null); setNotice(null); void check(); }}>
           <SpinnerFrame spinning={checking}><RotateCw size={13} aria-hidden="true" /></SpinnerFrame>

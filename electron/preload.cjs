@@ -305,6 +305,9 @@ const api = {
     saveToken: (opts) => ipcRenderer.invoke('forge:save-token', opts),
     deleteToken: (opts) => ipcRenderer.invoke('forge:delete-token', opts),
     branchStatus: (opts) => ipcRenderer.invoke('forge:branch-status', opts),
+    pullRequests: (query) => ipcRenderer.invoke('forge:pull-requests', query),
+    pullRequest: (ref) => ipcRenderer.invoke('forge:pull-request', ref),
+    pullRequestFiles: (ref) => ipcRenderer.invoke('forge:pull-request-files', ref),
     onCredentialsChanged: (cb) => {
       const listener = () => cb();
       ipcRenderer.on('forge:credentials-changed', listener);

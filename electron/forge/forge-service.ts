@@ -5,7 +5,8 @@ import { isSupportedForgeHost, parseForgeRemote } from './forge-remote.js';
 import type { ForgeStore } from './forge-store.js';
 import type { GitHubAdapter } from './github-adapter.js';
 import {
-  ForgeError, type ForgeAccount, type ForgeBranchStatus, type ForgeCredential, type ForgeFailure, type ForgeHostStatus,
+  ForgeError, GITHUB_HOST, type ForgeAccount, type ForgeBranchStatus, type ForgeCredential, type ForgeFailure, type ForgeFilePage, type ForgeHostStatus,
+  type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery,
 } from './forge-types.js';
 
 export class ForgeService {
@@ -61,9 +62,32 @@ export class ForgeService {
     }
   }
 
+  pullRequests(query: ForgePullRequestQuery): Promise<ForgePullRequestLists> {
+    return this.read(['list', query], call => this.github.list(query, call));
+  }
+
+  pullRequest(repo: string, number: number): Promise<ForgePullRequestDetail> {
+    return this.read(['detail', repo, number], call => this.github.detail(repo, number, call));
+  }
+
+  pullRequestFiles(repo: string, number: number, page: number): Promise<ForgeFilePage> {
+    return this.read(['files', repo, number, page], call => this.github.files(repo, number, page, call));
+  }
+
   dispose(): void {
     this.closing.abort();
     this.credentials.dispose();
+  }
+
+  private async read<T>(key: unknown[], work: (call: { credential: ForgeCredential; signal: AbortSignal }) => Promise<T>): Promise<T> {
+    const credential = await this.signedIn(GITHUB_HOST);
+    return this.once(JSON.stringify([credential.token, ...key]), () => this.watched(credential, () => work({ credential, signal: this.closing.signal })));
+  }
+
+  private async signedIn(host: string): Promise<ForgeCredential> {
+    const credential = await this.credentials.resolve(host);
+    if (!credential) throw new ForgeError('signed_out', '尚未登录 GitHub');
+    return credential;
   }
 
   private async readBranch(cwd: string): Promise<ForgeBranchStatus> {
@@ -80,8 +104,7 @@ export class ForgeService {
     if (!remote) return { kind: 'no-remote' };
     if (!isSupportedForgeHost(remote.host)) return { kind: 'unsupported-host', host: remote.host };
 
-    const credential = await this.credentials.resolve(remote.host);
-    if (!credential) throw new ForgeError('signed_out', '尚未登录 GitHub');
+    const credential = await this.signedIn(remote.host);
     const branch = target.target ?? repo.branch;
     const { head } = repo;
     const signal = this.closing.signal;

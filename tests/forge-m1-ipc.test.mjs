@@ -24,6 +24,9 @@ function setup(t, overrides = {}) {
       saveToken: record('saveToken', { host: HOST, login: 'octo', source: 'app' }),
       deleteToken: record('deleteToken'),
       branchStatus: record('branchStatus', { kind: 'no-remote' }),
+      pullRequests: record('pullRequests', { sections: {}, incomplete: false }),
+      pullRequest: record('pullRequest', {}),
+      pullRequestFiles: record('pullRequestFiles', { files: [], more: false }),
       ...overrides,
     },
     isMainWindow: id => id === MAIN,
@@ -61,6 +64,30 @@ test('malformed input never reaches the service', async t => {
   assert.deepEqual(calls, []);
 });
 
+test('pull requests are read by the main window only, with a repository name that stays one path segment each', async t => {
+  const { invoke, calls } = setup(t);
+  const list = { sections: ['mine', 'team'], text: '', state: 'open' };
+  const page = { repo: 'octo/demo.js', number: 7, page: 1 };
+  assert.equal((await invoke('forge:pull-requests', list)).ok, true);
+  assert.equal((await invoke('forge:pull-requests', { ...list, sections: ['mine'], cursor: 'next' })).ok, true);
+  assert.equal((await invoke('forge:pull-request', { repo: 'octo/.github', number: 7 })).ok, true);
+  assert.equal((await invoke('forge:pull-request-files', page)).ok, true);
+  assert.deepEqual(calls.at(-1), ['pullRequestFiles', 'octo/demo.js', 7, 1]);
+  const before = calls.length;
+  for (const [channel, input] of [
+    ['forge:pull-requests', { ...list, sections: [] }], ['forge:pull-requests', { ...list, sections: ['mine', 'mine'] }],
+    ['forge:pull-requests', { ...list, cursor: 'next' }], ['forge:pull-requests', { ...list, state: 'all' }],
+    ['forge:pull-requests', { ...list, text: 'x'.repeat(201) }],
+    ['forge:pull-request', { repo: 'octo/..', number: 7 }], ['forge:pull-request', { repo: '../user', number: 7 }],
+    ['forge:pull-request', { repo: 'octo/demo/pulls', number: 7 }], ['forge:pull-request', { repo: 'octo/demo', number: 0 }],
+    ['forge:pull-request-files', { ...page, page: 31 }], ['forge:pull-request-files', { ...page, repo: 'octo/a?b' }],
+  ]) assert.equal((await invoke(channel, input)).ok, false, JSON.stringify(input));
+  for (const [channel, input] of [['forge:pull-requests', list], ['forge:pull-request', { repo: 'octo/demo', number: 7 }], ['forge:pull-request-files', page]]) {
+    assert.equal((await invoke(channel, input, { id: SETTINGS })).failure.code, 'forbidden');
+  }
+  assert.equal(calls.length, before);
+});
+
 test('a saved or deleted token is announced, a refused one is not, and replies never carry it', async t => {
   const ok = setup(t);
   const reply = await ok.invoke('forge:save-token', { host: HOST, token: 'secret-value' });
@@ -77,7 +104,7 @@ test('a saved or deleted token is announced, a refused one is not, and replies n
 
 test('dispose removes every channel', t => {
   const { handlers, dispose } = setup(t);
-  assert.equal(handlers.size, 4);
+  assert.equal(handlers.size, 7);
   dispose();
   assert.equal(handlers.size, 0);
 });

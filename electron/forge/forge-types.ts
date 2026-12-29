@@ -87,6 +87,112 @@ export interface ForgePullRequestSummary extends ForgePullRequestRef {
   unresolvedIncomplete: boolean;
 }
 
+export type ForgeReviewSection = 'mine' | 'requested' | 'team';
+
+export interface ForgePullRequestQuery {
+  sections: ForgeReviewSection[];
+  text: string;
+  state: 'open' | 'closed';
+  /** Continues one section after the rows already shown. */
+  cursor?: string;
+}
+
+export interface ForgePullRequestItem {
+  repo: ForgeRepoRef;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  createdAt: string;
+  updatedAt: string;
+  checks: ForgeChecksState;
+}
+
+export interface ForgePullRequestList {
+  items: ForgePullRequestItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgePullRequestLists {
+  sections: Partial<Record<ForgeReviewSection, ForgePullRequestList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeReviewer {
+  name: string;
+  state: 'requested' | 'approved' | 'changes_requested' | 'commented' | 'dismissed';
+}
+
+export interface ForgeCheck {
+  name: string;
+  /** The workflow it belongs to. */
+  group: string | null;
+  state: 'passed' | 'failed' | 'cancelled' | 'pending' | 'skipped';
+  url: string | null;
+}
+
+export interface ForgeComment {
+  id: string;
+  author: string;
+  /** Untrusted Markdown. */
+  body: string;
+  at: string;
+  url: string;
+}
+
+export type ForgeActivity =
+  | ({ kind: 'comment' } & ForgeComment)
+  | ({ kind: 'review'; state: Exclude<ForgeReviewer['state'], 'requested'> } & ForgeComment)
+  | {
+    kind: 'thread'; id: string; at: string; path: string; line: number | null; resolved: boolean; outdated: boolean;
+    comments: ForgeComment[]; omitted: number;
+  }
+  | { kind: 'commit'; id: string; oid: string; title: string; author: string; at: string }
+  | {
+    kind: 'event'; id: string; author: string; at: string;
+    event: 'opened' | 'merged' | 'closed' | 'reopened' | 'ready' | 'drafted' | 'force_pushed';
+  };
+
+export interface ForgePullRequestDetail {
+  summary: ForgePullRequestSummary;
+  /** Untrusted Markdown. */
+  body: string;
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  conflicting: boolean;
+  labels: { name: string; color: string | null }[];
+  reviewers: ForgeReviewer[];
+  checkRuns: ForgeCheck[];
+  checkRunsOmitted: number;
+  /** Oldest first. */
+  activity: ForgeActivity[];
+  activityIncomplete: boolean;
+}
+
+export interface ForgeFileChange {
+  path: string;
+  previousPath: string | null;
+  status: 'added' | 'removed' | 'renamed' | 'modified';
+  additions: number;
+  deletions: number;
+  /** Null when GitHub sends none: a binary or very large file. */
+  patch: string | null;
+}
+
+export interface ForgeFilePage {
+  files: ForgeFileChange[];
+  more: boolean;
+}
+
 export type ForgeBranchStatus =
   | { kind: 'not-git' | 'no-branch' | 'no-remote' }
   | { kind: 'unsupported-host'; host: string }

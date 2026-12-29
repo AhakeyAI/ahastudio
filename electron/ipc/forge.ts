@@ -7,7 +7,7 @@ import { fromTopFrame, senderIdOf } from './validators.js';
 export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
 
 export interface ForgeIpcDeps {
-  service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus'>;
+  service: Pick<ForgeService, 'hostStatus' | 'saveToken' | 'deleteToken' | 'branchStatus' | 'pullRequests' | 'pullRequest' | 'pullRequestFiles'>;
   isMainWindow(webContentsId: number): boolean;
   /** The main window or the standalone settings window. */
   isAppWindow(webContentsId: number): boolean;
@@ -16,6 +16,15 @@ export interface ForgeIpcDeps {
 }
 
 const HOST = z.string().min(1).max(255);
+// The name becomes part of a request path, so dot segments are refused.
+const REPO = z.string().max(200).regex(/^[\w-]+\/(?!\.{1,2}$)[\w.-]+$/);
+const NUMBER = z.number().int().positive().max(2_147_483_647);
+const LIST = z.object({
+  sections: z.array(z.enum(['mine', 'requested', 'team'])).min(1).max(3).refine(list => new Set(list).size === list.length),
+  text: z.string().max(200),
+  state: z.enum(['open', 'closed']),
+  cursor: z.string().max(500).optional(),
+}).strict().refine(query => !query.cursor || query.sections.length === 1);
 
 /** Person-only. A token goes in through `save-token` and never comes back out. */
 export function registerForgeIpc({ service, isMainWindow, isAppWindow, credentialsChanged }: ForgeIpcDeps): () => void {
@@ -49,5 +58,9 @@ export function registerForgeIpc({ service, isMainWindow, isAppWindow, credentia
     credentialsChanged();
   });
   handle('forge:branch-status', isMainWindow, z.object({ cwd: z.string().min(1).max(4096) }).strict(), ({ cwd }) => service.branchStatus(cwd));
+  handle('forge:pull-requests', isMainWindow, LIST, query => service.pullRequests(query));
+  handle('forge:pull-request', isMainWindow, z.object({ repo: REPO, number: NUMBER }).strict(), ({ repo, number }) => service.pullRequest(repo, number));
+  handle('forge:pull-request-files', isMainWindow, z.object({ repo: REPO, number: NUMBER, page: z.number().int().min(1).max(30) }).strict(),
+    ({ repo, number, page }) => service.pullRequestFiles(repo, number, page));
   return () => { for (const channel of channels) ipcMain.removeHandler(channel); };
 }

@@ -291,6 +291,12 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `SETTINGS_SEARCH_ENTRIES` and the same `settingId` on its row; a new section also goes into `SettingsSection` and `SETTINGS_SECTION_IDS`
   (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
   Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
+- GitHub (`electron/forge/`, `github.com` only, read-only so far): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
+  never replaced by another account), `forge-http.ts` (one host per credential, ETag, rate limits), `github-adapter.ts` + `github-reviews.ts`
+  (GraphQL reads and their mapping), `forge-service.ts`. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
+  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel), `src/lib/{forge,code-review}-model.ts`,
+  `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review}.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

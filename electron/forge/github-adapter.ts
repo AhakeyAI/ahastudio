@@ -1,12 +1,16 @@
 import { rateLimited, type ForgeHttp } from './forge-http.js';
 import {
+  DETAIL, FILES_PER_PAGE, listQuery, stateOf, toDetail, toFile, toList, type DetailNode, type FileRow, type ListPage,
+} from './github-reviews.js';
+import {
   ForgeError, GITHUB_HOST,
-  type ForgeChecksSummary, type ForgeCredential, type ForgePullRequestRef, type ForgePullRequestSummary, type ForgeRepoRef,
+  type ForgeChecksSummary, type ForgeCredential, type ForgeFilePage, type ForgePullRequestDetail, type ForgePullRequestLists,
+  type ForgePullRequestQuery, type ForgePullRequestRef, type ForgePullRequestSummary, type ForgeRepoRef, type ForgeReviewSection,
 } from './forge-types.js';
 
-const GRAPHQL = 'https://api.github.com/graphql';
+const API = 'https://api.github.com';
 
-interface GraphqlError { type?: string; message?: string; path?: (string | number)[]; extensions?: { saml_failure?: boolean } }
+export interface GraphqlError { type?: string; message?: string; path?: (string | number)[]; extensions?: { saml_failure?: boolean } }
 interface Call { credential: ForgeCredential; signal?: AbortSignal }
 
 const CANDIDATES = `
@@ -40,11 +44,11 @@ const SUMMARY = `query($owner: String!, $name: String!, $number: Int!) {
 interface Candidate { number: number; headRefOid: string; headRepository: { nameWithOwner: string } | null }
 interface CandidateRepo { nameWithOwner: string; open: { nodes: (Candidate | null)[] } | null; done: { nodes: (Candidate | null)[] } | null }
 interface StateCount { state: string; count: number }
-interface Rollup {
+export interface Rollup {
   state: string;
   contexts: { totalCount: number; checkRunCountsByState: StateCount[] | null; statusContextCountsByState: StateCount[] | null } | null;
 }
-interface PullRequestNode {
+export interface PullRequestNode {
   title: string; url: string; state: 'OPEN' | 'CLOSED' | 'MERGED'; isDraft: boolean; headRefOid: string; baseRefName: string;
   reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
   reviewThreads: { pageInfo: { hasNextPage: boolean }; nodes: ({ isResolved: boolean } | null)[] } | null;
@@ -91,33 +95,62 @@ export class GitHubAdapter {
       SUMMARY, { ...ownerAndName(ref.repo.path), number: ref.number }, call);
     const pr = data?.repository?.pullRequest;
     if (!pr) throw graphqlFailure(errors, call.credential);
-    // A token may read the pull request but not its checks: GitHub then nulls that part and adds an error for it.
-    const refused = (field: string) => errors.some(error => error.path?.includes(field));
-    const threads = refused('reviewThreads') ? null : pr.reviewThreads;
-    return {
-      ...ref,
-      title: pr.title,
-      url: pr.url,
-      state: pr.state === 'MERGED' ? 'merged' : pr.state === 'CLOSED' ? 'closed' : 'open',
-      draft: pr.isDraft,
-      headOid: pr.headRefOid,
-      baseBranch: pr.baseRefName,
-      checks: refused('commits') ? { state: 'unavailable', total: 0, failed: 0, pending: 0 }
-        : summarizeChecks(pr.commits?.nodes[0]?.commit?.statusCheckRollup ?? null),
-      reviewDecision: pr.reviewDecision ? pr.reviewDecision.toLowerCase() as ForgePullRequestSummary['reviewDecision'] : null,
-      unresolvedThreads: threads ? threads.nodes.filter(node => node && !node.isResolved).length : null,
-      unresolvedIncomplete: threads?.pageInfo.hasNextPage ?? false,
-    };
+    return summarize(ref, pr, errors);
+  }
+
+  async list(query: ForgePullRequestQuery, call: Call): Promise<ForgePullRequestLists> {
+    const request = listQuery(query);
+    const { data, errors } = await this.graphql<Partial<Record<ForgeReviewSection, ListPage | null>>>(request.query, request.variables, call);
+    if (!data || query.sections.every(section => !data[section])) throw graphqlFailure(errors, call.credential);
+    return { sections: Object.fromEntries(query.sections.map(section => [section, toList(data[section])])), incomplete: errors.length > 0 };
+  }
+
+  async detail(path: string, number: number, call: Call): Promise<ForgePullRequestDetail> {
+    const { data, errors } = await this.graphql<{ repository: { nameWithOwner: string; pullRequest: DetailNode | null } | null }>(
+      DETAIL, { ...ownerAndName(path), number }, call);
+    const pr = data?.repository?.pullRequest;
+    if (!pr) throw graphqlFailure(errors, call.credential);
+    const repo = data.repository!.nameWithOwner;
+    const ref = { repo: { host: GITHUB_HOST, path: repo }, number, headRepo: pr.headRepository?.nameWithOwner ?? repo, headBranch: pr.headRefName };
+    return { summary: summarize(ref, pr, errors), ...toDetail(pr, errors) };
+  }
+
+  async files(path: string, number: number, page: number, call: Call): Promise<ForgeFilePage> {
+    const { owner, name } = ownerAndName(path);
+    const url = `${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls/${number}/files?per_page=${FILES_PER_PAGE}&page=${page}`;
+    const rows = await this.http.json<FileRow[]>({ url, ...call });
+    if (!Array.isArray(rows)) throw new ForgeError('bad_response', 'GitHub 没有返回所需的数据');
+    return { files: rows.map(toFile), more: rows.length === FILES_PER_PAGE };
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>, call: Call): Promise<{ data: T | null; errors: GraphqlError[] }> {
     if (call.credential.host !== GITHUB_HOST) throw new ForgeError('unsupported_host', '暂不支持该托管平台');
     const reply = await this.http.json<{ data?: T | null; errors?: GraphqlError[] } | null>(
-      { url: GRAPHQL, method: 'POST', body: { query, variables }, ...call });
+      { url: `${API}/graphql`, method: 'POST', body: { query, variables }, ...call });
     const errors = Array.isArray(reply?.errors) ? reply.errors : [];
     if (errors.some(error => error.type === 'RATE_LIMITED')) throw rateLimited();
     return { data: reply?.data ?? null, errors };
   }
+}
+
+function summarize(ref: ForgePullRequestRef, pr: PullRequestNode, errors: readonly GraphqlError[]): ForgePullRequestSummary {
+  // A token may read the pull request but not its checks: GitHub then nulls that part and adds an error for it.
+  const refused = (field: string) => errors.some(error => error.path?.includes(field));
+  const threads = refused('reviewThreads') ? null : pr.reviewThreads;
+  return {
+    ...ref,
+    title: pr.title,
+    url: pr.url,
+    state: stateOf(pr.state),
+    draft: pr.isDraft,
+    headOid: pr.headRefOid,
+    baseBranch: pr.baseRefName,
+    checks: refused('commits') ? { state: 'unavailable', total: 0, failed: 0, pending: 0 }
+      : summarizeChecks(pr.commits?.nodes[0]?.commit?.statusCheckRollup ?? null),
+    reviewDecision: pr.reviewDecision ? pr.reviewDecision.toLowerCase() as ForgePullRequestSummary['reviewDecision'] : null,
+    unresolvedThreads: threads ? threads.nodes.filter(node => node && !node.isResolved).length : null,
+    unresolvedIncomplete: threads?.pageInfo.hasNextPage ?? false,
+  };
 }
 
 function ownerAndName(path: string): { owner: string; name: string } {

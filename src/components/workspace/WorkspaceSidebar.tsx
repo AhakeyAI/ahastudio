@@ -47,6 +47,7 @@ import {
 import { WorkstreamSidebarSwitcher } from '../workstream/WorkstreamSidebarSwitcher';
 import { TipButton } from './TipButton';
 import { ActivityEntry, type ActivityEntryProps } from '../activity/ActivityEntry';
+import { CodeReviewEntry, type CodeReviewEntryProps } from '../forge/CodeReviewEntry';
 import { StageFileIcon } from './StageFileIcon';
 
 type WindowLineage = SidebarWindowLineageItem<StageWindow>[];
@@ -154,6 +155,7 @@ export interface WorkspaceSidebarProps {
   windowActions?: SidebarWindowActions;
   /** Global activity & to-do center entry; the badge counts work waiting on the person. */
   activity?: ActivityEntryProps;
+  codeReview?: CodeReviewEntryProps;
   /** Opens the Mod+K palette (the sidebar search bar is its trigger). */
   onOpenQuickJump: () => void;
   onNewConversation: () => void;
@@ -168,7 +170,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
     getWindowLeafIds, getActiveLeafId, windowAgentStatus, isLeafUnread, projectMenuModel,
     onToggleProject, onSelectFolder, onSelectTab, onNewConversationIn, onAddFolder, onFolderAdded,
     sidebarWidth, resizeTarget, onCommitWidth, switcher, footer,
-    archivedWindows = [], windowActions, activity, onOpenQuickJump, onNewConversation, folderOf,
+    archivedWindows = [], windowActions, activity, codeReview, onOpenQuickJump, onNewConversation, folderOf,
   } = props;
   const [grouping, setGrouping] = useState<SidebarGrouping>(() => readSidebarGrouping(localStorage));
   const changeGrouping = (next: string) => {
@@ -402,6 +404,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
           <ShortcutChip keys={['Mod', 'N']} />
         </button>
         {activity && <ActivityEntry {...activity} />}
+        {codeReview && <CodeReviewEntry {...codeReview} />}
       </div>
       <WorkstreamSidebarSwitcher
         onOpenOrchestrator={switcher.onOpenOrchestrator}
