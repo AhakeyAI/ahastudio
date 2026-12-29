@@ -6,6 +6,7 @@ import { AgentHooksPanel } from '../AgentHooksPanel';
 import { AppearanceSettingsPanel } from '../AppearanceSettingsPanel';
 import { AppUpdateSettingsPanel } from '../AppUpdateSettingsPanel';
 import { EnvironmentSettingsPanel } from '../EnvironmentSettingsPanel';
+import { ForgeSettingsPanel } from '../ForgeSettingsPanel';
 import { LocalToolsPage } from '../LocalToolsPage';
 import { MemorySettingsPanel } from '../MemorySettingsPanel';
 import { SwarmSettingsPanel } from '../SwarmSettingsPanel';
@@ -86,6 +87,7 @@ export function SettingsContent({ section, onSectionChange, target = null, voice
       {section === 'memory' && <MemorySettingsPanel />}
       {section === 'environment' && <EnvironmentSettingsPanel />}
       {section === 'hooks' && <AgentHooksPanel onOpenSection={onSectionChange} />}
+      {section === 'forge' && <ForgeSettingsPanel />}
       {section === 'updates' && <AppUpdateSettingsPanel />}
       {section === 'about' && <AboutSettingsPanel />}
     </main>

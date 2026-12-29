@@ -114,7 +114,7 @@ function requireEncryption() {
   }
 }
 
-function decryptString(b64: string): string {
+export function decryptString(b64: string): string {
   requireEncryption();
   try {
     return safeStorage.decryptString(Buffer.from(b64, 'base64'));
@@ -123,7 +123,7 @@ function decryptString(b64: string): string {
   }
 }
 
-function encryptString(plain: string): string {
+export function encryptString(plain: string): string {
   requireEncryption();
   try {
     return safeStorage.encryptString(plain).toString('base64');

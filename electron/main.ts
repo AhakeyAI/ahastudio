@@ -72,6 +72,8 @@ import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_READ, WIDGET_TOOL_NAMES } 
 import { WidgetStore } from './widgets/widget-store.js';
 import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
+import { createForgeService } from './forge-host.js';
+import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
 import { agentScheduling, plainConversationAutoTeam, workstreamAutoTeam } from './orchestration/orchestration-settings.js';
@@ -264,6 +266,7 @@ let disposeActivityIpc: (() => void) | null = null;
 let disposeAgentHooks: (() => void) | null = null;
 let disposeLocalTools: (() => void) | null = null;
 let disposeAppUpdate: (() => void) | null = null;
+let disposeForge: (() => void) | null = null;
 let disposeOrchestration: (() => void) | null = null;
 let stopPlatform: (() => Promise<void>) | undefined;
 let startup: Promise<void> | undefined;
@@ -2136,6 +2139,16 @@ async function startApp() {
     taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
+  const forge = createForgeService(db);
+  const disposeForgeIpc = registerForgeIpc({
+    service: forge,
+    isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
+    isAppWindow: isAppWindowSender,
+    credentialsChanged: () => {
+      for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
+    },
+  });
+  disposeForge = () => { disposeForgeIpc(); forge.dispose(); };
   registerOnboardingIpc({
     host: onboarding,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
@@ -2249,6 +2262,10 @@ async function cleanupLowLevelResources() {
   try {
     disposeAppUpdate?.();
     disposeAppUpdate = null;
+  } catch { /* ignore */ }
+  try {
+    disposeForge?.();
+    disposeForge = null;
   } catch { /* ignore */ }
   try {
     disposeAgentHooks?.();

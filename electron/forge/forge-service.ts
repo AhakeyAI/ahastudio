@@ -37,7 +37,12 @@ export class ForgeService {
     requireSupported(host);
     const token = cleanForgeToken(input);
     this.credentials.protect(token);
-    const account = await this.account({ host, token, source: 'app' });
+    const account = await this.account({ host, token, source: 'app' }).catch(error => {
+      if (error instanceof ForgeError && error.code === 'unauthorized') {
+        throw new ForgeError('unauthorized', 'GitHub 不接受这个 Token，请检查是否复制完整或已过期');
+      }
+      throw error;
+    });
     await this.store.saveToken(host, token);
     return account;
   }

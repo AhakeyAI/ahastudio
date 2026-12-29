@@ -18,7 +18,7 @@ export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export type SettingsSection =
   | 'appearance' | 'terminal' | 'voice-input'
   | 'cli-agents' | 'agent-defaults' | 'collaboration' | 'memory' | 'environment' | 'hooks'
-  | 'updates' | 'about';
+  | 'forge' | 'updates' | 'about';
 
 export type AppUpdateChannel = 'stable' | 'beta';
 
@@ -1081,6 +1081,7 @@ export interface VibeMeetApi {
     set: (state: PersistedWorkspaceState) => Promise<{ ok: boolean; error?: string }>;
   };
 
+  forge?: ForgeApi;
   git?: GitApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
@@ -2499,4 +2500,92 @@ export interface DeliveryReviewSummary {
   target: string;
   reason: string | null;
   createdAt: number;
+}
+
+/** GitHub, mirrored from `electron/forge/forge-types.ts`. */
+export type ForgeCredentialSource = 'app' | 'GH_TOKEN' | 'GITHUB_TOKEN' | 'gh';
+
+export interface ForgeRepoRef {
+  host: string;
+  /** `owner/name`; may hold more segments on hosts with nested groups. */
+  path: string;
+}
+
+export type ForgeErrorCode =
+  | 'signed_out' | 'unauthorized' | 'credential_unreadable' | 'encryption_unavailable' | 'invalid_token'
+  | 'forbidden' | 'sso_required' | 'not_found' | 'rate_limited' | 'offline' | 'timeout' | 'cancelled'
+  | 'unsupported_host' | 'bad_response' | 'server_error' | 'git_error';
+
+export interface ForgeFailure {
+  code: ForgeErrorCode;
+  message: string;
+  /** Epoch ms after which the host accepts requests again. */
+  retryAt?: number;
+  /** A github.com page where the person can solve the problem (SAML authorization). */
+  url?: string;
+  source?: ForgeCredentialSource;
+}
+
+export interface ForgeAccount {
+  host: string;
+  login: string;
+  source: ForgeCredentialSource;
+}
+
+export interface ForgeHostStatus {
+  host: string;
+  /** Where the credential in use comes from, or null when there is none. */
+  source: ForgeCredentialSource | null;
+  /** A token is saved in the app, readable or not. */
+  saved: boolean;
+  account: ForgeAccount | null;
+  failure: ForgeFailure | null;
+}
+
+export type ForgeChecksState = 'none' | 'pending' | 'passing' | 'failing' | 'unavailable';
+
+export interface ForgeChecksSummary {
+  state: ForgeChecksState;
+  total: number;
+  failed: number;
+  pending: number;
+}
+
+export interface ForgePullRequestRef {
+  repo: ForgeRepoRef;
+  number: number;
+  headRepo: string;
+  headBranch: string;
+}
+
+export interface ForgePullRequestSummary extends ForgePullRequestRef {
+  title: string;
+  url: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  headOid: string;
+  baseBranch: string;
+  checks: ForgeChecksSummary;
+  reviewDecision: 'approved' | 'changes_requested' | 'review_required' | null;
+  /** Null when the credential may not read review threads. */
+  unresolvedThreads: number | null;
+  /** The pull request has more threads than were read, so the count is a lower bound. */
+  unresolvedIncomplete: boolean;
+}
+
+export type ForgeBranchStatus =
+  | { kind: 'not-git' | 'no-branch' | 'no-remote' }
+  | { kind: 'unsupported-host'; host: string }
+  | { kind: 'no-pull-request'; repo: ForgeRepoRef; branch: string }
+  | { kind: 'pull-request'; repo: ForgeRepoRef; branch: string; localHead: string | null; pullRequest: ForgePullRequestSummary }
+  | { kind: 'failed'; failure: ForgeFailure };
+
+export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
+
+export interface ForgeApi {
+  hostStatus(opts: { host: string }): Promise<ForgeReply<ForgeHostStatus>>;
+  saveToken(opts: { host: string; token: string }): Promise<ForgeReply<ForgeAccount>>;
+  deleteToken(opts: { host: string }): Promise<ForgeReply<void>>;
+  branchStatus(opts: { cwd: string }): Promise<ForgeReply<ForgeBranchStatus>>;
+  onCredentialsChanged(cb: () => void): () => void;
 }

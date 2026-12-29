@@ -42,7 +42,7 @@ test('UI preference validation keeps handheld mode out of voice preferences', ()
 
 test('settings deep links accept only real sections', () => {
   assert.equal(typeof settingsWindow.normalizeSettingsSection, 'function');
-  assert.equal(sections.SETTINGS_SECTIONS.length, 11);
+  assert.equal(sections.SETTINGS_SECTIONS.length, 12);
   for (const { id: section } of sections.SETTINGS_SECTIONS) {
     assert.equal(settingsWindow.normalizeSettingsSection(section), section);
   }

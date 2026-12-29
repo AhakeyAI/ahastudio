@@ -300,6 +300,17 @@ const api = {
     maintain: (action) => ipcRenderer.invoke('profile-search:maintain', action),
   },
 
+  forge: {
+    hostStatus: (opts) => ipcRenderer.invoke('forge:host-status', opts),
+    saveToken: (opts) => ipcRenderer.invoke('forge:save-token', opts),
+    deleteToken: (opts) => ipcRenderer.invoke('forge:delete-token', opts),
+    branchStatus: (opts) => ipcRenderer.invoke('forge:branch-status', opts),
+    onCredentialsChanged: (cb) => {
+      const listener = () => cb();
+      ipcRenderer.on('forge:credentials-changed', listener);
+      return () => ipcRenderer.removeListener('forge:credentials-changed', listener);
+    },
+  },
   profileBackup: {
     create: () => ipcRenderer.invoke('profile-backup:create'),
     list: () => ipcRenderer.invoke('profile-backup:list'),
