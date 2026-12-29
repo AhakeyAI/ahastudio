@@ -1,0 +1,127 @@
+import { gitIdentity, inspectGitRepo } from '../git/git-service.js';
+import { remoteTargets } from '../git/git-remotes.js';
+import { cleanForgeToken, type ForgeCredentials } from './forge-credentials.js';
+import { isSupportedForgeHost, parseForgeRemote } from './forge-remote.js';
+import type { ForgeStore } from './forge-store.js';
+import type { GitHubAdapter } from './github-adapter.js';
+import {
+  ForgeError, type ForgeAccount, type ForgeBranchStatus, type ForgeCredential, type ForgeFailure, type ForgeHostStatus,
+} from './forge-types.js';
+
+export class ForgeService {
+  private readonly flights = new Map<string, Promise<unknown>>();
+  private readonly closing = new AbortController();
+
+  constructor(private readonly store: ForgeStore, private readonly credentials: ForgeCredentials, private readonly github: GitHubAdapter) {}
+
+  /** Which credential would be used and whose account it is. */
+  async hostStatus(host: string): Promise<ForgeHostStatus> {
+    const status: ForgeHostStatus = { host, source: null, saved: false, account: null, failure: null };
+    try {
+      requireSupported(host);
+      status.saved = await this.store.hasToken(host);
+      this.credentials.forget(host);
+      const credential = await this.credentials.resolve(host);
+      if (!credential) return status;
+      status.source = credential.source;
+      status.account = await this.account(credential);
+    } catch (error) {
+      status.failure = toFailure(error);
+      status.source ??= status.failure.source ?? null;
+    }
+    return status;
+  }
+
+  /** Saves a token only after GitHub accepted it, so a typo never hides a working `gh` sign-in. */
+  async saveToken(host: string, input: string): Promise<ForgeAccount> {
+    requireSupported(host);
+    const token = cleanForgeToken(input);
+    this.credentials.protect(token);
+    const account = await this.account({ host, token, source: 'app' });
+    await this.store.saveToken(host, token);
+    return account;
+  }
+
+  async deleteToken(host: string): Promise<void> {
+    requireSupported(host);
+    await this.store.deleteToken(host);
+  }
+
+  /** The pull request of the branch checked out in `cwd`. */
+  async branchStatus(cwd: string): Promise<ForgeBranchStatus> {
+    try {
+      return await this.readBranch(cwd);
+    } catch (error) {
+      return { kind: 'failed', failure: toFailure(error) };
+    }
+  }
+
+  dispose(): void {
+    this.closing.abort();
+    this.credentials.dispose();
+  }
+
+  private async readBranch(cwd: string): Promise<ForgeBranchStatus> {
+    const repo = await inspectGitRepo(cwd);
+    if (!repo.ok) throw new ForgeError('git_error', repo.error);
+    if (!repo.isGitRepo) return { kind: 'not-git' };
+    if (!repo.branch) return { kind: 'no-branch' };
+    const identity = gitIdentity(repo);
+    let target = await remoteTargets({ cwd, identity });
+    // A branch never pushed in a repository with several remotes has no push remote yet.
+    if (target.ok && !target.push && target.remotes.includes('origin')) target = await remoteTargets({ cwd, identity, remote: 'origin' });
+    if (!target.ok) throw new ForgeError('git_error', target.error);
+    const remote = parseForgeRemote(target.pushUrl);
+    if (!remote) return { kind: 'no-remote' };
+    if (!isSupportedForgeHost(remote.host)) return { kind: 'unsupported-host', host: remote.host };
+
+    const credential = await this.credentials.resolve(remote.host);
+    if (!credential) throw new ForgeError('signed_out', '尚未登录 GitHub');
+    const branch = target.target ?? repo.branch;
+    const { head } = repo;
+    const signal = this.closing.signal;
+    // Keyed by what is asked rather than by folder, so a branch switched meanwhile never gets the old answer.
+    return this.once(JSON.stringify([credential.token, remote.path, branch, head]), () => this.watched(credential, async () => {
+      const found = await this.github.findPullRequest(remote, branch, head, { credential, signal });
+      if (!found) return { kind: 'no-pull-request', repo: remote, branch };
+      const pullRequest = await this.github.pullRequest(found, { credential, signal });
+      return { kind: 'pull-request', repo: remote, branch, localHead: head, pullRequest };
+    }));
+  }
+
+  private account(credential: ForgeCredential): Promise<ForgeAccount> {
+    return this.watched(credential, async () => ({
+      host: credential.host,
+      source: credential.source,
+      login: await this.github.login({ credential, signal: this.closing.signal }),
+    }));
+  }
+
+  /** After a rejected token the next attempt reads gh again: the person may have signed in anew. */
+  private async watched<T>(credential: ForgeCredential, work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof ForgeError && error.code === 'unauthorized') this.credentials.forget(credential.host);
+      throw error;
+    }
+  }
+
+  private once<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const running = this.flights.get(key) as Promise<T> | undefined;
+    if (running) return running;
+    const flight = work().finally(() => this.flights.delete(key));
+    this.flights.set(key, flight);
+    return flight;
+  }
+}
+
+function requireSupported(host: string): void {
+  if (!isSupportedForgeHost(host)) throw new ForgeError('unsupported_host', '暂不支持该托管平台');
+}
+
+export function toFailure(error: unknown): ForgeFailure {
+  if (error instanceof ForgeError) return error.toFailure();
+  // The message of an unexpected error may hold paths or response text.
+  return { code: 'bad_response', message: '读取 GitHub 状态失败' };
+}
