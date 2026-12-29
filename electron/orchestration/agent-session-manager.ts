@@ -1583,8 +1583,8 @@ export class AgentSessionManager {
     const session = this.sessions.get(id);
     const text = prompt.trim();
     if (!session || !text) return { status: 'not_accepted', reason: 'Nothing to deliver' };
-    if (!this.sessionIdle(id) && this.orchestratorOf(session.info) && !this.sessionBusy(id) && this.resumable(session)) {
-      await this.connect(session, true);
+    if (!this.sessionIdle(id) && this.orchestratorOf(session.info) && !this.sessionBusy(id) && (this.resumable(session) || this.failedBeforeStart(session))) {
+      await this.connect(session, this.resumable(session));
     }
     if (!this.sessionIdle(id)) return { status: 'not_accepted', reason: 'Session is not idle for a system turn' };
     const { info } = session;
@@ -1612,8 +1612,9 @@ export class AgentSessionManager {
     // Swarm coordinators and plain conversations are never resumed by a wake: `wakeSession` decides.
     if (!this.orchestratorOf(info)) return { ready: true };
     if (!this.sessionIdle(id)) {
-      if (this.sessionBusy(id) || !this.resumable(session)) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
-      await this.connect(session, true);
+      const canReconnect = this.resumable(session) || this.failedBeforeStart(session);
+      if (this.sessionBusy(id) || !canReconnect) return { ready: false, reason: info.error ?? `Session is ${info.status}` };
+      await this.connect(session, this.resumable(session));
     }
     if (this.sessionIdle(id) && this.needsPermissionRelaunch(session)) await this.relaunchOnConversation(session);
     if (this.sessionIdle(id)) {

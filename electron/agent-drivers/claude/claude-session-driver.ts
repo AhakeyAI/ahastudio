@@ -233,6 +233,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private currentEffort: string | null = null;
   private _optionalMcpReady: boolean | undefined = undefined;
   private optionalMcpWarmup: Promise<boolean> | null = null;
+  private optionalMcpWarmupAbort: AbortController | null = null;
   private optionalMcpTurnWaited = false;
   /** Context window Claude Code reported in a result's `modelUsage`, once seen. */
   private contextWindow: number | null = null;
@@ -473,32 +474,40 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   }
 
   /** Claude connects MCP servers in the background; poll until Aha lists the tool or settles without it. */
-  private async waitForAhaTool(tool: string, timeoutMs = this.setupTimeoutMs): Promise<void> {
+  private async waitForAhaTool(tool: string, timeoutMs = this.setupTimeoutMs, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let state = 'missing';
     for (;;) {
-      if (!this.alive || this.disconnect.signal.aborted) break;
+      if (!this.alive || this.disconnect.signal.aborted || signal?.aborted) break;
       const remaining = Math.max(1_000, deadline - Date.now());
       const status = asObject(await this.rpc.request('mcp_status', {}, { timeoutMs: Math.min(15_000, remaining) }));
       const aha = asArray(status.mcpServers).map(asObject).find((server) => server.name === 'aha');
       state = asNonEmptyText(aha?.status) ?? 'missing';
       const names = asArray(aha?.tools).map((entry) => (typeof entry === 'string' ? entry : asText(asObject(entry).name)));
       if (names.some((name) => name === tool || name === `mcp__aha__${tool}`)) return;
-      if (AHA_MCP_FINAL_STATES.has(state) || Date.now() >= deadline || !this.alive) break;
-      await this.sleepUntilDisconnect(Math.min(250, Math.max(10, deadline - Date.now())));
+      if (AHA_MCP_FINAL_STATES.has(state) || Date.now() >= deadline || !this.alive || signal?.aborted) break;
+      await this.sleepUntilDisconnect(Math.min(250, Math.max(10, deadline - Date.now())), signal);
     }
     throw new Error(`Aha MCP did not expose ${tool} to Claude Code (${state})`);
   }
 
+  private abortOptionalMcpWarmup(): void {
+    this.optionalMcpWarmupAbort?.abort();
+    this.optionalMcpWarmupAbort = null;
+  }
+
   private startDeferredOptionalMcpWarmup(tool: string): void {
+    this.abortOptionalMcpWarmup();
     this.optionalMcpTurnWaited = false;
-    const warmup = this.waitForAhaTool(tool, 5_000)
+    const abort = new AbortController();
+    this.optionalMcpWarmupAbort = abort;
+    const warmup = this.waitForAhaTool(tool, 5_000, abort.signal)
       .then(() => {
         if (this.optionalMcpWarmup === warmup) this._optionalMcpReady = true;
         return true;
       })
       .catch((error) => {
-        if (this.alive) {
+        if (this.alive && !abort.signal.aborted) {
           console.warn('[claude] optional Aha MCP did not become ready in background:', error instanceof Error ? error.message : String(error));
         }
         if (this.optionalMcpWarmup === warmup) this._optionalMcpReady = false;
@@ -506,20 +515,27 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
       })
       .finally(() => {
         if (this.optionalMcpWarmup === warmup) this.optionalMcpWarmup = null;
+        if (this.optionalMcpWarmupAbort === abort) this.optionalMcpWarmupAbort = null;
       });
     this.optionalMcpWarmup = warmup;
   }
 
-  private sleepUntilDisconnect(ms: number): Promise<void> {
-    if (this.disconnect.signal.aborted || !this.alive || ms <= 0) return Promise.resolve();
+  private sleepUntilDisconnect(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.disconnect.signal.aborted || signal?.aborted || !this.alive || ms <= 0) return Promise.resolve();
     return new Promise((resolve) => {
-      const onAbort = () => { clearTimeout(timer); resolve(); };
-      const timer = setTimeout(() => {
-        this.disconnect.signal.removeEventListener('abort', onAbort);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.disconnect.signal.removeEventListener('abort', done);
+        signal?.removeEventListener('abort', done);
         resolve();
-      }, ms);
+      };
+      const timer = setTimeout(done, ms);
       timer.unref?.();
-      this.disconnect.signal.addEventListener('abort', onAbort, { once: true });
+      this.disconnect.signal.addEventListener('abort', done, { once: true });
+      signal?.addEventListener('abort', done, { once: true });
     });
   }
 
@@ -644,6 +660,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   close(interrupt = false): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    this.abortOptionalMcpWarmup();
     this.active?.steer?.settle('会话已关闭，引导未发送');
     this.stopPromise = (async () => {
       if (interrupt && this.active && !this.disconnected) {
@@ -696,9 +713,11 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if (input.command === null && this.optionalMcpWarmup && !this.optionalMcpTurnWaited) {
       this.optionalMcpTurnWaited = true;
       await this.waitBoundedForOptionalMcp(this.optionalMcpWarmup, OPTIONAL_MCP_TURN_WAIT_MS);
-      if (!this.alive || !this.claudeSessionId || this.active) {
-        return { status: 'not_accepted', reason: 'Claude Code 会话已关闭或正忙' };
-      }
+    }
+    // Stop background MCP polling once Turn 1 is ready to dispatch so it never competes with turn traffic.
+    if (input.command === null) this.abortOptionalMcpWarmup();
+    if (!this.alive || !this.claudeSessionId || this.active) {
+      return { status: 'not_accepted', reason: 'Claude Code 会话已关闭或正忙' };
     }
     const switchingModel = Boolean(input.model && input.model !== this.currentModel);
     const targetModel = input.model ?? this.currentModel;
@@ -1836,6 +1855,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
   private transportLost(reason: string, exitCode: number | null = null): void {
     if (this.disconnected) return;
     this.disconnected = true;
+    this.abortOptionalMcpWarmup();
     this.disconnect.abort();
     for (const controller of this.pendingControls.values()) controller.abort();
     this.pendingControls.clear();

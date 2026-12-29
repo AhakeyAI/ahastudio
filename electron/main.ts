@@ -1458,7 +1458,7 @@ async function startApp() {
   };
   let agentSessionsIpcRef: { checkAttachments: (sessionId: string, attachments: readonly import('./orchestration/agent-session-driver.js').AgentTurnAttachment[]) => Promise<void> } | null = null;
   const ensuringOrchestrator = new Map<string, Promise<string>>();
-  const ensureOrchestratorSession = (workstreamId: string, options?: { waitReady?: boolean }): Promise<string> => {
+  const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
     readOnlyRefusal(workstreamId);
     const existing = orchestratorSessionFor(workstreamId);
     if (existing) return Promise.resolve(existing);
@@ -1470,16 +1470,13 @@ async function startApp() {
       if (!ws) throw new Error(`Workstream 不存在：${workstreamId}`);
       workstreamService.store.assertWritable(ws.id);
       const orchestrator = workstreamService.store.getAgent(ws.id, ws.orchestratorAgentId);
-      const createInput = {
+      const info = await agentSessions.createOptimistic({
         cwd: ws.orchestratorCwd, policy: ws.autonomy.memberCeiling.policy, network: ws.autonomy.memberCeiling.network,
         permission: { ...(ws.autonomy.memberCeiling.permission ?? resolveDriverPermission(normalizeDriverId(orchestrator?.cliId), getAgentPermissions()).state) },
         provider: (orchestrator?.cliId ?? 'codex') as import('./orchestration/agent-session-driver.js').AgentProvider,
         ...agentModels.coordinator(ws.id, orchestrator?.cliId ?? 'codex'),
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator' as const,
-      };
-      const info = options?.waitReady
-        ? await agentSessions.createReady(createInput)
-        : await agentSessions.createOptimistic(createInput);
+      });
       workstreamService.restoreOrchestratorSession(ws.id, info.id);
       return info.id;
     })().finally(() => ensuringOrchestrator.delete(workstreamId));

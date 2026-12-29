@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,7 +14,7 @@ import { registerAgentSessionsIpc } from '../dist-electron/ipc/agent-sessions.js
 import { registerWorkstreamIpc } from '../dist-electron/ipc/workstream.js';
 import { AgentSessionManager } from '../dist-electron/orchestration/agent-session-manager.js';
 import { CodexAppServerPilot } from '../dist-electron/orchestration/codex-app-server-pilot.js';
-import { makeRepo, makeRuntime, tmpDir } from './helpers/workstream-harness.mjs';
+import { makeRuntime, tmpDir } from './helpers/workstream-harness.mjs';
 
 const cwd = process.cwd();
 
@@ -43,6 +43,7 @@ function fakeChild() {
     setImmediate(() => child.emit('close', code, null));
   };
   child.stdin.on('finish', () => child.exit(0));
+  child.stdin.on('close', () => child.exit(0));
   child.kill = () => {
     child.exit(0);
     return true;
@@ -369,9 +370,9 @@ test('CodexAppServerPilot deferOptionalMcp skips open() wait, bounds Turn 1 to <
   assert.ok(openMs < 180, `open() should not block on 220ms optional MCP warmup (took ${openMs}ms)`);
   await until(() => pilot1.optionalMcpReady === true);
 
-  // 2) Turn 1 bounded wait (<=500ms) when optional MCP never finishes within 4s budget.
+  // 2) Turn 1 bounded wait (<=500ms) when optional MCP never finishes within 4s budget, AND background polling aborts once Turn 1 starts.
   const child2 = fakeChild();
-  wireCodex(child2, { mcpMode: 'never', mcpDelayMs: 120 });
+  const stats2 = wireCodex(child2, { mcpMode: 'never', mcpDelayMs: 60 });
   const pilot2 = new CodexAppServerPilot(child2, {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onRequest: async () => ({ decision: 'decline' }), onExit: () => {},
   }, 5_000, [], null, false, 'MemoryRead');
@@ -383,6 +384,9 @@ test('CodexAppServerPilot deferOptionalMcp skips open() wait, bounds Turn 1 to <
   const turnMs = Date.now() - turnStart;
   assert.equal(delivery.status, 'accepted');
   assert.ok(turnMs >= 430 && turnMs < 1_200, `Turn 1 should converge within ~500ms bound (took ${turnMs}ms)`);
+  const pollsAtTurnStart = stats2.getMcpPolls();
+  await delay(650);
+  assert.equal(stats2.getMcpPolls(), pollsAtTurnStart, 'M-3: deferred optional MCP polling must stop once Turn 1 begins');
 
   // 3) requiredMcpTool MUST still strictly block and reject even when deferOptionalMcp: true.
   const child3 = fakeChild();
@@ -398,8 +402,9 @@ test('CodexAppServerPilot deferOptionalMcp skips open() wait, bounds Turn 1 to <
   );
 });
 
-test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <=500ms, and keeps requiredTool blocking', async (t) => {
+test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <=500ms, aborts poll on Turn 1, and keeps requiredTool blocking', async (t) => {
   const wireClaude = (child, { mcpMode = 'slow-ready', mcpDelayMs = 220 } = {}) => {
+    let mcpPolls = 0;
     const send = (obj) => child.stdout.write(`${JSON.stringify(obj)}\n`);
     createInterface({ input: child.stdin }).on('line', (line) => {
       if (!line.trim()) return;
@@ -411,6 +416,7 @@ test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <
         } else if (sub === 'get_settings' || sub === 'set_permission_mode') {
           send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
         } else if (sub === 'mcp_status') {
+          mcpPolls += 1;
           if (mcpMode === 'slow-ready') {
             setTimeout(() => {
               if (!child.stdout.writableEnded) {
@@ -431,6 +437,7 @@ test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <
         send({ type: 'result', subtype: 'success', result: 'ok', is_error: false });
       }
     });
+    return { getMcpPolls: () => mcpPolls };
   };
 
   // 1) Deferred optional MCP: open() does not wait; background warmup sets optionalMcpReady=true.
@@ -451,9 +458,9 @@ test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <
   assert.ok(openMs < 180, `Claude open() should not block on 220ms optional MCP warmup (took ${openMs}ms)`);
   await until(() => driver1.optionalMcpReady === true);
 
-  // 2) Turn 1 bounded wait (<=500ms) when optional MCP stays connecting.
+  // 2) Turn 1 bounded wait (<=500ms) when optional MCP stays connecting, AND background polling aborts once Turn 1 starts.
   const child2 = fakeChild();
-  wireClaude(child2, { mcpMode: 'never', mcpDelayMs: 120 });
+  const stats2 = wireClaude(child2, { mcpMode: 'never', mcpDelayMs: 60 });
   const driver2 = new ClaudeSessionDriver(child2, {
     onTurnStarted: () => {}, onTurnCompleted: () => {}, onRequest: async () => ({ decision: 'decline' }), onExit: () => {},
   }, {
@@ -469,6 +476,9 @@ test('ClaudeSessionDriver deferOptionalMcp skips open() wait, bounds Turn 1 to <
   const turnMs = Date.now() - turnStart;
   assert.equal(delivery.status, 'accepted');
   assert.ok(turnMs >= 430 && turnMs < 1_200, `Claude Turn 1 should converge within ~500ms bound (took ${turnMs}ms)`);
+  const pollsAtTurnStart = stats2.getMcpPolls();
+  await delay(650);
+  assert.equal(stats2.getMcpPolls(), pollsAtTurnStart, 'M-3: Claude deferred optional MCP polling must stop once Turn 1 begins');
 
   // 3) requiredTool MUST still strictly block and reject even when deferOptionalMcp: true.
   const child3 = fakeChild();
@@ -558,7 +568,7 @@ test('workstream:create resolves multiple repositories in parallel while preserv
     rmSync(repoC, { recursive: true, force: true });
   });
 
-  const rt = await makeRuntime(t, { root, repo: makeRepo(root) });
+  const rt = await makeRuntime(t, { root, repo: repoA });
   const win = { isDestroyed: () => false, webContents: { id: 19, isDestroyed: () => false, send: () => {} } };
   const ctx = { liveWindow: () => win, getCurrentCwd: () => root };
   const invoke = (ch, payload) => handlers.get(ch)({ sender: { id: 19 } }, payload);
@@ -602,4 +612,88 @@ test('workstream:create resolves multiple repositories in parallel while preserv
   const failedRes = await invoke('workstream:create', { title: 'Fail Order', goal: '', repoPaths: [repoA, repoB] });
   assert.equal(failedRes.ok, false);
   assert.ok(failedRes.error.includes(repoA), `Expected error to report first failing repo ${repoA}, got: ${failedRes.error}`);
+});
+
+test('H-3: Workstream Orchestrator failedBeforeStart recovers via prepareWake and wakeSession with fresh connect', async (t) => {
+  const spawned = [];
+  const manager = new AgentSessionManager({
+    workstreamInstructions: (_id, wsId) => `[orchestrator ${wsId}]`,
+    launch: (_id, _cwd, events) => {
+      const ctrl = makeControlledDriver(events);
+      spawned.push(ctrl);
+      return ctrl.driver;
+    },
+  });
+  t.after(() => manager.dispose());
+
+  const orch = await manager.createOptimistic({
+    cwd,
+    policy: 'workspace-write',
+    workstreamId: 'ws_orch01',
+    sessionRole: 'orchestrator',
+  });
+  assert.equal(orch.status, 'starting');
+  await until(() => spawned.length === 1);
+
+  // While still starting, prepareWake must not spawn a duplicate process.
+  const whileStarting = await manager.prepareWake(orch.id);
+  assert.equal(whileStarting.ready, false);
+  assert.equal(spawned.length, 1);
+
+  // Initial startup fails -> status='failed', providerSessionId=null (failedBeforeStart).
+  spawned[0].failOpen('initial connect timeout');
+  await until(() => manager.sessionInfo(orch.id)?.status === 'failed');
+  assert.equal(manager.sessionInfo(orch.id)?.providerSessionId, null);
+
+  // Case 1: prepareWake reconnects fresh (no resumeSessionId) and fails again -> returns ready:false cleanly.
+  const prepFail = manager.prepareWake(orch.id);
+  await until(() => spawned.length === 2);
+  assert.equal(spawned[1].openInputs[0].resumeSessionId, undefined, 'failedBeforeStart must connect fresh, not resume');
+  spawned[1].failOpen('still unavailable');
+  const prepFailRes = await prepFail;
+  assert.equal(prepFailRes.ready, false);
+  assert.match(prepFailRes.reason, /still unavailable/);
+
+  // Case 2: prepareWake reconnects fresh and succeeds -> ready:true, then wakeSession delivers system turn.
+  const prepOk = manager.prepareWake(orch.id);
+  await until(() => spawned.length === 3);
+  assert.equal(spawned[2].openInputs[0].resumeSessionId, undefined);
+  spawned[2].finishOpen('orch-thread-recovered');
+  const prepOkRes = await prepOk;
+  assert.deepEqual(prepOkRes, { ready: true });
+  assert.equal(manager.sessionInfo(orch.id)?.status, 'idle');
+
+  const wakeDelivery = await manager.wakeSession(orch.id, '[wake] task done');
+  assert.equal(wakeDelivery.status, 'accepted');
+  await until(() => spawned[2].turns.length === 1 && manager.sessionInfo(orch.id)?.status === 'idle');
+  assert.equal(spawned[2].turns[0].prompt, '[wake] task done');
+
+  // Case 3: direct wakeSession on a failedBeforeStart Orchestrator (without separate prepareWake) also reconnects fresh.
+  const orch2 = await manager.createOptimistic({
+    cwd,
+    policy: 'workspace-write',
+    workstreamId: 'ws_orch02',
+    sessionRole: 'orchestrator',
+  });
+  await until(() => spawned.length === 4);
+  spawned[3].failOpen('cold error');
+  await until(() => manager.sessionInfo(orch2.id)?.status === 'failed');
+
+  const directWake = manager.wakeSession(orch2.id, '[wake] objective update');
+  await until(() => spawned.length === 5);
+  assert.equal(spawned[4].openInputs[0].resumeSessionId, undefined);
+  spawned[4].finishOpen('orch2-thread-1');
+  const directWakeRes = await directWake;
+  assert.equal(directWakeRes.status, 'accepted');
+  await until(() => spawned[4].turns.length === 1 && manager.sessionInfo(orch2.id)?.status === 'idle');
+  assert.equal(spawned[4].turns[0].prompt, '[wake] objective update');
+});
+
+test('H-4 & L-3: AgentSessionView hides switcher when queued messages exist and keeps starting shimmer reachable', () => {
+  const src = readFileSync(new URL('../src/components/AgentSessionView.tsx', import.meta.url), 'utf8');
+  assert.match(src, /const hasQueued = Boolean\(info\?\.queued\?\.length\);/);
+  assert.match(src, /const startingChat =[\s\S]*?!hasQueued/);
+  assert.match(src, /timeline\?\.turns\.length \|\| hasQueued \|\| hidden/);
+  assert.match(src, /stillEmpty[\s\S]*?!session\.queued\?\.length/);
+  assert.match(src, /: info && canEdit && !starting/);
 });
