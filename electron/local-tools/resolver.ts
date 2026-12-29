@@ -50,13 +50,15 @@ function homeOf(ctx: SearchContext): string {
 const NPMRC_CACHE_TTL_MS = 2_000;
 const NPMRC_CACHE_MAX_ENTRIES = 64;
 
-interface NpmrcCacheEntry {
+export interface NpmrcCacheEntry {
   signature: string;
   prefix: string | null;
   checkedAt: number;
 }
 
-const npmrcCache = new Map<string, NpmrcCacheEntry>();
+export type NpmrcPrefixCache = Map<string, NpmrcCacheEntry>;
+
+const npmrcCache: NpmrcPrefixCache = new Map();
 
 export interface NpmrcPrefixOptions {
   now?: () => number;
@@ -70,6 +72,13 @@ export interface NpmrcPrefixOptions {
     size: bigint | number;
   };
   bypassCache?: boolean;
+  /** Optional isolated cache map (when omitted and custom `stat`/`readFile` are passed, the shared cache is skipped). */
+  cache?: NpmrcPrefixCache;
+}
+
+/** Creates an isolated cache map for `npmrcPrefix` (useful in tests with custom FS seams). */
+export function createNpmrcPrefixCache(): NpmrcPrefixCache {
+  return new Map();
 }
 
 /** Clears cached `~/.npmrc` prefix lookups (for tests or forced re-reads). */
@@ -102,11 +111,16 @@ export function npmrcPrefix(
   const now = (options?.now ?? Date.now)();
   const statFn = options?.stat ?? ((filePath: string) => statSync(filePath, { bigint: true }));
   const readFn = options?.readFile ?? ((filePath: string) => readFileSync(filePath, 'utf8'));
-  const cacheKey = `${platform}\u0000${npmrcPath}`;
+  const normalizedPath = platform === 'win32' ? npmrcPath.toLowerCase() : npmrcPath;
+  const cacheKey = `${platform}\u0000${normalizedPath}`;
   const signature = npmrcStatSignature(npmrcPath, statFn);
+  // Never mix custom stat/readFile test stubs with the shared module-level cache.
+  const activeCache: NpmrcPrefixCache | null = options?.bypassCache
+    ? null
+    : (options?.cache ?? (options?.stat || options?.readFile ? null : npmrcCache));
 
-  if (!options?.bypassCache) {
-    const cached = npmrcCache.get(cacheKey);
+  if (activeCache) {
+    const cached = activeCache.get(cacheKey);
     const age = cached ? now - cached.checkedAt : -1;
     if (cached && cached.signature === signature && age >= 0 && age < NPMRC_CACHE_TTL_MS) {
       return cached.prefix;
@@ -129,12 +143,12 @@ export function npmrcPrefix(
     }
   }
 
-  if (!options?.bypassCache) {
-    if (!npmrcCache.has(cacheKey) && npmrcCache.size >= NPMRC_CACHE_MAX_ENTRIES) {
-      const oldest = npmrcCache.keys().next().value;
-      if (oldest !== undefined) npmrcCache.delete(oldest);
+  if (activeCache) {
+    if (!activeCache.has(cacheKey) && activeCache.size >= NPMRC_CACHE_MAX_ENTRIES) {
+      const oldest = activeCache.keys().next().value;
+      if (oldest !== undefined) activeCache.delete(oldest);
     }
-    npmrcCache.set(cacheKey, { signature, prefix, checkedAt: now });
+    activeCache.set(cacheKey, { signature, prefix, checkedAt: now });
   }
   return prefix;
 }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { trackAgentOutput } from '../agent-drivers/stream-pressure.js';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
+import { applyLaunchPlanEnv } from '../local-tools/launch-plan.js';
 import { localTools, requireMcpNode } from '../local-tools/service.js';
 import { appClientInfo } from '../app-identity.js';
 import type {
@@ -383,13 +384,26 @@ export function launchCodexPilot(options: {
   const node = options.mcp ? requireMcpNode() : null;
 
   const args = codexAppServerArgs(node, options.mcp);
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
-  for (const key of Object.keys(env)) {
-    if (key.toUpperCase().startsWith('AHA_')) delete env[key];
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
+  for (const key of Object.keys(baseEnv)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('AHA_') || upper === 'ELECTRON_RUN_AS_NODE' || upper === 'ELECTRON_NO_ASAR') delete baseEnv[key];
+    else if (process.platform === 'win32' && key !== 'PATH' && upper === 'PATH') delete baseEnv[key];
   }
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ELECTRON_NO_ASAR;
-  Object.assign(env, options.env);
+  const env = applyLaunchPlanEnv(baseEnv, codex.launch, process.platform);
+  if (options.env) {
+    for (const [key, value] of Object.entries(options.env)) {
+      if (process.platform === 'win32') {
+        const targetKey = key.toUpperCase() === 'PATH' ? 'PATH' : key;
+        for (const existing of Object.keys(env)) {
+          if (existing !== targetKey && existing.toUpperCase() === targetKey.toUpperCase()) delete env[existing];
+        }
+        env[targetKey] = value;
+      } else {
+        env[key] = value;
+      }
+    }
+  }
   const executable = codex.launch.file;
   const argv = [...codex.launch.args, ...args];
   const child = process.platform === 'win32'

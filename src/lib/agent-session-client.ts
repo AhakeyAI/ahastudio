@@ -225,18 +225,24 @@ export const codexCatalogClient = {
     return modelsRequest;
   },
   /** The models a session's own driver offers: Codex's catalog, or what the live process listed. */
-  sessionModels(sessionId: string, provider: AgentDriverId | undefined): Promise<CodexModelOption[]> {
+  sessionModels(
+    sessionId: string,
+    provider: AgentDriverId | undefined,
+    options?: { status?: AgentSessionInfo['status']; force?: boolean },
+  ): Promise<CodexModelOption[]> {
     if (!provider || provider === 'codex') return this.models();
     const api = typeof window !== 'undefined' ? window.vibeMeet?.agentSessions : undefined;
     if (!api?.models) return Promise.resolve([]);
-    const existing = sessionModelRequests.get(sessionId);
+    const fetchModels = () => api.models({ id: sessionId }).then((res) => (res.ok ? res.models : []), () => []);
+    if (options?.force === true) return fetchModels();
+    const phase = options?.status ?? agentSessionClient.getSession(sessionId)?.status ?? '';
+    const key = `${sessionId}\0${provider}\0${phase}`;
+    const existing = sessionModelRequests.get(key);
     if (existing) return existing;
-    const request = api.models({ id: sessionId })
-      .then((res) => (res.ok ? res.models : []), () => [])
-      .finally(() => {
-        if (sessionModelRequests.get(sessionId) === request) sessionModelRequests.delete(sessionId);
-      });
-    sessionModelRequests.set(sessionId, request);
+    const request = fetchModels().finally(() => {
+      if (sessionModelRequests.get(key) === request) sessionModelRequests.delete(key);
+    });
+    sessionModelRequests.set(key, request);
     return request;
   },
   invalidateSkills(sessionId?: string): void {

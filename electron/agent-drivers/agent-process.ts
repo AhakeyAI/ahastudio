@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { toolIdForCommand } from '../local-tools/catalog.js';
+import { applyLaunchPlanEnv, type LaunchPlan } from '../local-tools/launch-plan.js';
 import { localTools } from '../local-tools/service.js';
 import { spawnWindowsCodexJob } from '../orchestration/windows-codex-job.js';
 import { SPAWN_AGENT_PROCESS_GROUP, killProcessTree, markProcessGroupLeader } from './process-tree.js';
@@ -21,18 +22,34 @@ export function resolveAgentCommand(command: string): string | null {
 export function agentEnvironment(
   extra: Readonly<Record<string, string>> = {},
   envToDelete: readonly string[] = [],
+  launch?: Pick<LaunchPlan, 'env' | 'pathPrepend'>,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
+  let env: NodeJS.ProcessEnv = { ...process.env, PATH: localTools.augmentedPath() };
   const drop = new Set(envToDelete.map((key) => key.toUpperCase()));
-  for (const key of Object.keys(env)) {
-    const upper = key.toUpperCase();
-    if (upper.startsWith('AHA_') || upper === 'ELECTRON_RUN_AS_NODE' || upper === 'ELECTRON_NO_ASAR' || drop.has(upper)) delete env[key];
+  const stripDisallowed = (target: NodeJS.ProcessEnv) => {
+    for (const key of Object.keys(target)) {
+      const upper = key.toUpperCase();
+      if (upper.startsWith('AHA_') || upper === 'ELECTRON_RUN_AS_NODE' || upper === 'ELECTRON_NO_ASAR' || drop.has(upper)) delete target[key];
+    }
+  };
+  stripDisallowed(env);
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(env)) {
+      if (key !== 'PATH' && key.toUpperCase() === 'PATH') delete env[key];
+    }
+  }
+  if (launch) {
+    env = applyLaunchPlanEnv(env, launch, process.platform);
+    stripDisallowed(env);
   }
   if (process.platform !== 'win32') return { ...env, ...extra };
-  for (const key of Object.keys(env)) {
-    if (key !== 'PATH' && key.toUpperCase() === 'PATH') delete env[key];
+  for (const [key, value] of Object.entries(extra)) {
+    const targetKey = key.toUpperCase() === 'PATH' ? 'PATH' : key;
+    for (const existing of Object.keys(env)) {
+      if (existing !== targetKey && existing.toUpperCase() === targetKey.toUpperCase()) delete env[existing];
+    }
+    env[targetKey] = value;
   }
-  for (const [key, value] of Object.entries(extra)) env[key.toUpperCase() === 'PATH' ? 'PATH' : key] = value;
   return env;
 }
 
@@ -49,7 +66,7 @@ export function spawnAgentProcess(input: {
   const launch = localTools.launchCommand(input.command);
   const file = launch.file;
   const args = [...launch.args, ...input.args];
-  const env = agentEnvironment(input.env, input.envToDelete);
+  const env = agentEnvironment(input.env, input.envToDelete, launch);
   return process.platform === 'win32'
     ? spawnWindowsCodexJob(file, args, input.cwd, env)
     : markProcessGroupLeader(spawn(file, args, { cwd: input.cwd, env, windowsHide: true, stdio: 'pipe', detached: SPAWN_AGENT_PROCESS_GROUP }));

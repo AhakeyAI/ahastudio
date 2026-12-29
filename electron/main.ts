@@ -1620,6 +1620,7 @@ async function startApp() {
   // A separate app-server without a conversation, so catalogs never touch a session's thread.
   const createCodexCatalog = () => new CodexCatalog(() => launchCodexPilot({ cwd: app.getPath('home'), events: noSessionEvents }));
   const codexCatalog = createCodexCatalog();
+  codexCatalog.seedModels(agentSessions.providerModelList('codex'));
   const accountCatalogs = new Set<InstanceType<typeof CodexCatalog>>();
   const { inspectCodexRuntime, resolveRuntimeCwd } = await import('./orchestration/codex-runtime-diagnostics.js');
   let piModelsProbe: Promise<CodexModelOption[]> | null = null;
