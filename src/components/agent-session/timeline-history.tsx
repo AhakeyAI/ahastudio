@@ -1,6 +1,6 @@
 // Durable-history controls shared by every session timeline view: older pages, earlier items of
 // a large turn, and the full text of a field that outgrew its live cap.
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 
 export interface TimelineTextSlice { text: string; offset: number; total: number; done: boolean }
 
@@ -68,6 +68,36 @@ export function EarlierItemsNote({ turnKey, before }: { turnKey: string; before:
       {error && <div className="asv-older-error" role="alert">{error}</div>}
     </div>
   );
+}
+
+/** The whole of a field kept only in history, read once `enabled`; the caller shows its cut copy until then. */
+export function useFullText({ turnKey, itemId, field, enabled }: {
+  turnKey?: string; itemId: string; field: string; enabled: boolean;
+}): { text: string | null; loading: boolean; failed: boolean } {
+  const history = useContext(TimelineHistoryContext);
+  const handle = history?.handle ?? null;
+  const readText = useRef(history?.readText);
+  readText.current = history?.readText;
+  const key = `${handle}\u0000${turnKey}\u0000${itemId}\u0000${field}`;
+  const [state, setState] = useState<{ key: string; text: string | null } | null>(null);
+  const settled = state?.key === key ? state : null;
+  const wanted = enabled && handle !== null && Boolean(turnKey) && settled === null;
+  useEffect(() => {
+    if (!wanted) return undefined;
+    let live = true;
+    void (async () => {
+      let text = '';
+      for (let done = false; !done;) {
+        const slice = await readText.current!({ turnKey: turnKey!, itemId, field, offset: text.length });
+        if (!live) return;
+        text += slice.text;
+        done = slice.done || !slice.text;
+      }
+      setState({ key, text });
+    })().catch(() => { if (live) setState({ key, text: null }); });
+    return () => { live = false; };
+  }, [wanted, key, turnKey, itemId, field]);
+  return { text: settled?.text ?? null, loading: wanted, failed: settled !== null && settled.text === null };
 }
 
 /** Reads a field's full text from history in 256K slices when its live copy was cut short. */

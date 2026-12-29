@@ -1631,7 +1631,7 @@ export type WorkerTimelineItem =
       exitCode: number | null;
       durationMs: number | null;
     })
-  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; activityFileCount?: number })
+  | (WorkerTimelineItemBase & { kind: 'file_change'; status: WorkerTimelineItemStatus; files: WorkerTimelineFileChange[]; error?: string | null; activityFileCount?: number })
   | (WorkerTimelineItemBase & {
       kind: 'tool_call';
       status: WorkerTimelineItemStatus;

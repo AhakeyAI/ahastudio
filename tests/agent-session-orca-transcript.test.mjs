@@ -912,7 +912,41 @@ test('Factory timeline review fixes: failures stay visible, mutating find, edito
     (({ verb, target, suffix, openPath }) => ({ verb, target, suffix, openPath }))(helpers.describeExploreLine(agyRead)),
     { verb: 'Read', target: agyPath, suffix: ', lines 1-200', openPath: agyPath },
   );
-  assert.equal(helpers.classifyWorkItem(tool('ax', 'File /C:/repo/src/a.ts', { Path: agyPath, Content: 'x' })), 'other', 'unknown arguments are not assumed to be a read');
+  assert.equal(helpers.classifyWorkItem(tool('ax', 'File /C:/repo/src/a.ts', { Path: agyPath, Mode: 'x' })), 'other', 'unknown arguments are not assumed to be a read');
+
+  // Timelines saved before the driver read its diffs hold Antigravity's writes under the same title.
+  const agyTitle = 'File /C:/repo/src/a.ts';
+  const agyWrites = [
+    tool('w1', agyTitle, { Content: 'a\nb\n', Overwrite: true, Path: agyPath }),
+    tool('w2', agyTitle, { Path: agyPath, Replacement: 'x\nnew', Target: 'x\nold' }),
+    tool('w3', agyTitle, { Edits: [{ Replacement: 'b', Target: 'a' }, { Replacement: 'c\nd', Target: 'c' }], Path: agyPath }),
+  ];
+  assert.deepEqual(agyWrites.map((item) => helpers.extractFileEdits(item).map(({ change, path, added, removed }) => [change, path, added, removed])), [
+    [['add', agyPath, 2, 0]], [['update', agyPath, 1, 1]], [['update', agyPath, 2, 1]],
+  ]);
+  assert.equal(helpers.groupTimelineItems(agyWrites).every((block) => block.type === 'item'), true, 'writes never fold into a tool group');
+  assert.equal(agyWrites.some((item) => helpers.fileEditNeedsFullArgs(item)), false);
+  const cut = (item) => ({ ...item, args: `${item.args.slice(0, -12)}\n…[truncated]`, fullText: { args: item.args.length } });
+  for (const item of agyWrites) {
+    const [edit] = helpers.extractFileEdits(cut(item));
+    assert.deepEqual([edit.path, edit.change, edit.diff], ['C:/repo/src/a.ts', item.id === 'w1' ? 'add' : 'update', '']);
+    assert.equal(helpers.fileEditNeedsFullArgs(cut(item)), true);
+  }
+  // Saved Grok, OpenCode and Pi edits: other tool and key names, and arguments cut before they parse.
+  const saved = [
+    tool('s1', 'search_replace', { variant: 'SearchReplace', file_path: 'a.ts', old_string: 'x', new_string: 'y\nz' }),
+    tool('s2', 'edit', { path: 'a.ts', oldString: 'x', newString: 'y\nz' }),
+    tool('s3', 'edit', { path: 'a.ts', edits: [{ oldText: 'x', newText: 'y\nz' }] }),
+  ];
+  for (const item of saved) {
+    assert.deepEqual(helpers.extractFileEdits(item).map(({ change, path, added, removed }) => [change, path, added, removed]), [['update', 'a.ts', 2, 1]]);
+    assert.equal(helpers.fileEditNeedsFullArgs(item), false);
+  }
+  const cutWrite = cut(tool('s4', 'write', { path: 'C:\\a "b".ts', content: '{"path":"no.ts"}\nmore than the tail' }));
+  assert.equal(helpers.extractFileEdits(cutWrite)[0].path, 'C:\\a "b".ts');
+  assert.equal(helpers.fileEditNeedsFullArgs(cutWrite), true);
+  assert.equal(helpers.extractFileEdits(cut(tool('s5', 'write', { content: '{"path":"no.ts"}', path: 'a.ts' })))[0].path, '', 'a path inside the content is not the target');
+  assert.equal(helpers.classifyWorkItem({ ...tool('w4', 'File report', {}), args: '{"title":"x\n…[truncated]' }), 'other');
   assert.equal(helpers.classifyWorkItem(tool('ay', 'File report', { title: 'bug' })), 'other');
 
   // Several commands or tool calls in a row fold with the exploration around them, on every CLI.

@@ -10,6 +10,7 @@ import {
 } from '../../orchestration/worker-timeline.js';
 import { AgentProcessHandle, spawnAgentProcess, type AgentChild } from '../agent-process.js';
 import { JSON_RPC_2_ENVELOPE, JsonlRpc, JsonlRpcError, type JsonlRecord } from '../jsonl-rpc.js';
+import { acpFileChanges } from '../file-edit-diff.js';
 import { ACP_LAUNCH_SPECS, type AcpDialect, type AcpToolUpdate } from './acp-dialects.js';
 
 export type AcpHistoryDriver = 'antigravity' | 'opencode';
@@ -99,18 +100,8 @@ function toolOutput(update: AcpToolUpdate): string | undefined {
 }
 
 function toolFiles(update: AcpToolUpdate): WorkerTimelineFileChange[] {
-  const diffs = array(update.content).map(object)
-    .filter((block) => block.type === 'diff' && typeof block.path === 'string')
-    .map((block): WorkerTimelineFileChange => ({
-      path: text(block.path),
-      change: block.oldText == null ? 'add' : 'update',
-      movePath: null,
-      diff: text(block.newText),
-      added: 0,
-      removed: 0,
-      truncated: false,
-    }));
-  if (diffs.length) return diffs;
+  const files = acpFileChanges(update);
+  if (files.length) return files;
   if (update.kind !== 'edit' && update.kind !== 'delete') return [];
   return array(update.locations).map(object)
     .filter((loc) => typeof loc.path === 'string')
@@ -267,7 +258,7 @@ export function acpReplayTimeline(
         const output = toolOutput(update);
         const itemId = `tool:${entry.id}`;
         if (files.length > 0) {
-          timeline.apply({ type: 'item', item: { id: itemId, kind: 'file_change', files, status, completedAt: clock } });
+          timeline.apply({ type: 'item', item: { id: itemId, kind: 'file_change', files, status, completedAt: clock, ...(status === 'failed' && output ? { error: output } : {}) } });
         } else if (update.kind === 'execute' || command) {
           const exitCode = typeof object(update.rawOutput).exitCode === 'number'
             ? object(update.rawOutput).exitCode as number

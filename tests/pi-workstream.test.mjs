@@ -13,6 +13,7 @@ import {
 import { parsePiListModelsOutput, probePiModels } from '../dist-electron/agent-drivers/pi/pi-models.js';
 import { PI_THINKING_LEVELS, PiSessionDriver, piRpcArgs } from '../dist-electron/agent-drivers/pi/pi-session-driver.js';
 import { parseAgentModelSetting } from '../dist-electron/agent-runtime/model-settings.js';
+import { WorkerTimeline } from '../dist-electron/orchestration/worker-timeline.js';
 import { resolveWorkerLaunchConfig } from '../dist-electron/orchestration/worker-launch-catalog.js';
 import {
   AGENT_DRIVER_CAPABILITIES, driverCapabilities,
@@ -360,6 +361,12 @@ test('PiSessionDriver: handshake fail-closed, direct live permission modes, work
     io.send({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'powershell', args: { command: `echo ${secret}` } });
     io.send({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'powershell', args: { command: `echo ${secret}` }, result: { content: [{ type: 'text', text: `out ${secret}` }] }, isError: false });
     io.send({ type: 'tool_execution_start', toolCallId: 'c2', toolName: 'mcp__aha__SendMessage', args: { sessionId: 'orchestrator', message: 'done' } });
+    io.send({ type: 'tool_execution_start', toolCallId: 'e1', toolName: 'edit', args: { path: 'calc.js', edits: [{ oldText: 'a - b', newText: 'a + b' }] } });
+    io.send({ type: 'tool_execution_end', toolCallId: 'e1', toolName: 'edit', result: { content: [{ type: 'text', text: 'ok' }], details: { patch: '--- calc.js\n+++ calc.js\n@@ -30,2 +30,2 @@\n // line 30\n-a - b\n+a + b\n' } }, isError: false });
+    io.send({ type: 'tool_execution_start', toolCallId: 'w1', toolName: 'write', args: { path: 'big.js', content: 'row\n'.repeat(3000) } });
+    io.send({ type: 'tool_execution_end', toolCallId: 'w1', toolName: 'write', result: { content: [{ type: 'text', text: 'ok' }] }, isError: false });
+    io.send({ type: 'tool_execution_start', toolCallId: 'e2', toolName: 'edit', args: { path: 'calc.js', edits: [{ oldText: 'q', newText: 'r' }] } });
+    io.send({ type: 'tool_execution_end', toolCallId: 'e2', toolName: 'edit', result: { content: [{ type: 'text', text: 'Could not find the exact text' }] }, isError: true });
     io.send({ type: 'message_start', message: { role: 'assistant' } });
     io.send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: `token=${secret} gate=${sentinel}` } });
     io.send({ type: 'agent_settled' });
@@ -376,6 +383,17 @@ test('PiSessionDriver: handshake fail-closed, direct live permission modes, work
     assert.ok(mcpItem);
     assert.equal(mcpItem.item.toolType, 'mcp');
     assert.equal(mcpItem.item.server, 'aha');
+
+    const timeline = new WorkerTimeline({ workerHandle: 'w', cliId: 'pi', model: null, readOnly: false });
+    timeline.beginTurn({ dispatchId: 't1', prompt: 'work' });
+    for (const event of rec.timeline) timeline.apply(event);
+    const edits = timeline.snapshot().turns[0].items.filter((item) => item.kind === 'file_change');
+    assert.deepEqual(edits.map((item) => [item.id, item.status, item.files[0].path, item.files[0].change, item.files[0].added, item.files[0].removed, item.error ?? null]), [
+      ['tool:e1', 'completed', 'calc.js', 'update', 1, 1, null],
+      ['tool:w1', 'completed', 'big.js', 'add', 3000, 0, null],
+      ['tool:e2', 'failed', 'calc.js', 'update', 1, 1, 'Could not find the exact text'],
+    ]);
+    assert.match(edits[0].files[0].diff, /^@@ -30,2 \+30,2 @@$/m, 'Pi reports the real line');
 
     await driver.close();
     assert.equal(existsSync(promptFile), false, 'ephemeral instructions file unlinked on close');

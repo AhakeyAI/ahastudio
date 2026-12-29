@@ -8,6 +8,9 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { AcpSessionDriver } from '../dist-electron/agent-drivers/acp/acp-session-driver.js';
+import { editUnifiedDiff as acpUnifiedDiff } from '../dist-electron/agent-drivers/file-edit-diff.js';
+import { acpReplayTimeline } from '../dist-electron/agent-drivers/acp/acp-thread-history.js';
+import { WorkerTimeline } from '../dist-electron/orchestration/worker-timeline.js';
 import { classifyTurnFailure } from '../dist-electron/agent-runtime/turn-failure.js';
 import { ACP_LAUNCH_SPECS, acpLaunchArgs, acpLaunchGrantsFullAccess } from '../dist-electron/agent-drivers/acp/acp-dialects.js';
 
@@ -573,4 +576,142 @@ test('repeated rules wait for a plain message: a slash command or skill must sta
   await s.say('/home/me/app.ts is broken');
   await s.say('thanks');
   assert.deepEqual(s.sent(), ['rules+one', '/compact', '/review src', '/review check it', 'rules+/home/me/app.ts is broken', 'thanks']);
+});
+
+const AGY_BEFORE = [...Array.from({ length: 30 }, (_, i) => `// line ${i + 1}`), 'exports.add = (a, b) => a - b;', ''].join('\n');
+const AGY_AFTER = AGY_BEFORE.replace('a - b', 'a + b');
+const AGY_EDIT = { Path: 'C:\\repo\\calc.js', Replacement: 'exports.add = (a, b) => a + b;', Target: 'exports.add = (a, b) => a - b;' };
+const AGY_BIG = Array.from({ length: 400 }, (_, i) => `row ${i} ${'x'.repeat(20)}`).join('\n') + '\n';
+/** As captured from `agy acp`: the first report has the input only, the completion carries whole-file texts. */
+const AGY_UPDATES = [
+  { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'File calc.js', status: 'in_progress', rawInput: { Path: 'C:\\repo\\calc.js' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'r1', kind: 'read', title: 'File /C:/repo/calc.js', status: 'completed', rawInput: { Path: 'C:\\repo\\calc.js' }, content: [{ type: 'content', content: { type: 'text', text: 'body' } }] },
+  { sessionUpdate: 'tool_call', toolCallId: 'e1', kind: 'edit', title: 'File calc.js', status: 'in_progress', rawInput: AGY_EDIT },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'e1', kind: 'edit', title: 'File /C:/repo/calc.js', status: 'completed', rawInput: AGY_EDIT, rawOutput: {}, content: [{ type: 'diff', path: '/C:/repo/calc.js', oldText: AGY_BEFORE, newText: AGY_AFTER }] },
+  { sessionUpdate: 'tool_call', toolCallId: 'w1', kind: 'edit', title: 'File big.txt', status: 'in_progress', rawInput: { Content: AGY_BIG, Overwrite: true, Path: 'C:\\repo\\big.txt' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'w1', kind: 'edit', title: 'File /C:/repo/big.txt', status: 'completed', rawInput: { Content: AGY_BIG, Overwrite: true, Path: 'C:\\repo\\big.txt' }, rawOutput: {}, content: [{ type: 'diff', path: '/C:/repo/big.txt', newText: AGY_BIG }] },
+  { sessionUpdate: 'tool_call', toolCallId: 'f1', kind: 'edit', title: 'File calc.js', status: 'in_progress', rawInput: { Edits: [{ Replacement: 'b\nb2', Target: 'a' }, { Replacement: 'd', Target: 'c' }], Path: 'C:\\repo\\calc.js' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'f1', kind: 'edit', title: 'File /C:/repo/calc.js', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'no edits were applied' } }] },
+];
+
+function checkAgyEdits(items) {
+  const by = Object.fromEntries(items.map((item) => [item.id, item]));
+  assert.equal(by['tool:r1'].kind, 'tool_call', 'a read with the same title stays a read');
+  const edit = by['tool:e1'];
+  assert.equal(edit.kind, 'file_change');
+  assert.equal(edit.status, 'completed');
+  assert.deepEqual(edit.files.map(({ path, change, added, removed }) => ({ path, change, added, removed })), [{ path: 'C:/repo/calc.js', change: 'update', added: 1, removed: 1 }]);
+  assert.match(edit.files[0].diff, /^@@ -28,4 \+28,4 @@$/m, 'the hunk sits at its real line');
+  const write = by['tool:w1'];
+  assert.deepEqual([write.kind, write.files[0].change, write.files[0].added, write.files[0].truncated], ['file_change', 'add', 400, false]);
+  const failed = by['tool:f1'];
+  assert.deepEqual([failed.kind, failed.status, failed.error, failed.files[0].added, failed.files[0].removed], ['file_change', 'failed', 'no edits were applied', 3, 2]);
+}
+
+test('Antigravity edits and writes become file changes with the real diff, live and replayed', async () => {
+  const { acp, rec } = await openDriver('antigravity', {
+    sessionNew: AGY_MODES(),
+    onPrompt: (_text, send) => { for (const update of AGY_UPDATES) send({ method: 'session/update', params: { sessionId: 's1', update } }); },
+  });
+  const timeline = new WorkerTimeline({ workerHandle: 'w', cliId: 'antigravity', model: null, readOnly: false });
+  timeline.beginTurn({ dispatchId: 'k', prompt: 'go' });
+  const live = [];
+  rec.events.onTimeline = (_key, event) => { timeline.apply(event); if (event.type === 'item' && event.item.id === 'tool:e1') live.push(event.item); };
+  await acp.startTurn({ turnKey: 'k', prompt: 'go' });
+  await rec.finished;
+  assert.deepEqual([live[0].kind, live[0].status, live[0].files[0].path], ['file_change', 'running', AGY_EDIT.Path], 'the row shows while the edit runs');
+  checkAgyEdits(timeline.snapshot().turns[0].items);
+  await acp.close();
+
+  checkAgyEdits(acpReplayTimeline('s', 'antigravity', {
+    providerSessionId: 's1', readOnly: false, updates: [{ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'go' } }, ...AGY_UPDATES],
+  }).turns[0].items);
+});
+
+const FULL = Array.from({ length: 400 }, (_, i) => `row ${i} ${'x'.repeat(20)}`).join('\n') + '\n';
+const FULL_TEXT = { type: 'content', content: { type: 'text', text: 'ok' } };
+/** As captured from `grok agent stdio`: the first report has no kind or diff, and a diff holds only the replaced text. */
+const GROK_UPDATES = [
+  { sessionUpdate: 'tool_call', toolCallId: 'r1', title: 'read_file', rawInput: { target_file: 'C:\\repo\\calc.js' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'r1', kind: 'read', title: 'Read', rawInput: { variant: 'ReadFile', target_file: 'C:\\repo\\calc.js' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'completed', content: [FULL_TEXT] },
+  { sessionUpdate: 'tool_call', toolCallId: 'e1', title: 'search_replace', rawInput: { file_path: 'C:\\repo\\calc.js', old_string: 'a - b', new_string: 'a + b' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'e1', kind: 'edit', title: 'Edit calc.js', rawInput: { variant: 'SearchReplace', file_path: 'C:\\repo\\calc.js' }, content: [{ type: 'diff', path: 'C:\\repo\\calc.js', oldText: 'a - b', newText: 'a + b', _meta: { old_line: 31, new_line: 31 } }] },
+  { sessionUpdate: 'tool_call', toolCallId: 'w1', title: 'write', rawInput: { file_path: 'C:\\repo\\big.txt', content: FULL } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'w1', kind: 'edit', title: 'Write big.txt', content: [{ type: 'diff', path: 'C:\\repo\\big.txt', oldText: '', newText: FULL }] },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'w1', status: 'completed', content: [{ type: 'diff', path: 'C:\\repo\\big.txt', oldText: '', newText: FULL }] },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', content: [{ type: 'diff', path: 'C:\\repo\\calc.js', oldText: 'a - b', newText: 'a + b', _meta: { details: [
+    { old_string: 'a - b', new_string: 'a + b', old_line: 31, new_line: 31 }, { old_string: 'a - b', new_string: 'a + b', old_line: 40, new_line: 40 },
+  ] } }] },
+];
+/** As captured from `opencode acp`: the first report is empty, an edit's diff comes on completion and a write never has one. */
+const OPENCODE_UPDATES = [
+  { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'read', status: 'pending', rawInput: {} },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'r1', kind: 'read', title: 'read', status: 'in_progress', rawInput: { path: 'C:\\repo\\calc.js' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'completed', content: [FULL_TEXT] },
+  { sessionUpdate: 'tool_call', toolCallId: 'e1', kind: 'edit', title: 'edit', status: 'pending', rawInput: {} },
+  { sessionUpdate: 'tool_call', toolCallId: 'w1', kind: 'edit', title: 'write', status: 'pending', rawInput: {} },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'e1', kind: 'edit', title: 'edit', status: 'in_progress', rawInput: { path: 'C:\\repo\\calc.js', oldString: 'a - b', newString: 'a + b' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'w1', kind: 'edit', title: 'write', status: 'in_progress', rawInput: { path: 'C:\\repo\\big.txt', content: FULL } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'w1', status: 'completed', content: [FULL_TEXT] },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', content: [FULL_TEXT, { type: 'diff', path: 'C:\\repo\\calc.js', oldText: AGY_BEFORE, newText: AGY_AFTER }] },
+  { sessionUpdate: 'tool_call', toolCallId: 'f1', kind: 'edit', title: 'edit', status: 'pending', rawInput: {} },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'f1', kind: 'edit', title: 'edit', status: 'in_progress', rawInput: { path: 'C:\\repo\\calc.js', oldString: 'x', newString: 'y' } },
+  { sessionUpdate: 'tool_call_update', toolCallId: 'f1', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'oldString not found' } }] },
+];
+
+for (const [driver, updates, hunks, stats] of [
+  ['grok', GROK_UPDATES, ['@@ -31,1 +31,1 @@', '@@ -40,1 +40,1 @@'], [2, 2]],
+  ['opencode', OPENCODE_UPDATES, ['@@ -28,4 +28,4 @@'], [1, 1]],
+]) {
+  test(`${driver} edits opened as plain tool calls turn into file changes in place`, async () => {
+    const check = (items) => {
+      assert.deepEqual(items.map((item) => item.id), driver === 'grok' ? ['tool:r1', 'tool:e1', 'tool:w1'] : ['tool:r1', 'tool:e1', 'tool:w1', 'tool:f1']);
+      const [read, edit, write, failed] = items;
+      assert.equal(read.kind, 'tool_call');
+      assert.deepEqual([edit.kind, edit.status, edit.files[0].path, edit.files[0].change, edit.files[0].added, edit.files[0].removed], ['file_change', 'completed', 'C:\\repo\\calc.js', 'update', ...stats]);
+      assert.deepEqual(edit.files[0].diff.split('\n').filter((line) => line.startsWith('@@')), hunks);
+      assert.deepEqual([write.kind, write.status, write.files[0].change, write.files[0].added], ['file_change', 'completed', 'add', 400]);
+      assert.equal('args' in write || Boolean(write.fullText?.args), false, 'nothing of the plain call is left');
+      if (failed) assert.deepEqual([failed.kind, failed.status, failed.error], ['file_change', 'failed', 'oldString not found']);
+    };
+    const { acp, rec } = await openDriver(driver, {
+      sessionNew: driver === 'opencode' ? OPENCODE_SESSION : AGY_MODES(),
+      onPrompt: (_text, send) => { for (const update of updates) send({ method: 'session/update', params: { sessionId: 's1', update } }); },
+    });
+    const stored = new Map();
+    const timeline = new WorkerTimeline({
+      workerHandle: 'w', cliId: driver, model: null, readOnly: false,
+      history: {
+        turn() {}, item() {},
+        text: ({ itemId, field, chunks }) => { if (chunks.length) stored.set(`${itemId}:${field}`, chunks.join('')); else stored.delete(`${itemId}:${field}`); },
+      },
+    });
+    timeline.beginTurn({ dispatchId: 'k', prompt: 'go' });
+    rec.events.onTimeline = (_key, event) => timeline.apply(event);
+    await acp.startTurn({ turnKey: 'k', prompt: 'go' });
+    await rec.finished;
+    check(timeline.snapshot().turns[0].items);
+    assert.equal(stored.has('tool:w1:args'), false, 'the full arguments of the plain call leave history');
+    await acp.close();
+
+    if (driver === 'opencode') {
+      check(acpReplayTimeline('s', driver, {
+        providerSessionId: 's1', readOnly: false, updates: [{ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'go' } }, ...updates],
+      }).turns[0].items);
+    }
+  });
+}
+
+test('ACP unified diffs keep separate hunks, new files, deletions and very large rewrites', () => {
+  const hunks = (diff) => diff.split('\n').filter((line) => line.startsWith('@@'));
+  const lines = Array.from({ length: 40 }, (_, i) => `l${i + 1}`);
+  const changed = lines.map((line, i) => (i === 4 || i === 29 ? `${line}!` : line));
+  assert.deepEqual(hunks(acpUnifiedDiff('a', lines.join('\n'), changed.join('\n'))), ['@@ -2,7 +2,7 @@', '@@ -27,7 +27,7 @@']);
+  assert.deepEqual(hunks(acpUnifiedDiff('a', null, 'x\ny\n')), ['@@ -0,0 +1,2 @@']);
+  assert.deepEqual(hunks(acpUnifiedDiff('a', 'x\ny\n', '')), ['@@ -1,2 +0,0 @@']);
+  assert.deepEqual(hunks(acpUnifiedDiff('a', 'x\n', 'x\n')), []);
+  const many = Array.from({ length: 5_000 }, (_, i) => `a${i}`);
+  const rewritten = acpUnifiedDiff('a', many.join('\n'), many.map((line) => `${line}!`).join('\n'));
+  assert.deepEqual(hunks(rewritten), ['@@ -1,5000 +1,5000 @@']);
 });
