@@ -201,10 +201,11 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     gitDelivery: z.object({ config: gitDeliveryConfigSchema, goal: gitCeiling }).strict().optional(),
     template: z.object({ id: z.string().regex(/^[a-z][a-z0-9-]{1,63}$/), version: z.number().int().min(1).max(10_000) }).strict().optional(),
   }).strict(), async (input) => {
-    const repos = [];
-    for (const path of input.repoPaths) {
-      const repo = await resolveRepo(path);
-      repos.push({ rootPath: repo.rootPath, defaultBranch: repo.defaultBranch });
+    const settledRepos = await Promise.allSettled(input.repoPaths.map((path) => resolveRepo(path)));
+    const repos: Array<{ rootPath: string; defaultBranch: string }> = [];
+    for (const outcome of settledRepos) {
+      if (outcome.status === 'rejected') throw outcome.reason;
+      repos.push({ rootPath: outcome.value.rootPath, defaultBranch: outcome.value.defaultBranch });
     }
     const cliId = input.cliId ?? host.defaultOrchestratorCli?.();
     // The person's pick replaces the default ceiling, limited to what this CLI enforces.

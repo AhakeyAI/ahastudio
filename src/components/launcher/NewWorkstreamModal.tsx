@@ -237,7 +237,14 @@ function NewWorkstreamBody({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A failed start continues where it stopped, so a retry never creates a second Workstream.
-  const progress = useRef<{ workstream: Workstream | null; playbook: boolean; widgets: number; running: boolean }>({ workstream: null, playbook: false, widgets: 0, running: false });
+  const progress = useRef<{
+    workstream: Workstream | null;
+    models: Set<string>;
+    playbook: boolean;
+    widgets: Set<number>;
+    widgetsOff: boolean;
+    running: boolean;
+  }>({ workstream: null, models: new Set(), playbook: false, widgets: new Set(), widgetsOff: false, running: false });
   const [created, setCreated] = useState<string | null>(null);
 
   const blocker = !snapshot
@@ -294,24 +301,50 @@ function NewWorkstreamBody({
         void workstreamClient.refresh();
       }
       const workstream = run.workstream;
-      // The Orchestrator reads its model settings and setup notes when it starts, so both come first.
+      // The Orchestrator reads its model settings and setup notes when it starts, so they finish before ensureOrchestrator;
+      // the independent writes run in parallel while preserving per-item retry idempotency.
+      const setupTasks: Promise<string | null>[] = [];
       for (const { role, setting } of modelSetupChanges(models, globalModels ?? {})) {
-        const res = await transport.setAgentModel({ workstreamId: workstream.id, role, setting });
-        if (!res.ok) return setError(`模型设置没有保存：${res.error}`);
+        if (run.models.has(role)) continue;
+        setupTasks.push(
+          transport.setAgentModel({ workstreamId: workstream.id, role, setting }).then((res) => {
+            if (!res.ok) return `模型设置没有保存：${res.error}`;
+            run.models.add(role);
+            return null;
+          }, (cause: unknown) => `模型设置没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+        );
       }
       const playbook = workstreamPlaybook(template, { answers, useSkill });
       if (playbook && !run.playbook) {
-        const res = await transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook });
-        if (!res.ok) return setError(`模板规则没有保存：${res.error}`);
-        run.playbook = true;
+        setupTasks.push(
+          transport.writeDoc({ workstreamId: workstream.id, path: PLAYBOOK_PATH, text: playbook }).then((res) => {
+            if (!res.ok) return `模板规则没有保存：${res.error}`;
+            run.playbook = true;
+            return null;
+          }, (cause: unknown) => `模板规则没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+        );
       }
-      for (const widget of (template.initialWidgets ?? []).slice(run.widgets)) {
-        const res = await widgetsApi()?.create({ workstreamId: workstream.id, name: widget.name, html: widget.html, workspaceRead: widget.workspaceRead === true });
-        // Widgets are switched off in the settings (or absent): the Workstream starts without its panels.
-        if (!res || (!res.ok && res.detail === 'off')) break;
-        if (!res.ok) return setError(`初始面板没有保存：${res.error}`);
-        run.widgets += 1;
+      const widgets = run.widgetsOff ? null : widgetsApi();
+      if (widgets) {
+        for (const [index, widget] of (template.initialWidgets ?? []).entries()) {
+          if (run.widgets.has(index)) continue;
+          setupTasks.push(
+            widgets.create({ workstreamId: workstream.id, name: widget.name, html: widget.html, workspaceRead: widget.workspaceRead === true }).then((res) => {
+              // Widgets are switched off in the settings (or absent): the Workstream starts without its panels.
+              if (!res || (!res.ok && res.detail === 'off')) {
+                run.widgetsOff = true;
+                return null;
+              }
+              if (!res.ok) return `初始面板没有保存：${res.error}`;
+              run.widgets.add(index);
+              return null;
+            }, (cause: unknown) => `初始面板没有保存：${cause instanceof Error ? cause.message : String(cause)}`),
+          );
+        }
       }
+      const setupErrors = await Promise.all(setupTasks);
+      const firstSetupError = setupErrors.find((msg): msg is string => Boolean(msg));
+      if (firstSetupError) return setError(firstSetupError);
       const activeError = await workstreamClient.setActive(workstream.id);
       if (activeError) return setError(activeError);
       const orchestrator = await transport.ensureOrchestrator({ workstreamId: workstream.id });
