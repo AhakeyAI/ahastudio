@@ -25,6 +25,9 @@ const templatePrefix = 'workstream-template:';
 const widgetPrefix = 'widget:';
 const widgetStateDomain = (id: string) => 'widget-state:' + id;
 const widgetHtmlDomain = (id: string, version: number) => `widget-html:${id}:${version}`;
+// app_secrets has two owners: the settings document (these names) and Forge tokens (this prefix, then the host).
+const settingsSecrets: readonly string[] = ['voicePolishApiKeyEncrypted', 'xfyunAsrEncrypted'];
+const forgeTokenPrefix = 'forge:token:';
 type Operation = { salvage?: SalvageWrite; id: string; scope: string; path: string; before: string | null; after: string; row: History | null };
 type Run = { seq?: number; startedAt: number; endedAt?: number; error?: string };
 type Tidy = { runs: Run[] };
@@ -127,20 +130,38 @@ export function appRepository(db: DatabaseSync, root: string) {
   return {
     readSettings() {
       const secrets: Record<string, string> = {};
-      for (const row of db.prepare('SELECT * FROM app_secrets').all()) secrets[String(row.name)] = String(row.ciphertext);
+      for (const name of settingsSecrets) {
+        const row = db.prepare('SELECT ciphertext FROM app_secrets WHERE name=?').get(name);
+        if (row) secrets[name] = String(row.ciphertext);
+      }
       return { ...read('settings'), secrets };
     },
     saveSettings({ document, secrets, revision }: SettingsWrite) {
       if (Object.keys(document).some(k => /apiKey|xfyunAsr/i.test(k)) ||
-          Object.keys(secrets).some(k => !['voicePolishApiKeyEncrypted', 'xfyunAsrEncrypted'].includes(k))) {
+          Object.keys(secrets).some(k => !settingsSecrets.includes(k))) {
         throw new StorageError('INVALID_PROFILE', 'Unexpected credential field');
       }
       return immediate(db, () => {
         const next = save('settings', revision, document);
-        db.exec('DELETE FROM app_secrets');
+        for (const name of settingsSecrets) db.prepare('DELETE FROM app_secrets WHERE name=?').run(name);
         for (const [name, value] of Object.entries(secrets)) db.prepare('INSERT INTO app_secrets VALUES (?,?)').run(name, value);
         return next;
       });
+    },
+    readForgeSecrets(): { host: string; ciphertext: string }[] {
+      return db.prepare('SELECT name,ciphertext FROM app_secrets WHERE substr(name,1,?)=? ORDER BY name').all(forgeTokenPrefix.length, forgeTokenPrefix)
+        .map(row => ({ host: String(row.name).slice(forgeTokenPrefix.length), ciphertext: String(row.ciphertext) }));
+    },
+    saveForgeSecret({ host, ciphertext }: { host: string; ciphertext: string }) {
+      // Current GitHub / GitLab tokens have a `_` or `-`, so requiring plain base64 catches one passed unencrypted.
+      if (!/^[a-z0-9.-]+(?::\d+)?$/.test(host) || !/^[A-Za-z0-9+/]+={0,2}$/.test(ciphertext)) {
+        throw new StorageError('INVALID_PROFILE', 'Invalid Forge credential');
+      }
+      db.prepare('INSERT INTO app_secrets VALUES (?,?) ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext')
+        .run(forgeTokenPrefix + host, ciphertext);
+    },
+    deleteForgeSecret(host: string) {
+      db.prepare('DELETE FROM app_secrets WHERE name=?').run(forgeTokenPrefix + host);
     },
     readWorkspace() {
       const { revision, document } = read('workspace');
