@@ -68,11 +68,12 @@ import { registerProfileSearchIpc } from './ipc/profile-search.js';
 import { registerWidgetsIpc } from './ipc/widgets.js';
 import { WIDGET_SCHEME } from './widgets/widget-frame.js';
 import { WidgetFrames } from './widgets/widget-frames.js';
-import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_READ, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
+import { createWidgetMcp, WIDGET_INSTRUCTIONS, WIDGET_TOOL_NAMES } from './widgets/widget-mcp.js';
 import { WidgetStore } from './widgets/widget-store.js';
 import { createWidgetWorkspace } from './widget-workspace-host.js';
 import { registerProfileBackupIpc } from './ipc/profile-backup.js';
 import { createForgeService } from './forge-host.js';
+import { createForgeMcp, PULL_REQUEST_CHECK, PULL_REQUEST_INSTRUCTIONS, PULL_REQUEST_TOOL_NAMES } from './forge/forge-mcp.js';
 import { registerForgeIpc } from './ipc/forge.js';
 import { initializeMemoryState, recoverMemory } from './project-brain/sqlite-memory.js';
 import { resolveDriverPermission, snapshotRunningPermission } from './orchestration/agent-permissions.js';
@@ -1192,10 +1193,27 @@ async function startApp() {
     },
     shown: (sessionId, widget) => { agentSessions.noteWidget(sessionId, widget); },
   });
-  controlPlane.mount(brain.extend(widgets.extend(swarmControlMount(swarmService))));
+  const forge = createForgeService(db);
+  /** Views showing GitHub data read it again. */
+  const forgeChanged = () => {
+    for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
+  };
+  // The person's plain conversations submit pull requests when asked to; the host checks who asked.
+  const pullRequests = createForgeMcp({
+    service: forge, secrets: () => forge.secrets(),
+    conversation: (sessionId) => {
+      const info = openConversation(sessionId);
+      if (!info || info.sessionRole === 'orchestrator' || info.sessionRole === 'member') return null;
+      return { cwd: info.cwd, readOnly: info.permission.readOnly };
+    },
+    turn: (sessionId) => agentSessions.activeTurnOrigin(sessionId),
+    // GitHub's lookup by branch may miss a pull request created a moment ago.
+    created: () => { forgeChanged(); setTimeout(forgeChanged, 4_000).unref(); },
+  });
+  controlPlane.mount(brain.extend(pullRequests.extend(widgets.extend(swarmControlMount(swarmService)))));
   controlPlane.mount(brain.extend(widgets.extend(workstreamControlMount(workstreamService))));
   // Plain conversations get project memory on its own plane, without any coordination tools.
-  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), widgets.extend);
+  const brainPlane = brain.sessionPlane(agentTokens.scope('brain'), () => controlPlane.url('brain'), (mount) => pullRequests.extend(widgets.extend(mount)));
   controlPlane.mount(brainPlane.mount);
   let swarmEndpointReady = false;
   try {
@@ -1233,7 +1251,7 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
+      requiredTool: 'start_swarm', approvedTools: ['start_swarm', ...SWARM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   const brainOnlyMcp = (sessionId: string) => {
@@ -1243,8 +1261,8 @@ async function startApp() {
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      // Memory and widgets are optional: a missing tool never blocks a plain conversation, but warm one briefly before Turn 1.
-      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : WIDGET_READ, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES], secrets: [credentials.token],
+      // These tools are optional: a missing one never blocks a plain conversation, but warm one briefly before Turn 1.
+      requiredTool: null, warmTool: memoryEnabled() ? MEMORY_READ : PULL_REQUEST_CHECK, approvedTools: [MEMORY_READ, ...MEMORY_WRITE_TOOLS, ...WIDGET_TOOL_NAMES, ...PULL_REQUEST_TOOL_NAMES], secrets: [credentials.token],
     };
   };
   const { AgentSessionManager } = await import('./orchestration/agent-session-manager.js');
@@ -1307,7 +1325,7 @@ async function startApp() {
     agentPermissions: () => getAgentPermissions(),
     isRoot: () => typeof process.getuid === 'function' && process.getuid() === 0,
     swarmInstructions: (_sessionId, swarmId) =>
-      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)) + widgetRules(),
+      buildSwarmCoordinatorInstructions(swarmService.requireSession(swarmId), swarmAvailableClis(), '', swarmService.memberModelGuidance(swarmId)) + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
     // One idle signal for Swarm coordinators and Workstream Orchestrators, routed by who owns the session.
     onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
@@ -1341,11 +1359,11 @@ async function startApp() {
     // Only mount lobby MCP when the local Swarm endpoint and node are actually available, so a
     // failed Swarm startup never breaks plain conversations.
     swarmLobby: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && plainConversationAutoTeam(swarmSettings()),
-    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()) + widgetRules(),
-    // Same guard as the lobby: without the endpoint or node the conversation simply runs without memory tools.
-    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()) && (memoryEnabled() || widgetsEnabled()),
+    swarmLobbyInstructions: () => buildSwarmLobbyInstructions(swarmAvailableClis()) + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
+    // Same guard as the lobby: without the endpoint or node the conversation simply runs without these tools.
+    brainMcp: () => swarmEndpointReady && mcpServerReady() && Boolean(localTools.nodePath()),
     brainMemory: memoryEnabled,
-    brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules(),
+    brainInstructions: () => (memoryEnabled() ? buildMemoryProtocol('direct') : '') + widgetRules() + PULL_REQUEST_INSTRUCTIONS,
     turnNote: (sessionId) => widgets.errorNote(sessionId),
     onSessionRemoved: (sessionId) => { void widgetStore.removeSession(sessionId).catch((error) => console.warn('[widgets] a closed conversation kept its widgets:', error)); },
     modelCache: { initial: await db.readModels(), save: (provider, models) => db.saveModels({ provider, models }) },
@@ -2139,14 +2157,11 @@ async function startApp() {
     taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });
   registerSettingsWindowIpc({ authorize: appWindowPolicy });
-  const forge = createForgeService(db);
   const disposeForgeIpc = registerForgeIpc({
     service: forge,
     isMainWindow: (id) => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
     isAppWindow: isAppWindowSender,
-    credentialsChanged: () => {
-      for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.webContents.send('forge:credentials-changed');
-    },
+    credentialsChanged: forgeChanged,
   });
   disposeForge = () => { disposeForgeIpc(); forge.dispose(); };
   registerOnboardingIpc({

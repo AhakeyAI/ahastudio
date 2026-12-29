@@ -12,7 +12,7 @@ interface Call { credential: ForgeCredential; signal: AbortSignal }
 export type PushBranch = (...args: Parameters<typeof syncRemote>) => Promise<{ ok: true } | { ok: false; error: string }>;
 export interface CreatePorts { push: PushBranch; wait(ms: number): Promise<void> }
 
-export interface CreatePlanInput { cwd: string; remote?: string; base?: { repo: string; branch?: string } }
+export interface CreatePlanInput { cwd: string; remote?: string; base?: { repo?: string; branch?: string } }
 export interface CreatePullRequestInput {
   cwd: string; identity: string; stamp: string; remote: string;
   head: ForgeRepoBranch; base: ForgeRepoBranch;
@@ -71,7 +71,7 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
 
   const onGitHub = await github.head(target.repo.path, target.branch, call);
   const candidates = [...onGitHub.parent ? [onGitHub.parent] : [], { repo: onGitHub.repo, defaultBranch: onGitHub.defaultBranch }];
-  const chosen = input.base ? candidates.find(({ repo }) => repo === input.base!.repo) : candidates[0];
+  const chosen = input.base?.repo ? candidates.find(({ repo }) => repo.toLowerCase() === input.base!.repo!.toLowerCase()) : candidates[0];
   if (!chosen) throw new ForgeError('not_found', '不能向这个仓库提交 PR');
   const branch = input.base?.branch ?? chosen.defaultBranch;
   if (!branch) throw new ForgeError('not_found', '目标仓库还没有任何分支');
@@ -82,8 +82,6 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
 
   const from = await forkPoint(cwd, head, base, baseInfo.oid, target.targets.remotes);
   const count = from.oid ? Number(await read(cwd, ['rev-list', '--count', `${from.oid}..${head}`]) ?? NaN) : NaN;
-  const only = count === 1 ? await read(cwd, ['log', '-1', '--format=%s%n%b', head]) : null;
-  const [title = '', ...body] = only?.split('\n') ?? [];
   return {
     identity: target.identity,
     stamp: target.targets.stamp,
@@ -92,18 +90,47 @@ export async function createPlan(github: GitHubAdapter, input: CreatePlanInput, 
     head: { ...place, oid: head },
     base,
     baseRepos: candidates.map(({ repo }) => repo),
-    branches: baseInfo.branches,
     push: await pushState(cwd, head, onGitHub.oid),
     pushIssue: target.targets.pushIssue,
     uncommitted: status.entries.length,
     forkPoint: from.oid,
     commits: Number.isNaN(count) ? null : count,
     commitsStale: from.stale,
-    title: title.slice(0, 256),
-    body: body.join('\n').trim(),
     templates: baseInfo.templates,
     existing,
   };
+}
+
+const LOG_BYTES = 8 * 1024;
+const FILES_BYTES = 4 * 1024;
+const PATCH_BYTES = 40 * 1024;
+
+/** The commits and changes to describe, each cut to size. */
+export async function readChanges(cwd: string, forkPoint: string, head: string): Promise<{ log: string; files: string; patch: string; truncated: string[] }> {
+  const truncated: string[] = [];
+  const part = async (name: string, args: string[], maxBytes: number) => {
+    const result = await runGitCommand([...args, `${forkPoint}..${head}`], { cwd, readOnly: true, maxBytes });
+    if (!result.truncated && result.exitCode !== 0) throw new ForgeError('git_error', '无法读取这个分支的改动');
+    if (result.truncated) truncated.push(name);
+    // A cut may fall inside a character.
+    return result.truncated ? result.stdout.replace(/\uFFFD+$/, '') : result.stdout.trimEnd();
+  };
+  const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-color'];
+  const [log, files, patch] = await Promise.all([
+    part('log', ['log', '--no-color', '--format=%h %s%n%w(0,2,2)%b'], LOG_BYTES),
+    part('files', [...diff, '--stat=120'], FILES_BYTES),
+    part('patch', diff, PATCH_BYTES),
+  ]);
+  return { log, files, patch, truncated };
+}
+
+/** Why the pull request cannot be created as planned, or null when it can. */
+export function planProblem({ head, base, push, pushIssue, commits, commitsStale }: ForgeCreatePlan): string | null {
+  if (head.repo === base.repo && head.branch === base.branch) return '当前分支就是目标分支，请先新建一个分支，或换一个目标分支。';
+  if (push === 'diverged') return 'GitHub 上的分支有本地没有的提交，需要先拉取并处理好。不要强制推送。';
+  if (push === 'needed' && pushIssue) return `分支还不能推送：${pushIssue}。`;
+  if (commits === 0 && !commitsStale) return `目标分支 ${base.branch} 已经包含这些提交，没有可以提交的内容。`;
+  return null;
 }
 
 async function pushState(cwd: string, head: string, remoteOid: string | null): Promise<ForgeCreatePlan['push']> {
@@ -147,7 +174,7 @@ export async function createPullRequest(github: GitHubAdapter, input: CreatePull
   if (onGitHub.repo !== place.repo) throw changed();
   if (![onGitHub.repo, onGitHub.parent?.repo].includes(base.repo)) throw new ForgeError('not_found', '不能向这个仓库提交 PR');
   const existing = await github.openPullRequest(place, base, call);
-  if (existing) return { kind: 'existing', pullRequest: existing };
+  if (existing && onGitHub.oid === target.head) return { kind: 'existing', pullRequest: existing };
 
   let warning: string | undefined;
   if (onGitHub.oid !== target.head) {
@@ -165,6 +192,7 @@ export async function createPullRequest(github: GitHubAdapter, input: CreatePull
       return { kind: 'not-created', failure: (arrived || new ForgeError('git_error', 'GitHub 还没有显示刚推送的提交，请稍后重试')).toFailure() };
     }
   }
+  if (existing) return { kind: 'existing', pullRequest: existing, ...(warning ? { warning } : {}) };
   if (!await unchanged()) return { kind: 'not-created', failure: changed().toFailure() };
 
   const done = (kind: 'created' | 'existing', pullRequest: ForgeCreatedPullRequest): ForgeCreateOutcome =>

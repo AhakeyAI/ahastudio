@@ -232,7 +232,7 @@ const pullRequest = (extra = {}) => ({
 test('github: finds the branch in its own repository or the parent, never the same name from another fork', async () => {
   let found;
   const github = new GitHubAdapter(new ForgeHttp(async () => json({ data: { repository: found } })));
-  const find = async head => (await github.findPullRequest({ host: HOST, path: 'me/app' }, 'fix', head, { credential: credential() })).found;
+  const find = head => github.findPullRequest({ host: HOST, path: 'me/app' }, 'fix', head, { credential: credential() });
   const at = ref => ref && `${ref.repo.path}#${ref.number}`;
 
   found = repository('me/app', [candidate(9, 'z', 'stranger/app'), candidate(8, 'y', null), candidate(7, 'x', 'me/app')]);
@@ -313,7 +313,7 @@ test('service: the branch checked out in a repository maps to its pull request',
   assert.doesNotMatch(JSON.stringify(first), /test-token/);
 
   state.open = [];
-  assert.deepEqual(await service.branchStatus(cwd), { kind: 'no-pull-request', repo: { host: HOST, path: 'me/app' }, branch: 'fix', isDefault: false });
+  assert.deepEqual(await service.branchStatus(cwd), { kind: 'no-pull-request', repo: { host: HOST, path: 'me/app' }, branch: 'fix' });
 
   // Several remotes and nothing pushed yet: origin is where the branch would go.
   git('remote', 'add', 'upstream', 'https://github.com/acme/app.git');

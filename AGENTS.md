@@ -291,14 +291,16 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `SETTINGS_SEARCH_ENTRIES` and the same `settingId` on its row; a new section also goes into `SettingsSection` and `SETTINGS_SECTION_IDS`
   (`electron/ipc/settings-window.ts`). Deep links are a `SettingsTarget`. The main window embeds the view; `SettingsWindow` is the standalone one.
   Tests: `tests/settings-contracts.test.mjs`, `tests/e2e-ui/10-settings.spec.mjs`.
-- GitHub (`electron/forge/`, `github.com` only; writes nothing except pull requests the person creates): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
+- GitHub (`electron/forge/`, `github.com` only; writes nothing except pull requests the person asks for): `forge-credentials.ts` (app token > `GH_TOKEN` / `GITHUB_TOKEN` > `gh`; a refused one is
   never replaced by another account), `forge-http.ts` (one host per credential, ETag, rate limits), `github-adapter.ts` + `github-reviews.ts`
   (GraphQL reads and their mapping), `forge-service.ts`. Creating a pull request (`forge-create.ts`): look for an open one, push with `syncRemote`, wait until
   GitHub shows the commit, then one POST that is never repeated: an unclear answer is settled by looking, and stays `unknown` when GitHub cannot be asked.
-  `forge-pr-draft.ts` only proposes text (tool-less CLI, redacted, cut, fenced); no agent gets a tool for any of this. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
-  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` + `CreatePrDialog` in the Git changes panel), `src/lib/{forge,code-review,create-pr}-model.ts`,
+  `forge-mcp.ts`: `PullRequestCheck` / `PullRequestCreate` for the person's plain conversations (`brain` and `swarm` planes; never Orchestrators, sub-agents or Swarm
+  members). The agent writes the text and nobody confirms it, so the host only creates in a turn whose own message by the person names a pull request (not a system
+  turn, a widget message or a read-only conversation), for the commit that was checked; a draft by default. There is no dialog. IPC `forge:*` in `electron/ipc/forge.ts` is person-only and never returns a token. Renderer:
+  `src/components/forge/` (`CodeReviewCenter`, `Ctrl+Shift+R`; `BranchPullRequest` in the Git changes panel, read-only), `src/lib/{forge,code-review}-model.ts`,
   `src/hooks/useForgeRead.ts`. Text from GitHub is untrusted: render it with `ForgeMarkdown` (no HTML, no images) and open links only through
-  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review,13-create-pr}.spec.mjs`.
+  `openWebPage`, since the app's `openLink` also opens local paths. Tests: `tests/forge-*.test.mjs`, `tests/e2e-ui/{11-forge,12-code-review}.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models

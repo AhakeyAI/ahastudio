@@ -19,7 +19,7 @@ const CANDIDATES = `
 
 const FIND = `query($owner: String!, $name: String!, $branch: String!) {
   repository(owner: $owner, name: $name) {
-    nameWithOwner defaultBranchRef { name } ${CANDIDATES}
+    nameWithOwner ${CANDIDATES}
     parent { nameWithOwner ${CANDIDATES} }
   }
 }
@@ -50,7 +50,6 @@ const HEAD = `query($owner: String!, $name: String!, $ref: String!) {
 const BASE = `query($owner: String!, $name: String!, $ref: String!) {
   repository(owner: $owner, name: $name) {
     ref(qualifiedName: $ref) { target { oid } }
-    refs(refPrefix: "refs/heads/", first: 100) { nodes { name } }
     pullRequestTemplates { filename body }
   }
 }`;
@@ -66,7 +65,7 @@ export interface GitHubHead {
   /** The commit the branch is at on GitHub; null when it is not there. */
   oid: string | null;
 }
-export interface GitHubBase { oid: string | null; branches: string[]; templates: { name: string; body: string }[] }
+export interface GitHubBase { oid: string | null; templates: { name: string; body: string }[] }
 
 interface Candidate { number: number; headRefOid: string; headRepository: { nameWithOwner: string } | null }
 interface CandidateRepo { nameWithOwner: string; open: { nodes: (Candidate | null)[] } | null; done: { nodes: (Candidate | null)[] } | null }
@@ -95,8 +94,8 @@ export class GitHubAdapter {
    * The pull request whose head is `branch` of `head`, opened in that repository or in the one it was forked from.
    * A closed one only counts while the branch still is what was reviewed: a reused branch name is new work.
    */
-  async findPullRequest(head: ForgeRepoRef, branch: string, localHead: string | null, call: Call): Promise<{ found: ForgePullRequestRef | null; isDefault: boolean }> {
-    const { data, errors } = await this.graphql<{ repository: (CandidateRepo & Partial<NamedRepo> & { parent: CandidateRepo | null }) | null }>(
+  async findPullRequest(head: ForgeRepoRef, branch: string, localHead: string | null, call: Call): Promise<ForgePullRequestRef | null> {
+    const { data, errors } = await this.graphql<{ repository: (CandidateRepo & { parent: CandidateRepo | null }) | null }>(
       FIND, { ...ownerAndName(head.path), branch }, call);
     const repository = data?.repository;
     if (!repository?.open || !repository.done) throw graphqlFailure(errors, call.credential);
@@ -114,8 +113,7 @@ export class GitHubAdapter {
       }
       return null;
     };
-    const found = pick('open', () => true) ?? pick('done', node => !!localHead && node.headRefOid === localHead);
-    return { found, isDefault: repository.defaultBranchRef?.name === branch };
+    return pick('open', () => true) ?? pick('done', node => !!localHead && node.headRefOid === localHead);
   }
 
   /** The repository a branch lives in and where that branch is on GitHub. */
@@ -134,13 +132,12 @@ export class GitHubAdapter {
 
   async base(repo: string, branch: string, call: Call): Promise<GitHubBase> {
     const { data, errors } = await this.graphql<{ repository: {
-      ref: Target | null; refs: { nodes: ({ name: string } | null)[] } | null; pullRequestTemplates: { filename: string | null; body: string | null }[] | null;
+      ref: Target | null; pullRequestTemplates: { filename: string | null; body: string | null }[] | null;
     } | null }>(BASE, { ...ownerAndName(repo), ref: `refs/heads/${branch}` }, call);
     const found = data?.repository;
     if (!found) throw graphqlFailure(errors, call.credential);
     return {
       oid: found.ref?.target?.oid ?? null,
-      branches: (found.refs?.nodes ?? []).flatMap(node => node?.name ?? []),
       templates: (found.pullRequestTemplates ?? []).flatMap(({ filename, body }) => body?.trim() ? [{ name: filename || '默认模板', body }] : []),
     };
   }

@@ -1,30 +1,24 @@
 import { syncRemote } from '../git/git-remotes.js';
-import { runToollessTurn } from '../shared/toolless-cli.js';
 import {
   branchTarget, createPlan, createPullRequest, type CreatePlanInput, type CreatePullRequestInput, type PushBranch,
 } from './forge-create.js';
 import { cleanForgeToken, type ForgeCredentials } from './forge-credentials.js';
-import { draftPullRequest, type DraftInput } from './forge-pr-draft.js';
 import { isSupportedForgeHost } from './forge-remote.js';
 import type { ForgeStore } from './forge-store.js';
 import type { GitHubAdapter } from './github-adapter.js';
 import {
   ForgeError, GITHUB_HOST, type ForgeAccount, type ForgeBranchStatus, type ForgeCreateOutcome, type ForgeCreatePlan, type ForgeCredential, type ForgeFailure,
-  type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestDraft, type ForgePullRequestLists, type ForgePullRequestQuery,
+  type ForgeFilePage, type ForgeHostStatus, type ForgePullRequestDetail, type ForgePullRequestLists, type ForgePullRequestQuery,
 } from './forge-types.js';
-
-const DRAFT_TIMEOUT_MS = 120_000;
 
 export interface ForgeServicePorts {
   push: PushBranch;
-  draft: typeof runToollessTurn;
   /** Between two looks at GitHub, which may answer a moment behind a write. */
   wait(ms: number): Promise<void>;
 }
-const PORTS: ForgeServicePorts = { push: syncRemote, draft: runToollessTurn, wait: ms => new Promise(resolve => { setTimeout(resolve, ms); }) };
+const PORTS: ForgeServicePorts = { push: syncRemote, wait: ms => new Promise(resolve => { setTimeout(resolve, ms); }) };
 
 export class ForgeService {
-  private readonly drafts = new Map<string, AbortController>();
   private readonly flights = new Map<string, Promise<unknown>>();
   private readonly closing = new AbortController();
 
@@ -95,31 +89,15 @@ export class ForgeService {
     return this.watched(credential, () => createPlan(this.github, input, { credential, signal: this.closing.signal }));
   }
 
-  /** Two clicks for one branch and target share one request. */
+  /** Two calls at once for one branch and target share one request. A caller that goes away does not stop it. */
   createPullRequest(input: CreatePullRequestInput): Promise<ForgeCreateOutcome> {
     return this.read(['create', input.head.repo, input.head.branch, input.base.repo, input.base.branch], call =>
       createPullRequest(this.github, input, call, this.ports));
   }
 
-  /** Only writes a proposal; it needs no credential and sends nothing to GitHub. */
-  async draftPullRequest({ requestId, ...input }: DraftInput & { requestId: string }): Promise<ForgePullRequestDraft> {
-    if (this.drafts.has(requestId)) throw new ForgeError('draft_failed', '正在起草');
-    const controller = new AbortController();
-    this.drafts.set(requestId, controller);
-    const timeout = AbortSignal.timeout(DRAFT_TIMEOUT_MS);
-    try {
-      return await draftPullRequest(input, AbortSignal.any([controller.signal, this.closing.signal, timeout]), this.ports.draft, this.credentials.secrets());
-    } catch (error) {
-      if (controller.signal.aborted || this.closing.signal.aborted) throw new ForgeError('cancelled', '已取消起草');
-      if (timeout.aborted) throw new ForgeError('timeout', '起草超时，请重试或自己填写');
-      throw error;
-    } finally {
-      this.drafts.delete(requestId);
-    }
-  }
-
-  cancelDraft(requestId: string): void {
-    this.drafts.get(requestId)?.abort();
+  /** Every credential used so far, to keep them out of text that leaves the app. */
+  secrets(): string[] {
+    return this.credentials.secrets();
   }
 
   dispose(): void {
@@ -146,8 +124,8 @@ export class ForgeService {
     const signal = this.closing.signal;
     // Keyed by what is asked rather than by folder, so a branch switched meanwhile never gets the old answer.
     return this.once(JSON.stringify([credential.token, remote.path, branch, head]), () => this.watched(credential, async () => {
-      const { found, isDefault } = await this.github.findPullRequest(remote, branch, head, { credential, signal });
-      if (!found) return { kind: 'no-pull-request', repo: remote, branch, isDefault };
+      const found = await this.github.findPullRequest(remote, branch, head, { credential, signal });
+      if (!found) return { kind: 'no-pull-request', repo: remote, branch };
       const pullRequest = await this.github.pullRequest(found, { credential, signal });
       return { kind: 'pull-request', repo: remote, branch, localHead: head, pullRequest };
     }));
