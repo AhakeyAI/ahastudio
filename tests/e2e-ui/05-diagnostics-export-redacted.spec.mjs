@@ -93,6 +93,7 @@ spec('05-diagnostics-export-redacted', 'diagnostics export is redacted and datab
   await page.getByRole('button', { name: /^设置 \(/ }).first().click();
   const settings = page.getByRole('region', { name: '设置' });
   await settings.waitFor({ state: 'visible' });
+  await settings.getByRole('button', { name: '关于与诊断' }).click();
   await settings.getByRole('button', { name: '导出诊断包' }).click();
   await waitFor('export success toast', async () => {
     return (await page.getByText('诊断包已导出：已自动脱敏，不含 API Key 与数据库内容').count()) > 0;
