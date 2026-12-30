@@ -8,17 +8,20 @@
 //                              [--model <id>] [--timeout-min 6] [--out report.txt] [--min-pass-rate 0.8]
 //                              [--keep] [--list] [--suite core|coverage|all]
 //                              [--playbook none|<label>=template:<id>|<label>=<file>]... [--results out.json] [--resume]
+//                              [--sandbox]
 //
 // `--playbook` may repeat: every scenario then runs with each playbook in turn, and the later ones are compared with
 // the first. `--results` keeps what ran and how it went after every run and writes an HTML report beside it; with
 // `--resume` the same command goes on where it stopped (or adds runs, scenarios or playbooks to what is there).
+// `--sandbox` (agy, Linux) keeps the CLI, which runs with every permission granted, away from this machine's files,
+// environment and network.
 //
 // A model may carry a reasoning effort for agy: `--model gemini-4-neon@medium`.
 //
 // The CLI talks to a stand-in host through the real Aha MCP server, with the app's Orchestrator
 // instructions, tool definitions and wake text (from dist-electron). Adapted from Orca's
 // `pnpm eval:bot-orchestration` (stablyai/orca `9632b2a32d1`, MIT).
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { agentVersion, COMPACTING_AGENTS, EVAL_AGENTS } from './workstream-eval/agent.mjs';
@@ -29,6 +32,7 @@ import { renderHtml } from './workstream-eval/html.mjs';
 import { loadPlaybooks } from './workstream-eval/playbooks.mjs';
 import { formatReport, graded, passedCount } from './workstream-eval/report.mjs';
 import { resultEntry, resultKey, RESULTS_SCHEMA, resumeResults, sourceVersion, writeResults } from './workstream-eval/results.mjs';
+import { openSandbox } from './workstream-eval/sandbox.mjs';
 import { SCENARIOS } from './workstream-eval/scenarios.mjs';
 import { runThread } from './workstream-eval/thread.mjs';
 
@@ -84,8 +88,10 @@ if (flag('results') && !resultsFile) throw new Error('--results needs a file');
 if (resume && !resultsFile) throw new Error('--resume needs --results');
 if (resultsFile && !resume && existsSync(resultsFile)) throw new Error(`${resultsFile} exists: add --resume to go on with it, or name another file`);
 
+const sandbox = flag('sandbox') ? openSandbox(agent) : null;
+if (sandbox) for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => process.exit(130));
 const version = agentVersion(agent);
-const record = { schema: RESULTS_SCHEMA, createdAt: new Date().toISOString(), agent: { cli: agent, version, model, timeoutMs }, source: null, playbooks, planned: 0, results: [] };
+const record = { schema: RESULTS_SCHEMA, createdAt: new Date().toISOString(), agent: { cli: agent, version, model, timeoutMs, sandbox: sandbox !== null }, source: null, playbooks, planned: 0, results: [] };
 if (resultsFile) {
   record.source = await sourceVersion();
   if (resume) {
@@ -117,7 +123,7 @@ const save = () => { saving = saving.then(() => writeResults(resultsFile, record
 const jobs = todo.map(({ scenario, run, playbook }) => async () => {
   if (resultsFile && lost >= LOST_IN_A_ROW) return null;
   const startedAt = new Date().toISOString();
-  const thread = await runThread({ agent, scenario, model, timeoutMs, keep: flag('keep'), playbook: playbook.text }).catch((error) => ({
+  const thread = await runThread({ agent, scenario, model, timeoutMs, keep: flag('keep'), playbook: playbook.text, sandbox }).catch((error) => ({
     turns: [{ reply: '', calls: [], tools: [], shell: [], error: `harness: ${error instanceof Error ? error.message : String(error)}` }],
     editedCheckout: false, transcript: '',
   }));
@@ -132,6 +138,7 @@ const jobs = todo.map(({ scenario, run, playbook }) => async () => {
   return result;
 });
 const results = (await pool(jobs, concurrency)).filter(Boolean);
+if (sandbox && existsSync(sandbox.refused)) console.error(`[eval] the sandbox refused connections to: ${[...new Set(readFileSync(sandbox.refused, 'utf8').trim().split('\n'))].join(', ')}`);
 if (results.length < jobs.length) console.error(`[eval] stopped after ${LOST_IN_A_ROW} runs in a row were lost to the infrastructure; fix that and add --resume`);
 
 const all = resultsFile ? record.results : results;

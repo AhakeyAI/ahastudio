@@ -41,6 +41,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   `--playbook none|<label>=template:<id>|<label>=<file>` (repeatable) runs each scenario with every playbook in turn and compares them with the first, scenario by scenario;
   `--results out.json` keeps versions and outcomes and writes `out.html`; `--resume` continues or extends it, and refuses when the CLI, code or a playbook changed.
   Before changing a template's playbook compare `none`, the current one and the new one. `tests/workstream-eval-playbooks.test.mjs` runs the command on a scripted CLI.
+  `--sandbox` (agy on Linux with bubblewrap; `sandbox.mjs`) keeps the CLI, which runs with every permission granted, off the machine's files, environment and network; use it on any
+  machine that holds something of value. `tests/workstream-eval-sandbox.test.mjs` tries to get out.
 - Tests that cover `src/` (renderer) code transpile the TypeScript source directly; tests for
   `electron/` code import `dist-electron/`, so rebuild before running them.
 

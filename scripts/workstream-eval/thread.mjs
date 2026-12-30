@@ -105,8 +105,8 @@ async function forgetSessions(agent, cwd, sessionIds) {
 
 const formatCall = (call) => `  [host] ${call.tool} ${JSON.stringify(call.args).slice(0, 400)} -> ${call.ok ? 'ok' : `${call.code}: ${String(call.error).slice(0, 200)}`}`;
 
-/** `playbook` is the text of the Workstream's playbook; without one the Orchestrator gets the bare rules. */
-export async function runThread({ agent, scenario, model, timeoutMs, keep = false, playbook = null }) {
+/** `playbook` is the text of the Workstream's playbook; without one the Orchestrator gets the bare rules. `sandbox` is an open one (sandbox.mjs). */
+export async function runThread({ agent, scenario, model, timeoutMs, keep = false, playbook = null, sandbox = null }) {
   const parent = await realpath(await mkdtemp(join(tmpdir(), 'aha-ws-eval-')));
   const repo = join(parent, 'calc');
   const sessionIds = new Set();
@@ -123,6 +123,7 @@ export async function runThread({ agent, scenario, model, timeoutMs, keep = fals
     const spaces = workspaces(repo);
     spaces.sync(world);
     host = await new StandInHost(world, { workspaces: spaces }).listen();
+    sandbox?.allowHost(parent, host.url);
     if (world.objective) await host.setObjective(world.objective);
     if (world.objectivePaused) await host.pauseObjective();
     const mcp = { AHA_AGENT_URL: host.url, AHA_AGENT_TOKEN: host.token };

@@ -11,7 +11,7 @@ import { repoRoot } from './dist.mjs';
 export const RESULTS_SCHEMA = 'aha-workstream-eval/v1';
 
 /** What decides how a run goes and is graded; report code may change between two halves of an eval. */
-const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'playbooks', 'scenarios', 'stand-in', 'thread'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
+const BEHAVIOR = ['agent', 'agy', 'coverage-scenarios', 'dist', 'grading', 'playbooks', 'sandbox', 'sandbox-exec', 'scenarios', 'stand-in', 'thread'].map((name) => join('scripts', 'workstream-eval', `${name}.mjs`));
 
 async function digest(files) {
   const hash = createHash('sha256');
@@ -82,7 +82,7 @@ export async function resumeResults(file, current) {
   }
   if (earlier.schema !== RESULTS_SCHEMA) throw new Error(`${file} is not a ${RESULTS_SCHEMA} file`);
   const changed = [
-    ...['cli', 'version', 'model', 'timeoutMs'].filter((key) => earlier.agent[key] !== current.agent[key]).map((key) => `${key} (${earlier.agent[key]} -> ${current.agent[key]})`),
+    ...['cli', 'version', 'model', 'timeoutMs', 'sandbox'].filter((key) => earlier.agent[key] !== current.agent[key]).map((key) => `${key} (${earlier.agent[key]} -> ${current.agent[key]})`),
     ...['evalSha256', 'appSha256'].filter((key) => earlier.source[key] !== current.source[key]),
     ...current.playbooks.filter((playbook) => earlier.playbooks.some((other) => other.label === playbook.label && other.sha256 !== playbook.sha256)).map((playbook) => `playbook ${playbook.label}`),
   ];
