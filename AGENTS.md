@@ -318,8 +318,8 @@ node --import ./tests/register-electron-stub.mjs --test --test-concurrency=2 tes
   issue references. `ForgeIssueLinks` keeps only the references sent to a conversation or Orchestrator (`state_documents`, domain `forge:issues`), until a pull request names them.
   `openIssueCheckout` starts a fresh worktree from the just-fetched default branch, without an upstream. `IssueView` starts a draft in a new or existing conversation, files one or more
   issues as Workstream tasks through the person-only `forge:import-issues` IPC (deduplicated by Issue URL, one result per item), or fills the Orchestrator's composer without sending or
-  merging. `PullRequestCheck` suggests `Closes #N` (`owner/repo#N` across repositories) only for the dedicated issue branch, and `PullRequestCreate` appends it only when the text does not
-  already mention that issue; a non-default target warns that GitHub will not close it. Tests: `tests/forge-m4-issues.test.mjs`, `tests/e2e-ui/15-forge-issues.spec.mjs`.
+  merging. `PullRequestCheck` suggests `Closes #N` (`owner/repo#N` across repositories) for every issue the work was started from; `PullRequestCreate` appends it itself only on the
+  dedicated issue branch, when the text does not already mention that issue; a non-default target warns that GitHub will not close it. Tests: `tests/forge-m4-issues.test.mjs`, `tests/e2e-ui/15-forge-issues.spec.mjs`.
 - Starting work: 「新建对话」 (sidebar, `Mod+N`, project rows, landing, palette) goes through `startConversation` in
   `LocalTerminalWorkspace.tsx`: no dialog, the default agent, and back to a tab still empty there (`reusableEmptyTab`). A conversation is listed (sidebar, palette) only from its first message on (`isUnsentTab`); opening another closes blank ones left behind (`abandonedEmptyTabs`), a draft keeps one.
   「新建 Workstream」 is `launcher/NewWorkstreamModal.tsx`: a role and template from `src/lib/workstream-templates.ts`, then name, repositories, models
