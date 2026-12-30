@@ -18,7 +18,7 @@ export type HandheldModeSetting = 'auto' | 'desktop' | 'handheld';
 export type SettingsSection =
   | 'appearance' | 'terminal' | 'voice-input'
   | 'cli-agents' | 'agent-defaults' | 'collaboration' | 'memory' | 'environment' | 'hooks'
-  | 'updates' | 'about';
+  | 'forge' | 'updates' | 'about';
 
 export type AppUpdateChannel = 'stable' | 'beta';
 
@@ -1081,6 +1081,7 @@ export interface VibeMeetApi {
     set: (state: PersistedWorkspaceState) => Promise<{ ok: boolean; error?: string }>;
   };
 
+  forge?: ForgeApi;
   git?: GitApi;
   workspaceFs?: WorkspaceFsApi;
   agent?: AgentApi;
@@ -2354,6 +2355,9 @@ export interface WorkstreamDeliveryReview {
   needsUpdate: boolean;
 }
 
+/** The integration went into the target through a pull request on the host. */
+export interface WorkstreamMergedPullRequest { url: string; number: number; at: string; targetBranch: string }
+
 export interface WorkstreamDelivery {
   id: string;
   targetBranch: string;
@@ -2457,7 +2461,7 @@ export interface WorkstreamApi {
   handoffAgent: (opts: WorkstreamHandoffInput) => WorkstreamResult<WorkstreamHandoffResult>;
   answerAskUser: (opts: { workstreamId: string; askId: string; answers: Record<string, { selectedLabels: string[]; customText?: string }> | null }) => WorkstreamResult<{ item: AskUserQueueItem }>;
   respondAgentPermission: (opts: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }) => WorkstreamResult<{ resolved: boolean }>;
-  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }>;
+  deliveryReview?: (opts: { workstreamId: string }) => WorkstreamResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: WorkstreamMergedPullRequest }>;
   deliver?: (opts: { workstreamId: string; headOid: string; targetOid: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
   undoDelivery?: (opts: { workstreamId: string; deliveryId: string }) => WorkstreamResult<{ delivery: WorkstreamDelivery }>;
   requestTargetUpdate?: (opts: { workstreamId: string }) => WorkstreamResult<object>;
@@ -2537,4 +2541,365 @@ export interface DeliveryReviewSummary {
   target: string;
   reason: string | null;
   createdAt: number;
+}
+
+/** GitHub, mirrored from `electron/forge/forge-types.ts`. */
+export type ForgeCredentialSource = 'app' | 'GH_TOKEN' | 'GITHUB_TOKEN' | 'gh';
+
+export interface ForgeRepoRef {
+  host: string;
+  /** `owner/name`; may hold more segments on hosts with nested groups. */
+  path: string;
+}
+
+export type ForgeErrorCode =
+  | 'signed_out' | 'unauthorized' | 'credential_unreadable' | 'encryption_unavailable' | 'invalid_token'
+  | 'forbidden' | 'sso_required' | 'not_found' | 'rate_limited' | 'offline' | 'timeout' | 'cancelled'
+  | 'unsupported_host' | 'bad_response' | 'server_error' | 'git_error' | 'rejected';
+
+export interface ForgeFailure {
+  code: ForgeErrorCode;
+  message: string;
+  /** Epoch ms after which the host accepts requests again. */
+  retryAt?: number;
+  /** A github.com page where the person can solve the problem (SAML authorization). */
+  url?: string;
+  source?: ForgeCredentialSource;
+}
+
+export interface ForgeAccount {
+  host: string;
+  login: string;
+  source: ForgeCredentialSource;
+}
+
+export interface ForgeHostStatus {
+  host: string;
+  /** Where the credential in use comes from, or null when there is none. */
+  source: ForgeCredentialSource | null;
+  /** A token is saved in the app, readable or not. */
+  saved: boolean;
+  account: ForgeAccount | null;
+  failure: ForgeFailure | null;
+}
+
+export type ForgeChecksState = 'none' | 'pending' | 'passing' | 'failing' | 'unavailable';
+
+export interface ForgeChecksSummary {
+  state: ForgeChecksState;
+  total: number;
+  failed: number;
+  pending: number;
+}
+
+export interface ForgePullRequestRef {
+  repo: ForgeRepoRef;
+  number: number;
+  headRepo: string;
+  headBranch: string;
+}
+
+export interface ForgePullRequestSummary extends ForgePullRequestRef {
+  title: string;
+  url: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  headOid: string;
+  baseBranch: string;
+  checks: ForgeChecksSummary;
+  reviewDecision: 'approved' | 'changes_requested' | 'review_required' | null;
+  /** Null when the credential may not read review threads. */
+  unresolvedThreads: number | null;
+  /** The pull request has more threads than were read, so the count is a lower bound. */
+  unresolvedIncomplete: boolean;
+  /** Names of the checks that failed; null when the credential may not read checks. */
+  failedChecks: string[] | null;
+  /** Unresolved threads somebody else started; null when the credential may not read them. */
+  openThreads: string[] | null;
+}
+
+/** What went wrong with a linked pull request since the person last knew. */
+export interface ForgeAlert {
+  at: number;
+  checks: string[];
+  threads: number;
+  changesRequested: boolean;
+}
+
+/** `session:<id>` or `workstream:<id>`. */
+export type ForgeLinkOwner = `session:${string}` | `workstream:${string}`;
+
+export interface ForgeLinkedPullRequest {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+  /** Linked by the person or by creating it here, rather than read from the branch. */
+  explicit: boolean;
+  /** What GitHub last said; null before the first answer. */
+  pullRequest: ForgePullRequestSummary | null;
+  /** Why the last read failed. */
+  failure: ForgeFailure | null;
+  alert: ForgeAlert | null;
+}
+
+export type ForgeLinks = Record<ForgeLinkOwner, ForgeLinkedPullRequest>;
+
+/** A conversation or Workstream working in a checkout of a repository. */
+export interface ForgePlace {
+  owner: ForgeLinkOwner;
+  /** Its working folder, or the root of the Workstream's repository. */
+  cwd: string;
+  /** Null while no branch is checked out. */
+  branch: string | null;
+}
+
+export type ForgeReviewSection = 'mine' | 'requested' | 'team';
+
+export interface ForgePullRequestQuery {
+  sections: ForgeReviewSection[];
+  text: string;
+  state: 'open' | 'closed';
+  /** Continues one section after the rows already shown. */
+  cursor?: string;
+}
+
+export interface ForgePullRequestItem {
+  repo: ForgeRepoRef;
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  createdAt: string;
+  updatedAt: string;
+  checks: ForgeChecksState;
+}
+
+export interface ForgePullRequestList {
+  items: ForgePullRequestItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgePullRequestLists {
+  sections: Partial<Record<ForgeReviewSection, ForgePullRequestList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeReviewer {
+  name: string;
+  state: 'requested' | 'approved' | 'changes_requested' | 'commented' | 'dismissed';
+}
+
+export interface ForgeCheck {
+  /** `run:<check run id>`, or `status:<name>` for a service that only reports a state. */
+  id: string;
+  name: string;
+  /** The workflow it belongs to. */
+  group: string | null;
+  state: 'passed' | 'failed' | 'cancelled' | 'pending' | 'skipped';
+  url: string | null;
+}
+
+/** How the author of a comment relates to the repository; `outside` is everyone who may not write to it. */
+export type ForgeRelation = 'self' | 'owner' | 'member' | 'collaborator' | 'outside';
+
+export interface ForgeComment {
+  id: string;
+  author: string;
+  relation: ForgeRelation;
+  /** Untrusted Markdown. */
+  body: string;
+  at: string;
+  url: string;
+}
+
+export type ForgeActivity =
+  | ({ kind: 'comment' } & ForgeComment)
+  | ({ kind: 'review'; state: Exclude<ForgeReviewer['state'], 'requested'> } & ForgeComment)
+  | {
+    kind: 'thread'; id: string; at: string; path: string; line: number | null; resolved: boolean; outdated: boolean;
+    comments: ForgeComment[]; omitted: number;
+  }
+  | { kind: 'commit'; id: string; oid: string; title: string; author: string; at: string }
+  | {
+    kind: 'event'; id: string; author: string; at: string;
+    event: 'opened' | 'merged' | 'closed' | 'reopened' | 'ready' | 'drafted' | 'force_pushed';
+  };
+
+export interface ForgePullRequestDetail {
+  summary: ForgePullRequestSummary;
+  /** Untrusted Markdown. */
+  body: string;
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  conflicting: boolean;
+  labels: { name: string; color: string | null }[];
+  reviewers: ForgeReviewer[];
+  checkRuns: ForgeCheck[];
+  checkRunsOmitted: number;
+  /** Oldest first. */
+  activity: ForgeActivity[];
+  activityIncomplete: boolean;
+}
+
+/** What the person picked to have fixed, by the ids of the pull request's checks, threads, comments and reviews. */
+export interface ForgeFixRequest {
+  repo: string;
+  number: number;
+  checks: string[];
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export interface ForgeFixPrompt {
+  text: string;
+  included: number;
+  total: number;
+  /** What could not be read, such as an expired log. */
+  notes: string[];
+}
+
+export interface ForgeIssueRef {
+  /** `owner/name`. */
+  repo: string;
+  number: number;
+}
+
+/** `repos`: every issue of the repositories in the query. */
+export type ForgeIssueSection = 'assigned' | 'repos' | 'mine';
+
+export interface ForgeIssueQuery {
+  sections: ForgeIssueSection[];
+  text: string;
+  state: 'open' | 'closed';
+  repos: string[];
+  /** Continues one section after the rows already shown. */
+  cursor?: string | undefined;
+}
+
+export interface ForgeIssueItem extends ForgeIssueRef {
+  title: string;
+  url: string;
+  author: string;
+  state: 'open' | 'completed' | 'not_planned';
+  createdAt: string;
+  updatedAt: string;
+  comments: number;
+  labels: { name: string; color: string | null }[];
+}
+
+export interface ForgeIssueList {
+  items: ForgeIssueItem[];
+  total: number;
+  /** Null once every row was read. */
+  cursor: string | null;
+}
+
+export interface ForgeIssueLists {
+  sections: Partial<Record<ForgeIssueSection, ForgeIssueList>>;
+  /** GitHub left something out, usually an organization this credential is not authorized for. */
+  incomplete: boolean;
+}
+
+export interface ForgeIssueDetail extends ForgeIssueItem {
+  /** Untrusted Markdown. */
+  body: string;
+  relation: ForgeRelation;
+  defaultBranch: string | null;
+  assignees: string[];
+  /** Pull requests that close it, merged or not. */
+  pullRequests: { repo: string; number: number; title: string; state: 'open' | 'closed' | 'merged' }[];
+  /** Oldest first; `omitted` earlier ones are left out. */
+  discussion: ForgeComment[];
+  omitted: number;
+}
+
+export interface ForgeIssueRequest extends ForgeIssueRef {
+  /** Ids of the comments to include. */
+  comments: string[];
+  /** For an Orchestrator, which hands the work out and has no checkout of its own. */
+  coordinator?: boolean | undefined;
+}
+
+export type ForgeImportResult = ForgeIssueRef & (
+  | { status: 'created' | 'exists'; taskId: string; note: string | null }
+  | { status: 'failed'; message: string }
+);
+
+/** Commits of a checkout compared with the pull request on GitHub, read now. */
+export type ForgePushState =
+  | { kind: 'ready'; head: string; ahead: number; uncommitted: number }
+  | { kind: 'up-to-date'; uncommitted: number }
+  | { kind: 'behind' | 'diverged' }
+  | { kind: 'blocked'; reason: string };
+
+export interface ForgeFileChange {
+  path: string;
+  previousPath: string | null;
+  status: 'added' | 'removed' | 'renamed' | 'modified';
+  additions: number;
+  deletions: number;
+  /** Null when GitHub sends none: a binary or very large file. */
+  patch: string | null;
+}
+
+export interface ForgeFilePage {
+  files: ForgeFileChange[];
+  more: boolean;
+}
+
+export type ForgeBranchStatus =
+  | { kind: 'not-git' | 'no-branch' | 'no-remote' }
+  | { kind: 'unsupported-host'; host: string }
+  | { kind: 'no-pull-request'; repo: ForgeRepoRef; branch: string }
+  | { kind: 'pull-request'; repo: ForgeRepoRef; branch: string; localHead: string | null; pullRequest: ForgePullRequestSummary }
+  | { kind: 'failed'; failure: ForgeFailure };
+
+export type ForgeReply<T> = { ok: true; value: T } | { ok: false; failure: ForgeFailure };
+
+export interface ForgeApi {
+  hostStatus(opts: { host: string }): Promise<ForgeReply<ForgeHostStatus>>;
+  saveToken(opts: { host: string; token: string }): Promise<ForgeReply<ForgeAccount>>;
+  deleteToken(opts: { host: string }): Promise<ForgeReply<void>>;
+  branchStatus(opts: { cwd: string }): Promise<ForgeReply<ForgeBranchStatus>>;
+  pullRequests(query: ForgePullRequestQuery): Promise<ForgeReply<ForgePullRequestLists>>;
+  pullRequest(ref: { repo: string; number: number }): Promise<ForgeReply<ForgePullRequestDetail>>;
+  pullRequestFiles(ref: { repo: string; number: number; page: number }): Promise<ForgeReply<ForgeFilePage>>;
+  /** Tells the host what is on screen, which it reads more often, and returns every linked pull request. */
+  links(opts: { viewed: ForgeLinkOwner | null }): Promise<ForgeReply<ForgeLinks>>;
+  link(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<void>>;
+  unlink(opts: { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  /** A draft asking an agent to fix the picked checks and comments, read again from GitHub. */
+  fixPrompt(request: ForgeFixRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  pushState(opts: { owner: ForgeLinkOwner; repo: string; number: number }): Promise<ForgeReply<ForgePushState>>;
+  /** `head`: the commit the person saw as not pushed yet. */
+  pushFixes(opts: { owner: ForgeLinkOwner; repo: string; number: number; head: string }): Promise<ForgeReply<void>>;
+  /** Finds or creates a checkout of the pull request's branch among the repositories in `folders`. */
+  openCheckout(opts: { repo: string; number: number; folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
+  /** Which conversations and Workstreams work in a checkout of one of these repositories. */
+  places(opts: { repos: string[] }): Promise<ForgeReply<ForgePlace[]>>;
+  /** The GitHub repositories of these folders, as `owner/name`. */
+  repositories(opts: { folders: string[] }): Promise<ForgeReply<string[]>>;
+  issues(query: ForgeIssueQuery): Promise<ForgeReply<ForgeIssueLists>>;
+  issue(ref: ForgeIssueRef): Promise<ForgeReply<ForgeIssueDetail>>;
+  /** A draft asking an agent to work on the issue, read again from GitHub. */
+  issuePrompt(request: ForgeIssueRequest): Promise<ForgeReply<ForgeFixPrompt>>;
+  /** Finds or creates a worktree on a branch for the issue among the repositories in `folders`. */
+  openIssueCheckout(opts: ForgeIssueRef & { folders: string[] }): Promise<ForgeReply<{ cwd: string; created: boolean }>>;
+  /** The conversation or Orchestrator works on the issue, so its pull request can name it. */
+  takeIssue(opts: ForgeIssueRef & { owner: ForgeLinkOwner }): Promise<ForgeReply<void>>;
+  issueOwners(ref: ForgeIssueRef): Promise<ForgeReply<ForgeLinkOwner[]>>;
+  /** Files issues as tasks; one that already is a task is not filed again. */
+  importIssues(opts: { workstreamId: string; issues: ForgeIssueRef[] }): Promise<ForgeReply<ForgeImportResult[]>>;
+  onLinksChanged(cb: (links: ForgeLinks) => void): () => void;
+  onCredentialsChanged(cb: () => void): () => void;
 }

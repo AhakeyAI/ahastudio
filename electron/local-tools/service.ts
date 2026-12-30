@@ -8,14 +8,21 @@ import {
   LOCAL_TOOL_IDS, LOCAL_TOOLS, isLocalToolId, toolIdForCommand,
   type LocalToolId, type LocalToolSpec, type RuntimeToolId,
 } from './catalog.js';
-import { launchPlanFor, type LaunchPlanResult, type LaunchProblem } from './launch-plan.js';
+import { launchPlanFor, type LaunchPlanDeps, type LaunchPlanResult, type LaunchProblem } from './launch-plan.js';
 import {
-  augmentedPathFor, dirListing, findCommand, isLaunchableFile, searchDirs,
+  augmentedPathFor, dirListing, findCommand, isLaunchableFile, launchableFileStamp, searchDirs,
   type DirListing, type FoundBy, type FoundCommand, type SearchContext,
 } from './resolver.js';
 
 export type ToolSource = 'auto' | 'chosen';
 export type ToolProblem = 'not-found' | 'chosen-missing' | LaunchProblem;
+
+export interface LocalToolLaunch {
+  file: string;
+  args: string[];
+  env?: Record<string, string>;
+  pathPrepend?: string[];
+}
 
 export interface LocalToolStatus {
   id: LocalToolId;
@@ -28,7 +35,7 @@ export interface LocalToolStatus {
   chosenPath: string | null;
   foundBy: FoundBy | 'chosen' | null;
   /** How the app starts it without a shell; null when it cannot be started that way. */
-  launch: { file: string; args: string[] } | null;
+  launch: LocalToolLaunch | null;
   problem: ToolProblem | null;
   problemText: string | null;
   checkedAt: number;
@@ -52,12 +59,22 @@ export interface LocalToolsServiceOptions {
   /** Ask npm for its global prefix in the background (POSIX only; Windows reads %APPDATA%\npm). */
   probeNpmPrefix?: boolean;
   systemLocations?: boolean;
+  /** Test seam: overrides `findCommand` for directory-scan assertions. */
+  find?: typeof findCommand;
 }
 
 interface CacheEntry {
   found: FoundCommand | null;
   fingerprint: string;
   checkedAt: number;
+}
+
+interface FreshStatusEntry {
+  status: LocalToolStatus;
+  fingerprint: string;
+  chosenPath: string | null;
+  pathStamp: string;
+  verifiedAt: number;
 }
 
 interface Snapshot {
@@ -69,7 +86,23 @@ const FINGERPRINT_KEYS = ['PATH', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA', 'HOME', 
 
 /** A missing program is looked for again after this long; a found one is checked on every read. */
 const MISSING_RECHECK_MS = 30_000;
+/** Short window during which a verified healthy status is reused after one lightweight stat check. */
+const FRESH_STATUS_TTL_MS = 1_500;
 const CONFIG_VERSION = 1;
+
+function cloneLaunch(launch: LocalToolLaunch | null): LocalToolLaunch | null {
+  if (!launch) return null;
+  return {
+    file: launch.file,
+    args: [...launch.args],
+    ...(launch.env ? { env: { ...launch.env } } : {}),
+    ...(launch.pathPrepend ? { pathPrepend: [...launch.pathPrepend] } : {}),
+  };
+}
+
+function cloneStatus(status: LocalToolStatus): LocalToolStatus {
+  return { ...status, launch: cloneLaunch(status.launch) };
+}
 
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -91,7 +124,9 @@ export class LocalToolsService {
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
   private readonly systemLocations: boolean;
+  private readonly findCmd: typeof findCommand;
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly freshStatus = new Map<LocalToolId, FreshStatusEntry>();
   private chosen = new Map<LocalToolId, string>();
   private readonly listeners = new Set<(tools: LocalToolStatus[]) => void>();
   private readonly inflight = new Map<string, Promise<LocalToolStatus[]>>();
@@ -102,13 +137,14 @@ export class LocalToolsService {
   private lastEmitted: string | null = null;
   /** Shared environment for one list / refresh step, so each lookup in it sees the same PATH. */
   private snapshot: Snapshot | null = null;
-  private readonly plans = new Map<string, { key: string; result: LaunchPlanResult }>();
+  private readonly plans = new Map<string, { statKey: string; nodePath: string | null; result: LaunchPlanResult }>();
 
   constructor(options: LocalToolsServiceOptions = {}) {
     this.env = options.env ?? (() => process.env);
     this.platform = options.platform ?? process.platform;
     this.now = options.now ?? Date.now;
     this.systemLocations = options.systemLocations ?? true;
+    this.findCmd = options.find ?? findCommand;
     this.npmProbe = options.probeNpmPrefix === false || this.platform === 'win32' ? 'done' : 'idle';
   }
 
@@ -116,6 +152,8 @@ export class LocalToolsService {
   configure(options: { configFile: string | null }): void {
     this.configFile = options.configFile;
     this.chosen.clear();
+    this.freshStatus.clear();
+    this.plans.clear();
     if (!this.configFile) return;
     let raw: string;
     try {
@@ -151,7 +189,13 @@ export class LocalToolsService {
 
   private takeSnapshot(listings?: Map<string, DirListing>): Snapshot {
     const base = this.context();
-    const ctx: SearchContext = { ...base, dirs: searchDirs(base) };
+    let dirs: readonly string[] | undefined;
+    const ctx: SearchContext = {
+      ...base,
+      get dirs() {
+        return (dirs ??= searchDirs(base));
+      },
+    };
     if (listings) {
       ctx.listing = (dir) => {
         if (!listings.has(dir)) listings.set(dir, dirListing(dir, this.platform));
@@ -172,24 +216,39 @@ export class LocalToolsService {
     }
   }
 
-  /** The launch plan for a shim, reused while the shim file and node are unchanged and its target still exists. */
-  private launchPlan(path: string, nodePath: string | null, npmEntry: string | undefined): LaunchPlanResult {
-    const deps = npmEntry ? { npmEntry } : {};
-    if (!/\.(cmd|bat)$/iu.test(path)) return launchPlanFor(path, nodePath, deps);
-    let key: string | null = null;
+  /** The launch plan for a shim or npm-wrapped native CLI, reused while its file and target still exist. */
+  private launchPlan(path: string, getNodePath: () => string | null, spec: LocalToolSpec): LaunchPlanResult {
+    const isShim = /\.(cmd|bat)$/iu.test(path);
+    const deps: LaunchPlanDeps = {
+      platform: this.platform,
+      ...(spec.npmEntry ? { npmEntry: spec.npmEntry } : {}),
+      ...(spec.npmNative ? { npmNative: spec.npmNative } : {}),
+    };
+    if (!isShim && !spec.npmNative) return launchPlanFor(path, null, deps);
+    let statKey: string | null = null;
     try {
       const stat = statSync(path);
-      key = `${stat.mtimeMs}:${stat.size}:${nodePath ?? ''}`;
+      statKey = `${stat.mtimeMs}:${stat.size}`;
     } catch {
-      key = null;
+      statKey = null;
     }
-    const hit = key ? this.plans.get(path) : undefined;
-    if (hit && hit.key === key && hit.result.ok) {
+    const hit = statKey ? this.plans.get(path) : undefined;
+    if (hit && hit.statKey === statKey && hit.result.ok) {
       const plan = hit.result.plan;
-      if (existsSync(plan.kind === 'node-script' ? plan.entry : plan.file)) return hit.result;
+      const nodeOk = plan.kind === 'native' || hit.nodePath === getNodePath();
+      const targetExists = existsSync(plan.kind === 'node-script' ? plan.entry : plan.file);
+      const prependOk = !plan.pathPrepend?.length || plan.pathPrepend.every((dir) => existsSync(dir));
+      if (nodeOk && targetExists && prependOk) return hit.result;
     }
-    const result = launchPlanFor(path, nodePath, deps);
-    if (key && result.ok) this.plans.set(path, { key, result });
+    let resolvedNode: string | null = null;
+    const result = launchPlanFor(path, null, {
+      ...deps,
+      resolveNode: () => {
+        resolvedNode = getNodePath();
+        return resolvedNode;
+      },
+    });
+    if (statKey && result.ok) this.plans.set(path, { statKey, nodePath: resolvedNode, result });
     else this.plans.delete(path);
     return result;
   }
@@ -219,12 +278,61 @@ export class LocalToolsService {
         return null;
       }
     }
-    const found = findCommand(command, ctx, isLaunchableFile, aliases);
+    const found = this.findCmd(command, ctx, isLaunchableFile, aliases);
     this.cache.set(command, { found, fingerprint, checkedAt: this.now() });
     return found;
   }
 
+  /**
+   * Reuses a recently verified healthy status (within `FRESH_STATUS_TTL_MS`) after confirming the
+   * env fingerprint, chosen path, target file stat stamp, and launch target are all unchanged.
+   * Failed/missing statuses are never reused here so newly installed tools are noticed immediately.
+   */
+  private cachedFreshStatus(id: LocalToolId, fingerprint: string): LocalToolStatus | null {
+    const entry = this.freshStatus.get(id);
+    if (!entry) return null;
+    const chosenPath = this.chosen.get(id) ?? null;
+    const age = this.now() - entry.verifiedAt;
+    if (
+      entry.status.problem !== null
+      || !entry.status.path
+      || entry.fingerprint !== fingerprint
+      || entry.chosenPath !== chosenPath
+      || age < 0
+      || age >= FRESH_STATUS_TTL_MS
+    ) {
+      this.freshStatus.delete(id);
+      return null;
+    }
+    const stamp = launchableFileStamp(entry.status.path, this.platform);
+    if (stamp === null || stamp !== entry.pathStamp) {
+      this.freshStatus.delete(id);
+      return null;
+    }
+    const launch = entry.status.launch;
+    if (launch) {
+      if (launch.file !== entry.status.path && !existsSync(launch.file)) {
+        this.freshStatus.delete(id);
+        return null;
+      }
+      if (launch.args.length > 0 && isAbsolute(launch.args[0]!) && !existsSync(launch.args[0]!)) {
+        this.freshStatus.delete(id);
+        return null;
+      }
+      if (launch.pathPrepend?.some((dir) => !existsSync(dir))) {
+        this.freshStatus.delete(id);
+        return null;
+      }
+    }
+    return cloneStatus(entry.status);
+  }
+
   get(id: LocalToolId, options: { fresh?: boolean } = {}): LocalToolStatus {
+    if (!this.snapshot) {
+      const fingerprint = this.fingerprint(this.context());
+      const cached = this.cachedFreshStatus(id, fingerprint);
+      if (cached) return cached;
+    }
     return this.batch(() => this.status(id, options));
   }
 
@@ -232,13 +340,16 @@ export class LocalToolsService {
     const spec = LOCAL_TOOLS[id];
     const chosenPath = this.chosen.get(id) ?? null;
     let path: string | null = null;
+    let pathStamp: string | null = null;
     let foundBy: LocalToolStatus['foundBy'] = null;
     let problem: ToolProblem | null = null;
     let checkedAt = this.now();
     if (chosenPath) {
       // A chosen program wins and is never replaced by a same-named one found on PATH.
-      if (isLaunchableFile(chosenPath, this.platform)) {
+      const stamp = launchableFileStamp(chosenPath, this.platform);
+      if (stamp !== null) {
         path = chosenPath;
+        pathStamp = stamp;
         foundBy = 'chosen';
       } else {
         problem = 'chosen-missing';
@@ -248,6 +359,7 @@ export class LocalToolsService {
       checkedAt = this.cache.get(spec.command)?.checkedAt ?? checkedAt;
       if (found) {
         path = found.path;
+        pathStamp = launchableFileStamp(found.path, this.platform);
         foundBy = found.foundBy;
       } else {
         problem = 'not-found';
@@ -258,18 +370,39 @@ export class LocalToolsService {
       if (spec.kind === 'runtime') {
         launch = { file: path, args: [] };
       } else {
-        const result = this.launchPlan(path, this.status('node', options).path, spec.npmEntry);
-        if (result.ok) launch = { file: result.plan.file, args: result.plan.args };
-        else problem = result.problem;
+        const result = this.launchPlan(path, () => this.status('node', options).path, spec);
+        if (result.ok) {
+          launch = {
+            file: result.plan.file,
+            args: [...result.plan.args],
+            ...(result.plan.env ? { env: { ...result.plan.env } } : {}),
+            ...(result.plan.pathPrepend ? { pathPrepend: [...result.plan.pathPrepend] } : {}),
+          };
+        } else {
+          problem = result.problem;
+        }
       }
     }
     const executable = path && spec.aliases ? basename(path).replace(/\.(?:cmd|bat|exe|com)$/i, '').toLowerCase() : null;
-    return {
+    const status: LocalToolStatus = {
       id, kind: spec.kind, label: spec.label,
       command: executable && spec.aliases?.includes(executable) ? executable : spec.command,
       path, source: chosenPath ? 'chosen' : 'auto', chosenPath, foundBy, launch,
       problem, problemText: problem ? problemText(spec, problem, chosenPath, path) : null, checkedAt,
     };
+    const fingerprint = this.snapshot?.fingerprint ?? this.fingerprint(this.context());
+    if (status.problem === null && status.path !== null && pathStamp !== null) {
+      this.freshStatus.set(id, {
+        status: cloneStatus(status),
+        fingerprint,
+        chosenPath,
+        pathStamp,
+        verifiedAt: this.now(),
+      });
+    } else {
+      this.freshStatus.delete(id);
+    }
+    return status;
   }
 
   list(): LocalToolStatus[] {
@@ -284,19 +417,27 @@ export class LocalToolsService {
   }
 
   /** The file and leading arguments that start `command` without a shell; throws a person-readable reason. */
-  launchCommand(command: string): { file: string; args: string[] } {
+  launchCommand(command: string): LocalToolLaunch {
     const id = toolIdForCommand(command);
     if (id) {
       const status = this.get(id, { fresh: true });
-      if (status.launch) return { file: status.launch.file, args: [...status.launch.args] };
+      if (status.launch) return cloneLaunch(status.launch)!;
       if (status.problem === 'not-found') throw new Error(`没有找到 ${command} 命令，请先安装并登录对应 CLI`);
       throw new Error(status.problemText ?? `无法启动 ${command}`);
     }
     const found = this.find(command, true);
     if (!found) throw new Error(`没有找到 ${command} 命令，请先安装并登录对应 CLI`);
-    const result = launchPlanFor(found.path, this.nodePath());
+    const result = launchPlanFor(found.path, null, {
+      platform: this.platform,
+      resolveNode: () => this.nodePath(),
+    });
     if (!result.ok) throw new Error(result.problem === 'node-missing' ? `${command} 需要 Node.js 才能启动，但没有找到 Node.js` : `无法解析 ${command} 的启动脚本`);
-    return { file: result.plan.file, args: [...result.plan.args] };
+    return {
+      file: result.plan.file,
+      args: [...result.plan.args],
+      ...(result.plan.env ? { env: { ...result.plan.env } } : {}),
+      ...(result.plan.pathPrepend ? { pathPrepend: [...result.plan.pathPrepend] } : {}),
+    };
   }
 
   /** Required launches must never let the OS substitute another copy for a missing selection. */
@@ -331,6 +472,8 @@ export class LocalToolsService {
     const running = this.inflight.get(key);
     if (running) return running;
     const job = (async () => {
+      this.freshStatus.clear();
+      this.plans.clear();
       const listings = new Map<string, DirListing>();
       for (const id of targets) {
         // Each lookup is synchronous and written at once, so whatever it stores is the newest answer;
@@ -339,9 +482,10 @@ export class LocalToolsService {
         const command = LOCAL_TOOLS[id].command;
         this.batch(() => {
           const { ctx, fingerprint } = this.snapshot!;
-          this.cache.set(command, { found: findCommand(command, ctx, isLaunchableFile, LOCAL_TOOLS[id].aliases), fingerprint, checkedAt: this.now() });
+          this.cache.set(command, { found: this.findCmd(command, ctx, isLaunchableFile, LOCAL_TOOLS[id].aliases), fingerprint, checkedAt: this.now() });
         }, listings);
       }
+      this.freshStatus.clear();
       this.emitIfChanged();
       return this.list();
     })().finally(() => this.inflight.delete(key));
@@ -371,6 +515,8 @@ export class LocalToolsService {
       await this.persist(next);
       this.chosen = next;
       if (path === null) this.cache.delete(LOCAL_TOOLS[id].command);
+      this.freshStatus.clear();
+      this.plans.clear();
       this.emitIfChanged();
       return this.get(id);
     });

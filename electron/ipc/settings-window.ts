@@ -25,7 +25,7 @@ export const settingsWindowSenderId = () => getSettingsWindow()?.webContents.id 
 export const SETTINGS_SECTION_IDS = [
   'appearance', 'terminal', 'voice-input',
   'cli-agents', 'agent-defaults', 'collaboration', 'memory', 'environment', 'hooks',
-  'updates', 'about',
+  'forge', 'updates', 'about',
 ] as const;
 export type SettingsSection = typeof SETTINGS_SECTION_IDS[number];
 

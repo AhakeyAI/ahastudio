@@ -16,6 +16,7 @@ import {
 } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
 import { EMPTY_NAV_HISTORY, navStep, navTarget, navVisit } from '../lib/nav-history';
+import { useForgeLinkSync } from '../hooks/useForgeLinks';
 import { useStageWindows } from '../hooks/useStageWindows';
 import { useShallowStableRecords, useStableCallback } from '../hooks/useStableValue';
 import { toast } from '../lib/toast';
@@ -98,6 +99,7 @@ import { formatShortcut } from './ui';
 import { canLaunchAgent, isCliEnabled, launcherAgents, launcherCatalog, launcherPrefs, resolveDefaultAgent, resolveSessionSurface, type LauncherAgent } from '../lib/launcher-catalog';
 import { composerDrafts } from '../lib/composer-drafts';
 import { ConversationFolders, TerminalStart } from './launcher/EmptySessionAgentSwitcher';
+import { reviewMemory } from '../lib/code-review-memory';
 import { composerFocusRequests, launchReadyTerminal, launchDesktopSession, launchTerminalAgent } from '../lib/launch-actions';
 import {
   projectBindAction,
@@ -114,7 +116,7 @@ import { toggleWindowMaximize, windowChromeKind } from './shell/WindowControls';
 import { abandonedEmptyTabs, isUnsentTab, reusableEmptyTab, uniqueFolders, type NewWorkstreamRequest } from '../lib/new-conversation-model';
 import { internalOrchestratorCwds, isInternalFolder, rememberProjectDirectory } from '../lib/project-directories';
 import { overlayShortcutAction, resolveWorkspaceShortcut, shortcutFocusContext, type WorkspaceShortcut } from '../lib/workspace-shortcuts';
-import type { AgentDriverId, SettingsSection, Workstream } from '../types';
+import type { AgentDriverId, ForgeLinkOwner, SettingsSection, Workstream } from '../types';
 import { timelineSnapshotStore } from '../lib/timeline-snapshot-store';
 import { TipButton } from './workspace/TipButton';
 import { WorkspaceRightPanelHost } from './workspace/WorkspaceRightPanelHost';
@@ -141,14 +143,18 @@ import { StageBackBar, WorkstreamStageStrip, type StageStripStatus, type StageSt
 import type { SidebarWindowActions } from './workspace/WorkspaceSidebar';
 import { WorkstreamLifecycleDialogs, type WorkstreamLeftEvent } from './workstream/WorkstreamLifecycleDialogs';
 import { RecoverableErrorBoundary } from './RecoverableErrorBoundary';
-import { ActivityReturnPill, ActivityToolbarButton } from './activity/ActivityEntry';
+import { ACTIVITY_SHORTCUT, ActivityToolbarButton, ReturnPill } from './activity/ActivityEntry';
+import { CODE_REVIEW_SHORTCUT, CodeReviewToolbarButton } from './forge/CodeReviewEntry';
 import { useActivityAttention } from '../hooks/useActivityAttention';
 import { useActivityFeed } from '../hooks/useActivityFeed';
-import type { ActivityItem, ActivityTerminalInput } from '../lib/activity-center-model';
+import type { ActivityTarget, ActivityTerminalInput } from '../lib/activity-center-model';
 import './local-terminal-workspace.css';
 
 const LazyActivityCenter = lazy(() =>
   import('./activity/ActivityCenter').then((m) => ({ default: m.ActivityCenter })),
+);
+const LazyCodeReviewCenter = lazy(() =>
+  import('./forge/CodeReviewCenter').then((m) => ({ default: m.CodeReviewCenter })),
 );
 const LazyNewWorkstreamModal = lazy(() =>
   import('./launcher/NewWorkstreamModal').then((m) => ({ default: m.NewWorkstreamModal })),
@@ -384,6 +390,7 @@ export function LocalTerminalWorkspace({
   const stageEntry = contextTabs(stageTabs, stageContext?.key);
   const stageFocus = resolveStageFocus(stageEntry, active?.id ?? null);
   const stageWorkstreamId = stageContext?.kind === 'workstream' ? stageContext.workstreamId : null;
+  useForgeLinkSync(stageWorkstreamId ? `workstream:${stageWorkstreamId}` : active?.type === 'agent-session' && active.workerId ? `session:${active.workerId}` : null);
   const rightPanelMode: RightPanelMode = stageWorkstreamId ? 'workstream' : 'project';
   const nestedSwarmIds = useMemo(
     () => new Set(workstreamSnapshot?.workstreams.flatMap((ws) => ws.swarmSessionIds) ?? []),
@@ -463,7 +470,9 @@ export function LocalTerminalWorkspace({
 
   const windowAgentStatus = (win: { id: string }) =>
     pickAttentionStatus(stage.getWindowLeafIds(win.id).map((leafId) => agents.get(ptyIdForLeaf(leafId))));
-  const [activityOpen, setActivityOpen] = useState(false);
+  /** The page covering the stage, opened from the sidebar; at most one. */
+  const [center, setCenter] = useState<'activity' | 'review' | null>(null);
+  const activityOpen = center === 'activity';
   const activityTerminals: ActivityTerminalInput[] = windows.filter((win) => isPtyStageWindow(win)).flatMap((win) =>
     stage.getWindowLeafIds(win.id).flatMap((leafId) => {
       const ptyId = ptyIdForLeaf(leafId);
@@ -475,8 +484,8 @@ export function LocalTerminalWorkspace({
   );
   const activityFeed = useActivityFeed({ expanded: activityOpen, terminals: activityTerminals, projects: projectFolders });
   const [activityFocus, setActivityFocus] = useState<{ id: string; nonce: number } | null>(null);
-  /** Shown after jumping from the center to a row, until the person goes back or dismisses it. */
-  const [activityReturn, setActivityReturn] = useState(false);
+  /** The page the person jumped to a conversation from, until they go back or dismiss it. */
+  const [returnTo, setReturnTo] = useState<typeof center>(null);
   const activePtyId = activeLeafId ? ptyIdForLeaf(activeLeafId) : undefined;
   const activeAgent = activePtyId ? agents.get(activePtyId) : null;
   const ptyTargets: PtyPromptTarget[] = folderWindows.filter((win) => isPtyStageWindow(win)).flatMap((win) => {
@@ -607,7 +616,7 @@ export function LocalTerminalWorkspace({
     focus: (ptyId) => {
       const hit = findLeafByPtyId(ptyId);
       if (!hit) return;
-      setActivityOpen(false);
+      setCenter(null);
       const folder = windowFolder(hit.win);
       if (folder) selectFolder(folder);
       stage.setActiveWindow(hit.win.id);
@@ -780,22 +789,20 @@ export function LocalTerminalWorkspace({
 
   const overlayOpen = Boolean(overlay);
   const quickStartOpen = Boolean(quickStart?.open);
-  // Settings, the quick start and the activity center cover the stage; keys and tool buttons must not reach the tab underneath.
-  const stageCovered = overlayOpen || activityOpen || quickStartOpen;
+  // Settings, the quick start, the activity center and code review cover the stage; keys and tool buttons must not reach the tab underneath.
+  const stageCovered = overlayOpen || center !== null || quickStartOpen;
   useEffect(() => {
-    if (activityOpen) setActivityReturn(false);
-  }, [activityOpen]);
-  const showActivityReturn = activityReturn && !activityOpen && !overlayOpen;
-  const toggleActivity = () => {
-    if (overlayOpen) {
-      onCloseOverlay?.();
-      setActivityOpen(true);
-    } else {
-      setActivityOpen((open) => !open);
-    }
+    if (center) setReturnTo((page) => (page === center ? null : page));
+  }, [center]);
+  const showReturn = returnTo !== null && center === null && !overlayOpen;
+  const toggleCenter = (page: 'activity' | 'review') => {
+    if (overlayOpen) onCloseOverlay?.();
+    setCenter((open) => (open === page && !overlayOpen ? null : page));
   };
+  const toggleActivity = () => toggleCenter('activity');
+  const toggleCodeReview = () => toggleCenter('review');
   const dismissOverlay = (keepQuickStart = false) => {
-    setActivityOpen(false);
+    setCenter(null);
     if (overlayOpen) onCloseOverlay?.();
     if (quickStartOpen && !keepQuickStart) quickStart?.onClose('dismiss');
   };
@@ -924,7 +931,7 @@ export function LocalTerminalWorkspace({
   };
 
   const openTerminalAt = (path: string) => {
-    setActivityOpen(false);
+    setCenter(null);
     selectFolder(path);
     stage.createWindow('terminal', {
       localCliId: 'shell',
@@ -969,9 +976,12 @@ export function LocalTerminalWorkspace({
     const draft = composerDrafts.get(sessionId);
     return Boolean(draft.text.trim() || draft.attachments.length);
   };
-  const openConversation = async (provider: AgentDriverId, cwd: string) => {
+  const openConversation = async (provider: AgentDriverId, cwd: string): Promise<string | null> => {
     const res = await launchDesktopSession({ provider, cwd });
-    if (!res.ok) return void toast.error(res.error);
+    if (!res.ok) {
+      toast.error(res.error);
+      return null;
+    }
     const { windows: open, activeWindowId } = stageWindowStore.getSnapshot();
     const shown = [activeWindowId, splitStateRef.current.secondaryId];
     for (const win of abandonedEmptyTabs(open, agentSessionClient.getOverview(), { shown, hasDraft })) {
@@ -979,6 +989,18 @@ export function LocalTerminalWorkspace({
       timelineSnapshotStore.forget(win.workerId!);
       void stageWindowStore.closeWindow(win.id);
     }
+    return res.sessionId ?? null;
+  };
+  /** The person's default agent; says so when there is none. `desktopOnly`: a terminal cannot take a draft. */
+  const defaultAgent = async (desktopOnly = false): Promise<LauncherAgent | null> => {
+    const ready = await launcherCatalog.ready();
+    const agents = launcherAgents(ready, 'session').filter((agent) =>
+      canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs) && (!desktopOnly || (agent.desktop && agent.driverId)));
+    const agent = agents.find((item) => item.id === resolveDefaultAgent(prefs.defaultSessionCli, agents, 'session'));
+    if (agent) return agent;
+    toast.error('没有找到可用的 Agent，请先安装并登录 Codex、Claude Code 等 CLI。');
+    quickStart?.onOpen();
+    return null;
   };
   /** 「新建对话」: opens the default agent in this folder right away, or returns to a conversation still empty there. */
   const startConversation = async (cwd: string | undefined) => {
@@ -987,14 +1009,8 @@ export function LocalTerminalWorkspace({
     try {
       dismissOverlay();
       setQuickJumpOpen(false);
-      const ready = await launcherCatalog.ready();
-      const agents = launcherAgents(ready, 'session').filter((agent) => canLaunchAgent(agent, 'session') && isCliEnabled(agent.id, prefs));
-      const agent = agents.find((item) => item.id === resolveDefaultAgent(prefs.defaultSessionCli, agents, 'session'));
-      if (!agent) {
-        toast.error('没有找到可用的 Agent，请先安装并登录 Codex、Claude Code 等 CLI。');
-        quickStart?.onOpen();
-        return;
-      }
+      const agent = await defaultAgent();
+      if (!agent) return;
       // An Orchestrator's internal folder is no project: fall back to the first known one, or ask.
       const path = (cwd && !isInternalFolder(cwd, internalCwds, directories) ? cwd : projectFolders[0]) ?? await pickCwd(defaultCwd);
       if (!path) return;
@@ -1020,7 +1036,7 @@ export function LocalTerminalWorkspace({
   };
 
   const quickChat = (agent: LauncherAgent, path: string) => {
-    setActivityOpen(false);
+    setCenter(null);
     selectFolder(path, true);
     const surface = resolveSessionSurface(agent, prefs);
     if (surface === 'desktop' && agent.driverId) {
@@ -1164,7 +1180,7 @@ export function LocalTerminalWorkspace({
   /** Shows a tab as the stage's primary (active) tab, switching to its folder. */
   const showStageWindow = (id: string) => {
     onCloseOverlay?.();
-    setActivityOpen(false);
+    setCenter(null);
     const win = windows.find((item) => item.id === id);
     const path = win ? windowFolder(win) : undefined;
     if (path) selectFolder(path);
@@ -1177,7 +1193,7 @@ export function LocalTerminalWorkspace({
     if (result.state !== splitState) setSplitState(result.state);
     if (result.primaryId === stagePrimaryId && id !== stagePrimaryId) {
       onCloseOverlay?.();
-      setActivityOpen(false);
+      setCenter(null);
       return;
     }
     showStageWindow(id);
@@ -1188,12 +1204,16 @@ export function LocalTerminalWorkspace({
     if (result.primaryId && result.primaryId !== stagePrimaryId) showStageWindow(result.primaryId);
   };
 
-  /** Jumps from an activity row to where the work lives: its conversation, pane, or sub-agent tab. */
-  const openActivityItem = (item: ActivityItem) => {
-    const target = item.target;
+  /** Jumps from a page to where the work lives: its conversation, pane, or sub-agent tab. */
+  const openActivityTarget = (target: ActivityTarget, from: 'activity' | 'review') => {
     if (target.kind === 'pane' && !findLeafByPtyId(target.ptyId)) return handleNotify('这个终端已经关闭');
-    setActivityOpen(false);
-    setActivityReturn(true);
+    if (target.kind === 'pull-request') {
+      Object.assign(reviewMemory, { kind: 'pulls', selected: { repo: target.repo, number: target.number } });
+      setCenter('review');
+      return;
+    }
+    setCenter(null);
+    setReturnTo(from);
     if (target.kind === 'pane') {
       agentEventsRef.current?.focus(target.ptyId);
       return;
@@ -1241,13 +1261,38 @@ export function LocalTerminalWorkspace({
     toast.info(message);
   }, []);
 
+  /** From the code review page to the conversation or Workstream a pull request belongs to. */
+  const openLinkOwner = (owner: ForgeLinkOwner) => {
+    const id = owner.slice(owner.indexOf(':') + 1);
+    if (owner.startsWith('workstream:')) return openActivityTarget({ kind: 'orchestrator', workstreamId: id }, 'review');
+    const session = agentSessions.find((item) => item.id === id);
+    if (!session) return handleNotify('这个对话已经不存在');
+    openActivityTarget({
+      kind: 'session', sessionId: id, cwd: session.cwd, provider: session.provider, title: session.title,
+      workstreamId: session.workstreamId ?? null, orchestrator: session.sessionRole === 'orchestrator',
+    }, 'review');
+  };
+
+  /** A conversation for the code review page, in a checkout that may be new to the app. */
+  const converseFromReview = async (cwd: string): Promise<string | null> => {
+    const agent = await defaultAgent(true);
+    if (!agent?.driverId) return null;
+    selectFolder(cwd, true);
+    const id = await openConversation(agent.driverId, cwd);
+    if (id) {
+      setCenter(null);
+      setReturnTo('review');
+    }
+    return id;
+  };
+
   useActivityAttention({
     visible: activityFeed.visible,
     badge: activityFeed.badge,
     onOpenItem: (id) => {
       dismissOverlay();
       setActivityFocus({ id, nonce: Date.now() });
-      setActivityOpen(true);
+      setCenter('activity');
     },
   });
 
@@ -1392,7 +1437,7 @@ export function LocalTerminalWorkspace({
     },
     restore: (id) => {
       const win = stage.windows.find((item) => item.id === id);
-      setActivityOpen(false);
+      setCenter(null);
       stageWindowStore.setWindowArchived(id, false);
       if (win?.cwd) selectFolder(win.cwd);
       stage.setActiveWindow(id);
@@ -1470,6 +1515,9 @@ export function LocalTerminalWorkspace({
         return;
       case 'toggle-activity':
         toggleActivity();
+        return;
+      case 'toggle-code-review':
+        toggleCodeReview();
         return;
       case 'toggle-right-panel':
         toggleChangesPanel();
@@ -1838,7 +1886,7 @@ export function LocalTerminalWorkspace({
           projectMenuModel={projectMenuModel}
           onToggleProject={toggleProject}
           onSelectFolder={(path) => {
-            setActivityOpen(false);
+            setCenter(null);
             selectFolder(path, true);
           }}
           onSelectTab={selectTab}
@@ -1858,6 +1906,7 @@ export function LocalTerminalWorkspace({
           windowActions={sidebarWindowActions}
           footer={sidebarFooter}
           activity={{ open: activityOpen, badge: activityFeed.badge, onToggle: toggleActivity }}
+          codeReview={{ open: center === 'review', onToggle: toggleCodeReview }}
           onOpenQuickJump={() => { dismissOverlay(); setQuickJumpOpen(true); }}
           onNewConversation={() => void startConversation(selectedCwd)}
           folderOf={windowFolder}
@@ -1907,12 +1956,13 @@ export function LocalTerminalWorkspace({
             toggleRightPanel();
           }
         }}
-        toolbarExtra={sidebar && !showActivityReturn ? undefined : (
+        toolbarExtra={sidebar && !showReturn ? undefined : (
           <>
-            {showActivityReturn && (
-              <ActivityReturnPill count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setActivityReturn(false)} />
-            )}
+            {showReturn && (returnTo === 'activity'
+              ? <ReturnPill page="活动中心" shortcut={ACTIVITY_SHORTCUT} count={activityFeed.badge.count} onReturn={toggleActivity} onDismiss={() => setReturnTo(null)} />
+              : <ReturnPill page="代码审查" shortcut={CODE_REVIEW_SHORTCUT} onReturn={toggleCodeReview} onDismiss={() => setReturnTo(null)} />)}
             {!sidebar && <ActivityToolbarButton open={activityOpen} badge={activityFeed.badge} onToggle={toggleActivity} />}
+            {!sidebar && <CodeReviewToolbarButton open={center === 'review'} onToggle={toggleCodeReview} />}
             {!sidebar && toolbarExtra}
           </>
         )}
@@ -1981,8 +2031,8 @@ export function LocalTerminalWorkspace({
           <Suspense fallback={null}>
             <LazyActivityCenter
               feed={activityFeed}
-              onClose={() => setActivityOpen(false)}
-              onOpen={openActivityItem}
+              onClose={() => setCenter(null)}
+              onOpen={(item) => openActivityTarget(item.target, 'activity')}
               onNotify={handleNotify}
               focusRequest={activityFocus}
             />
@@ -1991,6 +2041,15 @@ export function LocalTerminalWorkspace({
         </div>
       )}
 
+      {center === 'review' && (
+        <div className="workspace-code-review">
+          <RecoverableErrorBoundary boundaryId="code-review" title="代码审查出现了问题" className="is-fill">
+            <Suspense fallback={null}>
+              <LazyCodeReviewCenter onClose={() => setCenter(null)} onOpenSettings={() => onOpenSettings?.('forge')} actions={{ open: openLinkOwner, converse: converseFromReview, folders: projectFolders }} />
+            </Suspense>
+          </RecoverableErrorBoundary>
+        </div>
+      )}
 
       <RecoverableErrorBoundary boundaryId="workspace-main-stage" resetKey={active?.id ?? null} title="主工作区出现了问题" className="is-workspace-stage">
       <ConversationFolders.Provider value={{ folders: projectFolders, pick: pickCwd, select: (path) => selectFolder(path, true) }}>
@@ -2115,6 +2174,7 @@ export function LocalTerminalWorkspace({
             {...(selectedCwd ? { historyCwd: selectedCwd } : {})}
             onToggleSidebar={toggleSidebar}
             onToggleActivity={toggleActivity}
+            onToggleCodeReview={toggleCodeReview}
             {...(onOpenSettings ? { onOpenSettings } : {})}
             onNotify={handleNotify}
             {...(quickStart ? { onQuickStart: () => { dismissOverlay(); quickStart.onOpen(); } } : {})}

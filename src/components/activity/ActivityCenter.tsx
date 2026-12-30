@@ -9,6 +9,7 @@ import {
   CircleHelp,
   GitCommitHorizontal,
   GitMerge,
+  GitPullRequest,
   Inbox,
   KeyRound,
   MessageCircleQuestion,
@@ -161,6 +162,8 @@ function RowIcon({ item }: { item: ActivityItem }) {
         : item.detail.issue === 'auth_failed' ? <KeyRound size={size} /> : <GitMerge size={size} />;
     case 'git-approval':
       return <GitCommitHorizontal size={size} />;
+    case 'pull-request':
+      return <GitPullRequest size={size} />;
   }
 }
 
@@ -172,6 +175,7 @@ function openLabel(item: ActivityItem): string {
     case 'ask-user': return '前往拍板';
     case 'terminal': return '前往终端';
     case 'outcome-unknown': return '查看 Agent';
+    case 'pull-request': return '查看并派修';
     case 'git-delivery':
     case 'git-approval': return '打开 Worktrees';
     default:
@@ -730,7 +734,7 @@ export function ActivityCenter({ feed, onClose, onOpen, onNotify, focusRequest }
 function Facts({ item, now }: { item: ActivityItem; now: number }) {
   const rows: Array<[string, ReactNode]> = [['项目', item.projectLabel]];
   if (item.workstreamTitle && item.workstreamTitle !== item.projectLabel) rows.push(['Workstream', item.workstreamTitle]);
-  rows.push(['Agent', item.agentLabel]);
+  rows.push([item.detail.kind === 'pull-request' ? '来源' : 'Agent', item.agentLabel]);
   if (item.branch) rows.push(['分支', <code key="b">{item.branch}</code>]);
   if (item.cwd) rows.push(['目录', <span key="c" className="activity-fact-path" title={item.cwd}>{item.cwd}</span>]);
   rows.push([item.group === 'running' ? '开始时间' : item.group === 'done' ? '完成时间' : '发起时间', formatClock(item.at, now)]);
@@ -754,6 +758,7 @@ function eventsFor(item: ActivityItem, feed: ActivityFeed, now: number): Activit
     const agent = feed.workstreamAgent(target.workstreamId, target.agentId);
     return agent ? workstreamAgentEvents(agent, now) : [];
   }
+  if (item.detail.kind === 'pull-request') return [{ at: item.at, text: item.statusLabel, tone: 'wait' }];
   return item.detail.kind === 'ask-user' ? [{ at: item.at, text: '提出问题，等待你拍板', tone: 'wait' }] : [];
 }
 
@@ -1118,6 +1123,19 @@ function ActivityDetailPane({ item, feed, now, locked, settling, stalled, armed,
         </>
       );
       break;
+    case 'pull-request': {
+      const { alert } = detail;
+      description = `${detail.repo}#${detail.number} 有新情况。可以在代码审查里把它交给 Agent 修复。`;
+      body = (
+        <ul className="activity-git-files">
+          {alert.checks.slice(0, 12).map((name) => <li key={name}>检查失败：{name}</li>)}
+          {alert.checks.length > 12 && <li>…还有 {alert.checks.length - 12} 项失败</li>}
+          {alert.changesRequested && <li>评审者要求修改</li>}
+          {alert.threads > 0 && <li>{alert.threads} 条新的未解决评审意见</li>}
+        </ul>
+      );
+      break;
+    }
     case 'outcome-unknown':
       description = '这个 Agent 的上一轮被强制中断，结果未知。请检查它的工作树后确认。';
       break;

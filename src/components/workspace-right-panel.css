@@ -212,6 +212,21 @@
 .wrp-git-tools select, .wrp-git-agent select, .wrp-git-remotes select { min-width: 0; flex: 1; height: 26px; font-size: var(--fs-label); color: var(--wrp-ink-soft); background: var(--wrp-input-bg); border: 1px solid var(--wrp-border); border-radius: var(--radius-xs); }
 .wrp-changes .wrp-inline-error { max-height: 96px; overflow: auto; flex-shrink: 0; margin: 4px 8px; padding: 5px 8px; }
 .wrp-branch-bar { display: flex; align-items: center; gap: 8px; padding: 8px 8px 4px; min-width: 0; }
+.wrp-pr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 4px; padding: 0 8px 6px 16px; font-size: var(--fs-label); color: var(--wrp-ink); }
+.wrp-pr.is-muted { display: flex; gap: 6px; margin: 0; color: var(--wrp-muted); }
+.wrp-pr svg { flex: none; }
+.wrp-pr-main { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.wrp-pr-main:hover .wrp-pr-text { text-decoration: underline; text-underline-offset: 3px; }
+.wrp-pr-number { color: var(--wrp-muted); font-variant-numeric: tabular-nums; }
+.wrp-pr-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wrp-pr.is-muted .wrp-pr-text { flex: 1; }
+.wrp-pr-facts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 10px; padding-left: 19px; color: var(--wrp-muted); }
+.wrp-pr-facts [data-tone='success'] { color: var(--wrp-ok-ink); }
+.wrp-pr-facts [data-tone='warning'] { color: var(--wrp-warn-ink); }
+.wrp-pr-facts [data-tone='danger'] { color: var(--wrp-err-ink); }
+.wrp-pr-facts [data-tone='accent'] { color: var(--wrp-accent); }
+.wrp-pr-link { margin-left: auto; }
+.wrp-pr-link:disabled { opacity: 0.5; cursor: default; }
 .wrp-branch { position: relative; min-width: 0; flex: 1; }
 .wrp-branch-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--wrp-ink); cursor: pointer; font-weight: 600; }
 .wrp-branch-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

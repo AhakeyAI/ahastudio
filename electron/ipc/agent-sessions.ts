@@ -173,7 +173,9 @@ export function registerAgentSessionsIpc(
     /** Durable history of every timeline, for older pages and full output; without it only conversations page. */
     history?: TimelineHistoryReader;
     /** Native drivers the person can start sessions with. */
-    drivers?: Pick<DriverRegistry, 'list'>;
+    drivers?: Pick<DriverRegistry, 'list'> & Partial<Pick<DriverRegistry, 'has'>>;
+    /** Single-driver availability check so `create` never scans all 6 CLIs. */
+    isDriverInstalled?: (provider: AgentDriverId) => boolean;
     /** Opens the terminal pane that continues a handed-off conversation, and tells whether it still runs. */
     terminal?: {
       open: (input: { cliId: string; args: string[]; cwd: string; notice?: string | null }) => Promise<{ ptyId: string; cwd?: string }>;
@@ -415,15 +417,21 @@ export function registerAgentSessionsIpc(
     if (!result.ok) throw new Error(result.error);
     return {};
   }, true);
+  const driverInstalled = (provider: AgentDriverId): boolean => {
+    if (options.isDriverInstalled) return options.isDriverInstalled(provider);
+    if (!options.drivers) return true;
+    if (options.drivers.has && !options.drivers.has(provider)) return false;
+    return options.drivers.list().some((driver) => driver.id === provider && driver.installed);
+  };
   secure('create', createSchema, async (input) => {
     const cwd = input.cwd ?? ctx.getCurrentCwd();
     if (!cwd || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
       throw new Error('请选择一个项目文件夹后再新建会话');
     }
-    if (input.provider && options.drivers && !options.drivers.list().some((driver) => driver.id === input.provider && driver.installed)) {
+    if (input.provider && !driverInstalled(input.provider)) {
       throw new Error('这台电脑没有安装对应的 CLI');
     }
-    const session = await manager.createReady({
+    const session = await manager.createOptimistic({
       cwd, policy: input.policy ?? 'workspace-write', model: input.model, effort: input.effort, network: input.network,
       ...(input.permission ? { permission: input.permission } : {}),
       ...(input.provider ? { provider: input.provider } : {}),

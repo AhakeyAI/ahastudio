@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getWorkstreamTransport } from '../lib/workstream-transport';
-import type { WorkstreamDelivery, WorkstreamDeliveryReview } from '../types';
+import type { WorkstreamDelivery, WorkstreamDeliveryReview, WorkstreamMergedPullRequest } from '../types';
 
-export interface DeliveryReviewState { review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; loading: boolean; error: string | null }
+export interface DeliveryReviewState { review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: WorkstreamMergedPullRequest; loading: boolean; error: string | null }
 
 /** The integration result waiting to go into the target branch, kept fresh over the Workstream's changes. */
 export function useDeliveryReview(workstreamId: string) {
@@ -12,7 +12,7 @@ export function useDeliveryReview(workstreamId: string) {
     const seq = ++request.current;
     const res = await getWorkstreamTransport().deliveryReview({ workstreamId });
     if (seq !== request.current) return;
-    setState((current) => (res.ok ? { review: res.review, deliveries: res.deliveries, loading: false, error: null } : { ...current, loading: false, error: res.error }));
+    setState((current) => (res.ok ? { review: res.review, deliveries: res.deliveries, mergedPullRequest: res.mergedPullRequest, loading: false, error: null } : { ...current, loading: false, error: res.error }));
   }, [workstreamId]);
   useEffect(() => {
     void refresh();

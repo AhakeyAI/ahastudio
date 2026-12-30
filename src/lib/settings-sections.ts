@@ -26,6 +26,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionInfo[] = [
   { id: 'memory', group: 'agents', label: '记忆与组件', keywords: ['memory', 'widget', '自动记忆', '交互组件'] },
   { id: 'environment', group: 'agents', label: '运行环境', keywords: ['node', 'git', 'environment', '依赖'] },
   { id: 'hooks', group: 'agents', label: '状态上报', keywords: ['hooks', '状态'] },
+  { id: 'forge', group: 'app', label: '代码托管', keywords: ['github', 'pr', 'pull request', 'forge', 'git'] },
   { id: 'updates', group: 'app', label: '应用更新', keywords: ['update', '版本', '升级'] },
   { id: 'about', group: 'app', label: '关于与诊断', keywords: ['about', '版本', '日志', '诊断'] },
 ];
@@ -60,6 +61,8 @@ const ROWS: readonly SettingsSearchEntry[] = [
   { settingId: 'html-widgets', section: 'memory', title: '交互组件', keywords: ['图表', '表单', 'widget', 'html'] },
   { settingId: 'environment-list', section: 'environment', title: '运行环境检测', keywords: ['node.js', 'git', 'shell', 'mcp'] },
   { settingId: 'hooks-list', section: 'hooks', title: '各 CLI 的状态上报', keywords: ['hook', '运行中', '等待确认'] },
+  { settingId: 'forge-account', section: 'forge', title: 'GitHub 登录', keywords: ['gh', '账号', '连接'] },
+  { settingId: 'forge-token', section: 'forge', title: 'GitHub Token', keywords: ['pat', '密钥', '访问令牌'] },
   { settingId: 'check-update', section: 'updates', title: '检查更新', keywords: ['新版本', '下载'] },
   { settingId: 'update-channel', section: 'updates', title: '更新渠道', keywords: ['稳定版', '测试版', 'beta'] },
   { settingId: 'auto-check', section: 'updates', title: '自动检查更新', keywords: ['后台'] },

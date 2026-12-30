@@ -50,6 +50,7 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   assert.equal(await page.getByRole('dialog').count(), 0);
   await waitFor('composer focused', () => composer.evaluate((node) => node.contains(document.activeElement)));
   const rows = sidebar.locator('.terminal-directory-session.is-two-line');
+  await waitFor('first conversation thread started', () => threads().length > 0);
   await page.waitForTimeout(1_000);
   assert.equal(await rows.count(), 0, 'nothing is listed before the first message');
   await shot('02-new-chat');
@@ -72,11 +73,12 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   const changed = page.getByRole('button', { name: /选择工作文件夹.*another-folder/ });
   await changed.waitFor();
   assert.equal(await composer.inputValue(), '整理登录流程');
-  assert.equal(threads().at(-1).params.cwd, other);
+  await waitFor('switched folder thread started', () => threads().at(-1)?.params?.cwd === other);
   await changed.click();
   await page.getByRole('menuitem', { name: /demo-app/ }).click();
   await page.getByRole('button', { name: /选择工作文件夹.*demo-app/ }).waitFor();
   assert.equal(await composer.inputValue(), '整理登录流程');
+  await waitFor('switched back folder thread started', () => threads().at(-1)?.params?.cwd === repo);
   await composer.click();
   await page.keyboard.press('Enter');
   await page.getByText(/模拟输出 1/).first().waitFor({ timeout: 30_000 });
@@ -170,15 +172,18 @@ spec('07-start-work', 'one click starts a conversation; a template starts a Work
   assert.match(JSON.stringify(started), /不对线上系统或第三方服务发起攻击/);
   await sidebar.getByRole('region', { name: 'Workstreams' }).getByText('上传接口安全检查').waitFor();
   await waitFor('composer focused', () => composer.evaluate((node) => node.contains(document.activeElement)));
-  const saved = await page.evaluate(async () => {
-    const { snapshot } = await window.vibeMeet.workstream.snapshot({});
-    const id = snapshot.activeWorkstreamId;
-    const { autonomy, gitDeliveryConfig, gitDeliveryGoal } = snapshot.workstreams.find((one) => one.id === id);
-    return {
-      ceiling: autonomy.memberCeiling.permission.permissionMode, network: autonomy.memberCeiling.network,
-      git: [gitDeliveryGoal, gitDeliveryConfig.allowedRemotes, gitDeliveryConfig.pushApproval],
-      models: (await window.vibeMeet.workstream.agentModels({ workstreamId: id })).agentModels.override,
-    };
+  const saved = await waitFor('Orchestrator autonomy ceiling synced', async () => {
+    const state = await page.evaluate(async () => {
+      const { snapshot } = await window.vibeMeet.workstream.snapshot({});
+      const id = snapshot.activeWorkstreamId;
+      const { autonomy, gitDeliveryConfig, gitDeliveryGoal } = snapshot.workstreams.find((one) => one.id === id);
+      return {
+        ceiling: autonomy.memberCeiling.permission.permissionMode, network: autonomy.memberCeiling.network,
+        git: [gitDeliveryGoal, gitDeliveryConfig.allowedRemotes, gitDeliveryConfig.pushApproval],
+        models: (await window.vibeMeet.workstream.agentModels({ workstreamId: id })).agentModels.override,
+      };
+    });
+    return state.ceiling === 'auto' ? state : null;
   });
   assert.equal(saved.ceiling, 'auto');
   assert.equal(saved.network, true);

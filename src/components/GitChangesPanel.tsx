@@ -30,6 +30,7 @@ import { gitDraftKey, gitLabels, gitPrimaryAction, gitRepairPrompt } from '../li
 import type { AgentPromptTarget, AgentPromptDelivery } from './PanelPreview';
 import type { GitBranchInfo, GitStatusResult, GitSyncAction, GitTargets } from '../types';
 import { previewKey, type PanelPreviewTarget } from './PanelPreview';
+import { BranchPullRequest } from './forge/BranchPullRequest';
 import { LoadingSpinner, SelectBox } from './ui';
 
 type ConfirmRequest = {
@@ -436,6 +437,13 @@ export function GitChangesPanel({
           <Cloud size={15} />
         </IconButton>
       </div>
+      {status.branch && (
+        <BranchPullRequest
+          cwd={cwd}
+          branch={status.branch}
+          revision={[identity, status.upstream, status.ahead, status.behind].join('\n')}
+        />
+      )}
       {!menu && targets?.push && !targets.pushIssue && (primary === 'push' || primary === 'publishBranch') && (
         <small className="wrp-git-destination" title={targets.pushUrl}>推送至 {targets.push}/{targets.target}</small>
       )}

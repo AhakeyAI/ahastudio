@@ -1,5 +1,5 @@
 import {
-  AudioLines, Bot, BrainCircuit, CornerDownLeft, Info, Network, Palette, RefreshCw, Search, Server,
+  AudioLines, Bot, BrainCircuit, CornerDownLeft, GitPullRequest, Info, Network, Palette, RefreshCw, Search, Server,
   Activity, SlidersHorizontal, SquareTerminal, X, type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
@@ -19,6 +19,7 @@ const ICONS: Record<SettingsSection, LucideIcon> = {
   memory: BrainCircuit,
   environment: Server,
   hooks: Activity,
+  forge: GitPullRequest,
   updates: RefreshCw,
   about: Info,
 };

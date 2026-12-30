@@ -327,7 +327,7 @@ function collectMainProcessChannels() {
         invoke.add(`${templateWrapper[1]}:${match[1]}`);
       }
     }
-    for (const match of source.matchAll(/\bhandle\(\s*'(memory:[^']+)'/g)) invoke.add(match[1]);
+    for (const match of source.matchAll(/\bhandle\(\s*'((?:memory|forge):[^']+)'/g)) invoke.add(match[1]);
     for (const match of source.matchAll(/\bon\(\s*'(widgets:[^']+)'/g)) invoke.add(match[1]);
     if (file === 'asr.ts') {
       // asr.ts registers through local wrappers delegating to the guard or ipcMain.

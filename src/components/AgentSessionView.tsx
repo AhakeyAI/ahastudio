@@ -119,6 +119,9 @@ export function AgentSessionView({
   const caps = useMemo(() => sessionCapabilities(info), [info]);
   const handoff = info?.handoff ?? null;
   const processAlive = liveTimeline?.alive === true;
+  const starting = !handoff && info?.status === 'starting';
+  const failedStart = !handoff && info?.status === 'failed' && !processAlive && !info.providerSessionId;
+  const hasQueued = Boolean(info?.queued?.length);
   const resumable = !handoff && Boolean(info?.providerSessionId) && !processAlive && (info?.status === 'suspended' || info?.status === 'failed');
   const title = info?.title || win.title;
   const usageTotals = totalTokenUsage(liveTimeline);
@@ -130,7 +133,7 @@ export function AgentSessionView({
   );
   const activeTurn = activeTimelineTurn(liveTimeline);
   const running = Boolean(activeTurn);
-  const alive = info?.status === 'idle' || info?.status === 'running' || (info?.status === 'failed' && processAlive) || resumable;
+  const alive = info?.status === 'idle' || info?.status === 'running' || starting || (info?.status === 'failed' && processAlive) || resumable || failedStart;
   const cwd = info?.cwd ?? win.cwd ?? null;
   const approvals = useShallowStableArray(useMemo(() => pendingApprovals(liveTimeline), [liveTimeline]));
   const plan = useMemo(() => activePlan(liveTimeline), [liveTimeline]);
@@ -321,6 +324,11 @@ export function AgentSessionView({
     }
   };
 
+  const retryStart = useStableCallback(() => {
+    if (!sessionId) return;
+    void run('retry', async () => window.vibeMeet?.agentSessions?.resumeQueue?.({ id: sessionId }));
+  });
+
   const answer = useStableCallback(async (requestId: string, answers: Record<string, string[]> | null) => {
     if (!sessionId) return false;
     return run('answer', async () => window.vibeMeet?.agentSessions?.answer({ id: sessionId, requestId, answers }));
@@ -390,10 +398,12 @@ export function AgentSessionView({
   const switchAgent = useStableCallback(async (agent: LauncherAgent | null, folder?: { path: string; select: (path: string) => void }) => {
     const oldId = win.workerId;
     const driverId = agent ? agent.driverId : info?.provider;
-    if (!driverId || !oldId || !info || switchingAgent || busy || running || timeline?.turns.length || hidden) return;
+    if (!driverId || !oldId || !info || switchingAgent || busy || running || timeline?.turns.length || hasQueued || hidden) return;
     const label = DRIVER_LABELS[driverId];
+    const stillEmpty = (session: AgentSessionInfo | undefined) =>
+      session !== undefined && (session.status === 'starting' || session.status === 'idle' || session.status === 'failed') && !session.queued?.length;
     const stillHere = () => stageWindowStore.getSnapshot().windows.some((w) => w.id === win.id && w.workerId === oldId)
-      && agentSessionClient.getSession(oldId)?.status === info.status;
+      && stillEmpty(agentSessionClient.getSession(oldId));
     setSwitchingAgent(true);
     try {
       const catalog = await launcherCatalog.ready();
@@ -777,7 +787,7 @@ export function AgentSessionView({
     hasTimeline: Boolean(timeline),
     alive,
   });
-  const stagePulsing = !stageTone && info?.status === 'running';
+  const stagePulsing = !stageTone && (info?.status === 'running' || info?.status === 'starting');
   const stageDotRef = useOffscreenAnimationRef<HTMLElement>(stagePulsing);
   const startingShimmerRef = useOffscreenAnimationRef<HTMLSpanElement>(info?.status === 'starting');
   const emptyText = !info ? '这个会话已经结束。'
@@ -786,8 +796,8 @@ export function AgentSessionView({
 
   const showHandoff = Boolean(direct && info && caps.terminalResume && !handoff && info.status !== 'closed' && window.vibeMeet?.agentSessions?.handoff);
   const startingChat = !hidden && !loading && !error && !timeline?.turns.length && direct && canEdit
-    && info && info.status !== 'starting' && !orchestratorOf && !info.swarmId && !handoff && !running;
-  const showStop = alive && !(direct && resumable);
+    && info && !failedStart && !hasQueued && !orchestratorOf && !info.swarmId && !handoff && !running;
+  const showStop = alive && !(direct && (resumable || failedStart));
   return (
     <WorkstreamScopeContext.Provider value={scopeWorkstreamId}>
     <AgentSessionContext.Provider value={session}>
@@ -850,7 +860,7 @@ export function AgentSessionView({
           <span className="asv-spacer" />
           {modelText && <span className="asv-head-chip is-model" title="模型 · 推理强度"><span>{modelText}</span></span>}
           {stageLabel && (
-            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'failed' ? ' is-failed' : ''}`}>
+            <span className={`asv-stage${stageTone ? ` is-${stageTone}` : info?.status === 'running' ? ' is-working' : info?.status === 'starting' ? ' is-starting' : info?.status === 'failed' ? ' is-failed' : ''}`}>
               <i ref={stageDotRef} className="asv-stage-dot" aria-hidden="true" />
               {stageLabel}
             </span>
@@ -867,19 +877,28 @@ export function AgentSessionView({
               </div>
             )}
             {!hidden && !loading && !error && !timeline?.turns.length && !startingChat && (
-              info && canEdit && info.status !== 'starting'
+              failedStart
                 ? (
-                  <SessionEmptyState
-                    folder={cwd ? folderName(cwd) : null}
-                    policy={policy}
-                    onPick={editMessage}
-                  />
-                )
-                : (
-                  <div className="asv-empty">
-                    {info?.status === 'starting' ? <span ref={startingShimmerRef} className="asv-shimmer">{emptyText}</span> : emptyText}
+                  <div className="asv-empty" role="alert">
+                    <span>{emptyText}</span>
+                    <button type="button" className="asv-btn is-primary" disabled={busy === 'retry'} onClick={retryStart}>
+                      {busy === 'retry' ? '正在重试…' : '重试启动'}
+                    </button>
                   </div>
                 )
+                : info && canEdit && !starting
+                  ? (
+                    <SessionEmptyState
+                      folder={cwd ? folderName(cwd) : null}
+                      policy={policy}
+                      onPick={editMessage}
+                    />
+                  )
+                  : (
+                    <div className="asv-empty">
+                      {info?.status === 'starting' ? <span ref={startingShimmerRef} className="asv-shimmer">{emptyText}</span> : emptyText}
+                    </div>
+                  )
             )}
             {timeline?.turns.length ? (
               <TimelineOlderSlot

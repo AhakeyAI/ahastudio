@@ -465,7 +465,8 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
 
   // 1b. Shared headless kernel directories (`electron/agent-drivers/`, `electron/persistence/`, `electron/git/`,
   // `electron/diagnostics/`: logs, crash breadcrumbs and bundles stay pure Node; Electron APIs live in main/IPC;
-  // `electron/widgets/`: what a widget reads of a Workstream comes through a port `main.ts` fills).
+  // `electron/widgets/`: what a widget reads of a Workstream comes through a port `main.ts` fills;
+  // `electron/forge/`: storage, encryption and network come through ports `main.ts` fills).
   for (const [subDir, label] of [
     ['agent-drivers', 'Agent driver module'],
     ['persistence', 'Persistence kernel module'],
@@ -473,6 +474,7 @@ export function checkArchitecture({ repoRoot, trackedFiles } = {}) {
     ['project-brain', 'Project Brain module'],
     ['diagnostics', 'Diagnostics module'],
     ['widgets', 'Widget module'],
+    ['forge', 'Forge module'],
   ]) {
     const dir = join(root, 'electron', subDir);
     if (!existsSync(dir)) continue;

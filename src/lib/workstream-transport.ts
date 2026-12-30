@@ -15,6 +15,7 @@ import type {
   TrustedCommand,
   WorkstreamDelivery,
   WorkstreamDeliveryReview,
+  WorkstreamMergedPullRequest,
   WorkerTimelinePatch,
   WorkerTimelineSnapshot,
   Workstream,
@@ -77,7 +78,7 @@ export interface WorkstreamTransport {
   answerAskUser(input: { workstreamId: string; askId: string; answers: AskUserQueueItem['answers'] | null }): Promise<TransportResult<{ item: AskUserQueueItem }>>;
   respondAgentPermission(input: { workstreamId: string; agentId: string; requestId: string; allow: boolean; reason?: string; remember?: boolean }): Promise<TransportResult<{ resolved: boolean }>>;
   /** The person's review of the integration result, merging it into the target, and taking that back. */
-  deliveryReview(input: { workstreamId: string }): Promise<TransportResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[] }>>;
+  deliveryReview(input: { workstreamId: string }): Promise<TransportResult<{ review: WorkstreamDeliveryReview | null; deliveries: WorkstreamDelivery[]; mergedPullRequest?: WorkstreamMergedPullRequest }>>;
   deliver(input: { workstreamId: string; headOid: string; targetOid: string }): Promise<TransportResult<{ delivery: WorkstreamDelivery }>>;
   undoDelivery(input: { workstreamId: string; deliveryId: string }): Promise<TransportResult<{ delivery: WorkstreamDelivery }>>;
   requestTargetUpdate(input: { workstreamId: string }): Promise<TransportResult<object>>;
