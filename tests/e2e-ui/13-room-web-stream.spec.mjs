@@ -40,7 +40,21 @@ async function respond({ params, send, threadId, turn, root, delay, join, exists
     '\n\n[本地](file:///etc) [脚本](javascript:alert) ![图](https://example.invalid/p) <img src="bad" onerror="alert()"> TASK-42' +
     '\n\n[外链](https://example.invalid)\n\n<script>window.unsafe = true</script>\n\n<div>隐藏块</div>';
   const announcement = text.split('当前用户请求：').at(-1).match(/公告栏定位 (center|end|cover|decor|plain|edge|srgbPlain|srgbEdge|solid|transition|canvas|graze|linked|copy)/);
-  if (announcement) {
+  const request = text.split('当前用户请求：').at(-1);
+  if (request.includes('生命周期')) {
+    const hash = file && createHash('sha256').update(readFileSync(file.path)).digest('hex');
+    const { evidence } = JSON.parse(text.split('\n')[1]);
+    const review = request.includes('只读核对选区事实');
+    const action = review ? 'review' : request.includes('复查菜单') ? 'delegate' : 'ask';
+    writeFileSync(join(root, action + '.json'), JSON.stringify({ hash, page: evidence?.sceneState?.pagePath }));
+    if (action === 'ask') {
+      item('reasoning', 'early', { summary: ['检查页面'] }, true);
+      item('reasoning', 'late', { summary: [], content: ['## **核对菜单**\nPRIVATE_DETAIL'] }, true);
+      item('mcpToolCall', 'mcp', { tool: 'CreateTask', arguments: { title: '复核导航', body: 'PRIVATE_ARGS' } });
+      await pause('reply');
+      answer = JSON.stringify({ answer: '生命周期检查完成', assignments: [{ member: 'design', question: '生命周期复查菜单' }] });
+    } else answer = review ? '核对完成' : '复查完成';
+  } else if (announcement) {
     answer = '已检查公告栏 ' + announcement[1];
     item('agentMessage', 'msg');
     delta(answer);
@@ -141,7 +155,6 @@ async function launchWeb(ctx, cwd) {
   page.setDefaultTimeout(12000);
   const native = dialogs(first);
   await native.nextOpenDialog({ filePaths: [cwd] });
-  await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await page.getByRole('button', { name: '新建项目' }).click();
   await page.waitForFunction(() => document.querySelector('#chatArea')?.disabled === false);
   const release = (name) => writeFileSync(join(ctx.root, name), '');
@@ -196,7 +209,7 @@ async function launchWeb(ctx, cwd) {
       },
       { type, x, y },
     );
-  return { first, page, electronApp, release, probe, marked, rectangle, resize, pointer };
+  return { first, page, electronApp, release, probe, marked, rectangle, resize, pointer, native };
 }
 
 spec(
@@ -420,8 +433,7 @@ spec(
         .locator('.answer')
         .filter({ hasText: '已检查公告栏 ' + id })
         .waitFor();
-      assert.equal(await page.getAttribute('#chatSelection img', 'src'), original);
-      await page.click('#chatClear');
+      assert.equal(await page.locator('#chatSelection').count(), 0);
       await waitFor('selection cleared', async () => !(await marked()));
       const row = page.locator('.question').filter({ hasText: '公告栏定位 ' + id });
       const checkOriginal = async () => {
@@ -1155,7 +1167,6 @@ spec(
     await page.locator('.answer').filter({ hasText: '全部完成' }).waitFor();
     await page.locator('.workSteps:not([open])').waitFor();
     assert.equal(existsSync(wire.file.path), false);
-    await page.click('#chatClear');
     await page.locator('#chatSelection').waitFor({ state: 'detached' });
     assert.equal(await marked(), false);
     await page.locator('.snap img').click();
@@ -1309,3 +1320,166 @@ spec(
     await leakCheck(ctx);
   },
 );
+
+spec('13-room-selection-lifecycle', 'web crop survives real navigation, Esc and cancellation, then travels with its own job', async (t, ctx) => {
+  if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
+  const cwd = join(ctx.root, 'site');
+  const dist = join(cwd, 'dist');
+  mkdirSync(dist, { recursive: true });
+  const style = '<meta charset="utf-8"><style>body{margin:20px;font:16px system-ui}#card{position:fixed;top:90px;left:30px;width:180px;height:60px}</style>';
+  writeFileSync(join(dist, 'index.html'), style + `
+    <button id="toggle" onclick="card.hidden=!card.hidden">菜单</button>
+    <a id="hash" href="#menu">锚点</a>
+    <button id="push" onclick="history.pushState({},'', '/detail')">详情</button>
+    <button id="replace" onclick="history.replaceState({},'', '/list')">列表</button>
+    <button id="rebuild" onclick="card.replaceWith(card.cloneNode(true))">重建</button>
+    <a id="next" href="/next.html">下一页</a>
+    <button id="card">菜单动作</button>`);
+  writeFileSync(join(dist, 'next.html'), style + '<button id="card">别的区域</button>');
+  const { first, page, electronApp, release, probe, marked, pointer, native } = await launchWeb(ctx, cwd);
+  const shot = async (name) => {
+    const dir = process.env.AHA_ROOM_SHOTS;
+    if (!dir) return;
+    mkdirSync(dir, { recursive: true });
+    await page.screenshot({ path: join(dir, '13-' + name + '.png') });
+    const png = await electronApp.evaluate(async ({ webContents }) => {
+      const wc = webContents.getAllWebContents().find(w => w.getURL().startsWith('http://127.0.0.1:'));
+      return (await wc.capturePage()).toPNG().toString('base64');
+    });
+    writeFileSync(join(dir, '13-' + name + '-web.png'), Buffer.from(png, 'base64'));
+  };
+  await page.evaluate(() => {
+    window.changes = [];
+    window.vibeMeet.artifactView.onState((s) => {
+      if ('packet' in s) {
+        window.changes.push(s.packet?.token ?? null);
+        window.focusState = s;
+      }
+    });
+  });
+  const selection = page.locator('#chatSelection');
+  const token = () => page.evaluate(() => window.focusState?.packet?.token);
+  const click = async (id) => {
+    const { x, y, width, height } = await probe('document.getElementById("' + id + '").getBoundingClientRect().toJSON()');
+    for (const type of ['mouseMove', 'mouseDown', 'mouseUp'])
+      await pointer(type, Math.round(x + width / 2), Math.round(y + height / 2));
+  };
+  const drag = async (escape = false) => {
+    const before = await token();
+    await page.click('#chatArea');
+    await page.locator('#cancelSelection').waitFor();
+    await waitFor('area cursor', async () => await probe('document.documentElement.style.cursor') === 'crosshair');
+    await pointer('mouseMove', 24, 84);
+    await pointer('mouseDown', 24, 84);
+    await pointer('mouseMove', 216, 156);
+    if (escape) await electronApp.evaluate(({ webContents }) => {
+      const wc = webContents.getAllWebContents().find(w => w.getURL().startsWith('http://127.0.0.1:'));
+      for (const type of ['keyDown', 'keyUp']) wc.sendInputEvent({ type, keyCode: 'Escape' });
+    });
+    await pointer('mouseUp', 216, 156);
+    await page.locator('aside:not([hidden]) #chatSelection img').waitFor();
+    if (!escape) await waitFor('new packet', async () => !!await token() && (await token()) !== before);
+    await waitFor('blue frame', marked);
+    await page.waitForTimeout(380);
+  };
+  await drag();
+  const original = await token();
+  const image = await page.getAttribute('#chatSelection img', 'src');
+  const hash = createHash('sha256').update(Buffer.from(image.split(',')[1], 'base64')).digest('hex');
+  assert.match(await selection.innerText(), /菜单动作/);
+  assert.equal(await page.evaluate(() => window.focusState.packet.sceneState.pagePath), 'dist/index.html');
+  await shot('selected');
+  await page.evaluate(() => { window.changes = []; });
+  await click('toggle');
+  await waitFor('hidden menu', async () => !(await marked()));
+  await click('toggle');
+  await waitFor('reopened menu', marked);
+  await drag(true);
+  assert.equal(await token(), original);
+  for (const [id, suffix] of [['hash', '#menu'], ['push', '/detail'], ['replace', '/list']]) {
+    await click(id);
+    await waitFor('route ' + suffix, async () => (await probe('location.href')).endsWith(suffix));
+    await page.waitForTimeout(1100);
+    assert.ok(await marked());
+    assert.equal(await token(), original);
+  }
+  await click('rebuild');
+  await waitFor('old DOM removed', async () => !(await marked()));
+  const locate = async () => {
+    await page.click('#chatLocate');
+    await page.locator('#drawer img').waitFor();
+    assert.equal(await page.getAttribute('#drawer img', 'src'), image);
+    await page.keyboard.press('Escape');
+  };
+  await locate();
+  await waitFor('rebuilt menu located', marked);
+  await click('next');
+  await waitFor('next document mounted', async () => (await probe('document.body.innerText')).includes('别的区域') &&
+    await page.evaluate(() => window.focusState.ready));
+  await locate();
+  await page.waitForTimeout(1100);
+  assert.equal(await marked(), false);
+  assert.ok((await page.evaluate(() => window.changes)).every(value => value === original));
+  assert.equal(await page.getAttribute('#chatSelection img', 'src'), image);
+  await shot('after-navigation');
+  await page.selectOption('#approval', 'confirm');
+  await native.nextMessageBox({ match: '确认发送给', button: '取消' });
+  await page.fill('#question', '生命周期检查');
+  await page.press('#question', 'Enter');
+  await page.locator('#error').filter({ hasText: '取消' }).waitFor();
+  assert.equal(await token(), original);
+  assert.equal(existsSync(join(ctx.root, 'ask.json')), false);
+  await native.nextMessageBox({ match: '确认发送给', button: '发送' });
+  await page.press('#question', 'Enter');
+  await selection.waitFor({ state: 'detached' });
+  const receipt = async (name) => {
+    const path = join(ctx.root, name + '.json');
+    await waitFor('received ' + name, () => existsSync(path));
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { hash, page: 'dist/index.html' });
+  };
+  await receipt('ask');
+  const work = page.locator('.workSteps[open]');
+  await work.getByText(/创建任务.*复核导航/).waitFor();
+  assert.equal(await work.locator('[data-kind=reasoning]').count(), 1);
+  assert.match(await work.innerText(), /核对菜单/);
+  assert.doesNotMatch(await work.innerText(), /PRIVATE/);
+  await shot('in-flight');
+  await drag();
+  const next = await token();
+  assert.notEqual(next, original);
+  assert.match(await selection.innerText(), /别的区域/);
+  release('reply');
+  await page.getByText('生命周期检查完成', { exact: true }).waitFor();
+  await page.locator('.job .receipt').waitFor({ state: 'detached' });
+  assert.equal(await token(), next);
+  assert.ok(await marked());
+  await shot('new-selection');
+  await page.click('#chatClear');
+  await selection.waitFor({ state: 'detached' });
+  await waitFor('explicit clear', async () => !(await marked()));
+  for (const [button, action, label] of [
+    ['独立核对选区', 'review', '独立核对'],
+    ['确认分工并发送本选区', 'delegate', '复查完成'],
+  ]) {
+    await native.nextMessageBox({ match: '确认发送给', button: '发送' });
+    await page.getByRole('button', { name: button }).click();
+    await receipt(action);
+    await page.getByText(new RegExp(label)).first().waitFor();
+    assert.match((await native.calls()).at(-1).detail, /选区：菜单动作/);
+    assert.equal(await selection.count(), 0);
+    assert.equal(await marked(), false);
+  }
+  await page.locator('.job .receipt').first().waitFor({ state: 'detached' });
+  assert.doesNotMatch(await page.locator('#chat').innerText(), /现场已变化|选区已失效|PRIVATE/);
+  t.diagnostic('Esc, toggle, hash, push, replace, detached DOM, next document, cancellation, new crop, clear and three identical PNG deliveries ' + hash);
+  await native.assertClean();
+  await shot('follow-ups');
+  await page.selectOption('#approval', 'auto');
+  writeFileSync(join(dist, 'index.html'), '<body>构建源文件已变化</body>');
+  await page.getByRole('button', { name: '确认分工并发送本选区' }).click();
+  await page.locator('#error').filter({ hasText: '选区已失效' }).waitFor();
+  assert.equal(await page.locator('.job').count(), 2);
+  t.diagnostic('Changed build source rejected after active selection had cleared');
+  await quitApp(first);
+  await leakCheck(ctx);
+});

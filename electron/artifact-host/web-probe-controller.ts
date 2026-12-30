@@ -35,8 +35,18 @@ type Scene = { left: number; top: number };
 
 export class WebProbeController {
   private epoch = 0;
+  // Unique to this mount and user gesture. A replacement drag still holds
+  // the previous packet until it succeeds, even if the old send is accepted.
+  private gesture = Symbol();
+  get selectionGesture() {
+    return this.state.mode === 'operate' ? this.gesture : undefined;
+  }
   private timer?: ReturnType<typeof setTimeout>;
   private state: ProbeState = { ready: false, mode: 'operate', packet: null, note: '' };
+  private documentUrl: string;
+  // An unfrozen preview has no durable snapshot identity. Reuse evidence
+  // only within this mount, against its original, actually served document.
+  private readonly sources = new Map<string, string>();
   constructor(
     private wc: WebContents,
     private descriptor: ArtifactDescriptor,
@@ -44,7 +54,9 @@ export class WebProbeController {
     private emit: (state: ProbeState) => void,
     private entryUrl: string,
     private verifyPage?: (url: string) => Promise<string>,
-  ) {}
+  ) {
+    this.documentUrl = entryUrl;
+  }
   private publish(patch: Partial<ProbeState>) {
     this.state = { ...this.state, error: undefined, ...patch };
     this.emit(this.state);
@@ -55,20 +67,36 @@ export class WebProbeController {
   private async call(op: string, data: unknown = null) {
     return parseReply(op, await this.execute('globalThis.ahaFocus(...' + JSON.stringify([op, data]) + ')'));
   }
-  reset() {
+  sameOrigin(url: string) {
+    try {
+      const page = new URL(url);
+      return page.protocol === 'http:' && page.origin === new URL(this.entryUrl).origin &&
+        !page.username && !page.password;
+    } catch {
+      return false;
+    }
+  }
+  reset({ preservePacket = false, error }: { preservePacket?: boolean; error?: string } = {}) {
     this.epoch++;
     clearTimeout(this.timer);
-    this.publish({ ready: false, packet: null, mode: 'operate', note: '' });
+    if (!preservePacket) this.sources.clear();
+    this.publish({ ready: false, packet: preservePacket ? this.state.packet : null, mode: 'operate', note: '', error });
   }
-  async attach() {
+  async attach(documentUrl = this.wc.getURL()) {
     const epoch = this.epoch;
+    if (!this.sameOrigin(documentUrl) || !this.sameOrigin(this.wc.getURL())) return this.reset();
+    this.documentUrl = documentUrl;
     try {
-      await this.verifyPage?.(this.wc.getURL());
+      await this.verifyPage?.(documentUrl);
+      if (epoch !== this.epoch) return;
       await this.execute(source);
       if (epoch !== this.epoch) return;
       await this.call('clear');
       if (!(await this.call('ready'))) throw new ProbeError('页面未就绪');
-      if (epoch === this.epoch) this.publish({ ready: true });
+      if (epoch === this.epoch) {
+        this.publish({ ready: true });
+        this.watchBuild();
+      }
     } catch (error) {
       if (epoch === this.epoch) {
         this.publish({
@@ -78,32 +106,47 @@ export class WebProbeController {
       }
     }
   }
-  private fail(epoch: number, error: unknown) {
+  private fail(epoch: number, error: unknown, invalidate = false) {
     if (epoch !== this.epoch) return;
     this.epoch++;
     clearTimeout(this.timer);
     console.debug('[web-probe]', { reasonCode: error instanceof ProbeError ? error.reasonCode : 'capture' });
-    void this.call('clear').catch(() => {});
+    const packet = invalidate ? null : this.state.packet;
+    void this.clearOverlay(packet);
     this.publish({
-      packet: null,
+      packet,
       mode: 'operate',
       note: '',
       error: error instanceof ProbeError ? error.message : captureMessage,
     });
+    this.watchBuild();
+  }
+  private async clearOverlay(restore: ArtifactEvidencePacket | null) {
+    const epoch = this.epoch;
+    try {
+      if (restore) await this.call('mode', 'operate');
+      else await this.call('clear');
+      if (restore && epoch === this.epoch) await this.highlight(restore.token);
+      return true;
+    } catch {
+      return false;
+    }
   }
   async setMode(mode: Mode) {
     if (!this.state.ready) return false;
+    if (mode === 'area') this.gesture = Symbol();
     const epoch = ++this.epoch;
     clearTimeout(this.timer);
-    this.publish({ packet: null, mode, note: mode === 'area' ? '拖动框选 · Esc 取消' : '' });
+    this.publish({ mode, note: mode === 'area' ? '拖动框选 · Esc 取消' : '' });
     try {
-      await this.call('clear');
-      if (epoch !== this.epoch) return false;
       if (mode === 'area') {
         await this.call('mode', mode);
         if (epoch !== this.epoch) return false;
         this.wc.focus();
         void this.pollSelection(epoch);
+      } else {
+        this.watchBuild();
+        return this.clearOverlay(this.state.packet);
       }
       return true;
     } catch (e) {
@@ -112,29 +155,55 @@ export class WebProbeController {
     }
   }
   cancel() {
-    return this.setMode('operate');
+    // A send during same-origin navigation must not abort the incoming attach.
+    if (this.state.ready) this.epoch++;
+    clearTimeout(this.timer);
+    this.publish({ packet: null, mode: 'operate', note: '' });
+    return this.state.ready ? this.clearOverlay(null) : Promise.resolve(true);
   }
-  async validate(token: string) {
-    const p = this.state.packet;
-    if (!p || token !== p.token) return false;
-    const epoch = this.epoch;
+  async validateSnapshot(p: ArtifactEvidencePacket) {
+    const d = this.descriptor;
+    if (p.selection?.type !== 'dom-area' || p.workspace?.rootPath !== d.workspaceRoot ||
+        p.workspace.workspaceId !== this.workspace.workspaceId ||
+        p.artifact.artifactId !== d.artifactId || p.artifact.entry !== d.entry || p.artifact.kind !== d.kind ||
+        p.snapshotId !== d.snapshotId || p.buildPreview !== d.buildPreview || p.sourceMode !== d.sourceMode ||
+        p.frozen !== d.frozen || this.wc.isDestroyed() || !this.sameOrigin(this.wc.getURL())) return false;
+    if (d.frozen && !this.verifyPage) return true;
+    const url = this.sources.get(p.token);
+    if (!url) return false;
     try {
-      if (!(await this.call('valid'))) throw new ProbeError('选区已失效，请重新圈选', 'changed');
-      await this.verifyPage?.(this.wc.getURL());
-      return epoch === this.epoch;
-    } catch (error) {
-      this.fail(
-        epoch,
-        error instanceof ProbeError ? error : new ProbeError('选区已失效，请重新圈选', 'changed'),
-      );
+      if (this.verifyPage && (await this.verifyPage(url)) !== p.sceneState?.pagePath) return false;
+      return this.sources.get(p.token) === url && !this.wc.isDestroyed() && this.sameOrigin(this.wc.getURL());
+    } catch {
       return false;
     }
   }
+  async validate(token: string) {
+    const p = this.state.packet;
+    return !!p && token === p.token && await this.validateSnapshot(p) && this.state.packet === p;
+  }
+  private watchBuild() {
+    const packet = this.state.packet;
+    if (!packet || !this.verifyPage) return;
+    const epoch = this.epoch;
+    this.timer = setTimeout(async () => {
+      const valid = await this.validate(packet.token);
+      if (epoch !== this.epoch) return;
+      if (valid) this.watchBuild();
+      else this.fail(epoch, new ProbeError('构建已变化，请刷新预览', 'changed'), true);
+    }, 1000);
+  }
   async highlight(token: string, opts: { targetId?: string; agent?: boolean; badgeName?: string } = {}) {
-    return (
-      (await this.validate(token)) &&
-      this.call('highlight', { id: opts.targetId, agent: opts.agent, name: opts.badgeName })
-    );
+    const epoch = this.epoch;
+    if (!this.state.ready || this.state.mode !== 'operate' || !(await this.validate(token)) || epoch !== this.epoch)
+      return false;
+    try {
+      const p = this.state.packet!;
+      const target = recallTarget({ ...p.selection, label: p.label });
+      return !!(await this.call('highlight', { id: opts.targetId, agent: opts.agent, name: opts.badgeName, target }));
+    } catch {
+      return false;
+    }
   }
   async readScene() {
     return (await this.call('scroll')) as Scene;
@@ -144,8 +213,10 @@ export class WebProbeController {
   }
   async recall(value: unknown, scene?: Scene) {
     const target = recallTarget(value);
-    if (!(await this.cancel())) return false;
-    const epoch = this.epoch;
+    if (!this.state.ready) return false;
+    this.gesture = Symbol();
+    const epoch = ++this.epoch;
+    clearTimeout(this.timer);
     try {
       if (scene) await this.restoreScene(scene);
       if (epoch !== this.epoch) return false;
@@ -166,7 +237,7 @@ export class WebProbeController {
         return;
       }
       if ('cancelled' in picked) {
-        await this.cancel();
+        await this.setMode('operate');
         return;
       }
       if ('error' in picked) throw new ProbeError(picked.error, 'selection');
@@ -179,11 +250,11 @@ export class WebProbeController {
     if (epoch !== this.epoch) return false;
     const currentUrl = this.wc.getURL();
     const page = new URL(currentUrl);
-    if (page.origin !== new URL(this.entryUrl).origin || page.username || page.password)
+    if (!this.sameOrigin(currentUrl))
       throw new ProbeError('网页来源已变化，请重新打开预览', 'origin');
     const location =
       this.descriptor.kind === 'web-static'
-        ? ((await this.verifyPage?.(currentUrl)) ?? decodeURIComponent(page.pathname).slice(1))
+        ? ((await this.verifyPage?.(this.documentUrl)) ?? decodeURIComponent(new URL(this.documentUrl).pathname).slice(1))
         : page.origin + page.pathname;
     if (location.length > 2048 || /[\x00-\x1f]/.test(location)) throw new ProbeError(captureMessage);
     const sceneState = { ...(await this.readScene()), pagePath: location };
@@ -247,13 +318,14 @@ export class WebProbeController {
     };
     if (epoch !== this.epoch) return false;
     if (!(await this.call('highlight', { id: 'selection' }))) throw new ProbeError(captureMessage);
-    await this.verifyPage?.(currentUrl);
+    await this.verifyPage?.(this.documentUrl);
     if (this.wc.getURL() !== currentUrl || epoch !== this.epoch) throw new ProbeError(captureMessage);
+    if (!this.descriptor.frozen || this.verifyPage) {
+      this.sources.set(packet.token, this.documentUrl);
+      if (this.sources.size > 200) this.sources.delete(this.sources.keys().next().value!);
+    }
     this.publish({ packet, mode: 'operate', note: '讨论室发送时会附上选区截图和元素定位' });
-    const check = async () => {
-      if (epoch === this.epoch && (await this.validate(packet.token))) this.timer = setTimeout(check, 1000);
-    };
-    if (this.verifyPage) this.timer = setTimeout(check, 1000);
+    this.watchBuild();
     return true;
   }
 }

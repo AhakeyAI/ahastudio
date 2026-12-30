@@ -146,7 +146,6 @@ spec(
     await exclusive(page);
     const native = dialogs(first);
     await native.nextOpenDialog({ filePaths: [cwd] });
-    await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
     await page.getByRole('button', { name: '新建项目' }).click();
     await page.locator('[aria-label="居中讨论室"]').waitFor();
     await page.locator('#stage #chat').waitFor();
@@ -154,9 +153,12 @@ spec(
     assert.deepEqual(readdirSync(cwd), []);
     const checkPanel = async () => {
       assert.equal(await page.locator('#chat #ticket,#chat #engine,#chat #target,#chat #speak').count(), 0);
-      assert.equal(await page.locator('#composeBar button').count(), 4);
+      assert.equal(await page.locator('#composeBar button').count(), 5);
+      assert.equal(await page.locator('#composeBar button#versionMenu').count(), 1);
+      assert.equal(await page.locator('select#chatVersion').count(), 0);
     };
     await checkPanel();
+    assert.ok(await page.locator('#versionMenu').isDisabled());
     await shot('empty');
     const send = async (text) => {
       await page.locator('#question').fill(text);
@@ -392,21 +394,26 @@ spec(
     await shot('refreshFailure');
     await checkPanel();
     writeFileSync(join(cwd, 'README.md'), 'second document');
-    await page.locator('.roomItem.on').click();
-    const currentEntry = page.getByLabel('当前产物');
-    await currentEntry.selectOption('README.md');
-    await waitFor('opened second artifact', () =>
-      currentEntry
-        .inputValue()
-        .then((v) => v === 'README.md')
-        .catch(() => false),
-    );
-    await currentEntry.selectOption('index.html');
-    await waitFor('restored first surface', async () => (await currentEntry.inputValue()) === 'index.html');
+    const createRoom = () => page.getByRole('button', {name:'新建讨论室'}).click();
+    await createRoom();
+    await page.locator('.discussion-products button', {hasText:'README.md'}).click();
+    await page.locator('.room-primary', {hasText:'README.md'}).waitFor();
+    assert.equal(await page.locator('#tabs select').count(), 0);
+    await page.locator('.roomItem').first().click();
+    await page.locator('.room-primary', {hasText:'index.html'}).waitFor();
     await page.locator('#messages .question').filter({ hasText: 'TASK-1 和 TASK-2' }).waitFor();
-    const version = page.locator('#chatVersion');
-    const activeVersion = await version.inputValue();
-    assert.match(activeVersion, /^[a-f0-9]{64}$/);
+    const version = page.locator('#versionMenu');
+    const picker = page.getByRole('dialog', { name: '版本号' });
+    const oldVersion = saved()[0].execution.version;
+    assert.match(oldVersion, /^[a-f0-9]{64}$/);
+    // The first saved workspace has index.html but predates the new README.
+    await version.click();
+    await picker.getByRole('button', { name: '检查并刷新工作区更新' }).click();
+    await waitFor('live version includes README', async () =>
+      (await version.getAttribute('data-version')) !== oldVersion && await version.isEnabled());
+    assert.match(await version.getAttribute('data-version'), /^[a-f0-9]{64}$/);
+    assert.equal(await picker.locator('[aria-pressed=true][data-version=working]').count(), 1);
+    assert.doesNotMatch(await picker.innerText(), /临时预览|保存对比点/);
     const checkPolicy = async () => {
       await page.locator('#chat #inputBox').waitFor();
       assert.equal(await page.locator('#chat .room-readonly').count(), 0);
@@ -418,8 +425,13 @@ spec(
         .waitFor();
       await page.keyboard.press('Escape');
     };
-    await version.selectOption(activeVersion);
-    await page.waitForFunction(() => window.readOnlyTurn === true);
+    await picker.locator('[data-version="' + oldVersion + '"]').click();
+    // The mounted view can publish readOnly before its version list has settled.
+    await waitFor('historical version ready for questions', async () =>
+      await version.isEnabled() && await version.getAttribute('data-version') === oldVersion &&
+      await page.evaluate(() => window.readOnlyTurn === true));
+    assert.equal(await version.getAttribute('data-version'), oldVersion);
+    assert.match(await version.innerText(), /只读/);
     await checkPolicy();
     await send('@林夏 核对历史版本');
     await waitFor(
@@ -429,8 +441,12 @@ spec(
     const historic = readFileSync(join(ctx.root, 'events'), 'utf8');
     assert.deepEqual(JSON.parse(historic.split('ROOM_TURN ').at(-1).split('\n')[0]),
       { type: 'readOnly', networkAccess: false });
-    await version.selectOption('working');
-    await page.waitForFunction(() => window.readOnlyTurn === false);
+    await version.click();
+    assert.equal(await picker.locator('[aria-pressed=true]').getAttribute('data-version'), oldVersion);
+    await picker.locator('[data-version=working]').click();
+    await waitFor('live version ready', async () =>
+      await version.isEnabled() && await version.getAttribute('data-historical') === 'false' &&
+      await page.evaluate(() => window.readOnlyTurn === false));
     await checkPolicy();
     const moved = join(ctx.root, 'moved');
     renameSync(cwd, moved);
@@ -474,6 +490,7 @@ spec(
     await shot('relocated');
     await page.getByRole('button', { name: '体验只读演示房' }).click();
     await page.getByText('只读演示房 · 潮汐音乐节 · 选票', { exact: true }).waitFor();
+    assert.ok(await page.locator('#versionMenu').isDisabled());
     await page.locator('#chat #empty').waitFor();
     await exclusive(page);
     const demoId = await page.locator('[data-instance]').first().getAttribute('data-instance');
@@ -513,6 +530,9 @@ spec(
       dock('(document.querySelector("#messages")?.textContent??"").includes("ROOM_REPLY")'),
     );
     await exclusive(page);
+    await createRoom();
+    await page.getByRole('button', { name: '先开始讨论' }).click();
+    await page.locator('.room-center #chat').waitFor();
     await page.getByRole('button', { name: '关联信息', exact: true }).click();
     await page.getByLabel('打开面板',{exact:true}).click();
     await page.locator('.room-launcher').getByText('画面',{exact:true}).click();
@@ -637,7 +657,7 @@ spec(
       return !!hit && !existsSync(hit[1]);
     });
     await exclusive(page);
-    assert.match(await currentEntry.locator('option:checked').innerText(), /PixelFixture/);
+    assert.match(await page.locator('.room-primary').innerText(), /PixelFixture/);
     const target = page.getByLabel('发送目标', { exact: true });
     await target.selectOption('设计');
     await page.getByRole('button', { name: '发送到对话', exact: true }).click();
@@ -695,6 +715,8 @@ spec(
         '!document.querySelector("#reselect").hidden && !document.querySelector("img").hasAttribute("src")',
       ),
     );
+    await page.locator('.roomItem').first().click();
+    await page.locator('.room-primary', {hasText:'index.html'}).waitFor();
     await page.getByRole('button', { name: '开发工作台' }).click();
     await page.locator('.wl,.local-terminal-workspace').first().waitFor();
     await waitFor('no parallel floating room', async () => (await floating('true')) === undefined);

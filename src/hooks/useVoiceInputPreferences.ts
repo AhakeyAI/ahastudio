@@ -9,7 +9,7 @@ const DEFAULT_PREFERENCES: VoiceInputPreferences = {
   xfyunAsr: { appId: '', apiKeyConfigured: false, apiSecretConfigured: false },
 };
 
-export function useVoiceInputPreferences() {
+export function useVoiceInputPreferences(active = true) {
   const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -31,6 +31,7 @@ export function useVoiceInputPreferences() {
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     mounted.current = true;
     void refresh();
     const unsubscribe = window.vibeMeet.voiceInput.onChanged(() => void refresh());
@@ -38,7 +39,7 @@ export function useVoiceInputPreferences() {
       mounted.current = false;
       unsubscribe();
     };
-  }, [refresh]);
+  }, [active, refresh]);
 
   const update = useCallback(async (patch: VoiceInputPatch): Promise<boolean> => {
     setSaving(true);

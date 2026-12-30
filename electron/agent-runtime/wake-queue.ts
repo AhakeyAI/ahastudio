@@ -271,6 +271,8 @@ export interface WakeTarget {
   isSuspended(): boolean;
   /** Mid-turn, or the person just sent a message: keep queueing until `notifySessionIdle`. */
   isBusy(): boolean;
+  /** Partition a shared queue before examining, formatting or claiming its events. */
+  accepts?(event: WakeEvent): boolean;
   /**
    * Makes the target ready for a turn before anything is claimed (e.g. resumes a stopped conversation).
    * Runs outside the delivery timeout, bounded by `prepareTimeoutMs`; `signal` aborts when the queue
@@ -565,10 +567,11 @@ export class SystemWakeQueue {
     if (this.closed) return { status: 'closed' };
     const state = this.state(key);
     if (state.inFlight) return { status: 'in_flight' };
+    const eligible = (event: WakeEvent) => target?.accepts?.(event) ?? true;
     const stale: string[] = [];
     state.events = state.events.filter((event) => {
       try {
-        if (!event.stale?.()) return true;
+        if (!eligible(event) || !event.stale?.()) return true;
         if (event.id) stale.push(event.id);
         return false;
       } catch {
@@ -585,19 +588,22 @@ export class SystemWakeQueue {
     state.timer = null;
     if (state.retryTimer) clearTimeout(state.retryTimer);
     state.retryTimer = null;
-    const ordered = state.events
+    const ordered = state.events.filter(eligible)
       .map((event, index) => ({ event, index }))
       .sort((a, b) => PRIORITY_ORDER[a.event.priority] - PRIORITY_ORDER[b.event.priority] || a.index - b.index)
       .map((entry) => entry.event);
     // Only what the prompt shows counts as handed over; the rest waits for the next wake.
     const batch = ordered.slice(0, MAX_WAKE_EVENTS);
-    state.events = ordered.slice(MAX_WAKE_EVENTS);
+    if (!batch.length) return { status: 'busy' };
+    const selected = new Set(batch);
+    state.events = state.events.filter(event => !selected.has(event));
+    const remaining = () => state.events.filter(eligible).length;
     state.inFlight = batch;
     state.inFlightAt = this.now();
     const { scope, title } = target;
     const maxBatchBytes = Math.max(256, target.maxBatchBytes ?? this.opts.maxBatchBytes ?? DEFAULT_WAKE_BATCH_MAX_BYTES);
     const maxEventBytes = Math.max(256, target.maxEventBytes ?? this.opts.maxEventBytes ?? DEFAULT_WAKE_EVENT_MAX_BYTES);
-    const rawPrompt = buildRawWake(scope, title, batch, state.events.length, true, maxEventBytes);
+    const rawPrompt = buildRawWake(scope, title, batch, remaining(), true, maxEventBytes);
     let overflowPath: string | null = null;
     let formattedEvents: readonly WakeEvent[] = batch;
     const batchOverBudget = Buffer.byteLength(rawPrompt, 'utf8') > maxBatchBytes;
@@ -611,7 +617,7 @@ export class SystemWakeQueue {
     // Every overflow write is preceded by a fresh check of the target: one that turned busy (or was
     // suspended or closed) while an earlier document was saved gets no further writes for this attempt.
     const requeueIfBlocked = (): WakeFlushResult | null => {
-      const status = this.closed ? 'closed' : target.isSuspended() ? 'suspended' : target.isBusy() ? 'busy' : null;
+      const status = this.closed ? 'closed' : target.isSuspended() ? 'suspended' : target.isBusy() || !batch.every(eligible) ? 'busy' : null;
       if (!status) return null;
       state.inFlight = null;
       if (status !== 'closed') state.events = [...batch, ...state.events];
@@ -663,12 +669,12 @@ export class SystemWakeQueue {
       state.events = [...batch, ...state.events];
       return { status: 'suspended' };
     }
-    if (target.isBusy()) {
+    if (target.isBusy() || !batch.every(eligible)) {
       state.inFlight = null;
       state.events = [...batch, ...state.events];
       return { status: 'busy' };
     }
-    const prompt = formatSystemWake(title, formattedEvents, state.events.length, { maxBytes: maxBatchBytes, maxEventBytes, overflowPath, scope });
+    const prompt = formatSystemWake(title, formattedEvents, remaining(), { maxBytes: maxBatchBytes, maxEventBytes, overflowPath, scope });
     const deliveryId = randomUUID();
     const journal = this.journal;
     if (journal) {

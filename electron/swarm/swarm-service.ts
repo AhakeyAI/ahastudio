@@ -262,7 +262,28 @@ function tail(text: string, max: number): string {
  * member to `waiting`. Managed Git delivery follows ADR D7.1 (docs/adr-d7-1-managed-git-delivery.md).
  */
 export class SwarmService {
-  private readonly folderTurns = new Map<string, { root: string; snapshotId: string; turnKey: string }>();
+  officeCaller(caller:SwarmCaller) {
+    if(caller.role!=='member' || !caller.memberId || this.store.isReadOnly() || this.store.isSessionReadOnly(caller.swarmId))return;
+    const id=this.store.ownerOf(caller.swarmId);
+    if(!id)return;
+    const scope={id,agent:caller.memberId,team:caller.swarmId};
+    return this.roomGuard?.offersOffice?.(scope) ? scope : undefined;
+  }
+  officeTurn(id:string) {
+    const rt=this.runtime.get(id);
+    return rt && !rt.stopping && !rt.permission.readOnly && !this.disposed && !this.gitHeld.has(id) ? rt.turnKey : undefined;
+  }
+  roomGuard?: Partial<import('../agent-runtime/tool-defs.js').OfficePort> & {
+    placement(id: string, root: string): (() => boolean) | undefined;
+    teamBlocked(id: string, teamId: string, root: string, memberId?: string): boolean;
+    workerIssue(id: string, agentId: string): string | undefined;
+  };
+  private canDispatch(session: SwarmSession, memberId?: string) {
+    const owner = this.store.ownerOf(session.id);
+    return this.store.canDispatch(session.id) &&
+      !(owner && this.roomGuard?.teamBlocked(owner, session.id, session.repoRootPath, memberId));
+  }
+  private readonly folderTurns = new Map<string, { root: string; snapshotId: string; turnKey: string; detached?: boolean }>();
   private readonly folderFinalizing = new Set<string>();
   readonly store: SwarmRepository;
   private readonly audits = new Map<string, Promise<void>>();
@@ -861,7 +882,7 @@ export class SwarmService {
   }
 
   private async addMemberHeld(caller: SwarmCaller, input: AddMemberInput, session: SwarmSession): Promise<AddedMember> {
-    if (!this.store.canDispatch(session.id)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
+    if (!this.canDispatch(session)) throw new OrchestrationError('operation_rejected', '团队所属工作流已归档或不可写。');
     if (session.phase === 'scoping') {
       throw new OrchestrationError('operation_rejected', '/teamwork 仍在蓝图阶段：先用 swarm(action="plan") 提交蓝图，等人确认后再 add 成员。', { reason: 'blueprint_pending' });
     }
@@ -895,6 +916,7 @@ export class SwarmService {
 
     const memberId = swarmId('swm');
     let cwd = session.repoRootPath;
+    let inheritedFromId: string | undefined;
     let worktree: { worktreePath: string | null; branch: string | null; baseCommit: string | null; ownsBranch: boolean } = {
       worktreePath: null, branch: null, baseCommit: null, ownsBranch: false,
     };
@@ -902,6 +924,7 @@ export class SwarmService {
     if (workspaceMode === 'worktree') {
       const placed = await prepareWorkerWorktreePlacement({
         baseCwd: session.repoRootPath,
+        canCreate: this.roomGuard?.placement(this.store.ownerOf(session.id) ?? '', session.repoRootPath),
         taskId: memberId,
         name: `swarm-${name}`,
         worktree: true,
@@ -915,6 +938,9 @@ export class SwarmService {
     } else if (input.inheritFrom) {
       const source = this.requireMember(session.id, input.inheritFrom);
       if (!source.worktreePath) throw new OrchestrationError('invalid_argument', `@${source.name} 没有独立 worktree 可继承。`);
+      if (!readOnly || workspaceMode !== 'inherit')
+        throw new OrchestrationError('invalid_argument', '继承队友工作树仅限只读审阅。');
+      inheritedFromId = source.id;
       cwd = source.worktreePath;
     }
 
@@ -923,6 +949,7 @@ export class SwarmService {
       id: memberId, swarmId: session.id, name, roleKind: 'member', state: 'waiting', cliId,
       model: chosen.model, effort: chosen.effort,
       readOnly, ...(!readOnly && input.policy ? { policyCap: input.policy } : {}), workspaceMode, cwd, ...worktree,
+      ...(inheritedFromId ? { inheritedFromId } : {}),
       ...(gitBaseline ? { gitBaseline } : {}), channels: [], brief,
       // A member joining mid-Swarm starts from its brief, not the history before it.
       providerSessionId: null, lastSeenSeq: session.nextSeq - 1, pendingWakeSeqs: [], lastOutcomeUnknown: false, lastError: null,
@@ -1010,7 +1037,7 @@ export class SwarmService {
     if (this.disposed || !member || this.gitHeld.has(memberId) || this.steering.has(memberId)) return false;
     if (member.lastOutcomeUnknown || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return false;
     const session = this.store.getSession(member.swarmId);
-    return Boolean(session && session.phase !== 'completed' && this.store.canDispatch(session.id) && !this.git.integrationHalt(session, member));
+    return Boolean(session && session.phase !== 'completed' && this.canDispatch(session, member.id) && !this.git.integrationHalt(session, member));
   }
 
   /**
@@ -1174,6 +1201,25 @@ export class SwarmService {
     });
     await this.store.flushDurable();
     this.changed(member.swarmId, `member:${reason}`);
+  }
+
+  async stopForDetached(id: string) {
+    await Promise.all(this.store.listMembers(id).map(async member => {
+      const folder = this.folderTurns.get(member.id);
+      if (folder) folder.detached = true;
+      const running = !!this.runtime.get(member.id)?.turnKey;
+      await this.stopRuntime(member.id);
+      if (member.state === 'killed') return;
+      this.store.runMutation(() => {
+        if (running) {
+          member.lastOutcomeUnknown = true;
+          member.lastError = '项目目录已失效，请核查写入结果';
+        }
+        member.state = 'stopped';
+      });
+    }));
+    await this.store.flushDurable();
+    this.changed(id, 'member:detached');
   }
 
   private async stopRuntime(memberId: string): Promise<void> {
@@ -1404,7 +1450,7 @@ export class SwarmService {
     const member = this.store.findMember(session.id, name);
     const rt = member ? this.runtime.get(member.id) : undefined;
     if (!member || !rt || rt.turnKey === null || member.state !== 'working') return Promise.resolve('not_running');
-    if (rt.stopping || this.gitHeld.has(member.id) || this.disposed || this.git.integrationHalt(session, member)) return Promise.resolve('stopping');
+    if (rt.stopping || this.gitHeld.has(member.id) || this.disposed || !this.canDispatch(session, member.id) || this.git.integrationHalt(session, member)) return Promise.resolve('stopping');
     if (rt.pendingRequests > 0 || rt.resuming) return Promise.resolve('permission_paused');
     const target = resolveSteerTurn(rt, this.timelines.get(member.id)?.activeTurn);
     if ('reason' in target) return Promise.resolve(target.reason);
@@ -1639,7 +1685,15 @@ export class SwarmService {
     const member = this.store.getMember(memberId);
     if (!member || member.lastOutcomeUnknown || member.state === 'killed' || member.state === 'working' || member.pendingWakeSeqs.length === 0) return;
     const session = this.store.getSession(member.swarmId);
-    if (!session || session.phase === 'completed' || !this.store.canDispatch(session.id)) return;
+    if (!session || session.phase === 'completed') return;
+    if (!this.canDispatch(session, member.id)) {
+      const owner = this.store.ownerOf(session.id);
+      if (owner && member.readOnly && member.cwd !== session.repoRootPath && this.store.canDispatch(session.id)) {
+        const issue = this.roomGuard?.workerIssue(owner, member.id);
+        if (issue && issue !== member.lastError) this.store.runMutation(() => { member.lastError = issue; });
+      }
+      return;
+    }
     // Wakes stay pending; resuming the integration delivers them.
     if (this.git.integrationHalt(session, member)) return;
     this.delivering.add(memberId);
@@ -1659,7 +1713,7 @@ export class SwarmService {
     };
     try {
       await this.store.flushDurable();
-      if (this.disposed || member.lastOutcomeUnknown || !this.store.canDispatch(session.id) ||
+      if (this.disposed || member.lastOutcomeUnknown || !this.canDispatch(session, member.id) ||
           this.store.getMember(memberId) !== member || this.store.getMember(memberId)?.state === 'killed' || !member.pendingWakeSeqs.length) return;
       if (this.runtime.get(memberId)?.stopping || this.runtime.isStopInFlight(memberId)) {
         retry = await this.stopForRelaunch(memberId);
@@ -1697,11 +1751,11 @@ export class SwarmService {
         if (!await this.stopForRelaunch(memberId)) return;
         rt = undefined;
       }
-      if (!this.store.canDispatch(session.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
+      if (!this.canDispatch(session, member.id) || this.gitHeld.has(memberId) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state === 'killed') return;
       rt ??= await this.startDriver(session, member) ?? undefined;
       // A kill that began while the driver was starting owns the worktree now.
-      if (!rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id) || this.store.getMember(memberId)?.state === 'killed') return;
+      if (!rt || this.gitHeld.has(memberId) || !this.canDispatch(session, member.id) || this.store.getMember(memberId)?.state === 'killed') return;
       // The ceiling may have dropped while the driver opened: never hand a new turn to a wider runtime.
       if (this.runtimeIsStale(member, rt)) {
         retry = await this.stopForRelaunch(memberId);
@@ -1714,11 +1768,11 @@ export class SwarmService {
         const captured = await this.deps.snapshotManager.capture(member.cwd, { trigger: 'pre-turn', agentId: memberId, turnKey, label: `回合前基线 · @${member.name}` });
         const snapshotId = captured.snapshot.snapshotId;
         this.folderTurns.set(memberId, { root: member.cwd, snapshotId, turnKey });
-        if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id)) return;
+        if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.canDispatch(session, member.id)) return;
         this.store.runMutation(() => { member.lastSnapshotId = snapshotId; });
         await this.store.flushDurable();
       }
-      if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.store.canDispatch(session.id)) return;
+      if (rt.stopping || this.runtime.get(memberId) !== rt || this.gitHeld.has(memberId) || !this.canDispatch(session, member.id)) return;
       const prompt = this.composePrompt(session, member, seqs, rt.needsPreamble);
       const freshThread = rt.needsPreamble;
       this.store.runMutation(() => {
@@ -1749,8 +1803,17 @@ export class SwarmService {
         budget: freshThread ? { kind: 'first' } : { kind: 'rollover' },
         hasQuery: true, canWrite: false,
       }) : '';
-      if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.store.canDispatch(session.id) || member.lastOutcomeUnknown ||
+      if (this.disposed || this.gitHeld.has(memberId) || rt.stopping || this.runtime.get(memberId) !== rt || rt.turnKey !== turnKey || !this.canDispatch(session, member.id) || member.lastOutcomeUnknown ||
           this.store.getMember(memberId)?.state !== 'working') {
+        if (!this.canDispatch(session, member.id) && !this.store.isReadOnly() && this.store.getMember(memberId)?.state !== 'killed') {
+          if (rt.turnKey === turnKey) rt.turnKey = null;
+          timeline.endActiveTurn('interrupted', 'workspace paused before dispatch');
+          this.store.runMutation(() => {
+            member.state = 'stopped';
+            member.pendingWakeSeqs = [...new Set([...seqs, ...member.pendingWakeSeqs])];
+          });
+          gated = true;
+        }
         settleOutbox({ state: 'cancelled', reason: 'dispatch_aborted_before_send' });
         return;
       }
@@ -1833,7 +1896,7 @@ export class SwarmService {
       this.delivering.delete(memberId);
       const fresh = this.store.getMember(memberId);
       if (fresh?.state === 'waiting' && !fresh.pendingWakeSeqs.length) this.changed(session.id, 'member:idle');
-      if (!gated && fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
+      if (!gated && this.canDispatch(session, member.id) && fresh && fresh.state !== 'killed' && fresh.pendingWakeSeqs.length > 0 && (retry || (fresh.state === 'waiting' && !failed))) this.pump(memberId);
       if (admitted) this.admission.poke();
       if (admitted && !this.folderTurns.has(memberId) && !this.folderFinalizing.has(memberId) && !this.runtime.get(memberId)?.turnKey && !this.awaitingExit.has(memberId)) this.admission.releaseWrite(memberId);
     }
@@ -1845,6 +1908,7 @@ export class SwarmService {
     this.folderFinalizing.add(memberId);
     this.folderTurns.delete(memberId);
     try {
+      if (turn.detached) return; // Never snapshot a replacement at the old path.
       if (this.deps.snapshotManager) {
         const captured = await this.deps.snapshotManager.capture(turn.root, { trigger: 'post-turn', agentId: memberId, turnKey: turn.turnKey, parentId: turn.snapshotId });
         const member = this.store.getMember(memberId);
@@ -1937,7 +2001,8 @@ export class SwarmService {
         ...(this.memberInstructions(session, member) ? { developerInstructions: this.memberInstructions(session, member)! } : {}),
         swarmId: session.id, memberId: member.id, memberName: member.name, roleKind: member.roleKind, cliId: member.cliId,
         cwd: member.cwd, policy, permission, executionScope: 'sandboxed-worker', credentials: { url: this.deps.endpointUrl(), token },
-        approvedTools: swarmApprovedTools(member.roleKind), requiredTool: SWARM_REQUIRED_TOOL, events,
+        approvedTools: [...swarmApprovedTools(member.roleKind),
+          ...(!permission.readOnly && this.officeCaller(caller) ? ['OfficeEdit']:[])], requiredTool: SWARM_REQUIRED_TOOL, events,
       });
     } catch (error) {
       this.tokens.revoke(token);
@@ -1967,7 +2032,7 @@ export class SwarmService {
     const settleLaunch = (outcome: OutboxOutcome) => {
       if (launchId && !this.store.isReadOnly()) this.deps.outbox!.settle(launchId, outcome);
     };
-    if (this.disposed || this.gitHeld.has(member.id) || member.state === 'killed' || !this.store.canDispatch(session.id)) {
+    if (this.disposed || this.gitHeld.has(member.id) || member.state === 'killed' || !this.canDispatch(session, member.id)) {
       settleLaunch({ state: 'cancelled', reason: 'launch_aborted_before_start' });
       return null;
     }
@@ -1976,7 +2041,10 @@ export class SwarmService {
       started = await startAgentProcess<MemberRuntime>({
         resumeId: member.providerSessionId,
         ...(this.deps.prepareLaunch ? { prepare: () => this.deps.prepareLaunch!({ cliId: member.cliId, cwd: member.cwd }) } : {}),
-        launch: (resume) => this.launchMember(session, member, resume),
+        launch: (resume) => {
+          if (!this.canDispatch(session, member.id)) throw Error('请先核对成员所属仓库与工作树。');
+          return this.launchMember(session, member, resume);
+        },
         open: (rt, resume) => rt.driver.open({
           cwd: member.cwd, model: member.model, effort: member.effort, policy: rt.policy, permission: rt.permission, network: rt.network,
           executionScope: 'sandboxed-worker',

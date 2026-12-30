@@ -68,7 +68,6 @@ spec('03-tab-switch-and-keepalive', 'tab switching, settings overlay and termina
   // Add the folder through the real UI.
   const dialogsApi = dialogs(first);
   await dialogsApi.nextOpenDialog({ filePaths: [project] });
-  await dialogsApi.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await addFolderViaUi(page);
   await waitFor('project folder in sidebar', async () => {
     return (await page.locator('.terminal-directory-open').allTextContents()).some((text) => text.trim() === 'project');

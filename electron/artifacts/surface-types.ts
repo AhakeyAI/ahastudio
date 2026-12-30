@@ -9,6 +9,7 @@ export type ArtifactSurfaceKind =
   | 'office-word'
   | 'office-ppt'
   | 'office-excel'
+  | 'media' | 'unknown'
   | 'native-window' | 'mobile-simulator' | 'terminal-cli';
 
 export type ArtifactRenderHost = 'web-contents-view' | 'renderer-dom' | 'renderer-xterm';

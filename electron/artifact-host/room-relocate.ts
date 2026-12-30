@@ -1,6 +1,7 @@
 import { workspaceKey } from '../snapshots/snapshot-manager.js';
+import { RoomDirectory } from './room-directory.js';
 import { RoomHistory } from './room-turn.js';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
@@ -13,7 +14,7 @@ function key(p: string) {
   const path = resolve(p).split(sep).join('/');
   return ['darwin', 'win32'].includes(process.platform) ? path.toLowerCase() : path;
 }
-function identity(root: string) {
+export function identity(root: string) {
   try {
     const s = statSync(root, { bigint: true });
     accessSync(root, constants.R_OK);
@@ -24,6 +25,32 @@ function identity(root: string) {
   }
   return '';
 }
+// Synchronous at admission: an async Git inspection alone leaves a gap before
+// launching a driver or reusing a warm process. Never trust just the saved path.
+function metadata(path: string) {
+  const st = lstatSync(path);
+  if (!st.isFile() || st.size > 8192) throw Error('无效的 Git 元数据');
+  return readFileSync(path, 'utf8').trim();
+}
+export function roomRepository(root: string) {
+  const entry = join(root, '.git');
+  if (!existsSync(entry)) return;
+  try {
+    const linked = lstatSync(entry).isFile();
+    const link = linked && metadata(entry).match(/^gitdir: (.+)$/)?.[1];
+    const dir = link ? resolve(root, link) : entry;
+    if (!identity(dir)) return;
+    const common = linked ? resolve(dir, metadata(join(dir, 'commondir'))) : dir;
+    const proof = identity(common);
+    const head = metadata(join(dir, 'HEAD'));
+    const branch = head.match(/^ref: refs\/heads\/(.+)$/)?.[1];
+    if (!proof || linked && resolve(dir, metadata(join(dir, 'gitdir'))) !== entry) return;
+    // A packed or reftable repository is never safe for a legacy shared writer.
+    const ready = !branch || existsSync(join(common, 'refs', 'heads', branch)) ||
+      existsSync(join(common, 'packed-refs')) || existsSync(join(common, 'reftable'));
+    return { proof, linked, branch, ready, dir: identity(dir) };
+  } catch { return; }
+}
 export function overlaps(path: string, others: string[]) {
   const a = key(path);
   if (others.some((p) => key(p) === a)) throw Error('此目录已绑定其他项目');
@@ -31,6 +58,7 @@ export function overlaps(path: string, others: string[]) {
 }
 type Pin = { root: string; identity: string; hash: string; history: string };
 export class RoomRelocate {
+  readonly directory: RoomDirectory;
   private busy = false;
   private pins = new Map<string, Pin>();
   constructor(
@@ -42,7 +70,19 @@ export class RoomRelocate {
     private confirm: (message: string, path: string) => Promise<boolean>,
     private blocked: (id: string) => boolean,
     private list?: (key: string) => Promise<Record<string, unknown>[]>,
-  ) {}
+  ) {
+    this.directory = new RoomDirectory(dir, store, async (id, root) => {
+      try {
+        const pin = JSON.parse(await readFile(this.file(id, root), 'utf8')) as Pin;
+        if (!pin.identity || pin.root !== root || !pin.history || typeof pin.history !== 'string')
+          throw Error('原目录记录异常，请核实后重试。');
+        return pin.history;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return root;
+        throw e;
+      }
+    });
+  }
   private project(id: string) {
     const ws = this.store.getWorkstream(id);
     if (!ws || ws.isDefault || ws.repos.length !== 1 || id !== this.store.getActiveWorkstreamId())
@@ -84,9 +124,20 @@ export class RoomRelocate {
     if (pin) this.pins.set(root, pin);
     if (!current || (pin && pin.identity !== current)) return { valid: false };
     if (initialize) {
-      if ((await this.binding.inspect(root)).rootPath !== root) throw Error('目录授权失效');
+      const inspected = await this.binding.inspect(root);
+      if (inspected.rootPath !== root) throw Error('目录授权失效');
       const { dirtyHash } = await this.binding.snapshots.measureWorkingDigest(root);
       if (identity(root) !== current || this.project(id).repos[0].rootPath !== root) return { valid: false };
+      // A first commit outside the app can turn a previously unborn binding
+      // into a worktree-capable project before the first worker is spawned.
+      const repo = this.project(id).repos[0];
+      if (inspected.gitState === 'ready' && repo.gitState !== 'ready' && !this.store.isWorkstreamReadOnly(id)) {
+        this.store.refreshRepoCapabilities(id, repo.repoId, {
+          kind: 'git', gitState: 'ready', defaultBranch: inspected.branch ?? 'main',
+        });
+        await this.store.flushDurable();
+        if (identity(root) !== current || this.project(id).repos[0].rootPath !== root) return { valid: false };
+      }
       pin = { root, identity: current, hash: dirtyHash, history: pin?.history ?? root };
       await this.save(id, pin);
       this.pins.set(root, pin);
@@ -98,7 +149,7 @@ export class RoomRelocate {
     if (identity(root) && this.valid(root)) throw Error('目录已恢复，请重新打开项目');
     return root;
   }
-  async archive(id: string, snapshotId?: string, path?: string) {
+  async archive(id: string, snapshotId?: string, path?: string, roomId?: string) {
     const root = this.project(id).repos[0].rootPath;
     const original = this.history(root);
     const key = workspaceKey(original);
@@ -106,7 +157,8 @@ export class RoomRelocate {
       id: String(v.snapshotId),
       label: String(v.label),
     }));
-    const rows = (await new RoomHistory(this.dir, original).load()).map(({ name, text }) => ({ name, text }));
+    const history = roomId ? this.directory.history({ workstreamId: id, roomId }) : new RoomHistory(this.dir, original);
+    const rows = (await history.load()).map(({ name, text }) => ({ name, text }));
     if (snapshotId && !versions.some((v) => v.id === snapshotId)) throw Error('快照已过期或不属于该项目');
     const files = snapshotId
       ? Object.keys((await this.binding.snapshots.openSnapshotFiles(key, snapshotId)).entries)

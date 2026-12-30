@@ -42,6 +42,7 @@ export interface WorkerWorktreePlacementInput {
   branch?: string;
   baseBranch?: string;
   reusingTerminalCwd?: string;
+  canCreate?: () => boolean;
   beforeWorktreeCreate?: (plan: {
     cwd: string; worktreePath: string; branch: string; repoRootPath: string;
   }) => Promise<void>;
@@ -187,6 +188,7 @@ export async function prepareWorkerWorktreePlacement(
     cwd: targetWorktreePath, worktreePath: targetWorktreePath, branch: desiredBranch, repoRootPath: mainWorktreeRoot,
   });
   let created = await addGitWorktree({
+    canCreate: input.canCreate,
     cwd: mainWorktreeRoot,
     worktreePath: targetWorktreePath,
     newBranch: desiredBranch,
@@ -196,6 +198,7 @@ export async function prepareWorkerWorktreePlacement(
   let createdNewBranch = created.ok;
   if (!created.ok && !created.setupFailed && input.branch?.trim() && /already exists/i.test(created.error)) {
     created = await addGitWorktree({
+      canCreate: input.canCreate,
       cwd: mainWorktreeRoot,
       worktreePath: targetWorktreePath,
       branch: desiredBranch,

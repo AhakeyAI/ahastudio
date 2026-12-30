@@ -25,31 +25,6 @@ export async function verifyPickedFolder(ctx: IpcContext, path: string) {
     throw Error('所选目录已变化，请重新选择文件夹。');
 }
 
-// S6: surface the implicit grant. Picking a folder hands every Worker in
-// the meeting Read/Write/Bash access to that path and all subdirectories.
-// We want one moment of friction here so the user isn't surprised when a
-// Worker starts modifying files later.
-// Re-fetch liveWindow because the pick is async — the user may have cmd-Q'd
-// between picking and confirming.
-async function confirmCwdGrant(ctx: IpcContext, picked: string): Promise<string | null> {
-  const winConfirm = ctx.liveWindow();
-  if (!winConfirm) return null;
-  const confirm = await dialog.showMessageBox(winConfirm, {
-    type: 'warning',
-    title: '确认工作目录',
-    message: 'Worker 将获得文件和命令行访问权限',
-    detail:
-      `AhaStudio 的 Worker 将可以在以下目录中读取、写入文件和执行命令：\n\n${picked}\n\n` +
-      '包括所有子目录。除非你在设置中启用自动批准，否则每次工具调用仍需你确认。',
-    buttons: ['取消', '确认'],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  });
-  if (confirm.response !== 1) return null;
-  return picked;
-}
-
 export interface DialogIpcOptions {
   /** Defaults to the main window's top frame. */
   authorize?: SenderPolicy;
@@ -68,14 +43,13 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
       properties: ['openDirectory', 'createDirectory'],
       defaultPath: homedir(),
     });
-    if (res.canceled || res.filePaths.length === 0) return null;
-    const picked = await confirmCwdGrant(ctx, res.filePaths[0]);
-    if (picked) {
-      try {
-        const root = await realpath(picked);
-        pickedFolders.set(win, { root, identity: await folderIdentity(root) });
-      } catch { /* Keep the normal picker result. Room preflight will reject a stale path. */ }
-    }
+    if (res.canceled || !res.filePaths[0] || ctx.liveWindow() !== win) return null;
+    const picked = res.filePaths[0];
+    try {
+      const root = await realpath(picked);
+      const identity = await folderIdentity(root);
+      pickedFolders.set(win, { root, identity });
+    } catch { /* Keep the normal picker result. Room preflight will reject a stale path. */ }
     return picked;
   });
 
@@ -100,9 +74,7 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
     return res.filePaths[0];
   });
 
-  // Grant confirmation only — used by the in-app directory picker (handheld
-  // mode), which browses via dialog:list-dir and then confirms here so both
-  // flows end at the identical warning messagebox.
+  // Choosing a directory in the in-app picker completes the selection.
   ipc.handle('dialog:confirm-cwd', async (_event, payload) => {
     const picked =
       typeof payload === 'object' && payload !== null
@@ -111,11 +83,10 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
     if (typeof picked !== 'string' || picked.length === 0 || picked.length > MAX_PATH_LENGTH) {
       return null;
     }
-    return confirmCwdGrant(ctx, picked);
+    return ctx.liveWindow() ? picked : null;
   });
 
-  // A folder dragged in from the OS file manager: it must be an existing absolute directory, and
-  // adding it goes through the same grant confirmation as the picker.
+  // A folder dropped from the OS must be an existing absolute directory.
   ipc.handle('dialog:add-dropped-folder', async (_event, payload) => {
     const raw =
       typeof payload === 'object' && payload !== null
@@ -130,8 +101,7 @@ export function registerDialogIpc(ctx: IpcContext, options: DialogIpcOptions = {
     } catch {
       return { ok: false, reason: 'missing' };
     }
-    const confirmed = await confirmCwdGrant(ctx, target);
-    return confirmed ? { ok: true, path: confirmed } : { ok: false, reason: 'cancelled' };
+    return ctx.liveWindow() ? { ok: true, path: target } : { ok: false, reason: 'cancelled' };
   });
 
   // Directory listing for the in-app picker: subdirectories only, sorted by

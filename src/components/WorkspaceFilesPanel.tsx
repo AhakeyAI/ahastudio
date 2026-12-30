@@ -31,6 +31,7 @@ export interface TreeDecorations {
   dirs: Set<string>;
 }
 
+import { SystemFileActions } from './artifacts/SystemFileActions';
 export function WorkspaceFilesPanel({
   rootPath,
   decorations,
@@ -159,8 +160,9 @@ export function WorkspaceFilesPanel({
       const kind: import('../types').ArtifactSurfaceKind|undefined=
         /^html?$/.test(ext)?'web-static':/^(md|markdown)$/.test(ext)?'markdown':
         /^(png|jpe?g|gif|webp|bmp|svg)$/.test(ext)?'image':
-        ext==='pdf'?'office-pdf':ext==='docx'?'office-word':ext==='pptx'?'office-ppt':ext==='xlsx'?'office-excel':
-        /^(txt|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(ext)?'code-diff':undefined;
+        ext==='pdf'?'office-pdf':ext==='docx'?'office-word':ext==='pptx'?'office-ppt':/^(xlsx|csv)$/.test(ext)?'office-excel':
+        /^(mp4|webm|mov|mp3|wav|m4a|ogg|flac)$/.test(ext)?'media':
+        /^(txt|log|ini|env|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(ext)?'code-diff':projectRoom?'unknown':undefined;
       const directHtml = projectRoom && !entry.isSymlink && entry.kind === 'file' && /\.html?$/i.test(entry.name);
       const row = (
         <button
@@ -173,7 +175,7 @@ export function WorkspaceFilesPanel({
           onClick={() =>
             isDir
               ? toggleDir(entry.relativePath)
-              : !entry.isSymlink && kind && (directHtml || kind!=='web-static') && kind!=='markdown' && kind!=='code-diff' && onOpenArtifact
+              : !entry.isSymlink && kind && (directHtml || kind!=='web-static') && (projectRoom || kind!=='markdown' && kind!=='code-diff') && onOpenArtifact
               ? onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})
               : onPreview({ kind: 'file', rootPath, relativePath: entry.relativePath })
           }
@@ -199,6 +201,7 @@ export function WorkspaceFilesPanel({
       );
       if (!isDir && !directHtml && !entry.isSymlink && kind && onOpenArtifact) {
         rows.push(<div className="art-file" key={entry.relativePath}>{row}
+          {kind === 'unknown' && <SystemFileActions cwd={rootPath} entry={entry.relativePath} compact/>}
           <button type="button" title="在产物舞台预览" aria-label={'在产物舞台预览 ' + entry.name}
             onClick={()=>onOpenArtifact({cwd:rootPath,kind,entry:entry.relativePath})}>预览</button>
         </div>);

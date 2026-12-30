@@ -90,8 +90,9 @@ import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RoomHost } from '../dist-electron/artifact-host/room-host.js';
 import { RoomThreadPool } from '../dist-electron/artifact-host/room-thread-pool.js';
+import { WebProbeController } from '../dist-electron/artifact-host/web-probe-controller.js';
 
-async function fixture(t, environment) {
+async function fixture(t, environment, coordination, address) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'room-team-')));
   const history = join(root, 'private');
   const d = {
@@ -157,7 +158,10 @@ async function fixture(t, environment) {
     descriptor: () => d,
     versions: async () => ({ snapshots: [] }),
     roomProbe: async () => {},
-    workspaceBinding: { switchVersion: async () => {}, snapshots: { matchesWorking: async () => true } },
+    workspaceBinding: {
+      switchVersion: async (_id, _key, _guard, beforeMount) => beforeMount?.(),
+      snapshots: { matchesWorking: async () => true },
+    },
     evidenceService: { getActivePacket: () => f.packet, onSelectionChange: () => () => {} },
     validatePacket: async () => true,
     layers: {
@@ -200,8 +204,16 @@ async function fixture(t, environment) {
       return f.confirmed;
     },
     environment,
+    undefined,
+    undefined,
+    coordination,
+    address && {
+      alive: () => true, runMode: () => 'confirm',
+      history: () => (f.history = new RoomHistory(history, address.roomId)),
+      select: async () => ({ address }),
+    },
   );
-  f.open = () => room.toggle(host, 'a', true);
+  f.open = () => room.toggle(host, 'a', true, address);
   f.close = () => room.closeAll();
   f.act = (op, value) => room.action('a', op, value);
   f.ask = (text) => f.act('ask', { text });
@@ -218,6 +230,197 @@ async function fixture(t, environment) {
     await rm(root, { recursive: true, force: true });
   });
   return Object.assign(f, { agents, room, host, d });
+}
+test('room reserves the first of ten versions for live and preserves the active historical row', async (t) => {
+  const f = await fixture(t);
+  const snapshots = Array.from({ length: 13 }, (_, i) => ({
+    snapshotId: String(20 - i).padStart(64, '0'), label: '历史 ' + i, pinned: Number(i === 8 || i === 12),
+    createdAt: 1798543200000 - i * 60000,
+  }));
+  f.host.versions = async () => ({ snapshots });
+  f.d.snapshotId = snapshots[0].snapshotId;
+  await f.act('version', 'list');
+  const { versions, versionPageSize } = f.state.dock;
+  assert.equal(versionPageSize, 4);
+  assert.equal(versions.length, 9);
+  assert.deepEqual(versions.map(v => v.label), [8, 1, 2, 3, 4, 5, 6, 7, 9].map(i => '历史 ' + i));
+  assert.deepEqual(versions.map(v => v.createdAt), [8, 1, 2, 3, 4, 5, 6, 7, 9].map(i => snapshots[i].createdAt));
+  assert.equal(snapshots.length, 13);
+  f.historical = true;
+  f.host.workspaceBinding.snapshots.workingVersion = async () => snapshots[0].snapshotId;
+  f.d.snapshotId = snapshots[11].snapshotId;
+  await f.act('version', 'list');
+  assert.equal(f.state.dock.versions.length, 9);
+  assert.equal(f.state.dock.versions.at(-1).key, f.d.snapshotId);
+  assert.equal(f.state.dock.versions.at(-1).label, snapshots[11].label);
+  assert.equal(f.state.dock.versions.at(-1).createdAt, snapshots[11].createdAt);
+  assert.equal(f.state.dock.working, snapshots[0].snapshotId);
+  f.host.workspaceBinding.snapshots.workingVersion = async () => f.d.snapshotId;
+  await f.act('version', 'list');
+  assert.equal(f.state.dock.historical, true);
+  assert.equal(f.state.dock.versions.some(v => v.key === f.d.snapshotId), false);
+  assert.equal(f.state.dock.versions.length, 9);
+});
+test('message replay is scoped to the original request and validates the target before draining', async (t) => {
+  const f = await fixture(t);
+  const version = 'a'.repeat(64);
+  f.d.snapshotId = version;
+  await f.ask('@小屿 核对初稿');
+  const messageId = f.state.rows.find(r => r.name === '我').id;
+  const replay = (snapshotId = version, id = messageId) =>
+    f.act('messageVersion', { messageId: id, snapshotId });
+  f.d.snapshotId = 'b'.repeat(64);
+  // A new live version has its own session scope. Warm that scope before failed replays.
+  await f.ask('@小屿 核对当前版本');
+  const warm = f.sent.at(-1).id;
+  assert.notEqual(warm, f.sent[0].id);
+  assert.equal(f.opened.length, 2);
+  await assert.rejects(f.act('version', version), /失效/);
+  await assert.rejects(replay(f.d.snapshotId), /失效/);
+  await assert.rejects(replay(version, 'other-room'), /失效/);
+  f.d.entry = 'other.md';
+  await assert.rejects(replay(), /其他产物/);
+  f.d.entry = 'a.md';
+  f.host.workspaceBinding.snapshots.hasRoomVersion = async () => false;
+  await assert.rejects(replay(), /失效/);
+  f.host.workspaceBinding.snapshots.hasRoomVersion = async (root, entry, id, linked) =>
+    root === f.d.workspaceRoot && entry === 'a.md' && id === version && linked;
+  f.host.workspaceBinding.switchVersion = async () => { throw Error('snapshot_file_missing'); };
+  await assert.rejects(replay(), /失效/);
+  assert.equal(f.closed.includes(warm), false);
+  await f.ask('@小屿 再次核对');
+  assert.equal(f.opened.length, 2);
+  assert.equal(f.sent.at(-1).id, warm);
+  f.host.workspaceBinding.switchVersion = async (id, key, _, beforeMount) => {
+    assert.equal(key, version);
+    await beforeMount();
+    assert.equal(f.closed.includes(warm), true);
+    f.historical = true;
+    f.d.snapshotId = version;
+  };
+  f.host.workspaceBinding.snapshots.workingVersion = async () => 'b'.repeat(64);
+  await replay();
+  assert.equal(f.state.dock.historical, true);
+  assert.deepEqual(f.state.dock.versions, []);
+});
+for (const [historical, key] of [[true, 'working'], [true, 'latest'], [false, 'latest']]) {
+  test(`room keeps warm readers until ${historical ? 'historical' : 'live'} → ${key} can mount`, async t => {
+    const f = await fixture(t);
+    f.historical = historical;
+    f.d.snapshotId = 'a'.repeat(64);
+    f.host.workspaceBinding.snapshots.matchesWorking = async () => false;
+    await f.ask('@小屿 核验版本');
+    const warm = f.sent.at(-1).id, usage = f.state.usage;
+    assert.ok(usage);
+    let ready = false;
+    f.host.workspaceBinding.switchVersion = async (_id, version, _guard, beforeMount) => {
+      assert.equal(version, 'working');
+      assert.equal(f.closed.includes(warm), false);
+      if (!ready) throw Error('snapshot_file_missing');
+      await beforeMount();
+      assert.equal(f.closed.includes(warm), true);
+      f.historical = false;
+      f.d.snapshotId = 'b'.repeat(64);
+    };
+    await assert.rejects(f.act('version', key), /snapshot_file_missing/);
+    assert.equal(f.state.dock.historical, historical);
+    assert.equal(f.state.usage, usage);
+    await f.ask('@小屿 再核验');
+    assert.equal(f.sent.at(-1).id, warm);
+    ready = true;
+    await f.act('version', key);
+    assert.equal(f.state.dock.historical, false);
+    assert.equal(f.state.usage, '');
+    await f.ask('@小屿 确认新版');
+    assert.notEqual(f.sent.at(-1).id, warm);
+  });
+}
+for (const key of ['working', 'latest']) {
+  test('failed room metadata write keeps the reader and releases any parking waiter · ' + key, async t => {
+    const address = { workstreamId: 'project', roomId: 'room' };
+    const f = await fixture(t, undefined, undefined, address);
+    f.historical = true;
+    f.d.snapshotId = 'a'.repeat(64);
+    await f.ask('@小屿 核验旧稿');
+    const warm = f.sent.at(-1).id, usage = f.state.usage;
+    const saved = await f.history.metadata();
+    assert.ok(usage && Object.keys(saved.threads).length);
+    let park, mounts = 0;
+    f.host.workspaceBinding.switchVersion = async (_id, version, _guard, beforeMount) => {
+      assert.equal(version, 'working');
+      await beforeMount();
+      assert.deepEqual(f.closed, [warm]);
+      mounts++;
+      f.historical = false;
+      f.d.snapshotId = 'b'.repeat(64);
+    };
+    const persist = f.history.persist.bind(f.history);
+    f.history.persist = async next => {
+      if (key === 'latest') park = f.room.park('a');
+      assert.ok(f.room.showing(address));
+      assert.deepEqual(next, { ...saved, threads: {} });
+      throw Error('EACCES');
+    };
+    await assert.rejects(f.act('version', key), /EACCES/);
+    f.history.persist = persist;
+    if (park) {
+      assert.deepEqual(await park, { keep: true });
+      await f.room.enter(f.host, 'a', address);
+    }
+    assert.equal(mounts, 0);
+    assert.deepEqual(f.closed, []);
+    assert.deepEqual(await f.history.metadata(), saved);
+    assert.equal(f.state.usage, usage);
+    assert.ok(f.state.dock.historical && !f.state.dock.versionBusy);
+    await f.ask('@小屿 继续旧稿');
+    assert.equal(f.sent.at(-1).id, warm);
+    await f.act('version', key);
+    assert.equal(mounts, 1);
+    assert.deepEqual(await f.history.metadata(), { ...saved, threads: {} });
+    assert.equal(f.state.usage, '');
+    await f.ask('@小屿 确认新版');
+    assert.notEqual(f.sent.at(-1).id, warm);
+  });
+}
+for (const duringCommit of [false, true]) {
+  test('parking a room ' + (duringCommit ? 'waits for retirement and mount' : 'cancels preparation without retiring a reader'), async t => {
+    const address = { workstreamId: 'project', roomId: 'room' };
+    const f = await fixture(t, undefined, undefined, address);
+    f.historical = true;
+    f.d.snapshotId = 'a'.repeat(64);
+    await f.ask('@小屿 核验旧稿');
+    const warm = f.sent.at(-1).id, usage = f.state.usage;
+    let park, mounts = 0;
+    const leave = () => {
+      park = f.room.park('a');
+      assert.equal(f.room.showing(address), duringCommit);
+    };
+    const close = f.agents.close;
+    f.agents.close = async (...args) => {
+      if (duringCommit && args[0] === warm) leave();
+      await close(...args);
+    };
+    f.host.workspaceBinding.switchVersion = async (_id, key, _guard, beforeMount) => {
+      assert.equal(key, 'working');
+      if (!duringCommit) leave();
+      await beforeMount();
+      assert.ok(f.room.showing(address));
+      assert.ok(f.closed.includes(warm));
+      mounts++;
+      f.historical = false;
+      f.d.snapshotId = 'b'.repeat(64);
+    };
+    await f.act('version', 'working');
+    assert.deepEqual(await park, { keep: true });
+    assert.equal(f.room.showing(address), false);
+    assert.equal(mounts, Number(duringCommit));
+    assert.equal(f.closed.includes(warm), duringCommit);
+    await f.room.enter(f.host, 'a', address);
+    assert.equal(f.state.dock.historical, !duringCommit);
+    assert.equal(f.state.usage, duringCommit ? '' : usage);
+    await f.ask('@小屿 再核验');
+    assert.equal(f.sent.at(-1).id === warm, !duringCommit);
+  });
 }
 test('one prompt starts three independent jobs, only main writes, stop and queue are addressed', async (t) => {
   const f = await fixture(t);
@@ -361,7 +564,7 @@ test('compaction, summary rollover and idle expiry', async () => {
   await pool.drain();
   assert.deepEqual(closed, ['a', 'b', 'c']);
 });
-test('Windows refuses local recognition and playback without querying the cloud', async (t) => {
+test('Windows without a runtime refuses local recognition and playback without querying the cloud', async (t) => {
   const f = await fixture(t);
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   try {
@@ -376,6 +579,69 @@ test('Windows refuses local recognition and playback without querying the cloud'
     Object.defineProperty(process, 'platform', platform);
   }
 });
+test('Windows local dictation handles permission, device, silence and stale capture failures without cloud or TCC', async (t) => {
+  const f = await fixture(t);
+  const packets = [];
+  f.host.roomState = (_, s) => packets.push(s);
+  let usable = false, native = 0;
+  f.room.windowsModel = {
+    check: async () => usable,
+    status: () => ({ phase: usable ? 'ready' : 'missing' }),
+    cancel() {},
+  };
+  f.room.microphone = async () => { native++; throw Error('unexpected macOS permission call'); };
+  await assert.rejects(f.act('engine', 'local'), /本机模型/);
+  usable = true;
+  await f.room.windowsSpeech('local', 'a');
+  await f.close();
+  await f.open();
+  assert.equal(f.state.engine, 'local');
+  let previous;
+  for (const [code, hint] of [['denied', /Windows.*隐私/], ['missing', /连接输入设备/], ['busy', /占用/]]) {
+    await f.act('start');
+    const { captureId } = packets.findLast(s => s.audio === 'start');
+    if (previous) await f.act('micError', { captureId: previous, code: 'busy' });
+    assert.equal(f.room.recording, true);
+    await f.act('micError', { captureId, code });
+    assert.match(f.state.reply.error, hint);
+    assert.equal(f.room.recording, false);
+    assert.equal(f.state.engine, 'local');
+    previous = captureId;
+  }
+  await f.act('start');
+  const { captureId } = packets.findLast(s => s.audio === 'start');
+  await f.act('release');
+  await assert.rejects(f.act('finish', { captureId }), /有效语音/);
+  await f.act('start');
+  await f.act('cancel');
+  assert.equal(f.room.recording, false);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.creds, 0);
+  assert.equal(native, 0);
+  await assert.rejects(f.act('engine', 'cloud'), /配置讯飞/);
+  assert.equal(f.creds, 1);
+  assert.equal(f.state.engine, 'local');
+  f.room.credentials = () => ({ appId: 'fixture', apiKey: 'fixture', apiSecret: 'fixture' });
+  await f.act('engine', 'cloud');
+  await f.close();
+  await f.open();
+  assert.equal(f.state.engine, 'cloud');
+  await f.act('engine', 'text');
+  await f.close();
+  await f.open();
+  assert.equal(f.state.engine, 'text');
+  await f.close();
+  f.d.kind = 'web-static';
+  f.d.capabilities.snapshotSwitchable = false;
+  await f.open();
+  assert.equal(f.state.demo, true);
+  await assert.rejects(f.room.windowsSpeech('download', 'a'), /演示房/);
+  await assert.rejects(f.act('engine', 'cloud'), /演示房/);
+  await f.act('engine', 'local');
+  assert.equal(f.state.engine, 'local');
+  assert.equal(f.sent.length, 0);
+});
+
 test('voice engine and speech persist on macOS and closing a room does not fetch cloud secrets', async (t) => {
   if (process.platform !== 'darwin') return t.skip('macOS');
   const f = await fixture(t);
@@ -779,4 +1045,452 @@ test('R2 OpenCode keeps main read-only and replaces image blocks with temporary 
   await job;
   assert.equal(f.state.rows.find((r) => r.member === 'main').job.status, 'canceled');
   assert.equal(f.interrupts.length, 1);
+});
+
+async function webRoom(t, environment, coordination) {
+  const f = await fixture(t, environment, coordination);
+  const entry = 'http://127.0.0.1:4321/index.html';
+  Object.assign(f.d, {
+    kind: 'web-static', entry: 'index.html', sourceMode: 'snapshot', frozen: true, snapshotId: 'snapshot-a',
+  });
+  f.url = entry;
+  const wc = {
+    getURL: () => f.url, isDestroyed: () => false, focus() {},
+    executeJavaScriptInIsolatedWorld: async (_, [{ code }]) => code.includes('["poll"') ? null : true,
+  };
+  const workspace = { rootPath: f.d.workspaceRoot };
+  f.mount = () => new WebProbeController(wc, f.d, workspace, () => {}, entry);
+  f.probe = f.mount();
+  f.host.probeBridge = () => f.probe;
+  f.clears = 0;
+  f.host.roomProbe = async (_id, op) => {
+    assert.equal(op, 'clear');
+    f.clears++;
+    f.packet = null;
+  };
+  f.select = (label) => f.packet = {
+    token: label, label, workspace, sourceMode: 'snapshot', frozen: true, snapshotId: 'snapshot-a',
+    artifact: { artifactId: 'a', entry: 'index.html', kind: 'web-static' },
+    selection: { type: 'dom-area', items: [] }, excerpts: [],
+  };
+  return f;
+}
+const sentEvidence = (f) => JSON.parse(f.sent.at(-1).text.split('\n')[1]).evidence;
+
+test('web send consumes only the accepted packet and keeps it on failed preflight', async t => {
+  const installed = [];
+  const f = await webRoom(t, () => ({ installed }));
+  const old = f.select('原区域');
+  await assert.rejects(f.ask('@小屿 看这里'));
+  installed.push('codex');
+  await assert.rejects(f.ask('@不存在的成员 分析'));
+  const release = f.room.writerGate.begin(f.d.workspaceRoot);
+  await assert.rejects(f.ask('@林夏 改这里'), /结果未知/);
+  release();
+  f.host.workspaceBinding.snapshots.matchesWorking = async () => false;
+  await assert.rejects(f.ask('@林夏 改这里'), /历史版本只读/);
+  f.host.workspaceBinding.snapshots.matchesWorking = async () => true;
+  f.host.validatePacket = async () => false;
+  await assert.rejects(f.ask('@小屿 分析'), /选区已失效/);
+  f.host.validatePacket = async () => true;
+  await f.act('approval', 'confirm');
+  f.confirmed = false;
+  await assert.rejects(f.ask('@阿澈 不能发'), /取消/);
+  assert.equal(f.packet, old);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.clears, 0);
+  f.confirmed = true;
+  f.hold = true;
+  const send = f.ask('@小屿 原始请求');
+  await f.until(() => f.clears === 1);
+  const next = f.select('后续区域');
+  await f.until(() => f.sent.length === 1);
+  await assert.rejects(f.ask('@小屿 忙碌'), /成员正在处理/);
+  f.busy.clear();
+  await send;
+  assert.equal(sentEvidence(f).label, old.label);
+  assert.equal(f.packet, next);
+  assert.equal(f.clears, 1);
+  assert.equal(f.state.rows.at(-1).job.status, 'completed');
+});
+
+test('interrupted web crop survives restart for resume, queue retains its own token and rejects drift', async t => {
+  const f = await webRoom(t);
+  f.hold = true;
+  f.select('原选区');
+  const pending = f.ask('@阿澈 分析原区').catch(e => e);
+  await f.until(() => f.sent.length === 1);
+  const job = f.state.rows.at(-1).job.id;
+  await f.act('stop', { job, member: 'design' });
+  await pending;
+  await f.close();
+  await f.open();
+  assert.ok(f.state.rows.at(-1).savedSelection);
+  await f.act('approval', 'confirm');
+  const resumed = f.act('resume', { job, member: 'dev' });
+  await f.until(() => f.sent.length === 2);
+  assert.match(f.confirmation[1], /选区：原选区/);
+  assert.equal(sentEvidence(f).label, '原选区');
+  const queue = () => f.act('queue', { job: f.state.rows.at(-1).job.id, member: 'dev', text: '排队请求' });
+  f.select('新选区');
+  await queue();
+  f.busy.clear();
+  await resumed;
+  await f.until(() => f.sent.length === 3);
+  assert.equal(sentEvidence(f).label, '新选区');
+  assert.equal(f.clears, 2);
+  assert.equal(f.packet, null);
+  await queue();
+  const newer = f.select('最后选区');
+  f.busy.clear();
+  await f.until(() => !f.state.dock.busy && f.state.reply.error.includes('排队条件已变化'));
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.packet, newer);
+});
+
+test('web history rejects a changed root, artifact, snapshot or origin even with no active UI selection', async t => {
+  const f = await webRoom(t);
+  const original = f.select('原选区');
+  f.answer = JSON.stringify({ answer: '完成', assignments: [{ member: 'dev', question: '核对' }] });
+  await f.ask('@林夏 计划');
+  const job = f.state.rows.at(-1).job.id;
+  for (const [obj, prop, value] of [
+    [f.d, 'workspaceRoot', 'elsewhere'], [f.d, 'artifactId', 'other'], [f.d, 'entry', 'other.html'],
+    [f.d, 'snapshotId', 'snapshot-b'], [f, 'url', 'http://127.0.0.1:9876/index.html'],
+    [f, 'url', 'http://user@127.0.0.1:4321/index.html'],
+  ]) {
+    const before = obj[prop];
+    obj[prop] = value;
+    for (const action of ['review', 'delegate']) await assert.rejects(f.act(action, { job }), /选区已失效/);
+    obj[prop] = before;
+  }
+  assert.equal(f.sent.length, 1);
+  await f.act('review', { job });
+  assert.equal(sentEvidence(f).label, original.label);
+  f.select('明确的新选区');
+  await f.act('delegate', { job });
+  assert.equal(sentEvidence(f).label, '明确的新选区');
+  assert.equal(f.sent.at(-1).policy, 'read-only');
+});
+
+test('C1 only the matching project and delivery can dismiss a dirty warning, retaining unrelated errors', async t => {
+  const f = await fixture(t, undefined, {
+    attach: () => ({ id: 'ws', unknown: () => false, update() {}, state: () => ({}), release() {} }),
+    idle() {},
+  });
+  const root = f.d.workspaceRoot;
+  f.room.delivery(root, 'A', 'target_dirty');
+  assert.match(f.state.reply.error, /主目录有未提交/);
+  f.room.delivery(root + '-other', 'A', 'finalized');
+  f.room.delivery(root, 'B', 'finalized');
+  assert.match(f.state.reply.error, /主目录有未提交/);
+  f.room.delivery(root, 'A', 'finalized');
+  assert.equal(f.state.reply.error, '');
+  f.room.delivery(root, 'B', 'target_dirty');
+  f.host.evidenceService.getError = () => '无法读取网页选区';
+  f.room.delivery(root, 'B', 'finalized');
+  assert.equal(f.state.reply.error, '无法读取网页选区');
+});
+
+// Hold the acknowledgement, not the generated answer. Merely entering send()
+// says nothing about whether the real directory lease or driver accepted it.
+function delayDeliveries(f) {
+  const pending = [];
+  f.agents.send = (id, input) => {
+    const { promise, resolve } = Promise.withResolvers();
+    pending.push({ id, input, finish: status => resolve({ status, reason: '派发受阻' }) });
+    return promise;
+  };
+  return pending;
+}
+
+test('one web request retains the crop on all refusals and consumes once on the first actual acceptance', async t => {
+  const f = await webRoom(t);
+  const pending = delayDeliveries(f);
+  const old = f.select('原图');
+  const first = assert.rejects(f.ask('@阿澈 配色，@小屿 边界'), /未被接受/);
+  await f.until(() => pending.length === 2);
+  assert.equal(f.packet, old);
+  pending[1].finish('not_accepted');
+  pending[0].finish('not_accepted');
+  await first;
+  assert.equal(f.packet, old);
+  assert.equal(f.clears, 0);
+
+  const second = f.ask('@林夏 修改，@阿澈 配色，@小屿 边界');
+  await f.until(() => pending.length === 5);
+  for (const { input } of pending.slice(2)) assert.equal(JSON.parse(input.text.split('\n')[1]).evidence.label, '原图');
+  const main = pending.find(p => p.input.policy === 'workspace-write');
+  main.finish('not_accepted');
+  await f.until(() => f.closed.includes(main.id));
+  assert.equal(f.packet, old);
+  const [a, b] = pending.slice(2).filter(p => p !== main);
+  b.finish('accepted');
+  await f.until(() => f.clears === 1);
+  assert.equal(f.packet, null);
+  const newer = f.select('新图');
+  a.finish('accepted');
+  await second;
+  assert.equal(f.packet, newer);
+  assert.equal(f.clears, 1);
+  assert.deepEqual(f.state.rows.slice(-3).map(r => r.job.status).sort(), ['completed', 'completed', 'failed']);
+});
+
+test('unknown delivery keeps the web crop and the unresolved writer fence', async t => {
+  const f = await webRoom(t);
+  const original = f.select('原图');
+  f.agents.send = async () => ({ status: 'unknown_acceptance', reason: '没有回执' });
+  await assert.rejects(f.ask('@林夏 修改'), /没有回执/);
+  await assert.rejects(f.ask('@林夏 重试'), /结果未知/);
+  assert.equal(f.packet, original);
+  assert.equal(f.clears, 0);
+});
+
+test('an old receipt cannot interrupt a drag, a replacement crop, explicit clear or a different mount/version', async t => {
+  const f = await webRoom(t);
+  const pending = delayDeliveries(f);
+  await f.probe.attach();
+  t.after(() => f.probe.reset());
+  const send = async change => {
+    const count = pending.length;
+    const original = f.select('旧图' + count);
+    const done = f.ask('@小屿 核对');
+    await f.until(() => pending.length > count);
+    assert.equal(f.packet, original);
+    await change();
+    const expected = f.packet;
+    pending.at(-1).finish('accepted');
+    await done;
+    assert.equal(f.packet, expected);
+    assert.equal(f.clears, 0);
+  };
+  await send(async () => assert.ok(await f.probe.setMode('area')));
+  assert.equal(f.probe.selectionGesture, undefined);
+  await f.probe.setMode('operate');
+  await send(async () => {
+    await f.probe.setMode('area');
+    await f.probe.setMode('operate');
+  });
+  await send(() => f.select('重选完成'));
+  await send(() => { f.packet = null; });
+  await send(() => { f.probe = f.mount(); });
+  await send(() => { f.d.snapshotId = 'snapshot-b'; });
+  f.d.snapshotId = 'snapshot-a';
+  await send(() => { f.d.artifactId = 'new-artifact'; });
+  f.d.artifactId = 'a';
+  await send(() => { f.host.ownsRoom = () => false; });
+});
+
+test('post-acceptance failure or an immediate input request never restores a sent crop', async t => {
+  const f = await webRoom(t);
+  const pending = delayDeliveries(f);
+  f.agents.getTimeline = () => ({ turns: [{ status: 'failed', items: [] }] });
+  for (const needsInput of [false, true]) {
+    f.agents.roomNeedsInput = () => needsInput;
+    const count = pending.length;
+    const original = f.select('原图' + count);
+    const done = assert.rejects(f.ask('@小屿 核对'));
+    await f.until(() => pending.length > count);
+    assert.equal(f.packet, original);
+    pending.at(-1).finish('accepted');
+    await f.until(() => f.clears === count + 1);
+    await done;
+    assert.equal(f.packet, null);
+    assert.equal(f.state.rows.at(-1).job.status, 'failed');
+  }
+});
+
+test('a pending dispatch losing model or coordinator eligibility does not consume the selected page', async t => {
+  let claims = 0;
+  const f = await webRoom(t, () => ({ installed: ['codex', 'claude'] }), {
+    attach: () => ({ id: 'ws', unknown: () => false, update() {}, state: () => ({}), release() {} }),
+    idle() {}, finish() {},
+    claim: async () => { claims++; throw Error('编排权限已失效'); },
+  });
+  const original = f.select('保持原图');
+  await assert.rejects(f.ask('@林夏 修改'), /编排权限已失效/);
+  assert.equal(claims, 1);
+  assert.equal(f.packet, original);
+  const create = f.agents.createReady;
+  f.agents.createReady = async opts => {
+    const session = await create(opts);
+    f.room.setPreferredCli('claude');
+    return session;
+  };
+  await assert.rejects(f.ask('@小屿 检查'), /全局默认已变化/);
+  assert.equal(f.packet, original);
+  assert.equal(f.clears, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+async function officeRoom(t) {
+  const { DocumentHost } = await import('../dist-electron/artifact-host/document-host.js');
+  const { ArtifactEvidenceService } = await import('../dist-electron/artifacts/evidence-service.js');
+  const { book } = await import('./fixtures/office.mjs');
+  const f = await fixture(t);
+  Object.assign(f.d, { kind: 'office-excel', entry: '表.xlsx', snapshotId: 'a'.repeat(64) });
+  const bytes = await book();
+  const events = [];
+  const evidence = new ArtifactEvidenceService();
+  const snapshots = f.host.workspaceBinding.snapshots;
+  snapshots.readSnapshotBuffer = async () => bytes;
+  const docs = new DocumentHost(
+    { webContents: { send: (_, state) => events.push(state) } },
+    { snapshots, scene: () => undefined },
+    evidence,
+  );
+  const mount = () => docs.mount('a', f.d, { rootPath: f.d.workspaceRoot });
+  mount();
+  f.host.evidenceService = evidence;
+  f.host.documents = docs;
+  f.host.validatePacket = (id, token) => docs.command(id, 'validate', token);
+  f.host.roomProbe = (id, op) => docs.command(id, op === 'locate' ? 'highlight' : op, active()?.token);
+  const pick = (rangeA1, drag) => docs.select('a', f.d.snapshotId, { type: 'sheet-cells', sheet: '一月', rangeA1 }, drag);
+  const drag = (token, action = 'start') => docs.officeDrag('a', f.d.snapshotId, action, token);
+  const mode = (value) => docs.command('a', 'mode', undefined, value);
+  const active = () => evidence.getActivePacket('a');
+  return { f, snapshots, bytes, events, mount, pick, mode, active, drag };
+}
+
+test('office selection replaces atomically, cancellation and remount discard pending reads', async t => {
+  const { snapshots, bytes, events, mount, pick, mode, active } = await officeRoom(t);
+  const { packet } = await pick('C3:C3');
+  await mode('area');
+  assert.equal(active().token, packet.token);
+  const read = Promise.withResolvers();
+  snapshots.readSnapshotBuffer = () => read.promise;
+  const pending = pick('A1:C3');
+  await mode('operate');
+  read.resolve(bytes);
+  await assert.rejects(pending, /选区已变更/);
+  assert.equal(active().token, packet.token);
+
+  await mode('area');
+  await assert.rejects(pick('A1:G9'), /选区无效/);
+  assert.equal(active().token, packet.token);
+  assert.equal(events.at(-1).mode, 'area');
+  const offset = events.length;
+  const stale = pick('A1:A1');
+  const latest = pick('A1:C3');
+  await assert.rejects(stale, /选区已变更/);
+  const next = await latest;
+  assert.deepEqual(events.slice(offset).map(s => [s.mode, s.packet?.token]), [['operate', next.packet.token]]);
+  const old = pick('C3:C3');
+  mount();
+  await assert.rejects(old);
+  assert.equal(active(), null);
+});
+
+test('office receipt keeps refusals retryable and protects newer gestures and slower recipients', async t => {
+  const { f, pick, mode, active } = await officeRoom(t);
+  const pending = delayDeliveries(f);
+  const { packet } = await pick('A1:C3');
+  const refused = assert.rejects(f.ask('@小屿 看表格'), /未被接受/);
+  await f.until(() => pending.length === 1);
+  pending[0].finish('not_accepted');
+  await refused;
+  assert.equal(active().token, packet.token);
+  const retry = f.ask('@小屿 看表格，@阿澈 看布局');
+  await f.until(() => pending.length === 3);
+  pending[1].finish('accepted');
+  await f.until(() => active() === null);
+  assert.equal(await pending[2].input.validateBeforeDispatch(), true);
+  const next = await pick('C3:C3');
+  pending[2].finish('accepted');
+  await retry;
+  assert.equal(active().token, next.packet.token);
+
+  const late = f.ask('@小屿 再检查');
+  await f.until(() => pending.length === 4);
+  await mode('area');
+  await mode('operate');
+  pending[3].finish('accepted');
+  await late;
+  assert.equal(active().token, next.packet.token);
+});
+
+test('office pointerdown supersedes a read before pointerup, including Escape and abandoned drags', async t => {
+  const { snapshots, bytes, events, pick, mode, active, drag } = await officeRoom(t);
+  const { packet } = await pick('B2:B2');
+  for (const cancel of [true, false]) {
+    await mode('area');
+    const offset = events.length;
+    const read = Promise.withResolvers();
+    snapshots.readSnapshotBuffer = () => read.promise;
+    drag('first');
+    const stale = pick('C3:C3', 'first');
+    drag('second');
+    read.resolve(bytes);
+    await assert.rejects(stale, /选区已变更/);
+    assert.equal(events.length, offset);
+    assert.equal(active().token, packet.token);
+    assert.equal(drag('first', 'cancel'), false);
+    if (cancel) {
+      await mode('operate');
+      await assert.rejects(pick('A1:B2', 'second'), /选区已变更/);
+      assert.equal(active().token, packet.token);
+      drag('left-grid');
+      assert.equal(drag('left-grid', 'cancel'), true);
+      await assert.rejects(pick('A1:B2', 'left-grid'), /选区已变更/);
+    } else {
+      const latest = await pick('A1:B2', 'second');
+      assert.deepEqual(events.slice(offset).map(s => [s.mode, s.packet?.token]), [['operate', latest.packet.token]]);
+    }
+  }
+});
+
+test('office sends cannot fall back to text or to a retained packet while the next pick is pending', async t => {
+  const { f, pick, drag, active, snapshots, bytes } = await officeRoom(t);
+  for (const prior of [false, true]) {
+    const old = prior && (await pick('C3:C3')).packet;
+    const read = Promise.withResolvers();
+    snapshots.readSnapshotBuffer = () => read.promise;
+    drag('new');
+    const before = f.sent.length;
+    await assert.rejects(f.ask('@小屿 看这里'), /选区尚未就绪/);
+    const latest = pick('A1:B2', 'new');
+    await assert.rejects(f.ask('@小屿 看这里'), /选区尚未就绪/);
+    assert.equal(f.sent.length, before);
+    if (old) {
+      assert.equal(active().token, old.token);
+      assert.equal(await f.host.validatePacket('a', old.token), false);
+    }
+    read.resolve(bytes);
+    await latest;
+    assert.equal(f.sent.length, before);
+    await f.ask('@小屿 看这里');
+    assert.equal(f.sent.length, before + 1);
+    assert.equal(JSON.parse(f.sent.at(-1).text.split('\n')[1]).evidence.selection.rangeA1, 'A1:B2');
+    assert.equal(active(), null);
+  }
+});
+
+test('office pre-dispatch guards and late receipts respect a subsequent direct pick in either order', async t => {
+  const { f, pick, drag, active, snapshots, bytes } = await officeRoom(t);
+  const pending = delayDeliveries(f);
+  for (const receiptFirst of [true, false]) {
+    const { packet } = await pick('C3:C3');
+    const ask = f.ask('@小屿 看单格');
+    await f.until(() => pending.length);
+    const { input, finish } = pending.shift();
+    assert.equal(await input.validateBeforeDispatch(), true);
+    const read = Promise.withResolvers();
+    snapshots.readSnapshotBuffer = () => read.promise;
+    drag('direct');
+    const latest = pick('A1:B2', 'direct');
+    assert.equal(input.dispatchAllowed(), false);
+    assert.equal(await input.validateBeforeDispatch(), false);
+    if (receiptFirst) {
+      finish('accepted');
+      await ask;
+      assert.equal(active().token, packet.token);
+    }
+    read.resolve(bytes);
+    const next = await latest;
+    if (!receiptFirst) {
+      finish('accepted');
+      await ask;
+    }
+    assert.equal(active().token, next.packet.token);
+  }
 });

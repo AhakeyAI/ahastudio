@@ -732,7 +732,11 @@ function pathsCollide(a: string, b: string): boolean {
   return x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`);
 }
 
+/** Host-created, single-use confirmation. It is never accepted as MCP input. */
+export type LocalCheckoutConsent = (path: string, target: string, head: string, base: string) => boolean;
+
 export async function finalizeIntegrationTarget(input: IntegrationHandle & {
+  localCheckoutConsent?: LocalCheckoutConsent;
   /** The integration HEAD the coordinator / agent verified. */
   verifiedHeadOid: string;
   targetBranch: string;
@@ -770,6 +774,8 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
     }
     if (checkouts.length > 1) return fail('target_busy', '目标分支被多个工作树检出');
     const checkout = checkouts[0];
+    if (input.localCheckoutConsent && (!checkout || !samePath(checkout.path, loc.mainRoot)))
+      return fail('target_moved', '授权的目标分支未在当前主目录检出，请重新核对。');
     if (checkout) {
       // Without a busy probe nobody can vouch that the checkout is idle: fail closed.
       let busy = true;
@@ -782,7 +788,7 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
       if (!status) return fail('unknown', '无法读取目标工作树状态', { worktreePath: checkout.path });
       // Collapsed directory entries (`node_modules/`) keep large ignored trees to one line each.
       const { dirty, ignored } = splitStatus(status);
-      if (dirty.length) return fail('target_dirty', '目标工作树有未提交的修改', { worktreePath: checkout.path, paths: dirty });
+      if (dirty.length) return fail('target_dirty', '主目录有未提交的修改。请先在「变更」中审阅并提交或另行保存，确认工作区干净后再重试合入。', { worktreePath: checkout.path, paths: dirty });
       if (ignored.length) {
         const incoming = await nulList(loc.mainRoot, ['diff', '--name-only', '--no-renames', '-z', expectedTarget, verifiedHead]);
         if (!incoming) return fail('unknown', '无法列出将要更新的文件', { worktreePath: checkout.path });
@@ -795,7 +801,12 @@ export async function finalizeIntegrationTarget(input: IntegrationHandle & {
       if (sym.stdout.trim() !== `refs/heads/${target}` || await headOid(checkout.path) !== expectedTarget) {
         return fail('target_moved', '目标工作树已切换或移动');
       }
-      const res = await runGitCommand(['merge', '--ff-only', '--no-edit', verifiedHead], { cwd: checkout.path, timeoutMs: 120_000 });
+      if (input.localCheckoutConsent && !input.localCheckoutConsent(checkout.path, target, verifiedHead, expectedTarget))
+        return fail('target_moved', '本次合入授权或绑定目录已变化，请重新核对。');
+      const res = await runGitCommand(['merge', '--ff-only', '--no-edit', verifiedHead], {
+        cwd: checkout.path, timeoutMs: 120_000,
+        ...(input.localCheckoutConsent ? { env: { GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' } } : {}),
+      });
       if (res.exitCode !== 0) return fail('git_failed', safeGitError(res.stderr || '快进目标失败'), { worktreePath: checkout.path });
     } else {
       const res = await runGitCommand(['update-ref', '-m', `aha: finalize ${loc.branch}`, `refs/heads/${target}`, verifiedHead, expectedTarget], { cwd: loc.mainRoot });

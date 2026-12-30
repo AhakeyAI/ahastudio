@@ -6,6 +6,7 @@ import { isStateIpcStopping, IPC_REJECTION_MESSAGES, trackStateWrite } from './v
 export function registerProfileSearchIpc(deps: {
   isPersonSender(id: number): boolean;
   search: SearchPort;
+  scope?: () => { verify(): void; filter?: import('../persistence/board-access.js').SearchScope };
   clearModels(): Promise<void>;
 }) {
   let query: AbortController | undefined;
@@ -19,7 +20,12 @@ export function registerProfileSearchIpc(deps: {
         if (input.length > 256 || !input.trim()) throw new Error('请输入 1–256 个字符');
         query?.abort();
         const current = query = new AbortController();
-        try { return await deps.search.query(input, current.signal); }
+        try {
+          const scope = deps.scope?.();
+          const result = await deps.search.query(input, current.signal, scope?.filter);
+          scope?.verify();
+          return result;
+        }
         finally { if (query === current) query = undefined; }
       },
     },

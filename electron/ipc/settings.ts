@@ -82,6 +82,7 @@ export function buildCliEnvUpdate(
 }
 
 export interface RegisterSettingsIpcOptions {
+  windowsSpeech?: import('../artifact-host/room-host.js').RoomHost['windowsSpeech'];
   /** Only the person's own windows (main and settings) may change agent permissions. */
   isPersonSender?: (webContentsId: number) => boolean;
   /** Titles of the Workstreams with their own setting for a custom kind. */
@@ -341,6 +342,17 @@ export function registerSettingsIpc(options: RegisterSettingsIpcOptions = {}): v
 
   ipc.on('voiceconfig:changed', (event) => {
     broadcastVoiceConfigChanged(event.sender.id);
+  });
+
+  ipc.handle('settings:windows-speech', async (_event, op, id) => {
+    try {
+      if (!options.windowsSpeech) throw Error();
+      return { ok: true, status: await options.windowsSpeech(op, id) };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      return { ok: false, error: /^[\u4e00-\u9fff][^\r\n]{0,100}$/.test(message)
+        ? message : '语音设置未完成，请检查安装或重试，仍可使用文字。' };
+    }
   });
 
   ipc.handle('settings:get-voice-input', async () => {

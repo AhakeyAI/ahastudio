@@ -901,6 +901,14 @@
     text-overflow: ellipsis;
     overflow: hidden;
   }
+  :scope#chat #composeBar #versionMenu {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  :scope#chat #composeBar #versionMenu[data-state="open"] {
+    background: #edf4f2;
+    color: var(--deep);
+  }
   #versionMenu:after {
     content: '';
     display: block;
@@ -1096,8 +1104,9 @@
     :scope#chat #inputBox label.compactMenu {
       padding-inline: 3px;
     }
-    #versionMenu span {
-      max-width: 49px;
+    :scope#chat #composeBar #versionMenu {
+      padding-inline: 1px;
+      font-size: 11px;
     }
   }
   @container (min-width:400px) {
@@ -1122,4 +1131,72 @@
   :scope#chat .snap {
     white-space: normal;
   }
+}
+
+/* Radix portals this above the composer, outside the clipped chat column. */
+.room-version-popover {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(248px, var(--radix-popover-content-available-width));
+  max-height: var(--radix-popover-content-available-height);
+  padding: 4px;
+  border: 1px solid #dfe5e3;
+  border-radius: 13px;
+  background: #fff;
+  color: #27312f;
+  box-shadow: 0 8px 28px #172c351c, 0 1px 4px #172c350d;
+  font: 13px/1.45 -apple-system, "PingFang SC", sans-serif;
+  -webkit-app-region: no-drag;
+  z-index: 40;
+}
+.room-version-popover button,
+.room-version-heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+}
+.room-version-popover button {
+  flex: none;
+  width: 100%;
+  height: 30px;
+  text-align: left;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.room-version-popover button:enabled:hover { background: #f3f6f5; }
+.room-version-popover button:focus-visible { outline: 1px solid #6aa993; outline-offset: -1px; }
+.room-version-popover button:disabled { opacity: .55; cursor: default; }
+.room-version-popover button[aria-pressed="true"] { color: #206653; background: #edf5f2; font-weight: 500; }
+.room-version-popover [aria-pressed="false"] svg { visibility: hidden; }
+.room-version-popover [data-version] { font-variant-numeric: tabular-nums; }
+.room-version-popover [data-version] span { font: 12px ui-monospace, monospace; }
+.room-version-popover small,
+.room-version-popover time,
+.room-version-heading { color: #687371; font-size: 11px; font-weight: 400; }
+.room-version-popover small { margin-left: auto; }
+.room-version-popover svg { flex: none; }
+.room-version-heading { flex: none; padding: 0 2px 0 9px; border-bottom: 1px solid #e5eae8; }
+.room-version-heading [role="status"] { margin-left: auto; color: #28705b; }
+.room-version-heading button { width: 24px; height: 24px; padding: 4px; color: #465450; }
+.room-version-history,
+.room-version-freeze { margin-top: 2px; padding-top: 2px; border-top: 1px solid #e5eae8; }
+.room-version-history { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.room-version-popover .room-version-more {
+  height: 20px;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #52645f;
+}
+.room-version-freeze button { color: #206653; }
+@keyframes room-version-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: no-preference) {
+  .room-version-heading button[aria-busy="true"] svg { animation: room-version-spin .8s linear infinite; }
 }

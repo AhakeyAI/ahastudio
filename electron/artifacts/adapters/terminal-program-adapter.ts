@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import type { TerminalRuntimeTracker } from '../../terminal-runtime-tracker.js';
 import type { ArtifactDescriptor, ArtifactSurfaceAdapter } from '../surface-types.js';
+import { ROOM_HISTORY_LIMIT } from '../room-versions.js';
 import type { ArtifactEvidencePacket } from '../evidence-types.js';
 
 export const terminalIdPattern = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -157,11 +158,15 @@ export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
       alive: data.alive,
     };
   }
-  private versions = new Map<string, { snapshotId: string; frameId: string }>();
-  frames(d: ArtifactDescriptor, snapshotId: string) {
+  private versions = new Map<string, { snapshotId: string; frameId: string; createdAt: number }>();
+  // Map insertion order is the capture order, even when a workspace digest recurs.
+  frameHistory(d: ArtifactDescriptor) {
     return [...this.versions]
-      .filter(([k, v]) => k.startsWith(d.artifactId + ':') && v.snapshotId === snapshotId)
-      .map(([, v]) => v.frameId);
+      .filter(([key]) => key.startsWith(d.artifactId + ':') && this.history.has(key))
+      .map(([, frame]) => frame);
+  }
+  frames(d: ArtifactDescriptor, snapshotId: string) {
+    return this.frameHistory(d).filter(v => v.snapshotId === snapshotId).map(v => v.frameId);
   }
   baseVersion(d: ArtifactDescriptor) {
     return this.versions.get(this.key(d))?.snapshotId ?? d.snapshotId;
@@ -172,13 +177,15 @@ export class TerminalProgramAdapter implements ArtifactSurfaceAdapter {
         ? hash([snapshotId, randomUUID()])
         : snapshotId;
     const key = this.key({ ...d, snapshotId: frameId });
-    if (this.history.size >= 64) {
-      const old = this.history.keys().next().value!;
+    const own = [...this.history.keys()].filter(k => k.startsWith(d.artifactId + ':'));
+    const old = own.length >= ROOM_HISTORY_LIMIT ? own[0]
+      : this.history.size >= 64 ? this.history.keys().next().value : undefined;
+    if (old) {
       this.history.delete(old);
       this.versions.delete(old);
     }
     this.history.set(key, { ...frame, lines: [...frame.lines], alive: false });
-    this.versions.set(key, { snapshotId, frameId });
+    this.versions.set(key, { snapshotId, frameId, createdAt: Date.now() });
     return frameId;
   }
   has(d: ArtifactDescriptor, snapshotId: string) {

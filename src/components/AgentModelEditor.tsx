@@ -196,10 +196,11 @@ function ModelFields({
 }
 
 export function AgentModelDialog({
-  scope, initialRole, settings, kinds, runningCli, onSave, onDeleteKind, onClose,
+  scope, initialRole, settings, kinds, runningCli, onSave, onDeleteKind, onClose, workersOnly,
 }: {
   scope: ModelScope;
   initialRole: AgentModelRole;
+  workersOnly?: boolean;
   /** What each role stores itself; null while it inherits. */
   settings: Readonly<Record<AgentModelRole, AgentModelSetting | null>>;
   /** The kinds the person defined; an `initialRole` of a kind that is not among them adds it. */
@@ -345,7 +346,7 @@ export function AgentModelDialog({
         <Segmented
           aria-label="角色"
           value={mainRole(role)}
-          options={MAIN_ROLES.map((entry) => ({ value: entry, label: roleMeta(entry).label, disabled: saving }))}
+          options={MAIN_ROLES.filter(entry => !workersOnly || entry !== 'coordinator').map((entry) => ({ value: entry, label: roleMeta(entry).label, disabled: saving }))}
           onValueChange={(next) => { setRole(next); setError(null); setDeleting(null); }}
         />
         <div className="ams-form">

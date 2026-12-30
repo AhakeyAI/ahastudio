@@ -51,6 +51,7 @@ async function releaseCapture(vad: MicVAD | null, stream: MediaStream | null): P
 }
 
 interface UseVoiceCaptureOptions {
+  probeCloud?: boolean;
   enabled: boolean;
   onTranscript: (text: string) => void;
   onBargeIn?: () => void;
@@ -91,6 +92,7 @@ interface UseVoiceCaptureResult {
 const VAD_ASSET_BASE = new URL('vad/', document.baseURI).href;
 
 export function useVoiceCapture({
+  probeCloud = true,
   enabled,
   onTranscript,
   onBargeIn,
@@ -217,9 +219,9 @@ export function useVoiceCapture({
     setRetryVersion((version) => version + 1);
   }, []);
 
-  // Check ASR availability once on mount - reports whether Xunfei credentials
-  // are configured in settings.
+  // Windows room dictation does not use the terminal's cloud pipeline.
   useEffect(() => {
+    if (!probeCloud) return;
     let cancelled = false;
     window.vibeMeet
       .asrAvailable()
@@ -232,7 +234,7 @@ export function useVoiceCapture({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [probeCloud]);
 
   useEffect(() => {
     if (!enabled) {

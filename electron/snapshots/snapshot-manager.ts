@@ -396,6 +396,7 @@ export class WorkspaceSnapshotManager {
       await this.captureUnlocked(root, id, { label }, version);
     });
   }
+  onPostTurn?: (root: string, version: string, agentId: string) => void;
   async capture(
     cwd: string,
     opts: {
@@ -410,7 +411,10 @@ export class WorkspaceSnapshotManager {
     } = {},
   ) {
     const { root, id } = await this.workspace(cwd, true);
-    return this.serial(root, () => this.captureUnlocked(root, id, opts));
+    const result = await this.serial(root, () => this.captureUnlocked(root, id, opts));
+    if (opts.trigger === 'post-turn' && opts.agentId && result.snapshot.snapshotId !== opts.parentId)
+      this.onPostTurn?.(root, result.snapshot.snapshotId, opts.agentId);
+    return result;
   }
   private async captureUnlocked(
     root: string,
@@ -496,9 +500,61 @@ export class WorkspaceSnapshotManager {
     const status = await this.status(root);
     return { workspaceId: id, snapshots, dirtyCount: status.entries.length };
   }
-  async matchesWorking(cwd: string, version: string) {
+  // The room picker only needs durable rows. Avoid a full dirty-tree scan on every open.
+  private async storedEntry(id: string, version: string, path: string, checked = new Set<string>()) {
+    try {
+      const { entries } = await this.load(id, version);
+      if (!Object.hasOwn(entries, path)) return false;
+      const item = entries[path];
+      // Companion edits often share the same entry. Verify its bytes once per listing.
+      const key = item.sha256 + ':' + item.size;
+      if (!checked.has(key)) {
+        await this.checkedObject(item);
+        checked.add(key);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async snapshotLabels(cwd: string, ids: string[]) {
+    const { id } = await this.workspace(cwd);
+    const rows = ids.length ? await this.db.snapshotLabels(id, [...new Set(ids)]) : [];
+    return new Map(rows.map(row => [row.snapshotId, row]));
+  }
+
+  async storedVersions(cwd: string, limit?: number, entry?: string, selected?: string) {
+    const { id } = await this.workspace(cwd);
+    const rows = await this.db.snapshotList(id, entry ? Number.MAX_SAFE_INTEGER : limit);
+    if (!entry) return { workspaceId: id, snapshots: rows };
+    const path = safeRel(entry);
+    const snapshots: typeof rows = [];
+    const checked = new Set<string>();
+    for (const row of rows) {
+      if (limit && snapshots.length >= limit) {
+        if (!selected) break;
+        if (row.snapshotId !== selected) continue;
+      }
+      if (await this.storedEntry(id, String(row.snapshotId), path, checked)) snapshots.push(row);
+    }
+    return { workspaceId: id, snapshots };
+  }
+
+  async hasRoomVersion(cwd: string, entry: string, version: string, fromMessage: boolean) {
+    const { id } = await this.workspace(cwd);
+    const path = safeRel(entry);
+    const preview = fromMessage && this.frozen.get(id + version);
+    if (preview && Object.hasOwn(preview.manifest.entries, path)) return true;
+    return (await this.db.snapshotList(id, Number.MAX_SAFE_INTEGER)).some(row => row.snapshotId === version)
+      && this.storedEntry(id, version, path);
+  }
+  async workingVersion(cwd: string) {
     const { root, id } = await this.workspace(cwd);
-    return digest((await this.scan(root, id, false, true)).manifest) === version;
+    return digest((await this.scan(root, id, false, true)).manifest);
+  }
+  async matchesWorking(cwd: string, version: string) {
+    return (await this.workingVersion(cwd)) === version;
   }
   async status(cwd: string, baseSnapshotId?: string) {
     const { root, id } = await this.workspace(cwd);

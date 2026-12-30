@@ -74,10 +74,9 @@ async function launch(ctx, firstRun = true) {
   }
   return app;
 }
-async function pick(app, cwd, confirm = '确认', label = '选择或新建本地文件夹') {
+async function pick(app, cwd, label = '选择或新建本地文件夹') {
   const native = dialogs(app);
-  await native.nextOpenDialog({ filePaths: cwd ? [cwd] : [] });
-  if (cwd) await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: confirm });
+  await native.nextOpenDialog({ filePaths: cwd ? [cwd] : [], canceled: !cwd });
   await button(app.page, label).click();
 }
 async function workbench(page) {
@@ -160,15 +159,26 @@ spec('16-room-setup', 'R3 fresh Profile, local login, live model, empty folder, 
     JSON.parse(localStorage.getItem('aha.launcher.prefs')).defaultOrchestratorCli,
     (await window.vibeMeet.orchestrationSettings.get()).agentModels.coordinator,
   ]), ['codex', { cliId: 'codex', model: 'r3-local', effort: null, mode: 'fixed' }]);
+  const beforeCancel = await snapshot(page);
   await pick(app, null);
-  await pick(app, empty, '取消');
+  await waitFor('cancel leaves step two ready', () => button(page, '选择或新建本地文件夹').isEnabled());
+  await status(page, 'pending');
+  const afterCancel = await snapshot(page);
+  assert.equal(afterCancel.activeWorkstreamId, beforeCancel.activeWorkstreamId);
+  assert.deepEqual(afterCancel.workstreams, beforeCancel.workstreams);
+  assert.deepEqual(readdirSync(empty), []);
+  await native.assertClean();
   await pick(app, join(ctx.root, 'missing'));
   await setup(page).getByRole('alert').waitFor();
   await status(page, 'pending');
+  const callsBeforePick = (await native.calls()).length;
   await pick(app, empty);
   const chat = page.locator('.room-center #chat');
   await chat.waitFor();
   await status(page, 'completed');
+  const bound = await snapshot(page);
+  assert.equal(bound.workstreams.find((w) => w.id === bound.activeWorkstreamId).repos[0].rootPath, empty);
+  assert.deepEqual((await native.calls()).slice(callsBeforePick).map((call) => call.kind), ['openDialog']);
   assert.deepEqual(readdirSync(empty), []);
   await resize(app, 1440, 960);
   await page.waitForFunction(() => innerHeight === 960);
@@ -375,7 +385,7 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
   await shot(page, 'entries');
   await button(page, 'other.html').click();
-  await waitFor('chosen product', async () => (await page.getByLabel('当前产物').inputValue()) === 'other.html');
+  await waitFor('chosen product', async () => (await page.locator('.room-primary').innerText()) === 'other.html');
   await status(page, 'completed');
   const initial = await snapshot(page);
   const project = initial.workstreams.find((w) => w.id === initial.activeWorkstreamId);
@@ -387,8 +397,8 @@ spec('16-room-projects', 'R3 no Codex, real Git checks, multi-entry selection an
   await button(page, '重新选择').click();
   await pick(app, repo);
   await setup(page).getByText(/已绑定项目/).waitFor();
-  await button(page, 'index.html').click();
-  await waitFor('changed product', async () => (await page.getByLabel('当前产物').inputValue()) === 'index.html');
+  await button(page, '打开已有项目').click();
+  await waitFor('same fixed product', async () => (await page.locator('.room-primary').innerText()) === 'other.html');
   const same = await snapshot(page);
   assert.equal(same.workstreams.filter((w) => !w.isDefault).length, 1);
   assert.equal(same.activeWorkstreamId, project.id);
@@ -421,7 +431,7 @@ spec('16-room-daily', 'R4 empty state and project sidebar use the R3 directory c
   const { page } = app;
   await skip(page);
   const daily = async (label, path) => {
-    await pick(app, path, '确认', label);
+    await pick(app, path, label);
     assert.equal(await setup(page).count(), 0);
   };
   const empty = '选择或新建文件夹';
@@ -470,13 +480,13 @@ spec('16-room-daily', 'R4 empty state and project sidebar use the R3 directory c
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 0);
   await daily(empty, repo);
   await button(page, 'other.html').click();
-  await waitFor('chosen product', async () => (await page.getByLabel('当前产物').inputValue()) === 'other.html');
+  await waitFor('chosen product', async () => (await page.locator('.room-primary').innerText()) === 'other.html');
   await status(page, 'skipped');
   const initial = await snapshot(page);
   const project = initial.workstreams.find((w) => w.id === initial.activeWorkstreamId);
   assert.equal(project.repos[0].gitState, 'ready');
   await cancelMixed(sidebar);
-  assert.equal(await page.getByLabel('当前产物').inputValue(), 'other.html');
+  assert.equal(await page.locator('.room-primary').innerText(), 'other.html');
   await daily(sidebar, bad);
   await page.locator('.room-shell [role=alert]').filter({ hasText: 'Git 仓库状态异常' }).waitFor();
   await daily(sidebar, parent);
@@ -484,14 +494,15 @@ spec('16-room-daily', 'R4 empty state and project sidebar use the R3 directory c
   await button(page, '取消').click();
   await daily(sidebar, repo + '/');
   await folder.getByText(/已绑定项目/).waitFor();
-  await button(page, 'index.html').click();
-  await waitFor('sidebar reuses binding', async () => (await page.getByLabel('当前产物').inputValue()) === 'index.html');
+  await button(page, '打开已有项目').click();
+  await folder.waitFor({state: 'hidden'});
+  await waitFor('sidebar reuses binding', async () => (await page.locator('.room-primary').innerText()) === 'other.html');
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 1);
   assert.equal((await snapshot(page)).activeWorkstreamId, project.id);
   await status(page, 'skipped');
   await daily(sidebar, mixed);
   await button(page, 'dist/index.html').click();
-  await waitFor('authorized build selection', async () => (await page.getByLabel('当前产物').inputValue()) === 'dist/index.html');
+  await waitFor('authorized build selection', async () => (await page.locator('.room-primary').innerText()) === 'dist/index.html');
   await page.locator('.art-stage [role=status]').filter({ hasText: '当前构建预览（未纳入快照版本冻结）' }).waitFor();
   assert.equal((await snapshot(page)).workstreams.filter((w) => !w.isDefault).length, 2);
   await quitApp(app);

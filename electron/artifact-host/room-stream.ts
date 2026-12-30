@@ -16,20 +16,81 @@ export type Activity = {
   status: WorkerTimelineItemStatus;
 };
 
+// Only project named scalar fields. Never fall back to the input blob when a
+// driver is still streaming JSON, or to a tool's result, error or file body.
+const tools = new Map<string, [string, ...string[]]>([
+  ['createtask', ['创建任务', 'title']],
+  ['updatetask', ['更新任务', 'taskId', 'status']],
+  ['listtasks', ['查看任务']],
+  ['readtask', ['查看任务']],
+  ['spawnagent', ['派发代理', 'handle', 'taskId']],
+  ['listagents', ['查看代理进度']],
+  ['readagenttranscript', ['查看代理进度']],
+  ['inspectagentoutcome', ['查看代理进度']],
+  ['sendmessage', ['向代理发消息']],
+  ['starttaskswarm', ['协调团队协作']],
+  ['swarm', ['协调团队协作']],
+  ['post_message', ['协调团队协作']],
+  ['read_board', ['协调团队协作']],
+  ['spacedoc', ['读写共享文档']],
+  ['askuser', ['发起确认']],
+  ['requestattention', ['请求关注']],
+  ['gitmerge', ['整合代码变更']],
+  ['gitmergepreview', ['整合代码变更']],
+  ['gitcleanup', ['整合代码变更']],
+  ['read', ['读取文件', 'path']],
+  ['read_file', ['读取文件', 'path']],
+  ['grep', ['检索代码', 'pattern', 'path']],
+  ['glob', ['检索代码', 'pattern', 'path']],
+  ['find', ['检索代码', 'pattern', 'path']],
+  ['ls', ['查看目录', 'path']],
+  ['edit', ['修改文件', 'path']],
+  ['write', ['修改文件', 'path']],
+  ['web_search', ['联网搜索', 'query']],
+  ['websearch', ['联网搜索', 'query']],
+  ['webfetch', ['抓取网页', 'url']],
+]);
+
+function toolActivity(item: Extract<WorkerTimelineItem, { kind: 'tool_call' }>) {
+  const name = item.tool.toLowerCase().replace(/^mcp__[^/]+?__/, '');
+  const spec = name.startsWith('memory') ? ['读写项目记忆'] : tools.get(name);
+  if (!spec) return { label: labels.tool_call, detail: [item.tool, item.progress].filter(Boolean).join(' · ') };
+  const [label, ...fields] = spec;
+  if (!fields.length || !item.args) return { label, detail: '' };
+  const raw = item.args.trim();
+  // Codex webSearch publishes a plain query, while other drivers publish JSON.
+  if (name === 'web_search' && item.toolType === 'search' && !/^[{\["]/.test(raw))
+    return { label, detail: raw.split(/[\r\n]/, 1)[0] };
+  try {
+    const args = JSON.parse(raw);
+    const values = fields.map((key) => {
+      const value = key === 'path' ? args.path ?? args.file_path ?? args.filePath : args[key];
+      return typeof value === 'string' ? value.trim().split(/[\r\n]/, 1)[0] : '';
+    });
+    return { label, detail: values.filter(Boolean).join(' · ') };
+  } catch {
+    return { label, detail: '' };
+  }
+}
+
 function activity(item: WorkerTimelineItem): Activity | undefined {
+  let label: string | undefined;
   let detail;
   switch (item.kind) {
     case 'reasoning':
-      detail = item.summary?.trim().split(/\r?\n/, 1)[0] ?? '';
+      detail = (item.summary?.trim() || item.text?.trim() || '').split(/[\r\n]/, 1)[0].trim()
+        .replace(/^(?:(?:#{1,6}|[-+*]|\d+[.)])\s+|>\s*|\*\*|__)+/, '')
+        .replace(/(?:\*\*|__|\s+#+)+$/, '');
       break;
     case 'command':
-      detail = item.command;
+      detail = item.command.trim().replace(/^(?:\/[\w./-]+\/)?(?:ba|z|da)?sh\s+-[il]*c\s+(['"])([\s\S]*)\1$/, '$2')
+        .replace(/\\\r?\n/g, '\\ ').split(/[\r\n]/, 1)[0];
       break;
     case 'file_change':
       detail = item.files.map((file) => file.path).join('、');
       break;
     case 'tool_call':
-      detail = [item.tool, item.progress].filter(Boolean).join(' · ');
+      ({ label, detail } = toolActivity(item));
       break;
     case 'plan':
       detail = item.steps?.find((step) => step.status === 'in_progress')?.step ?? item.text ?? '';
@@ -43,7 +104,7 @@ function activity(item: WorkerTimelineItem): Activity | undefined {
     id: item.id,
     kind: item.kind,
     status: item.status,
-    label: labels[item.kind],
+    label: label ?? labels[item.kind],
     detail: clean.length > limit ? clean.slice(0, limit - 1) + '…' : clean,
   };
 }
@@ -92,7 +153,7 @@ type Stream = { rowId: string; text: string; progress: string; activities: Activ
 // send only the affected row so simultaneous members never overwrite each other.
 export function roomStream(job: Job, response: Message, emit: (data: Stream) => void) {
   const messages = new Map<string, Extract<WorkerTimelineItem, { kind: 'message' }>>();
-  const steps = new Map<string, WorkerTimelineItem>();
+  const steps: { ids: Set<string>; step: Activity }[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   let previous = '';
   let answering = false;
@@ -106,11 +167,11 @@ export function roomStream(job: Job, response: Message, emit: (data: Stream) => 
       .slice(0, 16000);
     const start = envelopeStart(raw);
     const text = start < 0 ? raw : raw.slice(0, start).trimEnd();
-    const activities = [...steps.values()].flatMap((item) => activity(item) ?? []);
-    const last = activities.at(-1);
+    const activities = steps.map(({ step }) => step);
+    const last = activities.filter((step) => step.status === 'running').at(-1) ?? activities.at(-1);
     const progress =
       start >= 0
-        ? '正在整理分工方案'
+        ? /"roomPlan"\s*(?::|$)/.test(raw.slice(start)) ? '正在整理编排计划' : '正在整理分工方案'
         : answering
           ? '正在回复'
           : last
@@ -138,12 +199,22 @@ export function roomStream(job: Job, response: Message, emit: (data: Stream) => 
         if (item.role !== 'assistant') return;
         messages.set(item.id, item);
         answering = true;
-      } else if (Object.hasOwn(labels, item.kind)) {
-        steps.delete(item.id);
-        steps.set(item.id, item);
-        if (steps.size > 10) steps.delete(steps.keys().next().value!);
+      } else {
+        const next = activity(item);
+        if (!next) return;
+        const tail = steps.at(-1);
+        const group = steps.find(({ ids }) => ids.has(item.id)) ??
+          (next.kind === 'reasoning' && tail?.step.kind === 'reasoning' ? tail : undefined);
+        if (group) {
+          group.ids.add(next.id);
+          if (next.kind === 'reasoning' && !next.detail) next.detail = group.step.detail;
+          group.step = { ...next, id: group.step.id };
+        } else {
+          steps.push({ ids: new Set([next.id]), step: next });
+          if (steps.length > 10) steps.shift();
+        }
         answering = false;
-      } else return;
+      }
       timer ??= setTimeout(flush, 50);
     },
     flush,

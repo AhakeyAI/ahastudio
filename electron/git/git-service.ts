@@ -784,7 +784,7 @@ export async function addGitWorktree(opts: Parameters<typeof addWorktreeUnlocked
   });
   if (!created.ok || !release) return created;
   try {
-    await worktreeSetup?.prepare(common, created.path);
+    if (!opts.canCreate || opts.canCreate()) await worktreeSetup?.prepare(common, created.path);
     return created;
   } catch (error) {
     const reason = error instanceof Error ? error.message : '初始化失败';
@@ -796,6 +796,7 @@ export async function addGitWorktree(opts: Parameters<typeof addWorktreeUnlocked
 }
 
 async function addWorktreeUnlocked(opts: {
+  canCreate?: () => boolean;
   cwd: string;
   worktreePath: string;
   branch?: string;
@@ -831,6 +832,7 @@ async function addWorktreeUnlocked(opts: {
     if (!validStartPoint) return { ok: false, error: '无效的起始引用' };
   }
 
+  if (opts.canCreate && !opts.canCreate()) return gitError('工作区授权已变化，暂停建树。');
   const parentDir = dirname(validWorktreePath);
   try {
     await mkdir(parentDir, { recursive: true });
@@ -863,6 +865,7 @@ async function addWorktreeUnlocked(opts: {
     args.push(validBranch);
   }
 
+  if (opts.canCreate && !opts.canCreate()) return gitError('工作区授权已变化，暂停建树。');
   const res = await runGitCommand(args, {
     cwd: inspected.rootPath,
     timeoutMs: 60_000,

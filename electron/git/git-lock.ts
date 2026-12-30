@@ -22,8 +22,11 @@ export function gitError(error: unknown) {
 
 const waiting = new Map<string, Promise<void>>();
 const initializing = new Set<string>();
-let notify: (rootPath: string, commonDir: string) => void = () => {};
-export function observeGitWrites(listener: typeof notify) { notify = listener; }
+const observers = new Set<(rootPath: string, commonDir: string) => void>();
+export function observeGitWrites(listener: (rootPath: string, commonDir: string) => void) {
+  observers.add(listener);
+  return () => { observers.delete(listener); };
+}
 
 async function canonical(path: string): Promise<string> {
   const full = resolve(path);
@@ -71,5 +74,5 @@ export async function withGitLocks<T>(commonDir: string | null, paths: string[],
 }
 
 export function gitChanged(root: string, commonDir: string) {
-  try { notify(root, commonDir); } catch { /* Window closed during the operation. */ }
+  for (const notify of observers) try { notify(root, commonDir); } catch { /* Window closed during the operation. */ }
 }

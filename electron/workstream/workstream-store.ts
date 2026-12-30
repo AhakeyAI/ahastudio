@@ -1,3 +1,4 @@
+import { boardVisible, type BoardScope } from '../persistence/board-access.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { driverCapabilities, normalizeDriverId } from '../agent-drivers/driver-capabilities.js';
@@ -1329,9 +1330,26 @@ export class WorkstreamStore {
     return count;
   }
 
-  async askPage(workstreamId: string, opts: { after?: { createdAt: number; id: string } | null; limit?: number; status?: string } = {}) {
+  async askPage(workstreamId: string, opts: {
+    after?: { createdAt: number; id: string } | null; limit?: number; status?: string;
+  } = {}, scope?: BoardScope) {
     await this.settleForRead();
     const page = await this.db.listAskUser({ workstreamId, ...opts });
+    if (scope) {
+      const limit = opts.limit ?? 50;
+      const visible = (item: typeof page.items[number]) => scope.workstreamId === workstreamId &&
+        scope.asks.has(item.id) && (!item.taskId || scope.tasks.has(item.taskId));
+      const items = page.items.filter(visible);
+      let next = page;
+      while (scope.workstreamId === workstreamId && next.more && next.cursor && items.length <= limit) {
+        next = await this.db.listAskUser({ workstreamId, status: opts.status, after: next.cursor, limit: 200 });
+        items.push(...next.items.filter(visible));
+      }
+      page.items = items.slice(0, limit);
+      page.more = items.length > limit;
+      const last = page.items.at(-1);
+      page.cursor = last ? { createdAt: last.createdAt, id: last.id } : opts.after ?? null;
+    }
     // SAFETY: the JSON questions were validated by AskUserQueue on insertion.
     return { ...page, items: page.items.map(item => ({ ...item, createdAt: new Date(item.createdAt).toISOString(),
       answeredAt: item.answeredAt === null ? null : new Date(item.answeredAt).toISOString() } as unknown as AskUserQueueItem)) };
@@ -1374,9 +1392,31 @@ export class WorkstreamStore {
     const events = this.requireEntry(id).board.filter(e => e.seq > (opts.since ?? 0));
     return clone(events.slice(0, opts.limit ?? events.length));
   }
-  async boardPage(workstreamId: string, opts: { after?: number; before?: number; limit?: number; channel?: string }) {
+  async boardPage(workstreamId: string, opts: { after?: number; before?: number; limit?: number; channel?: string }, scope?: BoardScope) {
     await this.settleForRead();
-    const page = await this.db.boardPage({ workstreamId, ...opts });
-    return { ...page, events: page.events.map(domainEvent) };
+    if (!scope) {
+      const page = await this.db.boardPage({ workstreamId, ...opts });
+      return { ...page, events: page.events.map(domainEvent) };
+    }
+    // Page by visible events. A run of private rows must neither hide the next
+    // public item nor turn into an empty page with a stalled cursor.
+    const forward = opts.after !== undefined;
+    const limit = opts.limit ?? 50;
+    let cursor = opts.after ?? opts.before;
+    const events: WorkstreamBoardEvent[] = [];
+    while (scope.workstreamId === workstreamId) {
+      const page = await this.db.boardPage({ workstreamId, channel: opts.channel, limit: 200,
+        ...(forward ? { after: cursor } : { before: cursor }) });
+      for (const event of forward ? page.events : page.events.reverse()) {
+        if (boardVisible(scope, event)) events.push(domainEvent(event));
+        if (events.length > limit) break;
+      }
+      if (events.length > limit || !page.more || page.cursor == null) break;
+      cursor = page.cursor;
+    }
+    const more = events.length > limit;
+    if (more) events.pop();
+    const next = events.at(-1)?.seq ?? opts.after ?? opts.before ?? null;
+    return { events: forward ? events : events.reverse(), more, cursor: next };
   }
 }

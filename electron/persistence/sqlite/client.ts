@@ -234,6 +234,7 @@ export async function openProfile(directory: string, restoreFrom?: string, optio
       projects: operation('projects'), saveProject: operation('saveProject'),
       snapshotWorkspace: operation('snapshotWorkspace'), snapshotRoot: operation('snapshotRoot'), snapshotCache: operation('snapshotCache'),
       snapshotActive: operation('snapshotActive'), snapshotActivate: operation('snapshotActivate'),
+      snapshotLabels: operation('snapshotLabels'),
       snapshotList: operation('snapshotList'), snapshotAllRecords: operation('snapshotAllRecords'), snapshotStore: operation('snapshotStore'),
       snapshotPin: operation('snapshotPin'), snapshotDelete: operation('snapshotDelete'),
       history: operation('history'), appendHistory: operation('appendHistory'), pendingFiles: operation('pendingFiles'),

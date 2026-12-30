@@ -1,3 +1,4 @@
+import { boardVisible, type SearchScope } from '../board-access.js';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -104,7 +105,7 @@ export class Sources {
     }
   }
 
-  read(key: string): Document | undefined {
+  read(key: string, scope?: SearchScope): Document | undefined {
     const [kind, a, b, c] = JSON.parse(key);
     let label: string, text: string | undefined, owner = '';
     switch (kind) {
@@ -112,11 +113,12 @@ export class Sources {
       case 'message': {
         const prompt = kind === 'prompt';
         const row = prompt
-          ? this.sql(`SELECT t.header AS data FROM session_turns t ${session}
+          ? this.sql(`SELECT s.workstream_id,s.agent_id,t.header AS data FROM session_turns t ${session}
               WHERE t.session_id=? AND t.turn_key=?`).get(a,b)
-          : this.sql(`SELECT i.payload AS data FROM session_items i JOIN session_turns t USING(session_id,turn_key) ${session}
+          : this.sql(`SELECT s.workstream_id,s.agent_id,i.payload AS data FROM session_items i JOIN session_turns t USING(session_id,turn_key) ${session}
               WHERE i.session_id=? AND i.turn_key=? AND i.item_id=? AND i.kind='message'`).get(a,b,c);
-        if (!row) return;
+        if (!row || scope && (row.workstream_id !== scope.workstreamId || !row.agent_id ||
+            scope.turns.get(b) !== row.agent_id)) return;
         const data = JSON.parse(String(row.data));
         if (prompt ? data.origin === 'system' || !data.prompt : !['user','assistant'].includes(data.role)) return;
         const field = prompt ? 'prompt' : 'text';
@@ -132,6 +134,7 @@ export class Sources {
         break;
       }
       case 'task': {
+        if (scope && (scope.workstreamId !== a || !scope.tasks.has(b))) return;
         const row = this.sql(`SELECT t.title,t.notes FROM tasks t JOIN workstreams w ON w.id=t.workstream_id AND w.provisional=0
           WHERE t.workstream_id=? AND task_id=? AND deleted_at IS NULL`).get(a,b);
         if (!row) return;
@@ -140,10 +143,15 @@ export class Sources {
         break;
       }
       case 'board': {
-        const row = this.sql(`SELECT e.summary,e.task_id FROM board_events e JOIN workstreams w ON w.id=e.workstream_id AND w.provisional=0
+        const row = this.sql(`SELECT e.summary,e.task_id,e.kind,e.channel,e.refs,e.from_actor FROM board_events e JOIN workstreams w ON w.id=e.workstream_id AND w.provisional=0
           WHERE e.workstream_id=? AND e.seq=? AND (e.task_id IS NULL OR EXISTS
           (SELECT 1 FROM tasks WHERE workstream_id=e.workstream_id AND task_id=e.task_id AND deleted_at IS NULL))`).get(a,b);
         if (!row) return;
+        if (scope && !boardVisible(scope, {
+          workstreamId: a, kind: String(row.kind), channel: String(row.channel),
+          from: String(row.from_actor), summary: String(row.summary),
+          taskId: row.task_id === null ? null : String(row.task_id), refs: JSON.parse(String(row.refs)),
+        })) return;
         if (row.task_id) owner = JSON.stringify(['task', a, row.task_id]);
         label = '看板 #' + b;
         text = String(row.summary);
@@ -153,6 +161,8 @@ export class Sources {
         const row = this.sql(`SELECT workstream_id,path FROM shared_space_docs d JOIN workstreams w ON w.id=d.workstream_id AND w.provisional=0
           WHERE d.id=? AND mime IN ('text/markdown','text/plain')`).get(a);
         if (!row || sharedSpaceWorkstreamProblem(row.workstream_id) || sharedSpacePathProblem(row.path)) return;
+        if (scope && (row.workstream_id !== scope.workstreamId ||
+            String(row.path).toLowerCase().startsWith('system/overflow/') && !scope.overflow.has(String(row.path)))) return;
         label = '共享空间 · ' + row.path;
         text = this.file('shared-space', [String(row.workstream_id), ...String(row.path).split('/')]);
         break;

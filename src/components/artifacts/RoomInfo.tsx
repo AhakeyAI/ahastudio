@@ -2,6 +2,11 @@ import { useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactN
 import { Maximize2, Minimize2, Plus, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { roomTools, roomToolDescriptions, type roomTabs, type RoomTool } from '../../lib/room-info-tabs-model';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../ui';
+import { WorkstreamSettingsTab } from '../workstream/WorkstreamSettingsTab';
+import { GitDeliveryChip, GitDeliverySettings } from '../GitDeliverySettings';
+import { type GitViewTarget, gitViewTargetLabel } from '../../lib/git-view-target';
+import type { StageAgentTarget } from '../../lib/workstream-stage-tabs-model';
+import type { WorkstreamAgentView } from '../../types';
 import { useGitStatus } from '../WorkspaceRightPanel';
 import { WorkspaceFilesPanel } from '../WorkspaceFilesPanel';
 import { SnapshotsPanel } from '../SnapshotsPanel';
@@ -26,8 +31,10 @@ export function RoomInfoBar({
   wide,
   toggle,
   dismiss,
-  centered,
+  centered, counts, cwd,
 }: {
+  counts: { waiting: number; running: number; tasks: number; asks: number };
+  cwd?: string;
   tabs: Tabs;
   select: (id: RoomTool) => void;
   close: (id: RoomTool) => void;
@@ -36,6 +43,15 @@ export function RoomInfoBar({
   dismiss: () => void;
   centered: boolean;
 }) {
+  const { status, refresh } = useGitStatus(cwd);
+  useEffect(() => window.vibeMeet.git?.onChanged?.(() => void refresh({ silent: true })), [refresh]);
+  const badge = (id: RoomTool) => {
+    const warn = id === 'agents' ? counts.waiting : id === 'tasks' ? counts.asks : 0;
+    const count = id === 'agents' ? counts.running : id === 'tasks' ? counts.tasks :
+      id === 'changes' && status?.ok ? status.entries.length : 0;
+    return <>{count > 0 && <b className="room-count">{count}</b>}
+      {warn > 0 && <i className="room-dot" title={warn + (id === 'tasks' ? ' 个待回答' : ' 个待处理')} />}</>;
+  };
   const active = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     active.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -46,7 +62,7 @@ export function RoomInfoBar({
         {tabs.opened.map((id) => (
           <span key={id} ref={id === tabs.active ? active : undefined}>
             <button aria-pressed={id === tabs.active} onClick={() => select(id)}>
-              {roomTools[id]}
+              {roomTools[id]}{badge(id)}
             </button>
             {!tabs.fixed.includes(id) && (
               <button aria-label={'关闭' + roomTools[id]} onClick={() => close(id)}>
@@ -65,7 +81,7 @@ export function RoomInfoBar({
         <DropdownMenuContent align="end" className="room-launcher">
           {tabs.available.map((id) => (
             <DropdownMenuItem key={id} onSelect={() => select(id)}>
-              <span><span>{roomTools[id]}</span>{tabs.opened.includes(id) && <em>已打开</em>}</span>
+              <span><span>{roomTools[id]}</span>{badge(id)}{tabs.opened.includes(id) && <em>已打开</em>}</span>
               <small>{roomToolDescriptions[id]}</small>
             </DropdownMenuItem>
           ))}
@@ -83,7 +99,7 @@ export function RoomInfoBar({
   );
 }
 
-export type RoomSummary = Pick<RoomState, 'reply' | 'dock' | 'unknown' | 'engine' | 'model'>;
+export type RoomSummary = Pick<RoomState, 'reply' | 'dock' | 'unknown' | 'engine' | 'model' | 'coordination'>;
 export function RoomFooter({
   summary,
   instanceId,
@@ -108,7 +124,7 @@ export function RoomFooter({
     ? summary.engine === 'cloud'
       ? '讯飞云端'
       : '本机普通话'
-    : '语音未启用';
+    : summary?.dock.dictation ? '本机模型待准备' : '语音未启用';
   async function action(op: string) {
     if (!instanceId) return;
     fail('');
@@ -167,8 +183,13 @@ export function RoomInfoBody({
   tools,
   select,
   screen,
-  signal,
+  signal, enabled, runMode, setRunMode, taskRequest, view,
 }: {
+  enabled: boolean;
+  runMode: 'confirm' | 'auto';
+  setRunMode: (mode: string) => void;
+  taskRequest?: { task: string };
+  view: (target: StageAgentTarget) => void;
   tool: Exclude<RoomTool, 'archive'>;
   project: Workstream;
   inspection?: WorkspaceInspectResult;
@@ -180,7 +201,10 @@ export function RoomInfoBody({
   screen: ReactNode;
   signal: string | undefined;
 }) {
-  const cwd = project.repos[0].rootPath;
+  const [gitTarget, setGitTarget] = useState<GitViewTarget | null>(null);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
+  const targetMode = tool === 'changes' || tool === 'worktrees';
+  const cwd = targetMode && gitTarget ? gitTarget.worktreePath : project.repos[0].rootPath;
   const ready = inspection?.ok && inspection.gitState === 'ready';
   const { status, refresh, token } = useGitStatus(ready ? cwd : undefined);
   const gitRoot = ready && status?.ok && status.isGitRepo ? status.rootPath : null;
@@ -237,7 +261,20 @@ export function RoomInfoBody({
     notify('');
     if (tool !== 'tasks') detail('');
   }, [tool]);
-  const viewAgent = () => notify('请从左下角「开发工作台」查看代理会话。');
+  useEffect(() => { if (!targetMode) setGitTarget(null); }, [targetMode]);
+  useEffect(() => { if (taskRequest && tool === 'tasks') detail(taskRequest.task); }, [taskRequest]);
+  const viewAgent = (workstreamId: string, agent: WorkstreamAgentView) => {
+    if (workstreamId !== project.id) return;
+    view(agent.swarmSessionId && agent.swarmMemberId
+      ? { kind: 'swarm-member', workstreamId, swarmId: agent.swarmSessionId, memberId: agent.swarmMemberId }
+      : { kind: 'workstream-agent', workstreamId, agentId: agent.id, handle: agent.handle });
+  };
+  const openGit = (next: GitViewTarget) => {
+    if (next.workstreamId !== project.id || !next.worktreePath) return;
+    setGitTarget(next);
+    show(null);
+    select(next.tab);
+  };
   const selectedKey = previewKey(preview);
   const common = { selectedKey, onPreview: show };
   const id = project.id;
@@ -266,7 +303,7 @@ export function RoomInfoBody({
       <SnapshotsPanel
         cwd={inspection.rootPath}
         signal={fsSignal}
-        canInit={inspection.kind === 'folder' && inspection.gitInstalled}
+        canInit={enabled && inspection.kind === 'folder' && inspection.gitInstalled}
         onPreview={show}
         onOpenArtifact={open}
         refreshWorkspace={() => {
@@ -277,6 +314,8 @@ export function RoomInfoBody({
     );
   else if (tool === 'memory')
     body = <MemoryPanel target={memory} state={state} focus={null} onConsumeFocus={() => {}} />;
+  else if (!enabled && targetMode)
+    body = <div className="wrp-hint">请切回有效工作区和可写引擎后管理 Git 变更。</div>;
   else if (tool === 'changes')
     body = (
       <GitChangesPanel
@@ -300,6 +339,7 @@ export function RoomInfoBody({
         refreshSignal={fsSignal}
         onNotify={notify}
         delivery={delivery}
+        roomDelivery={enabled}
         onChanged={update}
         actions={{
           openTerminal: tools,
@@ -310,10 +350,28 @@ export function RoomInfoBody({
     ) : (
       <div className="wrp-hint">{status && !status.ok ? status.error : '正在读取 Git 状态…'}</div>
     );
+  else if (tool === 'settings') {
+    const scope = { kind: 'workstream' as const, id };
+    body = <div className="room-info-scroll room-workflow">
+      <h3>编排启动方式</h3>
+      <select aria-label="编排启动方式" disabled={!enabled} value={runMode} onChange={e => setRunMode(e.target.value)}>
+        <option value="confirm">先确认计划（默认）</option>
+        <option value="auto">全自动直跑</option>
+      </select>
+      <p>简单需求由林夏直接处理。全自动仅跳过编排计划确认，仍遵守审批和交付策略。</p>
+      <p>主助手引擎请在讨论室设置抽屉中切换。</p>
+      {ready && enabled && <>
+        <GitDeliveryChip scope={scope} open={deliveryOpen} onToggle={() => setDeliveryOpen(v => !v)} />
+        {deliveryOpen && <GitDeliverySettings scope={scope} onClose={() => setDeliveryOpen(false)} onNotify={notify}/>}
+      </>}
+      <WorkstreamSettingsTab workersOnly workstreamId={id} locked={!enabled || !!ws.spaces[id]?.readOnly} onNotify={notify}/>
+    </div>;
+  }
   else if (tool === 'tasks' && task)
     body = (
       <WorkstreamTaskDetailTab
-        readOnlyTasks
+        readOnlyTasks={!enabled}
+        onOpenGitTarget={openGit}
         workstreamId={id}
         taskId={task}
         onOpenAgent={viewAgent}
@@ -330,13 +388,14 @@ export function RoomInfoBody({
   else
     body = (
       <SwarmPanel
-        readOnlyTasks
+        readOnlyTasks={!enabled}
+        onOpenGitTarget={openGit}
         mode="workstream"
         workstreamId={id}
         cwd={cwd}
         activeTab={tool === 'tasks' ? 'overview' : tool === 'agents' ? 'members' : tool}
         onActiveTabChange={(tab) => {
-          if (tab !== 'settings') select(tab === 'overview' ? 'tasks' : tab === 'members' ? 'agents' : tab);
+          select(tab === 'overview' ? 'tasks' : tab === 'members' ? 'agents' : tab);
         }}
         workstreamRequest={request}
         onConsumeWorkstreamRequest={() => requestDoc(null)}
@@ -346,7 +405,7 @@ export function RoomInfoBody({
             detail(taskId);
           }
         }}
-        onOpenMember={viewAgent}
+        onOpenMember={(swarmId, memberId) => view({ kind: 'swarm-member', workstreamId: id, swarmId, memberId })}
         onOpenWorkstreamAgent={viewAgent}
         onNotify={notify}
       />
@@ -354,6 +413,10 @@ export function RoomInfoBody({
   const target = ['files', 'snapshots', 'changes', 'worktrees'].includes(tool) ? preview : null;
   return (
     <>
+      {targetMode && gitTarget && <div className="wrp-git-target-bar">
+        <span className="wrp-git-target-label" title={gitTarget.worktreePath}>正在查看 {gitViewTargetLabel(gitTarget)}</span>
+        <button className="wrp-git-target-back" onClick={() => { setGitTarget(null); show(null); }}>返回当前目录</button>
+      </div>}
       {notice && (
         <div className="wrp-hint" role="status">
           {notice}

@@ -94,6 +94,9 @@ export const IPC_CHANNELS = {
   'voicelock:enroll-cancel': spec(z.tuple([]), okFalse),
   'voicelock:enroll-state': spec(z.tuple([boundedJson(16 * 1024)]), () => undefined),
   'voiceconfig:changed': spec(z.tuple([]), () => undefined),
+  'settings:windows-speech': spec(z.tuple([
+    z.enum(['check', 'status', 'download', 'cancel', 'local', 'cloud', 'text']), z.uuid().optional(),
+  ]), okFalse, true),
   'settings:get-voice-input': spec(z.tuple([]), () => ({
     voicePolishEnabled: false,
     voicePolishApiKeyConfigured: false,

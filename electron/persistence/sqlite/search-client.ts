@@ -1,10 +1,11 @@
+import type { SearchScope } from '../board-access.js';
 import { Worker } from 'node:worker_threads';
 import { runtimeLog } from '../../diagnostics/runtime-logger.js';
 
 export type SearchOptions = { root: string; profile: string; secrets: string[]; reserveBytes?: number; reconcileMs?: number };
 export type SearchCommand = { type: 'status' | 'sync' | 'rebuild' | 'close' }
   | { type: 'pause'; value: boolean } | { type: 'secrets'; value: string[] }
-  | { type: 'query'; text: string; cancel: Int32Array };
+  | { type: 'query'; text: string; cancel: Int32Array; scope?: SearchScope };
 export interface StorageUsage {
   app: number; runtime: number; wal: number; search: number; memory: number; shared: number;
   attachments: number; caches: number; backups: number; free: number;
@@ -48,14 +49,14 @@ export function startSearch(options: SearchOptions) {
     });
   }
   return {
-    async query(text: string, signal?: AbortSignal) {
+    async query(text: string, signal?: AbortSignal, scope?: SearchScope) {
       if (!text.trim() || text.length > 256) throw new Error('请输入 1–256 个字符');
       signal?.throwIfAborted();
       const cancel = new Int32Array(new SharedArrayBuffer(4));
       const abort = () => Atomics.store(cancel, 0, 1);
       signal?.addEventListener('abort', abort, { once: true });
       try {
-        const value = await send<SearchResult>({ type: 'query', text: text.trim(), cancel });
+        const value = await send<SearchResult>({ type: 'query', text: text.trim(), cancel, scope });
         signal?.throwIfAborted();
         return value;
       } finally { signal?.removeEventListener('abort', abort); }

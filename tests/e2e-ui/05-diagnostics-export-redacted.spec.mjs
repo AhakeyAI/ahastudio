@@ -48,7 +48,6 @@ spec('05-diagnostics-export-redacted', 'diagnostics export is redacted and datab
 
   const dialogsApi = dialogs(first);
   await dialogsApi.nextOpenDialog({ filePaths: [project] });
-  await dialogsApi.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await addFolderViaUi(page);
   await waitFor('project folder in sidebar', async () => {
     return (await page.locator('.terminal-directory-open').allTextContents()).some((text) => text.trim() === 'project');

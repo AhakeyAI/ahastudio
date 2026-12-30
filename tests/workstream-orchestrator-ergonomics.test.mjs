@@ -395,8 +395,8 @@ test('setup notes: injected into the task-agent preamble in path order within 4 
 
 test('Orchestrator lists the Swarm tools from the start; MCP notifies list_changed only if they were previously unlisted', async (t) => {
   for (const tool of WORKSTREAM_SWARM_TOOLS) assert.ok(WORKSTREAM_TOOL_NAMES.includes(tool), tool);
-  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null }), WORKSTREAM_TOOL_NAMES);
-  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' }), WORKSTREAM_TOOL_NAMES);
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: null }), WORKSTREAM_TOOL_NAMES.filter(n=>n!=='OfficeEdit'));
+  assert.deepEqual(workstreamToolsForCaller({ role: 'orchestrator', swarmId: 'sw_1' }), WORKSTREAM_TOOL_NAMES.filter(n=>n!=='OfficeEdit'));
   assert.ok(workstreamToolsForCaller({ role: 'swarm-member' }).includes('swarm'));
   for (const role of ['task-agent', 'listener']) {
     for (const tool of WORKSTREAM_SWARM_TOOLS) assert.equal(workstreamToolsForCaller({ role, swarmId: null }).includes(tool), false, `${role}:${tool}`);

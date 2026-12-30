@@ -1,6 +1,6 @@
 import { AgentControlPlaneServer, type ControlPlaneMount } from '../agent-runtime/control-plane.js';
 import type { MutationReceiptPort } from '../agent-runtime/delivery-ports.js';
-import { toolDefsFor } from '../agent-runtime/tool-defs.js';
+import { toolDefsFor, OFFICE_EDIT_DEF } from '../agent-runtime/tool-defs.js';
 import { SWARM_TOOL_DEFS } from './swarm-tool-defs.js';
 import { isWorkerPolicyCap } from '../orchestration/agent-permissions.js';
 import { OrchestrationError } from '../orchestration/orchestration-types.js';
@@ -44,14 +44,20 @@ export async function dispatchSwarmTool(
   if (tool === '_context') {
     // A main conversation sees the coordinator tools from the start, so binding a Swarm needs no
     // restart (clients cache this list); the host still refuses them until a Swarm exists.
-    const tools = caller.sessionId ? ['start_swarm', ...swarmToolsForRole('coordinator')] : swarmToolsForRole(caller.role);
-    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools, toolDefs: toolDefsFor(SWARM_TOOL_DEFS, tools), errorFormat: 'text' };
+    const tools = caller.sessionId ? ['start_swarm', ...swarmToolsForRole('coordinator')] : [...swarmToolsForRole(caller.role)];
+    if(service.officeCaller?.(caller))tools.push('OfficeEdit');
+    return { swarmId: caller.swarmId, role: caller.role, name: caller.name, tools, toolDefs: toolDefsFor({...SWARM_TOOL_DEFS,OfficeEdit:OFFICE_EDIT_DEF}, tools), errorFormat: 'text' };
   }
   if (tool === 'start_swarm') {
     if (!caller.sessionId) throw new OrchestrationError('operation_rejected', '只有主对话可以启动 Swarm。', { reason: 'permission_denied' });
     const started = await service.startFromLobby(caller, args);
     const session = service.requireSession(started.swarmId);
     return { ...started, instructions: buildSwarmCoordinatorInstructions(session, service.availableClis(), '', service.memberModelGuidance(session.id)) };
+  }
+  if(tool==='OfficeEdit') {
+    const scope=service.officeCaller?.(caller);
+    if(!scope || !service.roomGuard?.officeEdit)throw new OrchestrationError('operation_rejected','没有 Office 改稿授权',{reason:'permission_denied'});
+    return service.roomGuard.officeEdit(scope,args,signal);
   }
   assertSwarmToolAllowed(caller, tool, args);
   if (SWARM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
@@ -157,7 +163,7 @@ export function swarmControlMount(service: SwarmService): ControlPlaneMount<Swar
       : `swarm:${caller.swarmId}:${caller.memberId ?? caller.role}${caller.sessionId ? `:${caller.sessionId}` : ''}`,
     isReadCall: (tool, args) => isSwarmReadCall(tool, args),
     // Members, worktrees, processes and Git are external; posts and plans live in runtime.db.
-    durableClaim: (tool, args) => tool === 'start_swarm' || SWARM_GIT_TOOLS.has(tool)
+    durableClaim: (tool, args) => tool === 'OfficeEdit' || tool === 'start_swarm' || SWARM_GIT_TOOLS.has(tool)
       || (tool === 'swarm' && ['add', 'kill'].includes(str(args.action) ?? ''))
       // A live steer reaches the provider (driver.steer) mid-call.
       || (tool === 'post_message' && args.steer === true),

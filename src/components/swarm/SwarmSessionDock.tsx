@@ -19,7 +19,7 @@ function PlanList({ title, items }: { title: string; items: string[] }) {
  * Above the composer of a conversation that coordinates a Swarm: a status strip, and in
  * `/teamwork` scoping the structured blueprint the person approves before any member starts.
  */
-export function SwarmSessionDock({ sessionId, swarmId, onNotify }: { sessionId: string; swarmId: string; onNotify?: (message: string) => void }) {
+export function SwarmSessionDock({ sessionId, swarmId, onNotify, onOpen }: { onOpen?: () => void; sessionId: string; swarmId: string; onNotify?: (message: string) => void }) {
   const state = useSyncExternalStore(swarmClient.subscribe, swarmClient.getSnapshot);
   const [busy, setBusy] = useState<'approve' | 'unbind' | null>(null);
   useEffect(() => swarmClient.watch(swarmId), [swarmId]);
@@ -39,7 +39,7 @@ export function SwarmSessionDock({ sessionId, swarmId, onNotify }: { sessionId: 
       if (!res.ok) onNotify?.(res.error);
       else {
         onNotify?.('蓝图已确认，团队开始执行');
-        openSwarmPanel(swarmId);
+        if (onOpen) onOpen(); else openSwarmPanel(swarmId);
       }
     } finally {
       setBusy(null);
@@ -93,10 +93,10 @@ export function SwarmSessionDock({ sessionId, swarmId, onNotify }: { sessionId: 
           正在协调 Swarm <b>{session.title}</b>
           {session.phase === 'scoping' ? ' · 蓝图阶段' : session.phase === 'completed' ? ' · 已完成' : ` · ${live.length} 名成员${working ? `，${working} 名工作中` : ''}`}
         </span>
-        <button type="button" className="swarm-link" onClick={() => openSwarmPanel(swarmId)}>打开 Swarm 面板</button>
-        <button type="button" className="swarm-link is-quiet" disabled={busy !== null} onClick={() => void unbind()} title="停止让这个会话协调 Swarm">
+        <button type="button" className="swarm-link" onClick={onOpen ?? (() => openSwarmPanel(swarmId))}>打开 Swarm 面板</button>
+        {!onOpen && <button type="button" className="swarm-link is-quiet" disabled={busy !== null} onClick={() => void unbind()} title="停止让这个会话协调 Swarm">
           <Unlink size={11} /> 结束协调
-        </button>
+        </button>}
       </div>
     </div>
   );

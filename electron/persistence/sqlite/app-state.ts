@@ -224,6 +224,11 @@ export function appRepository(db: DatabaseSync, root: string) {
         created_at AS createdAt,pinned FROM snapshot_records WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
         .all(workspaceId, Math.max(limit, 1));
     },
+    snapshotLabels(workspaceId: string, ids: string[]) {
+      return db.prepare(`SELECT snapshot_id AS snapshotId,label,pinned FROM snapshot_records
+        WHERE workspace_id=? AND snapshot_id IN (SELECT value FROM json_each(?))`)
+        .all(workspaceId, JSON.stringify(ids)) as Array<{ snapshotId: string; label: string; pinned: number }>;
+    },
     snapshotAllRecords() {
       return db.prepare('SELECT workspace_id AS workspaceId,snapshot_id AS snapshotId,pinned FROM snapshot_records').all() as Array<{ workspaceId: string; snapshotId: string; pinned: number }>;
     },

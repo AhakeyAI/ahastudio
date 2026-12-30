@@ -8,6 +8,7 @@ import { WorkstreamError, type WorkstreamTaskStatus } from './workstream-types.j
  * literal array and requires it to equal the keys of `WORKSTREAM_TOOL_DEFS` in `workstream-tool-defs.ts`.
  */
 export const WORKSTREAM_TOOL_NAMES = [
+  'OfficeEdit',
   'CreateTask',
   'ListTasks',
   'ReadTask',
@@ -62,7 +63,7 @@ export interface WorkstreamCaller {
   orchestratorAgentId: string;
 }
 
-const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES;
+const ALL: readonly WorkstreamToolName[] = WORKSTREAM_TOOL_NAMES.filter(tool=>tool!=='OfficeEdit');
 
 /**
  * D7.1 managed Git tools (shared with the Swarm plane). The person changes Git delivery only through
@@ -182,10 +183,11 @@ export function isSystemSpacePath(path: unknown): boolean {
  * still enforces state-dependent rules (task ownership) before executing.
  */
 export function assertWorkstreamToolAllowed(
-  caller: WorkstreamCaller, tool: string, args: Record<string, unknown>,
+  caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, office=false,
 ): asserts tool is WorkstreamToolName {
   if (!isWorkstreamToolName(tool)) throw new WorkstreamError('not_found', `未知的 Workstream 工具：${tool}`);
   const label = caller.role === 'user' ? '人' : `@${caller.handle}（${caller.role}）`;
+  if (tool==='OfficeEdit' && office && (caller.role==='orchestrator'||caller.role==='task-agent')) return;
   if (!TOOLS_BY_ROLE[caller.role].includes(tool)) deny(`${label} 不能调用 ${tool}。`);
   const action = typeof args.action === 'string' ? args.action : '';
   // setup-notes/ is injected into the Orchestrator's instructions and every agent preamble, so

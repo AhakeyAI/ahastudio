@@ -14,6 +14,36 @@ import { join } from 'node:path';
 import { openProfile } from '../dist-electron/persistence/sqlite/client.js';
 import { WorkspaceSnapshotManager } from '../dist-electron/snapshots/snapshot-manager.js';
 
+test('room history filters missing entries before limiting and validates durable and preview versions separately', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'room-history-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const profile = await openProfile(join(root, 'profile'));
+  t.after(() => profile.close());
+  const manager = new WorkspaceSnapshotManager(profile.appState, join(root, 'profile', 'snapshots'));
+  const save = async () => (await manager.capture(workspace)).snapshot.snapshotId;
+  const file = join(workspace, 'next.htm');
+  const empty = await save();
+  writeFileSync(file, 'saved');
+  const valid = await save();
+  writeFileSync(file, 'draft');
+  const draft = await manager.freezePreview(workspace, 'next.htm');
+  unlinkSync(file);
+  writeFileSync(join(workspace, 'other.md'), 'other');
+  const missing = await save();
+  const menu = await manager.storedVersions(workspace, 1, 'next.htm');
+  assert.deepEqual(menu.snapshots.map(v => v.snapshotId), [valid]);
+  for (const id of [empty, missing]) assert.equal(await manager.hasRoomVersion(workspace, 'next.htm', id, true), false);
+  assert.equal(await manager.hasRoomVersion(workspace, 'next.htm', draft, true), true);
+  assert.equal(await manager.hasRoomVersion(workspace, 'next.htm', draft, false), false);
+  assert.equal(await manager.hasRoomVersion(workspace, 'next.htm', valid, false), true);
+  assert.equal((await manager.list(workspace)).snapshots.length, 3);
+  unlinkSync(manager.manifestPath(menu.workspaceId, valid));
+  assert.equal(await manager.hasRoomVersion(workspace, 'next.htm', valid, false), false);
+  assert.equal((await manager.storedVersions(workspace, 1, 'next.htm')).snapshots.length, 0);
+});
+
 test('empty v0, credentials ignored, diff and protected restore', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'aha-snap-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

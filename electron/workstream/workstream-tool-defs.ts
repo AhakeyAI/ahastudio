@@ -1,5 +1,5 @@
 import { GIT_DELIVERY_TOOL_DEFS } from '../agent-runtime/git-delivery-tools.js';
-import type { AgentToolDef } from '../agent-runtime/tool-defs.js';
+import { OFFICE_EDIT_DEF, type AgentToolDef } from '../agent-runtime/tool-defs.js';
 
 const LINK_SCHEMA = {
   type: 'object',
@@ -23,6 +23,7 @@ const STATUS_SCHEMA = { type: 'string', enum: ['todo', 'in_progress', 'in_review
 
 /** Workstream MCP tools (Orchestrators, sub-agents, the person): names must equal WORKSTREAM_TOOL_NAMES. */
 export const WORKSTREAM_TOOL_DEFS: Record<string, AgentToolDef> = {
+  OfficeEdit: OFFICE_EDIT_DEF,
   CreateTask: {
     description: 'Create a Workstream task (TASK-N). Listeners may only file new proposals or alerts.',
     inputSchema: {

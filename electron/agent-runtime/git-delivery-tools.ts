@@ -13,6 +13,7 @@ import {
   abortIntegrationMerge,
   continueIntegrationMerge,
   finalizeIntegrationTarget,
+  type LocalCheckoutConsent,
   integrationBranchName,
   mergeIntoIntegration,
   prepareIntegrationWorktree,
@@ -335,6 +336,8 @@ export interface GitDeliveryPorts {
   scope(): GitDeliveryScope;
   actor(): GitDeliveryActor;
   resolveSource(ref: string): GitDeliverySource | null;
+  /** Recheck a scoped coordinator after async access and branch lookups. */
+  assertMergeSource?(source: GitDeliverySource, oid: string): void;
   /** Persists the record and makes it durable; throws when it cannot. */
   saveIntegration(next: GitIntegrationRecord | null): Promise<void>;
   saveActorPending(next: GitPendingAction | null): Promise<void>;
@@ -383,6 +386,7 @@ export interface GitApprovedPayload {
 }
 
 export interface GitDeliveryRunOptions {
+  localCheckoutConsent?: LocalCheckoutConsent;
   approved?: GitApprovedPayload;
 }
 
@@ -1012,7 +1016,7 @@ export class GitDeliveryEngine {
       case 'GitCommit': return this.commit(args, opts);
       case 'GitPush': return this.push(args, opts);
       case 'GitMergePreview': return this.preview(args);
-      case 'GitMerge': return this.merge(args);
+      case 'GitMerge': return this.merge(args, opts.localCheckoutConsent);
       case 'GitCleanup': return this.cleanup(args);
     }
   }
@@ -1347,7 +1351,7 @@ export class GitDeliveryEngine {
 
   // GitMerge -----------------------------------------------------------------------------------
 
-  private async merge(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async merge(args: Record<string, unknown>, localCheckoutConsent?: LocalCheckoutConsent): Promise<Record<string, unknown>> {
     const scope = this.ports.scope();
     const actor = this.ports.actor();
     this.coordinator(actor, 'GitMerge');
@@ -1357,13 +1361,18 @@ export class GitDeliveryEngine {
     const cwd = scope.repoRootPath;
     if (!cwd) refuse('operation_rejected', '没有绑定仓库。');
     const { access, repoIdentity } = await accessFor(scope, actor, cwd);
-    if (action === 'finalize' ? !access.can.finalizeTarget : !access.can.integrate) deniedBy(access, `GitMerge(${action}) `, actor);
+    // Only a confirmed local checkout may cross the network-off cap. The
+    // effective policy and all push checks deliberately remain unchanged.
+    const localOnly = localCheckoutConsent && actor.role === 'orchestrator' && access.can.integrate &&
+      scope.config?.ceiling === 'deliver-target' && scope.goal === 'deliver-target' &&
+      access.limits.every(l => l.source === 'network' || l.level === 'deliver-target');
+    if (action === 'finalize' ? !access.can.finalizeTarget && !localOnly : !access.can.integrate) deniedBy(access, `GitMerge(${action}) `, actor);
     switch (action) {
       case 'prepare': return this.prepare(scope, args, cwd, repoIdentity ?? '', access);
       case 'merge': return this.mergeSource(scope, args, access);
       case 'continue': return this.continueMerge(scope, args, access);
       case 'abort': return this.abortMerge(scope, access);
-      case 'finalize': return this.finalize(scope, args, access);
+      case 'finalize': return this.finalize(scope, args, access, localCheckoutConsent);
     }
   }
 
@@ -1438,6 +1447,7 @@ export class GitDeliveryEngine {
     if (expectedSourceOid !== tip) {
       refuse('operation_rejected', `@${source.label} 的分支已移动，请重新预览。`, { reason: 'stale_oid', sourceOid: tip });
     }
+    this.ports.assertMergeSource?.(source, tip);
     const strategy = (['auto', 'no-ff', 'ff-only'] as const).find((s) => s === args.strategy) ?? 'auto';
     const headOid = record.headOid;
     const pending: GitPendingAction = {
@@ -1536,7 +1546,7 @@ export class GitDeliveryEngine {
     return { ...result, integrationId: record.id, effective: access.effective };
   }
 
-  private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess): Promise<Record<string, unknown>> {
+  private async finalize(scope: GitDeliveryScope, args: Record<string, unknown>, access: GitDeliveryAccess, localCheckoutConsent?: LocalCheckoutConsent): Promise<Record<string, unknown>> {
     const record = this.activeIntegration(scope);
     if (record.pendingAction) refuse('operation_rejected', `整合有未完成的 ${record.pendingAction.kind}，先完成或中止。`);
     this.assertNoIntegrationWriter(record);
@@ -1557,7 +1567,7 @@ export class GitDeliveryEngine {
     });
     const result = await finalizeIntegrationTarget({
       cwd: record.repoRootPath, integrationId: record.id, worktreePath: record.worktreePath, verifiedHeadOid: verifiedOid,
-      targetBranch: target, expectedTargetOid, isWorktreeBusy: (path) => this.ports.isWorktreeBusy(path),
+      localCheckoutConsent, targetBranch: target, expectedTargetOid, isWorktreeBusy: (path) => this.ports.isWorktreeBusy(path),
     });
     await this.settleIntegration(staged, (next) => {
       if (result.ok) {

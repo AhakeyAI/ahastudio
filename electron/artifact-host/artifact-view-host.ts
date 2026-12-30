@@ -1,5 +1,6 @@
 import { centeredRoom, firstSurface } from './room-state-service.js';
 import { buildReader, inspectBuildIndex, outputs, buildNotice, historyNotice } from '../artifacts/build-preview.js';
+import { ROOM_HISTORY_LIMIT } from '../artifacts/room-versions.js';
 import { workspaceKey } from '../snapshots/snapshot-manager.js';
 import { NativeHost } from './native-host.js';
 import { nativeDescriptor } from '../artifacts/adapters/native-surface.js';
@@ -12,7 +13,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { localUrl, webDescriptor } from '../artifacts/adapters/web-surface-adapter.js';
 import type { ArtifactSurfaceRegistry } from '../artifacts/registry.js';
-import type { ArtifactWorkspaceBinding } from '../artifacts/workspace-binding.js';
+import { type ArtifactWorkspaceBinding, RefreshDeferred } from '../artifacts/workspace-binding.js';
 import type { PreparedArtifact } from '../artifacts/surface-types.js';
 import { ArtifactEvidenceService } from '../artifacts/evidence-service.js';
 import { bounded } from '../artifacts/probe-guard.js';
@@ -141,7 +142,7 @@ export class ArtifactViewHost {
       state: { ready: true, mode: 'operate', packet: null, note: '' },
     };
   }
-  async promote(id: string, visible: () => boolean) {
+  async promote(id: string, visible: () => boolean, bind?: (target: PreparedArtifact['descriptor']) => Promise<boolean>) {
     const room = this.centered.get(id);
     if (this.detached.has(id) || !room || !visible() || !this.ownsRoom(id)) return false;
     const cwd = room.workspaceRoot;
@@ -156,6 +157,17 @@ export class ArtifactViewHost {
       this.dispose(id);
       return false;
     }
+    // Keep the unbound descriptor authoritative until opening succeeds and
+    // the host has checked the candidate against this room and its siblings.
+    if (bind) {
+      let accepted = false;
+      try {
+        accepted = visible() && await bind(result.descriptor);
+      } finally {
+        if (!accepted && this.centered.get(id) === room) this.disposeSurface(id);
+      }
+      if (!accepted || this.centered.get(id) !== room || !this.ownsRoom(id)) return false;
+    }
     this.centered.delete(id);
     this.win.webContents.send('artifact-probe:state', {
       instanceId: id,
@@ -166,7 +178,7 @@ export class ArtifactViewHost {
   }
   private docs = new Map<string, PreparedArtifact>();
   private instances = new Map<string, Entry>();
-  private pending = new Map<string, AbortController>();
+  private pending = new Map<string, { controller: AbortController; automatic: boolean }>();
   readonly evidenceService = new ArtifactEvidenceService();
   constructor(
     private win: BrowserWindow,
@@ -178,8 +190,8 @@ export class ArtifactViewHost {
     private bindPolicy: (cwd: string) => Policy = () => () => true,
   ) {
     this.documents = new DocumentHost(win, this.workspaceBinding, this.evidenceService, cache, terminals);
-    this.workspaceBinding.bindSwitcher(async (id, version) => {
-      const result = await this.switchVersion(id, version);
+    this.workspaceBinding.bindSwitcher(async (id, version, canMount, beforeMount) => {
+      const result = await this.switchVersion(id, version, canMount, beforeMount);
       if (!win.isDestroyed())
         win.webContents.send('artifact-probe:state', {
           instanceId: id,
@@ -247,27 +259,52 @@ export class ArtifactViewHost {
   }
   descriptor(id: string) {
     const d =
+      this.centered.get(id) ??
       this.instances.get(id)?.prepared.descriptor ??
-      this.documents.rows.get(id)?.descriptor ??
-      this.centered.get(id);
+      this.documents.rows.get(id)?.descriptor;
     if (!d) throw Error('产物已关闭');
     return d;
   }
-  async versions(cwd: string, id?: string) {
+  async versions(cwd: string, id?: string, storedOnly = false) {
     const { rootPath } = await this.workspaceBinding.inspect(cwd);
     const d = id ? this.descriptor(id) : null;
     if (d && d.workspaceRoot !== rootPath) throw Error('项目已切换');
-    const list = await this.workspaceBinding.listVersions(rootPath);
+    if (storedOnly && d?.kind === 'terminal-cli') {
+      // A base may be older than the archive page or shared by several captures.
+      // Only the instance's retained frames determine membership and recency.
+      const frames = this.terminals.frameHistory(d);
+      const labels = await this.workspaceBinding.snapshots.snapshotLabels(rootPath, frames.map(f => f.snapshotId));
+      const snapshots = frames.map(({ frameId, snapshotId, createdAt }, i) => {
+        const base = labels.get(snapshotId);
+        return {
+          snapshotId: frameId,
+          createdAt,
+          label: (base?.label || '终端定格') + ' · 帧 ' + (i + 1),
+          pinned: base?.pinned ?? 0,
+        };
+      });
+      return { workspaceId: workspaceKey(rootPath), snapshots: snapshots.reverse() };
+    }
+    // A stored snapshot matching the live preview does not consume a history slot.
+    const entry = d?.entry;
+    const list = storedOnly
+      ? await this.workspaceBinding.snapshots.storedVersions(rootPath, entry ? ROOM_HISTORY_LIMIT + 1 : undefined,
+          entry, id && this.isHistorical(id) ? d?.snapshotId : undefined)
+      : await this.workspaceBinding.listVersions(rootPath);
     const snapshots =
       d?.kind === 'terminal-cli'
         ? list.snapshots.flatMap((s) =>
-            this.terminals.frames(d, String(s.snapshotId)).map((frameId, i) => ({
-              ...s,
-              snapshotId: frameId,
-              label: String(s.label) + ' · 帧 ' + (i + 1),
-            })),
-          )
+            this.terminals.frameHistory(d)
+              .filter(frame => frame.snapshotId === String(s.snapshotId))
+              .map(({ frameId, createdAt }, i) => ({
+                ...s,
+                snapshotId: frameId,
+                createdAt,
+                label: String(s.label) + ' · 帧 ' + (i + 1),
+              })))
         : list.snapshots;
+    // Trim by recency before the room applies pin ordering. The workbench keeps its existing sort.
+    if (storedOnly) return { ...list, snapshots };
     return { ...list, snapshots: snapshots.sort((a, b) => Number(b.pinned) - Number(a.pinned)) };
   }
   async checkpoint(id: string, cwd: string, label: string, scene?: Record<string, unknown>) {
@@ -339,10 +376,26 @@ export class ArtifactViewHost {
       ],
     };
   }
-  async switchVersion(id: string, snapshotId: string) {
+  // Capture the gesture, not just the packet. A drag or a pending read may
+  // already own the old mount before a packet is available.
+  refreshGuard(id: string) {
+    const row = this.documents.rows.get(id);
+    if (row) {
+      const { sequence, mountId } = row;
+      return () => this.documents.rows.get(id) === row && row.mountId === mountId &&
+        row.sequence === sequence && row.mode === 'operate' && !row.draft &&
+        row.reading === undefined && !row.confirmed && !this.evidenceService.getActivePacket(id);
+    }
+    const view = this.instances.get(id);
+    const gesture = view?.probe.selectionGesture;
+    return () => !!view && this.instances.get(id) === view && gesture !== undefined &&
+      view.probe.selectionGesture === gesture && !this.evidenceService.getActivePacket(id);
+  }
+
+  async switchVersion(id: string, snapshotId: string, canMount?: () => boolean, beforeMount?: () => Promise<void>) {
     const doc = this.documents.rows.get(id)?.descriptor;
     if (doc && !doc.capabilities.snapshotSwitchable) throw Error('外部画面不能切换版本');
-    if (doc) return this.open({ cwd: doc.workspaceRoot, kind: doc.kind, entry: doc.entry, snapshotId }, id);
+    if (doc) return this.open({ cwd: doc.workspaceRoot, kind: doc.kind, entry: doc.entry, snapshotId }, id, undefined, canMount, beforeMount);
     const previous = this.instances.get(id);
     if (
       !previous ||
@@ -352,21 +405,27 @@ export class ArtifactViewHost {
       throw new Error('无法切换版本');
     if (previous.prepared.descriptor.buildPreview && snapshotId !== 'working') throw Error(historyNotice);
     const { workspaceRoot, entry } = previous.prepared.descriptor;
-    return this.open({ cwd: workspaceRoot, entry, kind: 'web-static', snapshotId }, id);
+    return this.open({ cwd: workspaceRoot, entry, kind: 'web-static', snapshotId }, id, undefined, canMount, beforeMount);
   }
-  async open(input: Request, id: string = randomUUID(), demo?: Buffer) {
+  async open(input: Request, id: string = randomUUID(), demo?: Buffer, canMount?: () => boolean,
+    beforeMount?: () => Promise<void>) {
     if (
       !this.instances.has(id) &&
       !this.documents.rows.has(id) &&
       this.documents.rows.size + this.instances.size + this.pending.size >= 64
     )
       throw new Error('请先关闭不使用的产物标签');
-    if (this.pending.has(id)) throw new Error('正在加载产物');
+    const loading = this.pending.get(id);
+    // An explicit version choice takes priority over an uncommitted poll.
+    if (loading) {
+      if (!loading.automatic || canMount) throw new Error('正在加载产物');
+      loading.controller.abort(new RefreshDeferred());
+    }
     const bound = this.documents.rows.get(id)?.descriptor;
     const policy: Policy = demo ? () => true : (this.policies.get(id) ?? this.bindPolicy(input.cwd));
     const adapter = this.registry.forKind(input.kind);
     const controller = new AbortController();
-    this.pending.set(id, controller);
+    this.pending.set(id, { controller, automatic: !!canMount });
     const previous = this.instances.get(id);
     let prepared: PreparedArtifact | undefined;
     let terminal: PreparedArtifact['descriptor'] | undefined;
@@ -400,6 +459,7 @@ export class ArtifactViewHost {
         authorized: () => policy.canPreviewBuild?.() ?? false,
       });
       controller.signal.throwIfAborted();
+      if (canMount && !canMount()) throw new RefreshDeferred();
       this.policies.set(id, policy);
       const applyVersion = () => {
         if (!demo && input.snapshotId && input.snapshotId !== 'working') this.historical.add(id);
@@ -416,6 +476,10 @@ export class ArtifactViewHost {
         }
       }
       if (descriptor.renderHost !== 'web-contents-view') {
+        if (beforeMount) {
+          await beforeMount();
+          controller.signal.throwIfAborted();
+        }
         const old = this.docs.get(id);
         const result = this.documents.mount(id, prepared.descriptor, workspace);
         applyVersion();
@@ -473,15 +537,17 @@ export class ArtifactViewHost {
             });
         }
       });
+      // Keep the committed document URL even when startup scripts immediately
+      // replace it with a virtual route that the preview server never served.
+      let documentUrl = prepared.url;
       wc.on('did-start-navigation', (e) => {
-        if (e.isMainFrame) probe.reset();
+        if (e.isMainFrame && !e.isSameDocument)
+          probe.reset({ preservePacket: probe.sameOrigin(e.url) });
       });
-      wc.on('did-navigate-in-page', (_e, _url, main) => {
-        if (main) void probe.attach();
-      });
+      wc.on('did-navigate', (_event, url) => { documentUrl = url; });
       await bounded(wc.loadURL(prepared.url), 15000);
-      await prepared.verifyPage?.(wc.getURL());
-      await probe.attach();
+      await prepared.verifyPage?.(documentUrl);
+      await probe.attach(documentUrl);
       const saved = this.workspaceBinding.scene(descriptor.artifactId, prepared.descriptor.snapshotId);
       const target =
         saved && typeof saved.left === 'number' && typeof saved.top === 'number'
@@ -490,19 +556,18 @@ export class ArtifactViewHost {
       const sceneRestored = !!target && (await probe.restoreScene(target).catch(() => false));
       controller.signal.throwIfAborted();
       if (wc.isDestroyed() || this.win.isDestroyed()) throw new Error('产物视图已关闭');
-      wc.on('did-finish-load', () => void probe.attach());
-      wc.on('did-fail-load', (_event, code, _message, _url, main) => {
-        if (main && code !== -3) {
-          probe.reset();
-          publish({
-            ready: false,
-            mode: 'operate',
-            packet: null,
-            note: '',
-            error: '页面加载失败，请重新打开',
-          });
-        }
+      wc.on('did-finish-load', () => void probe.attach(documentUrl));
+      wc.on('did-fail-load', (_event, code, _message, url, main) => {
+        if (main && code !== -3)
+          probe.reset({ preservePacket: probe.sameOrigin(url), error: '页面加载失败，请重新打开' });
       });
+      // Web previews have additional asynchronous navigation and scene restore.
+      if (canMount && !canMount()) throw new RefreshDeferred();
+      if (beforeMount) {
+        await beforeMount();
+        controller.signal.throwIfAborted();
+        if (wc.isDestroyed() || this.win.isDestroyed()) throw Error('产物视图已关闭');
+      }
       previous?.probe.reset();
       // Detach the old lease before closing the old view. Its destroyed hook may run synchronously.
       this.instances.delete(id);
@@ -526,9 +591,10 @@ export class ArtifactViewHost {
       if (view && !view.webContents.isDestroyed()) view.webContents.close();
       if (!previous && !bound && !this.centered.has(id)) this.policies.delete(id);
       if (prepared) await adapter.dispose(prepared.instanceId);
+      if (controller.signal.reason instanceof RefreshDeferred) throw controller.signal.reason;
       throw error;
     } finally {
-      this.pending.delete(id);
+      if (this.pending.get(id)?.controller === controller) this.pending.delete(id);
     }
   }
   dispose(id: string) {
@@ -540,13 +606,16 @@ export class ArtifactViewHost {
     this.historical.delete(id);
     this.centered.delete(id);
     this.policies.delete(id);
+    this.disposeSurface(id);
+  }
+  private disposeSurface(id: string) {
     const doc = this.docs.get(id);
     if (doc) {
       if (doc.descriptor.kind === 'terminal-cli') this.terminals.unbind(doc.descriptor);
       void this.registry.forKind(doc.descriptor.kind).dispose(doc.instanceId);
       this.docs.delete(id);
     }
-    this.pending.get(id)?.abort();
+    this.pending.get(id)?.controller.abort();
     this.native.dispose(id);
     this.documents.dispose(id);
     const row = this.instances.get(id);

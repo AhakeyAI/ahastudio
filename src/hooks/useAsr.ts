@@ -15,6 +15,7 @@ import {
 // disabled on startup.
 
 interface UseAsrOptions {
+  probeCloud?: boolean;
   enabled: boolean;
   onTranscript: (text: string) => void;
   onBargeIn?: () => void;
@@ -40,6 +41,7 @@ interface UseAsrResult {
 }
 
 export function useAsr({
+  probeCloud = true,
   enabled,
   onTranscript,
   onBargeIn,
@@ -54,6 +56,10 @@ export function useAsr({
   const [asrAvailable, setAsrAvailable] = useState<boolean | null>(null);
 
   useEffect(() => {
+    if (!probeCloud) {
+      setAsrAvailable(null);
+      return;
+    }
     let cancelled = false;
     const probe = () => {
       window.vibeMeet
@@ -79,10 +85,10 @@ export function useAsr({
       cancelled = true;
       unsubscribe();
     };
-  }, []);
+  }, [probeCloud]);
 
   const mode: AsrMode =
-    asrAvailable === null ? 'probing' : asrAvailable ? 'xfyun' : 'unavailable';
+    !probeCloud ? 'unavailable' : asrAvailable === null ? 'probing' : asrAvailable ? 'xfyun' : 'unavailable';
 
   // Enrollment needs raw PCM segments, which only the VAD-based path produces.
   // Whenever a `tapSegment` is requested we mount VAD even when ASR is
@@ -90,6 +96,7 @@ export function useAsr({
   const enrollmentActive = !!tapSegment;
 
   const capture = useVoiceCapture({
+    probeCloud,
     enabled: enabled && mode !== 'probing' && (mode === 'xfyun' || enrollmentActive),
     onTranscript,
     onBargeIn,

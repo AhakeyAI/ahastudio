@@ -47,6 +47,7 @@ export interface WorkstreamWakeTargetDeps {
   store: Pick<WorkstreamStore, 'isWakeSuspended' | 'markAgentOutcomeUnknown' | 'getWorkstream'>;
   /** The Orchestrator is mid-turn, or the person just sent a message: keep queueing until `notifySessionIdle`. */
   isBusy: (workstreamId: string) => boolean;
+  accepts?: (workstreamId: string, event: WakeEvent) => boolean;
   /** Starts one system turn on the Orchestrator conversation. A throw counts as `unknown_acceptance` unless it carries `status: 'not_accepted'`. */
   deliverWake: (workstreamId: string, prompt: string, events: readonly WakeEvent[]) => Promise<WakeDeliveryResult>;
   /** Resumes a stopped Orchestrator before the wake is claimed, outside the delivery timeout (see `WakeTarget.prepare`). */
@@ -76,6 +77,7 @@ export function workstreamWakeResolver(deps: WorkstreamWakeTargetDeps): (key: st
       title: ws?.title ?? workstreamId,
       isSuspended: () => deps.store.isWakeSuspended(workstreamId),
       isBusy: () => deps.isBusy(workstreamId),
+      accepts: event => deps.accepts?.(workstreamId, event) ?? true,
       deliver: (prompt, events) => deps.deliverWake(workstreamId, prompt, events),
       ...(deps.prepareWake ? { prepare: (signal: AbortSignal) => deps.prepareWake!(workstreamId, signal) } : {}),
       generation: () => deps.generation?.(workstreamId) ?? null,

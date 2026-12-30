@@ -59,6 +59,7 @@ test('R2 sidebar sends blur only during audio and never reports stale background
     },
     './room-model': renderModule('components/artifacts/room-model.ts'),
     './room-sidebar.css': {},
+    './RoomAgents': { RoomCards: () => null },
     './room-media': {
       recorder: (invoke) => {
         send = invoke;
@@ -75,13 +76,13 @@ test('R2 sidebar sends blur only during audio and never reports stale background
   blur();
   state({ recording: false }, { speaking: false });
   blur();
-  assert.deepEqual(ops, []);
+  assert.deepEqual(ops, ['state']);
   state({ recording: true }, { speaking: false });
   blur();
   state({ recording: false }, { speaking: true });
   blur();
   await send('pcm', new Uint8Array(4));
-  assert.deepEqual(ops, ['blur', 'blur', 'pcm']);
+  assert.deepEqual(ops, ['state', 'blur', 'blur', 'pcm']);
   assert.deepEqual(
     updates.filter((v) => typeof v === 'string'),
     [],
@@ -97,13 +98,13 @@ test('R2 native tool order, repository gates, P2, left neighbor and lost binding
     const nav = roomTabs({ extra: ['worktrees'], selected: 'worktrees' }, git, false, false);
     assert.deepEqual(nav.opened, ['files', 'snapshots', 'memory']);
     assert.equal(nav.active, 'files');
-    assert.equal(nav.available.length, 10);
+    assert.equal(nav.available.length, 11);
     for (const id of ['changes', 'worktrees']) assert.ok(!nav.available.includes(id));
   }
   const nav = roomTabs({ extra: [] }, 'ready', true, false);
   assert.deepEqual(nav.fixed, ['changes', 'files', 'memory', 'screen']);
   assert.equal(nav.active, 'changes');
-  assert.equal(nav.available.length, 12);
+  assert.equal(nav.available.length, 13);
   const next = roomTabs(nav.open('snapshots'), 'ready', true, false);
   assert.equal(next.active, 'snapshots');
   assert.equal(next.close('snapshots').selected, 'screen');
@@ -354,7 +355,7 @@ test('R2 task detail omits status, delete and delivery controls while workbench 
   assert.doesNotMatch(render(true), /切换任务状态|删除|新建任务|转为工单/);
   const host = source('components/artifacts/RoomInfo.tsx');
   for (const tag of ['SwarmPanel', 'WorkstreamTaskDetailTab'])
-    assert.match(host, new RegExp('<' + tag + '\\s+readOnlyTasks'));
+    assert.match(host, new RegExp('<' + tag + '\\s+readOnlyTasks=\\{!enabled\\}'));
   assert.match(
     source('components/swarm/SwarmPanel.tsx'),
     /!readOnlyTasks && tab === 'overview'.*deliveryOpen/,

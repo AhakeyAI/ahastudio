@@ -136,12 +136,14 @@ export function claudeLaunchArgs(options: {
   effort?: string | null;
   /** Inline `--mcp-config` JSON (see `claudeAhaMcpConfig`). */
   mcpConfig?: string;
+  roomCoordinator?: boolean;
   /** Built-in tools denied for this process via `--disallowedTools`. */
   disallowedTools?: readonly string[];
   /** Appended to Claude's system prompt for this process, e.g. the Coordinator rules. */
   appendSystemPrompt?: string;
 }): string[] {
   const roomReadOnly = options.roomPolicy === 'read-only';
+  const mcpConfig = options.roomPolicy && !options.roomCoordinator ? undefined : options.mcpConfig;
   const state = roomReadOnly ? normalizeLegacyPolicy('read-only') : options.permission ?? normalizeLegacyPolicy(options.policy);
   const plan = claudePermissionPlan(state, options.executionScope ?? 'sandboxed-worker');
   return [
@@ -159,8 +161,8 @@ export function claudeLaunchArgs(options: {
       : options.sessionId ? ['--session-id', options.sessionId] : []),
     ...(options.model ? ['--model', options.model] : []),
     ...(options.effort ? ['--effort', options.effort] : []),
-    ...(roomReadOnly ? ['--strict-mcp-config', '--tools', ROOM_CLAUDE_READ_TOOLS.join(',')] : []),
-    ...(!roomReadOnly && options.mcpConfig ? ['--mcp-config', options.mcpConfig] : []),
+    ...(roomReadOnly ? ['--strict-mcp-config', '--tools', [...ROOM_CLAUDE_READ_TOOLS, ...(mcpConfig ? ['mcp__aha__*'] : [])].join(',')] : []),
+    ...(mcpConfig ? ['--mcp-config', mcpConfig] : []),
     ...(options.disallowedTools?.length ? ['--disallowedTools', options.disallowedTools.join(',')] : []),
     ...(options.appendSystemPrompt ? ['--append-system-prompt', options.appendSystemPrompt] : []),
   ];

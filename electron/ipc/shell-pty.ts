@@ -89,7 +89,7 @@ const persistedStageWindowSchema = z.object({
   artifact: z.strictObject({
     artifactId: z.string().regex(/^[a-f0-9]{64}$/),
     buildPreview: z.literal('当前构建预览（未纳入快照版本冻结）').optional(),
-    kind: z.enum(['room-centered','web-static', 'web-local-server','code-diff','markdown','image','office-word','office-ppt','office-pdf','office-excel','native-window','mobile-simulator','terminal-cli']),
+    kind: z.enum(['room-centered','web-static', 'web-local-server','code-diff','markdown','image','office-word','office-ppt','office-pdf','office-excel', 'media', 'unknown','native-window','mobile-simulator','terminal-cli']),
     entry: z.string().min(1).max(2048),
     snapshotId: z.union([z.literal('working'), z.string().regex(/^[a-f0-9]{64}$/)]),
   }).optional(),

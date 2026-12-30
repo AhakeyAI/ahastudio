@@ -15,7 +15,12 @@ if (typeof window !== 'undefined') {
       if(state.roomOpen!==undefined)return;
       if (state.roomRecall) {
         const packet = state.roomRecall;
-        void import('./evidence-bus').then((m) => m.artifactEvidenceBus.recallEvidence(packet));
+        const instance = state.instanceId;
+        const report = (error = '') => window.dispatchEvent(new CustomEvent('room-recall-result', {detail:{instance,error}}));
+        report();
+        void import('./evidence-bus').then((m) => m.artifactEvidenceBus.recallEvidence(packet,instance))
+          .then(ok => { if (!ok) report('引用定位失败，请切回引用文件的原版和预览模式后重试。'); })
+          .catch(e => report(e.message || '无法打开原版本，请先切回原预览模式。'));
         return;
       }
       if (state.versionResult) {

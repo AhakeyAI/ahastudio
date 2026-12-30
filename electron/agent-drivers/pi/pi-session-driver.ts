@@ -77,6 +77,7 @@ export interface PiRpcArgsOptions {
   sessionFile?: string;
   bridgeExtensionPath?: string;
   hasAhaTools?: boolean;
+  roomCoordinator?: boolean;
   appendSystemPromptFile?: string;
 }
 
@@ -90,11 +91,12 @@ export function piRpcArgs(options: PiRpcArgsOptions): string[] {
   const scope = options.executionScope ?? 'direct';
   const readOnly = options.roomPolicy === 'read-only' || piPermission(options, scope).state.readOnly;
   const worker = scope === 'sandboxed-worker'||!!options.roomPolicy;
-  const readTools = !options.roomPolicy && options.hasAhaTools ? [...PI_READ_TOOLS, 'mcp__aha__*'].join(',') : PI_READ_TOOLS.join(',');
+  const allowMcp = options.hasAhaTools && (!options.roomPolicy || options.roomCoordinator);
+  const readTools = allowMcp ? [...PI_READ_TOOLS, 'mcp__aha__*'].join(',') : PI_READ_TOOLS.join(',');
   return [
     '--mode', 'rpc',
     ...(worker ? ['--no-extensions', '--no-approve', '--no-mcp'] : []),
-    ...(options.roomPolicy==='workspace-write'?['--tools','read,grep,find,ls,edit,write']:[]),
+    ...(options.roomPolicy==='workspace-write'?['--tools','read,grep,find,ls,edit,write' + (allowMcp ? ',mcp__aha__*' : '')]:[]),
     ...(readOnly ? ['--tools', readTools, ...(worker ? [] : ['--no-mcp'])] : []),
     ...(options.bridgeExtensionPath ? ['--extension', options.bridgeExtensionPath] : []),
     ...(options.appendSystemPromptFile ? ['--append-system-prompt', options.appendSystemPromptFile] : []),
@@ -944,7 +946,7 @@ export class PiSessionDriver implements AgentSessionDriver {
     }
 
     if(this.roomPolicy){
-      return roomToolAllowed('pi',this.roomPolicy,this.openCwd,req.cwd,req.toolName,req.input,this.roomRoot)
+      return roomToolAllowed('pi',this.roomPolicy,this.openCwd,req.cwd,req.toolName,req.input,this.roomRoot,this.ahaMcp?.approvedTools)
         ? {allow:true} : {allow:false,reason:roomToolDenial(this.roomRoot)};
     }
     const ahaTool = this.ahaMcp ? parseAhaMcpToolName(req.toolName) : null;

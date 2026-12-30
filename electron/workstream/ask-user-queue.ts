@@ -12,6 +12,13 @@ export const ASK_USER_MAX_OPTIONS = 4;
 export const ASK_USER_HEADER_MAX = 12;
 export const ASK_USER_DETAILED_CONTEXT_MAX = 16_000;
 
+// Persist the original request beside every projection, including delivery
+// receipts. Neither the sender label nor an agent's later assignment is proof.
+export function askRefs(item: AskUserQueueItem) {
+  return [{ type: 'ask' as const, value: item.id },
+    ...(item.taskId ? [{ type: 'task' as const, value: item.taskId }] : [])];
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -175,7 +182,7 @@ export class AskUserQueue {
       taskId,
       summary: `@${asker.handle} 提出 ${questions.length} 个待拍板问题：${questions.map((q) => q.header).join(' / ')}` +
         (superseded.length ? `（替换 ${superseded.length} 个旧问题）` : ''),
-      refs: taskId ? [{ type: 'task', value: taskId }] : [],
+      refs: askRefs(item),
     });
     return { item: clone(item), pending: this.listPending(workstreamId), superseded };
   }
@@ -227,7 +234,7 @@ export class AskUserQueue {
         to: ['user'],
         taskId: withdrawn.length === 1 ? withdrawn[0]!.taskId : null,
         summary: `撤回 ${withdrawn.length} 个待拍板问题：${withdrawn.map((i) => i.questions.map((q) => q.header).join(' / ')).join('；')}`,
-        refs: [...new Set(withdrawn.map((i) => i.taskId).filter((t): t is string => Boolean(t)))].map((value) => ({ type: 'task' as const, value })),
+        refs: withdrawn.flatMap(askRefs),
       });
     }
     return { results, pending: this.listPending(workstreamId) };
@@ -274,7 +281,7 @@ export class AskUserQueue {
       from: 'user',
       taskId: item.taskId,
       summary: summary.length > 8000 ? `${summary.slice(0, 7999)}…` : summary,
-      refs: item.taskId ? [{ type: 'task', value: item.taskId }] : [],
+      refs: askRefs(item),
     });
     return item;
   }
@@ -289,7 +296,7 @@ export class AskUserQueue {
       from: 'user',
       taskId: item.taskId,
       summary: `已跳过问题：${item.questions.map((q) => q.header).join(' / ')}`,
-      refs: item.taskId ? [{ type: 'task', value: item.taskId }] : [],
+      refs: askRefs(item),
     });
     return item;
   }

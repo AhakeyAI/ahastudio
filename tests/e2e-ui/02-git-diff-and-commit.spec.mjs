@@ -41,10 +41,9 @@ spec('02-git-diff-and-commit', 'git diff review, staging and commit through the 
   page.setDefaultTimeout(15_000);
   await page.locator('.wl').waitFor({ state: 'visible', timeout: 30_000 });
 
-  // Add the repo through the real UI: landing action → open dialog → grant confirmation.
+  // Add the repo through the real UI: landing action → open dialog.
   const dialogsApi = dialogs(first);
   await dialogsApi.nextOpenDialog({ filePaths: [repo] });
-  await dialogsApi.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
   await addFolderViaUi(page);
   await waitFor('repo row is the selected folder in the sidebar', async () => {
     return (await page.locator('.terminal-directory-row.is-selected').allTextContents())

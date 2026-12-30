@@ -566,6 +566,22 @@ export class TimelineHistoryReader {
     return readTimelinePage(this.port, { sessionId, ...input });
   }
 
+  /** Skip pages belonging entirely to another room, without exposing a foreign cursor. */
+  async visiblePage(sessionId: string, input: { beforeTurn?: string | null; beforeItem?: number | null },
+    visible: (key: string) => boolean): Promise<TimelinePageResult> {
+    let cursor = input;
+    for (;;) {
+      const page = await this.page(sessionId, cursor);
+      const turns = page.turns.filter(turn => visible(turn.key));
+      const beforeTurn = page.turns[0]?.key;
+      if (turns.length || !page.more || !beforeTurn || beforeTurn === cursor.beforeTurn || cursor.beforeItem != null)
+        return turns.length === page.turns.length ? page : {
+          turns, more: turns.length > 0 && page.more, bytes: turns.length ? Buffer.byteLength(JSON.stringify(turns)) : 0,
+        };
+      cursor = { beforeTurn };
+    }
+  }
+
   /** A slice of one field's full text (output, prompt or arguments beyond the live cap). */
   async text(sessionId: string, input: { turnKey: string; itemId: string; field: string; offset?: number; limit?: number }) {
     await this.journal.flush().catch(() => {});

@@ -52,7 +52,7 @@ async function rejects(promise, code) {
 // ---------------------------------------------------------------------------------------------
 
 test('capabilities, tool catalog and Orchestrator prompt follow D6 and §5.3.1', async (t) => {
-  assert.equal(WORKSTREAM_TOOL_NAMES.length, 28);
+  assert.equal(WORKSTREAM_TOOL_NAMES.length, 29);
   for (const name of ['GitCommit', 'GitPush', 'GitMergePreview', 'GitMerge', 'GitCleanup']) assert.ok(WORKSTREAM_TOOL_NAMES.includes(name), name);
   for (const name of ['sync', 'land', 'verify', 'publish_to_main', 'merge']) assert.equal(WORKSTREAM_TOOL_NAMES.includes(name), false, name);
   assert.equal(WORKSTREAM_TOOL_NAMES.includes('Automation'), false);
@@ -142,7 +142,7 @@ test('E2E star flow over the real MCP server: CreateTask → SpawnAgent → non-
   const { service, store, ws, wakes, drivers } = rt;
   const orch = startMcp(service.orchestratorCredentials(ws.id));
   t.after(() => orch.close());
-  assert.deepEqual((await orch.tools()).sort(), [...WORKSTREAM_TOOL_NAMES].sort());
+  assert.deepEqual((await orch.tools()).sort(), WORKSTREAM_TOOL_NAMES.filter(n=>n!=='OfficeEdit').sort());
 
   const { task } = await orch.call('CreateTask', { title: 'Write setup notes', notes: 'Env setup for new devs.' });
   assert.equal(task.id, 'TASK-1');
@@ -242,9 +242,9 @@ test('the five roles see only their tools, and every out-of-role call is refused
   };
 
   const expected = {
-    orchestrator: [...WORKSTREAM_TOOL_NAMES],
+    orchestrator: WORKSTREAM_TOOL_NAMES.filter(n=>n!=='OfficeEdit'),
     // The person changes Git delivery through IPC, never through agent tools.
-    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && !n.startsWith('Git')),
+    user: WORKSTREAM_TOOL_NAMES.filter((n) => n !== 'OfficeEdit' && n !== 'AskUser' && n !== 'WithdrawAskUser' && n !== 'RequestAttention' && !n.startsWith('Git')),
     'task-agent': [
       'ListTasks', 'ReadTask', 'UpdateTask', 'ListAgents', 'ReadAgentTranscript', 'SendMessage', 'AskUser', 'WithdrawAskUser',
       'RequestAttention', 'SpaceDoc', 'GitCommit', 'GitPush',

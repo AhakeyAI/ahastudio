@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { dialogs, launchApp, leakCheck, quitApp, spec, waitFor } from './support/harness.mjs';
 import { initProfile } from './support/profile.mjs';
@@ -20,6 +20,15 @@ spec(
     writeFileSync(
       cli,
       readFileSync(new URL('./support/folder-cli.mjs', import.meta.url), 'utf8')
+        .replace(
+          'reply({ turn });',
+          "const question = params.input.find(x => x.type === 'text').text.split('当前用户请求：').at(-1).split('\\n')[0];" +
+          "if (['看配色','查计算边界'].includes(question)) {" +
+          "writeFileSync(join(root, 'pending-' + question), '');" +
+          "for (let i = 0; !existsSync(join(root, 'accept-' + question)); i++) {" +
+          "if (i === 800) throw Error('Missing test acknowledgement'); await delay(25); }" +
+          '} reply({ turn });',
+        )
         .replace(
           'if (prompt.includes',
           "log('DISPATCH '+JSON.stringify([prompt.split('当前用户请求：').at(-1).split('\\n\\n[Attached ')[0],params.sandboxPolicy?.type,params.sandboxPolicy?.networkAccess]));if (prompt.includes",
@@ -100,11 +109,10 @@ spec(
         }),
       );
     await native.nextOpenDialog({ filePaths: [cwd] });
-    await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
     await page.getByRole('button', { name: '新建项目' }).click();
     await page.locator('aside #chat #empty').waitFor();
     await page.waitForFunction(() => !document.querySelector('#chatArea').disabled);
-    assert.equal((await dock()).visible, false);
+    assert.equal((await waitFor('room dock loaded', dock)).visible, false);
     assert.equal(await page.getAttribute('#chatToggle', 'aria-pressed'), 'true');
     const webVisible = () => electronApp.evaluate(({ BrowserWindow }) =>
       BrowserWindow.getAllWindows()[0].contentView.children.find((v) =>
@@ -191,32 +199,35 @@ spec(
     await shot('04');
     await page.keyboard.press('Escape');
     await page.locator('aside #chat').waitFor();
-    await page.click('#chatArea');
-    await page.locator('#cancelSelection').waitFor();
-    await page.waitForTimeout(400);
-    await electronApp.evaluate(async ({ BrowserWindow }) => {
-      const wc = BrowserWindow.getAllWindows()[0].contentView.children.find((v) =>
-        v.webContents.getURL().startsWith('http://127.0.0.1:'),
-      ).webContents;
-      const r = await wc.executeJavaScript(
-        "document.querySelector('.total').getBoundingClientRect().toJSON()",
-      );
-      for (const [type, k] of [
-        ['mouseMove', 0.04],
-        ['mouseDown', 0.04],
-        ['mouseMove', 0.96],
-        ['mouseUp', 0.96],
-      ])
-        wc.sendInputEvent({
-          type,
-          x: Math.round(r.x + r.width * k),
-          y: Math.round(r.y + r.height * k),
-          button: 'left',
-          clickCount: 1,
-          modifiers: type === 'mouseMove' && k > 0.5 ? ['leftButtonDown'] : [],
-        });
-    });
-    await page.locator('#chatSelection').waitFor();
+    const selectTotal = async () => {
+      await page.click('#chatArea');
+      await page.locator('#cancelSelection').waitFor();
+      await page.waitForTimeout(400);
+      await electronApp.evaluate(async ({ BrowserWindow }) => {
+        const wc = BrowserWindow.getAllWindows()[0].contentView.children.find((v) =>
+          v.webContents.getURL().startsWith('http://127.0.0.1:'),
+        ).webContents;
+        const r = await wc.executeJavaScript(
+          "document.querySelector('.total').getBoundingClientRect().toJSON()",
+        );
+        for (const [type, k] of [
+          ['mouseMove', 0.04],
+          ['mouseDown', 0.04],
+          ['mouseMove', 0.96],
+          ['mouseUp', 0.96],
+        ])
+          wc.sendInputEvent({
+            type,
+            x: Math.round(r.x + r.width * k),
+            y: Math.round(r.y + r.height * k),
+            button: 'left',
+            clickCount: 1,
+            modifiers: type === 'mouseMove' && k > 0.5 ? ['leftButtonDown'] : [],
+          });
+      });
+      await page.locator('#chatSelection').waitFor();
+    };
+    await selectTotal();
     await shot('04-selected');
     await page.click('#chatToggle');
     await waitFor('selected card', async () => {
@@ -240,6 +251,15 @@ spec(
     await page.fill('#question', '@阿澈 看配色，@小屿 查计算边界');
     await page.press('#question', 'Enter');
     await waitFor('two concurrent jobs', async () => (await page.locator('.job .receipt').count()) === 2);
+    await waitFor('both deliveries awaiting acknowledgement', () =>
+      ['看配色', '查计算边界'].every(q => existsSync(join(ctx.root, 'pending-' + q))));
+    assert.ok(await page.locator('#chatSelection img').isVisible());
+    writeFileSync(join(ctx.root, 'accept-看配色'), '');
+    await page.locator('#chatSelection').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.job .receipt').count(), 2);
+    await selectTotal();
+    const replacement = await page.getAttribute('#chatSelection img', 'src');
+    writeFileSync(join(ctx.root, 'accept-查计算边界'), '');
     await shot('07');
     await waitFor(
       'two answers',
@@ -250,6 +270,9 @@ spec(
     // A visible assistant delta no longer implies the turn has settled.
     const settled = () => page.locator('.job .receipt').first().waitFor({ state: 'detached' });
     await settled();
+    assert.equal(await page.getAttribute('#chatSelection img', 'src'), replacement);
+    await page.click('#chatClear');
+    t.diagnostic('Held both acknowledgements, first consumed the crop before reply, second left the new crop in place');
     const dispatches = () =>
       readFileSync(join(ctx.root, 'events'), 'utf8')
         .split('\n')
@@ -362,12 +385,18 @@ spec(
     for (const [, policy, network] of reads) assert.deepEqual([policy, network], ['readOnly', false]);
     await page.selectOption('#approval', 'auto');
     await page.waitForFunction(() => document.querySelector('#approval').value === 'auto');
-    await page.locator('#chatSelection').waitFor();
+    await selectTotal();
     assert.equal(await page.inputValue('#question'), '');
     await hold('#ask');
+    await page.locator('#chatSelection').waitFor({ state: 'detached' });
+    assert.equal(await jobs.last().locator('.receipt').count(), 1);
+    await selectTotal();
+    const nextImage = await page.getAttribute('#chatSelection img', 'src');
     await jobs.last().locator('.answer').filter({ hasText: '请分析这个选区' }).waitFor();
     await settled();
     assert.deepEqual(dispatches().slice(reads.length), [['请分析这个选区', 'workspaceWrite', true]]);
+    assert.equal(await page.getAttribute('#chatSelection img', 'src'), nextImage);
+    await page.click('#chatClear');
     t.diagnostic('Released and intentionally sent selection once, held button did not stop the writer');
     await page.click('#infoToggle');
     await page.locator('#info').waitFor();

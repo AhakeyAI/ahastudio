@@ -433,6 +433,7 @@ function installArtifactProbe(captureMessage) {
     start,
     result,
     focus,
+    suspended,
     live = [],
     guardUntil = 0,
     highlighted;
@@ -717,7 +718,12 @@ function installArtifactProbe(captureMessage) {
   globalThis.ahaFocus = (op, data) => {
     if (op === 'ready') return !!document.body;
     if (op === 'mode') {
+      if (data === 'area') suspended = focus && { focus, live };
       reset();
+      if (data === 'operate' && suspended) {
+        ({ focus, live } = suspended);
+        suspended = null;
+      }
       setMode(data);
       return true;
     }
@@ -727,17 +733,29 @@ function installArtifactProbe(captureMessage) {
       return value ?? null;
     }
     if (op === 'clear') {
+      suspended = null;
       reset();
       setMode('operate');
       return true;
     }
     if (op === 'resolve') {
+      suspended = null;
       focus = withHits(() => resolve(data));
       if (focus) revision++;
       return focus;
     }
     if (op === 'valid') return !!focus;
-    if (op === 'highlight') return !!focus && highlight(focus, data.id, data.agent, data.name);
+    if (op === 'highlight') {
+      suspended = null;
+      // Hidden leaves keep their observers. Only rediscover a detached DOM or
+      // a fresh document, using the same checked keys and stamps as recall.
+      if (data.target && (!focus || live.every(({ el, runs }) =>
+        !el.isConnected || runs?.every(({ node }) => node.parentElement !== el)))) {
+        focus = withHits(() => resolve(data.target));
+        if (focus) revision++;
+      }
+      return !!focus && highlight(focus, data.id, data.agent, data.name);
+    }
     if (op === 'measure') {
       const viewport = { width: innerWidth, height: innerHeight };
       const r = focus?.r;

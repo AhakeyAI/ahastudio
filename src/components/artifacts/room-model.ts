@@ -15,6 +15,7 @@ export type Job = {
   progress?: string;
   activities?: Activity[];
   queued?: boolean;
+  followUp?: { id: string; text: string; draft?: boolean };
   status: string;
   source?: string;
   review?: string;
@@ -33,10 +34,18 @@ export type Row = {
   web?: boolean;
   label?: string;
   currentSelection?: boolean;
+  savedSelection?: boolean;
   files?: { name: string }[];
   job?: Job;
 };
 export type RoomState = {
+  choosePrimary?: Pick<import('../../types').ArtifactOpen, 'kind' | 'entry'>;
+  coordination?: {
+    roomId?: string;
+    workstreamId: string; enabled: boolean; pending: number; needsRelocation: boolean;
+    runMode: 'auto' | 'confirm';
+    plan?: { id: string; summary: string; tasks: { title: string; role: string; writes: boolean; dependsOn: number[] }[] };
+  };
   model:import('../../../electron/artifacts/room-model-state').RoomModel;
   demo: boolean;
   readOnly: boolean;
@@ -56,12 +65,18 @@ export type RoomState = {
     busy: boolean;
     fixed: boolean;
     recording: boolean;
+    dictation?: boolean;
     enabled: boolean;
     ending: boolean;
     transcript: string;
     buildPreview?: string;
     version: string;
-    versions: { key: string; label: string }[];
+    versionBusy: boolean;
+    versionPageSize: number;
+    historical: boolean;
+    terminal: boolean;
+    working: string;
+    versions: { key: string; label: string; pinned: boolean; createdAt?: number }[];
   };
   reply: { speaking: boolean; target: string; members: Member[]; error: string; engineIssue?: RoomEngineIssue };
 };
@@ -72,6 +87,7 @@ export type RoomEvent = Partial<RoomState> & {
   setup?: boolean;
   recovery?: { text: string; intent: { op: string; job: Job } };
   draft?: string;
+  dictation?: { turn: string; text: string };
   audio?: string;
   captureId?: string;
   microphoneError?: string;

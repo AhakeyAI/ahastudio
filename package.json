@@ -32,6 +32,7 @@
     "@radix-ui/react-tooltip": "^1.4.3",
     "@ricky0123/vad-web": "^0.0.30",
     "@tanstack/react-virtual": "^3.14.32",
+    "@xmldom/xmldom": "0.9.12",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-serialize": "^0.14.0",
@@ -39,9 +40,11 @@
     "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "cmdk": "^1.1.1",
+    "csv-parse": "7.0.3",
     "electron-updater": "^6.8.11",
     "fft.js": "^4.0.4",
     "image-size": "^2.4.0",
+    "jszip": "3.10.2",
     "lucide-react": "^1.16.0",
     "micromark-core-commonmark": "^2.0.4",
     "onnxruntime-web": "1.26.0",
@@ -53,6 +56,7 @@
     "remark-gfm": "^4.0.1",
     "saxes": "^6.0.0",
     "shiki": "^4.6.0",
+    "ssf": "0.11.2",
     "ws": "^8.19.0",
     "yauzl": "^3.4.0",
     "zod": "^4.4.3"
@@ -63,13 +67,22 @@
     "@types/react-dom": "^18.3.7",
     "@types/ws": "^8.18.1",
     "@types/yauzl": "^3.4.0",
+    "@univerjs/preset-sheets-core": "1.7.0",
+    "@univerjs/presets": "1.7.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "docx-preview": "0.4.1",
     "electron": "^45.1.0",
     "electron-builder": "^26.8.1",
     "esbuild": "^0.25.12",
+    "html-to-image": "2.3.61",
     "playwright-core": "^1.66.0",
+    "rxjs": "7.8.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.3",
     "yazl": "^3.3.1"
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-win-arm64": "2.0.4",
+    "sherpa-onnx-win-x64": "2.0.4"
   }
 }

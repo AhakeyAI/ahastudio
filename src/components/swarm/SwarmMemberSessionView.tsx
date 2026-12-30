@@ -257,7 +257,7 @@ export function SwarmMemberSessionView({
   const branch = isStandalone ? wsAgent!.branch : member!.branch;
   const isReadOnlyAgent = isStandalone ? wsAgent!.readOnly : member!.readOnly;
   const updatedAt = isStandalone ? wsAgent!.updatedAt : member!.updatedAt;
-  const retired = isStandalone ? wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
+  const retired = isStandalone ? wsAgent!.historyOnly || wsAgent!.archived === 'computer-deleted' : member!.state === 'killed';
   const lastOutcomeUnknown = isStandalone ? wsAgent!.lastOutcomeUnknown : member!.lastOutcomeUnknown;
   const lastError = isStandalone ? wsAgent!.lastError : member!.lastError;
   const controls = isStandalone ? subAgentControls(wsAgent!, readOnly) : null;
@@ -543,7 +543,7 @@ export function SwarmMemberSessionView({
             <div className="ws-ms-subbar">
               <div className="swarm-segmented swarm-ms-tabs" role="tablist">
                 <button type="button" role="tab" aria-selected={view === 'timeline'} className={view === 'timeline' ? 'is-active' : ''} onClick={() => setView('timeline')}>执行过程</button>
-                {shared ? <span className="wrp-chip">共享目录 · 单写者保护</span> : <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>}
+                {wsAgent?.historyOnly ? <span className="wrp-chip">仅显示本室历史</span> : shared ? <span className="wrp-chip">共享目录 · 单写者保护</span> : <button type="button" role="tab" aria-selected={view === 'diff'} className={view === 'diff' ? 'is-active' : ''} onClick={() => setView('diff')}>Worktree Diff</button>}
               </div>
               {isStandalone && wsAgent?.taskId && (
                 <button type="button" className="swarm-chip ws-board-ref-btn" onClick={() => onOpenTask?.(wsAgent.taskId!)}>
@@ -582,7 +582,7 @@ export function SwarmMemberSessionView({
               </div>
             )}
 
-            {!shared && view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
+            {!shared && !wsAgent?.historyOnly && view === 'diff' ? <WorktreeDiff cwd={cwd} branch={branch} readOnly={isReadOnlyAgent} updatedAt={updatedAt} /> : (
               <>
                 <div className="asv-scroll" ref={scroll.scrollerRef} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
                   <div className="asv-content" ref={scroll.contentRef} style={{ paddingBottom: 24 }}>

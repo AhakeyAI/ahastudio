@@ -1,6 +1,10 @@
+import type { RoomDirectory } from './room-directory.js';
+import type { RoomAddress, RoomSelection } from '../artifacts/room-directory.js';
 import { resolveRoomModel, roomModelConfig, type RoomEnvironment } from './room-models.js';
 import { parseReply, roomStream } from './room-stream.js';
 import { actionError, engineFailure, requireRoomModel, RoomEngineError } from './room-engine-error.js';
+import { readRoomPlan, type RoomCoordination, type RoomPlan } from './room-coordination.js';
+import type { TurnDelivery } from '../orchestration/agent-session-driver.js';
 import { RoomThreadPool } from './room-thread-pool.js';
 import type { Job, Assignment } from './room-turn.js';
 import type { Member } from './room-members.js';
@@ -10,7 +14,6 @@ type MemberRun = {
   controller: AbortController;
   sessionId: string;
   watch: RoomWatch;
-  queued?: { text: string; packet?: string; epoch: number };
 };
 import { readMaterials, type Upload, type Material } from './room-materials.js';
 import { RoomWriterGate, roomTarget } from './room-writer-gate.js';
@@ -20,10 +23,14 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
+import { RefreshDeferred } from '../artifacts/workspace-binding.js';
+import { roomVersionHistory, FIRST_PAGE_HISTORY_COUNT } from '../artifacts/room-versions.js';
+import { RoomFileMonitor } from './room-file-monitor.js';
 import type { AgentSessionManager } from '../orchestration/agent-session-manager.js';
 import type { ArtifactViewHost } from './artifact-view-host.js';
 import { invite, members as defaultMembers } from './room-members.js';
 import { type Message, trimHistory, storedCrop, RoomHistory, directoryGuard, roomTurn } from './room-turn.js';
+import type { VoiceOperation, VoiceStatus, WindowsModel } from '../asr/windows-model.js';
 import { openVoice } from './room-voice.js';
 import { captureFailure, microphoneErrors } from './room-microphone.js';
 import type { XfyunCredentials } from '../asr/xfyun-iat.js';
@@ -67,7 +74,88 @@ export function speechText(text: string) {
 }
 
 export class RoomHost {
-  private actions = new Map<string, (op: string, value: unknown) => Promise<void>>();
+  private focused?: string;
+  private voiceRooms = new Map<string, () => { engine: string; demo: boolean }>();
+
+  async windowsSpeech(op: VoiceOperation, expected?: string): Promise<VoiceStatus> {
+    const model = this.windowsModel;
+    if (!model) throw Error('当前设备不支持 Windows 本机听写，请使用文字。');
+    // The built-in demo is a standalone (unmanaged) room.
+    const current = () => this.focused ?? [...this.voiceRooms.keys()].find(id => !this.managed.has(id));
+    const id = current();
+    const room = id ? this.voiceRooms.get(id) : undefined;
+    if (expected !== undefined && expected !== id) throw Error('已切换讨论室，请重新打开语音输入。');
+    if (op === 'check') await model.check();
+    if (op === 'download') {
+      if (room?.().demo || [...this.voiceRooms.values()].some(state => state().demo))
+        throw Error('演示房不联网，请离开演示房后下载模型。');
+      model.download();
+    }
+    if (op === 'cancel') model.cancel();
+    if (op === 'local' || op === 'cloud' || op === 'text') {
+      if (!id || expected !== id) throw Error('请先打开讨论室。');
+      await this.action(id, 'engine', op);
+    }
+    if (id !== current() || (id && room !== this.voiceRooms.get(id)))
+      throw Error('已切换讨论室，请重新打开语音输入。');
+    return { ...model.status(), id, demo: false, ...room?.() };
+  }
+  private referenceOwners=new Map<string,string>();
+  private managed = new Map<string, {
+    address: RoomAddress;
+    focus: (value: boolean) => void;
+    retain: () => boolean;
+    versionCommit?: Promise<void>;
+  }>();
+  private focus(id?: string) {
+    if (this.focused === id) return;
+    if (this.focused) this.managed.get(this.focused)?.focus(false);
+    this.focused = id;
+    if (id) this.managed.get(id)?.focus(true);
+  }
+  showing({ workstreamId, roomId }: RoomAddress) {
+    const active = this.focused && this.managed.get(this.focused);
+    return !!active && active.address.workstreamId === workstreamId && active.address.roomId === roomId;
+  }
+  async park(id: string) {
+    const entry = this.managed.get(id);
+    // Preparation is cancellable by blur. Once the room write starts, wait for
+    // failure or for retirement and mount before moving focus or discarding the view.
+    const commit = entry?.versionCommit;
+    if (commit) {
+      await commit;
+      if (this.managed.get(id) !== entry) return { keep: false };
+    }
+    if (this.focused === id) this.focus();
+    const keep = !!commit || !!entry?.retain();
+    if (entry && !keep) this.openRooms.get(entry.address.roomId)?.();
+    return { keep };
+  }
+  removed(ids: string[]) {
+    for (const [id, entry] of this.managed) {
+      if (!ids.includes(entry.address.roomId)) continue;
+      if (this.focused === id) this.focus();
+      this.openRooms.get(entry.address.roomId)?.();
+    }
+  }
+  async enter(host: ArtifactViewHost, id: string, request: RoomSelection) {
+    const d = host.descriptor(id);
+    const prior = this.managed.get(id);
+    if (this.referenceOwners.has(id) || !this.directory || prior && (prior.address.roomId !== request.roomId ||
+        prior.address.workstreamId !== request.workstreamId)) throw Error('请重新选择讨论室。');
+    const selected = await this.directory.select(request, d,
+      () => host.ownsRoom(id) && host.descriptor(id) === d, !!host.detachedCwd(id));
+    if (prior) this.focus(id);
+    else await this.toggle(host, id, true, selected.address, request.unavailable);
+    if (!this.managed.has(id)) throw Error('讨论室已切换，请重新打开。');
+    if (d.kind !== 'room-centered') {
+      // A manual first pick can complete a centered coordinator's binding too.
+      this.coordination?.promoted(selected.address.workstreamId, selected.address.roomId);
+      this.coordination?.idle(selected.address.workstreamId);
+    }
+    return selected;
+  }
+  private actions = new Map<string, (op: string, value: unknown) => Promise<void | { unchanged: boolean }>>();
   // All rooms share the window's preference. Null explicitly clears it, while
   // undefined leaves the environment-supplied default in effect.
   private preferredCli?: string | null;
@@ -95,7 +183,7 @@ export class RoomHost {
     if (op === 'preferredCli' && (!id || invoke) && (value === null || typeof value === 'string'))
       return this.setPreferredCli(value);
     if (!invoke) throw Error('请重新打开讨论室后再试');
-    await invoke(op, value);
+    return invoke(op, value);
   }
   private draining = new Map<RoomThreadPool, Promise<void>>();
   private openings = new Map<string, symbol>();
@@ -122,12 +210,17 @@ export class RoomHost {
   }
   private failed = new Set<RoomThreadPool>();
   closeAll() {
+    this.focus();
     this.openings.clear();
     for (const close of [...this.openRooms.values()]) close();
     return this.settle();
   }
   private cropSenders = new Map<string, (token: string, role: string) => Promise<void>>();
-  async sendCrop(host: ArtifactViewHost, id: string, token: string, role: '开发' | '设计' = '开发') {
+  async sendCrop(host: ArtifactViewHost, id: string, token: string, role: '开发' | '设计' = '开发', preferredCli?: string | null) {
+    if (this.directory?.managed(host.descriptor(id).workspaceRoot) && !this.managed.has(id))
+      throw Error('请回到主界面，在左侧选择讨论室。本次裁片未发送。');
+    if (this.managed.has(id) && id !== this.focused) throw Error('讨论室已切换，本次裁片未发送。');
+    if (preferredCli !== undefined) this.setPreferredCli(preferredCli);
     if (!this.cropSenders.has(id)) await this.toggle(host, id);
     const sender = this.cropSenders.get(id);
     if (!sender) throw Error('讨论室已关闭');
@@ -135,6 +228,21 @@ export class RoomHost {
     return {};
   }
   private writerGate = new RoomWriterGate();
+  private previews = new Map<string, {
+    root: string; address?: RoomAddress;
+    written: (version?: string) => void;
+    delivery: (key: string, status: 'target_dirty' | 'finalized') => void;
+  }>();
+  written(root: string, version?: string, agent?: string) {
+    for (const preview of this.previews.values())
+      if (preview.root === root && (!preview.address || this.coordination?.receives(preview.address, agent)))
+        preview.written(version);
+  }
+  delivery(root: string, key: string, status: 'target_dirty' | 'finalized') {
+    for (const preview of this.previews.values())
+      if (preview.root === root && (!preview.address || this.coordination?.receives(preview.address)))
+        preview.delivery(key, status);
+  }
   private openRooms = new Map<string, () => void>();
   constructor(
     private agents: AgentSessionManager,
@@ -150,6 +258,9 @@ export class RoomHost {
     private environment: () => RoomEnvironment = () => ({ installed: ['codex'] }),
     private confirmDemoLogin: () => Promise<boolean> = async () => false,
     private driverReadOnly: (id: ReturnType<typeof resolveRoomModel>['provider']) => boolean = () => false,
+    readonly coordination?: RoomCoordination,
+    readonly directory?: RoomDirectory,
+    private windowsModel?: WindowsModel,
   ) {}
   async authorizeDemo() {
     this.requireDemo();
@@ -160,18 +271,26 @@ export class RoomHost {
     const { error } = resolveRoomModel(undefined, true, this.environment());
     if (error) throw Error(error);
   }
-  async toggle(host: ArtifactViewHost, id: string, sidebar = false) {
-    const descriptor = () => host.descriptor(id);
+  async toggle(host: ArtifactViewHost, id: string, sidebar = false, address?: RoomAddress, unavailable = false, preferredCli?: string | null) {
+    // The room, history, floating layer and task route always belong to the pinned instance.
+    let surface = id;
+    const descriptor = () => host.descriptor(surface);
     const initial = descriptor();
+    const artifactKey = () => JSON.stringify([host.descriptor(id).kind, host.descriptor(id).entry]);
     const root = initial.workspaceRoot;
+    if (!address && this.directory?.managed(root)) throw Error('请回到主界面，在左侧选择讨论室。');
+    if (preferredCli !== undefined) this.setPreferredCli(preferredCli);
+    const roomKey = address?.roomId ?? root;
+    const foreground = () => !address || this.focused === id;
     const token = Symbol(id);
-    this.openings.set(root, token);
+    this.openings.set(roomKey, token);
     const activation = this.activation();
     const valid = () =>
-      this.openings.get(root) === token && activation === this.activation() && host.ownsRoom(id);
+      this.openings.get(roomKey) === token && activation === this.activation() && host.ownsRoom(id) && host.ownsRoom(surface) &&
+      (!address || !!this.directory?.alive(address));
     const opening = () => valid() && descriptor() === initial;
     const centered = () => descriptor().kind === 'room-centered';
-    const old = this.openRooms.get(root);
+    const old = this.openRooms.get(roomKey);
     if (old) {
       old();
       if (!sidebar) return this.settle();
@@ -179,20 +298,34 @@ export class RoomHost {
     if (this.draining.size) await this.settle();
     if (!opening()) return;
     const demo = descriptor().kind === 'web-static' && !descriptor().capabilities.snapshotSwitchable;
-    if (demo) this.requireDemo();
+    if (demo) {
+      this.requireDemo();
+      this.windowsModel?.cancel();
+    }
     const detached = host.detachedCwd?.(id);
     const cwd = detached ?? root;
-    const projectReadOnly = () => !!detached || !!host.isHistorical?.(id) || this.readOnly(host, id);
+    const projectReadOnly = () => unavailable || !!detached || !!host.isHistorical?.(surface) || this.readOnly(host,surface) ||
+      (id!==surface && (!!host.isHistorical?.(id) || this.readOnly(host,id)));
     const guard = await directoryGuard(cwd);
     if (!opening()) return;
-    const history = new RoomHistory(this.historyDir, this.historyKey(root));
+    const history = address ? this.directory!.history(address) : new RoomHistory(this.historyDir, this.historyKey(root));
     const rows = await history.load();
     if (!opening()) return;
     const members = defaultMembers.slice();
     const meta = await history.metadata();
+    if (meta.engine === 'local' && this.windowsModel) await this.windowsModel.check();
+    const runMode = () => address ? this.directory!.runMode(address.workstreamId) : meta.runMode ?? 'confirm';
     if (!opening()) return;
     for (const guest of meta.guests) members.push(invite(members, guest));
-    const gate = this.writerGate;
+    const gate = this.coordination?.office?.gate ?? this.writerGate;
+    const control = this.coordination;
+    let binding: ReturnType<RoomCoordination['attach']>;
+    let plan: RoomPlan | undefined;
+    let choosePrimary: Pick<typeof initial, 'kind' | 'entry'> | undefined;
+    const unknown = () => {
+      gate.markUnknown(root);
+      if (binding) control?.unknown(binding.id, true);
+    };
     let associate = !demo && !detached && meta.associate;
     const pool = new RoomThreadPool(this.agents, meta.threads);
     const runs = new Map<string, MemberRun>();
@@ -225,31 +358,88 @@ export class RoomHost {
       requireRoomModel(model, demo);
       return model;
     };
+    // A restarted process cannot prove the previous gesture or delivery. Never replay on startup.
+    let recovered = false;
+    for (const { job } of rows) if (job?.followUp && !job.followUp.draft) {
+      job.queued = false;
+      job.followUp.draft = true;
+      recovered = true;
+    }
     for (const row of rows)
       if (row.job?.status === 'running') {
         row.job.status = 'canceled';
         row.text = '上轮已中断';
       }
-    const versions = async () =>
-      !descriptor().capabilities.snapshotSwitchable
-        ? []
-        : (await host.versions(root, id)).snapshots.map((v) => ({
-            key: String(v.snapshotId),
-            label:
-              ('pinned' in v && v.pinned ? '★ ' : '') + String(v.snapshotId).slice(0, 7) + ' · ' + v.label,
-          }));
+    if (recovered) {
+      await history.save(rows);
+      if (!opening()) return;
+    }
+    const versions = async (target = surface) => {
+      const d = host.descriptor(target);
+      if (!d.capabilities.snapshotSwitchable || d.buildPreview || detached || unavailable)
+        return { working: d.snapshotId, history: [] };
+      const { snapshots } = await host.versions(root, target, true);
+      // Historical descriptors point at the archive, never at the live preview.
+      const working = d.kind === 'terminal-cli' ? 'working'
+        : host.isHistorical?.(target) && d.snapshotId !== 'working'
+          ? await host.workspaceBinding.snapshots.workingVersion(root)
+          : d.snapshotId;
+      const history = snapshots.map(v => ({
+        key: String(v.snapshotId), label: String(v.label), pinned: 'pinned' in v && !!v.pinned,
+        createdAt: 'createdAt' in v && typeof v.createdAt === 'number' ? v.createdAt : undefined,
+      }));
+      return {
+        working,
+        history: roomVersionHistory(history, working, host.isHistorical?.(target) ? d.snapshotId : undefined),
+      };
+    };
     let list = await versions();
     if (!opening()) return;
     await guard();
-    if (!opening() || this.openRooms.has(root)) return;
+    if (!opening() || this.openRooms.has(roomKey)) return;
     let visible = true,
       selecting = false;
     let audioEpoch = 0;
     let captureId: string | undefined;
+    let focusEpoch = 0;
     let generation = 0,
       chosen: string | undefined;
     let pendingRefresh: (() => Promise<void>) | undefined;
+    let previewTimer: NodeJS.Timeout | undefined;
+    let refreshing = false;
+    let changingVersion = false;
+    let resumeQueue = () => {};
+    const resumePreview = () => {
+      if (!visible || !foreground() || refreshing || changingVersion) return;
+      if (!pendingRefresh || host.isHistorical?.(surface)) { resumeQueue(); return; }
+      const resume = pendingRefresh;
+      pendingRefresh = undefined;
+      refreshing = true;
+      void track(resume().finally(() => {
+        refreshing = false;
+        // The original floating host still needs its completion notification on deactivation.
+        if (live() || (!address && !disposed && !deleting)) render(false);
+        if (!pendingRefresh) resumeQueue();
+      }));
+    };
+    let popover: number | undefined;
+    const resetPopover = () => {
+      if (popover === undefined) return;
+      const closed = popover;
+      popover = undefined;
+      if (!wc.isDestroyed()) wc.send('room:state', { versionClosed: closed });
+    };
+    const closePopover = () => {
+      if (popover === undefined) return;
+      resetPopover();
+      dock.collapse?.();
+    };
     const dock = host.layers.registerFloatingOverlay('room-' + id, {
+      onCollapse: resetPopover,
+      onReflow: placement => {
+        if (popover !== undefined && !wc.isDestroyed())
+          wc.send('room:state', { versionPlacement: { id: popover, ...placement } });
+      },
       instanceId: id,
       file: join(dir, 'dock.html'),
       preload: join(dir, 'bridge.cjs'),
@@ -261,19 +451,18 @@ export class RoomHost {
       suppressed: sidebar || centered(),
       visibility: (next) => {
         if (visible && !next) {
+          closePopover();
           if (!sidebar) generation++;
           cancel();
           silence();
           render(false);
         }
         visible = next;
-        if (visible && pendingRefresh) {
-          const resume = pendingRefresh;
-          pendingRefresh = undefined;
-          void track(resume().finally(() => render(false)));
-        }
+        if (visible && pendingRefresh) resumePreview();
+        else if (visible) resumeQueue();
       },
       onHide: () => {
+        closePopover();
         if (!sidebar) generation++;
         cancel();
         silence();
@@ -283,6 +472,7 @@ export class RoomHost {
     const wc = dock.view.webContents;
     const live = () => !disposed && !deleting && !wc.isDestroyed() && valid();
     let engineError: RoomEngineError | undefined;
+    let dirtyDelivery: string | undefined;
     let target = 'main',
       mini = false,
       chat = sidebar || centered(),
@@ -290,32 +480,44 @@ export class RoomHost {
       engine =
         meta.engine === 'cloud' && !demo
           ? 'cloud'
-          : meta.engine === 'local' && process.platform === 'darwin'
+          : meta.engine === 'local' && (this.windowsModel || process.platform === 'darwin')
             ? 'local'
             : 'text',
       speak = process.platform === 'darwin' && meta.speak,
       transcript = '',
       ending = false;
-    const persist = () =>
-      history.persist(
-        Object.assign(meta, {
-          engine,
-          speak,
-          associate: detached ? meta.associate : associate,
-          guests: members.slice(defaultMembers.length),
-        }),
-      );
+    const dictation = () => !!this.windowsModel && engine === 'local';
+    const persist = ({ resetThreads = false } = {}) => {
+      Object.assign(meta, {
+        engine,
+        speak,
+        associate: detached ? meta.associate : associate,
+        guests: members.slice(defaultMembers.length),
+      });
+      return history.persist(resetThreads ? { ...meta, threads: {} } : meta);
+    };
     let voice: ReturnType<typeof openVoice> | undefined, speaker: ChildProcess | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined, drag: { x: number; y: number } | undefined;
-    const active = () => host.evidenceService.getActivePacket(id);
+    const active = () => host.evidenceService.getActivePacket(surface);
+    const savedSelection = (job: Job) => {
+      const packet = rows.find((row) => row.id === job.requestId)?.packet;
+      return packet?.selection.type === 'dom-area' ? packet : undefined;
+    };
+    // A web crop is immutable once sent. Live terminal frames and other
+    // surfaces continue to use their original active-token guards.
+    const validateRequest = (p: NonNullable<Message['packet']>) =>
+      p.selection.type === 'dom-area'
+        ? host.probeBridge(surface).validateSnapshot(p)
+        : host.validatePacket(surface, p.token);
     const post = (s: unknown) => {
-      if (wc.isDestroyed()) return;
+      if (wc.isDestroyed() || !foreground()) return;
       const packet = s as { audio?: string; level?: number };
       if (!chat || (!packet.audio && packet.level === undefined) || packet.audio === 'stop')
         wc.send('room:state', s);
       if (chat || (!packet.audio && packet.level === undefined) || packet.audio === 'stop')
         host.roomState?.(id, s);
     };
+    const fileNotices = new WeakMap<typeof initial, string>();
     const thumbnails = new WeakMap<object, string>();
     const thumbnail = (row: Message) => {
       const image = row.packet?.screenshot;
@@ -340,14 +542,20 @@ export class RoomHost {
         return;
       }
       if (resize) {
-        dock.suppress?.(centered() || chat || selecting);
+        dock.suppress?.(!foreground() || centered() || chat || selecting);
         dock.resize(mini ? 62 : 350, mini ? 58 : p ? 230 : 182);
       }
+      const historical = !!host.isHistorical?.(surface);
+      const working = historical ? list.working : d.snapshotId;
       const changed = lastToken !== p?.token;
       lastToken = p?.token;
-      const issue = host.evidenceService.getError?.(id) || error;
+      const issue = host.evidenceService.getError?.(surface) || error || fileNotices.get(d) ||
+        (dirtyDelivery ? '主目录有未提交的修改，请先在「变更」中审阅并提交或另行保存，再重试合入。' : '');
+      const saved = new Set(rows.filter((r) => r.packet?.selection.type === 'dom-area').map((r) => r.id));
       post({
         model,
+        choosePrimary,
+        coordination: binding && { ...binding.state(), plan, runMode: runMode() },
         detached: !!detached,
         readOnly:
           restricted() || !!reviews.size || [...runs.values()].some((r) => r.readOnly),
@@ -375,11 +583,12 @@ export class RoomHost {
           id: r.id,
           name: r.name,
           text: r.text,
-          label: r.packet?.buildPreview ? r.packet.buildPreview + ' · ' + r.packet.label : r.packet?.label,
+          label: r.packet?.artifact?.entry && r.packet.label && !r.packet.label.includes(r.packet.artifact.entry) ? r.packet.artifact.entry + ' · ' + r.packet.label : r.packet?.buildPreview ? r.packet.buildPreview + ' · ' + r.packet.label : r.packet?.label,
           image: !!r.packet?.screenshot,
           thumbnail: thumbnail(r),
           web: r.packet?.selection.type === 'dom-area',
           currentSelection: !!p && r.packet?.token === p.token,
+          savedSelection: !!r.job && saved.has(r.job.requestId),
           external: r.packet && ['native-window', 'mobile-simulator'].includes(r.packet.artifact.kind),
           snapshot: r.packet?.snapshotId ?? r.origin?.snapshotId,
           created: r.created,
@@ -391,14 +600,15 @@ export class RoomHost {
           changed || chat
             ? p
               ? {
-                  label: p.buildPreview ? p.buildPreview + ' · ' + p.label : p.label,
+                  label: p.artifact?.entry && p.label && !p.label.includes(p.artifact.entry) ? p.artifact.entry + ' · ' + p.label : p.buildPreview ? p.buildPreview + ' · ' + p.label : p.label,
                   image: p.screenshot?.dataUrl,
                 }
               : null
             : undefined,
         dock: {
           mini,
-          enabled: engine !== 'text',
+          enabled: engine !== 'text' && (!dictation() || !!voice || this.windowsModel?.status().phase === 'ready'),
+          dictation: dictation(),
           recording: !!voice,
           ending,
           transcript,
@@ -406,10 +616,15 @@ export class RoomHost {
           busy: busy(),
           target: members.find((m) => m.id === chosen)?.name,
           centered: centered(),
-          fixed: !d.capabilities.snapshotSwitchable,
+          fixed: !d.capabilities.snapshotSwitchable || !!detached || unavailable || demo || centered(),
+          versionBusy: changingVersion || refreshing || switching || confirming,
+          historical,
+          terminal: d.kind === 'terminal-cli',
+          working,
           version: d.snapshotId,
           buildPreview: d.buildPreview,
-          versions: [{ key: 'working', label: d.buildPreview ?? '工作区最新' }, ...list],
+          versionPageSize: FIRST_PAGE_HISTORY_COUNT,
+          versions: d.buildPreview ? [] : list.history,
         },
         reply: {
           error: issue,
@@ -440,15 +655,19 @@ export class RoomHost {
       console.warn('[room:microphone]', chat ? 'sidebar' : 'dock', code);
       if (transcript) post({ draft: transcript });
       cancel();
-      engine = 'text';
+      if (!this.windowsModel) engine = 'text';
       chat = true;
       engineError = undefined;
-      error = microphoneErrors[code];
+      error = this.windowsModel && code === 'denied'
+        ? '请在 Windows 设置 → 隐私和安全性 → 麦克风，允许桌面应用访问麦克风后重试，或使用文字。'
+        : microphoneErrors[code];
       post({ open: true, microphoneError: error });
       render();
       await persist();
     };
     const authorizeMicrophone = async (epoch: number) => {
+      // On Windows Chromium requests access only after the person clicks Record.
+      if (this.windowsModel || process.platform === 'win32') return live() && foreground() && epoch === audioEpoch;
       let granted = false;
       try {
         granted = await this.microphone();
@@ -463,22 +682,51 @@ export class RoomHost {
       cancel();
       silence();
       for (const r of runs.values()) {
-        r.queued = undefined;
+        if (!disposed) {
+          r.job.followUp = undefined;
+          r.job.queued = false;
+        }
         r.controller.abort();
       }
       for (const c of reviews.values()) c.abort();
+    };
+    const promote = async (check: () => boolean) => host.promote(id, check, address && (async target => {
+      if (unavailable || !check() || !foreground()) return false;
+      const { projects } = await this.directory!.command({ op: 'list' });
+      const p = projects.find(p => p.id === address.workstreamId);
+      if (!p || p.rooms.some(r => r.primary?.kind === target.kind && r.primary.entry === target.entry)) {
+        choosePrimary = {kind: target.kind, entry: target.entry};
+        render(false);
+        return false;
+      }
+      await this.directory!.select(address, target, () => foreground() && check());
+      return true;
+    }));
+    const refreshCompanions=async(version:string,current:()=>boolean)=>{
+      // Refresh already-open companion files from this receipt, even when
+      // their own bytes did not change: the project snapshot also advanced.
+      for(const sibling of openFiles) {
+        if(sibling===surface || !host.ownsRoom(sibling) || host.isHistorical?.(sibling))continue;
+        const d=host.descriptor(sibling);
+        if(d.workspaceRoot===root && d.capabilities.snapshotSwitchable && d.kind!=='terminal-cli' &&
+           d.snapshotId!==version && !host.evidenceService.getActivePacket(sibling)) {
+          if(!current())return;
+          await host.workspaceBinding.switchVersion(sibling,'working');
+        }
+      }
     };
     const refreshExecution = async (
       version: string,
       epoch: number,
       original: ReturnType<typeof descriptor>,
+      sent?: Message['packet'],
     ) => {
       let expected = original;
       let target = roomTarget(original);
       let promoted = false;
       const validate = (mounting = false) => {
-        if (!live() || this.openRooms.get(root) !== dispose) throw Error('项目或讨论室已切换');
-        if (this.readOnly(host, id) || host.isHistorical?.(id)) throw Error('当前产物为只读或历史预览');
+        if (!live() || this.openRooms.get(roomKey) !== dispose) throw Error('项目或讨论室已切换');
+        if (this.readOnly(host, surface) || host.isHistorical?.(surface)) throw Error('当前产物为只读或历史预览');
         if (descriptor() !== expected || expected.workspaceRoot !== root || roomTarget(expected) !== target)
           throw Error('原产物已切换，请重新打开预览');
         const mountingDock = !sidebar && promoted && generation === epoch + 1;
@@ -493,10 +741,9 @@ export class RoomHost {
         validate();
       };
       await verify();
-      if (sidebar && !visible) return;
+      if (sidebar && ((!visible && surface === id) || !foreground())) return;
       if (centered()) {
-        const result = await host.promote(
-          id,
+        const result = await promote(
           () =>
             live() &&
             descriptor() === original &&
@@ -508,6 +755,7 @@ export class RoomHost {
         target = roomTarget(result);
         // Mounting the first surface temporarily hides its centered overlay once.
         promoted = true;
+        if (binding) control?.promoted(binding.id, address?.roomId);
         chat = true;
         post({ open: true });
         dock.corner?.();
@@ -515,35 +763,58 @@ export class RoomHost {
       } else {
         if (!expected.capabilities.snapshotSwitchable || expected.kind === 'terminal-cli')
           throw Error('此产物不支持刷新切版');
-        const receipt = (await host.workspaceBinding.switchVersion(id, 'working')) as
-          | { instanceId: string; descriptor: typeof expected }
-          | undefined;
-        if (receipt && (receipt.instanceId !== id || receipt.descriptor !== descriptor()))
-          throw Error('刷新回执与当前产物不符');
-        expected = receipt?.descriptor ?? expected;
+        // A same-version remount would discard the current preview and a newer selection.
+        const next = active();
+        const unchanged = expected.snapshotId !== 'working' && expected.snapshotId === version &&
+          (expected.renderHost !== 'web-contents-view' || expected.kind.startsWith('office-') ||
+          (expected.kind === 'web-static' && (selecting || next?.selection.type === 'dom-area')));
+        const crop = next ?? sent;
+        const verifiedBuild = expected.buildPreview && crop && await validateRequest(crop);
+        validate();
+        if (!unchanged && !verifiedBuild) {
+          const receipt = (await host.workspaceBinding.switchVersion(surface, 'working')) as
+            | { instanceId: string; descriptor: typeof expected }
+            | undefined;
+          if (receipt && (receipt.instanceId !== surface || receipt.descriptor !== descriptor()))
+            throw Error('刷新回执与当前产物不符');
+          expected = receipt?.descriptor ?? expected;
+        }
       }
       if (expected.snapshotId !== 'working' && expected.snapshotId !== version)
         throw Error(
           promoted ? '首产物挂载版本与本次执行版本不一致，请核查工作区' : '刷新回执版本与执行版本不符',
         );
+      await refreshCompanions(version,()=>{validate();return true;});
       list = await versions();
       await verify();
       return expected;
     };
     const off = host.evidenceService.onSelectionChange((instance) => {
-      if (instance === id) render();
+      if (instance === surface) render();
     });
     const refreshModel = () => {
       if (!disposed && !switching && valid()) {
         if (!busy()) model = resolveModel();
+        binding?.update();
         render(false);
       }
     };
+    let fileTimer:NodeJS.Timeout|undefined;
+    const openFiles=new Set([id]);
+    let unregisterPreview: (() => void) | undefined;
     const shutdown = () => {
       if (disposed) return;
       disposed = true;
+      binding?.release();
+      unregisterPreview?.();
+      this.managed.delete(id);
+      if (this.focused === id) this.focused = undefined;
+      clearTimeout(previewTimer);
+      clearInterval(fileTimer);
+      for(const ref of openFiles)if(this.referenceOwners.get(ref)===id)this.referenceOwners.delete(ref);
       this.modelListeners.delete(refreshModel);
-      if (this.openings.get(root) === token) this.openings.delete(root);
+      this.voiceRooms.delete(id);
+      if (this.openings.get(roomKey) === token) this.openings.delete(roomKey);
       stop();
       this.actions.delete(id);
       this.shutdown(pool, [...inFlight]);
@@ -551,19 +822,19 @@ export class RoomHost {
     const dispose = () => {
       off();
       shutdown();
-      if (this.openRooms.get(root) === dispose) this.openRooms.delete(root);
+      if (this.openRooms.get(roomKey) === dispose) this.openRooms.delete(roomKey);
       dock.dispose();
     };
-    this.openRooms.set(root, dispose);
+    this.openRooms.set(roomKey, dispose);
     host.roomVisibility?.(id, true);
     wc.once('destroyed', () => {
-      if (this.openRooms.get(root) !== dispose && this.actions.has(id)) return;
+      if (this.openRooms.get(roomKey) !== dispose && this.actions.has(id)) return;
       this.actions.delete(id);
       this.cropSenders.delete(id);
       host.roomVisibility?.(id, false);
       off();
       shutdown();
-      if (this.openRooms.get(root) === dispose) this.openRooms.delete(root);
+      if (this.openRooms.get(roomKey) === dispose) this.openRooms.delete(roomKey);
     });
     // A file origin alone cannot identify the isolated dock document.
     const dockRecording = (
@@ -627,12 +898,13 @@ export class RoomHost {
         if (
           wc.isDestroyed() ||
           disposed ||
+          !foreground() ||
           !valid() ||
           activation !== this.activation() ||
           descriptor() !== before ||
           packet !== active()?.token ||
           prior !== associate ||
-          (packet && !(await host.validatePacket(id, packet)))
+          (packet && !(await host.validatePacket(surface, packet)))
         )
           throw Error('现场已变化，请重新确认');
       } finally {
@@ -640,13 +912,13 @@ export class RoomHost {
         host.roomState?.(id, { confirming: false });
       }
     };
-    const approve = async (to: string, text: string, materials: Material[] = []) => {
+    const approve = async (to: string, text: string, materials: Material[] = [], packet = active()) => {
       if (meta.approval !== 'confirm') return;
       await confirm(
         '确认发送给 ' + to + '？',
         [
           text,
-          '选区：' + (active()?.label ?? '无'),
+          '选区：' + (packet?.label ?? '无'),
           '附件：' + (materials.map((x) => x.name).join('、') || '无'),
           '源码：' + (associate ? '关联选区摘录' : '不自动附上摘录') + ' · ' + root,
         ].join('\n'),
@@ -656,9 +928,10 @@ export class RoomHost {
     const stopMember = async (member: string, job?: string) => {
       const r = runs.get(member);
       if (!r || (job && r.job.id !== job)) throw Error('该成员没有进行中的回合');
-      if (r.queued) await confirm('停止成员并取消排队？', r.queued.text, '停止');
+      if (r.job.followUp) await confirm('停止成员并取消排队？', r.job.followUp.text, '停止');
       if (runs.get(member) !== r) throw Error('成员任务已变化，请改派或取消');
-      r.queued = undefined;
+      r.job.followUp = undefined;
+      r.job.queued = false;
       r.controller.abort();
       render();
     };
@@ -677,8 +950,10 @@ export class RoomHost {
       explicit?: Assignment[],
       source?: string,
       approved = false,
+      fallback?: Message['packet'],
+      pending?: { id: string; valid: () => boolean; accepted: () => void },
     ): Promise<void> => {
-      if (!ready || disposed || deleting || confirming || !valid()) throw Error('讨论室暂不可发送');
+      if (!ready || !foreground() || disposed || deleting || confirming || !valid()) throw Error('讨论室暂不可发送');
       const roster = Object.fromEntries(members.map((m) => [m.id, m]));
       const selected = /[@＠]/.test(text) ? undefined : chosen;
       const destinations = explicit
@@ -701,23 +976,45 @@ export class RoomHost {
         if (isStop(text) && !runs.size) return;
         return stopMember(destinations[0].member.id);
       }
-      if (!approved) await approve(destinations.map((d) => d.member.name).join('、'), text, materials);
+      const current = descriptor();
+      const selection = active();
+      const epoch = generation;
+      const office = current.kind.startsWith('office-');
+      // Check even without a prior packet: an unfinished selection must not
+      // silently turn a question into a text-only request.
+      const officeGuard = office ? host.documents.officeGuard(surface, selection?.token) : undefined;
+      if (office && !officeGuard) throw Error('选区尚未就绪，请完成选取后重新发送');
+      const currentGesture = () => {
+        if (officeGuard) return officeGuard.valid() ? officeGuard.gesture : undefined;
+        if (selection?.selection?.type === 'dom-area') return host.probeBridge(surface).selectionGesture;
+      };
+      let gesture = currentGesture();
+      const packet = selection ?? fallback;
+      if (!approved) await approve(destinations.map((d) => d.member.name).join('、'), text, materials, packet);
       await guard();
-      const packet = active(),
-        current = descriptor();
+      if (officeGuard && !officeGuard.valid()) throw Error('选区已变化，请确认后重新发送');
       if (expectedCrop && expectedCrop !== packet?.token) throw Error('裁片已变化');
-      if (packet && !(await host.validatePacket(id, packet.token))) throw Error('选区已失效');
-      if (current !== descriptor() || packet?.token !== active()?.token || disposed || deleting || !valid())
+      if (packet && !(await (selection ? host.validatePacket(surface, packet.token) : validateRequest(packet))))
+        throw Error('选区已失效，请检查产物和版本或重新圈选');
+      const main = destinations.some((d) => d.member.id === 'main');
+      if (packet?.selection.type === 'dom-area' && main && !restricted() && current.snapshotId !== 'working' &&
+          !(await host.workspaceBinding.snapshots.matchesWorking(root, current.snapshotId)))
+        throw Error('历史版本只读，请切回工作区最新或点名协作者');
+      if (current !== descriptor() || selection?.token !== active()?.token || disposed || deleting || !foreground() || !valid())
         throw Error('现场已变化');
       if (destinations.some((d) => runs.has(d.member.id))) throw Error('成员正在处理，请在卡片中补充或排队');
-      if (destinations.some((d) => d.member.id === 'main') && gate.blocked(root))
+      // A separate room can still ask an independent, read-only question.
+      // runJob captures the same ceiling synchronously before its first await.
+      const independent = address && binding && !control!.mayClaim(binding.id, address.roomId);
+      if (main && gate.blocked(root) && (!independent || gate.needsReview(root)))
         throw Error('上轮结果未知，请核对文件并确认');
       currentModel();
+      if (pending && !pending.valid()) throw Error('排队条件已变化，请核对后重新发送');
       silence();
       chosen = undefined;
       target = 'main';
       const request: Message = {
-        id: randomUUID(),
+        id: pending?.id ?? randomUUID(),
         created: Date.now(),
         name: '我',
         text,
@@ -732,6 +1029,27 @@ export class RoomHost {
       };
       const prior = rows.slice(-8);
       rows.push(request);
+      // All recipients of this request share one receipt. Even if the first
+      // acceptance finds a newer gesture, later replies must leave it alone.
+      let consumedOffice: (() => boolean) | undefined;
+      const accepted = () => {
+        pending?.accepted();
+        const original = gesture;
+        gesture = undefined;
+        if (
+          original === undefined || !selection || !live() || generation !== epoch || this.openRooms.get(roomKey) !== dispose ||
+          descriptor() !== current || current.workspaceRoot !== root || current.snapshotId !== selection.snapshotId ||
+          roomTarget(current) !== roomTarget(selection.artifact) || active()?.token !== selection.token ||
+          currentGesture() !== original
+        ) return;
+        void host.roomProbe(surface, 'clear', '');
+        if (office) consumedOffice = host.documents.officeGuard(surface)?.valid;
+      };
+      // A slower recipient of this same, already validated snapshot can still
+      // dispatch after the first acceptance clears the composer.
+      const consumed = () => consumedOffice !== undefined && live() && generation === epoch &&
+        !active() && consumedOffice();
+      const officeReady = officeGuard && (() => officeGuard.valid() || consumed());
       const tasks = destinations.map(({ member, question }) => {
         const job: Job = {
           id: randomUUID(),
@@ -752,7 +1070,7 @@ export class RoomHost {
           origin: request.origin,
         };
         rows.push(response);
-        return track(runJob(member, job, request, response, prior, current, materials));
+        return track(runJob(member, job, request, response, prior, current, materials, { accepted, consumed, officeReady, beforeDelivery: pending?.valid }));
       });
       trimHistory(rows);
       render();
@@ -773,24 +1091,36 @@ export class RoomHost {
       prior: Message[],
       current: ReturnType<typeof descriptor>,
       materials: Material[],
+      { accepted, consumed, officeReady, dispatch, beforeDelivery }: {
+        beforeDelivery?: () => boolean;
+        accepted?: () => void;
+        consumed?: () => boolean;
+        officeReady?: () => boolean;
+        dispatch?: { plan?: RoomPlan; delivery?: (res: TurnDelivery) => void };
+      },
     ) => {
       const epoch = generation,
         spokenEpoch = audioEpoch;
       const selected = model;
-      const ceiling = role.id !== 'main' || restricted(selected);
+      const initialMode = runMode();
+      const ceiling = role.id !== 'main' || restricted(selected) ||
+        (!!address && !!binding && !control!.mayClaim(binding.id, address.roomId));
+      const coordinator = !ceiling && binding ? binding.id : undefined;
+      if (dispatch && !coordinator) throw Error('讨论室编排权限已失效');
+      let automatic: RoomPlan | undefined;
       const readOnly = () => ceiling || restricted(selected);
       const controller = new AbortController();
       let finishWriter: ReturnType<RoomWriterGate['begin']> | undefined;
+      let unpinWord: (() => void) | undefined;
       const recoverQueue = () => {
-        if (!run.queued) return;
-        if (!disposed && !deleting)
-          post({ recovery: { text: run.queued.text, intent: { op: 'queue', job: response.job } } });
-        run.queued = undefined;
+        if (!job.followUp || disposed || deleting) return;
+        job.followUp.draft = true;
+        job.queued = false;
       };
       const deadline = new RoomWatch(() => {
         if (runs.get(role.id) !== run) return;
-        if (role.id === 'main' && !ceiling) {
-          gate.markUnknown(root);
+        if (role.id === 'main' && !ceiling && !dispatch) {
+          unknown();
           this.agents.fenceWriterUntilExit?.(run.sessionId);
         }
         error = '回合超时，正在终止旧进程，请核对文件。';
@@ -821,7 +1151,7 @@ export class RoomHost {
         await guard();
         controller.signal.throwIfAborted();
         const p = request.packet;
-        if (descriptor() !== current || active()?.token !== p?.token) throw Error('现场已变化');
+        if (!dispatch && descriptor() !== current) throw Error('现场已变化');
         const sourceVersion =
           p && ['native-window', 'mobile-simulator'].includes(current.kind)
             ? p.snapshotId
@@ -829,51 +1159,59 @@ export class RoomHost {
         if (current.capabilities.snapshotSwitchable && current.snapshotId !== p?.snapshotId && p)
           throw Error('请重新选择版本');
         if (
-          role.id === 'main' &&
+          role.id === 'main' && !dispatch &&
           !readOnly() &&
           sourceVersion !== 'working' &&
           (current.kind === 'terminal-cli' ||
             !(await host.workspaceBinding.snapshots.matchesWorking(root, sourceVersion)))
         )
-          throw Error('历史版本只读，请切回工作区最新或点名协作者');
+          throw Error(p && current.kind.startsWith('office-') && fileNotices.has(current)
+            ? '历史版本只读。请取消选区以加载最新版本，再重新圈选并发送，或点名协作者只读分析。'
+            : '历史版本只读，请切回工作区最新或点名协作者');
 
         if (!ceiling) {
           if (readOnly()) throw Error('权限已变化，请重新发送');
-          finishWriter = gate.begin(root);
+          if (!dispatch) finishWriter = gate.begin(root);
+          if (coordinator && !dispatch?.delivery) await control!.claim(coordinator, dispatch?.plan, address?.roomId);
+          if (!dispatch) plan = undefined;
         }
         await history.save(rows);
         const answer = await roomTurn(
           this.agents,
           cwd,
           role.id,
-          [...prior, { ...request, text: job.question }],
+          [...prior, dispatch ? request : { ...request, text: job.question }],
           guard,
           controller.signal,
           this.writers,
           readOnly,
           async () =>
-            descriptor() === current &&
-            active()?.token === p?.token &&
-            (ceiling || !host.isHistorical?.(id)) &&
-            (!p || (await host.validatePacket(id, p.token))) &&
+            dispatch ? !!binding?.state().enabled && !readOnly() :
+            (!beforeDelivery || beforeDelivery()) && descriptor() === current &&
+            (ceiling || !host.isHistorical?.(surface)) &&
+            (!p || consumed?.() || (await validateRequest(p))) &&
             (role.id !== 'main' ||
               readOnly() ||
               sourceVersion === 'working' ||
-              (await host.workspaceBinding.snapshots.matchesWorking(root, sourceVersion))),
+              (await host.workspaceBinding.snapshots.matchesWorking(root, sourceVersion))) &&
+            descriptor() === current && (!officeReady || officeReady()),
           p?.selection.type === 'terminal-range' && p.snapshotId === 'working'
             ? { instanceId: id, token: p.token }
             : undefined,
-          () => valid(),
+          () => valid() && (!beforeDelivery || beforeDelivery()) && (!officeReady || officeReady()),
           sourceVersion === 'working' ? undefined : sourceVersion,
           {
             demo,
+            coordinator: coordinator ? { id: coordinator, dispatch: !!dispatch, system: !!dispatch } : undefined,
+            delivery: dispatch?.delivery,
+            accepted,
             model: selected,
             modelCurrent: () => modelCurrent(selected),
             snapshot: (key, version) => {
               request.execution = { key, version };
             },
             unknown: () => {
-              gate.markUnknown(root);
+              unknown();
               this.agents.fenceWriterUntilExit?.(run.sessionId);
               recoverQueue();
             },
@@ -881,14 +1219,17 @@ export class RoomHost {
             materials,
             pool,
             scope: JSON.stringify([
+              ...(address ? [address.workstreamId, address.roomId] : []),
               roomTarget(current),
-              sourceVersion,
+              coordinator ? 'working' : sourceVersion,
               !!current.buildPreview,
-              host.isHistorical?.(id),
+              host.isHistorical?.(surface),
             ]),
             associate,
             started: (id) => {
               run.sessionId = id;
+              if (!ceiling && !dispatch && p?.selection.type === 'doc-page-rect' && p.selection.wordSource)
+                unpinWord = control?.office?.pinWord(id, p.artifact.entry, p.selection.wordSource);
             },
           },
         );
@@ -897,7 +1238,13 @@ export class RoomHost {
         finishWriter = undefined;
         controller.signal.throwIfAborted();
         await guard();
-        const reply = parseReply(answer);
+        const proposal = coordinator && !dispatch ? readRoomPlan(answer) : undefined;
+        if (proposal) {
+          // A candidate only owns its card. Only claim(approved) replaces the live batch.
+          if (initialMode === 'auto' && runMode() === 'auto' && foreground()) automatic = proposal;
+          else plan = proposal;
+        }
+        const reply = proposal ? { text: proposal.summary } : parseReply(answer);
         if (request.execution && current.kind === 'room-centered') request.origin = undefined;
         response.text = reply.text;
         response.execution = request.execution;
@@ -923,12 +1270,12 @@ export class RoomHost {
         await persist();
         await history.save(rows);
         if (
-          p &&
+          p && p.selection.type !== 'dom-area' &&
           descriptor() === current &&
           active()?.token === p.token &&
-          (await host.validatePacket(id, p.token))
+          (await host.validatePacket(surface, p.token))
         )
-          await host.roomProbe(id, 'locate', role.name);
+          await host.roomProbe(surface, 'locate', role.name);
         // Keep the saved turn independent of temporary native-view masks. Only
         // the latest pending write can still describe the working tree.
         const execution = request.execution;
@@ -937,12 +1284,12 @@ export class RoomHost {
             if (!live() || controller.signal.aborted) return;
             await guard();
             if (!live() || controller.signal.aborted || (sidebar && epoch !== generation)) return;
-            if (sidebar && !visible) {
+            if (sidebar && ((!visible && surface === id) || !foreground())) {
               pendingRefresh = refresh;
               return;
             }
             if (execution) {
-              const receipt = await refreshExecution(execution.version, epoch, current);
+              const receipt = await refreshExecution(execution.version, epoch, current, p);
               if (!receipt) {
                 if (live() && epoch === generation) pendingRefresh = refresh;
                 return;
@@ -960,7 +1307,10 @@ export class RoomHost {
               await history.save(rows);
             } else if (descriptor() === current && !readOnly() && (sidebar || dock.view.getVisible())) {
               // A standalone voice turn can finish without a snapshot receipt.
-              await host.workspaceBinding.switchVersion(id, 'working');
+              const same = current.snapshotId !== 'working' && current.renderHost !== 'web-contents-view' &&
+                await host.workspaceBinding.snapshots.matchesWorking?.(root, current.snapshotId);
+              if (!live() || descriptor() !== current || epoch !== generation) return;
+              if (!same) await host.workspaceBinding.switchVersion(surface, 'working');
               list = await versions();
             }
           } catch (e) {
@@ -971,13 +1321,13 @@ export class RoomHost {
           }
         };
         if (
-          execution ||
+          !dispatch && !proposal && (execution ||
           (role.id === 'main' &&
             !readOnly() &&
             (sidebar || dock.view.getVisible()) &&
             current.capabilities.snapshotSwitchable &&
             current.kind !== 'terminal-cli' &&
-            !centered())
+            !centered()))
         ) {
           pendingRefresh = undefined;
           await refresh();
@@ -985,7 +1335,7 @@ export class RoomHost {
         if (
           spokenEpoch === audioEpoch &&
           epoch === generation &&
-          (sidebar ? visible : dock.view.getVisible()) &&
+          foreground() && (sidebar ? visible : dock.view.getVisible()) &&
           speak &&
           process.platform === 'darwin' &&
           !controller.signal.aborted
@@ -1004,42 +1354,72 @@ export class RoomHost {
         }
         throw e;
       } finally {
+        if (coordinator) control?.finish(coordinator, run.sessionId);
+        unpinWord?.();
         finishWriter?.(this.agents.pendingWriter?.(run.sessionId));
         deadline.stop();
         unsubscribe?.();
         runs.delete(role.id);
         if (!busy()) model = resolveModel();
-        job.queued = false;
+        if (job.status !== 'completed') recoverQueue();
         job.progress = undefined;
         for (const step of job.activities ?? [])
           if (step.status === 'running') step.status = job.status === 'completed' ? 'completed' : 'failed';
         if (!deleting && !disposed) await history.save(rows);
         render();
-        const next = run.queued;
-        if (next && !wc.isDestroyed() && !deleting && !disposed) {
-          if (
-            next.epoch !== generation ||
-            active()?.token !== next.packet ||
-            !(sidebar ? live() : dock.view.getVisible())
-          ) {
-            error = '排队条件已变化，请核对后重新发送';
-            post({ recovery: { text: next.text, intent: { op: 'queue', job: response.job } } });
-          } else
-            void ask(
-              next.text,
-              undefined,
-              [],
-              [{ member: role.id, question: next.text }],
-              '排队 · ' + role.name,
-              true,
-            )
-              .catch((e) => {
-                engineError = e instanceof RoomEngineError ? e : undefined;
-                error = actionError(e);
-                post({ recovery: { text: next.text, intent: { op: 'queue', job: response.job } } });
-              })
-              .finally(() => render());
-        }
+        if (automatic && !job.followUp && live() && job.status === 'completed')
+          await dispatchTurn(automatic);
+        if (binding) control?.idle(binding.id);
+        if (job.queued) resumeQueue();
+      }
+    };
+    const draining = new Set<string>();
+    const modelKey = () => JSON.stringify([model.provider, model.model, model.effort]);
+    const deliver = async (job: Job, next: NonNullable<Job['followUp']>) => {
+      const validRequest = () => live() && foreground() && job.followUp === next && job.queued === true &&
+        !next.draft && next.epoch === generation && next.room === roomKey &&
+        next.artifact === roomTarget(descriptor()) && next.version === descriptor().snapshotId &&
+        next.packet === active()?.token && modelKey() === next.model &&
+        (!next.readOnly || job.member !== 'main' || restricted() ||
+          !!address && !!binding && !control!.mayClaim(binding.id, address.roomId));
+      try {
+        const role = members.find(m => m.id === job.member);
+        const sameVersion = next.version === 'working' || host.isHistorical?.(surface) ||
+          !descriptor().capabilities.snapshotSwitchable ||
+          (await host.workspaceBinding.snapshots.matchesWorking?.(root, next.version)) !== false;
+        if (!foreground() || !live()) return;
+        if (!role || !sameVersion || !validRequest()) throw Error('排队条件已变化，请核对后重新发送');
+        await ask(next.text, next.packet, [], [{ member: role.id, question: next.text }],
+          '排队 · ' + role.name, true, undefined, {
+            id: next.id, valid: validRequest,
+            accepted: () => {
+              if (job.followUp !== next || !live()) return;
+              job.followUp = undefined;
+              job.queued = false;
+              render(false);
+              void track(history.save(rows)).catch(() => { error = '已发送，排队记录保存失败'; });
+            },
+          });
+        if (job.followUp === next) throw Error('未收到投递确认，请核对后再发送');
+      } catch (e) {
+        if (!live() || job.followUp !== next) return;
+        error = actionError(e);
+        next.draft = true;
+        job.queued = false;
+        await history.save(rows);
+      } finally {
+        draining.delete(next.id);
+        if (live()) render(false);
+      }
+    };
+    resumeQueue = () => {
+      if (!foreground() || !live() || refreshing || changingVersion || pendingRefresh || !visible || !ready) return;
+      for (const { job } of rows) {
+        const next = job?.followUp;
+        if (!job || !job.queued || !next || next.draft || job.status !== 'completed' ||
+            runs.has(job.member) || draining.has(next.id)) continue;
+        draining.add(next.id);
+        void track(deliver(job, next)).catch(() => { error = '排队草稿保存失败'; render(false); });
       }
     };
     this.cropSenders.set(id, async (token, role) => {
@@ -1064,11 +1444,64 @@ export class RoomHost {
         render();
       }
     });
+    const dispatchTurn = async (approved?: RoomPlan, prompt?: string, delivery?: (res: TurnDelivery) => void) => {
+      if (!live() || !binding?.state().enabled || runs.has('main') || switching || changingVersion || gate.blocked(root))
+        throw Error('请等待林夏空闲并恢复可写工作区。');
+      currentModel();
+      const question = prompt ?? '宿主已批准以下编排计划，请按计划派工。' + JSON.stringify(approved);
+      const request: Message = { id: randomUUID(), name: '系统', text: question };
+      const job: Job = { id: randomUUID(), requestId: request.id, member: 'main', question: approved?.summary ?? '汇总任务进展',
+        status: 'running', source: approved ? '执行计划' : '任务汇报', progress: '准备中' };
+      const role = members.find(m => m.id === 'main')!;
+      const response: Message = { id: job.id, created: Date.now(), name: role.name, member: role.id, text: '', job };
+      const prior = rows.slice(-8);
+      rows.push(response);
+      const task = track(runJob(role, job, request, response, prior, descriptor(), [], { dispatch: { plan: approved, delivery } }));
+      render(false);
+      await task;
+    };
+    const wake = (prompt: string) => new Promise<TurnDelivery>(resolve => {
+      // Acknowledge the queue when the driver accepts, not after a long generation.
+      void dispatchTurn(undefined, prompt, resolve).catch(e => resolve({ status: 'not_accepted', reason: String(e) }));
+    });
+    // Re-read labels and pins after edits in the independent snapshots panel.
+    let listRequest = 0;
+    const updateVersions = async () => {
+      const target = surface, before = descriptor(), request = ++listRequest;
+      const updated = await versions(target);
+      if (live() && request === listRequest && surface === target && descriptor() === before) list = updated;
+    };
     const action = async (op: string, v: unknown) => {
+      if (['reference', 'blur', 'dragStart', 'chat', 'setup', 'shrink', 'start', 'area'].includes(op)) closePopover();
       // A queued worklet event can arrive after cancel, a room switch or a retry.
       const packet = v as { captureId?: string; bytes?: unknown; code?: unknown } | undefined;
       if (op === 'pcm' || op === 'finish' || op === 'micError' || (op === 'cancel' && v !== undefined)) {
         if (!voice || !captureId || packet?.captureId !== captureId) return;
+      }
+      if (op === 'reference') {
+        if (!address || !foreground() || !live() || !sidebar || detached || demo || unavailable || typeof v !== 'string')
+          throw Error('当前室不可打开参考文件');
+        if (v === surface) return;
+        if (busy() || confirming || switching || voice || refreshing || changingVersion) throw Error('请等待本轮操作结束再切换文件');
+        const next = host.descriptor(v);
+        if (this.referenceOwners.has(v) && this.referenceOwners.get(v)!==id)throw Error('参考页签属于其他讨论室');
+        if (!host.ownsRoom(v) || next.workspaceRoot !== root || (v !== id &&
+            (this.managed.has(v) || !next.capabilities.snapshotSwitchable ||
+             ['terminal-cli', 'room-centered', 'native-window', 'mobile-simulator'].includes(next.kind))))
+          throw Error('只能查看当前项目文件');
+        const epoch = ++generation;
+        const nextList = await versions(v);
+        if (!live() || !foreground() || generation !== epoch || busy() || host.descriptor(v) !== next)
+          throw Error('预览已变化，请重新打开');
+        if(v!==id) this.referenceOwners.set(v,id);
+        surface = v;
+        openFiles.add(v);
+        list = nextList;
+        lastToken = undefined;
+        plan = undefined;
+        binding?.update();
+        render();
+        return;
       }
       if (op === 'micError') {
         const failure = captureFailure.safeParse(packet?.code);
@@ -1076,10 +1509,43 @@ export class RoomHost {
         return;
       }
       if (
-        switching &&
+        (switching || changingVersion) &&
         !['side', 'blur', 'interrupt', 'cancel', 'fold', 'chat', 'shrink', 'expand'].includes(op)
       ) {
-        throw Error('正在切换模型');
+        throw Error(changingVersion ? '正在切换版本' : '正在切换模型');
+      }
+      if (op === 'approvePlan' || op === 'cancelPlan') {
+        if (!binding?.state().enabled || !plan || plan.id !== v || busy()) throw Error('计划已变化或林夏正忙。');
+        const selected = plan;
+        plan = undefined;
+        if (op === 'approvePlan') await dispatchTurn(selected);
+        render(false);
+        return;
+      }
+      if (op === 'dismissQueued') {
+        const job = rows.find(row => row.job?.followUp?.id === v)?.job;
+        if (!job?.followUp?.draft) throw Error('排队请求已变化');
+        const draft = job.followUp;
+        job.followUp = undefined;
+        try { await history.save(rows); }
+        catch (e) { job.followUp = draft; throw e; }
+        return;
+      }
+      if (op === 'choosePrimary') choosePrimary = undefined;
+      if (op === 'resumeCoordination') {
+        if (!binding || detached || restricted() || !guard.roomRoot.valid()) throw Error('请先重定位并切回可写工作区。');
+        await control!.relocated(binding.id, root);
+        binding.update();
+        return;
+      }
+      if (op === 'runMode') {
+        if (!binding?.state().enabled || (v !== 'confirm' && v !== 'auto')) throw Error('当前无法设置编排方式');
+        if (address) await this.directory!.setRunMode(address, v, () => foreground() && !!binding?.state().enabled);
+        else {
+          await history.persist({ ...meta, runMode: v });
+          meta.runMode = v;
+        }
+        return;
       }
       if (op === 'model') {
         if (demo) throw Error('演示房锁定 Codex 离线只读沙箱');
@@ -1090,18 +1556,21 @@ export class RoomHost {
         switching = true;
         try {
           await pool.drain(true);
-          if (!valid() || disposed || deleting) throw Error('讨论室已切换');
+          if (!foreground() || !valid() || disposed || deleting) throw Error('讨论室已切换');
           await history.persist({ ...meta, modelConfig: next });
           meta.modelConfig = next;
+          plan = undefined;
         } finally {
           switching = false;
           model = resolveModel();
+          binding?.update();
         }
         render(false);
         return;
       }
       if (op === 'side') {
         const next = v as { side: string; selecting: boolean };
+        if (next.side === 'chat' || next.selecting) closePopover();
         if (chat !== (next.side === 'chat') || selecting !== next.selecting) {
           cancel();
           silence();
@@ -1109,6 +1578,7 @@ export class RoomHost {
           selecting = next.selecting;
         }
         render();
+        if (!chat && !next.side && !selecting && !changingVersion) await updateVersions();
         return;
       }
       if (op === 'blur') {
@@ -1123,7 +1593,8 @@ export class RoomHost {
         if (row && !voice) replay(row.text);
       }
       if (op === 'delete') {
-        await confirm('删除当前讨论？', '将停止所有成员并删除本地讨论历史。项目文件不会删除。', '删除');
+        await confirm('删除当前讨论？', '将停止当前讨论成员并永久删除本室讨论历史，不可恢复。其他室及项目文件不会删除。', '删除');
+        if (!foreground() || !valid()) return;
         if (wc.isDestroyed()) return;
         deleting = true;
         try {
@@ -1163,7 +1634,9 @@ export class RoomHost {
       error = '';
       engineError = undefined;
       if (op === 'acknowledge') {
+        if (binding && !binding.state().enabled) throw Error('请先恢复到可写工作区。');
         gate.confirm(root);
+        if (binding) control?.unknown(binding.id, false);
         if (busy()) error = '仍在等待旧进程退出';
       }
       if (op === 'associate' && !demo && !detached && !busy()) {
@@ -1189,6 +1662,8 @@ export class RoomHost {
             [],
             [{ member: input.member, question: job.question }],
             '接续自 ' + row.name,
+            false,
+            savedSelection(job),
           );
         }
         if (op === 'delegate') {
@@ -1206,20 +1681,24 @@ export class RoomHost {
             [],
             job.assignments,
             '林夏建议分工',
+            false,
+            savedSelection(job),
           );
         }
         if (op === 'review') {
-          const p = active(),
+          const selection = active(),
+            p = selection ?? savedSelection(job),
             before = descriptor();
           if (!p || job.status !== 'completed' || job.review || reviews.has(job.id))
             throw Error('请先选择核对区域');
-          await approve('独立只读助手', '核对事实与不确定处：' + row.text);
+          await approve('独立只读助手', '核对事实与不确定处：' + row.text, [], p);
+          if (!(await validateRequest(p))) throw Error('选区已失效，请检查产物和版本或重新圈选');
           if (
             reviews.has(job.id) ||
             disposed ||
             deleting ||
             job.review ||
-            active()?.token !== p.token ||
+            active()?.token !== selection?.token ||
             descriptor() !== before
           )
             throw Error('现场已变化');
@@ -1248,8 +1727,7 @@ export class RoomHost {
                 () => true,
                 async () =>
                   descriptor() === before &&
-                  active()?.token === p.token &&
-                  !!(await host.validatePacket(id, p.token)),
+                  !!(await validateRequest(p)) && descriptor() === before,
                 undefined,
                 () => valid(),
                 undefined,
@@ -1280,6 +1758,10 @@ export class RoomHost {
         const parts = route(Object.fromEntries(members.map((m) => [m.id, m])), input.text, input.member);
         if (parts.length !== 1 || isStop(parts[0].question)) throw Error('请仅向当前成员补充要求');
         const text = parts[0].question;
+        const queued = op === 'queue' ? {
+          id: randomUUID(), text, packet: active()?.token, epoch: generation, room: roomKey, readOnly: r.readOnly,
+          artifact: roomTarget(descriptor()), version: descriptor().snapshotId, model: modelKey(),
+        } : undefined;
         await approve(row.name, text);
         await guard();
         if (
@@ -1290,10 +1772,18 @@ export class RoomHost {
         )
           throw Error('任务或权限已变化');
         const selected = currentModel();
-        if (op === 'queue') {
-          if (r.queued) throw Error('已有排队请求');
-          r.queued = { text, packet: active()?.token, epoch: generation };
+        if (queued) {
+          if (r.job.followUp) throw Error('已有排队请求');
+          if (!foreground() || !live() || queued.epoch !== generation || queued.packet !== active()?.token ||
+              queued.artifact !== roomTarget(descriptor()) || queued.version !== descriptor().snapshotId ||
+              queued.model !== modelKey()) throw Error('现场已变化，请核对后重新排队');
+          r.job.followUp = queued;
           r.job.queued = true;
+          try { await history.save(rows); }
+          catch (e) {
+            if (r.job.followUp === queued) { r.job.followUp = undefined; r.job.queued = false; }
+            throw e;
+          }
         } else {
           if (!selected.supportsSteer) throw Error('当前驱动不支持补充或改向，请使用排队');
           const turn = this.agents.getTimeline(r.sessionId)?.turns.at(-1);
@@ -1325,12 +1815,18 @@ export class RoomHost {
         if (v && !speak) error = 'Windows 系统播报暂不可用，已保留文字';
       }
       if (op === 'engine' && typeof v === 'string' && ['text', 'local', 'cloud'].includes(v)) {
+        if (voice) throw Error('请先停止录音或取消本次转写，再切换语音设置。');
         if (v !== 'text') {
-          if (v === 'cloud' && (demo || !this.credentials())) throw Error('请先在设置中配置讯飞');
-          if (v === 'local' && process.platform !== 'darwin')
-            throw Error('Windows 暂不支持本机语音识别，请选择讯飞云端或使用文字');
-          if (sidebar && !chat) throw Error('语音设置已关闭');
-          if (!(await authorizeMicrophone(++audioEpoch))) return;
+          if (v === 'cloud' && demo) throw Error('演示房不启用讯飞，请使用本机听写或文字。');
+          if (v === 'cloud' && !this.credentials()) throw Error('请先在设置 → 语音输入中配置讯飞，或改用文字。');
+          if (sidebar && !chat && !this.windowsModel) throw Error('语音设置已关闭');
+          const epoch = ++audioEpoch;
+          if (v === 'local' && this.windowsModel) {
+            if (!(await this.windowsModel.check())) throw Error('本机模型尚未就绪，请下载或重试，仍可使用文字。');
+          } else if (v === 'local' && process.platform !== 'darwin') {
+            throw Error('本机听写组件不可用，请检查 Windows 安装包或使用文字。');
+          }
+          if (!(await authorizeMicrophone(epoch))) return;
         }
         cancel();
         engine = v;
@@ -1359,7 +1855,7 @@ export class RoomHost {
           if (audioEpoch !== startEpoch || !voice || voice !== session) return;
           transcript = t;
           render();
-        });
+        }, this.windowsModel);
         timer = setTimeout(() => {
           if (voice !== session) return;
           cancel();
@@ -1372,7 +1868,7 @@ export class RoomHost {
           if (voice !== session) return;
           throw e;
         }
-        if (voice === session) {
+        if (voice === session && live() && foreground()) {
           captureId = randomUUID();
           if (chat) this.audio.add(id);
           post({ audio: 'start', captureId });
@@ -1392,11 +1888,31 @@ export class RoomHost {
         // Revoke microphone access while the recognizer drains its final result.
         captureId = undefined;
         this.audio.delete(id);
+        const turn = packet!.captureId!;
+        if (dictation()) {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (session !== voice) return;
+            cancel();
+            error = '本机转写超时，请重新录音或使用文字。';
+            chat = true;
+            post({ open: true });
+            render();
+          }, 60000);
+        }
         const result = await session.finish().catch((e) => {
-          if (session === voice) throw e;
+          if (session === voice && live() && foreground()) throw e;
         });
-        if (!result || session !== voice) return;
+        if (session !== voice) return;
         cancel();
+        if (!result || !live() || !foreground()) return;
+        if (dictation()) {
+          if (!/[\p{L}\p{N}]/u.test(result.text)) throw Error('没有识别到有效语音，请重新录音或使用文字。');
+          chat = true;
+          post({ open: true, dictation: { turn, text: result.text } });
+          render();
+          return;
+        }
         if (!/[\p{L}\p{N}]/u.test(result.text)) {
           post({ draft: result.text });
           throw Error('没有识别到有效文字');
@@ -1418,21 +1934,113 @@ export class RoomHost {
           await ask(input.text.trim(), undefined, readMaterials(input.files));
         }
       }
-      if (
-        op === 'version' &&
-        !voice &&
-        descriptor().capabilities.snapshotSwitchable &&
-        !busy() &&
-        typeof v === 'string'
-      ) {
-        await guard();
-        await pool.drain(true);
-        await persist();
-        if (v === 'save' && descriptor().buildPreview) throw Error('未冻结构建不能保存对比点');
-        if (v === 'save') await host.checkpoint(id, root, '讨论对比点');
-        else if (v === 'latest' || v === 'working' || list.some((i) => i.key === v))
-          await host.workspaceBinding.switchVersion(id, v === 'latest' ? 'working' : v);
-        list = await versions();
+      if (op === 'version' || op === 'messageVersion') {
+        const target = surface, before = descriptor(), focus = focusEpoch;
+        if (voice || busy() || confirming || refreshing || centered() || demo || detached || unavailable ||
+            !before.capabilities.snapshotSwitchable) return;
+        const linked = op === 'messageVersion';
+        const ref = v as { messageId?: string; snapshotId?: string } | undefined;
+        const key = linked ? ref?.snapshotId : v;
+        if (typeof key !== 'string') throw Error('无效的版本号');
+        if (linked) {
+          // Resolve the exact request in this room. A workspace hash alone does not identify a file.
+          const row = rows.find(r => r.id === ref?.messageId && r.name === '我');
+          const source = row?.origin ?? row?.packet?.artifact;
+          if (!source || (row?.packet?.snapshotId ?? row?.origin?.snapshotId) !== key ||
+              (row?.origin && row.origin.snapshotId !== key) ||
+              (key !== 'working' && !/^[a-f0-9]{64}$/.test(key)))
+            throw Error('这条消息的版本已失效，请重新核对消息');
+          if (before.workspaceRoot !== root || source.artifactId !== before.artifactId ||
+              source.kind !== before.kind || source.entry !== before.entry ||
+              (row?.packet && (row.packet.workspace.rootPath !== root ||
+                roomTarget(row.packet.artifact) !== roomTarget(before))))
+            throw Error('这条消息属于其他产物，请先切回原文件');
+        }
+        if (key === 'list') return updateVersions();
+        if (key === before.snapshotId && (linked ? key === 'working' || host.isHistorical?.(target) : key !== 'working')) return;
+        const terminal = before.kind === 'terminal-cli';
+        const working = key === 'latest' || key === 'working';
+        const history = !working && key !== 'save';
+        const missing = '该版本已失效或不包含当前文件，请选择其他版本';
+        if (key === 'save') {
+          if (!terminal || before.buildPreview || host.isHistorical?.(target)) throw Error('只能定格实时终端画面');
+        } else if (history && (before.buildPreview || (!linked && !list.history.some(i => i.key === key)))) {
+          throw Error(missing);
+        }
+        const current = () => live() && foreground() && focus === focusEpoch && target === surface &&
+          descriptor() === before && !busy() && !voice && !confirming;
+        changingVersion = true;
+        render(false);
+        try {
+          await guard();
+          if (!current()) return;
+          if (history) {
+            const available = terminal ? host.terminals.has(before, key)
+              : await host.workspaceBinding.snapshots.hasRoomVersion(root, before.entry, key, linked);
+            if (!current()) return;
+            if (!available) throw Error(missing);
+          }
+          // Compare the mounted manifest, not the active SQLite baseline or just the entry file.
+          if (working && !host.isHistorical?.(target) && !before.buildPreview && !terminal &&
+              before.snapshotId !== 'working' && await host.workspaceBinding.snapshots.matchesWorking(root, before.snapshotId)) {
+            if (current()) return { unchanged: true };
+            return;
+          }
+          if (!current()) return;
+          // Both live and historical targets can fail during preparation or navigation.
+          // The new view remains unmounted until the old threads have exited.
+          const room = this.managed.get(id);
+          let finishCommit: (() => void) | undefined;
+          let committing = false;
+          const retire = async () => {
+            if (!current()) throw Error('产物已切换，请重新选择版本');
+            // No await between the last cancellable check and reserving this room.
+            committing = true;
+            if (room) room.versionCommit = new Promise<void>(resolve => { finishCommit = resolve; });
+            // Publish the reset without mutating the pool's live thread map. A failed
+            // room write must leave the old reader, its context and usage intact.
+            await persist({ resetThreads: true });
+            if (!current()) throw Error('产物已切换，请重新选择版本');
+            await pool.drain(true);
+            if (!current()) throw Error('产物已切换，请重新选择版本');
+          };
+          try {
+            if (key === 'save') {
+              await retire();
+              await host.checkpoint(target, root, '终端定格');
+            } else {
+              await host.workspaceBinding.switchVersion(target, working ? 'working' : key, undefined, retire);
+            }
+          } catch (error) {
+            if (!committing && focus !== focusEpoch) return;
+            if (history && !committing && current()) throw Error(missing);
+            throw error;
+          } finally {
+            if (room && finishCommit) {
+              room.versionCommit = undefined;
+              finishCommit();
+            }
+          }
+          if (!live() || target !== surface) return;
+          if (key !== 'save') {
+            plan = undefined;
+            binding?.update();
+            if (!host.isHistorical?.(target) && pendingRefresh && visible && foreground()) {
+              const resume = pendingRefresh;
+              pendingRefresh = undefined;
+              await resume();
+            }
+          }
+          await updateVersions();
+        } finally {
+          changingVersion = false;
+          if (live()) {
+            render();
+            if (binding && foreground()) control?.idle(binding.id);
+            resumeQueue();
+          }
+        }
+        return;
       }
       if (op === 'crop') {
         const image = storedCrop(rows.find((r) => r.id === v)?.packet);
@@ -1441,27 +2049,170 @@ export class RoomHost {
       }
       if (op === 'recall') {
         const p = rows.find((r) => r.id === v)?.packet;
-        if (p) host.recallPacket(id, p);
+        if (p && p.artifact.artifactId !== descriptor().artifactId)
+          throw Error('请先在文件树打开 ' + p.artifact.entry + '，再点此引用定位。');
+        if (p) {
+          if (p.snapshotId!==descriptor().snapshotId && descriptor().capabilities.snapshotSwitchable && !p.buildPreview) {
+            if(busy())throw Error('请在本轮结束后再回看历史版本');
+            await guard();
+            const origin=surface;
+            await pool.drain(true);
+            await persist();
+            if(!live() || !foreground() || surface!==origin || busy())return;
+            await host.workspaceBinding.switchVersion(origin,p.snapshotId);
+            if(!live() || !foreground() || surface!==origin)return;
+            plan=undefined;
+            binding?.update();
+            list=await versions();
+          }
+          host.recallPacket(surface,p);
+        }
       }
       if (['clear', 'area', 'locate'].includes(op))
-        await host.roomProbe(id, op, members.find((m) => m.id === target)!.name);
+        await host.roomProbe(surface, op, members.find((m) => m.id === target)!.name);
       render();
     };
     let ready = false;
+    let revision = 0;
+    let updating = Promise.resolve();
+    const written = (version?: string) => {
+      const serial = ++revision;
+      clearTimeout(previewTimer);
+      const refresh = async () => {
+        if (!live() || serial !== revision) return;
+        if ((!visible && surface === id) || !foreground() || host.isHistorical?.(surface)) { pendingRefresh = refresh; return; }
+        if (runs.has('main') && !control?.owns(binding?.id ?? '')) { written(version); return; }
+        await guard();
+        const before = descriptor();
+        if (version && !(await host.workspaceBinding.snapshots.matchesWorking(root, version))) return;
+        // Git also publishes branch/worktree bookkeeping at the main root.
+        if (!centered() && before.snapshotId !== 'working' && version === before.snapshotId &&
+            before.renderHost !== 'web-contents-view') return;
+        if (!version && !centered() && before.snapshotId !== 'working' &&
+            await host.workspaceBinding.snapshots.matchesWorking(root, before.snapshotId)) return;
+        if (!live() || serial !== revision || before !== descriptor() || host.isHistorical?.(surface)) return;
+        if ((!visible && surface === id) || !foreground()) { pendingRefresh = refresh; return; }
+        if (centered()) {
+          const surface = await promote(() => live() && visible && serial === revision && descriptor() === before);
+          if (surface && binding) {
+            control?.promoted(binding.id, address?.roomId);
+            dock.corner?.();
+          }
+        } else if (before.capabilities.snapshotSwitchable && before.kind !== 'terminal-cli') {
+          await host.workspaceBinding.switchVersion(surface, 'working');
+          if(live() && foreground() && serial===revision)
+            await refreshCompanions(descriptor().snapshotId,()=>live() && foreground() && serial===revision);
+        }
+        if (!live()) return;
+        list = await versions();
+        render(false);
+      };
+      previewTimer = setTimeout(() => {
+        updating = updating.then(refresh).catch(() => {
+          if (live()) { error = '产物刷新失败，请检查工作区后切回最新版本。'; render(false); }
+        });
+        track(updating);
+      }, 120);
+    };
+    if (address && !unavailable && !detached && !demo) {
+      const monitor = new RoomFileMonitor(host.workspaceBinding.snapshots);
+      const canCheck = () =>
+        live() && foreground() && guard.roomRoot.valid() && !busy() && !refreshing && !changingVersion &&
+        !switching && !selecting && !confirming && !gate.blocked(root) && !control?.writerBlocked(root);
+      let checking = false;
+      const checkFiles = async () => {
+        if (checking || !canCheck()) return;
+        checking = true;
+        try {
+          for (const target of openFiles) {
+            if (!canCheck()) break;
+            if (!host.ownsRoom(target)) {
+              openFiles.delete(target);
+              if (this.referenceOwners.get(target) === id) this.referenceOwners.delete(target);
+              continue;
+            }
+            const file = host.descriptor(target);
+            if (file.workspaceRoot !== root || host.isHistorical(target) ||
+                !file.capabilities.snapshotSwitchable || file.buildPreview ||
+                ['terminal-cli', 'web-local-server'].includes(file.kind)) continue;
+            const epoch = generation, focus = focusEpoch, version = file.snapshotId;
+            let observed = file;
+            const current = () => canCheck() && focus === focusEpoch && epoch === generation &&
+              this.openRooms.get(roomKey) === dispose && host.ownsRoom(target) &&
+              (target === id || this.referenceOwners.get(target) === id) &&
+              host.descriptor(target) === observed && !host.isHistorical(target);
+            const notice = (text?: string) => {
+              if (fileNotices.get(observed) === text) return;
+              if (text) fileNotices.set(observed, text);
+              else fileNotices.delete(observed);
+              if (target === surface) render(false);
+            };
+            const notifySelection = () => {
+              if (host.evidenceService.getActivePacket(target))
+                notice('文件已更新。已保留原选区，请取消选区以加载最新版本，再重新圈选。');
+            };
+            try {
+              const state = await monitor.check(file);
+              if (!current() || state === 'pending') continue;
+              if (state === 'unchanged') {
+                notice();
+                continue;
+              }
+              const untouched = host.refreshGuard(target);
+              const canMount = () => current() && file.snapshotId === version && untouched();
+              if (!untouched()) {
+                notifySelection();
+                continue;
+              }
+              await host.workspaceBinding.switchVersion(target, 'working', canMount);
+              // Never seed the next descriptor from the old sample, even on
+              // our own refresh. Another save can already have followed it.
+              if (!live() || !foreground() || target !== surface) continue;
+              observed = descriptor();
+              const updated = await versions();
+              if (target === surface && current()) {
+                list = updated;
+                render(false);
+              }
+            } catch (e) {
+              if (!current()) continue;
+              if (e instanceof RefreshDeferred) {
+                notifySelection();
+                continue;
+              }
+              const warning = '无法核对文件更新，请检查工作区并从版本菜单重试。';
+              if (fileNotices.get(observed) !== warning) console.warn('[room] file refresh', e);
+              notice(warning);
+            }
+          }
+        } catch (e) {
+          if (live()) console.warn('[room] file monitor', e);
+        } finally {
+          checking = false;
+        }
+      };
+      void checkFiles();
+      fileTimer = setInterval(checkFiles, 800);
+      fileTimer.unref();
+    }
+    this.voiceRooms.set(id, () => ({ engine, demo }));
     this.actions.set(id, async (op, v) => {
-      if (!ready || !live()) throw Error('请重新打开当前项目的讨论室后再试');
+      if (!ready || !foreground() || !live()) throw Error('请重新打开当前项目的讨论室后再试');
       try {
-        await action(op, v);
+        return await action(op, v);
       } catch (e) {
         if (['start', 'finish', 'pcm'].includes(op)) {
           if (transcript) post({ draft: transcript });
           cancel();
-          engine = 'text';
+          if (!this.windowsModel) engine = 'text';
+          if (dictation() && this.windowsModel?.status().phase !== 'ready') post({ open: true, setup: true });
           if (op === 'pcm' && live()) {
             error = '语音输入已中断，请改用文字或重新开启语音';
             render(false);
           }
-          await persist();
+          if (!this.windowsModel) await persist();
+          if (this.windowsModel && engine === 'cloud' && !actionError(e).includes('讯飞'))
+            throw Error('讯飞语音服务不可用，请检查网络和讯飞配置后重试，或使用文字。');
         }
         throw e;
       } finally {
@@ -1469,11 +2220,30 @@ export class RoomHost {
       }
     });
     wc.ipc.on('room:action', (event, op, value) => {
-      if (!ready || disposed || !valid() || event.senderFrame !== wc.mainFrame || typeof op !== 'string')
+      if (!ready || !foreground() || disposed || !valid() || event.senderFrame !== wc.mainFrame || typeof op !== 'string')
         return;
       if (chat && sidebar) return;
-      void action(op, value).catch((e) => {
-        if (wc.isDestroyed()) return;
+      if (op === 'versionPopover') {
+        if (!Number.isSafeInteger(value?.id)) return;
+        if (value.open) popover = value.id;
+        if (value.id !== popover) return;
+        if (value.close || chat || selecting || mini || voice || !visible || !dock.view.getVisible())
+          return closePopover();
+        const placement = dock.expand?.(value);
+        if (!placement) return closePopover();
+        wc.send('room:state', { versionPlacement: { id: popover, ...placement } });
+        return;
+      }
+      const menu = popover, focus = focusEpoch;
+      const list = op === 'version' && value === 'list';
+      const refresh = op === 'version' && value === 'latest';
+      const currentMenu = () => menu !== undefined && menu === popover && focus === focusEpoch && live() && foreground();
+      void action(op, value).then(result => {
+        if (list && currentMenu()) render(false);
+        if (refresh && currentMenu())
+          wc.send('room:state', { versionRefresh: { id: menu, unchanged: !!result?.unchanged } });
+      }).catch((e) => {
+        if (wc.isDestroyed() || ((list || refresh) && menu !== undefined && !currentMenu())) return;
         cancel();
         chat = true;
         post({ open: true });
@@ -1483,8 +2253,9 @@ export class RoomHost {
         if (gate.blocked(root) && !error.includes('写后快照') && op !== 'acknowledge')
           error = '回合结果未知，请核对文件。旧进程退出前目录仍受保护。';
         if (['start', 'pcm', 'finish'].includes(op)) {
-          engine = 'text';
-          error = /讯飞|本地|麦克风|点名|有效文字|权限|选区/.test(error)
+          if (!this.windowsModel) engine = 'text';
+          if (dictation() && this.windowsModel?.status().phase !== 'ready') post({ open: true, setup: true });
+          error = /讯飞|本地|本机|麦克风|点名|有效文字|有效语音|权限|选区/.test(error)
             ? error
             : '语音服务不可用，请使用文字';
         }
@@ -1492,6 +2263,7 @@ export class RoomHost {
       });
     });
     wc.on?.('blur', () => {
+      closePopover();
       if (voice || speaker) {
         cancel();
         silence();
@@ -1525,6 +2297,52 @@ export class RoomHost {
     this.modelListeners.add(refreshModel);
     model = resolveModel();
     ready = true;
+    if (address) {
+      this.managed.set(id, { address,
+        retain: () => !!(live() && (busy() || plan || inFlight.size || active() || pendingRefresh || rows.some(r => r.job?.queued) || confirming || switching || changingVersion)),
+        focus: value => {
+          focusEpoch++;
+          if (!value) {
+            closePopover();
+            cancel();
+            silence();
+            dock.suppress?.(true);
+            binding?.blur();
+          } else {
+            binding?.focus();
+            lastToken = undefined;
+            render();
+            resumePreview();
+          }
+        },
+      });
+      this.focus(id);
+    }
+    if (!demo && control) {
+      binding = control.attach({
+        root, roomId: address?.roomId, artifact: artifactKey, version: () => host.descriptor(id).snapshotId,
+        writable: () => live() && !restricted() && !model.error && model.provider !== 'opencode' && guard.roomRoot.valid(),
+        busy: () => runs.has('main') || switching || changingVersion || deleting || confirming || gate.blocked(root),
+        wake, changed: () => { if (live()) render(false); },
+      }, !!detached);
+      if (binding?.unknown()) gate.markUnknown(root);
+      binding?.update();
+      if (binding && !detached && !unavailable) {
+        const previewKey = address?.roomId ?? root;
+        unregisterPreview = () => this.previews.delete(previewKey);
+        this.previews.set(previewKey, {
+          root, address,
+          written,
+          delivery: (key, status) => {
+            if (status === 'target_dirty') dirtyDelivery = key;
+            else if (dirtyDelivery === key) dirtyDelivery = undefined;
+            else return;
+            render(false);
+          },
+        });
+        control.idle(binding.id);
+      }
+    }
     render();
   }
 }

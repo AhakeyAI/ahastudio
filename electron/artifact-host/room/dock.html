@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src data:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; img-src data:; style-src 'self'; object-src 'none'; base-uri 'none'"
     />
     <title>产物讨论</title>
     <link rel="stylesheet" href="dock.css" />
@@ -43,14 +43,14 @@
       </div>
       <div class="toolRow" role="group" aria-label="产物工具栏">
         <div class="tools">
-          <label class="versions">
+          <button id="version" type="button" class="versions" aria-label="切换产物版本号"
+            aria-haspopup="dialog" aria-expanded="false" aria-controls="versionPopover" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24">
               <path d="M12 3 2.5 8 12 13l9.5-5L12 3Zm-9.5 9.2L12 17.3l9.5-5.1M2.5 16.6l9.5 5 9.5-5" />
             </svg>
             <span id="versionLabel">当前版本</span>
             <svg class="chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
-            <select id="version" aria-label="切换产物版本" disabled></select>
-          </label>
+          </button>
           <span class="divider"></span>
           <button id="area" title="拖动圈选产物区域，Esc 取消" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24">
@@ -96,6 +96,28 @@
     <button id="expand" title="展开讨论卡" aria-label="展开讨论卡" hidden>
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 15 7-7 7 7" /></svg>
     </button>
+    <div id="versionPopover" class="room-version-popover" role="dialog" aria-label="版本号" hidden>
+      <div class="room-version-heading">
+        <span>版本号</span>
+        <span id="versionStatus" role="status"></span>
+        <button type="button" id="versionRefresh" title="检查并刷新工作区更新" aria-label="检查并刷新工作区更新">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 6.74 3L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9 9 0 0 1-6.74-3L3 16m5 0H3v5" />
+          </svg>
+        </button>
+      </div>
+      <button type="button" id="versionLive" data-version="working">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>
+        <span></span><small></small>
+      </button>
+      <div class="room-version-history" id="versionHistory"></div>
+      <button type="button" class="room-version-more" id="versionMore">
+        更多 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+      </button>
+      <div class="room-version-freeze" id="versionFreeze" hidden>
+        <button type="button">+ 定格当前画面</button>
+      </div>
+    </div>
     <script src="portraits.js"></script>
     <script src="wave.js"></script>
     <script src="dock.js"></script>

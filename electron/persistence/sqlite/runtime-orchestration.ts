@@ -28,7 +28,7 @@ export const TASK_EXECUTION_MODES = ['standalone', 'swarm'] as const;
 export const TASK_DELIVERY_TARGETS = ['local-main', 'pr-only', 'none'] as const;
 export const TASK_LINK_KINDS = ['session', 'pr', 'document', 'url', 'experiment', 'swarm'] as const;
 export const BOARD_EVENT_KINDS = ['task-transition', 'agent-message', 'agent-outcome', 'swarm-post', 'ask-user', 'doc-published', 'automation-run'] as const;
-export const BOARD_REF_TYPES = ['task', 'doc', 'seq', 'pr'] as const;
+export const BOARD_REF_TYPES = ['task', 'doc', 'seq', 'pr', 'ask'] as const;
 export const ASK_USER_STATUSES = ['pending', 'answered', 'superseded', 'dismissed', 'withdrawn'] as const;
 export const SHARED_DOC_MIMES = ['text/markdown', 'text/plain', 'application/json', 'image/png', 'image/jpeg', 'image/gif',
   'image/webp', 'application/pdf', 'application/zip'] as const;

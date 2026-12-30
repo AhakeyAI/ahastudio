@@ -274,14 +274,14 @@ export function DiffBody({
 }
 
 export function FileBody({
-  frozenText,
+  frozenText, wrap=false, match=-1,
   target,
   token,
   selection,
   onSelectLine,
   onContext,
 }: {
-  frozenText?: string;
+  frozenText?: string;wrap?:boolean;match?:number;
   target: Extract<PanelPreviewTarget, { kind: 'file' }>;
   token: string;
   selection: LineSelection | null;
@@ -359,6 +359,12 @@ export function FileBody({
   if (result.binary) {
     return <p className="wrp-preview-empty">二进制文件（{formatFileSize(result.size)}），不支持预览。</p>;
   }
+  if(wrap)return <div className="wrp-preview-scroll art-wrap">
+    {shown.map((line,i)=><div key={i} data-line={i} data-selected={i>=lo&&i<=hi} className={i===match?'art-found':''}>
+      <button onClick={e=>onSelectLine(i,e.shiftKey)}>{i+1}</button>
+      <code>{tokenLines?.[i]?.length?renderLineTokens(tokenLines[i]):line}</code>
+    </div>)}
+  </div>;
   const onGutter = (event: MouseEvent<HTMLPreElement>) => {
     event.preventDefault();
     // The gutter spans every line (window padding included), so its top is line 0.
@@ -392,10 +398,10 @@ export function FileBody({
           {items.length ? items.map((i) => {
             const lineTokens = tokenLines?.[i];
             return (
-              <Fragment key={i}>
+              <span className={match===i?'art-found':undefined} data-line={i} key={i}>
                 {lineTokens?.length && shown[i] ? renderLineTokens(lineTokens) : shown[i]}
                 {i !== lastShown ? '\n' : null}
-              </Fragment>
+              </span>
             );
           }) : ' '}
         </pre>

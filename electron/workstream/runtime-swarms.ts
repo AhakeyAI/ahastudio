@@ -8,6 +8,7 @@ import type { WorkstreamAgent, WorkstreamAgentStatus, WorkstreamBoardEvent, Work
 const MAX_BOARD_SUMMARY = 8_000;
 interface RuntimeSwarmDeps {
   store: WorkstreamStore;
+  dispatchPaused?: (id: string) => boolean;
   ownerFor: (session: SwarmSession) => string | null;
   taskForSwarm?: (workstreamId: string, swarmId: string) => WorkstreamTask | null;
   now?: () => number;
@@ -175,7 +176,7 @@ export class RuntimeSwarms extends SwarmStore {
   }
   override canDispatch(id: string): boolean {
     const owner = this.ownerOf(id);
-    return Boolean(owner && !this.store.isWorkstreamReadOnly(owner) && this.store.getWorkstream(owner)?.status !== 'archived');
+    return Boolean(owner && !this.deps.dispatchPaused?.(owner) && !this.store.isWorkstreamReadOnly(owner) && this.store.getWorkstream(owner)?.status !== 'archived');
   }
   override runMutation<T>(fn: () => T): T {
     if (this.depth) return fn();
@@ -308,6 +309,7 @@ export class RuntimeSwarms extends SwarmStore {
     const ws = this.store.getWorkstream(owner);
     const repoId = task?.repoId && ws?.repos.some((r) => r.repoId === task.repoId) ? task.repoId : null;
     const mesh: WorkstreamMeshMemberState = {
+      ...(member.inheritedFromId ? { inheritedFromId: member.inheritedFromId } : {}),
       name: member.name, roleKind: member.roleKind, state: member.state, brief: member.brief, channels: [...member.channels],
       lastSeenSeq: member.lastSeenSeq, pendingWakeSeqs: [...member.pendingWakeSeqs], postsThisTurn: member.postsThisTurn,
       ...(member.grantRequests ? { grantRequests: structuredClone(member.grantRequests) } : {}),

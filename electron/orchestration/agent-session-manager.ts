@@ -185,6 +185,7 @@ interface Session {
   roomRoot?: RoomRootBinding;
   roomQuestionTurn?: string;
   roomPolicy?:'workspace-write'|'read-only';
+  roomCoordinator?: 'direct' | 'dispatch';
   brainPending?: 'first' | 'compact';
   preparingBrain?: AbortController;
   /** The last turn's end hook (memory put back, kept out) still running; the next turn reads memory after it. */
@@ -280,6 +281,8 @@ export interface AgentSessionManagerDependencies {
   /** Legacy alias of `onSessionIdle`, called only for Swarm coordinator sessions (see `wakeSwarm`). */
   onSwarmCoordinatorIdle?: (sessionId: string) => void;
   /** A Swarm coordinator or Workstream Orchestrator session became idle and can take a system turn (see `wakeSession`). */
+  onRoomCoordinator?: (info: AgentSessionInfo) => void;
+  allowWorkbench?: (workstreamId: string, interactive: boolean) => Promise<void>;
   onSessionIdle?: (sessionId: string) => void;
   onGitRefresh?: (cwd: string) => void;
   /** Orchestrator rules for a Workstream conversation; without it Workstream binding is unavailable. */
@@ -444,6 +447,39 @@ export class AgentSessionManager {
     return () => this.sessionListeners.delete(listener);
   }
 
+  roomOfficeTurn(id:string,root:string) {
+    const session=this.sessions.get(id);
+    if (!session || session.roomCoordinator!=='direct' || session.roomPolicy!=='workspace-write' ||
+        session.roomDemo || session.roomRoot?.path!==root || !session.roomRoot.valid() ||
+        !['codex','claude','pi'].includes(session.info.provider) || session.info.permission.readOnly ||
+        session.info.status!=='running' || this.activeTurnOrigin(id)?.origin!=='person') return;
+    const turn=session.timeline.activeTurn?.dispatchId;
+    return turn && this.directFolderTurns.has(turn) ? turn : undefined;
+  }
+  roomCoordinator(id: string) { return this.sessions.get(id)?.roomCoordinator; }
+  roomWorkstream(id: string) {
+    const s = this.sessions.get(id);
+    return s?.roomCoordinator ? s.info.workstreamId : null;
+  }
+  async suspendCoordinator(id: string) {
+    const s = this.sessions.get(id);
+    if (!s || s.roomPolicy || s.info.sessionRole !== 'orchestrator') return;
+    if (this.sessionBusy(id) || s.writerSettlement || s.info.queued.length) throw Error('工作台协调者正忙，请等待回合结束。');
+    const driver = s.driver;
+    if (!driver) return;
+    s.generation++;
+    s.info.status = 'starting';
+    this.sessionsChanged();
+    try {
+      await driver.close(true);
+      if (!await waitForProcessExit(driver)) throw Error('工作台协调进程退出尚未确认，请稍后重试。');
+      s.driver = null;
+      s.info.status = 'suspended';
+    } finally {
+      if (s.driver === driver) s.info.status = 'failed';
+      this.sessionsChanged();
+    }
+  }
   isRoomSession(id:string){return !!this.sessions.get(id)?.roomPolicy}
   roomNeedsInput(id: string) {
     return Boolean(this.sessions.get(id)?.roomQuestionTurn);
@@ -517,12 +553,17 @@ export class AgentSessionManager {
     roomDemo?: boolean;
     roomRoot?: RoomRootBinding;
     roomPolicy?:'workspace-write'|'read-only';
+    roomCoordinator?: 'direct' | 'dispatch';
     cwd: string; policy: AgentSessionPolicy; permission?: AgentPermissionState; model?: string | null; effort?: string | null; network?: boolean;
     title?: string; provider?: AgentProvider; workstreamId?: string; sessionRole?: 'orchestrator' | 'member' | 'standalone';
   }): Promise<AgentSessionInfo> {
     const provider = normalizeDriverId(input.provider);
     const capabilities = driverCapabilities(provider);
     const invalidDemo = input.roomDemo && (provider !== 'codex' || input.roomPolicy !== 'read-only');
+    if (input.roomPolicy && input.sessionRole === 'orchestrator' &&
+      (!input.roomCoordinator || input.roomDemo || provider === 'opencode' ||
+       input.roomPolicy !== (input.roomCoordinator === 'dispatch' ? 'read-only' : 'workspace-write') ||
+       input.roomRoot?.path !== input.cwd || !input.roomRoot.valid())) throw Error('当前讨论室不可编排');
     if (invalidDemo || (input.roomPolicy && (
       (input.provider !== undefined && input.provider !== provider) || !capabilities.supportsReadOnly ||
       input.roomPolicy !== input.policy || input.permission || (provider === 'opencode' && input.policy !== 'read-only') ||
@@ -549,6 +590,7 @@ export class AgentSessionManager {
       info.providerSessionId=input.roomThread;
       session.hasTurns=true;
     }
+    session.roomCoordinator = input.roomCoordinator;
     session.roomDemo=input.roomDemo;
     session.roomRoot = input.roomRoot;
     session.roomSnapshot=input.roomSnapshot;
@@ -616,6 +658,14 @@ export class AgentSessionManager {
     if (unsaved) return { status: 'not_accepted', reason: unsaved };
     if (!text && !input.attachments?.length) return { status: 'not_accepted', reason: 'Message is empty' };
     const { info } = session;
+    if (!session.roomPolicy && info.sessionRole === 'orchestrator' && info.workstreamId && this.deps.allowWorkbench) {
+      try {
+        await this.deps.allowWorkbench(info.workstreamId, !input.hostComposed);
+        if (this.disposing || this.sessions.get(id) !== session || session.writerSettlement)
+          return { status: 'not_accepted', reason: '会话已变化，请重新发送。' };
+      }
+      catch (e) { return { status: 'not_accepted', reason: String(e) }; }
+    }
     if (info.handoff) return { status: 'not_accepted', reason: '这个会话正在终端中继续；退出终端后点「回到这里」再发送' };
     if(session.roomPolicy && (input.permission || (input.policy && input.policy !== session.roomPolicy) ||
        (input.network !== undefined && input.network !== info.network))) {
@@ -1096,7 +1146,9 @@ export class AgentSessionManager {
     this.sessionsChanged();
     let refusal = info.workstreamId && this.deps.flushOrchestration
       ? await this.dispatchRefusal(session, info.workstreamId, turnKey) : null;
-    if (!refusal && info.sessionRole !== 'orchestrator' && !info.swarmId && this.deps.beginDirectFolderTurn) {
+    // A room dispatch has a native read-only sandbox. Only its direct phase can write the root.
+    const direct = session.roomCoordinator === 'direct' || (info.sessionRole !== 'orchestrator' && !info.swarmId);
+    if (!refusal && direct && this.deps.beginDirectFolderTurn) {
       try {
         const turn = await this.deps.beginDirectFolderTurn({ sessionId: info.id, cwd: info.cwd, turnKey, expectedSnapshotId:input.expectedSnapshotId, readOnly: info.permission.readOnly });
         if (turn) {
@@ -2143,6 +2195,7 @@ export class AgentSessionManager {
       }
       const workstreamId = this.orchestratorOf(info);
       const swarmId = !workstreamId && info.swarmId && this.deps.swarmInstructions ? info.swarmId : null;
+      if (workstreamId && !session.roomPolicy) await this.deps.allowWorkbench?.(workstreamId, false);
       const lobby = !session.roomPolicy && !workstreamId && !swarmId && this.lobbyFor(info);
       const brainMcp = !session.roomPolicy && !workstreamId && !swarmId && !lobby && info.capabilities.orchestration && this.deps.brainMcp?.(info.id) === true;
       const guidance = workstreamId ? this.deps.subAgentModelGuidance?.(workstreamId) ?? null : null;
@@ -2258,6 +2311,7 @@ export class AgentSessionManager {
 
   private coordinatorModel(info: AgentSessionInfo): { model: string | null; effort: string | null } | null {
     const workstreamId = this.orchestratorOf(info);
+    if (this.isRoomSession(info.id)) return null;
     return workstreamId ? this.deps.coordinatorModel?.(workstreamId, info.provider) ?? null : null;
   }
 
@@ -2602,6 +2656,9 @@ export class AgentSessionManager {
   }
 
   private notifySessions(): void {
+    for (const session of this.sessions.values()) {
+      if (session.roomCoordinator) this.deps.onRoomCoordinator?.(session.info);
+    }
     const sessions = this.list();
     for (const listener of this.sessionListeners) listener(sessions);
   }

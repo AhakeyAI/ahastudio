@@ -112,7 +112,7 @@ function launchClaude(cwd: string, events: AgentSessionEvents, options: {
         roomPolicy: options.roomPolicy,
         policy, executionScope, ...(permission ? { permission } : {}),
         ...(resumeSessionId ? { resumeSessionId } : { sessionId }),
-        ...(mcp ? { mcpConfig: claudeAhaMcpConfig(mcp) } : {}),
+        ...(mcp ? { mcpConfig: claudeAhaMcpConfig(mcp), roomCoordinator: !!options.roomPolicy } : {}),
         ...(disallowedTools?.length ? { disallowedTools } : {}),
         ...(instructions ? { appendSystemPrompt: instructions } : {}),
       }),
@@ -197,7 +197,7 @@ function launchPi(cwd: string, events: AgentSessionEvents, options: {
     executionScope,
     ...(resumeSessionId ? { sessionFile: resumeSessionId } : {}),
     bridgeExtensionPath,
-    hasAhaTools: Boolean(mcp),
+    hasAhaTools: Boolean(mcp), roomCoordinator: !!options.roomPolicy && !!mcp,
     ...(appendSystemPromptFile ? { appendSystemPromptFile } : {}),
   });
   return new PiSessionDriver(
@@ -347,7 +347,7 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
     launch: (sessionId, cwd, events, {
       roomPolicy, policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId, brainMcp, env,
     }) => {
-      const mcp = roomPolicy ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
+      const mcp = roomPolicy && !workstreamId ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
       const disallowedTools = mcp ? claudeDisallowedToolsForSession({ workstreamId, swarmId, role: 'coordinator' }) : undefined;
       return launchClaude(cwd, events, {
         roomPolicy, policy, executionScope: executionScope ?? 'sandboxed-worker', ...(permission ? { permission } : {}),
@@ -364,7 +364,7 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
   const acp = Object.values(ACP_LAUNCH_SPECS).map((spec): AgentDriverEntry => ({
     id: spec.driver, label: spec.label, command: spec.command, capabilities: driverCapabilities(spec.driver),
     launch: (sessionId, cwd, events, { roomPolicy, policy, permission, executionScope, swarmId, swarmLobby, workstreamId, brainMcp, env }) => {
-      const mcp = roomPolicy ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
+      const mcp = roomPolicy && !workstreamId ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
       return launchAcp(spec, cwd, events, {
         roomPolicy,
         ...(mcp ? { mcp, role: 'coordinator' as const } : {}),
@@ -378,7 +378,7 @@ export function nativeDriverEntries(native: NativeDriverOptions = {}): AgentDriv
     launch: (sessionId, cwd, events, {
       roomPolicy, policy, permission, executionScope, resumeSessionId, developerInstructions, swarmId, swarmLobby, workstreamId, brainMcp, env,
     }) => {
-      const mcp = roomPolicy ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
+      const mcp = roomPolicy && !workstreamId ? undefined : coordinatorMcp(sessionId, swarmId, swarmLobby, workstreamId, brainMcp);
       return launchPi(cwd, events, {
         roomPolicy, policy, executionScope: executionScope ?? 'sandboxed-worker',
         ...(permission ? { permission } : {}),

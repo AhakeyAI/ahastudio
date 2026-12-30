@@ -106,7 +106,6 @@ if (!process.argv.includes('app-server'))`)
       const original = readdirSync(cwd).sort();
       const native = dialogs(first);
       await native.nextOpenDialog({ filePaths: [cwd] });
-      await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
       await addFolderViaUi(page);
       await page.locator('.terminal-directory-row.is-selected', { hasText: 'empty-demo' }).waitFor();
       const panel = page.locator('.workspace-right-panel');

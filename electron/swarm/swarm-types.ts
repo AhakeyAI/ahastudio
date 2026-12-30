@@ -107,6 +107,8 @@ export interface SwarmMember {
   grants?: string[];
   workspaceMode: SwarmWorkspaceMode;
   lastSnapshotId?: string | null;
+  /** Immutable identity, not a reusable display name, for a read-only inherited tree. */
+  inheritedFromId?: string;
   /** Where the agent runs: its own worktree or an inherited read-only path. */
   cwd: string;
   worktreePath: string | null;

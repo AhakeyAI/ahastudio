@@ -1485,7 +1485,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     if(this.roomPolicy && req.callback_id==='aha-room-boundary'){
       const hook=asObject(req.input);
       const allowed=!!this.active&&!this.stopping&&roomToolAllowed('claude',this.roomPolicy,this.openCwd,
-        asNonEmptyText(hook.cwd)??undefined,asText(hook.tool_name)??'',asObject(hook.tool_input),this.roomRoot);
+        asNonEmptyText(hook.cwd)??undefined,asText(hook.tool_name)??'',asObject(hook.tool_input),this.roomRoot,this.ahaMcp?.approvedTools);
       return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:allowed?'allow':'deny',
         permissionDecisionReason:allowed?'Room workspace tool':roomToolDenial(this.roomRoot)}};
     }
@@ -1600,7 +1600,7 @@ export class ClaudeSessionDriver implements AgentSessionDriver {
     this.sawEvidence(turn);
 
     if(this.roomPolicy){
-      return roomToolAllowed('claude',this.roomPolicy,this.openCwd,asNonEmptyText(req.cwd)??undefined,toolName,input,this.roomRoot)
+      return roomToolAllowed('claude',this.roomPolicy,this.openCwd,asNonEmptyText(req.cwd)??undefined,toolName,input,this.roomRoot,this.ahaMcp?.approvedTools)
         ? {behavior:'allow',updatedInput:input} : {behavior:'deny',message:roomToolDenial(this.roomRoot)};
     }
     // Plane-approved tools need no driver prompt, including in read-only mode.

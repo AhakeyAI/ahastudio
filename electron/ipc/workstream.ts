@@ -39,6 +39,8 @@ export interface WorkstreamIpcHost {
   /** The resident Orchestrator conversation (AgentSessionManager id) of a Workstream, if one exists. */
   orchestratorSessionId: (workstreamId: string) => string | null;
   /** Returns that conversation, creating and binding it on first use. */
+  rooms?: Pick<import('../artifact-host/room-coordination.js').RoomCoordination, 'allowed' | 'canView' | 'historyFilter' | 'boardScope' | 'timeline' | 'patch' | 'readScope' | 'scopedSnapshot' | 'scopedGit' | 'canTakeOver' | 'inShell'>;
+  roomWritable?: (workstreamId: string) => boolean;
   ensureOrchestratorSession: (workstreamId: string) => Promise<string>;
   /** Closes (and forgets) the Orchestrator conversation of a Workstream that is being deleted. */
   closeOrchestratorSession?: (sessionId: string) => Promise<void>;
@@ -90,9 +92,23 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
         const id = input && typeof input === 'object' && 'workstreamId' in input ? input.workstreamId : undefined;
         if (typeof id === 'string' && host.service.isDeleting(id)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
         const readOnlyChannel = WORKSTREAM_READ_CHANNELS.has(name);
+        if (typeof id === 'string' && !readOnlyChannel && !['set-active', 'ensure-orchestrator'].includes(name) &&
+            host.roomWritable?.(id) === false) throw new WorkstreamError('permission_denied', '当前讨论室只读，请恢复有效工作区。');
+        const verify = ['agent-timeline', 'board-since', 'ask-page', 'read-doc'].includes(name) ? host.rooms?.readScope() : undefined;
         if (readOnlyChannel) await settleForRead();
+        verify?.();
+        if (typeof id === 'string' && host.rooms?.inShell) {
+          const target = input as Record<string, string | undefined>;
+          if (['start-swarm', 'rollover-orchestrator'].includes(name) ||
+              (name === 'ensure-orchestrator' && !host.rooms.canTakeOver(id)) ||
+              (['agentId', 'taskId', 'askId', 'swarmId', 'approvalId'].some(key => target[key]) &&
+               !(name === 'agent-timeline' && target.agentId
+                 ? host.rooms.canView(id, target.agentId) : host.rooms.allowed(id, target))))
+            throw new WorkstreamError('permission_denied', '请返回发起讨论室处理该请求。');
+        }
         try {
           const result = await handler(input) as Record<string, unknown>;
+          verify?.();
           if (!readOnlyChannel) await host.service.store.flushDurable();
           return { ok: true, ...result };
         } catch (error) {
@@ -123,23 +139,35 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   };
 
   // Reads ----------------------------------------------------------------------------------------
-  secure('snapshot', z.object({ workstreamId: workstreamId.optional() }).strict(), async (input) => ({
-    snapshot: await buildWorkstreamSnapshot(service, {
+  secure('snapshot', z.object({ workstreamId: workstreamId.optional() }).strict(), async (input) => {
+    const snapshot = await buildWorkstreamSnapshot(service, {
       workstreamId: input.workstreamId ?? null, swarm: host.swarm ?? null, orchestratorSessionId: host.orchestratorSessionId,
-    }),
-  }));
+    });
+    return { snapshot: host.rooms?.scopedSnapshot(snapshot) ?? snapshot };
+  });
   secure('board-since', z.object({
     workstreamId, since: z.number().int().min(0).optional(), before: z.number().int().positive().optional(),
     limit: z.number().int().min(1).max(500), channel: z.string().max(40).optional(),
   }).strict().refine(input => input.since === undefined || input.before === undefined), async (input) => {
-    const page = await service.store.boardPage(input.workstreamId, { after: input.since, before: input.before, limit: input.limit, channel: input.channel });
-    const headSeq = (service.store.getWorkstream(input.workstreamId)?.nextBoardSeq ?? 1) - 1;
-    return { headSeq, ...page };
+    const scope = host.rooms?.boardScope();
+    const page = await service.store.boardPage(input.workstreamId, {
+      after: input.since, before: input.before, limit: input.limit, channel: input.channel,
+    }, scope);
+    const head = (service.store.getWorkstream(input.workstreamId)?.nextBoardSeq ?? 1) - 1;
+    // A private gap at the tail must not cause the renderer to discard the last public page.
+    const headSeq = scope && !page.more && input.since !== undefined
+      ? Math.min(head, page.events.at(-1)?.seq ?? input.since) : head;
+    // Request references are host-only provenance, not board navigation links.
+    return { headSeq, ...page, events: page.events.map(event => ({
+      ...event, refs: event.refs.filter(ref => ref.type !== 'ask'),
+    })) };
   });
   secure('ask-page', z.object({ workstreamId, limit: z.number().int().min(1).max(200),
     status: z.enum(['pending', 'answered', 'superseded', 'dismissed', 'withdrawn']).optional(),
     after: z.object({ createdAt: z.number().int().nonnegative(), id: z.string().max(128) }).strict().nullable().optional(),
-  }).strict(), ({ workstreamId, ...options }) => service.store.askPage(workstreamId, options));
+  }).strict(), async ({ workstreamId, ...options }) => {
+    return service.store.askPage(workstreamId, options, host.rooms?.boardScope());
+  });
   secure('agent-timeline', z.object({ workstreamId, agentId }).strict(), async (input) => {
     const agent = agentOf(input.workstreamId, input.agentId);
     if (agent.role === 'orchestrator') {
@@ -147,11 +175,15 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
       return { timeline: sessionId ? await host.orchestratorTimeline?.(sessionId) ?? null : null };
     }
     if (agent.swarmMemberId) return { timeline: await host.swarm?.loadedMemberTimeline(agent.swarmMemberId) ?? null };
-    return { timeline: await service.loadedAgentTimeline(agent) };
+    const timeline = await service.loadedAgentTimeline(agent, host.rooms?.historyFilter('workstream:' + agent.id));
+    return { timeline: host.rooms ? host.rooms.timeline(input.workstreamId, input.agentId, timeline) : timeline };
   });
 
   // D7.1 managed Git delivery (person only) -------------------------------------------------------
-  secure('git-delivery-snapshot', z.object({ workstreamId }).strict(), (input) => ({ git: service.gitDeliverySnapshot(input.workstreamId) }));
+  secure('git-delivery-snapshot', z.object({ workstreamId }).strict(), (input) => {
+    const git = service.gitDeliverySnapshot(input.workstreamId);
+    return { git: host.rooms?.scopedGit(input.workstreamId, git) ?? git };
+  });
   secure('git-delivery-update', z.object({
     workstreamId,
     config: gitDeliveryConfigSchema.nullable().optional(),
@@ -235,6 +267,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     handler: async (input: { workstreamId: string; force?: boolean }) => {
       try {
         writable(input.workstreamId);
+        if (host.rooms?.inShell) throw new WorkstreamError('permission_denied', '请在左侧项目菜单确认删除范围。');
         const result = await service.deleteWorkstream(input.workstreamId, {
           force: input.force === true,
           beforeRemove: async () => {
@@ -457,7 +490,10 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('workstream:agent-timeline-patch', patch), WORKSTREAM_TIMELINE_PATCH_MS);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => {
+    const scoped = host.rooms ? host.rooms.patch(patch) : patch;
+    if (scoped) send('workstream:agent-timeline-patch', scoped);
+  }, WORKSTREAM_TIMELINE_PATCH_MS);
   const offTimeline = host.onAgentTimeline?.((change) => {
     if (ctx.liveWindow()) patches.push(change);
   }) ?? (() => {});
@@ -466,6 +502,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
   // so the renderer can patch a Workstream it is not showing without asking for a full snapshot.
   const pending = new Map<string, { reason: string; reasons: Set<string>; entityId?: string; timer: ReturnType<typeof setTimeout> }>();
   const listEntry = (id: string) => {
+    if (host.rooms?.inShell) return {};
     const workstream = service.store.getWorkstream(id);
     if (!workstream) return {};
     try {
@@ -489,7 +526,7 @@ export function registerWorkstreamIpc(ctx: IpcContext, host: WorkstreamIpcHost):
         pending.delete(id);
         send('workstream:changed', {
           workstreamId: id, reason: latest?.reason ?? reason, reasons: [...(latest?.reasons ?? [reason])],
-          ...(latest?.entityId ? { entityId: latest.entityId } : {}), ...listEntry(id),
+          ...(latest?.entityId && !host.rooms?.inShell ? { entityId: latest.entityId } : {}), ...listEntry(id),
         });
       }, WORKSTREAM_CHANGE_THROTTLE_MS),
     });

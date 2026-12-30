@@ -27,6 +27,7 @@ export const gitDeliveryConfigSchema = z.object({
 }).strict();
 
 export interface SwarmIpcHost {
+  roomAllowed?: (swarmId: string) => boolean;
   service: SwarmService;
   /** `/swarm` or `/teamwork` in a main conversation: creates the Swarm and binds the session as coordinator. */
   start: (input: { sessionId: string; mode: 'swarm' | 'teamwork'; objective: string }) => Promise<{ swarmId: string }>;
@@ -64,6 +65,8 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
         } else {
           await settleForRead();
         }
+        if (typeof target?.swarmId === 'string' && host.roomAllowed?.(target.swarmId) === false)
+          throw Error('请返回发起讨论室处理该请求。');
         try {
           const result = await handler(input) as Record<string, unknown>;
           if (isWrite) await host.service.store.flushDurable();
@@ -76,7 +79,7 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     });
   const { service } = host;
 
-  secure('list', z.object({}).strict(), () => ({ swarms: listSwarmSummaries(service) }));
+  secure('list', z.object({}).strict(), () => ({ swarms: listSwarmSummaries(service).filter(s => host.roomAllowed?.(s.id) !== false) }));
   secure('snapshot', z.object({ swarmId, since: z.number().int().min(0).optional() }).strict(), (input) => ({
     snapshot: buildSwarmSnapshot(service, input.swarmId, input.since ?? 0, swarmMemberTimelineHandle),
   }));
@@ -143,7 +146,13 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
     const win = ctx.liveWindow();
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
   };
-  const patches = new WorkerTimelinePatchCoalescer((patch) => send('swarm:member-timeline-patch', patch), 40);
+  const patches = new WorkerTimelinePatchCoalescer((patch) => {
+    if (host.roomAllowed) {
+      const member = service.store.getMember(patch.workerHandle.replace(/^swarm:/, ''));
+      if (!member || !host.roomAllowed(member.swarmId)) return;
+    }
+    send('swarm:member-timeline-patch', patch);
+  }, 40);
   const offTimeline = host.onMemberTimeline((change) => {
     if (ctx.liveWindow()) patches.push(change);
   });
@@ -160,6 +169,7 @@ export function registerSwarmIpc(ctx: IpcContext, host: SwarmIpcHost): { dispose
       timer: setTimeout(() => {
         const latest = pending.get(id);
         pending.delete(id);
+        if (host.roomAllowed?.(id) === false) return;
         send('swarm:changed', { swarmId: id, reason: latest?.reason ?? reason });
       }, CHANGE_THROTTLE_MS),
     });

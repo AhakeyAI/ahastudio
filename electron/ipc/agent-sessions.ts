@@ -151,6 +151,7 @@ export function registerAgentSessionsIpc(
     attachmentClaims?: AttachmentClaimPort;
     /** Durable history of every timeline, for older pages and full output; without it only conversations page. */
     history?: TimelineHistoryReader;
+    historyFilter?: (handle: string) => (turnKey: string) => boolean;
     /** Native drivers the person can start sessions with. */
     drivers?: Pick<DriverRegistry, 'list'>;
     /** Opens the terminal pane that continues a handed-off conversation, and tells whether it still runs. */
@@ -459,12 +460,20 @@ export function registerAgentSessionsIpc(
     return {};
   });
   secure('timeline', targetSchema, async (input) => ({ timeline: await manager.timeline(input.id) }));
-  secure('timeline-page', pageSchema, async ({ id: handle, ...input }) => ({
-    page: options.history ? await options.history.page(handle, input) : await manager.timelinePage(handle, input),
-  }));
-  secure('timeline-text', textSchema, async ({ id: handle, ...input }) => ({
-    text: options.history ? await options.history.text(handle, input) : await manager.timelineText(handle, input),
-  }));
+  secure('timeline-page', pageSchema, async ({ id: handle, ...input }) => {
+    const filter = options.historyFilter?.(handle);
+    if (filter && options.history) return { page: await options.history.visiblePage(handle, input, filter) };
+    const page = options.history ? await options.history.page(handle, input) : await manager.timelinePage(handle, input);
+    if (!page || !filter) return { page };
+    return { page: { ...page, turns: page.turns.filter(turn => filter(turn.key)) } };
+  });
+  secure('timeline-text', textSchema, async ({ id: handle, ...input }) => {
+    const filter = options.historyFilter?.(handle);
+    if (filter && !filter(input.turnKey)) throw Error('请返回发起讨论室处理该请求。');
+    const text = options.history ? await options.history.text(handle, input) : await manager.timelineText(handle, input);
+    if (filter && !filter(input.turnKey)) throw Error('请返回发起讨论室处理该请求。');
+    return { text };
+  });
 
   const send = (channel: string, payload: unknown) => {
     const win = ctx.liveWindow();

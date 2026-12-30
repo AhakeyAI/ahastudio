@@ -8,14 +8,15 @@ const extensions: Record<string, ArtifactSurfaceKind> = {
   pdf: 'office-pdf',
   docx: 'office-word',
   pptx: 'office-ppt',
-  xlsx: 'office-excel',
+  xlsx: 'office-excel', csv: 'office-excel',
 };
 export function documentKind(entry: string): ArtifactSurfaceKind | undefined {
   const ext = entry.split('.').at(-1)?.toLowerCase() ?? '';
+  if (/^(mp4|webm|mov|mp3|wav|m4a|ogg|flac)$/.test(ext)) return 'media';
   if (Object.hasOwn(extensions, ext)) return extensions[ext];
   if (/^(png|jpe?g|gif|webp|svg|bmp)$/.test(ext)) return 'image';
   if (
-    /^(txt|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(
+    /^(txt|log|ini|env|[cm]?[jt]sx?|json|css|less|scss|py|rs|go|java|sh|sql|xml|yaml|yml|toml|diff|patch|cpp|h|c|swift|vue|rb|php)$/.test(
       ext,
     )
   )
@@ -27,7 +28,7 @@ export function documentDescriptor(
   entry: string,
 ): ArtifactDescriptor {
   if (
-    documentKind(entry) !== kind ||
+    (documentKind(entry) ?? 'unknown') !== kind ||
     /[\\\x00-\x1f]/.test(entry) ||
     entry.split('/').some((p) => !p || p === '.' || p === '..')
   )
@@ -42,12 +43,12 @@ export function documentDescriptor(
     title: entry.split('/').at(-1)!,
     snapshotId: 'working',
     renderHost: 'renderer-dom',
-    capabilities: { selectable: true, highlightable: true, snapshotSwitchable: true, sceneRestorable: true },
+    capabilities: { selectable: !['unknown','media'].includes(kind), highlightable: !['unknown','media'].includes(kind), snapshotSwitchable: true, sceneRestorable: true },
   };
 }
 export class CodeMediaAdapter implements ArtifactSurfaceAdapter {
   readonly id: string = 'code-media';
-  readonly supportedKinds: readonly ArtifactSurfaceKind[] = ['code-diff', 'markdown', 'image'];
+  readonly supportedKinds: readonly ArtifactSurfaceKind[] = ['code-diff', 'markdown', 'image', 'unknown', 'media'];
   constructor(private binding: ArtifactWorkspaceBinding) {}
   async detect({ workspaceRoot, files }: Parameters<ArtifactSurfaceAdapter['detect']>[0]) {
     return files.flatMap((entry) => {

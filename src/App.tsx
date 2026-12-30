@@ -39,7 +39,10 @@ export function App() {
   const [tools,setTools]=useState(false);
   const onRooms=async()=>{
     const closed=await window.vibeMeet.artifacts.closeRooms();
-    if(closed.ok)setTools(false);
+    if (closed.ok) {
+      if (window.vibeMeet.windowControls?.platform === 'win32') setMicEnabled(false);
+      setTools(false);
+    }
   };
   const { windows, activeWindowId } = useStageWindows();
   const active = windows.find((w) => w.id === activeWindowId) ?? null;
@@ -71,7 +74,10 @@ export function App() {
   }, []);
 
   const speakingRef = useRef(false);
-  const { preferences } = useVoiceInputPreferences();
+  // A hidden terminal pipeline must neither probe Xfyun nor keep its mic
+  // running behind a Windows room's local recording.
+  const terminalVoice = tools || window.vibeMeet.windowControls?.platform !== 'win32';
+  const { preferences } = useVoiceInputPreferences(terminalVoice);
   const voiceLock = useVoiceLock({
     muted: micMuted,
     setMuted: setMicMuted,
@@ -161,7 +167,8 @@ export function App() {
   );
 
   const asr = useAsr({
-    enabled: micEnabled,
+    probeCloud: terminalVoice,
+    enabled: micEnabled && (terminalVoice || voiceLock.enrollment !== null),
     paused: micMuted && voiceLock.enrollment === null,
     lang: 'auto',
     voiceLockEnabled: voiceLock.voiceLockEnabled,

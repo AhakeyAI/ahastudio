@@ -27,6 +27,15 @@ export interface WorkstreamClientDeps {
  * throttled `workstream:changed` pushes (the host already collapses bursts into one event per 120 ms).
  */
 export class WorkstreamClient {
+  private scope?: string;
+  roomScope(roomId?: string, project?: string) {
+    this.scope = roomId;
+    this.wanted = project ?? null;
+    this.spaceSeq.clear();
+    this.listPatches.clear();
+    this.set({ snapshot: null, spaces: {} });
+    if (roomId !== '') void this.refresh();
+  }
   private state: WorkstreamClientState = { loaded: false, available: false, snapshot: null, spaces: {}, error: null };
   private readonly watched = new Map<string, number>();
   /** Global strictly-monotonic sequence generator so unwatching + re-watching never suffers ABA reuse (P2-03). */
@@ -175,6 +184,7 @@ export class WorkstreamClient {
       const fetched = await this.transport().snapshot(workstreamId ? { workstreamId } : {});
       const res = fetched.ok ? { ...fetched, snapshot: this.replayPatches(fetched.snapshot, startedSeq) } : fetched;
       if (res.ok) {
+        if (res.snapshot.roomId !== this.scope) return;
         const activeId = res.snapshot.activeWorkstreamId;
         const existingIds = new Set(res.snapshot.workstreams.map((ws) => ws.id));
         // Drop a stale in-flight snapshot if `setActive` already moved `wanted` to another existing Workstream.
@@ -241,7 +251,7 @@ export class WorkstreamClient {
     const seq = ++this.nextSpaceSeq;
     this.spaceSeq.set(workstreamId, seq);
     const res = await this.transport().snapshot({ workstreamId });
-    if (this.spaceSeq.get(workstreamId) !== seq) return;
+    if (this.spaceSeq.get(workstreamId) !== seq || (res.ok && res.snapshot.roomId !== this.scope)) return;
     if (res.ok && res.snapshot.activeWorkstreamId === workstreamId) {
       const syncActive =
         this.state.snapshot?.activeWorkstreamId === workstreamId &&

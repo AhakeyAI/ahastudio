@@ -7,7 +7,7 @@ import { initProfile } from './support/profile.mjs';
 
 spec(
   '15-room-info',
-  'R2 native tools, Git transition, locked tasks, model routing, footer, overlays and banners',
+  'R2 native tools, Git transition, editable tasks, model routing, footer, overlays and banners',
   async (t, ctx) => {
     if (process.platform === 'win32') return t.skip('POSIX CLI fixture');
     const cwd = join(ctx.root, 'room-fixture');
@@ -24,9 +24,9 @@ spec(
         .replace(
           "if (prompt.includes('P0C_DISPATCH')",
           `log('TURN '+JSON.stringify([params.effort,params.sandboxPolicy?.type,params.sandboxPolicy?.networkAccess]));
- if(prompt.includes('R2_SEED'))await call('CreateTask',{title:'R2 existing task'});
+ if(prompt.includes('宿主已批准以下编排计划'))await call('CreateTask',{title:'R2 existing task'});
  if(prompt.includes('R2_HOLD'))await delay(6000);
- send({method:'item/completed',params:{threadId,turnId:turn.id,item:{id:'answer',type:'agentMessage',text:'R2 fixture reply'}}});
+ send({method:'item/completed',params:{threadId,turnId:turn.id,item:{id:'answer',type:'agentMessage',text:prompt.endsWith('R2_SEED')?JSON.stringify({roomPlan:{summary:'测试',tasks:[{title:'R2 existing task',role:'测试',writes:false,dependsOn:[]}]}}):'R2 fixture reply'}}});
  if (prompt.includes('P0C_DISPATCH')`,
         ),
     );
@@ -95,7 +95,6 @@ spec(
         window.dispatchEvent(new StorageEvent('storage', { key }));
       });
       await native.nextOpenDialog({ filePaths: [cwd] });
-      await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
       await button('新建项目').click();
       await page.locator('aside #chat #empty').waitFor();
       const id = await activeId();
@@ -138,6 +137,26 @@ spec(
       assert.match(events().split('TURN ').at(-1), /"readOnly",false/);
       await setReadOnlyDrivers([]);
       await expectPolicy('codex', false);
+      const version = page.locator('#versionMenu');
+      const initialVersion = await version.getAttribute('data-version');
+      assert.match(initialVersion, /^[a-f0-9]{64}$/);
+      await version.click();
+      const picker = page.getByRole('dialog', { name: '版本号' });
+      const refresh = picker.getByRole('button', { name: '检查并刷新工作区更新' });
+      await refresh.click();
+      await picker.getByText('已是最新').waitFor();
+      assert.equal(await version.getAttribute('data-version'), initialVersion);
+      writeFileSync(join(cwd, 'next.htm'), '<p>second</p>');
+      writeFileSync(join(cwd, 'sample.md'), '## R4');
+      mkdirSync(join(cwd, 'dist'));
+      writeFileSync(join(cwd, 'dist/index.html'), '<h1>R4 output</h1>');
+      await refresh.click();
+      await waitFor('manual workspace refresh', async () =>
+        (await version.getAttribute('data-version')) !== initialVersion && await version.isEnabled());
+      assert.match(await picker.locator('[data-version=working]').innerText(), /最新/);
+      await page.keyboard.press('Escape');
+      await picker.waitFor({ state: 'hidden' });
+      t.diagnostic('Version popover verified unchanged and added files on the static preview');
       await page.click('#infoToggle');
       await info.locator('.wrp-tree').waitFor();
       assert.deepEqual(await tabs(), ['文件', '快照', '记忆']);
@@ -146,7 +165,7 @@ spec(
       const launchers = page.locator('.room-launcher [role=menuitem]');
       assert.deepEqual(await launchers.locator('em').allTextContents(), Array(3).fill('已打开'));
       assert.ok((await launchers.locator('small').allTextContents()).every((s) => /[一-龥]/.test(s)));
-      assert.equal(await launchers.locator('small').count(), 10);
+      assert.equal(await launchers.locator('small').count(), 11);
       assert.deepEqual(await launchers.locator(':scope > span > span').allTextContents(), [
         '文件',
         '快照',
@@ -156,6 +175,7 @@ spec(
         '公告板',
         '文档',
         '任务',
+        '工作流设置',
         '画面',
         '历史',
       ]);
@@ -163,7 +183,7 @@ spec(
       const toolbar = async () => assert.equal((await page.locator('.room-bar').boundingBox()).height, 50);
       const current = page.getByLabel('当前产物', { exact: true });
       const stage = (entry) => waitFor('stage entry ' + entry, async () =>
-        page.evaluate((entry) => document.querySelector('#tabs select')?.value === entry, entry));
+        page.evaluate((entry) => document.querySelector('.room-primary')?.innerText === entry, entry));
       const filePanel = async () => {
         await page.click('#infoToggle');
         await info.locator('.wrp-tree').waitFor();
@@ -175,8 +195,9 @@ spec(
       await info.getByLabel('显示隐藏文件').click();
       await info.getByLabel('隐藏隐藏文件').waitFor();
       const calls = await page.evaluate(() => window.storageCalls);
-      for (const name of ['getItem', 'setItem']) for (const key of ['aha.files.showHidden', 'aha.room.entry'])
-        assert.ok(calls.some(([method, path]) => method === name && path === key));
+      for (const name of ['getItem', 'setItem'])
+        assert.ok(calls.some(([method, path]) => method === name && path === 'aha.files.showHidden'));
+      assert.ok(!calls.some(([,path]) => path === 'aha.room.entry'));
       const server = createServer((_req, res) => res.end('<title>Local R4</title>'));
       await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
       t.after(() => server.close());
@@ -184,30 +205,25 @@ spec(
       await info.locator('.wrp-files summary').click();
       await info.getByLabel('本地服务地址').fill(url);
       await button('预览本地服务').click();
-      await stage(url);
-      assert.deepEqual(await current.locator('option').allTextContents(), ['index.html', url]);
-      await toolbar();
-      await current.selectOption('index.html');
-      await page.locator('aside #chat').waitFor();
-      await waitFor('switched back to the only initial option', async () =>
-        (await current.count()) === 0 && (await page.locator('#tabs').innerText()).includes('index.html'));
-      writeFileSync(join(cwd, 'next.htm'), '<p>second</p>');
-      writeFileSync(join(cwd, 'sample.md'), '## R4');
-      mkdirSync(join(cwd, 'dist'));
-      writeFileSync(join(cwd, 'dist/index.html'), '<h1>R4 output</h1>');
-      await page.locator('#chatVersion').selectOption('latest');
+      await page.getByText(/主产物已固定/).waitFor();
       await stage('index.html');
-      assert.equal(await current.locator('option[value="next.htm"]').count(), 1);
+      await toolbar();
+      await page.click('#chatToggle');
+      await page.locator('aside #chat').waitFor();
+      await stage('index.html');
+      assert.equal(await current.count(), 0);
       await filePanel();
       await info.locator('.wrp-tree-row[title="sample.md"]').click();
       await info.locator('.wrp-preview-host').waitFor();
       await info.getByLabel('关闭预览').click();
       await info.getByLabel('在产物舞台预览 sample.md').waitFor();
       await info.locator('.wrp-tree-row[title="next.htm"]').click();
-      await stage('next.htm');
-      assert.equal(await current.locator('option[value="next.htm"]').count(), 1);
+      await page.getByText(/主产物已固定/).waitFor();
+      await stage('index.html');
+      assert.equal(await current.count(), 0);
       await toolbar();
-      await current.selectOption('dist/index.html');
+      await button('新建讨论室').click();
+      await page.locator('.discussion-products').getByText('dist/index.html',{exact:true}).click();
       await stage('dist/index.html');
       const notice = page.getByText('当前构建预览（未纳入快照版本冻结）', { exact: true }).first();
       await notice.waitFor();
@@ -219,7 +235,7 @@ spec(
           view.getVisible() && view.webContents.getURL().startsWith('http://127.0.0.1:') && view.getBounds().y >= y - 1),
         rect.y + rect.height));
       await toolbar();
-      await current.selectOption('index.html');
+      await page.locator('.roomItem').first().click();
       await stage('index.html');
       await filePanel();
       await open('画面');
@@ -269,7 +285,7 @@ spec(
         ['-c', 'user.name=Fixture', '-c', 'user.email=r2@example.invalid', 'commit', '-qm', 'fixture'],
         cwd,
       );
-      await page.locator('.roomItem').click();
+      await page.locator('.roomItem').first().click();
       await page.locator('#chat').waitFor();
       await page.click('#infoToggle');
       await info.locator('button[aria-pressed=true]', { hasText: '变更' }).waitFor();
@@ -288,15 +304,21 @@ spec(
           ws = (await api.snapshot()).snapshot.workstreams.find((w) => w.id === workstreamId);
         return api.sendToAgent({ workstreamId, agentId: ws.orchestratorAgentId, text: 'R2_SEED' });
       }, id);
-      assert.ok(seeded.ok, seeded.error);
-      await waitFor('workbench fixture task', () => events().includes('CreateTask 200'));
+      assert.equal(seeded.ok, false);
+      assert.match(seeded.error, /发起讨论室/);
+      await page.click('#chatToggle');
+      await send('R2_SEED');
+      await button('确认并启动').click();
+      await waitFor('room fixture task', () => events().includes('CreateTask 200'));
+      await page.click('#infoToggle');
       await open('任务');
-      await info.getByText('开发工作台任务 · 只读').waitFor();
-      assert.equal(await info.locator('.ws-delivery-bar').count(), 0);
+      await info.locator('.ws-delivery-bar').waitFor();
+      assert.equal(await info.getByText('开发工作台任务 · 只读').count(), 0);
       await info.getByText('R2 existing task', { exact: true }).first().click();
       await info.locator('.ws-task-detail').waitFor();
-      assert.equal(await info.locator('.ws-td-status-picker,.ws-td-bar,.ws-delivery-bar').count(), 0);
-      assert.doesNotMatch(await info.innerText(), /新建任务|转为工单|删除/);
+      await info.locator('.ws-td-status-picker').waitFor();
+      assert.match(await info.innerText(), /删除/);
+      assert.doesNotMatch(await info.innerText(), /转为工单/);
       await shot('task');
       await button('关闭任务').click();
       assert.equal(await info.locator('.wrp-tabs [aria-pressed=true]').innerText(), '公告板');

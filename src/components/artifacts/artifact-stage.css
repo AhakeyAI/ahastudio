@@ -266,3 +266,31 @@
 }
 .art-picker select {flex: 1}
 .art-picker [role='status'] {width: 100%; overflow-wrap: anywhere}
+.art-viewer, .art-pdf { display:flex; min-width:0; min-height:0; flex:1; }
+.art-pdf { flex-direction:column; }
+.art-options { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:4px 0; font-size:12px; }
+.art-options input { width:130px; border:1px solid #ccc; border-radius:5px; padding:5px; }
+.art-viewer > nav { width:136px; flex:none; overflow:auto; }
+.art-viewer > nav button { display:block; width:100%; overflow:hidden; text-align:left; }
+.art-pdf-page { background:white; box-shadow:0 2px 8px #10243a24; margin:10px auto; position:relative; }
+.art-pdf-page canvas { width:100%; display:block; }
+.pdf-scroll { position:relative; background:#e9ebef; }
+.art-pdf .textLayer { position:absolute; inset:0; overflow:clip; text-align:left; line-height:1; user-select:text;
+  --text-scale-factor:calc(var(--total-scale-factor) * var(--min-font-size)); }
+.art-pdf .textLayer :is(span,br) { position:absolute; color:transparent; white-space:pre; cursor:text; transform-origin:0 0;
+  font-size:calc(var(--text-scale-factor) * var(--font-height)); transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(calc(1 / var(--min-font-size))); }
+.art-pdf .textLayer .markedContent { display:contents; }
+.art-pdf .textLayer ::selection {background:#247dea50;}
+.art-pdf [data-mode=area] .textLayer {pointer-events:none;}
+.art-found { background:#ffcc4780; }
+.art-markdown img { max-width:100%; }
+.art-slides { background:#edf0f4; text-align:center; padding:8px; }
+.art-slide-canvas { text-align:left; position:relative; overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; background-size:100% 100%; }
+.art-slide-canvas table { border-collapse:collapse; width:100%; height:100%; }
+.art-slide-canvas td { border:1px solid #aab5c6; padding:1%; }
+.art-viewer > nav button[aria-pressed=true] {border-color:#5287ef;}
+.art-wrap > div { display:flex; gap:10px; align-items:flex-start; }
+.art-wrap code { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.6; }
+.art-wrap button { width:5em; flex:none; padding:0 4px; text-align:right; }
+.art-outline { overflow:auto; max-height:28%; }
+.art-outline button { display:block; }

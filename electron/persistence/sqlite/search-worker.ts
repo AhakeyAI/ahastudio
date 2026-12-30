@@ -211,7 +211,7 @@ async function execute(cmd: SearchCommand) {
     case 'query':
       if (Atomics.load(cmd.cancel, 0)) throw new Error('cancelled');
       if (!ready) throw new Error(warning || '索引正在建立，请稍后重试。');
-      try { return index.query(cmd.text, cmd.cancel); }
+      try { return index.query(cmd.text, cmd.cancel, cmd.scope); }
       catch (e) {
         if (describeError(e).code === 'CORRUPT') { ready = false; reset = true; }
         throw e;

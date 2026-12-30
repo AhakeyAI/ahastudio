@@ -19,7 +19,10 @@
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
+  "afterPack": "./scripts/check-windows-asr.cjs",
   "asarUnpack": [
+    "dist-electron/artifact-host/room/windows-asr.cjs",
+    "node_modules/sherpa-onnx-win-*/**/*",
     "dist-electron/artifact-host/capture/single-window",
     "dist-electron/artifact-host/capture/single-window.exe",
     "dist-electron/artifact-host/room/local-asr",

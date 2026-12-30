@@ -48,6 +48,12 @@ class GitDeliveryClient {
     for (const listener of [...this.listeners]) listener();
   }
 
+  clearRoomViews() {
+    for (const key of this.inflight.keys()) this.appliedSeq.set(key, ++this.readSeq);
+    this.inflight.clear();
+    this.set({ entries: {}, focus: null });
+  }
+
   entry(scope: GitScopeId | null): GitDeliveryEntry | null {
     return scope ? this.state.entries[gitScopeKey(scope)] ?? null : null;
   }

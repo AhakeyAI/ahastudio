@@ -1,3 +1,4 @@
+import type { DirectoryCommand, RoomAddress, RoomProject, RoomSelection } from '../electron/artifacts/room-directory';
 export interface VoicePrint {
   embedding: number[];
   model: string;
@@ -863,6 +864,7 @@ export type ArtifactSurfaceKind =
   | 'office-word'
   | 'office-ppt'
   | 'office-excel'
+  | 'media' | 'unknown'
   | 'native-window' | 'mobile-simulator' | 'terminal-cli';
 
 export type ArtifactRenderHost = 'web-contents-view' | 'renderer-dom' | 'renderer-xterm';
@@ -906,8 +908,11 @@ export type ArtifactSelectionGeometry =
       }>;
     }
   | { type: 'code-range'; file: string; startLine: number; endLine: number }
-  | { type: 'doc-page-rect'; file: string; page: number; totalPages: number; normRect: { x: number; y: number; width: number; height: number }; textAnchor?: string }
-  | { type: 'sheet-cells'; file: string; sheet: string; rangeA1: string; rowCount: number; colCount: number }
+  | { type: 'doc-page-rect'; file: string; page: number; totalPages: number; normRect: { x: number; y: number; width: number; height: number }; wordSource?:string; wordFragment?:number; blockIndex?:number; tablePath?:{table:number;row:number;cell:number};
+      emu?:{x:number;y:number;cx:number;cy:number};
+      objects?:Array<{shapeId:string;type:string;x:number;y:number;cx:number;cy:number}>;
+      textAnchor?: string }
+  | { type: 'sheet-cells'; file: string; sheet: string; rangeA1: string; rowCount: number; colCount: number; formulas?:Record<string,string> }
   | { type: 'image-rect'; file: string; normRect: { x: number; y: number; width: number; height: number }; naturalWidth: number; naturalHeight: number }
   | { type: 'terminal-range'; ptyId: string; startRow: number; endRow: number; cols: number };
 
@@ -960,6 +965,9 @@ export interface ArtifactEvidencePacket {
 export type ArtifactMeta = Pick<ArtifactDescriptor, 'artifactId'|'entry'|'snapshotId'|'kind'|'buildPreview'>;
 export type ArtifactRect = {x:number;y:number;width:number;height:number};
 export interface ProbeState {
+  locateSlide?: boolean;
+  mountId?: number;
+  converted?:boolean;
   scene?:ArtifactScene;
   versionResult?:ArtifactResult;
   reselect?:boolean;roomOpen?:boolean;
@@ -978,20 +986,27 @@ type ArtReply<T = {}> = Promise<({ok:true} & T) | {ok:false;error:string;engineI
 export type ArtifactFrame={lines:string[];ansi:string;cols:number;rows:number;alive:boolean;revision:string};
 export type ArtifactScene={left:number;top:number;sheet?:string;page?:number;zoom?:number};
 export type DocumentRequest={instanceId:string;snapshotId:string};
-export type ArtifactSheet={name:string;cells:Record<string,string>;rows:number;cols:number};
-export type ArtifactDocument={paragraphs:string[];tableRows:Record<number,string[]>}|{slides:string[]}|{text:string}|{pdf:Uint8Array;pages:number}|{sheets:ArtifactSheet[]}|{dataUrl:string;width:number;height:number};
+export type ArtifactBook=Awaited<ReturnType<typeof import('../electron/artifacts/office/xlsx-parser').parseXlsx>>;
+export type ArtifactSheet=ArtifactBook['sheets'][number];
+export type ArtifactSlides=Awaited<ReturnType<typeof import('../electron/artifacts/office/pptx-parser').parsePptx>>;
+export type ArtifactWord=Awaited<ReturnType<typeof import('../electron/artifacts/office/docx-parser').parseDocx>>;
+export type ArtifactDocument={unknown:true}|{media:Uint8Array;video:boolean;mime:string}|ArtifactWord|ArtifactSlides|{text:string}|{pdf:Uint8Array;pages:number}|ArtifactBook|{dataUrl:string;width:number;height:number};
 export interface VibeMeetApi {
   artifacts: {
     diagnostics(input:{platform:'desktop'|'ios'|'android'}):ArtReply<{status:string;osSupported:boolean;hints:string[];streamEngine:string;settingsTargets:string[]}>;
     systemSettings(input:{target:'screen-recording'}):ArtReply<{}>;
     sources(input:{cwd:string;platform:'desktop'|'ios'|'android'}):ArtReply<{sources:{entry:string;name:string}[]}>;
+    roomDirectory(input: DirectoryCommand): ArtReply<{projects: RoomProject[]}>;
+    parkRoom(input: {instanceId: string}): ArtReply<{keep: boolean}>;
+    enterRoom(input: {instanceId: string; preferredCli: string|null; selection: RoomSelection}): ArtReply<{projects: RoomProject[]; address: RoomAddress}>;
+    leaveRooms():ArtReply;
     closeRooms():ArtReply<{}>;
     roomDemo(input:{}):ArtReply<ArtifactResult>;
     roomBinding(input:{workstreamId:string;initialize:boolean}):ArtReply<{valid:boolean;detached?:ArtifactResult}>;
-    roomArchive(input:{workstreamId:string;snapshotId?:string;path?:string}):ArtReply<{versions:{id:string;label:string}[];rows:{name:string;text:string}[];files:string[];content?:string;truncated?:boolean}>;
+    roomArchive(input:{workstreamId:string;roomId:string;snapshotId?:string;path?:string}):ArtReply<{versions:{id:string;label:string}[];rows:{name:string;text:string}[];files:string[];content?:string;truncated?:boolean}>;
     roomRelocate(input:{workstreamId:string}):ArtReply<{workstream?:Workstream}>;
     roomCrop(input:{instanceId:string;preferredCli:string|null;token:string;role?:'设计'|'开发'}):ArtReply<{}>;
-    roomAction(input:{instanceId:string;op:string;value?:unknown}|{op:'preferredCli';value:string|null}):ArtReply<{}>;
+    roomAction(input:{instanceId:string;op:string;value?:unknown}|{op:'preferredCli';value:string|null}):ArtReply<{unchanged?:boolean}>;
     roomSide(input:{instanceId:string;side:string;selecting:boolean}):ArtReply<{}>;
     onRoom(cb:(event:{instanceId:string;state:import('./components/artifacts/room-model').RoomEvent})=>void):()=>void;
     centered(input:{cwd:string}):ArtReply<ArtifactResult>;
@@ -999,9 +1014,11 @@ export interface VibeMeetApi {
     terminalFrame(input:DocumentRequest):ArtReply<{frame:ArtifactFrame}>;
     listVersions(input:{cwd:string;instanceId?:string}):ArtReply<{snapshots:SnapshotSummary[]}>;
     captureCheckpoint(input:{cwd:string;instanceId:string;label?:string;scene?:ArtifactScene}):ArtReply<{snapshotId:string}>;
+    localImage(input:DocumentRequest & {src:string}):ArtReply<{dataUrl:string}>;
+    systemFile(input:{cwd:string;entry:string;reveal:boolean}):ArtReply<{revealed:boolean}>;
     readDocument(input:DocumentRequest):ArtReply<{document:ArtifactDocument}>;
     convertHighFidelity(input:DocumentRequest):ArtReply<{engine:string;pdf?:Uint8Array;fallbackReason?:string}>;
-    buildSelectionPacket(input:DocumentRequest & {selection:unknown}):ArtReply<{packet:ArtifactEvidencePacket}>;
+    buildSelectionPacket(input:DocumentRequest & {selection:unknown;drag?:string}):ArtReply<{packet:ArtifactEvidencePacket}>;
     detect(input:{cwd:string;snapshotId?:string;localUrls?:string[];folderChoice?:true}):ArtReply<{artifacts:ArtifactDescriptor[]}>;
     open(input:ArtifactOpen):ArtReply<ArtifactResult>;
     dispose(input:{instanceId:string}):ArtReply;
@@ -1011,7 +1028,7 @@ export interface VibeMeetApi {
     setBounds(input:{instanceId:string;rect:ArtifactRect;visible:boolean}):ArtReply;
     setStageRect(input:{rect:ArtifactRect}):ArtReply;
     setOverlayHidden(input:{hidden:boolean}):ArtReply;
-    command(input:{instanceId:string;op:'mode'|'cancel'|'validate'|'highlight'|'recall'|'clear';token?:string;value?:unknown;scene?:Record<string,unknown>}):ArtReply<{result:boolean}>;
+    command(input:(DocumentRequest & {op:'office-drag';token:string;value:'start'|'cancel'})|{instanceId:string;op:'mode'|'cancel'|'validate'|'highlight'|'recall'|'clear';token?:string;value?:unknown;scene?:Record<string,unknown>}):ArtReply<{result:boolean}>;
     onState(cb:(state:ProbeState)=>void):()=>void;
   };
   /** Auto memory: MEMORY.md / USER_MEMORY.md, History and Tidy-up. */
@@ -1040,6 +1057,9 @@ export interface VibeMeetApi {
   onVoiceLockEnrollState?: (cb: (state: VoiceLockEnrollState) => void) => () => void;
 
   voiceInput: {
+    windowsSpeech: (op: import('../electron/asr/windows-model').VoiceOperation, id?: string) => Promise<
+      { ok: true; status: import('../electron/asr/windows-model').VoiceStatus } | { ok: false; error: string }
+    >;
     get: () => Promise<VoiceInputPreferences>;
     set: (patch: VoiceInputPatch) => Promise<{ ok: boolean; error?: string }>;
     onChanged: (cb: () => void) => () => void;
@@ -2235,6 +2255,7 @@ export interface UnreadableWorkstreamTask {
 
 /** Host view of an agent: the one-time `ackToken` never reaches the renderer. */
 export interface WorkstreamAgentView {
+  historyOnly?: boolean;
   id: string;
   workstreamId: string;
   role: WorkstreamAgentRole;
@@ -2370,6 +2391,7 @@ export interface WorkstreamSummaryCounts {
 }
 
 export interface WorkstreamSnapshot {
+  roomId?: string;
   workstreams: Workstream[];
   activeWorkstreamId: string | null;
   defaultWorkstreamId: string | null;

@@ -13,14 +13,19 @@ import { createHash } from 'node:crypto';
 import { convertDocument } from '../artifacts/office/high-fidelity-converter.js';
 
 type Lease = {
+  mountId: number;
   descriptor: ArtifactDescriptor;
   workspace: ArtifactEvidencePacket['workspace'];
   controller: AbortController;
   converted?: Buffer;
   sequence: number;
+  draft?: string;
+  reading?: number;
+  confirmed?: { token: string; gesture: number };
   mode: 'area' | 'operate';
 };
 export class DocumentHost {
+  private nextMount = 0;
   readonly rows = new Map<string, Lease>();
   constructor(
     private win: BrowserWindow,
@@ -31,7 +36,9 @@ export class DocumentHost {
   ) {}
   mount(id: string, descriptor: ArtifactDescriptor, workspace: Lease['workspace']) {
     this.dispose(id);
+    const mountId = ++this.nextMount;
     this.rows.set(id, {
+      mountId,
       descriptor,
       workspace,
       controller: new AbortController(),
@@ -44,6 +51,7 @@ export class DocumentHost {
       url: '',
       sceneRestored: false,
       state: {
+        mountId,
         ready: true,
         mode: 'operate',
         packet: null,
@@ -93,6 +101,20 @@ export class DocumentHost {
     this.publish(id, row, packet);
     return { packet };
   }
+  async localImage(id: string, version: string, src: string) {
+    const row = this.lease(id, version);
+    const {descriptor:d} = row;
+    const { posix } = await import('node:path');
+    const value = decodeURIComponent(src);
+    if (d.kind !== 'markdown' || /[\\:\x00-\x1f?#]|^\//.test(value) || !/\.(png|gif|jpe?g|webp|bmp|svg)$/i.test(value))
+      throw Error('只允许快照内的相对图片');
+    const entry = posix.join(posix.dirname(d.entry), value);
+    if (entry.startsWith('../')) throw Error('图片路径越界');
+    const source = await this.binding.snapshots.readSnapshotBuffer(d.workspaceRoot,version,entry,8*1024*1024);
+    const doc = await documentJob({descriptor:{...d,entry,kind:'image'},source},row.controller.signal);
+    if (!('dataUrl' in doc)) throw Error('图片不可用');
+    return { dataUrl:doc.dataUrl };
+  }
   async read(id: string, version: string) {
     const row = this.lease(id, version);
     if (row.descriptor.kind === 'terminal-cli') throw Error('产物类型不匹配');
@@ -103,18 +125,49 @@ export class DocumentHost {
     row.controller.signal.throwIfAborted();
     return { document };
   }
+  private advance(row: Lease) {
+    row.draft = undefined;
+    row.reading = undefined;
+    return ++row.sequence;
+  }
+  officeDrag(id: string, version: string, action: 'start' | 'cancel', drag: string) {
+    const row = this.lease(id, version);
+    if (!row.descriptor.kind.startsWith('office-')) return false;
+    if (action === 'cancel' && row.draft !== drag) return false;
+    this.advance(row);
+    if (action === 'start') row.draft = drag;
+    return true;
+  }
+  // The confirmed packet survives Escape. A receipt issued before the drag
+  // still expires, even if the same packet becomes eligible again.
+  officeGuard(id: string, token?: string) {
+    const row = this.rows.get(id);
+    if (
+      !row?.descriptor.kind.startsWith('office-') || row.mode !== 'operate' ||
+      row.draft || row.reading !== undefined || row.confirmed?.token !== token
+    ) return;
+    const { sequence, confirmed } = row;
+    return {
+      gesture: confirmed?.gesture,
+      valid: () => this.rows.get(id) === row && row.sequence === sequence && row.confirmed === confirmed,
+    };
+  }
   async convert(id: string, version: string) {
     const row = this.lease(id, version);
     const kind = row.descriptor.kind;
     if (kind !== 'office-word' && kind !== 'office-ppt') throw Error('不支持转换');
+    // Invalidate a pending block pick as soon as the preview switch starts.
+    const seq = this.advance(row);
     const bytes = await this.bytes(row);
     try {
       await documentJob(
         { descriptor: row.descriptor, source: bytes, checkConversion: true },
         row.controller.signal,
       );
-    } catch {
-      return { engine: 'none', fallbackReason: '无法安全转换此文档，已保留轻量预览' };
+    } catch (e) {
+      const fallbackReason = '无法安全转换，已保留默认排版。' + (e instanceof Error ? e.message : '预检失败');
+      console.warn('[office]',fallbackReason);
+      return { engine: 'none', fallbackReason };
     }
     const result = await convertDocument(
       bytes,
@@ -123,24 +176,54 @@ export class DocumentHost {
       row.controller.signal,
     );
     row.controller.signal.throwIfAborted();
-    if (!('bytes' in result)) return result;
+    if (!result.bytes) return result;
+    if (seq !== row.sequence) return { engine: 'none' as const };
     row.converted = result.bytes;
+    this.publish(id, row, null);
     return { engine: result.engine, pdf: Uint8Array.from(result.bytes) };
   }
-  publish(id: string, row: Lease, packet: ArtifactEvidencePacket | null, note = '') {
+  publish(id: string, row: Lease, packet: ArtifactEvidencePacket | null, note = '', intent?: 'highlight') {
+    if (this.rows.get(id) !== row || row.controller.signal.aborted) return;
+    if (!packet) row.confirmed = undefined;
     this.evidence.publish(id, packet);
     this.win.webContents.send('artifact-probe:state', {
       instanceId: id,
+      mountId: row.mountId,
       ready: true,
       packet,
       note,
       mode: row.mode,
+      converted: !!row.converted,
+      ...(intent === 'highlight' && row.descriptor.kind === 'office-ppt' && !row.converted && { locateSlide: true }),
     });
   }
-  async select(id: string, version: string, selection: unknown) {
+  async select(id: string, version: string, selection: unknown, drag?: string) {
     const row = this.lease(id, version);
-    const seq = ++row.sequence;
-    this.publish(id, row, null);
+    if (drag !== row.draft) throw Error('选区已变更');
+    // Drag selections already reserved their sequence at pointerdown.
+    const seq = drag ? row.sequence : this.advance(row);
+    row.draft = undefined;
+    const office = row.descriptor.kind.startsWith('office-');
+    if (office) row.reading = seq;
+    else this.publish(id, row, null);
+    try {
+      const packet = await this.buildPacket(row, selection);
+      row.controller.signal.throwIfAborted();
+      if (row.sequence !== seq) throw Error('选区已变更');
+      if (office) {
+        // A page rectangle and a lightweight block can share the same page number.
+        if (!!packet.sceneState?.converted !== !!row.converted) throw Error('预览模式已变更，请重新选择');
+        row.reading = undefined;
+        row.confirmed = { token: packet.token, gesture: seq };
+        row.mode = 'operate';
+      }
+      this.publish(id, row, packet);
+      return { packet };
+    } finally {
+      if (row.reading === seq) row.reading = undefined;
+    }
+  }
+  private async buildPacket(row: Lease, selection: unknown) {
     const source = await this.bytes(row);
     const packet = await documentJob(
       { descriptor: row.descriptor, source, workspace: row.workspace, selection, converted: row.converted },
@@ -170,17 +253,24 @@ export class DocumentHost {
         };
       }
     }
-    row.controller.signal.throwIfAborted();
-    if (!packet.excerpts.length) packet.label += ' · 仅发送定位信息';
-    if (row.sequence !== seq) throw Error('选区已变更');
-    this.publish(id, row, packet);
-    return { packet };
+    const pixels = (selection as {pixels?:string}).pixels;
+    if (!packet.screenshot && pixels && /^data:image\/png;base64,/.test(pixels)) {
+      const png = Buffer.from(pixels.slice(22),'base64');
+      if (png.length < 33 || png.readUInt32BE(16)>800 || png.readUInt32BE(20)>600) throw Error('选区裁片尺寸异常');
+      const image = nativeImage.createFromBuffer(png);
+      if (image.isEmpty()) throw Error('选区裁片不可用，请重新框选');
+      const bytes = image.toPNG();
+      packet.screenshot = {mime:'image/png', dataUrl:'data:image/png;base64,'+bytes.toString('base64'),
+        sha256:createHash('sha256').update(bytes).digest('hex'),...image.getSize()};
+    }
+    if (!packet.excerpts.length && !packet.screenshot) packet.label += ' · 仅发送定位信息';
+    return packet;
   }
   async command(id: string, op: string, token?: string, value?: unknown) {
     const row = this.rows.get(id)!;
     if (op === 'validate' || op === 'highlight') {
       const packet = this.evidence.getActivePacket(id);
-      if (!packet || packet.token !== token) return false;
+      if (!packet || packet.token !== token || row.draft || row.reading !== undefined) return false;
       if (packet.selection.type === 'terminal-range') {
         try {
           const frame = await this.terminals.frame(row.descriptor);
@@ -203,15 +293,21 @@ export class DocumentHost {
           row,
           packet,
           badge?.agent && badge.badgeName ? '↖ ' + badge.badgeName : '已定位选区',
+          op,
         );
       }
       return true;
     }
     if (op === 'recall') return false;
-    row.sequence++;
+    if (op === 'clear' && value === 'light') {
+      if (!row.converted) return false;
+      row.converted = undefined;
+    }
+    this.advance(row);
     if (op === 'cancel') row.mode = 'operate';
     if (op === 'mode') row.mode = value === 'area' ? 'area' : 'operate';
-    this.publish(id, row, null);
+    const preserve = row.descriptor.kind.startsWith('office-') && (op === 'mode' || op === 'cancel');
+    this.publish(id, row, preserve ? this.evidence.getActivePacket(id) : null);
     return true;
   }
 }

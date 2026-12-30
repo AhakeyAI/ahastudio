@@ -6,6 +6,7 @@ import { checkIntegrity, configureWriter, connect, immediate } from './kernel.js
 import { protect, regular, type Kind } from './files.js';
 import { describeError, StorageError } from './errors.js';
 import type { Sources } from './search-sources.js';
+import type { SearchScope } from '../board-access.js';
 
 const schema = `CREATE TABLE progress(profile TEXT PRIMARY KEY, runtime INTEGER NOT NULL, app INTEGER NOT NULL) STRICT;
   CREATE TABLE docs(id INTEGER PRIMARY KEY,key TEXT UNIQUE NOT NULL,owner TEXT NOT NULL,digest TEXT NOT NULL) STRICT;
@@ -167,7 +168,7 @@ export class SearchIndex {
     });
   }
 
-  query(input: string, cancel: Int32Array) {
+  query(input: string, cancel: Int32Array, scope?: SearchScope) {
     const start = performance.now();
     const [word, gram] = queryTerms(input);
     const hits: { label: string; snippet: string }[] = [];
@@ -187,7 +188,7 @@ export class SearchIndex {
         const rows = stmt.all(word || gram, before, ...(both ? [gram,before] : []));
         for (const row of rows) {
           if (Atomics.load(cancel, 0)) throw new Error('cancelled');
-          const doc = this.sources.read(String(row.key));
+          const doc = this.sources.read(String(row.key), scope);
           if (!doc || doc.digest !== row.digest) continue;
           const body = doc.body.slice(doc.body.indexOf('\n') + 1);
           const pos = body.toLowerCase().indexOf(input.toLowerCase());

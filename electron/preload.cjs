@@ -53,6 +53,7 @@ const api = {
   },
 
   voiceInput: {
+    windowsSpeech: (op, id) => ipcRenderer.invoke('settings:windows-speech', op, id),
     get: () => ipcRenderer.invoke('settings:get-voice-input'),
     set: (patch) => ipcRenderer.invoke('settings:set-voice-input', patch),
     onChanged: (cb) => {
@@ -280,6 +281,10 @@ const api = {
     diagnostics: opts=>ipcRenderer.invoke('artifacts:native-diagnostics',opts),
     systemSettings: opts=>ipcRenderer.invoke('artifacts:open-system-settings',opts),
     sources: opts => ipcRenderer.invoke('artifacts:sources', opts),
+    roomDirectory: opts=>ipcRenderer.invoke('artifacts:room-directory',opts),
+    parkRoom: opts=>ipcRenderer.invoke('artifacts:park-room',opts),
+    enterRoom: opts=>ipcRenderer.invoke('artifacts:enter-room',opts),
+    leaveRooms: ()=>ipcRenderer.invoke('artifacts:leave-rooms',{}),
     closeRooms: ()=>ipcRenderer.invoke('artifacts:close-rooms',{}),
     roomDemo: opts=>ipcRenderer.invoke('artifacts:room-demo',opts),
     roomBinding: opts=>ipcRenderer.invoke('artifacts:room-binding',opts),
@@ -298,6 +303,8 @@ const api = {
     terminalFrame: opts => ipcRenderer.invoke('artifacts:terminal-frame', opts),
     listVersions: opts => ipcRenderer.invoke('artifacts:list-versions', opts),
     captureCheckpoint: opts => ipcRenderer.invoke('artifacts:capture-checkpoint', opts),
+    localImage: opts => ipcRenderer.invoke('artifacts:local-image', opts),
+    systemFile: opts => ipcRenderer.invoke('artifacts:system-file', opts),
     readDocument: opts => ipcRenderer.invoke('artifacts:read-document', opts),
     convertHighFidelity: opts => ipcRenderer.invoke('artifacts:convert-high-fidelity', opts),
     buildSelectionPacket: opts => ipcRenderer.invoke('artifacts:build-selection-packet', opts),

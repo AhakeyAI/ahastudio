@@ -102,6 +102,7 @@ export function GitWorktreesPanel({
   onChanged,
   actions,
   delivery = null,
+  roomDelivery = false,
   selectedKey = '',
   onPreview,
 }: {
@@ -114,11 +115,13 @@ export function GitWorktreesPanel({
   onChanged: () => void;
   actions: WorktreeHostActions | Pick<WorktreeHostActions, 'openTerminal' | 'selectProject' | 'pickDirectory'>;
   delivery?: WorktreeDeliveryScope | null;
+  roomDelivery?: boolean;
   selectedKey?: string;
   onPreview?: (target: PanelPreviewTarget) => void;
 }) {
-  // Only the workbench owns terminal lifetimes and delivery administration.
+  // Room approvals never grant control over workbench terminal lifetimes.
   const workbench = 'releaseTerminalsIn' in actions;
+  const manageDelivery = workbench || roomDelivery;
   const [worktrees, setWorktrees] = useState<GitWorktreeEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -330,7 +333,7 @@ export function GitWorktreesPanel({
         <GitDeliverySettings key={scopeKey} scope={delivery.scope} onClose={() => setDeliveryOpen(false)} onNotify={onNotify} />
       )}
       {delivery && deliveryEntry?.error && !snapshot && <p className="wrp-inline-error">{deliveryEntry.error}</p>}
-      {workbench && delivery && view.progress && (
+      {manageDelivery && delivery && view.progress && (
         <GitIntegrationBar
           scope={delivery.scope}
           progress={view.progress}
@@ -338,8 +341,8 @@ export function GitWorktreesPanel({
           onTakeoverInFlight={(value) => setTakeoverInFlightFor(scopeKey, value)}
         />
       )}
-      {workbench && delivery && snapshot && <GitApprovalBar key={scopeKey} scope={delivery.scope} snapshot={snapshot} />}
-      {workbench && delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
+      {manageDelivery && delivery && snapshot && <GitApprovalBar key={scopeKey} scope={delivery.scope} snapshot={snapshot} />}
+      {manageDelivery && delivery && pendingSnapshot && <GitPendingBar scope={delivery.scope} snapshot={pendingSnapshot} />}
 
       {configuring && (
         <SetupForm key={cwd} cwd={cwd} onClose={() => setConfiguring(false)} onNotify={onNotify} />

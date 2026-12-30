@@ -24,9 +24,12 @@ export type ArtifactSelectionGeometry =
       page: number;
       totalPages: number;
       normRect: { x: number; y: number; width: number; height: number };
+      wordSource?:string; wordFragment?:number; blockIndex?:number; tablePath?:{table:number;row:number;cell:number};
+      emu?:{x:number;y:number;cx:number;cy:number};
+      objects?:Array<{shapeId:string;type:string;x:number;y:number;cx:number;cy:number}>;
       textAnchor?: string;
     }
-  | { type: 'sheet-cells'; file: string; sheet: string; rangeA1: string; rowCount: number; colCount: number }
+  | { type: 'sheet-cells'; file: string; sheet: string; rangeA1: string; rowCount: number; colCount: number; formulas?:Record<string,string> }
   | {
       type: 'image-rect';
       file: string;

@@ -44,6 +44,9 @@ import {NativeWindowSurfaceAdapter,MobileSimulatorAdapter} from './artifacts/ada
 import {bindArtifactPolicy} from './artifact-host/room-authority.js';
 import {directSnapshotTurn,temporaryCrop} from './artifact-host/room-turn.js';
 import {RoomRelocate} from './artifact-host/room-relocate.js';
+import { RoomCoordination } from './artifact-host/room-coordination.js';
+import { observeGitWrites } from './git/git-lock.js';
+import { WindowsModel } from './asr/windows-model.js';
 import {RoomHost} from './artifact-host/room-host.js';
 import {readXfyunCredentials} from './ipc/asr.js';
 import { ArtifactViewHost } from './artifact-host/artifact-view-host.js';
@@ -973,7 +976,26 @@ async function startApp() {
     cooldown: (cliId) => agentAdmission.cooldown(cliId),
   });
   await agentModels.load();
+  let roomControl: RoomCoordination | undefined;
   const workstreamService = new WorkstreamService({
+    coordinatorAllowed: (id, session, tool, args) => roomControl?.check(id, session, tool, args) ?? true,
+    dispatchPaused: (id, agentId) => {
+      if (roomControl?.paused(id)) return true;
+      const a = workstreamStore.getAgent(id, agentId);
+      return !!a && !a.readOnly && a.workspaceMode === 'shared-folder' && !!roomControl?.writerBlocked(a.cwd);
+    },
+    finalizeTarget: async (caller, args, run) => {
+      if (!roomControl?.owns(caller.workstreamId)) return run();
+      const { root, consume } = await roomControl.confirmFinalize(caller.workstreamId, caller.sessionId, args);
+      return workspaceWriteMutex.snapshotExclusive(root, async () => {
+        const result = await run({ localCheckoutConsent: consume });
+        const delivery = JSON.stringify([caller.workstreamId, result.integrationId, result.targetRef, args.verifiedOid]);
+        if (result.status === 'target_dirty') roomAudio?.delivery(root, delivery, 'target_dirty');
+        if (result.ok && result.status === 'finalized' && result.targetOid === args.verifiedOid)
+          roomAudio?.delivery(root, delivery, 'finalized');
+        return result;
+      });
+    },
     agentModels,
     admission: agentAdmission,
     snapshotManager,
@@ -1006,11 +1028,13 @@ async function startApp() {
     tokens: agentTokens.scope('workstream'),
     // Same real AgentSessionManager session id everywhere: turn origin, busy, wakes and idle.
     getActiveTurnOrigin: (sessionId) => workstreamSessions?.turn(sessionId) ?? null,
-    isOrchestratorBusy: (_workstreamId, sessionId) => workstreamSessions?.busy(sessionId) ?? true,
-    deliverOrchestratorWake: async ({ sessionId, prompt }) => (workstreamSessions
+    isOrchestratorBusy: (id, sessionId) => roomControl?.owns(id) ? roomControl.busy(id) : (roomControl?.busy(id) || (workstreamSessions?.busy(sessionId) ?? true)),
+    deliverOrchestratorWake: async ({ workstreamId, sessionId, prompt, events }) => roomControl?.owns(workstreamId)
+      ? roomControl.wake(workstreamId, prompt, events) : (workstreamSessions
       ? workstreamSessions.wake(sessionId, prompt)
       : { status: 'not_accepted', reason: 'Orchestrator 会话尚未就绪' }),
-    prepareOrchestratorWake: async ({ sessionId, signal }) => (workstreamSessions
+    prepareOrchestratorWake: async ({ workstreamId, sessionId, signal }) => roomControl?.owns(workstreamId)
+      ? (roomControl.busy(workstreamId) ? { ready: false, reason: '等待讨论室空闲' } : { ready: true }) : (workstreamSessions
       ? workstreamSessions.prepare(sessionId, signal)
       : { ready: false, reason: 'Orchestrator 会话尚未就绪' }),
     launchDriver: withBrainApproval(createWorkstreamDriverLauncher({ userDataDir: paths.runtime, mcpServerPath: agentMcpServerPath, nodePath: requireMcpNode }), { propose: true }),
@@ -1082,6 +1106,7 @@ async function startApp() {
   };
   let swarmOwnerSessions: ((sessionId: string) => string | null) | null = null;
   const swarmStore = new RuntimeSwarms({
+      dispatchPaused: id => !!roomControl?.swarmPaused(id),
       store: workstreamStore,
       ownerFor: (session) => {
         const nested = workstreamStore.listWorkstreams().find((ws) => ws.swarmSessionIds.includes(session.id));
@@ -1173,11 +1198,12 @@ async function startApp() {
     if (!mcpServerReady()) throw new Error('协作服务组件缺失，请重新安装 AhaStudio。');
     const node = requireMcpNode();
     if (!workstreamService) throw new Error('Workstream 服务尚未就绪');
+    roomControl?.bind(workstreamId, sessionId);
     const credentials = workstreamService.orchestratorCredentials(workstreamId, sessionId);
     return {
       serverPath: agentMcpServerPath, command: node, args: [agentMcpServerPath],
       env: agentMcpEnv(credentials),
-      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES, MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
+      requiredTool: 'CreateTask', approvedTools: [...WORKSTREAM_TOOL_NAMES.filter(name=>name!=='OfficeEdit' || roomControl?.offersOffice({id:workstreamId,session:sessionId})), MEMORY_READ, ...MEMORY_WRITE_TOOLS], secrets: [credentials.token],
     };
   };
   // One token per main conversation: lobby until a Swarm binds it, then that Swarm's coordinator.
@@ -1249,10 +1275,20 @@ async function startApp() {
   const workstreamOfSession = (sessionId: string): string | null => {
     if (!workstreamService) return null;
     const info = agentSessions.list().find((entry) => entry.id === sessionId);
-    return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : null;
+    return info?.sessionRole === 'orchestrator' ? info.workstreamId ?? null : agentSessions.roomWorkstream(sessionId) ?? null;
   };
   const roomWriters = new Set<string>();
-  const agentSessions = new AgentSessionManager({
+  const agentSessions: InstanceType<typeof AgentSessionManager> = new AgentSessionManager({
+    onRoomCoordinator: info => workstreamSessionSync.onRoomTurn(info),
+    allowWorkbench: async (id, interactive) => {
+      const owned = roomControl?.owns(id);
+      await roomControl?.workbench(id, interactive);
+      if (owned) {
+        const sessionId = orchestratorSessionFor(id);
+        if (sessionId) roomControl?.rebindTeams(id, sessionId);
+        systemWakes.notifySessionIdle(id);
+      }
+    },
     prepareCrop:async ({instanceId,token},cwd)=>{
       const packet=artifactHost?.evidenceService.getActivePacket(instanceId);
       if(!packet||packet.token!==token)throw Error('选区已变化');
@@ -1264,6 +1300,7 @@ async function startApp() {
     brainPrompt,
     beginDirectFolderTurn: async ({ sessionId, cwd, turnKey, readOnly, expectedSnapshotId }) => {
       if (readOnly) return null;
+      if (roomControl?.writerBlocked(cwd)) throw Error('旧写进程尚未退出或上轮结果未知，请先在代理页核查。');
       const inspected = await inspectWorkspaceDirectory(cwd, { checkSelectable:true,userData: userDataRoot });
       if (!inspected.ok) throw new Error(inspected.error);
       return directSnapshotTurn(snapshotManager,workspaceWriteMutex,inspected.cwd,sessionId,turnKey,expectedSnapshotId);
@@ -1281,7 +1318,8 @@ async function startApp() {
     onGitRefresh: cwd => notifyGitRefresh(ipcCtx, cwd),
     onSessionIdle: (sessionId) => {
       const workstreamId = workstreamOfSession(sessionId);
-      if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
+      if (workstreamId && roomControl?.owns(workstreamId)) roomControl.idle(workstreamId);
+      else if (workstreamId && workstreamService) workstreamService.notifySessionIdle(workstreamId);
       else swarmWakes?.sessionIdle(sessionId);
     },
     onPersonTurn: (sessionId, submittedAt) => {
@@ -1298,6 +1336,7 @@ async function startApp() {
         const ws = workstreamService.store.getWorkstream(workstreamId);
         if (!ws) return 'This conversation was the Orchestrator of a Workstream that no longer exists. Talk with the person normally.';
         return buildWorkstreamOrchestratorInstructions(ws, {
+          roomPhase: agentSessions.roomCoordinator(_sessionId),
           availableClis: swarmAvailableClis(), tasks: workstreamService.tasks.listTasks(ws.id), setupNotes: workstreamService.setupNotes(ws.id),
           memoryEnabled: memoryEnabled(), modelGuidance: agentModels.guidance(ws.id),
         });
@@ -1357,7 +1396,7 @@ async function startApp() {
     prepare: (sessionId, signal) => agentSessions.prepareWake(sessionId, signal),
     busy: (sessionId) => agentSessions.sessionBusy(sessionId),
     maintenance: {
-      sessionFor: (workstreamId) => orchestratorSessionFor(workstreamId),
+      sessionFor: (workstreamId) => roomControl?.owns(workstreamId) ? null : orchestratorSessionFor(workstreamId),
       state: (sessionId) => agentSessions.maintenanceState(sessionId),
       compact: (sessionId) => agentSessions.compactSession(sessionId),
       rollover: (sessionId, prompt, options) => agentSessions.rolloverSession(sessionId, prompt, options),
@@ -1371,6 +1410,13 @@ async function startApp() {
   function orchestratorSessionFor(workstreamId: string): string | null {
     return agentSessions.list().find((info) => info.sessionRole === 'orchestrator' && info.workstreamId === workstreamId && info.status !== 'closed')?.id ?? null;
   }
+  roomControl = new RoomCoordination(join(paths.profile, 'artifact-rooms'), workstreamService, swarmService,
+    agentSessions, orchestratorSessionFor, async message => (await dialog.showMessageBox({
+      type: 'question', message, buttons: ['取消', '确认'], cancelId: 0, defaultId: 0,
+    })).response === 1);
+  const {OfficeWriter}=await import('./artifact-host/office-writer.js');
+  roomControl.office=new OfficeWriter(workspaceWriteMutex,snapshotManager);
+  app.once('will-quit', await roomControl.load());
   // Restart: each Orchestrator credential speaks for its real conversation again, and its nested Swarm
   // is rebound only when exactly one is active (old requests never go to whichever came last).
   if (workstreamService) {
@@ -1384,6 +1430,7 @@ async function startApp() {
       if (owner && recorded && recorded.cliId !== info.provider) {
         workstreamStore.updateAgent(owner.id, recorded.id, { cliId: info.provider, model: info.model, effort: info.effort });
       }
+      if (roomControl.owns(info.workstreamId)) continue;
       const restored = workstreamService.restoreOrchestratorSession(info.workstreamId, info.id);
       if (restored.candidates.length > 1) console.warn(`[workstream] ${info.workstreamId}: ${restored.candidates.length} active Swarms; none rebound until StartTaskSwarm picks one`);
     }
@@ -1422,10 +1469,18 @@ async function startApp() {
   };
   let agentSessionsIpcRef: { checkAttachments: (sessionId: string, attachments: readonly import('./orchestration/agent-session-driver.js').AgentTurnAttachment[]) => Promise<void> } | null = null;
   const ensuringOrchestrator = new Map<string, Promise<string>>();
-  const ensureOrchestratorSession = (workstreamId: string): Promise<string> => {
+  const ensureOrchestratorSession = async (workstreamId: string): Promise<string> => {
     readOnlyRefusal(workstreamId);
+    const claimed = roomControl?.owns(workstreamId);
+    await roomControl?.workbench(workstreamId, true);
     const existing = orchestratorSessionFor(workstreamId);
-    if (existing) return Promise.resolve(existing);
+    if (existing) {
+      if (claimed) {
+        roomControl?.rebindTeams(workstreamId, existing);
+        systemWakes.notifySessionIdle(workstreamId);
+      }
+      return existing;
+    }
     const inFlight = ensuringOrchestrator.get(workstreamId);
     if (inFlight) return inFlight;
     const run = (async () => {
@@ -1441,7 +1496,9 @@ async function startApp() {
         ...agentModels.coordinator(ws.id, orchestrator?.cliId ?? 'codex'),
         title: `${ws.title} · Orchestrator`, workstreamId: ws.id, sessionRole: 'orchestrator',
       });
-      workstreamService.restoreOrchestratorSession(ws.id, info.id);
+      if (claimed) roomControl?.rebindTeams(ws.id, info.id);
+      else workstreamService.restoreOrchestratorSession(ws.id, info.id);
+      systemWakes.notifySessionIdle(ws.id);
       return info.id;
     })().finally(() => ensuringOrchestrator.delete(workstreamId));
     ensuringOrchestrator.set(workstreamId, run);
@@ -1491,7 +1548,15 @@ async function startApp() {
   };
   const swarmIpc = registerSwarmIpc(ipcCtx, {
     service: swarmService,
-    assertSwarmWritable: (swarmId) => readOnlyRefusal(workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId)),
+    roomAllowed: swarmId => {
+      const id = swarmStore.ownerOf(swarmId);
+      return !roomControl?.inShell || !!id && roomControl.allowed(id, { swarmId });
+    },
+    assertSwarmWritable: (swarmId) => {
+      const id = workstreamService?.bridge.workstreamForSwarm(swarmId) ?? swarmStore.ownerOf(swarmId);
+      readOnlyRefusal(id);
+      if (id && roomControl && !roomControl.canControl(id)) throw Error('当前讨论室只读。');
+    },
     assertSessionWritable: (sessionId) => assertSessionWritable(sessionId),
     start: async ({ sessionId, mode, objective }) => {
       const swarm = await createBoundSwarm(sessionId, { mode, objective }, { midTurn: false });
@@ -1520,6 +1585,8 @@ async function startApp() {
     service: workstreamService,
     swarm: swarmService,
     orchestratorSessionId: orchestratorSessionFor,
+    rooms: roomControl,
+    roomWritable: id => roomControl?.canControl(id) ?? true,
     ensureOrchestratorSession,
     checkAttachments: (sessionId, attachments) => {
       if (!agentSessionsIpcRef) throw new Error('附件校验尚未就绪');
@@ -1553,7 +1620,7 @@ async function startApp() {
   const workstreamSessionSync = new WorkstreamSessionSync(workstreamService, (id) => agentSessions.activeTurnOrigin(id));
   // Members follow the coordinator conversation's tier: switching it to 自动 frees them too.
   const offSwarmCeiling = agentSessions.onSessionsChanged((sessions) => {
-    workstreamSessionSync.onSessionsChanged(sessions);
+    workstreamSessionSync.onSessionsChanged(sessions.filter(s => !s.workstreamId || !roomControl?.owns(s.workstreamId)));
     for (const info of sessions) {
       // Orchestrator conversations: running state and the sub-agent ceiling (incl. nested Swarms) sync via WorkstreamSessionSync.
       if (info.sessionRole === 'orchestrator' && info.workstreamId) continue;
@@ -1595,6 +1662,7 @@ async function startApp() {
     attachmentsDir: () => attachmentsRoot,
     attachmentClaims: sessionHistory,
     history: subAgentTimelines,
+    historyFilter: handle => roomControl!.historyFilter(handle),
     assertWritable: assertSessionWritable,
     modelSettings: {
       harnesses: () => AGENT_DRIVER_IDS.map((id) => {
@@ -1808,7 +1876,7 @@ async function startApp() {
     observeSearchSecrets(values => { void search.secrets(values).catch(() => {}); });
     const unregister = registerProfileSearchIpc({
       isPersonSender: id => !!mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id,
-      search, clearModels: db.clearModels,
+      search, clearModels: db.clearModels, scope: () => roomControl!.searchScope(),
     });
     disposeSearch = () => { observeSearchSecrets(undefined); unregister(); };
   } catch { console.warn('[search] 搜索不可用，业务存储仍可正常使用。'); }
@@ -1951,13 +2019,22 @@ async function startApp() {
     async()=> (await dialog.showOpenDialog({title:'重定位文件夹',properties:['openDirectory']})).filePaths[0],
     async(message,detail)=>(await dialog.showMessageBox({type:'warning',message,detail,buttons:['取消','确认重定位'],cancelId:0,defaultId:0})).response===1,
     id=>profile.readOnly||workstreamService.isDeleting(id)||agentSessions.list().some(s=>s.workstreamId===id&&agentSessions.sessionBusy(s.id)),key=>db.snapshotList(key,100));
+  const removedAtStartup = roomControl.roomRemoved;
+  roomControl.roomRemoved = address => relocation.directory.removed(address) ?? removedAtStartup?.(address) ?? false;
   let activation=0;
+  const windowsModel = process.platform === 'win32' && ['x64', 'arm64'].includes(process.arch)
+    ? new WindowsModel(paths.runtime) : undefined;
+  if (windowsModel) app.once('before-quit', () => windowsModel.cancel());
   const rooms=new RoomHost(agentSessions,join(paths.profile,'artifact-rooms'),readXfyunCredentials,roomWriters,undefined,()=>requestMicrophoneAccess(true),root=>relocation.history(root),()=>activation,
     async(message,detail,button)=>(await dialog.showMessageBox({message,detail,buttons:['取消',button],cancelId:0,defaultId:0})).response===1,
     ()=>({coordinator:agentModels.global().coordinator,installed:AGENT_DRIVER_IDS.filter(id=>driverRegistry.has(id)&&localTools.get(id).launch!==null),
       models:id=>agentSessions.providerModelList(id)}),
     () => toolRegistration.checks.confirmAuth('codex'),
-    provider => resolveDriverPermission(provider, getAgentPermissions()).state.readOnly);
+    provider => resolveDriverPermission(provider, getAgentPermissions()).state.readOnly, roomControl, relocation.directory, windowsModel);
+  snapshotManager.onPostTurn = (root, version, agent) => {
+    if (!roomWriters.has(agent)) rooms.written(root, version, agent);
+  };
+  app.once('will-quit', observeGitWrites(root => rooms.written(root)));
   app.once('will-quit', onAgentPermissionsChanged(() => rooms.refreshPermissions()));
   roomAudio=rooms;
   const offArtifactActivation=workstreamStore.onChanged((_,reason)=>{if(reason==='workstream:activated')activation++});
@@ -2130,6 +2207,7 @@ async function startApp() {
   };
 
   registerSettingsIpc({
+    windowsSpeech: (op, id) => rooms.windowsSpeech(op, id),
     isPersonSender: isAppWindowSender,
     taskKindUsage: (kind) => agentModels.usage(kind).flatMap((id) => workstreamStore.getWorkstream(id)?.title ?? []),
   });

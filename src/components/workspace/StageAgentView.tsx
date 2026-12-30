@@ -58,7 +58,7 @@ export function StageAgentView({
     body = (
       <SwarmMemberSessionView
         key={`wsa:${target.workstreamId}:${wsAgent.id}`}
-        workstreamAgent={{ workstreamId: target.workstreamId, agent: wsAgent, readOnly: Boolean(space?.readOnly), availableClis: space?.availableClis ?? [] }}
+        workstreamAgent={{ workstreamId: target.workstreamId, agent: wsAgent, readOnly: Boolean(space?.readOnly || wsAgent.historyOnly), availableClis: space?.availableClis ?? [] }}
         onNotify={onNotify}
         onBackToSwarm={onBack}
         backLabel={backLabel}

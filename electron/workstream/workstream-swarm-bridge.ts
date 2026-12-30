@@ -43,6 +43,7 @@ export interface WorkstreamSwarmBridgeHost {
   gitIssueSink?: (workstreamId: string) => GitDeliveryIssueSink;
   /** The Workstream approval queue; nested Swarm members ask the same person queue under the Workstream's scope. */
   gitApprovals?: () => GitDeliveryApprovals;
+  assertCurrentPlan?: (caller: WorkstreamCaller, args: Record<string, unknown>) => void;
 }
 
 type SwarmHooks = Pick<SwarmServiceDeps, 'onChanged' | 'onMemberTimeline' | 'coordinatorTurn' | 'gitOwnerSettings'>;
@@ -306,6 +307,7 @@ export class WorkstreamSwarmBridge {
       ...((repo.kind === 'git' && repo.gitState === 'ready') ? { targetBranch: str(args.targetBranch) ?? repo.defaultBranch ?? undefined } : {}), mode,
       coordinatorSessionId: sessionId, memberCeiling: structuredClone(workstream.autonomy.memberCeiling),
     });
+    this.host.assertCurrentPlan?.(caller, args);
     // Git inspection yielded. Revalidate the owner, task and policy before staging a single transaction.
     const latest = this.host.store.getWorkstream(workstreamId);
     if (!latest || latest.status === 'archived' || (!explicit && !latest.autonomy.autoTeamForComplexTasks) ||

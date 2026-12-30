@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { imageSize } from 'image-size';
 import { z } from 'zod';
 import { parseDocx } from './office/docx-parser.js';
+import { inkHits, type Alpha } from './office/pptx-compat.js';
+import { shapeHits } from './office/pptx-geometry.js';
 import { parsePptx } from './office/pptx-parser.js';
-import { parseXlsx, columnName, cellPoint } from './office/xlsx-parser.js';
+import { parseXlsx, parseCsv, columnName, cellPoint } from './office/xlsx-parser.js';
 import type { ArtifactDescriptor } from './surface-types.js';
 import type { ArtifactEvidencePacket, ArtifactSelectionGeometry } from './evidence-types.js';
 const unit = z.number().min(0).max(1);
@@ -18,8 +20,14 @@ export const selectionInput = z.discriminatedUnion('type', [
     page: index,
     normRect,
     converted: z.boolean().optional(),
+    cell: z.int().min(0).optional(),
+    wordSource: z.string().max(100).optional(),
+    wordText: z.string().max(8000).optional(),
+    wordFragment: z.int().nonnegative().optional(),
+    pdfText: z.string().max(16000).optional(),
+    pixels: z.string().max(3000000).optional(),
   }),
-  z.strictObject({ type: z.literal('image-rect'), normRect }),
+  z.strictObject({ type: z.literal('image-rect'), normRect, pixels:z.string().max(3000000).optional() }),
   z.strictObject({
     type: z.literal('sheet-cells'),
     sheet: z.string().min(1).max(64),
@@ -29,14 +37,21 @@ export const selectionInput = z.discriminatedUnion('type', [
       .regex(/^[A-Z]{1,3}\d+:[A-Z]{1,3}\d+$/),
   }),
 ]);
-export async function readDocument(d: ArtifactDescriptor, bytes: Buffer) {
+export async function readDocument(d: ArtifactDescriptor, bytes: Buffer, masks?: Map<string, Alpha>) {
   switch (d.kind) {
+    case 'unknown': return { unknown: true as const };
+    case 'media': {
+      const ext = d.entry.split('.').at(-1)!.toLowerCase();
+      const video = ['mp4','webm','mov'].includes(ext);
+      return { media: Uint8Array.from(bytes), video,
+        mime: (video ? 'video/' : 'audio/') + ({mov:'quicktime',mp3:'mpeg',m4a:'mp4'}[ext] ?? ext) };
+    }
     case 'office-word':
       return parseDocx(bytes);
     case 'office-ppt':
-      return parsePptx(bytes);
+      return parsePptx(bytes, masks);
     case 'office-excel':
-      return parseXlsx(bytes);
+      return /\.csv$/i.test(d.entry) ? parseCsv(bytes) : parseXlsx(bytes);
     case 'office-pdf': {
       if (bytes.subarray(0, 5).toString() !== '%PDF-') throw Error('PDF 格式错误');
       const { PDFDocument } = await import('pdf-lib');
@@ -75,7 +90,8 @@ export async function buildDocumentPacket(
   converted?: Buffer,
 ): Promise<ArtifactEvidencePacket> {
   const s = selectionInput.parse(input);
-  const doc = await readDocument(d, bytes);
+  const masks = new Map<string, Alpha>();
+  const doc = await readDocument(d, bytes, masks);
   const file = d.entry;
   let label: string,
     content = '',
@@ -103,16 +119,21 @@ export async function buildDocumentPacket(
     )
       throw invalid();
     const rows: string[] = [];
+    const formulas:Record<string,string> = {};
     for (let r = a.row; r <= b.row; r++) {
       const row: string[] = [];
-      for (let c = a.col; c <= b.col; c++) row.push(sheet.cells[columnName(c) + r] ?? '');
+      for (let c = a.col; c <= b.col; c++) {
+        const cell = columnName(c)+r;
+        row.push(sheet.cells[cell] ?? '');
+        if (sheet.formulas[cell]) formulas[cell]=sheet.formulas[cell];
+      }
       rows.push(row.join('\t'));
     }
     content = rows.join('\n');
     label = s.sheet + '!' + s.rangeA1;
-    selection = { ...s, file, rowCount, colCount };
+    selection = { ...s, file, rowCount, colCount, formulas };
   } else if (s.type === 'image-rect' && 'dataUrl' in doc && doc.dataUrl !== undefined) {
-    selection = { ...s, file, naturalWidth: doc.width, naturalHeight: doc.height };
+    selection = { type:s.type,normRect:s.normRect, file, naturalWidth: doc.width, naturalHeight: doc.height };
     label = file + ' 图片区域';
   } else if (s.type === 'doc-page-rect') {
     const blocks = 'paragraphs' in doc ? doc.paragraphs : 'slides' in doc ? doc.slides : null;
@@ -123,12 +144,45 @@ export async function buildDocumentPacket(
       totalPages = (await PDFDocument.load(converted)).getPageCount();
     } else if (blocks) content = blocks[s.page - 1] ?? '';
     if (s.page > totalPages) throw invalid();
+    const detail:Partial<Extract<ArtifactSelectionGeometry,{type:'doc-page-rect'}>> = {};
+    if (s.converted || 'pdf' in doc) content = s.pdfText ?? '';
+    else if ('paragraphs' in doc) {
+      const i = detail.blockIndex = s.page-1;
+      if (s.cell !== undefined) {
+        const cell = doc.tableRows[i]?.[s.cell];
+        if (cell === undefined) throw invalid();
+        detail.tablePath = {...doc.paths[i],cell:s.cell};
+        content = cell;
+      }
+      const source = doc.wordHash + ':' + i + ':' + (s.cell ?? 'p');
+      if (source !== s.wordSource || s.wordText !== content.slice(0, 8000) ||
+          !!doc.paths[i] !== (s.cell !== undefined))
+        throw Error('Word 来源或原文已变化，请重新圈选');
+      detail.wordSource = source;
+      detail.wordFragment = s.wordFragment ?? 0;
+    } else if ('pagesData' in doc) {
+      const page = doc.pagesData[s.page-1];
+      const {normRect:r}=s;
+      const x = Math.round(r.x*doc.width), y = Math.round(r.y*doc.height);
+      const cx = Math.round(r.width*doc.width), cy = Math.round(r.height*doc.height);
+      const region = detail.emu = { x, y, cx, cy };
+      const hits = page.shapes.filter(v => {
+        if (v.layer !== 'slide' || !shapeHits(v, region)) return false;
+        if (!v.picture) return true;
+        const mask = v.image && masks.get(v.image);
+        return !!mask && inkHits(v, v.picture, mask, region);
+      });
+      detail.objects = hits.map(({ shapeId, type, x, y, cx, cy }) => ({ shapeId, type, x, y, cx, cy }));
+      // An unpositioned text fallback is only evidence for an entire slide.
+      content = !page.shapes.length && r.width === 1 && r.height === 1
+        ? page.text : hits.map(v => v.text).filter(Boolean).join('\n');
+    }
     label =
       file +
       ('paragraphs' in doc && !s.converted ? ' 段落 ' : ' 第 ') +
       s.page +
       ('paragraphs' in doc && !s.converted ? '' : ' 页');
-    selection = { type: s.type, page: s.page, file, normRect: s.normRect, totalPages };
+    selection = { type: s.type, page: s.page, file, normRect: s.normRect, totalPages, ...detail };
   } else throw invalid();
   const { artifactId, kind, title, entry, snapshotId } = d;
   return {

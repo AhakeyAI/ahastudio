@@ -15,6 +15,7 @@ import {
   withGitScopeLock,
   withoutRecoveryError,
   type GitDeliveryActor,
+  type GitDeliveryRunOptions,
   type GitDeliveryIssueSink,
   type GitPersonPorts,
   type GitSettleMode,
@@ -47,6 +48,7 @@ import { WorkstreamError, type Workstream, type WorkstreamAgent } from './workst
 export interface WorkstreamGitHost {
   store: WorkstreamStore;
   resolveAgent(workstreamId: string, ref: unknown): WorkstreamAgent;
+  assertMergeSource?(caller: WorkstreamCaller, source: GitDeliverySource, oid: string): void;
   /** A process of the agent may still write (runner fence or nested Swarm fence). */
   hasLiveWriter(agent: WorkstreamAgent): boolean;
   /** A turn runs, is being delivered, or messages are queued for the agent. */
@@ -240,10 +242,11 @@ export class WorkstreamGitDelivery {
   }
 
   /** Agents whose directory is `path` and that may still be running there. */
-  private busyAt(ws: Workstream, path: string): boolean {
+  private busyAt(ws: Workstream, path: string, dispatcher?: string): boolean {
     if (this.host.terminalsAt?.(path)) return true;
     return this.store.listAgents(ws.id, { includeArchived: true }).some((a) =>
-      (samePath(a.cwd, path) || samePath(a.worktreePath, path)) && (this.host.hasLiveWriter(a) || this.host.isAgentActive(a)));
+      (samePath(a.cwd, path) || samePath(a.worktreePath, path)) && (this.host.hasLiveWriter(a) ||
+        (!(a.role === 'orchestrator' && a.id === dispatcher) && this.host.isAgentActive(a))));
   }
 
   integrationWritersLive(workstreamId: string, integrationId: string): boolean {
@@ -251,11 +254,12 @@ export class WorkstreamGitDelivery {
       .some((a) => a.integrationId === integrationId && (this.host.hasLiveWriter(a) || this.host.isAgentActive(a)));
   }
 
-  private ports(workstreamId: string, caller: WorkstreamCaller): GitDeliveryPorts {
+  private ports(workstreamId: string, caller: WorkstreamCaller, dispatcher?: string): GitDeliveryPorts {
     return {
       scope: () => this.scopeFor(this.requireWorkstream(workstreamId), caller),
       actor: () => this.actorFor(this.requireWorkstream(workstreamId), caller),
       resolveSource: (ref) => this.source(this.requireWorkstream(workstreamId), ref),
+      assertMergeSource: (source, oid) => this.host.assertMergeSource?.(caller, source, oid),
       saveIntegration: async (next) => {
         this.store.updateWorkstreamGit(workstreamId, { gitIntegration: next });
         await this.store.flushWorkstreamDurable(workstreamId);
@@ -270,7 +274,7 @@ export class WorkstreamGitDelivery {
         return Boolean(agent && !agent.archived && this.host.isCurrentWriter(agent));
       },
       integrationWritersLive: (id) => this.integrationWritersLive(workstreamId, id),
-      isWorktreeBusy: async (path) => this.busyAt(this.requireWorkstream(workstreamId), path),
+      isWorktreeBusy: async (path) => this.busyAt(this.requireWorkstream(workstreamId), path, dispatcher),
       cleanupAgent: (ref) => this.cleanupByCoordinator(workstreamId, ref),
       scopeKey: () => gitScopeKey('workstream', workstreamId),
       now: () => this.now(),
@@ -278,14 +282,17 @@ export class WorkstreamGitDelivery {
       approvals: {
         trusted: () => this.approvals.isTrusted(gitScopeKey('workstream', workstreamId)),
         request: (input) => this.approvals.request(gitScopeKey('workstream', workstreamId), {
-          view: { ...input.view, plane: 'workstream', swarmId: null },
+          view: { ...input.view, plane: 'workstream', swarmId: null, sourceTask: caller.taskId },
           execute: async () => {
             const ws = this.requireWorkstream(workstreamId);
             if (ws.status === 'archived') throw new GitDeliveryRefusal('operation_rejected', 'Workstream 已归档，不再执行托管 Git 操作。');
+            if (caller.agentId && this.store.getAgent(workstreamId, caller.agentId)?.taskId !== caller.taskId)
+              throw new GitDeliveryRefusal('operation_rejected', '任务已改派，请重新申请。');
             return input.execute();
           },
           notify: (text) => {
-            if (caller.agentId) this.host.notifyAgent?.(workstreamId, caller.agentId, text);
+            if (caller.agentId && this.store.getAgent(workstreamId, caller.agentId)?.taskId === caller.taskId)
+              this.host.notifyAgent?.(workstreamId, caller.agentId, text);
           },
         }),
       },
@@ -310,7 +317,7 @@ export class WorkstreamGitDelivery {
   }
 
   /** Runs one managed Git tool for an authenticated Workstream caller. */
-  async run(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async run(caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, options?: GitDeliveryRunOptions): Promise<Record<string, unknown>> {
     const ws = this.requireWorkstream(caller.workstreamId);
     const agent = caller.agentId ? this.store.getAgent(ws.id, caller.agentId) : null;
     const repo = ws.repos.find(item => item.repoId === (agent?.repoId ?? ws.primaryRepoId));
@@ -318,7 +325,10 @@ export class WorkstreamGitDelivery {
       throw new WorkstreamError('git_capability_unavailable', '当前工作区未使用带提交的 Git，变更由 AhaStudio 版本快照自动保护。', { reason: 'git_capability_unavailable' });
     }
     try {
-      return await new GitDeliveryEngine(this.ports(caller.workstreamId, caller)).run(tool, args);
+      // The confirmed room dispatcher's own native sandbox is read-only.
+      // Other active sessions, actual writers and terminals still veto checkout.
+      const dispatcher = options?.localCheckoutConsent && caller.role === 'orchestrator' ? caller.agentId ?? undefined : undefined;
+      return await new GitDeliveryEngine(this.ports(caller.workstreamId, caller, dispatcher)).run(tool, args, options);
     } catch (error) {
       throw workstreamGitError(error);
     }

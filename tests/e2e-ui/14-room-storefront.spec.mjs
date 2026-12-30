@@ -81,7 +81,6 @@ spec(
     page.setDefaultTimeout(12000);
     const native = dialogs(first);
     await native.nextOpenDialog({ filePaths: [cwd] });
-    await native.nextMessageBox({ match: 'Worker 将获得文件和命令行访问权限', button: '确认' });
     await page.getByRole('button', { name: '新建项目' }).click();
     await page.waitForFunction(() => document.querySelector('#chatArea')?.disabled === false);
     const probe = (code) =>
@@ -185,7 +184,7 @@ spec(
       ['弧光台灯', '加入购物袋', 'BUTTON'],
     );
     assert.doesNotMatch(JSON.stringify(rows), /NEVER_SHOW|REMOTE_VALUE|TOKEN123|RAW_FIELD|HIDDEN_TITLE/);
-    await page.click('#chatClear');
+    assert.equal(await page.locator('#chatSelection').count(), 0);
     assert.equal(await marked(), false);
     await page.locator('.snap img').click();
     await page.locator('#drawer img').waitFor();
@@ -262,7 +261,8 @@ spec(
         const latest = saved.find((row) => row.text.endsWith(question))?.packet;
         assert.deepEqual(latest.selection, current.selection);
         assert.equal(latest.screenshot.dataUrl, image);
-        await page.click('#chatClear');
+        assert.equal(await page.locator('#chatSelection').count(), 0);
+        assert.equal(await marked(), false);
         await page.locator('.snap img').last().click();
         await page.locator('#drawer img').waitFor();
         assert.equal(await page.getAttribute('#drawer img', 'src'), image);

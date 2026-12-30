@@ -116,6 +116,12 @@ export class WorkstreamSessionSync {
     }
   }
 
+  // A room dispatcher's native sandbox is read-only. It must not rewrite the person's worker ceiling.
+  onRoomTurn(info: WorkstreamSessionLike) {
+    const ws = info.workstreamId && this.service.store.getWorkstream(info.workstreamId);
+    if (ws && !this.service.store.isWorkstreamReadOnly(ws.id)) this.syncTurn(ws.id, ws.orchestratorAgentId, info);
+  }
+
   private syncTurn(workstreamId: string, orchestratorId: string, info: WorkstreamSessionLike): void {
     const agent = this.service.store.getAgent(workstreamId, orchestratorId);
     if (!agent) return;

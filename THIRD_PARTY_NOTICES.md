@@ -67,6 +67,12 @@ Certain ported, adapted, or bundled components retain their original upstream co
 - **@ricky0123/vad-web** (`public/vad/vad.worklet.bundle.min.js`): ISC License (`https://github.com/ricky0123/vad`)
 - **Silero VAD** (`public/vad/silero_vad_v5.onnx`): MIT License (`https://github.com/snakers4/silero-vad`)
 
+### Windows offline dictation
+
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), The next-gen Kaldi team, unmodified Windows Node-API binaries 2.0.4. Apache License 2.0, see [LICENSE](./LICENSE).
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) CPU libraries included in those binaries. MIT License, Copyright (c) Microsoft Corporation. See the MIT License below.
+- [Zipformer CTC small zh INT8](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-ctc-small-zh-int8-2025-07-16/tree/220fccc064f49a904d0db9500e4d7e50a9da2490) by csukuangfj, unmodified weights and tokens downloaded on request. Apache License 2.0, see [LICENSE](./LICENSE).
+
 ## 5. T3 Code (`https://github.com/pingdotgg/t3code`)
 
 - **License:** MIT License
@@ -106,7 +112,7 @@ Certain ported, adapted, or bundled components retain their original upstream co
 
 ### MIT License (Orca / Microsoft / T3 Code)
 
-Applies to the Orca, Visual Studio Code, ONNX Runtime Web, Silero VAD, and T3 Code components listed above (with the respective upstream Copyright notices).
+Applies to the Orca, Visual Studio Code, ONNX Runtime and ONNX Runtime Web, Silero VAD, and T3 Code components listed above (with the respective upstream Copyright notices).
 
 ```text
 MIT License

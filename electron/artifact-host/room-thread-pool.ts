@@ -113,7 +113,7 @@ export class RoomThreadPool {
             ? [...context, parseReply(answer).text.slice(0, 1600)].join('\n')
             : undefined,
         };
-        if (fresh || !session.permission.readOnly || !this.agents.roomReady?.(id)) return false;
+        if (fresh || session.sessionRole === 'orchestrator' || !session.permission.readOnly || !this.agents.roomReady?.(id)) return false;
         while (this.idle.size >= 2) this.evict(this.idle.keys().next().value!);
         const timer = setTimeout(() => this.evict(member), this.ttl);
         timer.unref();

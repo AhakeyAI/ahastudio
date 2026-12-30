@@ -34,6 +34,26 @@ export class WorkspaceWriteMutex {
   private conflicting(key: string) {
     return this.held.get(key) ?? [...this.held.values()].find((l) => overlap(l.scopeKey, key));
   }
+  private retained = new Map<WriteLease,{count:number;closing:boolean}>();
+  // An authenticated nested operation may outlive a transport. Keep the original
+  // writer fenced until the last operation has finished its post-write snapshot.
+  retainHeld(scopeKey:string,holderId:string) {
+    const lease=this.held.get(scopeKey);
+    if(!lease || lease.holderId!==holderId)return;
+    const state=this.retained.get(lease) ?? {count:0,closing:false};
+    if(state.closing)return;
+    state.count++;
+    this.retained.set(lease,state);
+    let done=false;
+    return ()=>{
+      if(done)return;
+      done=true;
+      if(--state.count===0){
+        this.retained.delete(lease);
+        if(state.closing)lease.release();
+      }
+    };
+  }
   private readonly held = new Map<string, WriteLease>();
   private readonly waiting = new Map<string, Waiter[]>();
 
@@ -69,6 +89,8 @@ export class WorkspaceWriteMutex {
       acquiredAt: Date.now(),
       release: () => {
         if (released) return;
+        const retained=this.retained.get(lease);
+        if(retained){retained.closing=true;return;}
         released = true;
         if (this.held.get(scopeKey) !== lease) return;
         this.held.delete(scopeKey);

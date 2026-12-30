@@ -7,25 +7,36 @@ import { observeRect } from '../../lib/artifacts/stage-overlay-coordinator';
 import { ArtifactToolbar } from './ArtifactToolbar';
 import './artifact-stage.css';
 import { TerminalArtifactView } from './TerminalArtifactView';
-import { DocumentView } from './DocumentView';
+import { DocumentView, type ReadingPosition } from './DocumentView';
 
 export function StageArtifactTab({
   win,
   hidden,
   interactive,
   slot,
-  actions, projectRoom=false,
+  actions, projectRoom=false, readingPosition,
 }: {
+  readingPosition?: ReadingPosition;
   projectRoom?: boolean; win: StageWindow;
   hidden: boolean;
   interactive: boolean;
   slot: string | null;
   actions: StagePreviewActions;
 }) {
+  const position = useRef<ReadingPosition>({});
   const section = useRef<HTMLElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const [error, setError] = useState('');
   const { instanceId } = win;
+  const [notice, setNotice] = useState('');
+  useEffect(() => {
+    const update = (event:Event) => {
+      const {instance,error}=(event as CustomEvent).detail;
+      if(instance===instanceId)setNotice(error);
+    };
+    window.addEventListener('room-recall-result',update);
+    return () => window.removeEventListener('room-recall-result',update);
+  },[instanceId]);
   const [workChat,expand]=useState(false);
   useEffect(()=>{
     if(projectRoom||!instanceId)return;
@@ -61,6 +72,7 @@ export function StageArtifactTab({
       {win.artifact?.buildPreview && (
         <div role="status">{win.artifact.buildPreview}{!projectRoom && ' · 构建目录不随历史快照回滚'}</div>
       )}
+      {notice && <div role="alert">{notice} <button onClick={()=>setNotice('')}>关闭</button></div>}
       {!projectRoom && tools}
       {!state && (
         <div role="status">
@@ -80,7 +92,7 @@ export function StageArtifactTab({
         !['web-static', 'web-local-server', 'native-window', 'mobile-simulator'].includes(
           win.artifact.kind,
         ) ? (
-        <DocumentView key={state.instanceId + win.artifact.snapshotId} meta={win.artifact} state={state} />
+        <DocumentView position={readingPosition ?? position.current} cwd={win.cwd!} key={state.instanceId + win.artifact.snapshotId + ':' + state.mountId} meta={win.artifact} state={state} />
       ) : (
         <div ref={ref} className="art-view" />
       )}

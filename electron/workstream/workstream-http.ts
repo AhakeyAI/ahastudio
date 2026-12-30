@@ -14,21 +14,26 @@ import { WorkstreamError } from './workstream-types.js';
 
 /** Tools whose effects reach outside runtime.db (processes, worktrees, files): their receipt claim commits first. */
 // InspectAgentOutcome runs Git across awaits: claiming first keeps the store's auto commit free meanwhile.
-const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
+const WORKSTREAM_EXTERNAL_TOOLS: ReadonlySet<string> = new Set(['OfficeEdit','SpawnAgent', 'SendMessage', 'InterruptAgent', 'HandoffAgent', 'ArchiveAgent',
   'SpaceDoc', 'RequestAttention', 'StartTaskSwarm', 'InspectAgentOutcome']);
 
 /** Executes one Workstream MCP tool for an authenticated caller; permissions are checked here, never in prompts. */
 export async function dispatchWorkstreamTool(
   service: WorkstreamService, caller: WorkstreamCaller, tool: string, args: Record<string, unknown>, signal?: AbortSignal,
 ): Promise<unknown> {
+  service.assertCoordinator?.(caller, tool, args);
   if (tool === '_context') return service.context(caller);
-  assertWorkstreamToolAllowed(caller, tool, args);
+  const office=tool==='OfficeEdit' ? service.officeCaller?.(caller) : undefined;
+  assertWorkstreamToolAllowed(caller, tool, args,!!office);
   if (service.isDeleting(caller.workstreamId)) throw new WorkstreamError('operation_rejected', '工作流正在删除。');
   // A newer-version snapshot opens read-only: every state change or side effect is refused at the entry (I10).
   assertWorkstreamCallWritable(service.store.isWorkstreamReadOnly(caller.workstreamId), tool, args);
   if (WORKSTREAM_SWARM_TOOLS.has(tool)) return service.swarmTool(caller, tool, args, signal);
   if (WORKSTREAM_GIT_TOOLS.has(tool)) return service.gitTool(caller, tool, args);
   switch (tool) {
+    case 'OfficeEdit':
+      if(!office || !service.roomGuard?.officeEdit)throw new WorkstreamError('permission_denied','没有 Office 改稿授权');
+      return service.roomGuard.officeEdit(office,args,signal);
     case 'CreateTask': return { task: service.createTask(caller, args) };
     case 'ListTasks': return service.listTasks(caller, args);
     case 'ReadTask': {

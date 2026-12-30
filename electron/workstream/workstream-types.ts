@@ -327,6 +327,7 @@ export type WorkstreamBoardEventKind =
 
 /** What only the mesh (Swarm board) protocol keeps for a member; every shared field lives on the agent. */
 export interface WorkstreamMeshMemberState {
+  inheritedFromId?: string;
   /** The member's @name inside its Swarm (the agent `handle` is unique per Workstream and may differ). */
   name: string;
   roleKind: SwarmMemberRoleKind;
@@ -368,7 +369,7 @@ export interface WorkstreamBoardEvent {
   from: string;
   to?: string[];
   summary: string;
-  refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr'; value: string }>;
+  refs: Array<{ type: 'task' | 'doc' | 'seq' | 'pr' | 'ask'; value: string }>;
   /** Full Swarm post payload for `swarm-post` board events (present on all SQLite-stored posts). */
   post?: WorkstreamBoardPost;
   createdAt: string;

@@ -1,19 +1,35 @@
 import { stageOverlayCoordinator } from '../../lib/artifacts/stage-overlay-coordinator';
 import { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import * as Popover from '@radix-ui/react-popover';
+import { Check, ChevronDown, RefreshCw } from 'lucide-react';
+import { WindowsSpeech } from '../WindowsSpeech';
 import { RoomModelSettings } from './RoomModelSettings';
 import { RoomMarkdown } from './RoomMarkdown';
+import { RoomCards } from './RoomAgents';
 import { RoomIcon } from './RoomIcon';
 import { portrait, audioEnvelope, recorder } from './room-media';
 import { roomError, type RoomState, type Member, type Job } from './room-model';
 import './room-sidebar.css';
 
 const api = window.vibeMeet.artifacts;
+const windows = window.vibeMeet.windowControls?.platform === 'win32';
 const mac = window.vibeMeet.windowControls?.platform === 'darwin';
 const arrow = (
   <svg viewBox="0 0 24 24" aria-hidden="true">
     <path d="M12 20V4m-7 7 7-7 7 7" />
   </svg>
 );
+function versionTime(createdAt?: number) {
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return;
+  const date = new Date(createdAt);
+  if (Number.isNaN(date.getTime())) return;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const year = date.getFullYear();
+  const short = `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const full = `${String(year).padStart(4, '0')}-${short}`;
+  return { text: year === new Date().getFullYear() ? short : full, full };
+}
+
 function Avatar({ member }: { member?: Member }) {
   const ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -24,13 +40,17 @@ function Avatar({ member }: { member?: Member }) {
 type Send = (op: string, value?: unknown, preserveError?: boolean) => Promise<boolean>;
 export function RoomSidebar({
   id,
+  draftMemory,
   visible,
   ready,
   close,
   settings,
   move,
+  onTeam,
 }: {
+  onTeam?: () => void;
   id: string;
+  draftMemory?: { key: string; entries: Map<string, string> };
   visible: boolean;
   ready: boolean;
   close: () => void;
@@ -39,8 +59,28 @@ export function RoomSidebar({
 }) {
   const [state, set] = useState<RoomState>();
   const [drawer, open] = useState('');
+  const [versionsOpen, showVersions] = useState(false);
+  const selectedVersion = useRef<HTMLButtonElement>(null);
+  const [showAllVersions, setShowAllVersions] = useState(false);
+  const nextVersion = useRef<HTMLButtonElement>(null);
+  const versionHistory = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // A refresh can return to live without closing the popover.
+    if (state?.dock.historical === false) {
+      setShowAllVersions(false);
+      if (versionHistory.current) versionHistory.current.scrollTop = 0;
+    }
+  }, [state?.dock.historical]);
+  useLayoutEffect(() => {
+    if (showAllVersions && nextVersion.current) {
+      nextVersion.current.focus({ preventScroll: true });
+      nextVersion.current.scrollIntoView({ block: 'start' });
+    }
+  }, [showAllVersions]);
+  const [checking, setChecking] = useState(false);
+  const [upToDate, setUpToDate] = useState('');
   const [error, fail] = useState<string | { message: string; engineIssue: NonNullable<Job['engineIssue']> }>('');
-  const [text, edit] = useState('');
+  const [text, edit] = useState(() => draftMemory?.entries.get(draftMemory.key) ?? '');
   const [draft, retain] = useState('');
   const [name, rename] = useState('');
   const [role, describe] = useState('');
@@ -51,6 +91,14 @@ export function RoomSidebar({
   const [files, attach] = useState<{ name: string; bytes: Uint8Array; image?: string }[]>([]);
   type Pending = { text: string; files: typeof files; intent: typeof intent; target?: string };
   const [recoveries, recover] = useState<Pending[]>([]);
+  // Sidebar instances are replaced on room switch. Keep only unsent text in
+  // this window's memory, keyed by the stable project and room, never by tab.
+  useLayoutEffect(() => {
+    if (!windows || !state || !draftMemory) return;
+    const { entries, key } = draftMemory;
+    if (state.dock.dictation && text && !intent) entries.set(key, text);
+    else entries.delete(key);
+  }, [state?.dock.dictation, draftMemory?.key, text, intent]);
   const sending = useRef(false);
   const sequence = useRef(0);
   const uploading = useRef(false);
@@ -106,6 +154,7 @@ export function RoomSidebar({
         }
         throw Error(r.error);
       }
+      if (r.unchanged && state) setUpToDate(state.dock.version);
       return true;
     } catch (e) {
       if (!background) fail(roomError(e));
@@ -115,6 +164,7 @@ export function RoomSidebar({
   useEffect(() => {
     let release: (() => void) | undefined;
     const audio = recorder(send);
+    const inserted = new Set<string>();
     let audioActive = false;
     const blur = () => {
       if (!audioActive) return;
@@ -154,6 +204,12 @@ export function RoomSidebar({
         });
       if (s.setup) open('语音输入');
       if (s.draft !== undefined) retain(s.draft);
+      if (s.dictation && !inserted.has(s.dictation.turn)) {
+        inserted.add(s.dictation.turn);
+        sequence.current++;
+        const addition = s.dictation.text;
+        edit(current => current + (current && !/\s$/.test(current) ? '\n' : '') + addition);
+      }
       if (s.recovery) recover((list) => [...list, { ...s.recovery!, files: [] }]);
       if (s.deleted) {
         sequence.current++;
@@ -178,6 +234,7 @@ export function RoomSidebar({
       if (s.audio === 'stop') audio.stop();
       if (s.level !== undefined) level.current?.sample(s.level);
     });
+    void send('state', undefined, true);
     return () => {
       release?.();
       off();
@@ -215,6 +272,14 @@ export function RoomSidebar({
     if (drawer === '语音输入')
       select(state?.engine && state.engine !== 'text' ? state.engine : mac ? 'local' : 'cloud');
   }, [drawer, state?.engine]);
+  useEffect(() => {
+    if (!visible || drawer || state?.dock.recording) showVersions(false);
+  }, [visible, drawer, state?.dock.recording]);
+  useEffect(() => {
+    if (!upToDate) return;
+    const timer = window.setTimeout(() => setUpToDate(''), 2200);
+    return () => window.clearTimeout(timer);
+  }, [upToDate]);
   if (!state) return null;
   const { dock: d, selection: p, reply, rows, centered } = state;
   const { members } = reply;
@@ -241,7 +306,8 @@ export function RoomSidebar({
   const stopping =
     main && !files.length && !text.trim() && (!reply.target || reply.target === 'main') && !intent;
   const submit = async () => {
-    if (sending.current || uploading.current) return;
+    if (d.recording || sending.current || uploading.current) return;
+    if (text.length > 1200) return fail('草稿超过 1200 字，请分段发送。');
     if (stopping) return send('stop', { member: 'main', job: main.id });
     if (!text.trim() && !p && !files.length) return;
     if (intent && !text.trim()) return fail('请输入补充或排队内容');
@@ -283,19 +349,29 @@ export function RoomSidebar({
       if (current) void send('target', current.id, true);
     }
   };
-  const version = state.detached
-    ? '目录失效'
-    : d.buildPreview
-      ? '未冻结构建'
-      : centered
-        ? '空目录'
-        : state.demo
-          ? '演示房'
-          : d.fixed
-            ? '当前画面'
-            : d.version === 'working'
-              ? '工作区最新'
-              : d.version.slice(0, 7);
+  const latest = d.buildPreview ? '未冻结构建' : d.terminal ? '实时画面' : d.working.slice(0, 7);
+  const version = state.detached ? '目录失效' : centered ? '空目录' : state.demo ? '演示房'
+    : d.fixed ? '当前画面' : d.historical ? d.version.slice(0, 7) + ' 只读' : latest;
+  const versionDisabled = d.fixed || state.demo || centered || d.busy || d.versionBusy || checking;
+  const showMore = !showAllVersions && d.versions.length > d.versionPageSize &&
+    !(d.historical && d.versions.findIndex(v => v.key === d.version) >= d.versionPageSize);
+  const visibleVersions = showMore ? d.versions.slice(0, d.versionPageSize) : d.versions;
+  const unlistedHistory = d.historical && !d.versions.some(v => v.key === d.version);
+  const refreshTitle = '检查并刷新工作区更新';
+  const refresh = async () => {
+    setChecking(true);
+    setUpToDate('');
+    try { await send('version', 'latest'); }
+    finally { setChecking(false); }
+  };
+  const chooseVersion = async (key: string) => {
+    if (key === 'working' && d.historical) {
+      if (await send('version', key)) showVersions(false);
+      return;
+    }
+    showVersions(false);
+    if (key !== (d.historical ? d.version : 'working')) void send('version', key);
+  };
   const issue = typeof error === 'object' ? error.message : error || (reply.error && roomError(reply.error));
   const engineIssue = typeof error === 'object' ? error.engineIssue : !error && reply.engineIssue;
   const failed = !engineIssue && [...rows].reverse().find((row) => row.name === '我' || row.job?.engineIssue);
@@ -389,8 +465,8 @@ export function RoomSidebar({
                       {r.snapshot && (
                         <button
                           className="link"
-                          disabled={d.fixed || d.busy || !!d.buildPreview}
-                          onClick={() => send('version', r.snapshot)}
+                          disabled={versionDisabled || !!d.buildPreview}
+                          onClick={() => send('messageVersion', { messageId: r.id, snapshotId: r.snapshot })}
                         >
                           {r.snapshot === 'working' ? '工作区最新' : r.snapshot.slice(0, 7)}
                         </button>
@@ -494,7 +570,7 @@ export function RoomSidebar({
                             </option>
                           ))}
                         </select>
-                        <button className="link">用当前选区继续</button>
+                        <button className="link">{!p && r.savedSelection ? '用原选区继续' : '用当前选区继续'}</button>
                       </form>
                     )}
                     {job?.assignments?.length ? (
@@ -529,7 +605,7 @@ export function RoomSidebar({
                         定位
                       </button>
                     )}
-                    {job && p && !job.review && job.status === 'completed' && (
+                    {job && (p || r.savedSelection) && !job.review && job.status === 'completed' && (
                       <button className="link" onClick={() => send('review', { job: job.id })}>
                         独立核对选区
                       </button>
@@ -542,6 +618,7 @@ export function RoomSidebar({
         </div>
         {!lastWriter && unlock}
       </div>
+      <RoomCards state={state} send={send} notify={fail} onTeam={onTeam} />
       <div className="composer">
         {issue && (
           <div id="error" role="alert">
@@ -566,6 +643,19 @@ export function RoomSidebar({
             </button>
           </div>
         )}
+        {rows.map(({ job }) => {
+          const draft = job?.followUp;
+          if (!job || !draft?.draft) return null;
+          return <div className="row" key={draft.id}>
+            <button className="link" disabled={!!text || !!intent || !!files.length}
+              onClick={() => {
+                edit(draft.text);
+                mode({ op: 'queue', job });
+                void send('dismissQueued', draft.id);
+              }}>取回{member(job.member)?.name}草稿</button>
+            <button className="link" onClick={() => void send('dismissQueued', draft.id)}>丢弃</button>
+          </div>;
+        })}
         {recoveries.map((r, i) => (
           <div key={i} className="row">
             <button
@@ -771,24 +861,76 @@ export function RoomSidebar({
                   </select>
                 </label>
               </div>
-              <label className="compactMenu" id="versionMenu" title={version}>
-                <span>{version}</span>
-                <select
-                  id="chatVersion"
-                  aria-label="切换版本"
-                  disabled={d.fixed || d.busy || centered}
-                  value={d.version}
-                  onChange={(e) => send('version', e.target.value)}
-                >
-                  {d.versions.map((v) => (
-                    <option value={v.key} key={v.key}>
-                      {v.label}
-                    </option>
-                  ))}
-                  {!d.fixed && !d.buildPreview && <option value="save">＋ 保存对比点</option>}
-                  <option value="latest">检查并加载工作区更新</option>
-                </select>
-              </label>
+              <Popover.Root open={visible && versionsOpen} onOpenChange={(next) => {
+                showVersions(next);
+                setShowAllVersions(false);
+                setUpToDate('');
+                if (next) void send('version', 'list', true);
+              }}>
+                <Popover.Trigger asChild>
+                  <button id="versionMenu" type="button" title={version} aria-label={'切换版本 · ' + version}
+                    data-version={d.version} data-historical={d.historical} disabled={versionDisabled}>
+                    {version}
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="room-version-popover" aria-label="版本号" side="top"
+                    sideOffset={8} collisionPadding={12}
+                    onOpenAutoFocus={(event) => {
+                      if (selectedVersion.current) {
+                        event.preventDefault();
+                        selectedVersion.current.focus();
+                      }
+                    }}>
+                    <div className="room-version-heading">
+                      <span>版本号</span>
+                      <span role="status">{unlistedHistory ? '当前只读'
+                        : upToDate === d.version && !d.historical ? '已是最新' : ''}</span>
+                      <button type="button" title={refreshTitle} aria-label={refreshTitle} aria-busy={checking}
+                        disabled={versionDisabled} onClick={refresh}>
+                        <RefreshCw size={15} aria-hidden="true" />
+                      </button>
+                    </div>
+                    <button type="button" data-version="working" aria-pressed={!d.historical}
+                      ref={d.historical ? undefined : selectedVersion}
+                      disabled={versionDisabled} onClick={() => chooseVersion('working')}>
+                      <Check size={14} aria-hidden="true" />
+                      <span>{latest}</span><small>{d.buildPreview ? '实时' : '最新'}</small>
+                    </button>
+                    {d.versions.length > 0 && (
+                      <div className="room-version-history" ref={versionHistory}>
+                        {visibleVersions.map((item, index) => {
+                          const selected = d.historical && d.version === item.key;
+                          const time = versionTime(item.createdAt);
+                          return (
+                            <button key={item.key} type="button" data-version={item.key} aria-pressed={selected}
+                              ref={selected ? selectedVersion : index === d.versionPageSize ? nextVersion : undefined}
+                              title={[time?.full, item.label].filter(Boolean).join(' · ') || undefined}
+                              disabled={versionDisabled} onClick={() => chooseVersion(item.key)}>
+                              <Check size={14} aria-hidden="true" />
+                              <span>{item.pinned && '★ '}{item.key.slice(0, 7)}</span>
+                              {time && <time>{time.text}</time>}
+                              {selected && <small>只读</small>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {showMore && (
+                      <button type="button" className="room-version-more" disabled={versionDisabled}
+                        onClick={() => setShowAllVersions(true)}>
+                        更多 <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                    {d.terminal && (
+                      <div className="room-version-freeze">
+                        <button type="button" disabled={versionDisabled || d.historical}
+                          onClick={() => chooseVersion('save')}>+ 定格当前画面</button>
+                      </div>
+                    )}
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
               <div className="barGroup end">
                 <button id="chatArea" disabled={!ready || !d.ready || centered} onClick={() => send('area')}>
                   圈选
@@ -797,7 +939,7 @@ export function RoomSidebar({
                   id="chatMic"
                   disabled={d.busy && d.enabled}
                   aria-label="语音输入"
-                  title={d.enabled ? '语音输入' : '启用语音'}
+                  title={d.dictation ? (d.enabled ? '开始本机听写' : '准备本机中文模型') : d.enabled ? '语音输入' : '启用语音'}
                   onClick={() => (d.enabled ? send('start') : open('语音输入'))}
                 >
                   <RoomIcon name="mic" />
@@ -832,10 +974,10 @@ export function RoomSidebar({
               <button
                 id="chatFinish"
                 disabled={d.ending}
-                title="结束并发送语音"
+                title={d.dictation ? '停止并转写到草稿' : '结束并发送语音'}
                 onClick={() => send('release')}
               >
-                {arrow}
+                {d.dictation ? <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" /></svg> : arrow}
               </button>
             </div>
           </div>
@@ -955,6 +1097,8 @@ export function RoomSidebar({
                   加入讨论室
                 </button>
               </>
+            ) : drawer === '语音输入' && windows ? (
+              <WindowsSpeech room={id} onSaved={() => open('')} configure={() => settings('voice-input')} />
             ) : drawer === '语音输入' ? (
               <>
                 <h4>语音识别方式</h4>
@@ -966,7 +1110,7 @@ export function RoomSidebar({
                     讯飞 · 中文转写
                   </option>
                 </select>
-                {!mac && <p>Windows 暂不支持本机语音识别，请选择讯飞云端或使用文字</p>}
+                {!mac && <p>当前平台暂不支持本机语音识别，请选择讯飞云端或使用文字</p>}
                 {state.demo ? (
                   <p>演示房不启用云端识别</p>
                 ) : (

@@ -2,6 +2,10 @@ import { inspectWorkspaceDirectory } from '../git/workspace-inspect.js';
 import type { WorkspaceSnapshotManager } from '../snapshots/snapshot-manager.js';
 import { realpath } from 'node:fs/promises';
 
+// A passive refresh can lose its right to replace the current preview while loading.
+export class RefreshDeferred extends Error {}
+type Switcher = (instanceId: string, snapshotId: string, canMount?: () => boolean, beforeMount?: () => Promise<void>) => Promise<unknown>;
+
 export class ArtifactWorkspaceBinding {
   constructor(
     readonly snapshots: WorkspaceSnapshotManager,
@@ -16,13 +20,13 @@ export class ArtifactWorkspaceBinding {
     };
   }
   private scenes = new Map<string, Record<string, unknown>>();
-  private switcher?: (instanceId: string, snapshotId: string) => Promise<unknown>;
-  bindSwitcher(fn: (instanceId: string, snapshotId: string) => Promise<unknown>) {
+  private switcher?: Switcher;
+  bindSwitcher(fn: Switcher) {
     this.switcher = fn;
   }
-  switchVersion(instanceId: string, snapshotId: string) {
+  switchVersion(instanceId: string, snapshotId: string, canMount?: () => boolean, beforeMount?: () => Promise<void>) {
     if (!this.switcher) throw Error('舞台已关闭');
-    return this.switcher(instanceId, snapshotId);
+    return this.switcher(instanceId, snapshotId, canMount, beforeMount);
   }
   saveScene(artifactId: string, snapshotId: string, scene: Record<string, unknown>) {
     if (this.scenes.size >= 256) this.scenes.delete(this.scenes.keys().next().value!);

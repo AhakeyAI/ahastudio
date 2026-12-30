@@ -6,7 +6,8 @@ import { AgentModelDialog, AgentModelRows } from '../AgentModelEditor';
 import { Button } from '../ui';
 
 /** Settings of one Workstream; nothing here touches another Workstream or the global defaults. */
-export function WorkstreamSettingsTab({ workstreamId, locked, onNotify }: {
+export function WorkstreamSettingsTab({ workstreamId, locked, onNotify, workersOnly }: {
+  workersOnly?: boolean;
   workstreamId: string;
   /** Archived or read-only: shown, not editable. */
   locked: boolean;
@@ -18,14 +19,15 @@ export function WorkstreamSettingsTab({ workstreamId, locked, onNotify }: {
     <section className="ams-section" aria-label="模型">
       <div className="ams-section-head">
         <h3>模型</h3>
-        <Button variant="outline" size="sm" disabled={locked || !view} onClick={() => setEditing('coordinator')}>编辑</Button>
+        <Button variant="outline" size="sm" disabled={locked || !view} onClick={() => setEditing(workersOnly ? 'task' : 'coordinator')}>编辑</Button>
       </div>
       <p>只对当前 Workstream 生效。没有单独设置的角色继承「设置 › CLI 与 Agent › 协作与调度」里的全局默认。</p>
       {error && <p className="ams-error" role="alert">{error}</p>}
-      {view ? <AgentModelRows rows={workstreamModelRows(view)} kindRows={workstreamKindRows(view)} disabled={locked} onEdit={setEditing} /> : !error && <p>正在读取…</p>}
+      {view ? <AgentModelRows rows={workstreamModelRows(view).filter(row => !workersOnly || row.role !== 'coordinator')} kindRows={workstreamKindRows(view)} disabled={locked} onEdit={setEditing} /> : !error && <p>正在读取…</p>}
       {editing && view && !locked && (
         <AgentModelDialog
           scope="workstream"
+          workersOnly={workersOnly}
           initialRole={editing}
           settings={storedSettings(view.override, view.kinds)}
           kinds={view.kinds}

@@ -32,8 +32,8 @@ const packet = {
 };
 
 test('require intact matching PNGs for every crop and ignore legacy flags on all surfaces', () => {
-  for (const kind of ['web-static', 'web-local-server', 'native-window', 'mobile-simulator']) {
-    const type = kind.startsWith('web') ? 'dom-area' : 'image-rect';
+  for (const kind of ['web-static', 'web-local-server', 'native-window', 'mobile-simulator','image','office-pdf','office-ppt','office-word']) {
+    const type = kind.startsWith('web') ? 'dom-area' : kind.startsWith('office-') ? 'doc-page-rect' : 'image-rect';
     const value = { ...packet, artifact: { kind }, selection: { type }, privacy: { verified: true } };
     for (const privacy of [undefined, { verified: false }]) {
       assert.equal(storedCrop({ ...value, privacy }), packet.screenshot);
@@ -313,4 +313,75 @@ test('questions, replies, reviews, assignments, old activity and progress surviv
     await history().save(loaded);
     assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), rows);
   }
+});
+
+test('room work steps group reasoning, preserve order, and prefer the last running tool', () => {
+  const job = {};
+  const stream = roomStream(job, { id: 'row' }, () => {});
+  const push = (id, fields, status = 'running') => {
+    stream.push({ id, kind: 'reasoning', status, ...fields });
+    stream.flush();
+    assert.doesNotMatch(JSON.stringify(job), /PRIVATE/);
+  };
+  push('a', { summary: '  > ## **先检查**\nPRIVATE', text: 'PRIVATE' });
+  assert.equal(job.activities[0].detail, '先检查');
+  push('b', { summary: '  ', text: '\n  > 1. **再核对**\nPRIVATE' });
+  push('c', { text: '' }, 'completed');
+  assert.deepEqual(job.activities.map(s => [s.detail, s.status]), [['再核对', 'completed']]);
+  push('tool', { kind: 'command', command: '/bin/zsh -lc "npm test"', output: 'PRIVATE' });
+  push('tool2', { kind: 'command', command: "bash -c 'cat <<EOF\nPRIVATE\nEOF'" });
+  push('d', { summary: '', text: '- __' + '字'.repeat(150) + '__' }, 'completed');
+  push('b', { summary: '回填', text: 'PRIVATE' }, 'completed');
+  assert.deepEqual(job.activities.map(s => s.detail), ['回填', 'npm test', 'cat <<EOF', '字'.repeat(99) + '…']);
+  assert.equal(job.progress, '正在执行命令 · cat <<EOF');
+  push('tool2', { kind: 'command', command: 'ok' }, 'completed');
+  assert.equal(job.progress, '正在执行命令 · npm test');
+  push('m', { kind: 'message', role: 'assistant', text: '{"roomPlan":{"summary":' });
+  assert.equal(job.progress, '正在整理编排计划');
+});
+
+test('room tool labels project only named scalar arguments from the public timeline', () => {
+  const job = {};
+  const stream = roomStream(job, { id: 'row' }, () => {});
+  const args = JSON.stringify({
+    title: '改标题\nPRIVATE', taskId: 'TASK-2', handle: 'dev', status: 'ready',
+    file_path: 'src/a.ts', query: '手册', url: 'https://example.org', pattern: 'bar',
+    text: 'PRIVATE', content: 'PRIVATE', message: 'PRIVATE', prompt: 'PRIVATE',
+  });
+  for (const [names, label, detail = ''] of [
+    ['CreateTask mcp__aha__CreateTask', '创建任务', '改标题'],
+    ['UpdateTask', '更新任务', 'TASK-2 · ready'],
+    ['ReadTask ListTasks', '查看任务'],
+    ['SpawnAgent', '派发代理', 'dev · TASK-2'],
+    ['ListAgents ReadAgentTranscript InspectAgentOutcome', '查看代理进度'],
+    ['SendMessage', '向代理发消息'],
+    ['StartTaskSwarm swarm post_message read_board', '协调团队协作'],
+    ['SpaceDoc', '读写共享文档'],
+    ['AskUser', '发起确认'],
+    ['RequestAttention', '请求关注'],
+    ['GitMergePreview GitMerge GitCleanup', '整合代码变更'],
+    ['MemoryGet MemoryWrite', '读写项目记忆'],
+    ['Read read read_file', '读取文件', 'src/a.ts'],
+    ['Grep grep Glob find', '检索代码', 'bar · src/a.ts'],
+    ['ls', '查看目录', 'src/a.ts'],
+    ['Edit Write edit write', '修改文件', 'src/a.ts'],
+    ['web_search WebSearch', '联网搜索', '手册'],
+    ['WebFetch', '抓取网页', 'https://example.org'],
+  ]) {
+    for (const tool of names.split(' ')) {
+      stream.push({ id: tool, kind: 'tool_call', tool, status: 'running', args, output: 'PRIVATE', error: 'PRIVATE' });
+      stream.flush();
+      assert.equal(job.activities.at(-1).label, label);
+      assert.equal(job.activities.at(-1).detail, detail);
+      assert.doesNotMatch(JSON.stringify(job), /PRIVATE/);
+    }
+  }
+  for (const args of ['PRIVATE', '{"path":{"body":"PRIVATE"}}', '{"path":"unfinished","text":"PRIVATE"']) {
+    stream.push({ id: 'invalid', kind: 'tool_call', tool: 'Read', args });
+    stream.flush();
+    assert.equal(job.activities.at(-1).detail, '');
+  }
+  stream.push(codexItemUpdate({ id: 'codex', type: 'webSearch', query: '文档' }));
+  stream.flush();
+  assert.equal(job.activities.at(-1).detail, '文档');
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useRemoteVoiceLock } from '../hooks/useRemoteVoiceLock';
 import { useVoiceInputPreferences } from '../hooks/useVoiceInputPreferences';
+import { WindowsSpeech } from './WindowsSpeech';
 import { VoiceLockPanel } from './VoiceLockPanel';
 
 export type VoiceLockController = ReturnType<typeof useRemoteVoiceLock>;
@@ -9,7 +10,22 @@ export type VoiceLockController = ReturnType<typeof useRemoteVoiceLock>;
  * `voiceLock` is the main window's own pipeline when the panel is embedded there; the standalone
  * settings window drives the main window's pipeline over IPC instead.
  */
-export function VoiceInputSettingsPanel({ voiceLock: localVoiceLock }: { voiceLock?: VoiceLockController } = {}) {
+export function VoiceInputSettingsPanel(props: { voiceLock?: VoiceLockController } = {}) {
+  const [expanded, expand] = useState(false);
+  if (window.vibeMeet.windowControls?.platform !== 'win32') return <TerminalVoiceSettings {...props} />;
+  return (
+    <div className="settings-panel">
+      <div className="settings-panel-heading"><h2>语音输入</h2></div>
+      <section className="settings-card"><WindowsSpeech configure={() => expand(true)} /></section>
+      <button className="settings-link-button" aria-expanded={expanded} onClick={() => expand(!expanded)}>
+        {expanded ? '收起' : '展开'}讯飞凭据与终端语音设置
+      </button>
+      {expanded && <TerminalVoiceSettings {...props} />}
+    </div>
+  );
+}
+
+function TerminalVoiceSettings({ voiceLock: localVoiceLock }: { voiceLock?: VoiceLockController }) {
   const { preferences, loaded, saving, error, update } = useVoiceInputPreferences();
   const remoteVoiceLock = useRemoteVoiceLock();
   const voiceLock = localVoiceLock ?? remoteVoiceLock;

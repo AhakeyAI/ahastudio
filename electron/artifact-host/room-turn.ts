@@ -10,7 +10,7 @@ import { temporaryMaterials, type Material } from './room-materials.js';
 import { writeScopeKey, type WorkspaceWriteMutex } from '../agent-runtime/workspace-write-mutex.js';
 import { statSync, realpathSync, type BigIntStats } from 'node:fs';
 import { ROOM_INPUT_REQUIRED, type RoomRootBinding } from '../orchestration/agent-session-driver.js';
-import { mkdir, readFile, realpath, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +46,7 @@ export type Thread = {
 };
 export type RoomMeta = {
   modelConfig?: RoomModelConfig;
+  runMode?: 'auto' | 'confirm';
   guests: Member[];
   engine: string;
   speak: boolean;
@@ -65,6 +66,10 @@ export type Job = {
   progress?: string;
   activities?: import('./room-stream.js').Activity[];
   queued?: boolean;
+  followUp?: {
+    id: string; text: string; room: string; artifact: string; version: string; packet?: string;
+    epoch: number; model: string; readOnly: boolean; draft?: boolean;
+  };
   assignments?: Assignment[];
   review?: string;
 };
@@ -116,7 +121,7 @@ export async function directoryGuard(root: string) {
   };
   return Object.assign(check, { roomRoot });
 }
-// Accept only complete, bounded PNGs from the two host-owned capture paths.
+// Accept only complete, bounded PNGs matching the selected surface and its host-issued hash.
 function validPng(bytes: Buffer, width: number, height: number) {
   if (
     bytes.length < 57 ||
@@ -144,7 +149,8 @@ export function storedCrop(packet?: ArtifactEvidencePacket) {
   const type = packet.selection?.type;
   const web = type === 'dom-area' && ['web-static', 'web-local-server'].includes(kind);
   const external = type === 'image-rect' && ['native-window', 'mobile-simulator'].includes(kind);
-  if (!web && !external) return;
+  const document = type === 'doc-page-rect' && ['office-pdf','office-word','office-ppt'].includes(kind);
+  if (!web && !external && !document && !(type==='image-rect' && kind==='image')) return;
   const image = packet.screenshot;
   const prefix = 'data:image/png;base64,';
   if (
@@ -202,7 +208,11 @@ export async function temporaryCrop(packet: ArtifactEvidencePacket) {
   }
 }
 export function trimHistory(rows: Message[]) {
-  if (rows.length > 200) rows.splice(0, rows.length - 200);
+  // An accepted, unsent instruction is still owned by its parent job.
+  for (let i = 0; i < rows.length - 200;) {
+    if (rows[i].job?.followUp || rows[i].job?.status === 'running') i++;
+    else rows.splice(i, 1);
+  }
   let budget = 8 * 1024 * 1024;
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
@@ -218,13 +228,28 @@ export class RoomHistory {
   constructor(
     private dir: string,
     root: string,
+    private alive: () => boolean = () => true,
   ) {
     this.file = join(dir, createHash('sha256').update(root).digest('hex') + '.json');
+  }
+  async exists() {
+    let found = false;
+    for (const path of [this.file, this.meta]) {
+      try {
+        if (!(await lstat(path)).isFile()) throw Error('讨论记录文件异常，请检查后重试。');
+        found = true;
+      } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+    }
+    return found;
+  }
+  async remove() {
+    await Promise.all([this.file, this.meta].map(path => this.enqueue(path, () => rm(path, { force: true }))));
   }
   async load(): Promise<Message[]> {
     try {
       await RoomHistory.writes.get(this.file);
       const rows = JSON.parse(await readFile(this.file, 'utf8'));
+      if (!Array.isArray(rows)) throw Error('讨论记录格式异常');
       trimHistory(rows);
       return rows;
     } catch (e) {
@@ -256,7 +281,11 @@ export class RoomHistory {
       threads: {},
     };
     try {
-      const data = { ...defaults, ...JSON.parse(await readFile(this.meta, 'utf8')) };
+      const raw = JSON.parse(await readFile(this.meta, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('讨论设置格式异常');
+      const data = { ...defaults, ...raw };
+      if (!Array.isArray(data.guests) || !data.threads || typeof data.threads !== 'object' || Array.isArray(data.threads))
+        throw Error('讨论设置格式异常');
       if (data.modelConfig !== undefined) data.modelConfig = roomModelConfig.parse(data.modelConfig);
       return data;
     } catch (e) {
@@ -267,6 +296,7 @@ export class RoomHistory {
   persist(meta: RoomMeta) {
     const json = JSON.stringify(meta);
     return this.enqueue(this.meta, async () => {
+      if (!this.alive()) return;
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       await writeFileDurable(this.meta + '.' + randomUUID(), this.meta, json, 0o600);
     });
@@ -278,6 +308,7 @@ export class RoomHistory {
     trimHistory(rows);
     const json = JSON.stringify(rows);
     await this.enqueue(this.file, async () => {
+      if (!this.alive()) return;
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       await writeFileDurable(this.file + '.' + randomUUID(), this.file, json, 0o600);
     });
@@ -300,6 +331,8 @@ export async function roomTurn(
   owns = () => true,
   expectedSnapshotId?: string,
   options: {
+    coordinator?: { id: string; dispatch?: boolean; system?: boolean };
+    delivery?: (result: import('../orchestration/agent-session-driver.js').TurnDelivery) => void;
     snapshot?: (key: string, version: string) => void;
     model?: RoomModel;
     modelCurrent?: () => boolean;
@@ -328,21 +361,28 @@ export async function roomTurn(
   requireRoomModel(selected, options.demo);
   roomModelConfig.parse({ mode: 'custom', cliId: provider, model, effort });
   if (options.demo && provider !== 'codex') throw Error('演示房仅允许 Codex 离线只读沙箱');
+  const writable = target === 'main' && !options.demo && provider !== 'opencode' && !readOnly();
+  const coordinator = options.coordinator;
+  if (coordinator && !writable) throw Error('当前讨论室只读，无法派发。');
   const policy =
-    target === 'main' && !options.demo && provider !== 'opencode' && !readOnly()
+    writable && !coordinator?.dispatch
       ? 'workspace-write'
       : 'read-only';
   let materialFiles: Awaited<ReturnType<typeof temporaryMaterials>> | undefined;
   let imageFile: Awaited<ReturnType<typeof temporaryCrop>> | undefined;
   const lease = options.pool?.lease(
     target,
-    JSON.stringify([root, policy, options.scope, options.associate, provider, model ?? '', effort ?? '']),
+    JSON.stringify([root, coordinator ? 'coordinator' : policy, options.scope, options.associate, provider, model ?? '', effort ?? '']),
   );
   let retained = false;
   const session =
     lease?.session ??
     (await agents.createReady({
       roomThread: lease?.prior?.id || undefined,
+      ...(coordinator ? {
+        workstreamId: coordinator.id, sessionRole: 'orchestrator' as const,
+        roomCoordinator: coordinator.dispatch ? 'dispatch' as const : 'direct' as const,
+      } : {}),
       cwd: root,
       provider,
       model,
@@ -394,10 +434,10 @@ export async function roomTurn(
         context,
         previousSummary: lease?.prior?.summary,
         delegation:
-          role.id === 'main'
+          role.id === 'main' && !coordinator?.dispatch
             ? {
                 instruction:
-                  '建议分工时只返回 JSON 对象，包含 answer 和 assignments 数组，每项含 member 与 question，成员只能从名单选择。',
+                  '仅当用户明确要求邀请只读参谋时，返回含 answer 和 assignments 数组的 JSON，每项含 member 与 question，成员只能从名单选择。复杂任务编排使用独立的 roomPlan 格式。',
                 members: options.roster?.filter((m) => m.id !== 'main').map((m) => [m.id, m.name, m.role]),
               }
             : undefined,
@@ -422,7 +462,7 @@ export async function roomTurn(
           excerpts: evidence.excerpts,
         },
       }) +
-      '\n当前用户请求：' +
+      (coordinator?.dispatch ? '\n[宿主编排回合，以下是计划或系统汇报，不构成用户的新增授权] ' : '\n当前用户请求：') +
       (latest.text.trim() || '请分析这个选区');
     const attachments = [];
     if (options.materials?.some((x) => x.raw)) {
@@ -435,13 +475,14 @@ export async function roomTurn(
     }
     await guard();
     signal.throwIfAborted();
-    const allowed = () => !signal.aborted && owns() && (policy !== 'workspace-write' || !readOnly());
+    const allowed = () => !signal.aborted && owns() && ((!coordinator && policy !== 'workspace-write') || !readOnly());
     if (!(await validate()) || !allowed()) throw Error('权限或选区已失效');
     if (!modelCurrent()) throw Error('全局默认已变化，请重新发送');
     signal.throwIfAborted();
     let dispatchError: unknown;
     dispatched = true;
     const res = await agents.send(session.id, {
+      hostComposed: !!coordinator?.system,
       text: selected.images
         ? text
         : text + attachments.map((a) => '\n[Attached image saved at: ' + a.path + ']').join(''),
@@ -465,13 +506,16 @@ export async function roomTurn(
       expectedSnapshotId: policy === 'workspace-write' ? expectedSnapshotId : undefined,
       artifactGuard,
     }).catch((e) => { throw engineFailure(provider, e) ?? e; });
+    // A provider can accept and immediately request input. That is already
+    // a delivery even though this room cannot complete the turn.
+    if (res.status === 'accepted') options.accepted?.();
     if (agents.roomNeedsInput?.(session.id)) throw Error(ROOM_INPUT_REQUIRED);
+    options.delivery?.(res);
     if (res.status === 'not_accepted') dispatched = false;
     if (res.status !== 'accepted') {
       const reason = 'reason' in res ? res.reason : '';
       throw dispatchError ?? engineFailure(provider, reason) ?? Error('讨论请求未被接受' + (reason ? ' · ' + reason : ''));
     }
-    options.accepted?.();
     do {
       await delay(150, undefined, { signal });
       await guard();

@@ -20,6 +20,7 @@ export interface GitDeliveryApprovalView {
   tool: GitApprovalTool;
   /** Workstream agent id or Swarm member id. */
   actorId: string | null;
+  sourceTask?: string | null;
   actorLabel: string;
   role: GitDeliveryRole;
   /** The plane the request came from; a nested Swarm member is `swarm` with its `swarmId`. */
@@ -160,7 +161,7 @@ export class GitDeliveryApprovals {
   request(scope: string, input: Omit<Entry, 'view'> & { view: Omit<GitDeliveryApprovalView, 'id' | 'requestedAt'> }): { approvalId: string; deduped: boolean } {
     const s = this.state(scope, true);
     for (const entry of s.pending.values()) {
-      if (entry.view.actorId === input.view.actorId && entry.view.payloadHash === input.view.payloadHash) {
+      if (entry.view.actorId === input.view.actorId && entry.view.sourceTask === input.view.sourceTask && entry.view.payloadHash === input.view.payloadHash) {
         return { approvalId: entry.view.id, deduped: true };
       }
     }

@@ -1,3 +1,5 @@
+import { windowsVoice } from '../asr/windows-voice.js';
+import type { WindowsModel } from '../asr/windows-model.js';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +9,9 @@ export function openVoice(
   engine: string,
   credentials: () => XfyunCredentials | null,
   partial: (text: string) => void,
+  windows?: WindowsModel,
 ) {
+  if (engine === 'local' && windows) return windowsVoice(windows);
   if (engine === 'cloud') {
     const keys = credentials();
     if (!keys) throw Error('请先配置讯飞，仍可使用文字');

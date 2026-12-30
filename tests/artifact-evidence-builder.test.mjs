@@ -52,7 +52,12 @@ test('image and document bounds use parsed dimensions and page order', async () 
   const pdf = Buffer.from(await doc.save());
   assert.equal((await packet('x.pdf', pdf, input)).selection.totalPages, 1);
   await assert.rejects(packet('x.pdf', pdf, { ...input, page: 2 }));
-  assert.equal((await packet('x.docx', await word(), input)).excerpts[0].content, '你好');
+  const wordBytes=await word();
+  const {wordHash}=await (await import('../dist-electron/artifacts/office/docx-parser.js')).parseDocx(wordBytes);
+  const selected={...input,wordSource:wordHash+':0:p',wordText:'你好'};
+  assert.equal((await packet('x.docx', wordBytes, selected)).excerpts[0].content, '你好');
+  for(const value of [input,{...selected,wordText:'wrong'},{...selected,wordSource:wordHash+':1:p'}])
+    await assert.rejects(packet('x.docx',wordBytes,value),/重新圈选/);
   assert.equal((await packet('x.pptx', await slides(), input)).excerpts[0].content, '开场');
 });
 
@@ -68,7 +73,7 @@ test('worker job reads and selects frozen bytes, refuses cancelled jobs', async 
   const read = await documentJob(args, controller.signal);
   assert.equal(read.paragraphs[0], '你好');
   const selected = await documentJob(
-    { ...args, workspace, selection: { type: 'doc-page-rect', page: 1, normRect } },
+    { ...args, workspace, selection: { type: 'doc-page-rect', page: 1, normRect, wordSource:read.wordHash+':0:p',wordText:'你好' } },
     controller.signal,
   );
   assert.equal(selected.excerpts[0].content, '你好');

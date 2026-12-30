@@ -22,9 +22,14 @@ export function roomToolAllowed(
   tool: string,
   input: Record<string, unknown>,
   binding?: RoomRootBinding,
+  approved?: readonly string[],
 ) {
   if (binding?.invalidated.aborted) return false;
   if (!root || (cwd && resolve(cwd) !== resolve(root)) || input.dangerouslyDisableSandbox) return false;
+  if (tool === 'mcp__aha__OfficeEdit' && policy !== 'workspace-write') return false;
+  if (tool.startsWith('mcp__aha__')) {
+    return !!binding && binding.path === root && binding.valid() && !!approved?.includes(tool.slice('mcp__aha__'.length));
+  }
   const readTools: readonly string[] = driver === 'pi' ? ROOM_PI_READ_TOOLS : ROOM_CLAUDE_READ_TOOLS;
   if (readTools.includes(tool)) return true;
   if (policy !== 'workspace-write') return false;
@@ -35,6 +40,8 @@ export function roomToolAllowed(
   const path = driver === 'pi' ? input.path : input.file_path;
   if (typeof path !== 'string' || !path.trim() || path.trim() !== path || /^[~@]|[\0\r\n]/.test(path))
     return false;
+  // Binary Office containers require the host's structured edit and version checks.
+  if (/\.(?:docx|pptx|xlsx)$/i.test(path)) return false;
   // A symlink before a raw parent segment may resolve differently inside the CLI.
   if (path.split(sep).includes('..') || (process.platform === 'win32' && path.split('/').includes('..')))
     return false;

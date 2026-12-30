@@ -315,7 +315,7 @@ function WorkstreamUnifiedMembers({
               </button>
             </span>
           )}
-          <span className="ws-agent-menu" onClick={(event) => event.stopPropagation()}>
+          {agent.historyOnly ? <span className="ws-agent-flag">仅历史</span> : <span className="ws-agent-menu" onClick={(event) => event.stopPropagation()}>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <button type="button" className="ws-row-more" aria-label={`Actions for @${agent.handle}`} title="操作">
@@ -365,7 +365,7 @@ function WorkstreamUnifiedMembers({
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-          </span>
+          </span>}
           <span className="ws-agent-time" title={new Date(agent.updatedAt).toLocaleString()}>{time}</span>
         </div>
 

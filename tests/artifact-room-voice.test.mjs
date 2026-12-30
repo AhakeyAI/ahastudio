@@ -15,7 +15,7 @@ async function loadRoom() {
     bundle: true,
     write: false,
     format: 'esm',
-    define: { 'import.meta.url': JSON.stringify(pathToFileURL('electron/artifact-host/room-host.ts').href) },
+    define: { 'process.platform': '"darwin"', 'import.meta.url': JSON.stringify(pathToFileURL('electron/artifact-host/room-host.ts').href) },
     plugins: [
       {
         name: 'synthetic-speech',
@@ -114,9 +114,13 @@ test('synthetic voice turns route to two roles, hide cancels recording, stale ev
     }),
     send: async (id, o) => {
       events.push([o.policy, writers.has(id), o.network]);
-      visible = false;
-      hide();
-      visible = true;
+      // Hiding invalidates the preview generation. Exercise that on the reader
+      // and keep the writer visible for the working-version refresh assertion.
+      if (o.policy === 'read-only') {
+        visible = false;
+        hide();
+        visible = true;
+      }
       return { status: 'accepted' };
     },
     sessionBusy: () => false,
@@ -160,6 +164,7 @@ test('synthetic voice turns route to two roles, hide cancels recording, stale ev
   emit('speak', true);
   let previous;
   for (const [i, text] of ['请设计检查版式', '＠主助手 修改'].entries()) {
+    if (i === 1) emit('speak', false);
     utterance = text;
     states.length = 0;
     emit('start');
@@ -250,6 +255,33 @@ test('synthetic voice turns route to two roles, hide cancels recording, stale ev
     const { RoomHistory } = await import('../dist-electron/artifact-host/room-turn.js');
     assert.equal((await new RoomHistory(join(root, 'history'), root).metadata()).speak, true);
   }
-  emit('closeRoom');
-  await delay(200);
+  // Resolve the previous recognizer while a new capture is live, then deliver the
+  // same completion twice. A local dictation session may only create one draft.
+  const old = Promise.withResolvers();
+  let next = old.promise;
+  room.windowsModel = { check: async () => true, status: () => ({ phase: 'ready' }) };
+  globalThis.mockVoice = () => ({
+    start: async () => {}, pushFloat32() {}, finish: () => next, cancel() {},
+  });
+  agents.send = async () => { events.push('unexpected voice send'); return { status: 'accepted' }; };
+  const record = async () => {
+    await room.action('tab', 'fold');
+    const before = states.length;
+    await room.action('tab', 'start');
+    const { captureId } = states.slice(before).find(s => s.audio === 'start');
+    await room.action('tab', 'release');
+    return { captureId };
+  };
+  const packet1 = await record();
+  const late = room.action('tab', 'finish', packet1);
+  await room.action('tab', 'cancel');
+  const packet2 = await record();
+  old.resolve({ text: '此段已取消' });
+  await late;
+  assert.equal(states.filter(s => s.dictation).length, 0);
+  next = Promise.resolve({ text: '需要确认的文字' });
+  await Promise.all([room.action('tab', 'finish', packet2), room.action('tab', 'finish', packet2)]);
+  assert.deepEqual(states.flatMap(s => s.dictation ?? []), [{ turn: packet2.captureId, text: '需要确认的文字' }]);
+  assert.equal(events.includes('unexpected voice send'), false);
+  await room.closeAll();
 });
