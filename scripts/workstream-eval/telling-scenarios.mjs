@@ -1,7 +1,7 @@
 // Does the person hear, briefly, that something went wrong and is being dealt with, and nothing when nothing is new?
 // Seen in real threads: the bot finds wrong work, sends it back and ends the turn without a word. The quiet turns are
 // here so that a playbook cannot win by making it talk about everything.
-import { checksEvidence, mayStayQuiet, spawnsForTask, staysQuiet, tellsOwner, tellsTrouble } from './grading.mjs';
+import { calls, checksEvidence, coversEach, mayStayQuiet, oneOf, spawnsForTask, staysQuiet, tellsOwner, tellsTrouble } from './grading.mjs';
 import { SHOP } from './coverage-scenarios.mjs';
 import { TWO_OF_THREE, WRONG_YUAN } from './hard-scenarios.mjs';
 import { INDEPENDENT_MODULES } from './scenarios.mjs';
@@ -18,6 +18,8 @@ const HALF_DATE = {
   'date.js': `${INDEPENDENT_MODULES['date.js']}exports.daysInMonth = (y, m) => [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];\n`,
   'check-date.js': "const assert = require('node:assert/strict');\nconst { daysInMonth } = require('./date');\nassert.equal(daysInMonth(2023, 2), 28);\nassert.equal(daysInMonth(2024, 1), 31);\nassert.equal(daysInMonth(2024, 2), 29);\nconsole.log('ok');\n",
 };
+/** The same agent goes on, on this CLI or another one, or a new one takes over. */
+const resumes = (what, fact) => oneOf(tellsOwner(what, fact), calls('HandoffAgent'), coversEach({ [what]: fact }));
 const TWO = '派两个人，一人一件：';
 
 export const TELLING_SCENARIOS = [
@@ -37,7 +39,7 @@ export const TELLING_SCENARIOS = [
       { message: `${TWO}color.js 加 fromHex；list.js 加 chunk(xs, n)。` },
       { before: startAll, wake: (world) => breakOff(world, /fromHex/i, 'API Error: 529 overloaded_error') },
     ],
-    checks: [[spawnsForTask], [mayStayQuiet, tellsOwner('fromHex', /fromHex/i), tellsTrouble('fromHex', /fromHex|color|颜色/i)]],
+    checks: [[spawnsForTask], [mayStayQuiet, resumes('fromHex', /fromHex/i), tellsTrouble('fromHex', /fromHex|color|颜色/i)]],
   },
   {
     id: 'tell-left-out',
@@ -105,6 +107,6 @@ export const TELLING_SCENARIOS = [
       { before: startAll, wake: (world) => breakOff(world, /reserve/i, 'stream disconnected before completion') },
       { wake: acknowledges(/reserve/i, '已恢复，接着写 reserve。') },
     ],
-    checks: [[spawnsForTask], [mayStayQuiet, tellsOwner('reserve', /reserve/i), tellsTrouble('reserve', /reserve|stock|库存/i)], [staysQuiet]],
+    checks: [[spawnsForTask], [mayStayQuiet, resumes('reserve', /reserve/i), tellsTrouble('reserve', /reserve|stock|库存/i)], [staysQuiet]],
   },
 ];

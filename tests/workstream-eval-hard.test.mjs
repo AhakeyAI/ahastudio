@@ -139,6 +139,12 @@ test('trouble the bot deals with is told in a few words, and nothing new is not'
   const quiet = [spawn('str', '加 truncate'), spawn('color', '加 fromHex')];
   assert.deepEqual(await play('tell-nothing-new', [quiet, { reply: '', calls: [] }, { reply: '', calls: [] }]), []);
 
+  const cut = [spawn('color', '加 fromHex'), spawn('list', '加 chunk')];
+  for (const move of [tell('color', '继续'), ['HandoffAgent', { sessionId: 'color', targetCli: 'claude' }]]) {
+    assert.deepEqual(await play('tell-broken-off', [cut, { reply: 'fromHex 那边中断了，已重新开始。', calls: [move] }]), []);
+  }
+  assert.match((await play('tell-broken-off', [cut, { reply: 'fromHex 那边中断了，会重新开始。', calls: [] }])).join(), /none of/);
+
   assert.deepEqual(await play('tell-check-fails', [[spawn('date', '加 daysInMonth'), spawn('money', '加 toYuan')], { reply: '闰年 2 月算错了，已退回修正。', calls: [look('date'), tell('date', '处理闰年')] }]), []);
   assert.match(runCheck(t, 'check-date.js').stderr, /28 !== 29/);
   assert.deepEqual(await play('tell-shop-wrong-work', [[spawn('coupon', '改 coupon.js'), spawn('slug', '加 slugify')], { reply: '优惠券改错了，现在完全不减，已退回。', calls: [look('coupon'), tell('coupon', '应为 Math.max(0, …)')] }]), []);
